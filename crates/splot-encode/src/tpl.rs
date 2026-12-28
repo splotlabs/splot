@@ -141,6 +141,8 @@ pub(crate) struct TplOptions {
     pub(crate) base_q8: Option<u8>,
     /// Whether the mini-GOPs have layers. Without them all frames count alike.
     pub(crate) layered: bool,
+    /// Whether low-delay (`mini_gop_size == 1`) uses a cyclic 4-frame hierarchy.
+    pub(crate) low_delay: bool,
     /// Whether mini-GOPs with layers follow the plan in the same scene, as far as
     /// the window shows it.
     pub(crate) goes_on: bool,
@@ -305,21 +307,29 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
         .collect();
     passed.reverse();
     let raise = if options.layered { PYRAMID_RAISE } else { 0 };
+    let last_slot = plan.len().saturating_sub(1);
     plan.iter()
+        .enumerate()
         .zip(passed)
         .zip(&received)
-        .map(|((frame, passed), received)| {
+        .map(|(((slot, frame), passed), received)| {
             let costs = lookahead.intra(frame.display_index).unwrap_or(&[]);
             let intra: u64 = costs.iter().map(|&c| u64::from(c)).sum();
             let gained: u64 = received.iter().map(|r| r.cost).sum();
             let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
             let octaves_q8 = u64::from(log2_ratio(importance_q8));
             let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
+            let has_future = slot < last_slot || options.goes_on;
+            let offset = if options.low_delay && !frame.is_intra() && !has_future {
+                6
+            } else {
+                qindex_offset(decrease, frame, raise, options.low_delay, options.base_q8)
+            };
             TplFrame {
                 display_index: frame.display_index,
                 complexity: passed.complexity,
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
-                qindex_offset: qindex_offset(decrease, frame, raise, options.base_q8) as i16,
+                qindex_offset: offset as i16,
                 block_importance: if frame.layer == 0 {
                     passed.importance
                 } else {
@@ -424,9 +434,27 @@ impl Window<'_> {
 /// The qindex offset of a frame with an importance `decrease`; `raise` is
 /// [`PYRAMID_RAISE`] in mini-GOPs with layers. The importance already falls with the
 /// depth of the layer, so no layer scales it again.
-fn qindex_offset(decrease: i32, frame: &GopFrame, raise: i32, base_q8: Option<u8>) -> i32 {
+fn qindex_offset(
+    decrease: i32,
+    frame: &GopFrame,
+    raise: i32,
+    low_delay: bool,
+    base_q8: Option<u8>,
+) -> i32 {
     if frame.is_intra() {
-        return (raise - key_decrease(decrease, base_q8)).min(0);
+        let dec = if low_delay && decrease == 0 {
+            16
+        } else {
+            decrease
+        };
+        return (raise - key_decrease(dec, base_q8)).min(0);
+    }
+    if low_delay {
+        return match frame.layer {
+            0 => -decrease.clamp(12, MAX_BASE_DECREASE),
+            1 => -(decrease * MIDDLE_DECREASE_PERCENT / 200).min(6),
+            _ => 6,
+        };
     }
     raise
         + if frame.layer == 0 {
@@ -838,7 +866,7 @@ mod tests {
                 frame(FrameType::Inter, 3, 1),
                 frame(FrameType::Inter, 4, 0),
             ]
-            .map(|frame| qindex_offset(decrease, &frame, raise, None))
+            .map(|frame| qindex_offset(decrease, &frame, raise, false, None))
         };
         assert_eq!(offsets(0, 0), [0, 4, 1, 3, 3]);
         assert_eq!(offsets(0, 6), [0, 10, 7, 9, 9]);
@@ -848,6 +876,18 @@ mod tests {
         assert_eq!(key_decrease(12, Some(80)), 12);
         assert_eq!(key_decrease(99, Some(80)), 36);
         assert_eq!(key_decrease(99, Some(255)), MAX_KEY_DECREASE);
+        let ld = |decrease: i32| {
+            [
+                frame(FrameType::Key, 0, 255),
+                frame(FrameType::Inter, 0, 1),
+                frame(FrameType::Inter, 1, 1),
+                frame(FrameType::Inter, 2, 1),
+            ]
+            .map(|f| qindex_offset(decrease, &f, 0, true, Some(128)))
+        };
+        assert_eq!(ld(0), [-16, -12, 0, 6]);
+        assert_eq!(ld(20), [-23, -20, -6, 6]);
+        assert_eq!(ld(99), [-56, -38, -6, 6]);
     }
 
     #[test]
@@ -1026,6 +1066,7 @@ mod tests {
             dpb_multi_ref: true,
             base_q8: None,
             layered: true,
+            low_delay: false,
             goes_on: false,
             noise: quantization_noise(128, BitDepth::Eight),
         };
