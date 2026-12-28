@@ -1,0 +1,40 @@
+---
+source: crates/splot-cli/tests/help_snapshots.rs
+expression: "help_page(\"decode\", \"-h\")"
+---
+Decode an AV2 stream to Y4M, raw samples or hashes (experimental, AV2 subset)
+
+Usage: splot decode [OPTIONS] <INPUT>
+
+Arguments:
+  <INPUT>  AV2 stream to decode: an IVF file or an Annex B stream
+
+Options:
+  -h, --help     Print help (see more with '--help')
+  -V, --version  Print version
+
+Input and output:
+  -o, --output <FILE>           Output file, or - for standard output
+      --output-format <FORMAT>  What to write [default: y4m] [possible values: y4m, raw, hash, null]
+      --frame-rate <NUM:DEN>    Frame rate in the Y4M header, for example 30000:1001
+      --limit <FRAMES>          Stop after FRAMES output frames
+      --skip-film-grain         Leave out the film grain that the stream asks for
+      --verify                  Compare each output frame with the MD5 hash in the stream
+
+Speed:
+      --threads <N>  Worker threads; auto uses each core [default: auto]
+
+Output: choose one format.
+  -o out.y4m                       Y4M video. This is the default.
+  -o out.yuv --output-format raw   Samples without a header.
+  --output-format hash             One hash for each frame, on standard output.
+  --output-format null             No output, for a speed test or --verify.
+
+Layers: the default is all layers. To write fewer, use --operating-point, or
+one option for each type: temporal, embedded and extended. They work together.
+
+Examples:
+  splot decode in.ivf -o out.y4m
+  splot decode in.ivf -o - | ffplay -
+  splot decode in.obu -o out.y4m --frame-rate 30:1
+  splot decode in.ivf --output-format null --verify

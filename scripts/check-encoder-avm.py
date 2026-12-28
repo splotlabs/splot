@@ -27,7 +27,7 @@ SCREEN = "SceneComposition_1_screen_qp135_130f.ivf"
 # (sample, frames, `splot encode` flags), longest encode first. Presets 0 to 2 are too slow for CI.
 CASES = [
     (SCREEN, 9, "--preset 9"),
-    (SKY, 33, "--preset 6"),
+    (SKY, 33, "--preset 5"),
     (SCREEN, 3, "--preset 6"),
     (HD_10BIT, 5, "--preset 8 --tiles 2x1"),
     (SKY, 2, "--preset 3"),
@@ -35,7 +35,7 @@ CASES = [
     (SKY, 33, "--preset 8 --keyint 12"),
     (SKY, 5, "--preset 4"),
     (VERTICAL, 33, "--preset 8 --tiles 2x2 --tile-groups 2 --fast-decode"),
-    (SKY, 9, "--preset 5"),
+    (SKY, 9, "--preset 6"),
     (SKY, 17, "--preset 7 --tune ssim"),
     (SKY, 33, "--preset 8 --crf 40 --preset-set xpsnr_aq=50"),
     (SKY, 65, "--preset 10"),

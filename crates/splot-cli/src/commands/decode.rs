@@ -35,17 +35,38 @@ mod hash;
 
 static OUTPUT_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// Output artifact selected for `splot decode`.
+/// Headings of `splot decode --help`.
+const FILES: &str = "Input and output";
+const SPEED: &str = "Speed";
+const LAYERS: &str = "Layers (only for streams that have more than one)";
+
+const GUIDE: &str = "\
+Output: choose one format.
+  -o out.y4m                       Y4M video. This is the default.
+  -o out.yuv --output-format raw   Samples without a header.
+  --output-format hash             One hash for each frame, on standard output.
+  --output-format null             No output, for a speed test or --verify.
+
+Layers: the default is all layers. To write fewer, use --operating-point, or
+one option for each type: temporal, embedded and extended. They work together.
+
+Examples:
+  splot decode in.ivf -o out.y4m
+  splot decode in.ivf -o - | ffplay -
+  splot decode in.obu -o out.y4m --frame-rate 30:1
+  splot decode in.ivf --output-format null --verify";
+
+/// What `splot decode` writes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 #[value(rename_all = "kebab-case")]
 enum DecodeOutputFormat {
-    /// Runtime Y4M decoded-video output.
+    /// Video with a header, for players and encoders.
     Y4m,
-    /// Headerless raw decoded sample output.
+    /// Planes without a header; 10-bit samples are little-endian.
     Raw,
-    /// Deterministic decoded-frame hash output.
+    /// One SHA-256 hash for each frame, without film grain.
     Hash,
-    /// Decode all requested frames without producing an output artifact.
+    /// Nothing; the decoder does all other work.
     Null,
 }
 
@@ -57,68 +78,94 @@ impl DecodeOutputFormat {
 
 /// Arguments for `splot decode`.
 #[derive(Args, Debug)]
+#[command(after_help = GUIDE)]
 pub(crate) struct DecodeArgs {
-    /// Emit the unsupported decode diagnostic as JSON.
-    #[arg(long)]
-    json: bool,
-    /// Select the decoded output mode.
-    #[arg(
-        long = "output-format",
-        value_enum,
-        requires_if("y4m", "output"),
-        requires_if("raw", "output")
-    )]
-    output_format: Option<DecodeOutputFormat>,
-    /// Supply one length-framed atlas OBU from this file. Repeat for additional atlases.
-    #[arg(long, value_name = "FILE")]
-    external_atlas: Vec<PathBuf>,
-    /// Input AV2 bitstream.
+    /// AV2 stream to decode: an IVF file or an Annex B stream.
     input: PathBuf,
-    /// Output path for the Y4M or raw artifact; `-` writes to stdout.
-    #[arg(short = 'o', long, required_unless_present = "output_format")]
+    /// Output file, or - for standard output.
+    ///
+    /// y4m and raw need it. hash and null do not take it. The file appears only when the decode succeeds.
+    #[arg(short = 'o', long, value_name = "FILE", required_unless_present = "output_format", help_heading = FILES)]
     output: Option<PathBuf>,
-    /// Override the Y4M frame rate as `NUM:DEN`; required for raw Annex B Y4M output.
-    #[arg(long, value_name = "NUM:DEN", value_parser = parse_y4m_frame_rate)]
+    /// What to write [default: y4m].
+    #[arg(long, value_name = "FORMAT", value_enum, requires_if("y4m", "output"), requires_if("raw", "output"), help_heading = FILES)]
+    output_format: Option<DecodeOutputFormat>,
+    /// Frame rate in the Y4M header, for example 30000:1001.
+    ///
+    /// The default is the rate in the stream, or else the rate of the IVF file. Y4M output from an Annex B stream always needs this option. Only for y4m.
+    #[arg(long, value_name = "NUM:DEN", value_parser = parse_y4m_frame_rate, help_heading = FILES)]
     frame_rate: Option<Y4mFrameRate>,
-    /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
-    #[arg(long, default_value_t = ThreadCount::Auto)]
-    threads: ThreadCount,
-    /// Frame-pipelining depth: `auto` (default) resolves to the worker count, while a positive integer requests an explicit depth. Every depth uses the same admission/task path; the effective capacity is the requested depth capped by the worker count. `0` aliases auto. At low worker counts, each in-flight single-tile inter frame may temporarily retain about one extra decoded-frame-sized buffer plus parsed data for the full frame.
-    #[arg(long, default_value_t = FrameDelay::Auto)]
-    frame_delay: FrameDelay,
-    /// Stop after emitting this many output frames.
-    #[arg(long)]
+    /// Stop after FRAMES output frames.
+    #[arg(long, value_name = "FRAMES", help_heading = FILES)]
     limit: Option<NonZeroU64>,
-    /// Output frames without film grain synthesis. Hash output never has it.
-    #[arg(long)]
+    /// Leave out the film grain that the stream asks for.
+    ///
+    /// The hash output never has film grain.
+    #[arg(long, help_heading = FILES)]
     skip_film_grain: bool,
-    /// Compare each output frame with the MD5 decoded frame hash in its metadata. The first difference is an error; otherwise standard error gets the number of verified frames.
-    #[arg(long)]
+    /// Compare each output frame with the MD5 hash in the stream.
+    ///
+    /// The first difference is an error. If there is none, standard error gets the number of frames that match, and of frames that have no usable hash. splot encode --frame-hash writes the hashes.
+    #[arg(long, help_heading = FILES)]
     verify: bool,
-    /// Temporal enhancement layers to decode and emit: `all` (default) or `0..=3` (layers `0..=LAYER`).
-    #[arg(long, value_name = "LAYER", value_parser = parse_temporal_layer, conflicts_with = "temporal_output_mask")]
-    temporal_layer: Option<TemporalLayerSelection>,
-    /// Bitmask (`1..=15` or `0x1..=0xf`) of temporal layers to emit; transitive dependencies still decode.
-    #[arg(long, value_name = "MASK", value_parser = parse_temporal_output_mask, conflicts_with = "temporal_layer")]
-    temporal_output_mask: Option<TemporalLayerSelection>,
-    /// Embedded layer to decode and emit: `all` (default) or `0..=7`.
-    #[arg(long, value_name = "LAYER", value_parser = parse_embedded_layer, conflicts_with = "embedded_output_mask")]
-    embedded_layer: Option<EmbeddedLayerSelection>,
-    /// Bitmask (`1..=255` or `0x1..=0xff`) of embedded layers to emit; transitive dependencies still decode.
-    #[arg(long, value_name = "MASK", value_parser = parse_embedded_output_mask, conflicts_with = "embedded_layer")]
-    embedded_output_mask: Option<EmbeddedLayerSelection>,
-    /// Extended layer to decode and emit: `all` (default) or `0..=30`.
-    #[arg(long, value_name = "LAYER", value_parser = parse_extended_layer, conflicts_with = "extended_output_mask")]
-    extended_layer: Option<ExtendedLayerSelection>,
-    /// Bitmask (`1..=2147483647` or `0x1..=0x7fffffff`) of extended layers to emit.
-    #[arg(long, value_name = "MASK", value_parser = parse_extended_output_mask, conflicts_with = "extended_layer")]
-    extended_output_mask: Option<ExtendedLayerSelection>,
-    /// Operating point to decode: `global:OPS_ID:OP_INDEX` or `local:XLAYER:OPS_ID:OP_INDEX`.
-    #[arg(long, value_name = "SPEC", value_parser = parse_operating_point, conflicts_with_all = ["temporal_layer", "temporal_output_mask", "embedded_layer", "embedded_output_mask", "extended_layer", "extended_output_mask"])]
-    operating_point: Option<OperatingPointSelection>,
-    /// Live status line on standard error: `auto` shows it on a terminal unless the samples go to standard output, `on` always (one line every 10 seconds in a file or pipe), `off` never.
-    #[arg(long, value_enum, value_name = "WHEN", default_value_t)]
+    /// Print a decode error or the hash output as JSON.
+    ///
+    /// JSON goes to standard output, but with -o - an error goes to standard error. A wrong option or an input file that does not open gives a text error.
+    #[arg(long, help_heading = FILES, hide_short_help = true)]
+    json: bool,
+    /// Live status line on standard error.
+    ///
+    /// auto shows it on a terminal, unless the video goes to standard output. on shows it always, in a file or a pipe as one line every 10 seconds. off hides it.
+    #[arg(long, value_enum, value_name = "WHEN", default_value_t, help_heading = FILES, hide_short_help = true)]
     progress: ProgressMode,
+
+    /// Worker threads; auto uses each core.
+    ///
+    /// The number of threads does not change the output.
+    #[arg(long, value_name = "N", default_value_t = ThreadCount::Auto, help_heading = SPEED)]
+    threads: ThreadCount,
+    /// Frames to decode at the same time; auto uses the number of threads.
+    ///
+    /// The number of threads is also the maximum. A smaller number needs less memory. It does not change the output.
+    #[arg(long, value_name = "N", default_value_t = FrameDelay::Auto, help_heading = SPEED, hide_short_help = true)]
+    frame_delay: FrameDelay,
+
+    /// Highest temporal layer to write, 0 to 3 [default: all].
+    ///
+    /// Each temporal layer adds frames to the lower ones, so layer 0 has the lowest frame rate.
+    #[arg(long, value_name = "LAYER", value_parser = parse_temporal_layer, help_heading = LAYERS, hide_short_help = true)]
+    temporal_layer: Option<TemporalLayerSelection>,
+    /// Temporal layers to write, as a bit mask from 1 to 15 (0xf).
+    ///
+    /// Bit 0 is layer 0, so 5 writes the layers 0 and 2. The decoder also decodes the layers that these need, but does not write them.
+    #[arg(long, value_name = "MASK", value_parser = parse_temporal_output_mask, conflicts_with = "temporal_layer", help_heading = LAYERS, hide_short_help = true)]
+    temporal_output_mask: Option<TemporalLayerSelection>,
+    /// The one embedded layer to write, 0 to 7 [default: all].
+    ///
+    /// Embedded layers are versions of one video with different qualities or sizes. Without this option, the output has the frames of all of them, and y4m gives an error if the sizes differ. The decoder also decodes the layers that this layer needs, but does not write them.
+    #[arg(long, value_name = "LAYER", value_parser = parse_embedded_layer, help_heading = LAYERS, hide_short_help = true)]
+    embedded_layer: Option<EmbeddedLayerSelection>,
+    /// Embedded layers to write, as a bit mask from 1 to 255 (0xff).
+    #[arg(long, value_name = "MASK", value_parser = parse_embedded_output_mask, conflicts_with = "embedded_layer", help_heading = LAYERS, hide_short_help = true)]
+    embedded_output_mask: Option<EmbeddedLayerSelection>,
+    /// The one extended layer to write, 0 to 30 [default: all].
+    ///
+    /// Extended layers are independent videos in one stream, for example from splot mux. y4m and raw can hold only one of them, so choose one for such a stream.
+    #[arg(long, value_name = "LAYER", value_parser = parse_extended_layer, help_heading = LAYERS, hide_short_help = true)]
+    extended_layer: Option<ExtendedLayerSelection>,
+    /// Extended layers to write, as a bit mask from 1 to 0x7fffffff.
+    #[arg(long, value_name = "MASK", value_parser = parse_extended_output_mask, conflicts_with = "extended_layer", help_heading = LAYERS, hide_short_help = true)]
+    extended_output_mask: Option<ExtendedLayerSelection>,
+    /// Operating point to decode: a set of layers that the stream defines.
+    ///
+    /// SPEC is global:OPS_ID:OP_INDEX or local:XLAYER:OPS_ID:OP_INDEX, with XLAYER 0 to 30, OPS_ID 0 to 15 and OP_INDEX 0 to 6. y4m and raw need a point with one extended layer. Not with the other layer options.
+    #[arg(long, value_name = "SPEC", value_parser = parse_operating_point, conflicts_with_all = ["temporal_layer", "temporal_output_mask", "embedded_layer", "embedded_output_mask", "extended_layer", "extended_output_mask"], help_heading = LAYERS, hide_short_help = true)]
+    operating_point: Option<OperatingPointSelection>,
+    /// File with an atlas OBU that the stream does not have; repeat for more files.
+    ///
+    /// The file has one OBU with its Annex B length. An atlas tells how the extended layers go together in one picture; splot compose draws that picture. Here, only the hash output shows the atlas.
+    #[arg(long, value_name = "FILE", help_heading = LAYERS, hide_short_help = true)]
+    external_atlas: Vec<PathBuf>,
 }
 
 fn parse_layer_arg(v: &str, max: u8, name: &str) -> core::result::Result<Option<u8>, String> {
@@ -215,7 +262,7 @@ fn parse_operating_point(v: &str) -> core::result::Result<OperatingPointSelectio
 fn parse_y4m_frame_rate(v: &str) -> core::result::Result<Y4mFrameRate, String> {
     let (n, d) = v
         .split_once(':')
-        .ok_or_else(|| "frame rate must use NUM:DEN syntax".to_owned())?;
+        .ok_or_else(|| "frame rate must be NUM:DEN, for example 30:1".to_owned())?;
     let parse = |s: &str, kind: &str| {
         s.parse()
             .map_err(|_| format!("frame-rate {kind} must be a 32-bit unsigned integer"))
@@ -414,6 +461,14 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     }
     if args.output.is_some() && matches!(fmt, DecodeOutputFormat::Hash | DecodeOutputFormat::Null) {
         anyhow::bail!("-o cannot be used with hash or null");
+    }
+    if let (Ok(input), Some(Ok(output))) = (
+        fs::canonicalize(&args.input),
+        args.output.as_deref().map(fs::canonicalize),
+    ) && input == output
+        && input.is_file()
+    {
+        anyhow::bail!("the input and output are the same file");
     }
     let options = DecodeOptions::default()
         .with_output_frame_limit(args.limit)
@@ -861,7 +916,7 @@ pub(super) fn read_external_atlases(paths: &[PathBuf]) -> Result<ExternalAtlases
                 f.take(DEFAULT_MAX_UNIT_BYTES as u64 + 1)
                     .read_to_end(&mut bytes)
             })
-            .with_context(|| format!("Cannot read external atlas {}.", path.display()))?;
+            .with_context(|| format!("Cannot read external atlas {}", path.display()))?;
         anyhow::ensure!(
             bytes.len() <= DEFAULT_MAX_UNIT_BYTES,
             "External atlas {} exceeds the unit size limit of {DEFAULT_MAX_UNIT_BYTES} bytes.",
@@ -869,7 +924,7 @@ pub(super) fn read_external_atlases(paths: &[PathBuf]) -> Result<ExternalAtlases
         );
         atlases
             .insert(&bytes, ByteOffset::new(0))
-            .with_context(|| format!("Invalid external atlas {}.", path.display()))?;
+            .with_context(|| format!("Invalid external atlas {}", path.display()))?;
     }
     Ok(atlases)
 }

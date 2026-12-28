@@ -99,7 +99,7 @@ fn preflight_y4m_source(
         return Ok(());
     }
     let header = header.ok_or_else(|| {
-        invalid_y4m("Y4M output for raw Annex B requires a caller-provided frame rate")
+        invalid_y4m("Y4M output for raw Annex B requires a caller-provided frame rate; give one with --frame-rate")
     })?;
     Y4mFrameRate::new(header.timebase_denominator, header.timebase_numerator)
         .map_err(map_y4m_writer_error)?;

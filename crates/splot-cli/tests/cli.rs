@@ -505,14 +505,33 @@ fn encode_rejects_conflicting_rate_control_flags() {
         ("--lossless --crf 20", "cannot be used with"),
         ("--lossless --bitrate 100", "cannot be used with"),
         ("--lossless --qp 10", "cannot be used with"),
+        ("--lossless --tune vq", "cannot be used with"),
         ("--lossless --film-grain", "cannot be used with"),
         ("--qp 0", "0 is not in 1..=303"),
         ("--no-scene-cut --min-keyint 8", "cannot be used with"),
         ("--crf 20 --bitrate 100", "cannot be used with"),
-        ("--rc cbr", "--bitrate <BITRATE>"),
-        ("--two-pass", "--bitrate <BITRATE>"),
+        ("--crf 30 --rc cbr", "cannot be used with"),
+        ("--qp 80 --rc cbr", "cannot be used with"),
+        ("--lossless --rc cbr", "cannot be used with"),
+        ("--max-bitrate 100 --rc cbr", "cannot be used with"),
+        ("--crf 30 --two-pass", "cannot be used with"),
+        ("--qp 80 --two-pass", "cannot be used with"),
+        ("--lossless --two-pass", "cannot be used with"),
+        ("--max-bitrate 100 --two-pass", "cannot be used with"),
+        ("--rc cbr", "--bitrate <KBPS>"),
+        ("--two-pass", "--bitrate <KBPS>"),
+        (
+            "--bitrate 100 --cbr-padding",
+            "--cbr-padding needs --rc cbr",
+        ),
+        ("--bru", "--low-delay"),
+        (
+            "--preset-set foo=1",
+            "`splot encode presets` lists the fields",
+        ),
+        ("--stats", "cannot both write to standard output"),
         ("--bitrate 100 --rc cbr --two-pass", "--two-pass needs VBR"),
-        ("--buffer 500", "--rc <RC>"),
+        ("--buffer 500", "--rc <MODE>"),
         (
             "--bitrate 100 --rc vbr --buffer 2000",
             "--buffer and --initial-buffer need --rc cbr or --max-bitrate",
@@ -521,24 +540,71 @@ fn encode_rejects_conflicting_rate_control_flags() {
             "--bitrate 100 --rc cbr --buffer 500 --initial-buffer 600",
             "initial buffer 600 ms is above the buffer of 500 ms",
         ),
-        ("--crf 64", "crf 64 is outside 1..=63"),
+        ("--crf 64", "64 is not in 1..=63"),
         ("--bitrate 100 --max-bitrate 100", "cannot be used with"),
         ("--qp 80 --max-bitrate 100", "cannot be used with"),
         (
             "--crf 30 --max-bitrate abc",
             "invalid value 'abc' for '--max-bitrate <KBPS>'",
         ),
-        (
-            "--crf 30 --max-bitrate 0",
-            "bitrate_kbps 0 is outside 1..=1000000",
-        ),
+        ("--crf 30 --max-bitrate 0", "0 is not in 1..=1000000"),
         (
             "--crf 30 --max-bitrate 100 --initial-buffer 2000",
             "initial buffer 2000 ms is above the buffer of 1000 ms",
         ),
-        ("--crf 30 --buffer 500", "--rc <RC>|--max-bitrate <KBPS>"),
+        ("--crf 30 --buffer 500", "--rc <MODE>|--max-bitrate <KBPS>"),
     ] {
         chk_rc(flags, expected);
+    }
+}
+
+#[test]
+fn encode_presets_does_not_hide_the_errors_of_encode() {
+    for (args, expected) in [
+        (&["in.y4m", "out.ivf"][..], "unexpected argument 'out.ivf'"),
+        (&["in.y4m"], "--output <FILE>"),
+        (&["in.y4m", "-o", "x", "presets"], "takes no encode options"),
+        (&["in.y4m", "presets"], "output"),
+    ] {
+        let out = splot(&[&["encode"], args].concat());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {error}");
+        assert!(error.contains(expected), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn encode_presets_lists_values_that_preset_set_accepts() {
+    use splot_encode::preset::{CoeffLevel, PRESETS, PresetContext, PresetParams, ResolutionClass};
+    for (index, preset) in PRESETS.iter().enumerate() {
+        let out = splot(&["encode", "presets", &index.to_string()]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut listed = *preset;
+        let (mut names, mut marked) = (Vec::new(), Vec::new());
+        for line in text.lines().filter(|line| line.contains("..")) {
+            marked.push(line.as_bytes()[28] == b'*');
+            let line = line.replace('*', " ");
+            let mut words = line.split_whitespace();
+            let (name, value) = (words.next().unwrap(), words.next().unwrap());
+            listed.set(name, value).unwrap();
+            names.push(name.to_owned());
+        }
+        assert_eq!(names, PresetParams::FIELDS);
+        for (field, marked) in PresetParams::FIELD_DESCRIPTORS.iter().zip(marked) {
+            let mut varies = false;
+            for context in PresetContext::ALL {
+                let shown = field.value(&listed, context) == field.value(preset, context);
+                let listed_here =
+                    context.resolution == ResolutionClass::Hd && context.coeff == CoeffLevel::High;
+                assert!(
+                    shown || !listed_here,
+                    "preset {index} {} {context:?}",
+                    field.name
+                );
+                varies |= !shown;
+            }
+            assert_eq!(marked, varies, "preset {index} {}", field.name);
+        }
     }
 }
 

@@ -61,7 +61,7 @@ pub enum Error {
 
     /// The cropping window does not fit the coded frame
     /// ([`CroppingWindow::fits`]).
-    #[error("cropping window {window:?} does not fit the {width}x{height} coded frame")]
+    #[error("crop {},{},{},{} does not fit the {width}x{height} coded frame or its chroma grid", window.left, window.right, window.top, window.bottom)]
     InvalidCrop {
         /// Requested window.
         window: CroppingWindow,
