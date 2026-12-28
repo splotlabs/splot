@@ -3,7 +3,7 @@
 
 //! Per-superblock leaf mode cache and stage gating for [`super::TrialCoder`].
 
-use crate::encoder_syntax::{LeafBlock, MotionVector};
+use crate::encoder_syntax::{Block, LeafBlock, MotionVector};
 use crate::fast_hash::FastMap;
 use crate::preset::{Levels, PresetContext, PresetParams};
 use crate::tile_writer::LeafChoice;
@@ -41,12 +41,10 @@ type MvCacheKey = (
     Option<MotionVector>,
 );
 
-type ModeCacheEntries = FastMap<(usize, usize, usize), Vec<(LeafBlock, CachedLeafModes)>>;
-
 /// Per-superblock mode decision cache for leaf modes and `NEWMV` searches.
 #[derive(Default)]
 pub(crate) struct MdModeCache {
-    entries: ModeCacheEntries,
+    entries: FastMap<Block, CachedLeafModes>,
     mvs: FastMap<MvCacheKey, MotionVector>,
 }
 
@@ -94,12 +92,8 @@ impl MdModeCache {
     }
 
     pub(crate) fn get(&self, leaf: &LeafBlock) -> Option<&[Option<LeafChoice>]> {
-        let key = (leaf.row4(), leaf.col4(), leaf.block_size());
-        self.entries.get(&key).and_then(|seen| {
-            seen.iter()
-                .find(|(block, _)| block.same_block(leaf))
-                .map(|(_, cached)| cached.as_slice())
-        })
+        let cached = self.entries.get(&leaf.block());
+        cached.map(CachedLeafModes::as_slice)
     }
 
     pub(crate) fn record(
@@ -108,7 +102,6 @@ impl MdModeCache {
         candidates: &[LeafChoice],
         winner: LeafChoice,
     ) {
-        let key = (leaf.row4(), leaf.col4(), leaf.block_size());
         let mut cached = CachedLeafModes::default();
         cached.push(winner);
         if winner.inter.is_some() {
@@ -126,11 +119,7 @@ impl MdModeCache {
         } else if let Some(&alt) = candidates.iter().find(|&&c| c != winner) {
             cached.push(alt);
         }
-        let seen = self.entries.entry(key).or_default();
-        match seen.iter_mut().find(|(block, _)| block.same_block(leaf)) {
-            Some(entry) => entry.1 = cached,
-            None => seen.push((*leaf, cached)),
-        }
+        self.entries.insert(leaf.block(), cached);
     }
 }
 

@@ -20,7 +20,7 @@ use super::shape_search::{Need, lock};
 use super::shape_tasks::Task;
 use super::{Result, TrialCoder, TrialScratch};
 use crate::encoder_syntax::{IntraTileSyntax, LeafBlock, Saved, SearchState, SyntaxSnapshot};
-use crate::fast_md::FastMdInputs;
+use crate::fast_md::{FastMdInputs, guide_coder};
 use crate::intra_frame::SourceResidualCoder;
 use crate::preset::PresetParams;
 use crate::tile_writer::LeafChoice;
@@ -29,8 +29,26 @@ use crate::tile_writer::LeafChoice;
 pub(super) struct TrialWorker<'a> {
     pub(super) syntax: IntraTileSyntax,
     pub(super) coder: SourceResidualCoder<'a>,
+    /// The coder for the first search of a superblock, made when first needed.
+    guide: Option<SourceResidualCoder<'a>>,
     /// Which [`TrialWorkers::sources`] the facade has.
     sources: Vec<bool>,
+}
+
+impl<'a> TrialWorker<'a> {
+    /// The facade with the coder for searches of the preset `guide`, or for the others.
+    pub(super) fn parts(
+        &mut self,
+        guide: Option<&'a PresetParams>,
+    ) -> (&mut IntraTileSyntax, &mut SourceResidualCoder<'a>) {
+        let coder = match guide {
+            Some(guide) => self
+                .guide
+                .get_or_insert_with(|| guide_coder(&self.coder, guide, self.coder.lambda)),
+            None => &mut self.coder,
+        };
+        (&mut self.syntax, coder)
+    }
 }
 
 /// Makes the facade and the coder of a [`TrialWorker`] before the first leaf of the tile.
@@ -162,6 +180,7 @@ impl<'a> TrialWorkers<'a> {
         Ok(Box::new(TrialWorker {
             syntax,
             coder,
+            guide: None,
             sources,
         }))
     }

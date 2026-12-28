@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use super::shape_search::lock;
 use super::{Result, ShapeParts, SharesShapes, TrialCoder};
-use crate::encoder_syntax::{EncoderSyntaxError, LeafBlock, PartitionNode, StateId};
+use crate::encoder_syntax::{Block, EncoderSyntaxError, LeafBlock, PartitionNode, StateId};
 use crate::fast_hash::FastMap;
 use crate::placed::Placed;
 use crate::rd::RdCost;
@@ -20,40 +20,8 @@ use crate::rd::partition::PartitionSearch;
 use crate::tile_writer::{LeafChoice, TileWriterError};
 use crate::tx_choice::{TypeLog, TypeMemo};
 
-/// The position and the size of a leaf.
-type BlockKey = (usize, usize, usize);
-
-fn block_key(leaf: &LeafBlock) -> BlockKey {
-    (leaf.row4(), leaf.col4(), leaf.block_size())
-}
-
 /// The choice of each leaf searched so far.
-#[derive(Default)]
-pub(crate) struct SearchedLeaves(FastMap<BlockKey, Vec<(LeafBlock, LeafChoice)>>);
-
-impl SearchedLeaves {
-    pub(super) fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    pub(super) fn iter(&self) -> impl Iterator<Item = &(LeafBlock, LeafChoice)> {
-        self.0.values().flatten()
-    }
-
-    pub(super) fn get(&self, leaf: &LeafBlock) -> Option<LeafChoice> {
-        let seen = self.0.get(&block_key(leaf))?.iter();
-        let mut known = seen.filter(|(block, _)| block.same_block(leaf));
-        known.next().map(|&(_, choice)| choice)
-    }
-
-    pub(super) fn insert(&mut self, leaf: LeafBlock, choice: LeafChoice) {
-        let seen = self.0.entry(block_key(&leaf)).or_default();
-        match seen.iter_mut().find(|(block, _)| block.same_block(&leaf)) {
-            Some(entry) => entry.1 = choice,
-            None => seen.push((leaf, choice)),
-        }
-    }
-}
+pub(crate) type SearchedLeaves = FastMap<Block, LeafChoice>;
 
 /// The known `choice` of a block when the level `reuse` of `preset.leaf_reuse` codes it again.
 pub(super) fn usable(choice: LeafChoice, reuse: u8) -> Option<LeafChoice> {
@@ -64,7 +32,7 @@ pub(super) fn usable(choice: LeafChoice, reuse: u8) -> Option<LeafChoice> {
 #[derive(Default)]
 pub(super) struct SharedLeaves {
     /// The choices by block, each with the place of its search.
-    searched: Mutex<Placed<BlockKey, (LeafBlock, LeafChoice)>>,
+    searched: Mutex<Placed<Block, LeafChoice>>,
     /// The leaves that tasks coded, by the version of the state before them.
     coded: Mutex<FastMap<u64, Vec<Arc<CodedLeaf>>>>,
 }
@@ -96,12 +64,9 @@ impl SharedLeaves {
         lock(&self.searched).drop_places(range);
     }
 
-    /// The choice of the last search of `leaf` before `place`.
-    pub(super) fn choice(&self, leaf: &LeafBlock, place: u128) -> Option<LeafChoice> {
-        let leaves = lock(&self.searched);
-        let same = |(block, _): &(LeafBlock, _)| block.same_block(leaf);
-        let last = leaves.last_before(place, block_key(leaf), same);
-        last.map(|&(_, choice)| choice)
+    /// The choice of the last search of `block` before `place`.
+    pub(super) fn choice(&self, block: Block, place: u128) -> Option<LeafChoice> {
+        lock(&self.searched).last_before(place, block).copied()
     }
 
     /// Whether a task searched `node` from the state `start`.
@@ -128,7 +93,7 @@ impl TrialCoder<'_, '_> {
         let search = |this: &mut Self| this.known_or_searched(node, &leaf, known);
         let (found, searched) = self.code_named(node, LeafInput::Search(known), search)?;
         if searched && reuse > 0 {
-            self.parts().keep_leaf(leaf, found.1);
+            self.parts().keep_leaf(&leaf, found.1);
         }
         Ok(found)
     }
@@ -218,23 +183,24 @@ impl ShapeParts<'_, '_> {
         if reuse == 0 {
             return None;
         }
-        let known = self.leaves.get(leaf).map(|choice| usable(choice, reuse));
+        let block = leaf.block();
+        let known = self.leaves.get(&block);
+        let known = known.map(|&choice| usable(choice, reuse));
         let task = self.search.as_mut().filter(|own| own.above.is_some());
         let Some(own) = task.filter(|_| known.is_none()) else {
             return known.flatten();
         };
-        let known = own.shared.leaves.choice(leaf, own.at.order);
+        let known = own.shared.leaves.choice(block, own.at.order);
         let known = known.and_then(|choice| usable(choice, reuse));
-        own.reads.leaves.push((*leaf, own.at.order, known));
+        own.reads.leaves.push((block, own.at.order, known));
         known
     }
 
     /// Keeps the searched `choice` of `leaf` for [`Self::known_leaf`].
-    pub(crate) fn keep_leaf(&mut self, leaf: LeafBlock, choice: LeafChoice) {
+    pub(crate) fn keep_leaf(&mut self, leaf: &LeafBlock, choice: LeafChoice) {
         if let Some(own) = self.search {
-            let mut leaves = lock(&own.shared.leaves.searched);
-            leaves.insert(own.at.order, block_key(&leaf), (leaf, choice));
+            lock(&own.shared.leaves.searched).insert(own.at.order, leaf.block(), choice);
         }
-        self.leaves.insert(leaf, choice);
+        self.leaves.insert(leaf.block(), choice);
     }
 }

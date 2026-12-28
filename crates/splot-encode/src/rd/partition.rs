@@ -4,6 +4,7 @@
 //! Recursive rate-distortion partition search, independent of leaf coding.
 
 use core::future::poll_fn;
+use core::hash::Hash;
 use core::task::{Context, Poll, Waker};
 
 use std::sync::Arc;
@@ -31,7 +32,7 @@ pub(crate) type SearchedLeaf<S> = (RdCost, LeafChoice, Option<S>);
 /// through [`Self::save`] and [`Self::restore`].
 pub(crate) trait PartitionSearch {
     /// One `decode_partition` call.
-    type Node: Copy + PartialEq;
+    type Node: Copy + Eq + Hash;
     /// A saved coder state.
     type Saved;
     /// The coder's error.
@@ -56,8 +57,6 @@ pub(crate) trait PartitionSearch {
         node: Self::Node,
         partition: Partition,
     ) -> Result<Vec<Self::Node>, Self::Error>;
-    /// A key of `node`'s block; equal nodes have equal keys.
-    fn key(&self, node: Self::Node) -> u64;
     /// Luma `(log2 width, log2 height)` of `node`.
     fn block_log2(&self, node: Self::Node) -> Result<(u32, u32), Self::Error>;
     /// The luma `(left, top)` sample of `node`.
@@ -569,9 +568,9 @@ pub(crate) enum Seen {
     Bound(Bound, Option<LeafChoice>),
 }
 
-/// What each searched node found, by node key and extended-shape mode. A chroma
+/// What the last visit of each node found, by node and extended-shape mode. A chroma
 /// tree has its own: its luma tree limits it, so no other visit reuses it.
-pub(crate) type Memo<N> = FastMap<(u64, bool), Vec<(N, Arc<Seen>)>>;
+pub(crate) type Memo<N> = FastMap<(N, bool), Arc<Seen>>;
 
 /// Reusable memo table for [`search_guided_with_memo`].
 pub(crate) struct PartitionMemo<N>(Memo<N>);
@@ -594,30 +593,6 @@ type Merge = [Option<LeafChoice>; 2];
 /// The tree of a search and its cost; `None` when no tree costs less than
 /// the search's budget.
 pub(crate) type Found = Option<(PartitionTree, RdCost)>;
-
-/// Records `seen` for `node`, replacing what an earlier visit recorded.
-pub(crate) fn remember<N: PartialEq>(
-    memo: &mut Memo<N>,
-    key: (u64, bool),
-    node: N,
-    seen: Arc<Seen>,
-) {
-    let entries = memo.entry(key).or_default();
-    match entries.iter_mut().find(|(at, _)| *at == node) {
-        Some(entry) => entry.1 = seen,
-        None => entries.push((node, seen)),
-    }
-}
-
-/// What the last visit of `node` found.
-pub(crate) fn recall<N: Copy + PartialEq>(
-    memo: &Memo<N>,
-    key: (u64, bool),
-    node: N,
-) -> Option<&Arc<Seen>> {
-    let seen = memo.get(&key)?.iter().find(|(at, _)| *at == node);
-    seen.map(|(_, seen)| seen)
-}
 
 /// The first child of an `INTRA_REGION` among the children of its shape, and the chroma tree of a
 /// node with two trees.
@@ -654,9 +629,8 @@ async fn search<S: ShapeHooks>(
         )));
     }
     poll_fn(|_| coder.pause()).await?;
-    let key = (coder.key(node), extended);
     let mut leaf = None;
-    let seen = match recall(memo, key, node) {
+    let seen = match memo.get(&(node, extended)) {
         Some(seen) => Some(Arc::clone(seen)),
         None => poll_fn(|_| coder.earlier(node, extended)).await?,
     };
@@ -739,7 +713,7 @@ async fn search<S: ShapeHooks>(
         if remember_tree {
             let seen = Arc::new(Seen::Tree(tree.clone()));
             coder.share(node, extended, &seen);
-            remember(memo, key, node, seen);
+            memo.insert((node, extended), seen);
         }
         return Ok(Some((tree, luma_cost + chroma_cost)));
     }
@@ -971,7 +945,7 @@ async fn search<S: ShapeHooks>(
         if let Some(bound) = poll_fn(|_| coder.bound(budget)).await? {
             let seen = Arc::new(Seen::Bound(bound, leaf));
             coder.share(node, extended, &seen);
-            remember(memo, key, node, seen);
+            memo.insert((node, extended), seen);
             return Ok(None);
         }
         return Ok(Some((
@@ -988,7 +962,7 @@ async fn search<S: ShapeHooks>(
     if remember_tree {
         let seen = Arc::new(Seen::Tree(tree.clone()));
         coder.share(node, extended, &seen);
-        remember(memo, key, node, seen);
+        memo.insert((node, extended), seen);
     }
     Ok(Some((tree, cost)))
 }
