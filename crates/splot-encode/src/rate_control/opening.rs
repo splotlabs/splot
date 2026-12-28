@@ -13,13 +13,22 @@ pub(super) enum Opening {
     Charge,
     Step(u16),
     Guard(u16),
+    Motion(u16),
+}
+
+fn equivalent(probe: u64, trial: u64, elastic: bool) -> u64 {
+    if elastic && trial < probe {
+        (trial * probe).isqrt()
+    } else {
+        trial
+    }
 }
 
 impl Opening {
     pub(super) fn from_source(config: &Config, frame_bits: u64) -> Result<Self> {
         let probe = super::probe::size(config)?;
         let qp = super::probe::qp(config)?;
-        let q = || {
+        let q = |elastic: bool| {
             let depth = config.bit_depth;
             let source = (config.width, config.height);
             let final_size = config.resized_dimensions().unwrap_or(source);
@@ -38,7 +47,8 @@ impl Opening {
                 .saturating_mul(config.first_pass.len() as u128)
                 .saturating_mul(area(probe));
             first_fitting_qindex(1, max_qindex(depth), |b| {
-                funds.saturating_mul(u128::from(step(b, depth))) >= demand
+                let effective = equivalent(step(qp, depth), step(b, depth), elastic);
+                funds.saturating_mul(u128::from(effective)) >= demand
             })
         };
         Ok(match std::env::var("SPLOT_RND_OPEN").as_deref() {
@@ -46,8 +56,11 @@ impl Opening {
             Ok("single") => Self::Shared,
             Ok("credit") => Self::Credit,
             Ok("charge") => Self::Charge,
-            Ok("step") => Self::Step(q()),
-            Ok("guard") => Self::Guard(q()),
+            Ok("step") => Self::Step(q(false)),
+            Ok("guard") => Self::Guard(q(false)),
+            Ok("elastic") => Self::Guard(q(true)),
+            Ok("motion") => Self::Motion(q(false)),
+            Ok("joint") => Self::Motion(q(true)),
             _ => {
                 return Err(Error::Unsupported {
                     what: "unknown opening experiment",
@@ -56,10 +69,11 @@ impl Opening {
         })
     }
 
-    pub(super) fn lower_bound(self, change: bool) -> u16 {
+    pub(super) fn lower_bound(self, change: bool, observed: bool, counted: bool) -> u16 {
         match self {
-            Self::Step(q) if change => q,
-            Self::Guard(q) => q,
+            Self::Step(q) if change && !counted => q,
+            Self::Guard(q) if !counted => q,
+            Self::Motion(q) if change && !observed => q,
             _ => 1,
         }
     }
@@ -68,6 +82,50 @@ impl Opening {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn movement_follows_committed_detail_only() {
+        for change in [false, true] {
+            for counted in [false, true] {
+                for observed in [false, true] {
+                    let floor = |o: Opening| o.lower_bound(change, observed, counted);
+                    assert_eq!(floor(Opening::Legacy), 1);
+                    assert_eq!(floor(Opening::Guard(123)), if counted { 1 } else { 123 });
+                    assert_eq!(
+                        floor(Opening::Step(123)),
+                        if change && !counted { 123 } else { 1 }
+                    );
+                    assert_eq!(
+                        floor(Opening::Motion(123)),
+                        if change && !observed { 123 } else { 1 }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn elastic_estimate_is_monotone_and_joins_at_the_probe() {
+        for d in [crate::BitDepth::Eight, crate::BitDepth::Ten] {
+            for qp in 1..=max_qindex(d) {
+                let mut last = 0;
+                let p = step(qp, d);
+                for q in 1..=max_qindex(d) {
+                    let trial = step(q, d);
+                    let value = equivalent(p, trial, true);
+                    assert!(value >= last && value >= trial && value <= p.max(trial));
+                    assert_eq!(equivalent(p, trial, false), trial);
+                    if trial < p {
+                        assert!(value * value <= trial * p);
+                        assert!((value + 1).pow(2) > trial * p);
+                    } else {
+                        assert_eq!(value, trial);
+                    }
+                    last = value;
+                }
+            }
+        }
+    }
+
     #[test]
     fn step_equivalence_and_endpoints() {
         for d in [crate::BitDepth::Eight, crate::BitDepth::Ten] {

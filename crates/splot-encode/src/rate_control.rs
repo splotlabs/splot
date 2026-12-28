@@ -385,6 +385,7 @@ pub struct Vbr {
     screen_key_weight: u128,
     screen_inter_weight: u128,
     screen_inter_count: u64,
+    moving_inter: bool,
     /// The most bits that the last plan of a screen window allows a key frame.
     screen_key_limit: u64,
 }
@@ -431,6 +432,7 @@ impl Vbr {
             screen_key_limit: 0,
             screen_inter_weight: 0,
             screen_inter_count: 0,
+            moving_inter: false,
         }
     }
 
@@ -540,6 +542,11 @@ impl Vbr {
         let flat = is_flat(&frame);
         let mut learn_model = true;
         if frame.is_screen {
+            if frame.frame_type == FrameType::Key {
+                self.moving_inter = false;
+            } else if !flat {
+                self.moving_inter = true;
+            }
             let is_refine =
                 frame.frame_type != FrameType::Key && flat && stats.qp < self.screen_ref_qp;
             self.screen_ref_qp = if frame.frame_type == FrameType::Key || !flat {
@@ -724,17 +731,23 @@ impl Vbr {
         let single_pass = self.single_pass_vbr();
         let key_h = SCREEN_KEY_HORIZON_FRAMES as u64;
         let short_h = (OPENING_FRAMES.max(frames) as u64).min(key_h);
-        let changes =
-            |f: &FramePlanInfo| f.frame_type == FrameType::Inter && f.complexity > f.min_complexity;
+        let changes = |f: &FramePlanInfo| {
+            f.frame_type == FrameType::Inter
+                && if matches!(self.opening, Opening::Motion(_)) {
+                    !is_flat(f)
+                } else {
+                    f.complexity > f.min_complexity
+                }
+        };
         let changing = window.iter().any(changes);
         let opening = single_pass && is_first && changing;
         let price_key = changing && self.opening == Opening::Charge;
-        let guard = matches!(self.opening, Opening::Guard(_));
-        let initial = if self.screen_inter_count == 0 || is_first {
-            self.opening.lower_bound(changing)
-        } else {
-            1
-        };
+        let guard = matches!(self.opening, Opening::Guard(_) | Opening::Motion(_));
+        let initial = self.opening.lower_bound(
+            changing,
+            self.moving_inter && first.frame_type != FrameType::Key && !is_first,
+            self.screen_inter_count != 0 && !is_first,
+        );
         let room = if guard && first.frame_type == FrameType::Key {
             self.ledger
                 .as_ref()
