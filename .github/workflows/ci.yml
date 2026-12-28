@@ -123,7 +123,7 @@ jobs:
       - *unoptimized-decoder
       - run: cargo test -p splot-decode --locked
 
-  # Only this job compiles and tests the NEON kernels. The other jobs use x86-64.
+  # Only this job tests the NEON kernels.
   test-arm:
     runs-on: ubuntu-24.04-arm
     steps:
@@ -134,6 +134,16 @@ jobs:
       - *unoptimized-kernels
       - run: cargo test -p splot-recon -p splot-decode --locked
       - run: cargo test -p splot-encode --lib --locked kernels
+
+  # The other clippy jobs use x86-64, so they miss code that is unused or wrong on arm64.
+  clippy-arm:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - *checkout
+      - uses: $/.github/actions/setup-rust
+        with:
+          components: clippy
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   block-evidence:
     runs-on: ubuntu-latest
