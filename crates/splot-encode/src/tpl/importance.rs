@@ -160,7 +160,7 @@ pub(crate) fn superblock_quant(
     grid: (usize, usize, usize),
     preset: &PresetParams,
 ) -> Vec<(i16, i16)> {
-    let use_ssim_aq = preset.ssim_aq > 0 && preset.xpsnr_aq == 0 && preset.segmentation == 0;
+    let use_ssim_aq = preset.ssim_aq > 0 && preset.segmentation == 0;
     if importance.is_none() && !use_ssim_aq {
         return Vec::new();
     }

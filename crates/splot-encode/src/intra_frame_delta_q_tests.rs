@@ -388,9 +388,13 @@ fn xpsnr_aq_does_not_change_lossless_frames() {
         .push(("xpsnr_aq".into(), "0".into()));
     let stream = |config: &Config| {
         let mut encoder = Encoder::new(config.clone()).unwrap();
-        encoder.send_frame(half_quiet_frame(config, 0)).unwrap();
+        for index in 0..3 {
+            encoder.send_frame(half_quiet_frame(config, index)).unwrap();
+        }
         encoder.flush().unwrap();
-        encoder.receive_packet().unwrap().unwrap().data
+        std::iter::from_fn(|| encoder.receive_packet().unwrap())
+            .map(|packet| packet.data)
+            .collect::<Vec<_>>()
     };
     let off = stream(&config);
     config.preset_overrides.last_mut().unwrap().1 = "100".into();

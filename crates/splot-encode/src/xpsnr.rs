@@ -29,8 +29,8 @@ const MAX_FINE_SAMPLES: usize = 2048 * 1152;
 /// The largest frames in which a weight has the limit of its neighbours.
 const MAX_LIMITED_SAMPLES: usize = 640 * 480;
 
-/// The largest lambda move in Q8 octaves of a superblock to coarser steps: VMAF
-/// loses with more on busy texture.
+/// The largest lambda move in Q8 octaves of a superblock to coarser steps, before
+/// `delta_q_res` rounds it: VMAF loses with more on busy texture.
 const MAX_COARSER_LOG2: i32 = 64;
 
 /// The luma activity of a source frame. It depends on the frame and the ones
@@ -190,7 +190,7 @@ impl Activity {
 
     /// Whether the blocks have weights for the decisions of the encoder.
     pub(crate) fn has_weights(&self) -> bool {
-        !self.sensitivity().is_empty()
+        self.sensitivity().iter().any(|&weight| weight > 0)
     }
 
     /// `log2` in Q8 of the mean weight of the samples in the `(x, y, width,
