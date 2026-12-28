@@ -428,17 +428,18 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
                     assert!(warps.len() <= keep);
                     assert!(warps.windows(2).all(|pair| pair[0].0 <= pair[1].0));
                     found += warps.len();
-                    for &(cost, warp) in &warps {
+                    for &(cost, satd, warp) in &warps {
                         let mut sink = crate::rd::coeff_rate::RateSink::adapting();
                         syntax.price_inter_modes(&leaf, warp, &mut sink)?;
                         syntax.price_interp_filter(&leaf, warp, &mut sink)?;
-                        let mut coded = motion.bits_cost(sink.bits);
+                        let mut coded = 0;
                         for tx in syntax.luma_prediction(&leaf, warp)? {
                             coded += syntax.samples.block_satd(&tx)?;
                         }
-                        assert_eq!(cost, coded, "{warp:?}");
+                        assert_eq!(satd, coded, "{warp:?}");
+                        assert_eq!(cost, coded + motion.bits_cost(sink.bits), "{warp:?}");
                     }
-                    if let Some(&(cost, _)) = warps.first() {
+                    if let Some(&(cost, ..)) = warps.first() {
                         let mut under = |bar| {
                             let found = (0, MotionVector::default(), bar);
                             crate::warp::search(syntax, &motion, &leaf, found, level)

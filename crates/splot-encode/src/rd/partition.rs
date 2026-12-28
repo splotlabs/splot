@@ -3,15 +3,19 @@
 
 //! Recursive rate-distortion partition search, independent of leaf coding.
 
-use std::collections::HashMap;
+use core::future::poll_fn;
+use core::hash::Hash;
+use core::task::{Context, Poll, Waker};
 
 use std::sync::Arc;
 
 use super::{Bits, Lambda, RdCost};
 use crate::encoder_syntax::Samples;
+use crate::fast_hash::FastMap;
 use crate::fast_md::FastSplitMask;
 use crate::hme::FrameMotion;
 use crate::intrabc::BvSearch;
+use crate::mode_decision::{Bound, Fork};
 use crate::preset::{PresetContext, PresetParams};
 use crate::tile_writer::{LeafChoice, Partition, PartitionTree, TileWriterError};
 use crate::trace::{PartitionOutcome, PartitionPruning};
@@ -28,7 +32,7 @@ pub(crate) type SearchedLeaf<S> = (RdCost, LeafChoice, Option<S>);
 /// through [`Self::save`] and [`Self::restore`].
 pub(crate) trait PartitionSearch {
     /// One `decode_partition` call.
-    type Node: Copy + PartialEq;
+    type Node: Copy + Eq + Hash;
     /// A saved coder state.
     type Saved;
     /// The coder's error.
@@ -53,8 +57,6 @@ pub(crate) trait PartitionSearch {
         node: Self::Node,
         partition: Partition,
     ) -> Result<Vec<Self::Node>, Self::Error>;
-    /// A key of `node`'s block; equal nodes have equal keys.
-    fn key(&self, node: Self::Node) -> u64;
     /// Luma `(log2 width, log2 height)` of `node`.
     fn block_log2(&self, node: Self::Node) -> Result<(u32, u32), Self::Error>;
     /// The luma `(left, top)` sample of `node`.
@@ -157,6 +159,92 @@ pub(crate) trait PartitionSearch {
     }
 }
 
+/// How a search shares its shapes with other threads; without these methods it runs alone.
+pub(crate) trait ShapeHooks: PartitionSearch {
+    /// Lets other threads search the shapes `candidates` of `node` after the first. All start from
+    /// the live save `start`; `limits` are the extended mode and the budget of the node.
+    fn fork(
+        &mut self,
+        _node: Self::Node,
+        _candidates: &Candidates<Self::Node>,
+        _start: &Self::Saved,
+        _limits: (bool, Option<u128>),
+    ) -> Result<Option<Arc<Fork>>, Self::Error> {
+        Ok(None)
+    }
+    /// What another thread found for a shape of a fork under `bound`, with its nodes in `memo`
+    /// and its end state; `None` when the caller has to search it. Leaves the coder in the state
+    /// `start`.
+    fn join(
+        &mut self,
+        _shape: AtShape<'_>,
+        _start: &Self::Saved,
+        _bound: Option<u128>,
+        _memo: &mut Memo<Self::Node>,
+    ) -> Poll<Result<Joined<Self::Saved>, Self::Error>> {
+        Poll::Ready(Ok(None))
+    }
+    /// Notes that a shape of a fork costs `cost`, or has no tree under its bound.
+    fn end_shape(&mut self, _shape: AtShape<'_>, _cost: Option<u128>) {}
+    /// Stops the threads that still search shapes of a fork.
+    fn close(&mut self, _fork: &Fork) {}
+    /// Whether other threads take part in the search.
+    fn shared(&mut self) -> bool {
+        false
+    }
+    /// Enters the child `child` of a shape that costs `spent` without it and the children after it.
+    fn enter(&mut self, _shape: usize, _child: usize, _spent: u128) {}
+    /// Goes back to the node above.
+    fn leave(&mut self) {}
+    /// Suspends the search once when another one needs this thread.
+    fn pause(&mut self) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+    /// What another thread found at the last visit of `node`, when that visit ends.
+    fn earlier(
+        &mut self,
+        _node: Self::Node,
+        _extended: bool,
+    ) -> Poll<Result<Option<Arc<Seen>>, Self::Error>> {
+        Poll::Ready(Ok(None))
+    }
+    /// Gives the other threads what this visit of `node` found.
+    fn share(&mut self, _node: Self::Node, _extended: bool, _seen: &Arc<Seen>) {}
+    /// Whether a cost of `spent` in the node is under the costs that other threads found so far.
+    fn affords(&mut self, _spent: u128) -> bool {
+        true
+    }
+    /// The budget of a node under which this search found no tree, from its own part `budget`,
+    /// when the other threads tell whether the node has one.
+    fn bound(&mut self, budget: Option<u128>) -> Poll<Result<Option<Bound>, Self::Error>> {
+        Poll::Ready(Ok(budget.map(Bound::new)))
+    }
+    /// Whether the budget of a node, with the own part `budget`, is over `bound`, when the other
+    /// threads tell.
+    fn exceeds(&mut self, budget: Option<u128>, bound: &Bound) -> Poll<Result<bool, Self::Error>> {
+        Poll::Ready(Ok(bound.is_under(budget)))
+    }
+}
+
+/// A shape by its fork and its number there.
+pub(crate) type AtShape<'a> = (&'a Arc<Fork>, usize);
+
+/// What a shape has from another thread: its tree with the cost, and the end state.
+pub(crate) type Joined<Saved> = Option<(Found, Option<Saved>)>;
+
+/// Runs `search`, which no other thread helps, to its end.
+pub(crate) fn alone<T>(search: impl Future<Output = T>) -> T {
+    let mut search = core::pin::pin!(search);
+    loop {
+        if let Poll::Ready(found) = search
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            return found;
+        }
+    }
+}
+
 /// Finds the partition tree of `node` with the lowest `J = D + lambda * R` and
 /// leaves the coder in the state of that tree.
 ///
@@ -211,7 +299,7 @@ pub(crate) trait PartitionSearch {
 /// # Errors
 /// Returns the coder's errors.
 #[cfg(test)]
-pub(crate) fn search_partition<S: PartitionSearch>(
+pub(crate) fn search_partition<S: ShapeHooks>(
     coder: &mut S,
     node: S::Node,
     preset: &PresetParams,
@@ -226,7 +314,7 @@ pub(crate) fn search_partition<S: PartitionSearch>(
 /// # Errors
 /// Returns the coder's errors.
 #[cfg(test)]
-pub(crate) fn search_guided<S: PartitionSearch>(
+pub(crate) fn search_guided<S: ShapeHooks>(
     coder: &mut S,
     node: S::Node,
     preset: &PresetParams,
@@ -234,14 +322,16 @@ pub(crate) fn search_guided<S: PartitionSearch>(
     levels: Option<&Levels>,
 ) -> Result<(PartitionTree, RdCost), S::Error> {
     let mut memo = PartitionMemo::default();
-    search_guided_with_memo(coder, node, preset, lambda, levels, &mut memo)
+    alone(search_guided_with_memo(
+        coder, node, preset, lambda, levels, &mut memo,
+    ))
 }
 
 /// [`search_guided`] reusing `memo` across superblocks (cleared before search).
 ///
 /// # Errors
 /// Returns the coder's errors.
-pub(crate) fn search_guided_with_memo<S: PartitionSearch>(
+pub(crate) async fn search_guided_with_memo<S: ShapeHooks>(
     coder: &mut S,
     node: S::Node,
     preset: &PresetParams,
@@ -258,7 +348,8 @@ pub(crate) fn search_guided_with_memo<S: PartitionSearch>(
         (&mut memo.0, levels),
         (true, None, false),
         None,
-    )?;
+    )
+    .await?;
     Ok(found.unwrap_or((PartitionTree::Leaf(LeafChoice::DC), RdCost::default())))
 }
 
@@ -268,17 +359,17 @@ pub(crate) fn search_guided_with_memo<S: PartitionSearch>(
 /// # Errors
 /// Returns the coder's errors.
 #[cfg(test)]
-pub(crate) fn search_visits<S: PartitionSearch>(
+pub(crate) fn search_visits<S: ShapeHooks>(
     coder: &mut S,
     node: S::Node,
     preset: &PresetParams,
     lambda: Lambda,
     budgets: &[Option<u128>],
 ) -> Result<Vec<Option<RdCost>>, S::Error> {
-    let mut memo = Memo::new();
+    let mut memo = Memo::default();
     let mut out = Vec::with_capacity(budgets.len());
     for &budget in budgets {
-        let found = search(
+        let found = alone(search(
             coder,
             node,
             preset,
@@ -286,7 +377,7 @@ pub(crate) fn search_visits<S: PartitionSearch>(
             (&mut memo, None),
             (true, budget, true),
             None,
-        )?;
+        ))?;
         out.push(found.map(|(_, cost)| cost));
     }
     Ok(out)
@@ -471,21 +562,22 @@ thread_local! {
 
 /// What a searched node found: its tree, or a budget it found no tree under
 /// and the choice of its `NONE` leaf when it tried one.
-enum Seen {
+#[derive(PartialEq)]
+pub(crate) enum Seen {
     Tree(PartitionTree),
-    Bound(u128, Option<LeafChoice>),
+    Bound(Bound, Option<LeafChoice>),
 }
 
-/// What each searched node found, by node key and extended-shape mode. A chroma
+/// What the last visit of each node found, by node and extended-shape mode. A chroma
 /// tree has its own: its luma tree limits it, so no other visit reuses it.
-type Memo<N> = HashMap<(u64, bool), Vec<(N, Seen)>>;
+pub(crate) type Memo<N> = FastMap<(N, bool), Arc<Seen>>;
 
 /// Reusable memo table for [`search_guided_with_memo`].
 pub(crate) struct PartitionMemo<N>(Memo<N>);
 
 impl<N> Default for PartitionMemo<N> {
     fn default() -> Self {
-        Self(HashMap::new())
+        Self(FastMap::default())
     }
 }
 
@@ -500,19 +592,20 @@ type Merge = [Option<LeafChoice>; 2];
 
 /// The tree of a search and its cost; `None` when no tree costs less than
 /// the search's budget.
-type Found = Option<(PartitionTree, RdCost)>;
+pub(crate) type Found = Option<(PartitionTree, RdCost)>;
 
-/// Records `seen` for `node`, replacing what an earlier visit recorded.
-fn remember<N: PartialEq>(memo: &mut Memo<N>, key: (u64, bool), node: N, seen: Seen) {
-    let entries = memo.entry(key).or_default();
-    match entries.iter_mut().find(|(at, _)| *at == node) {
-        Some(entry) => entry.1 = seen,
-        None => entries.push((node, seen)),
-    }
+/// The first child of an `INTRA_REGION` among the children of its shape, and the chroma tree of a
+/// node with two trees.
+pub(crate) const REGION_CHILD: usize = 8;
+pub(crate) const CHROMA_TREE: usize = 15;
+
+/// Whether `spent` in the node is under `bound` and under the costs that other threads found.
+fn affords<S: ShapeHooks>(coder: &mut S, bound: Option<u128>, spent: u128) -> bool {
+    bound.is_none_or(|bound| spent < bound) && coder.affords(spent)
 }
 
 /// The lower of two optional bounds; `None` is no bound.
-fn lower(a: Option<u128>, b: Option<u128>) -> Option<u128> {
+pub(crate) fn lower(a: Option<u128>, b: Option<u128>) -> Option<u128> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -520,7 +613,7 @@ fn lower(a: Option<u128>, b: Option<u128>) -> Option<u128> {
 }
 
 /// Searches `node`; with `merge`, as one leaf that tries those choices.
-fn search<S: PartitionSearch>(
+async fn search<S: ShapeHooks>(
     coder: &mut S,
     node: S::Node,
     preset: &PresetParams,
@@ -535,13 +628,14 @@ fn search<S: PartitionSearch>(
             RdCost::default(),
         )));
     }
-    let key = (coder.key(node), extended);
+    poll_fn(|_| coder.pause()).await?;
     let mut leaf = None;
-    match memo
-        .get(&key)
-        .and_then(|seen| seen.iter().find(|(seen, _)| *seen == node))
-    {
-        Some((_, Seen::Tree(tree))) => {
+    let seen = match memo.get(&(node, extended)) {
+        Some(seen) => Some(Arc::clone(seen)),
+        None => poll_fn(|_| coder.earlier(node, extended)).await?,
+    };
+    match seen.as_deref() {
+        Some(Seen::Tree(tree)) => {
             let mut tree = tree.clone();
             let start = if coder.replays(&tree) {
                 None
@@ -570,42 +664,44 @@ fn search<S: PartitionSearch>(
                 (Err(error), _) => return Err(error),
             }
         }
-        Some((_, Seen::Bound(bound, _))) if budget.is_some_and(|budget| budget <= *bound) => {
-            return Ok(None);
-        }
-        Some((_, Seen::Bound(_, known))) => {
+        Some(Seen::Bound(bound, known)) => {
+            if !poll_fn(|_| coder.exceeds(budget, bound)).await? {
+                return Ok(None);
+            }
             leaf = known.filter(|choice| coder.replays(&PartitionTree::Leaf(*choice)));
         }
         None => {}
     }
     if let Some((luma_root, chroma_root)) = coder.sdp_roots(node) {
-        let lumas = search(
+        let lumas = search_child(
             coder,
+            (0, 0, 0),
             luma_root,
-            preset,
-            lambda,
+            (preset, lambda),
             (memo, levels),
-            (extended, budget, true),
+            (extended, budget),
             None,
-        )?;
+        )
+        .await?;
         let Some((luma, luma_cost)) = lumas else {
             return Ok(None);
         };
         let spent = luma_cost.cost(lambda);
-        if budget.is_some_and(|budget| spent >= budget) {
+        if !affords(coder, budget, spent) {
             return Ok(None);
         }
         let rest = budget.map(|budget| budget - spent);
         coder.follow_luma(Some((luma_root, &luma)))?;
-        let chroma = search(
+        let chroma = search_child(
             coder,
+            (0, CHROMA_TREE, spent),
             chroma_root,
-            preset,
-            lambda,
-            (&mut Memo::new(), levels),
-            (extended, rest, true),
+            (preset, lambda),
+            (&mut Memo::default(), levels),
+            (extended, rest),
             None,
-        );
+        )
+        .await;
         coder.follow_luma(None)?;
         let Some((chroma, chroma_cost)) = chroma? else {
             return Ok(None);
@@ -615,7 +711,9 @@ fn search<S: PartitionSearch>(
             chroma: Box::new(chroma),
         };
         if remember_tree {
-            remember(memo, key, node, Seen::Tree(tree.clone()));
+            let seen = Arc::new(Seen::Tree(tree.clone()));
+            coder.share(node, extended, &seen);
+            memo.insert((node, extended), seen);
         }
         return Ok(Some((tree, luma_cost + chroma_cost)));
     }
@@ -674,6 +772,10 @@ fn search<S: PartitionSearch>(
     } else {
         None
     };
+    let fork = match &start {
+        Some(start) => coder.fork(node, &candidates, start, (extended, budget))?,
+        None => None,
+    };
     let mut best: Option<(u128, PartitionTree, RdCost, Option<S::Saved>)> = None;
     let mut dirty_since_best = false;
     let mut best_trial = None;
@@ -709,12 +811,6 @@ fn search<S: PartitionSearch>(
             dirty_since_best = true;
             coder.restore(start)?;
         }
-        let mut rate = coder.partition_rate(node, *partition)?;
-        if *partition != Partition::None {
-            rate += coder
-                .region_rate(node, *partition, false)?
-                .unwrap_or_default();
-        }
         let three_way_shape = matches!(extended_shape(*partition), Some((_, false)));
         let exits = early_exit && unsplit.is_some() && best_split.is_none();
         let bound = match (three_way_shape, exits) {
@@ -724,7 +820,9 @@ fn search<S: PartitionSearch>(
         };
         let mut ends = false;
         let mut leaf_end = None;
+        let shape = fork.as_ref().map(|fork| (fork, index));
         let found = if *partition == Partition::None {
+            let rate = coder.partition_rate(node, *partition)?;
             let choices = quadrants.map(parts);
             let merged = match choices.as_ref().or(merge).filter(|_| leaf.is_none()) {
                 Some(choices) => merge_leaf(coder, node, lambda, choices)?,
@@ -751,6 +849,9 @@ fn search<S: PartitionSearch>(
                 || (breakout > 0
                     && ((!coder.leaf_coded() && w + h <= u32::from(area))
                         || cheap(cost, (w, h), lambda, breakout)));
+            if let Some(shape) = shape {
+                coder.end_shape(shape, Some(cost.cost(lambda)));
+            }
             Some((PartitionTree::Leaf(choice), cost))
         } else {
             let nested = extended && extended_shape(*partition).is_none();
@@ -761,53 +862,31 @@ fn search<S: PartitionSearch>(
                 }
                 _ => None,
             };
-            let mut trees = Vec::with_capacity(children.len());
-            let mut cost = RdCost {
-                distortion: 0,
-                rate,
-            };
-            for (i, &child) in children.iter().enumerate() {
-                let spent = cost.cost(lambda);
-                if bound.is_some_and(|bound| spent >= bound) {
-                    break;
+            let joined = match (shape, &start) {
+                (Some(shape), Some(start)) if index > 0 => {
+                    poll_fn(|_| coder.join(shape, start, bound, memo)).await?
                 }
-                let rest = bound.map(|bound| bound - spent);
-                let found = search(
+                _ => None,
+            };
+            if let Some((found, end)) = joined {
+                leaf_end = end;
+                found
+            } else {
+                let found = search_split(
                     coder,
-                    child,
-                    preset,
-                    lambda,
-                    (memo, levels),
-                    (nested, rest, true),
-                    halves.as_ref().and_then(|halves| halves.get(i)),
-                )?;
-                let Some((tree, child_cost)) = found else {
-                    break;
-                };
-                trees.push(tree);
-                cost = cost + child_cost;
-            }
-            let split = (trees.len() == children.len()).then(|| {
-                let tree = PartitionTree::Split {
-                    kind: *partition,
-                    children: trees,
-                };
-                (tree, cost)
-            });
-            let all_intra = split
-                .as_ref()
-                .is_some_and(|(tree, _)| tree.count_leaves(&|choice| choice.inter.is_some()) == 0);
-            let level = preset.extended_sdp;
-            match &start {
-                Some(start) if level == 2 || level == 1 && all_intra => better_region(
-                    coder,
-                    (node, *partition),
+                    (node, *partition, children),
                     (preset, lambda),
                     (memo, levels),
                     (nested, bound),
-                    (start, split),
-                )?,
-                _ => split,
+                    halves.as_ref(),
+                    (start.as_ref(), index),
+                )
+                .await?;
+                if let Some(shape) = shape {
+                    let cost = found.as_ref().map(|(_, cost)| cost.cost(lambda));
+                    coder.end_shape(shape, cost);
+                }
+                found
             }
         };
         let (cost, outcome) = match &found {
@@ -858,10 +937,15 @@ fn search<S: PartitionSearch>(
         best_split = Some(split);
         exited |= early_exit && unsplit.is_some_and(|none| none <= split);
     }
-    let Some((_, tree, cost, end)) = best.filter(|(j, ..)| budget.is_none_or(|budget| *j < budget))
-    else {
-        if let Some(budget) = budget {
-            remember(memo, key, node, Seen::Bound(budget, leaf));
+    if let Some(fork) = &fork {
+        coder.close(fork);
+    }
+    let best = best.filter(|(j, ..)| affords(coder, budget, *j));
+    let Some((_, tree, cost, end)) = best else {
+        if let Some(bound) = poll_fn(|_| coder.bound(budget)).await? {
+            let seen = Arc::new(Seen::Bound(bound, leaf));
+            coder.share(node, extended, &seen);
+            memo.insert((node, extended), seen);
             return Ok(None);
         }
         return Ok(Some((
@@ -876,21 +960,117 @@ fn search<S: PartitionSearch>(
         coder.trace_selected(trial);
     }
     if remember_tree {
-        remember(memo, key, node, Seen::Tree(tree.clone()));
+        let seen = Arc::new(Seen::Tree(tree.clone()));
+        coder.share(node, extended, &seen);
+        memo.insert((node, extended), seen);
     }
     Ok(Some((tree, cost)))
+}
+
+/// Searches `node`, the child `at.1` of the shape `at.0`, which costs `at.2` without it and the
+/// children after it. Only a search that can wait for another thread needs its state on the heap.
+async fn search_child<S: ShapeHooks>(
+    coder: &mut S,
+    at: (usize, usize, u128),
+    node: S::Node,
+    (preset, lambda): (&PresetParams, Lambda),
+    memo: (&mut Memo<S::Node>, Option<&Levels>),
+    (extended, budget): (bool, Option<u128>),
+    merge: Option<&Merge>,
+) -> Result<Found, S::Error> {
+    coder.enter(at.0, at.1, at.2);
+    let shared = coder.shared();
+    let limits = (extended, budget, true);
+    let child = search(coder, node, preset, lambda, memo, limits, merge);
+    let found = if shared {
+        Box::pin(child).await
+    } else {
+        alone(child)
+    };
+    coder.leave();
+    found
+}
+
+/// Searches the shape `partition` of `node` with the nodes `children` under `bound`; `halves` are
+/// the choices that its two leaves try.
+pub(crate) async fn search_split<S: ShapeHooks>(
+    coder: &mut S,
+    (node, partition, children): (S::Node, Partition, &[S::Node]),
+    (preset, lambda): (&PresetParams, Lambda),
+    (memo, levels): (&mut Memo<S::Node>, Option<&Levels>),
+    (nested, bound): (bool, Option<u128>),
+    halves: Option<&[Merge; 2]>,
+    (start, shape): (Option<&S::Saved>, usize),
+) -> Result<Found, S::Error> {
+    let mut cost = RdCost {
+        distortion: 0,
+        rate: coder.partition_rate(node, partition)?,
+    };
+    cost.rate += coder
+        .region_rate(node, partition, false)?
+        .unwrap_or_default();
+    let mut trees = Vec::with_capacity(children.len());
+    for (i, &child) in children.iter().enumerate() {
+        let spent = cost.cost(lambda);
+        if !affords(coder, bound, spent) {
+            break;
+        }
+        let rest = bound.map(|bound| bound - spent);
+        let found = search_child(
+            coder,
+            (shape, i, spent),
+            child,
+            (preset, lambda),
+            (memo, levels),
+            (nested, rest),
+            halves.and_then(|halves| halves.get(i)),
+        )
+        .await?;
+        let Some((tree, child_cost)) = found else {
+            break;
+        };
+        trees.push(tree);
+        cost = cost + child_cost;
+    }
+    let split = (trees.len() == children.len()).then(|| {
+        let tree = PartitionTree::Split {
+            kind: partition,
+            children: trees,
+        };
+        (tree, cost)
+    });
+    let all_intra = split
+        .as_ref()
+        .is_some_and(|(tree, _)| tree.count_leaves(&|choice| choice.inter.is_some()) == 0);
+    let level = preset.extended_sdp;
+    match start {
+        Some(start) if level == 2 || level == 1 && all_intra => {
+            better_region(
+                coder,
+                (node, partition),
+                (preset, lambda),
+                (memo, levels),
+                (nested, bound),
+                shape,
+                (start, split),
+            )
+            .await
+        }
+        _ => Ok(split),
+    }
 }
 
 /// The cheaper of the shared-tree result `split` of `partition` at `node`
 /// and an `INTRA_REGION` coded from `start` with the luma children searched
 /// as the shared children are, under `bound`; leaves the coder in the state
 /// of the result. `split` when the node codes no `region_type`.
-fn better_region<S: PartitionSearch>(
+async fn better_region<S: ShapeHooks>(
     coder: &mut S,
     (node, partition): (S::Node, Partition),
     (preset, lambda): (&PresetParams, Lambda),
     (memo, levels): (&mut Memo<S::Node>, Option<&Levels>),
     (nested, bound): (bool, Option<u128>),
+    shape: usize,
     (start, split): (&S::Saved, Found),
 ) -> Result<Found, S::Error> {
     let split_end = coder.save(node, Some(start))?;
@@ -907,31 +1087,35 @@ fn better_region<S: PartitionSearch>(
         rate: rate + region_rate,
     };
     let mut luma = Vec::with_capacity(children.len());
-    for &child in &children {
+    for (i, &child) in children.iter().enumerate() {
         let spent = cost.cost(lambda);
-        if bound.is_some_and(|bound| spent >= bound) {
+        if !affords(coder, bound, spent) {
             break;
         }
         let rest = bound.map(|bound| bound - spent);
-        let found = search(
+        let found = search_child(
             coder,
+            (shape, REGION_CHILD + i, spent),
             child,
-            preset,
-            lambda,
+            (preset, lambda),
             (memo, levels),
-            (nested, rest, true),
+            (nested, rest),
             None,
-        )?;
+        )
+        .await?;
         let Some((tree, child_cost)) = found else {
             break;
         };
         luma.push(tree);
         cost = cost + child_cost;
     }
-    if luma.len() == children.len() && bound.is_none_or(|bound| cost.cost(lambda) < bound) {
+    let spent = cost.cost(lambda);
+    if luma.len() == children.len() && affords(coder, bound, spent) {
+        coder.enter(shape, REGION_CHILD + children.len(), spent);
         let (chroma_cost, choice) = coder.evaluate_leaf(chroma)?;
+        coder.leave();
         cost = cost + chroma_cost;
-        if bound.is_none_or(|bound| cost.cost(lambda) < bound) {
+        if affords(coder, bound, cost.cost(lambda)) {
             #[cfg(test)]
             REGIONS.set(REGIONS.get() + 1);
             let tree = PartitionTree::Region {

@@ -125,12 +125,17 @@ impl IntraTileSyntax {
             .is_some_and(|inter| inter.tile.intrabc_local_area())
     }
 
+    /// Whether an IntraBC leaf can copy from the global area.
+    pub(crate) fn copies_globally(&self) -> bool {
+        let inter = self.inter.as_ref();
+        inter.is_some_and(|inter| inter.tile.intrabc_areas().0)
+    }
+
     /// How many superblock columns to its right a superblock can copy from, two
     /// superblock rows up, then three, up to `rows - 1`; empty in a frame
     /// without the global area.
     pub(crate) fn copy_reach(&self, rows: usize) -> Vec<usize> {
-        let inter = self.inter.as_ref();
-        if !inter.is_some_and(|inter| inter.tile.intrabc_areas().0) {
+        if !self.copies_globally() {
             return Vec::new();
         }
         (2..rows)

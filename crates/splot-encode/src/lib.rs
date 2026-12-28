@@ -73,6 +73,7 @@ pub mod encoder;
 pub mod encoder_syntax;
 pub mod error;
 pub mod extraction;
+mod fast_hash;
 mod fast_md;
 #[cfg(test)]
 mod fast_md_tests;
@@ -95,6 +96,7 @@ mod motion_search;
 pub mod mux;
 mod padded_source;
 mod palette;
+mod placed;
 pub mod preset;
 pub mod progress;
 pub mod rate_control;

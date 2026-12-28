@@ -795,6 +795,17 @@ impl GopPlanner {
             .map_or(self.scheduled_key, |key| key.min(self.scheduled_key))
     }
 
+    /// The next key known to this window. A request outside the lookahead
+    /// must not change the rate plan when the caller queues more frames.
+    pub(crate) fn window_key(&self) -> u64 {
+        let next = self.next_key();
+        if next <= self.window_end {
+            next
+        } else {
+            self.scheduled_key
+        }
+    }
+
     /// Whether the next [`Self::plan`] starts a scene, as far as the frames of
     /// [`Self::set_window`] show it.
     pub(crate) fn window_ends_at_scene(&self) -> bool {

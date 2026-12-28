@@ -219,6 +219,25 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
                 assert_eq!(pred_comp(be, &view, &prm).unwrap(), want, "{w}x{h} pw{pw}");
             }
         }
+        for x in [-32, 64] {
+            let mut prm = SubpelPredictParams {
+                start_x: x << 10,
+                start_y: 31 << 10,
+                step_x: 512,
+                w: 3,
+                h: 2,
+                ..base
+            };
+            assert_eq!(
+                pred_block(be, &v8, &prm).unwrap(),
+                reference_subpel(&w8, 32, 32, &prm)
+            );
+            prm.bit_depth = BitDepth::Ten;
+            assert_eq!(
+                pred_comp(be, &v16, &prm).unwrap(),
+                reference_subpel_compound(&s16, 32, 32, &prm)
+            );
+        }
         for (w, h) in [(9, 1), (20, 3), (21, 5)] {
             let prm = SubpelPredictParams {
                 interp: InterpolationFilter::EightTapSharp,

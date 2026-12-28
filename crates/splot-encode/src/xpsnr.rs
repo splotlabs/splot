@@ -35,6 +35,7 @@ pub(crate) struct Activity {
     block: usize,
     /// The spatial and the temporal sum of each block.
     sums: Vec<[u64; 2]>,
+    bit_depth: BitDepth,
 }
 
 impl Activity {
@@ -66,61 +67,130 @@ impl Activity {
                 activity_sums(backend, luma, [last, older], filter)
             })
         };
-        Ok(Self { size, block, sums })
+        Ok(Self {
+            size,
+            block,
+            sums,
+            bit_depth: frame.bit_depth(),
+        })
     }
 
     /// The side of the luma blocks and their weights.
-    fn weights(&self, bit_depth: BitDepth) -> (usize, Vec<f64>) {
+    fn weights(&self) -> (usize, Vec<f64>) {
         let (width, height) = self.size;
         let samples = width * height;
         if self.block < 4 {
             return (width.max(height), vec![1.0]);
         }
-        let reach = if samples > MAX_FINE_SAMPLES { 2 } else { 1 };
-        let depth = i32::from(bit_depth.bits());
+        let depth = i32::from(self.bit_depth.bits());
         let ratio = (samples as f64 / UHD).max(1e-5);
         let mean_activity = (16.0 * f64::from(2 * depth - 9).exp2() / ratio.sqrt()).sqrt();
         let least = f64::from(depth - 6).exp2();
-        let length_and_filtered = |start: usize, end: usize| {
-            let length = self.block.min(end - start);
-            let first = if start == 0 { reach } else { 0 };
-            let last = if start + length == end { reach } else { 0 };
-            (length as f64, length as f64 - (first + last) as f64)
-        };
-        let columns = width.div_ceil(self.block);
         let mut weights: Vec<f64> = self
-            .sums
-            .iter()
-            .enumerate()
-            .map(|(at, &[spatial, temporal])| {
-                let (across, inner_across) = length_and_filtered(at % columns * self.block, width);
-                let (down, inner_down) = length_and_filtered(at / columns * self.block, height);
-                let activity = if inner_across > 0.0 && inner_down > 0.0 {
-                    let spatial = spatial as f64 / (inner_across * inner_down);
-                    (spatial + 2.0 * temporal as f64 / (across * down)).max(least)
+            .blocks()
+            .map(|([spatial, temporal], samples, filtered)| {
+                let activity = if filtered > 0 {
+                    let spatial = spatial as f64 / f64::from(filtered);
+                    (spatial + 2.0 * temporal as f64 / f64::from(samples)).max(least)
                 } else {
                     1.0
                 };
                 mean_activity / activity
             })
             .collect();
-        if samples <= MAX_LIMITED_SAMPLES {
-            for at in 0..weights.len() {
-                let column = at % columns;
-                let neighbours = [
-                    (column > 0).then(|| weights[at - 1]),
-                    (column + 1 < columns)
-                        .then(|| weights.get(at + 1).copied())
-                        .flatten(),
-                    at.checked_sub(columns).map(|above| weights[above]),
-                ];
-                if let Some(limit) = neighbours.into_iter().flatten().reduce(f64::max) {
-                    weights[at] = weights[at].min(limit);
-                }
-            }
-        }
+        self.limit(&mut weights);
         (self.block, weights)
     }
+
+    /// The spatial and the temporal sum of each block, its samples, and those of
+    /// them that the spatial filter reaches.
+    fn blocks(&self) -> impl Iterator<Item = ([u64; 2], u32, u32)> {
+        let (width, height) = self.size;
+        let coarse = width * height > MAX_FINE_SAMPLES;
+        let reach = if coarse { 2 } else { 1 };
+        let extent = move |start: usize, end: usize| {
+            let length = self.block.min(end - start);
+            let first = if start == 0 { reach } else { 0 };
+            let last = if start + length == end { reach } else { 0 };
+            (length as u32, length.saturating_sub(first + last) as u32)
+        };
+        let columns = width.div_ceil(self.block.max(1));
+        self.sums.iter().enumerate().map(move |(at, &sums)| {
+            let (across, inner_across) = extent(at % columns * self.block, width);
+            let (down, inner_down) = extent(at / columns * self.block, height);
+            (sums, across * down, inner_across * inner_down)
+        })
+    }
+
+    /// Limits each weight of a small frame to the largest of its neighbours.
+    fn limit<W: Copy + PartialOrd>(&self, weights: &mut [W]) {
+        let (width, height) = self.size;
+        if width * height > MAX_LIMITED_SAMPLES {
+            return;
+        }
+        let columns = width.div_ceil(self.block.max(1));
+        for at in 0..weights.len() {
+            let column = at % columns;
+            let neighbours = [
+                (column > 0).then(|| weights[at - 1]),
+                (column + 1 < columns)
+                    .then(|| weights.get(at + 1).copied())
+                    .flatten(),
+                at.checked_sub(columns).map(|above| weights[above]),
+            ];
+            let neighbours = neighbours.into_iter().flatten();
+            if let Some(limit) = neighbours.reduce(|a, b| if b > a { b } else { a })
+                && limit < weights[at]
+            {
+                weights[at] = limit;
+            }
+        }
+    }
+
+    /// How visible an error is in each block of a `(columns, rows)` grid of `side`
+    /// luma samples: the mean weight of its samples, as the integer `2^32` over the
+    /// activity in Q8. A block without activity, as in black bars or a screen
+    /// background, has no error to weigh and the visibility 0.
+    pub(crate) fn visibility(&self, (columns, rows, side): (usize, usize, usize)) -> Vec<u32> {
+        let least = 256 << (self.bit_depth.bits() - 6);
+        let mut weights: Vec<_> = self
+            .blocks()
+            .map(|([spatial, temporal], samples, filtered)| {
+                let spatial = spatial * 256 / u64::from(filtered.max(1));
+                let temporal = 2 * temporal * 256 / u64::from(samples.max(1));
+                (1 << 32) / (spatial + temporal).max(least)
+            })
+            .collect();
+        self.limit(&mut weights);
+        for (weight, sums) in weights.iter_mut().zip(&self.sums) {
+            *weight *= u64::from(*sums != [0; 2]);
+        }
+        let across = self.size.0.div_ceil(self.block.max(1));
+        let parts = |at: usize, size: usize| {
+            let (start, end) = (at * side, ((at + 1) * side).min(size));
+            let block = self.block.max(1);
+            (start / block..end.div_ceil(block)).map(move |part| {
+                let length = ((part + 1) * block).min(end) - (part * block).max(start);
+                (part, length as u64)
+            })
+        };
+        let mean = |at: usize| {
+            let (mut sum, mut samples) = (0, 0);
+            for (row, height) in parts(at / columns, self.size.1) {
+                for (column, width) in parts(at % columns, self.size.0) {
+                    let weight = weights.get(row * across + column).copied();
+                    sum += weight.unwrap_or(0) * width * height;
+                    samples += width * height;
+                }
+            }
+            (sum / samples.max(1)) as u32
+        };
+        (0..columns * rows).map(mean).collect()
+    }
+}
+
+fn same_format(frame: &SourceFrame, past: &SourceFrame) -> bool {
+    past.plane_sizes()[0] == frame.plane_sizes()[0] && past.bit_depth() == frame.bit_depth()
 }
 
 /// The luma of `past` if it has the format of `frame`.
@@ -128,9 +198,7 @@ fn past_luma<'a, T: ReconSample>(
     frame: &SourceFrame,
     past: Option<&'a SourceFrame>,
 ) -> Option<PlaneSlice<'a, T>> {
-    let past = past.filter(|past| {
-        past.plane_sizes()[0] == frame.plane_sizes()[0] && past.bit_depth() == frame.bit_depth()
-    })?;
+    let past = past.filter(|past| same_format(frame, past))?;
     past.views(past.planes_of()?)[0]
 }
 
@@ -160,7 +228,7 @@ impl Quality {
         };
         let luma = source[0].ok_or(Error::ReconSizeMismatch)?;
         let (width, height) = (luma.width(), luma.height());
-        let weights = activity.map(|activity| activity.weights(bit_depth));
+        let weights = activity.map(Activity::weights);
         let (block, weights) = weights.unwrap_or_else(|| (width.max(height), vec![f64::NAN]));
         for (plane, pair) in source.into_iter().zip(coded).enumerate() {
             let (source, coded) = match pair {

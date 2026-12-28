@@ -646,12 +646,8 @@ impl Encoder {
             self.swap_rows();
         }
         let history = self.recent.each_ref().map(Option::as_deref);
-        frame.activity = Some(Activity::new(
-            backend,
-            &frame,
-            history,
-            self.config.frame_rate,
-        )?);
+        let activity = Activity::new(backend, &frame, history, self.config.frame_rate)?;
+        frame.activity = Some(Arc::new(activity));
         let frame = Arc::new(frame);
         self.recent.rotate_right(1);
         self.recent[0] = Some(Arc::clone(&frame));
@@ -1094,10 +1090,19 @@ impl Encoder {
         let low_delay = self.planner.low_delay_hierarchy();
         let low_delay_ended = (self.state == State::Flushed || self.pending.len() < window)
             && planned >= self.pending.len();
+        let scene_end = planner.window_ends_at_scene();
         let goes_on = if layered {
-            !ended && !planner.window_ends_at_scene()
+            !ended && !scene_end
         } else {
-            low_delay && !low_delay_ended && !planner.window_ends_at_scene()
+            low_delay && !low_delay_ended && !scene_end
+        };
+        let group_end = if ended || scene_end {
+            planner.next_display()
+        } else {
+            self.config
+                .frame_count_hint
+                .unwrap_or(u64::MAX)
+                .min(planner.window_key())
         };
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
@@ -1193,14 +1198,16 @@ impl Encoder {
                         },
                     bit_depth: self.config.bit_depth,
                     is_screen,
+                    group_end,
                 }
             })
             .collect();
-        if self.row.tpl_delta_q > 0 {
+        if self.row.tpl_delta_q > 0 || self.row.xpsnr_aq > 0 {
             let (cols, rows) = self.lookahead.grid();
             self.coder.set_block_importance(tpl::BlockImportance {
                 grid: (cols, rows, self.lookahead.block_luma()),
                 strength: self.row.tpl_delta_q,
+                xpsnr_aq: self.row.xpsnr_aq,
                 frames: self.block_importance.clone(),
             });
         }
@@ -1769,7 +1776,7 @@ fn frame_stats(
     let pair = source.depth_views().zip(coded.recon.as_ref());
     let quality = by_depth!(pair.map_err(coding("frame error"))?, (planes, recon) => {
         let recon = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| Some(recon.plane(id)?.as_plane_ref()));
-        Quality::of_planes(backend, source.activity.as_ref(), source.bit_depth(), planes, recon)?
+        Quality::of_planes(backend, source.activity.as_deref(), source.bit_depth(), planes, recon)?
     });
     let ([xpsnr_y, xpsnr_u, xpsnr_v], [psnr_y, psnr_u, psnr_v]) = (quality.xpsnr, quality.psnr);
     Ok(FrameStats {
@@ -1792,6 +1799,8 @@ struct RowSettings {
     lookahead_frames: usize,
     /// The preset's `tpl_delta_q` strength in percent.
     tpl_delta_q: u8,
+    /// The preset's `xpsnr_aq` strength in percent.
+    xpsnr_aq: u8,
     lambda_pct: u8,
     tpl_pyramid: bool,
     dynamic_mini_gop: bool,
@@ -1845,6 +1854,7 @@ impl RowSetup {
             settings: RowSettings {
                 lookahead_frames,
                 tpl_delta_q: params.tpl_delta_q,
+                xpsnr_aq: params.xpsnr_aq,
                 lambda_pct: params.lambda_pct,
                 tpl_pyramid,
                 dynamic_mini_gop: can_adapt_mini_gop(

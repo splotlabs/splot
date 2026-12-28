@@ -298,6 +298,34 @@ fn annexb_output_is_the_ivf_payloads_without_the_container() {
         .collect();
     assert!(obu.read() == payloads && dec_raw(&obu, "") == dec_raw(&ivf, ""));
 }
+/// A host without a backend uses its best one, so each name can run on each host.
+#[test]
+fn each_simd_backend_writes_the_same_bytes() {
+    let header = b"YUV4MPEG2 W136 H136 F30:1 Ip A1:1 C420jpeg\n";
+    let mut y4m = noisy_y4m(header, frame_bytes(136, 136), 7, &[9, 40, 20, 60, 9]);
+    for frame in y4m[header.len()..].chunks_mut(6 + frame_bytes(136, 136)) {
+        frame[6..6 + 136 * 136]
+            .chunks_mut(136)
+            .for_each(|row| row[..68].fill(90));
+    }
+    let inp = Tmp::input("y4m", &y4m);
+    let encode = |backend, xpsnr_aq| {
+        let out = Tmp::out("ivf");
+        let flags = format!("--preset 8 --crf 30 --preset-set xpsnr_aq={xpsnr_aq}");
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_splot"))
+            .env("SPLOT_SIMD", backend)
+            .args(["encode", inp.s(), "-o", out.s()])
+            .args(flags.split(' '))
+            .output();
+        assert!(run.unwrap().status.success(), "{backend}");
+        out.read()
+    };
+    let auto = encode("auto", 50);
+    assert!(auto != encode("auto", 0), "no effect");
+    for backend in ["sse2", "avx2", "avx512", "neon"] {
+        assert!(encode(backend, 50) == auto, "{backend}");
+    }
+}
 #[test]
 fn low_delay_clips_code_every_frame_in_input_order() {
     round_trip(8, YUV420, "--qp 90 --low-delay");

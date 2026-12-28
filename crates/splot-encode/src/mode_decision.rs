@@ -10,8 +10,8 @@
 //! rolls trials back with facade snapshots; the symbol encoder never sees a
 //! trial.
 
+use core::hash::{Hash, Hasher};
 use core::ops::Range;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::encoder_syntax::{
@@ -22,6 +22,7 @@ use crate::encoder_syntax::{
 use splot_recon::InterpolationFilter;
 
 use crate::coded_state::IntraCells;
+use crate::fast_hash::FastMap;
 use crate::fast_md::{ScreenTree, ShapeCosts};
 use crate::hme::FrameMotion;
 use crate::intra_frame::SourceResidualCoder;
@@ -136,9 +137,9 @@ const ALL: Range<usize> = 0..3;
 /// Per-superblock scratch buffers reused across [`TrialCoder`] runs in a tile.
 #[derive(Default)]
 pub(crate) struct TrialScratch {
-    luma: HashMap<u64, Partition>,
+    luma: FastMap<u64, Partition>,
     scored: Vec<(InterPrediction, u64, Bits)>,
-    leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
+    leaves: SearchedLeaves,
     modes: md_cache::MdModeCache,
     memo: PartitionMemo<PartitionNode>,
 }
@@ -152,7 +153,7 @@ pub(crate) struct TrialCoder<'a, 'b> {
     motion: Option<&'a MotionSearch>,
     /// The partition of each node of the coded luma tree, by key, while a
     /// chroma tree is searched.
-    luma: HashMap<u64, Partition>,
+    luma: FastMap<u64, Partition>,
     /// The luma prediction SATD and mode and filter rate of the inter
     /// candidates of the current leaf whose search measured them.
     scored: Vec<(InterPrediction, u64, Bits)>,
@@ -166,17 +167,16 @@ pub(crate) struct TrialCoder<'a, 'b> {
     /// The decisions of the last [`Self::code_leaf`], which then codes as the
     /// tile writer does. `None` in a search that keeps none.
     kept: Option<FrameDecisions>,
-    /// The choice of each leaf searched so far, by position and block size:
-    /// a partition path that reaches the same block again may code it
-    /// (`preset.leaf_reuse`).
-    leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
+    leaves: SearchedLeaves,
     /// Per-superblock winning leaf choices reused when a partition revisit
     /// searches the same block again.
     modes: md_cache::MdModeCache,
     /// The only partition of each luma node of a screen key frame.
     tree: Option<ScreenTree>,
     /// What a first search found, which limits the shapes of this one.
-    shapes: ShapeCosts,
+    shapes: Arc<ShapeCosts>,
+    /// This search among those of its superblock, when other threads take part.
+    shape_search: Option<ShapeSearch>,
 }
 
 impl<'a, 'b> TrialCoder<'a, 'b> {
@@ -221,7 +221,8 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             leaves: scratch.leaves,
             modes: scratch.modes,
             tree: None,
-            shapes: ShapeCosts::default(),
+            shapes: Arc::default(),
+            shape_search: None,
         }
     }
 
@@ -736,11 +737,11 @@ impl<'a> TrialCoder<'a, '_> {
             if index > 0 {
                 warps.truncate(1);
             }
-            let candidate = warps.iter().find_map(|&(_, warp)| match warp {
+            let candidate = warps.iter().find_map(|&(.., warp)| match warp {
                 InterPrediction::Warp(modes) if modes.model == WarpModel::Candidate => Some(modes),
                 _ => None,
             });
-            choices.extend(warps.into_iter().map(|(_, warp)| LeafChoice::inter(warp)));
+            choices.extend(warps.into_iter().map(|(.., warp)| LeafChoice::inter(warp)));
             if let (Some(base), true) = (candidate, index == 0 && self.preset.warp_interintra > 0) {
                 let found = self.warp_interintra_choice(leaf, motion, base)?;
                 choices.extend(found.into_iter().flatten().map(LeafChoice::inter));
@@ -1696,10 +1697,10 @@ impl<'a> TrialCoder<'a, '_> {
     /// The partitions of each node of the luma `tree` at `node`, by key.
     fn record_luma(&mut self, node: PartitionNode, tree: &PartitionTree) -> Result<()> {
         let PartitionTree::Split { kind, children } = tree else {
-            self.luma.insert(self.key(node), Partition::None);
+            self.luma.insert(node_hash(node), Partition::None);
             return Ok(());
         };
-        self.luma.insert(self.key(node), *kind);
+        self.luma.insert(node_hash(node), *kind);
         for (child, tree) in self.syntax.children(node, *kind)?.into_iter().zip(children) {
             self.record_luma(child, tree)?;
         }
@@ -1765,9 +1766,21 @@ pub(crate) fn guided_partition(
     let mut memo = core::mem::take(&mut scratch.memo);
     let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
     trial.reference_intra = reference_intra;
-    (trial.tree, trial.shapes) = (tree, shapes);
+    (trial.tree, trial.shapes) = (tree, Arc::new(shapes));
     trial.estimate = estimate_search::uses_estimate(preset, trial.syntax, trial.coder);
-    let result = search_guided_with_memo(&mut trial, root, preset, lambda, levels, &mut memo);
+    let context = trial.coder.context;
+    let alone_only =
+        trial.estimate || trial.tree.is_some() || md_cache::staged_md_active(preset, context);
+    let shapes = Arc::clone(&trial.shapes);
+    let helped = if alone_only {
+        None
+    } else {
+        let mut parts = trial.parts();
+        parts.share_search(preset, (lambda, levels), (shapes, None))
+    };
+    let search = search_guided_with_memo(&mut trial, root, preset, lambda, levels, &mut memo);
+    let result = run_search(helped.as_ref(), search);
+    trial.parts().end_tasks();
     let mut scratch = trial.into_scratch();
     scratch.memo = memo;
     coder.trial_scratch = scratch;
@@ -1875,12 +1888,28 @@ pub(crate) fn luma_prediction_satd(
     )
 }
 
+/// The key of the position and the size of `node`.
+pub(crate) fn node_hash(node: PartitionNode) -> u64 {
+    let (w, h) = node.dimensions().unwrap_or_default();
+    (node.row4() as u64) << 40 | (node.col4() as u64) << 16 | (w as u64) << 8 | h as u64
+}
+
+impl Hash for PartitionNode {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(node_hash(*self));
+    }
+}
+
+/// Whether `tree` can be coded again after other blocks. One with an IntraBC leaf always can only
+/// in a frame without the local area, whose vectors depend on what is coded before the leaf.
+pub(crate) fn replays(syntax: &IntraTileSyntax, tree: &PartitionTree) -> bool {
+    !syntax.intrabc_local_area()
+        || tree.count_leaves(&|choice: &LeafChoice| choice.intrabc.is_some()) == 0
+}
+
 impl PartitionSearch for TrialCoder<'_, '_> {
-    /// A tree with an IntraBC leaf always replays only in a frame without the
-    /// local area, whose vectors depend on what is coded before the leaf.
     fn replays(&self, tree: &PartitionTree) -> bool {
-        !self.syntax.intrabc_local_area()
-            || tree.count_leaves(&|choice: &LeafChoice| choice.intrabc.is_some()) == 0
+        replays(self.syntax, tree)
     }
 
     fn preferred_nsq(&self, node: PartitionNode) -> Result<Option<Partition>> {
@@ -1935,7 +1964,7 @@ impl PartitionSearch for TrialCoder<'_, '_> {
             }
         }
         if node.is_chroma_part() && !self.luma.is_empty() && self.preset.sdp_chroma_search == 0 {
-            let luma = self.luma.get(&self.key(node)).copied();
+            let luma = self.luma.get(&node_hash(node)).copied();
             let merges = |&(p, _): &(Partition, _)| p == Partition::None || Some(p) == luma;
             allowed.retain(merges);
             if allowed.is_empty() {
@@ -1966,11 +1995,6 @@ impl PartitionSearch for TrialCoder<'_, '_> {
         Ok(self.syntax.children(node, partition)?)
     }
 
-    fn key(&self, node: PartitionNode) -> u64 {
-        let (w, h) = node.dimensions().unwrap_or_default();
-        (node.row4() as u64) << 40 | (node.col4() as u64) << 16 | (w as u64) << 8 | h as u64
-    }
-
     fn block_log2(&self, node: PartitionNode) -> Result<(u32, u32)> {
         let (w, h) = node.dimensions()?;
         Ok((w.ilog2(), h.ilog2()))
@@ -1980,9 +2004,6 @@ impl PartitionSearch for TrialCoder<'_, '_> {
         (node.col4() * 4, node.row4() * 4)
     }
 
-    /// Codes a leaf that an earlier partition path searched with the
-    /// choice it found when `preset.leaf_reuse` keeps that choice and it
-    /// codes here, else searches it.
     fn evaluate_leaf(&mut self, node: PartitionNode) -> Result<(RdCost, LeafChoice)> {
         if self
             .coder
@@ -1991,40 +2012,7 @@ impl PartitionSearch for TrialCoder<'_, '_> {
         {
             return Err(TileWriterError::Cancelled);
         }
-        let leaf = self.syntax.leaf(node)?;
-        let reuse = self.preset.leaf_reuse.at(self.coder.context);
-        let key = (leaf.row4(), leaf.col4(), leaf.block_size());
-        let seen = self.leaves.get(&key).and_then(|seen| {
-            seen.iter()
-                .find(|(block, _)| block.same_block(&leaf))
-                .map(|&(_, choice)| choice)
-        });
-        if let Some(choice) = seen.filter(|choice| reuse > 1 || choice.inter.is_some()) {
-            let start = self.save(node, None)?;
-            match self.code_leaf(node, choice) {
-                Ok(cost) => {
-                    #[cfg(test)]
-                    REUSED_INTRA.set(REUSED_INTRA.get() + usize::from(choice.inter.is_none()));
-                    return Ok((cost, choice));
-                }
-                Err(
-                    TileWriterError::Unsupported(_)
-                    | TileWriterError::Syntax(EncoderSyntaxError::Unsupported(_)),
-                ) => {
-                    self.restore(&start)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        let found = self.at_leaf_lambda(&leaf, |this| this.search_leaf(node), |(cost, _)| cost)?;
-        if reuse > 0 {
-            let seen = self.leaves.entry(key).or_default();
-            match seen.iter_mut().find(|(block, _)| block.same_block(&leaf)) {
-                Some(entry) => entry.1 = found.1,
-                None => seen.push((leaf, found.1)),
-            }
-        }
-        Ok(found)
+        self.find_leaf(node)
     }
 
     fn try_code_leaf(&mut self, node: PartitionNode, choice: LeafChoice) -> Result<Option<RdCost>> {
@@ -2032,20 +2020,9 @@ impl PartitionSearch for TrialCoder<'_, '_> {
     }
 
     fn code_leaf(&mut self, node: PartitionNode, choice: LeafChoice) -> Result<RdCost> {
-        let leaf = self.syntax.leaf(node)?;
-        let code = |this: &mut Self| {
-            if this.kept.is_some() {
-                let mut kept = FrameDecisions::default();
-                let cost = this.coded_trial(&leaf, choice, ALL, Some(&mut kept));
-                this.kept = Some(kept);
-                return cost;
-            }
-            this.coder.scalar = !this.preset.tcq_search_trellis;
-            let cost = this.trial(&leaf, choice, ALL);
-            this.coder.scalar = false;
-            cost
-        };
-        self.at_leaf_lambda(&leaf, code, |cost| cost)
+        let code = |this: &mut Self| Ok(((this.code_choice(node, choice)?, choice), false));
+        let ((cost, _), _) = self.code_named(node, LeafInput::Choice(choice), code)?;
+        Ok(cost)
     }
 
     fn partition_rate(&mut self, node: PartitionNode, partition: Partition) -> Result<Bits> {
@@ -2122,7 +2099,41 @@ impl PartitionSearch for TrialCoder<'_, '_> {
     }
 }
 
+impl<'b> SharesShapes<'b> for TrialCoder<'_, 'b> {
+    fn parts(&mut self) -> ShapeParts<'_, 'b> {
+        let reuse = self.preset.leaf_reuse.at(self.coder.context);
+        ShapeParts {
+            syntax: self.syntax,
+            coder: self.coder,
+            leaves: &mut self.leaves,
+            luma: &self.luma,
+            costs: None,
+            reuse,
+            least: 0,
+            search: &mut self.shape_search,
+        }
+    }
+}
+
 impl TrialCoder<'_, '_> {
+    /// Codes `node` as one leaf with `choice`.
+    fn code_choice(&mut self, node: PartitionNode, choice: LeafChoice) -> Result<RdCost> {
+        let leaf = self.syntax.leaf(node)?;
+        let code = |this: &mut Self| {
+            if this.kept.is_some() {
+                let mut kept = FrameDecisions::default();
+                let cost = this.coded_trial(&leaf, choice, ALL, Some(&mut kept));
+                this.kept = Some(kept);
+                return cost;
+            }
+            this.coder.scalar = !this.preset.tcq_search_trellis;
+            let cost = this.trial(&leaf, choice, ALL);
+            this.coder.scalar = false;
+            cost
+        };
+        self.at_leaf_lambda(&leaf, code, |cost| cost)
+    }
+
     /// Runs `code` at the lambda of `leaf` and puts its `cost` on the scale of
     /// the lambda of the superblock. A call inside another one for the same
     /// leaf changes nothing.
@@ -2221,7 +2232,7 @@ impl TrialCoder<'_, '_> {
             return Ok(None);
         }
         let choice = LeafChoice::inter(prediction);
-        let cost = self.code_leaf(node, choice)?;
+        let cost = self.code_choice(node, choice)?;
         if !self.coded
             && (u128::from(cost.distortion) << 22) <= u128::from(level) * lambda_q16 * samples
         {
@@ -2241,7 +2252,7 @@ impl TrialCoder<'_, '_> {
         let start = self.save(node, None)?;
         if leaf.is_chroma_part() {
             let choice = self.chroma_choice(&leaf, &start)?;
-            return Ok((self.code_leaf(node, choice)?, choice));
+            return Ok((self.code_choice(node, choice)?, choice));
         }
         self.scored.clear();
         let (w, h) = leaf.dimensions()?;
@@ -2309,7 +2320,7 @@ impl TrialCoder<'_, '_> {
                 } else {
                     choice
                 };
-                return Ok((self.code_leaf(node, choice)?, choice));
+                return Ok((self.code_choice(node, choice)?, choice));
             }
         }
         let mut candidates = Vec::new();
@@ -2390,7 +2401,7 @@ impl TrialCoder<'_, '_> {
         if use_mode_cache && !test_forced {
             self.modes.record(&leaf, &candidates, choice);
         }
-        Ok((self.code_leaf(node, choice)?, choice))
+        Ok((self.code_choice(node, choice)?, choice))
     }
 }
 
@@ -2398,8 +2409,7 @@ impl TrialCoder<'_, '_> {
 impl TrialCoder<'_, '_> {
     /// Records `choice` as the searched choice of `leaf`.
     pub(crate) fn remember_leaf(&mut self, leaf: LeafBlock, choice: LeafChoice) {
-        let key = (leaf.row4(), leaf.col4(), leaf.block_size());
-        self.leaves.entry(key).or_default().push((leaf, choice));
+        self.parts().keep_leaf(&leaf, choice);
     }
 }
 
@@ -2428,3 +2438,13 @@ mod md_intra;
 #[path = "par_md.rs"]
 mod par_md;
 pub(crate) use par_md::TrialWorkers;
+#[path = "leaf_reuse.rs"]
+mod leaf_reuse;
+use leaf_reuse::LeafInput;
+pub(crate) use leaf_reuse::SearchedLeaves;
+#[path = "shape_search.rs"]
+mod shape_search;
+pub(crate) use shape_search::{Bound, Fork, ShapeSearch};
+#[path = "shape_tasks.rs"]
+mod shape_tasks;
+pub(crate) use shape_tasks::{ShapeParts, SharesShapes, run_search};

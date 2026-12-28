@@ -656,6 +656,7 @@ pub fn run(
         .filter(|file| file.is_file())
         .map(|file| reader.frames_in(file.len()).min(limit))
         .or_else(|| (limit != u64::MAX).then_some(limit));
+    config.frame_count_hint = frames;
     if req.two_pass {
         ctx(config.validate(), || {
             "failed to create the encoder".to_owned()

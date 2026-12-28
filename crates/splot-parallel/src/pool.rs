@@ -49,6 +49,8 @@ enum JobKind {
     Dag {
         queue: Mutex<VecDeque<usize>>,
         queued: AtomicUsize,
+        /// Whether the job also takes items later; the other jobs go before each of them.
+        open: bool,
     },
 }
 
@@ -87,8 +89,9 @@ impl PoolJob {
         })
     }
 
+    /// A job of `roots`; one that is `open` also takes items after those are done.
     fn dag(
-        roots: VecDeque<usize>,
+        (roots, open): (VecDeque<usize>, bool),
         task: Arc<ScopedTask>,
         caller_core: Option<Weak<PoolCore>>,
     ) -> Arc<Self> {
@@ -99,10 +102,11 @@ impl PoolJob {
             kind: JobKind::Dag {
                 queue: Mutex::new(roots),
                 queued: AtomicUsize::new(count),
+                open,
             },
             task,
-            in_flight: Line(AtomicUsize::new(count)),
-            done: AtomicBool::new(count == 0),
+            in_flight: Line(AtomicUsize::new(count + usize::from(open))),
+            done: AtomicBool::new(count == 0 && !open),
             finished: WaitSignal::default(),
             caller_core,
         })
@@ -176,7 +180,11 @@ impl PoolJob {
                 self.finish_n(local_done, core);
                 local_done > 0
             }
-            JobKind::Dag { queue, queued } => {
+            JobKind::Dag {
+                queue,
+                queued,
+                open,
+            } => {
                 let mut ran = false;
                 let guard = self.task.enter();
                 while !self.is_done() {
@@ -186,7 +194,7 @@ impl PoolJob {
                     {
                         break;
                     }
-                    if queued.load(Ordering::Acquire) == 0 || (ran && yields()) {
+                    if queued.load(Ordering::Acquire) == 0 || (ran && (*open || yields())) {
                         break;
                     }
                     let Some(node) = ({
@@ -212,7 +220,7 @@ impl PoolJob {
     }
 
     fn push_dag_ready(&self, node: usize) {
-        if let JobKind::Dag { queue, queued } = &self.kind {
+        if let JobKind::Dag { queue, queued, .. } = &self.kind {
             self.in_flight.0.fetch_add(1, Ordering::AcqRel);
             queue.lock().push_back(node);
             queued.fetch_add(1, Ordering::Release);
@@ -239,6 +247,8 @@ struct PoolCore {
     urgent: Line<AtomicUsize>,
     /// The threads that wait for an item.
     idle: Line<AtomicUsize>,
+    /// The threads that wait in [`WorkerPool::help_urgent_until`].
+    waiting: Line<AtomicUsize>,
     helpers: WaitSignal,
 }
 
@@ -345,6 +355,32 @@ impl Drop for PoolInner {
     }
 }
 
+/// Starts runs of the task of a [`WorkerPool::with_tasks`].
+#[derive(Clone)]
+pub struct Tasks {
+    core: Arc<PoolCore>,
+    job: Arc<PoolJob>,
+}
+
+impl Tasks {
+    /// Starts the task once more on a thread without another item.
+    pub fn push(&self) {
+        self.job.push_dag_ready(0);
+        self.core.wake.wake_many(1);
+        self.core.helpers.wake();
+    }
+}
+
+/// Takes the job off the list of its pool when dropped.
+struct Listed(Tasks);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let Tasks { core, job } = &self.0;
+        core.jobs.write().retain(|entry| !Arc::ptr_eq(entry, job));
+    }
+}
+
 /// An owned local worker pool sized by a [`ThreadCount`].
 ///
 /// Single-item and single-worker operations run inline when the caller is already on a 16 MiB
@@ -392,6 +428,7 @@ impl WorkerPool {
             jobs: RwLock::new(Vec::with_capacity(4)),
             urgent: Line(AtomicUsize::new(0)),
             idle: Line(AtomicUsize::new(0)),
+            waiting: Line(AtomicUsize::new(0)),
             helpers: WaitSignal::default(),
         });
         let workers = wake.spawn_workers(threads.get(), "splot-worker", true, |index| {
@@ -433,7 +470,8 @@ impl WorkerPool {
     #[must_use]
     #[inline]
     pub fn idle(&self) -> usize {
-        self.inner.core.idle.0.load(Ordering::Relaxed)
+        let core = &self.inner.core;
+        core.idle.0.load(Ordering::Relaxed) + core.waiting.0.load(Ordering::Relaxed)
     }
 
     /// The resolved worker count.
@@ -558,6 +596,41 @@ impl WorkerPool {
         let out = f();
         URGENT.set(outer);
         out
+    }
+
+    /// Runs `body` while the threads without another item run `task`, once for each
+    /// [`Tasks::push`]. Returns when no thread runs `task`; a push without a run by then gets none.
+    pub fn with_tasks<R>(&self, task: impl Fn() + Sync, body: impl FnOnce(&Tasks) -> R) -> R {
+        ScopedTask::with(&|_| task(), |task| {
+            let job = PoolJob::dag((VecDeque::new(), true), Arc::clone(task), None);
+            let core = Arc::clone(&self.inner.core);
+            core.jobs.write().insert(0, Arc::clone(&job));
+            let listed = Listed(Tasks { core, job });
+            body(&listed.0)
+        })
+    }
+
+    /// Runs items of urgent jobs until `done`, after whose change the caller of the change calls
+    /// [`Self::wake_waiting`]. The thread counts as [`Self::idle`] while it has no item.
+    pub fn help_urgent_until(&self, done: impl Fn() -> bool) {
+        let core = &self.inner.core;
+        while !done() {
+            let seen = core.jobs_epoch.0.load(Ordering::Acquire);
+            if core.drain_urgent() {
+                continue;
+            }
+            let changed = || done() || core.jobs_epoch.0.load(Ordering::Acquire) != seen;
+            core.waiting.0.fetch_add(1, Ordering::Relaxed);
+            if !core.wake.spin_until(changed) {
+                core.helpers.wait_once_if(|| !changed());
+            }
+            core.waiting.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Wakes the threads in [`Self::help_urgent_until`].
+    pub fn wake_waiting(&self) {
+        self.inner.core.helpers.wake();
     }
 
     /// Runs `f` on a worker-sized stack owned by this pool.
@@ -808,7 +881,7 @@ impl WorkerPool {
             }
         };
         ScopedTask::with(&run, |task| {
-            let job = PoolJob::dag(roots, Arc::clone(task), self.foreign_caller_core());
+            let job = PoolJob::dag((roots, false), Arc::clone(task), self.foreign_caller_core());
             let _ = job_slot.set(Arc::clone(&job));
             self.execute_job(&job, initial_roots);
         });
@@ -853,6 +926,31 @@ mod tests {
             }),
             [10, 11, 12, 13]
         );
+    }
+
+    #[test]
+    fn no_pushed_task_and_no_finished_task_is_missed() {
+        let p = pool(3);
+        let spin = |step: usize| {
+            let start = std::time::Instant::now();
+            while start.elapsed().as_nanos() < (step % 500 * 100) as u128 {
+                core::hint::spin_loop();
+            }
+        };
+        let ran = AtomicUsize::new(0);
+        let task = || {
+            spin(ran.load(Ordering::Relaxed) * 7);
+            ran.fetch_add(1, Ordering::Release);
+            p.wake_waiting();
+        };
+        p.with_tasks(task, |tasks| {
+            for round in 1..=20_000 {
+                spin(round);
+                tasks.push();
+                p.help_urgent_until(|| ran.load(Ordering::Acquire) == round);
+            }
+        });
+        assert_eq!(ran.into_inner(), 20_000);
     }
 
     #[test]

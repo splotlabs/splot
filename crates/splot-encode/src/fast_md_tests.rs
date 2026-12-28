@@ -968,6 +968,28 @@ fn blocks_without_a_level_are_found_before_the_transform() {
     }
 }
 
+#[test]
+fn beaten_trials_end_without_changing_the_stream() {
+    use crate::tile_writer::BEATEN;
+    for (preset, bit_depth) in [
+        (0, BitDepth::Eight),
+        (4, BitDepth::Eight),
+        (6, BitDepth::Ten),
+    ] {
+        let mut cfg = Config::new(64, 64);
+        cfg.preset = Preset::new(preset).unwrap();
+        cfg.bit_depth = bit_depth;
+        cfg.threads = splot_parallel::ThreadCount::from(1);
+        let [(ended, early), (none, full)] = [true, false].map(|on| {
+            BEATEN.set((on, 0));
+            let units = encode_units(&cfg, moving_frames(&cfg, 2));
+            (BEATEN.replace((true, 0)).1, units)
+        });
+        assert!(ended > 0 && none == 0, "preset {preset}: {ended} {none}");
+        assert!(early == full, "preset {preset}");
+    }
+}
+
 /// A page of random text in 32 shades, `step` luma levels apart, scrolled up
 /// by `lines`.
 fn text_page(cfg: &Config, pts: u64, lines: usize, step: u16) -> SourceFrame {

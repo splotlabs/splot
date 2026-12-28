@@ -249,6 +249,64 @@ fn files_compare_like_their_frames() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The visibility of an error in each block follows the weights of the metric, and
+/// a larger block has the mean of its samples. Blocks without activity, as in black
+/// bars, have none.
+#[test]
+fn visibility_follows_the_weights_of_the_metric() {
+    for case in &CASES {
+        let [source, _] = case.planes(0);
+        let source = SourceFrame::new(&case.config(), 0, source).unwrap();
+        let past = [Some(&source); 2];
+        let mut activity = Activity::new(crate::simd_backend(), &source, past, (30, 1)).unwrap();
+        let (block, weights) = activity.weights();
+        let (width, height) = (case.size.0 as usize, case.size.1 as usize);
+        let (columns, rows) = (width.div_ceil(block), height.div_ceil(block));
+        let visibility = activity.visibility((columns, rows, block));
+        if activity.sums.is_empty() {
+            assert_eq!(visibility, [0]);
+            continue;
+        }
+        let ratios = visibility.iter().zip(&weights).zip(&activity.sums);
+        let ratios: Vec<_> = ratios
+            .filter(|(_, sums)| **sums != [0; 2])
+            .map(|((&visible, weight), _)| f64::from(visible) / weight)
+            .collect();
+        for ratio in &ratios {
+            let near = (ratio / ratios[0] - 1.0).abs() < 0.01;
+            assert!(near, "{:?}: {ratio} {}", case.size, ratios[0]);
+        }
+        let area = |at: usize| {
+            let (x, y) = (at % columns * block, at / columns * block);
+            ((width - x).min(block) * (height - y).min(block)) as f64
+        };
+        let sum: f64 = (0..columns * rows)
+            .map(|at| f64::from(visibility[at]) * area(at))
+            .sum();
+        let whole = activity.visibility((1, 1, width.max(height)));
+        let mean = sum / (width * height) as f64;
+        assert!((f64::from(whole[0]) / mean - 1.0).abs() < 0.001);
+        activity.sums[..columns].fill([0; 2]);
+        let bars = activity.visibility((columns, rows, block));
+        assert!(bars[..columns].iter().all(|&visible| visible == 0));
+    }
+}
+
+/// The activity stays with a frame of the same size, and not with another size.
+#[test]
+fn a_changed_frame_of_the_same_size_keeps_the_activity() {
+    let case = &CASES[0];
+    let config = case.config();
+    let [source, _] = case.planes(0);
+    let mut frame = SourceFrame::new(&config, 0, source).unwrap();
+    let activity = Activity::new(crate::simd_backend(), &frame, [None, None], (30, 1));
+    frame.activity = Some(activity.unwrap().into());
+    let sizes = frame.plane_sizes();
+    let planes = || crate::frame::PlaneStorage::Eight(Default::default());
+    assert_eq!(frame.with_planes(sizes, planes()).activity, frame.activity);
+    assert_eq!(frame.with_planes(&sizes[1..], planes()).activity, None);
+}
+
 /// An exact frame is infinite, and a video with a coded frame that is not exact
 /// stays finite. A missing plane is NaN, and so is a video without frames.
 #[test]

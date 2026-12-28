@@ -31,6 +31,21 @@ fn preset_overrides_win_over_tune_and_fast_decode() -> Result<()> {
     Ok(())
 }
 
+/// `xpsnr_aq` replaces `ssim_aq` in the row of each content class.
+#[test]
+fn xpsnr_aq_replaces_ssim_aq() -> Result<()> {
+    for (value, expected) in [("50", (50, 0)), ("0", (0, 30))] {
+        let mut config = Config::new(64, 64);
+        config.tune = Tune::Ssim;
+        config.preset_overrides = vec![("xpsnr_aq".to_owned(), value.to_owned())];
+        let resolved = config.resolve()?;
+        for row in [resolved.normal, resolved.screen.unwrap()] {
+            assert_eq!((row.params.xpsnr_aq, row.params.ssim_aq), expected);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn default_config_is_valid() {
     assert!(Config::new(64, 64).validate().is_ok());

@@ -8,14 +8,17 @@
 use crate::encoder_syntax::{
     IntraTileSyntax, Ist, TransformBlock, TxType, recon_params_for_segment, tx_log2,
 };
+use crate::fast_hash::{FastHasher, FastMap};
 use crate::headers::KeyFrameTxParams;
 use crate::intra_frame::SourceResidualCoder;
+use core::ops::Range;
 use splot_core::headers::frame::TxMode;
 use splot_recon::{BitDepth, PlaneId, transform_block_residual_with};
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
+use crate::placed::Placed;
 use crate::preset::{PresetContext, PresetParams};
 use crate::tile_writer::{
     ResidualCoder, Result, TileWriterError, TransformDecision,
@@ -152,16 +155,88 @@ type LumaType = (TxType, Ist);
 /// [`SourceResidualCoder::type_key`].
 #[derive(Default)]
 pub(crate) struct TypeMemo {
-    types: Arc<HashMap<u64, LumaType>>,
-    /// What a trial on another thread did, in a memo of [`Self::for_trials`].
-    trial: Option<TrialTypes>,
+    types: Arc<FastMap<u64, LumaType>>,
+    /// What a trial or a shape task on another thread did.
+    log: Option<TypeLog>,
+    /// Whether the additions stay in the log, in a memo of [`Self::for_trials`].
+    apart: bool,
+    /// The types of all searches of the superblock.
+    shared: Option<Shared>,
+    /// What the current leaf did, between [`Self::start_leaf`] and [`Self::end_leaf`].
+    leaf: Option<TypeLog>,
 }
 
-/// What a trial read from the memo it started with, and what it adds to it.
+/// What a trial, a leaf or a shape task read from the memo it started with, and what it adds.
 #[derive(Default)]
-pub(crate) struct TrialTypes {
+pub(crate) struct TypeLog {
     seen: Vec<(u64, Option<LumaType>)>,
     added: Vec<(u64, LumaType)>,
+}
+
+impl TypeLog {
+    /// Whether the search codes alike when it reads `now` for `key` instead of `known`. A type that
+    /// it searched can be known by now: the block then codes alike with the same type.
+    fn stands(&self, key: u64, known: Option<LumaType>, now: Option<LumaType>) -> bool {
+        let own = || self.added.iter().find(|(added, _)| *added == key);
+        now == known || known.is_none() && now == own().map(|&(_, chosen)| chosen)
+    }
+
+    fn read(&mut self, key: u64, known: Option<LumaType>) {
+        let own = |&(added, chosen): &(u64, LumaType)| added == key && known == Some(chosen);
+        if !self.seen.contains(&(key, known)) && !self.added.iter().any(own) {
+            self.seen.push((key, known));
+        }
+    }
+}
+
+/// The types that the searches of one superblock add, each with the place that did.
+#[derive(Default)]
+pub(crate) struct SharedTypes {
+    types: RwLock<Placed<u64, LumaType>>,
+    /// The keys that got different types at two places, and their number.
+    disputed: Mutex<Vec<u64>>,
+    disputes: AtomicUsize,
+}
+
+impl SharedTypes {
+    /// The type that the last search before `place` gave `key`.
+    fn before(&self, key: u64, place: u128) -> Option<LumaType> {
+        let types = self.types.read().ok()?;
+        types.last_before(place, key).copied()
+    }
+
+    /// Drops the types that a search with the places `range` added.
+    pub(crate) fn drop_places(&self, range: &Range<u128>) {
+        if let Ok(mut types) = self.types.write() {
+            types.drop_places(range);
+        }
+    }
+
+    fn add(&self, place: u128, added: &[(u64, LumaType)]) {
+        let Ok(mut types) = self.types.write() else {
+            return;
+        };
+        for &(key, chosen) in added {
+            if types.all(key).any(|(_, other)| *other != chosen)
+                && let Ok(mut disputed) = self.disputed.lock()
+            {
+                disputed.push(key);
+                self.disputes.store(disputed.len(), Ordering::Release);
+            }
+            types.insert(place, key, chosen);
+        }
+    }
+}
+
+/// The shared types that a memo adds to.
+#[derive(Clone)]
+struct Shared {
+    types: Arc<SharedTypes>,
+    /// The place of the current node.
+    place: u128,
+    /// The first place of the task, and how many disputes it knows.
+    from: u128,
+    known: usize,
 }
 
 impl TypeMemo {
@@ -169,52 +244,171 @@ impl TypeMemo {
     pub(crate) fn for_trials(&self) -> Self {
         Self {
             types: Arc::clone(&self.types),
-            trial: Some(TrialTypes::default()),
+            log: Some(TypeLog::default()),
+            apart: true,
+            shared: self.shared.clone().filter(|_| self.log.is_some()),
+            leaf: None,
         }
     }
 
-    pub(crate) fn take_trial(&mut self) -> TrialTypes {
-        self.trial.as_mut().map(core::mem::take).unwrap_or_default()
+    /// The memo of a shape task, which reads the types that `types` has from before its place;
+    /// `from` is its first one.
+    pub(crate) fn for_task(types: Arc<SharedTypes>, from: u128) -> Self {
+        let known = types.disputes.load(Ordering::Acquire);
+        Self {
+            log: Some(TypeLog::default()),
+            shared: Some(Shared {
+                types,
+                place: from,
+                from,
+                known,
+            }),
+            ..Self::default()
+        }
     }
 
-    /// Adds the types of `trial`; `false`, without them, when the memo no longer
-    /// has what the trial read.
-    pub(crate) fn merge(&mut self, trial: TrialTypes) -> Result<bool> {
-        let mut seen = trial.seen.iter();
-        let same = seen.all(|(key, known)| self.types.get(key) == known.as_ref());
-        if same && !trial.added.is_empty() {
-            self.own()?.extend(trial.added);
+    /// Gives what this memo adds from `place` on to the shape tasks too.
+    pub(crate) fn share(&mut self, types: &Arc<SharedTypes>, place: u128) {
+        match &mut self.shared {
+            Some(shared) => shared.place = place,
+            None => {
+                self.shared = Some(Shared {
+                    types: Arc::clone(types),
+                    place,
+                    from: 0,
+                    known: 0,
+                });
+            }
         }
-        Ok(same)
+    }
+
+    /// Whether a search before this task gave a block another type than the task read.
+    pub(crate) fn disputed(&mut self) -> bool {
+        let (Some(shared), Some(log)) = (&mut self.shared, &self.log) else {
+            return false;
+        };
+        let disputes = shared.types.disputes.load(Ordering::Acquire);
+        if disputes == shared.known {
+            return false;
+        }
+        let keys = shared.types.disputed.lock();
+        let keys = keys.map_or(Vec::new(), |keys| keys[shared.known..].to_vec());
+        shared.known += keys.len();
+        keys.iter().any(|&key| {
+            let read = log.seen.iter().find(|(seen, _)| *seen == key);
+            let now = read.and_then(|_| shared.types.before(key, shared.from));
+            now.is_some() && read.is_some_and(|&(_, known)| !log.stands(key, known, now))
+        })
+    }
+
+    /// Starts the log of a leaf that a task can code again.
+    pub(crate) fn start_leaf(&mut self) {
+        self.leaf = Some(TypeLog::default());
+    }
+
+    pub(crate) fn end_leaf(&mut self) -> Option<TypeLog> {
+        self.leaf.take()
+    }
+
+    pub(crate) fn take_log(&mut self) -> TypeLog {
+        self.log.as_mut().map(core::mem::take).unwrap_or_default()
+    }
+
+    /// Adds the types of `log`; `false`, without them, when the memo no longer has what its search
+    /// read.
+    pub(crate) fn merge(&mut self, log: &TypeLog, of_trial: bool) -> Result<bool> {
+        for (key, known) in &log.seen {
+            let now = self.find(*key);
+            if !log.stands(*key, *known, now) {
+                return Ok(false);
+            }
+        }
+        if self.log.is_some() {
+            for &(key, known) in &log.seen {
+                if !self.types.contains_key(&key) {
+                    self.note(key, known)?;
+                }
+            }
+        }
+        if let Some(leaf) = &mut self.leaf {
+            for &(key, known) in &log.seen {
+                leaf.read(key, known);
+            }
+        }
+        for own in [&mut self.log, &mut self.leaf].into_iter().flatten() {
+            own.added.extend_from_slice(&log.added);
+        }
+        if !log.added.is_empty() {
+            if let Some(shared) = self.shared.as_ref().filter(|_| of_trial) {
+                shared.types.add(shared.place, &log.added);
+            }
+            self.own()?.extend(log.added.iter().copied());
+        }
+        Ok(true)
     }
 
     pub(crate) fn clear(&mut self) -> Result<()> {
+        self.shared = None;
         self.own()?.clear();
         Ok(())
     }
 
+    /// The type of `key` in this memo, or in a task, of the searches before its place.
+    fn find(&self, key: u64) -> Option<LumaType> {
+        let shared = self.shared.as_ref().filter(|_| self.log.is_some());
+        let before = || shared.and_then(|shared| shared.types.before(key, shared.place));
+        self.types.get(&key).copied().or_else(before)
+    }
+
+    /// Logs that `key`, which this memo does not have, was `known` to the searches before it.
+    fn note(&mut self, key: u64, known: Option<LumaType>) -> Result<()> {
+        if let Some(log) = &mut self.log {
+            log.seen.push((key, known));
+        }
+        if let Some(known) = known {
+            self.own()?.insert(key, known);
+        }
+        Ok(())
+    }
+
     /// The types, which no trial reads any more.
-    fn own(&mut self) -> Result<&mut HashMap<u64, LumaType>> {
+    fn own(&mut self) -> Result<&mut FastMap<u64, LumaType>> {
         Arc::get_mut(&mut self.types).ok_or(TileWriterError::Shape("type memo in use by a trial"))
     }
 
-    pub(crate) fn get(&mut self, key: u64) -> Option<LumaType> {
-        let known = self.types.get(&key).copied();
-        let Some(TrialTypes { seen, added }) = &mut self.trial else {
-            return known;
-        };
-        let own = added.iter().rev().find(|(other, _)| *other == key);
-        own.map(|&(_, chosen)| chosen).or_else(|| {
-            seen.push((key, known));
-            known
-        })
+    pub(crate) fn get(&mut self, key: u64) -> Result<Option<LumaType>> {
+        if !self.apart {
+            let mut known = self.types.get(&key).copied();
+            if known.is_none() && self.log.is_some() {
+                known = self.find(key);
+                self.note(key, known)?;
+            }
+            if let Some(leaf) = &mut self.leaf {
+                leaf.read(key, known);
+            }
+            return Ok(known);
+        }
+        let added = self.log.iter().flat_map(|log| log.added.iter().rev());
+        let own = added.copied().find(|(other, _)| *other == key);
+        if let Some((_, chosen)) = own {
+            return Ok(Some(chosen));
+        }
+        let known = self.find(key);
+        if let Some(log) = &mut self.log {
+            log.seen.push((key, known));
+        }
+        Ok(known)
     }
 
     pub(crate) fn insert(&mut self, key: u64, chosen: LumaType) -> Result<()> {
-        if let Some(trial) = &mut self.trial {
-            trial.added.push((key, chosen));
-        } else {
+        for log in [&mut self.log, &mut self.leaf].into_iter().flatten() {
+            log.added.push((key, chosen));
+        }
+        if !self.apart {
             self.own()?.insert(key, chosen);
+            if let Some(shared) = &self.shared {
+                shared.types.add(shared.place, &[(key, chosen)]);
+            }
         }
         Ok(())
     }
@@ -233,7 +427,7 @@ impl SourceResidualCoder<'_> {
         if self.types.is_none() {
             return Ok(None);
         }
-        let mut key = DefaultHasher::new();
+        let mut key = FastHasher::default();
         (tx.x, tx.y, tx.tx_size).hash(&mut key);
         (self.qindex, self.lambda.sse_per_bit_q16()).hash(&mut key);
         (syntax.leaf_is_inter(), self.trial).hash(&mut key);
@@ -254,7 +448,10 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
         (key, plan): (Option<u64>, &LumaTypePlan<'_>),
     ) -> Result<Option<TransformDecision>> {
-        let known = key.and_then(|key| self.types.as_mut()?.get(key));
+        let known = match (key, &mut self.types) {
+            (Some(key), Some(types)) => types.get(key)?,
+            _ => None,
+        };
         let Some((tx_type, ist)) = known else {
             return Ok(None);
         };
@@ -397,19 +594,23 @@ mod tests {
         let mut memo = TypeMemo::default();
         memo.insert(1, dct).unwrap();
         let [mut first, mut second, mut third] = [(); 3].map(|()| memo.for_trials());
-        assert_eq!((first.get(1), first.get(2)), (Some(dct), None));
+        let known = |trial: &mut TypeMemo, key| trial.get(key).unwrap();
+        assert_eq!([1, 2].map(|key| known(&mut first, key)), [Some(dct), None]);
         first.insert(2, idtx).unwrap();
-        assert_eq!(first.get(2), Some(idtx));
-        assert_eq!(second.get(2), None);
-        assert_eq!(third.get(1), Some(dct));
+        assert_eq!(known(&mut first, 2), Some(idtx));
+        assert_eq!(known(&mut second, 2), None);
+        assert_eq!(known(&mut third, 1), Some(dct));
         third.insert(3, dct).unwrap();
         assert!(memo.insert(4, dct).is_err(), "trials still read the memo");
-        let [first, second, third] = [first, second, third].map(|mut trial| trial.take_trial());
-        assert!(memo.merge(first).unwrap());
-        assert!(!memo.merge(second).unwrap(), "a miss that is now a hit");
-        assert!(memo.merge(third).unwrap());
+        let [first, second, third] = [first, second, third].map(|mut trial| trial.take_log());
+        assert!(memo.merge(&first, true).unwrap());
+        assert!(
+            !memo.merge(&second, true).unwrap(),
+            "a miss that is now a hit"
+        );
+        assert!(memo.merge(&third, true).unwrap());
         assert_eq!(
-            [1, 2, 3].map(|key| memo.get(key)),
+            [1, 2, 3].map(|key| known(&mut memo, key)),
             [dct, idtx, dct].map(Some)
         );
     }

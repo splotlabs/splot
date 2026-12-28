@@ -66,6 +66,7 @@ pub(crate) fn configure_frame(
     refs: &EncoderReferences,
     plan: &GopFrame,
     source: &SourceFrame,
+    importance: Option<tpl::FrameImportance<'_>>,
     grid: (usize, usize, usize),
     (qindex, bit_depth, chroma, frame_qm, bru_enabled): (
         u32,
@@ -92,6 +93,7 @@ pub(crate) fn configure_frame(
         preset,
         plan,
         source,
+        importance,
         grid,
         (qindex, bit_depth, chroma),
         frame_qm,
@@ -123,6 +125,7 @@ pub(crate) fn plan_frame(
     preset: &PresetParams,
     plan: &GopFrame,
     source: &SourceFrame,
+    importance: Option<tpl::FrameImportance<'_>>,
     grid: (usize, usize, usize),
     (qindex, bit_depth, chroma): (u32, BitDepth, ChromaFormatIdc),
     frame_qm_level: Option<u8>,
@@ -134,7 +137,18 @@ pub(crate) fn plan_frame(
     if preset.segmentation == 0 {
         return Ok(None);
     }
-    let activity = tpl::ssim_lambda_log2(refs.backend, source, grid, 100, None);
+    let activity: Vec<i32> = if let Some(importance) = importance.filter(|i| i.xpsnr_aq > 0) {
+        let visibility = tpl::FrameImportance {
+            strength: 0,
+            ..importance
+        };
+        let moves = visibility.superblock_quant(grid).into_iter();
+        moves
+            .map(|(_, lambda_log2)| i32::from(lambda_log2))
+            .collect()
+    } else {
+        tpl::ssim_lambda_log2(refs.backend, source, grid, 100, None)
+    };
     let floor = 1 - qindex as i16;
     if preset.segmentation == 1 {
         let alt_q = tpl::SEGMENT_LAMBDA_LOG2.map(|log2| tpl::quant_of(log2).0.max(floor));

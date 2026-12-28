@@ -53,6 +53,17 @@ pub struct FlatDequant {
 }
 
 impl FlatDequant {
+    #[cfg(target_arch = "x86_64")]
+    fn inputs_fit(largest: u32, scale: Option<&Self>) -> bool {
+        let level = match scale {
+            Some(dq) => {
+                (u64::from(largest) * u64::from(dq.dc.max(dq.ac)) + 4) >> (3 + dq.denom_shift)
+            }
+            None => u64::from(largest),
+        };
+        i16::try_from(level).is_ok()
+    }
+
     /// The flat dequantization by the `dc_quant` and `ac_quant` quantizers and `dq_denom`, or `None` when `dq_denom` is not a power of two.
     #[must_use]
     pub const fn new(dc_quant: u32, ac_quant: u32, dq_denom: u32) -> Option<Self> {
@@ -341,6 +352,9 @@ pub struct InverseTransformAdd {
     col: InverseTransform2dDim,
     w_log2: u8,
     h_log2: u8,
+    width: u8,
+    height: u8,
+    max_coeffs: u16,
     row_shift: u8,
     col_shift: u8,
     rescale: bool,
@@ -413,6 +427,7 @@ impl InverseTransformAdd {
         )
     }
 
+    #[inline]
     pub(crate) const fn of(
         row: InverseTransform2dDim,
         col: InverseTransform2dDim,
@@ -425,18 +440,15 @@ impl InverseTransformAdd {
         if w_log2 < 2 || w_log2 > max_log2 || h_log2 < 2 || h_log2 > max_log2 || !shifts_valid {
             return None;
         }
-        #[cfg(target_arch = "x86_64")]
-        let (Some(row_pass), Some(col_pass)) = (
-            avx2::Pass::of(row, 1 << w_log2),
-            avx2::Pass::of(col, 1 << h_log2),
-        ) else {
-            return None;
-        };
+        let (width, height) = (1 << w_log2, 1 << h_log2);
         Some(Self {
             row,
             col,
             w_log2: w_log2 as u8,
             h_log2: h_log2 as u8,
+            width,
+            height,
+            max_coeffs: (Self::adj_side(width) * Self::adj_side(height)) as u16,
             row_shift,
             col_shift,
             rescale,
@@ -448,7 +460,7 @@ impl InverseTransformAdd {
                 )
             ),
             #[cfg(target_arch = "x86_64")]
-            passes: (row_pass, col_pass),
+            passes: (avx2::Pass::of(row, w_log2), avx2::Pass::of(col, h_log2)),
             #[cfg(target_arch = "aarch64")]
             passes: (
                 neon::Pass::of(row, 1 << if w_log2 < 5 { w_log2 } else { 5 }),
@@ -458,27 +470,32 @@ impl InverseTransformAdd {
     }
 
     const fn w(self) -> usize {
-        1 << self.w_log2
+        self.width as usize
     }
 
     const fn h(self) -> usize {
-        1 << self.h_log2
+        self.height as usize
     }
 
-    const fn adj_side(log2: u8) -> usize {
-        1 << if cfg!(target_arch = "aarch64") && log2 > 5 {
-            5
+    const fn adj_side(side: u8) -> usize {
+        if cfg!(target_arch = "aarch64") && side > 32 {
+            32
         } else {
-            log2
+            side as usize
         }
     }
 
     pub(crate) const fn adj_w(self) -> usize {
-        Self::adj_side(self.w_log2)
+        Self::adj_side(self.width)
     }
 
     pub(crate) const fn adj_h(self) -> usize {
-        Self::adj_side(self.h_log2)
+        Self::adj_side(self.height)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn whole_rows(&self, len: usize) -> bool {
+        len & (self.w() - 1) == 0
     }
 
     /// Adds the transform of `coeffs` at `bit_depth` to the block at the start of `dst`, whose rows are `stride` apart, using `backend`.
@@ -493,72 +510,81 @@ impl InverseTransformAdd {
         stride: usize,
         scratch: &mut InverseTransformAddScratch,
     ) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = backend.avx512_v4()
-            && self.w_log2 >= 4
-            && self.try_add_v4(v4, &(coeffs, dequant, bit_depth, stride), dst, scratch)
-        {
-            return true;
-        }
-        self.add_base(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline(never)]
-    fn try_add_v4<T: ReconSample>(
-        &self,
-        v4: splot_core::simd::Avx512V4,
-        &(coeffs, dequant, bit_depth, stride): &(&[i32], Option<FlatDequant>, BitDepth, usize),
-        dst: &mut [T],
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
-        let (w, h) = (self.w(), self.h());
-        if !self.fits(dst.len(), stride) || coeffs.len() > w * h || !coeffs.len().is_multiple_of(w)
+        if !T::supports_bit_depth(bit_depth)
+            || coeffs.len() > usize::from(self.max_coeffs)
+            || !self.fits(dst.len(), stride)
         {
             return false;
         }
-        if let Some(dst_u16) = T::u16_slice_mut(&mut *dst) {
-            return crate::avx512_v4::itx_words(
-                v4,
-                self,
-                dequant,
-                coeffs,
-                false,
-                (dst_u16, stride, bit_depth),
-                &mut scratch[0],
-            );
+        if coeffs.is_empty() {
+            return true;
         }
-        if bit_depth == BitDepth::Eight
-            && let Some(dst_u8) = T::u8_slice_mut(&mut *dst)
+        let w = self.w();
+        #[cfg(target_arch = "x86_64")]
+        if self.whole_rows(coeffs.len()) {
+            let v4 = backend.avx512_v4().filter(|_| w >= 16);
+            if let Some(words) = T::u16_slice_mut(&mut *dst) {
+                if let Some(token) = v4
+                    && crate::avx512_v4::itx_words(
+                        token,
+                        self,
+                        dequant,
+                        coeffs,
+                        false,
+                        (words, stride, bit_depth),
+                        &mut scratch[0],
+                    )
+                {
+                    return true;
+                }
+                if let Some(token) = backend.avx2_token()
+                    && avx2::transform_words(
+                        token,
+                        self,
+                        dequant,
+                        coeffs,
+                        false,
+                        (words, stride, bit_depth),
+                        &mut scratch[0],
+                    )
+                {
+                    return true;
+                }
+            } else if let Some(bytes) = T::u8_slice_mut(&mut *dst) {
+                if let Some(token) = v4
+                    && crate::avx512_v4::itx_u8(
+                        token,
+                        self,
+                        dequant,
+                        coeffs,
+                        false,
+                        bytes,
+                        stride,
+                        &mut scratch[0],
+                    )
+                {
+                    return true;
+                }
+                if let Some(token) = backend.avx2_token() {
+                    let sink = avx2::Sink::Add { dst: bytes, stride };
+                    avx2::transform(token, self, dequant, coeffs, false, sink, &mut scratch[0]);
+                    return true;
+                }
+            }
+        }
+        if let Some(words) = T::u16_slice_mut(&mut *dst)
+            && let Some(value) = self.flat_residual(coeffs, dequant, bit_depth)
         {
-            return crate::avx512_v4::itx_u8(
-                v4,
-                self,
-                dequant,
-                coeffs,
-                false,
-                dst_u8,
-                stride,
-                &mut scratch[0],
+            let block = (0, stride, w, self.h());
+            crate::reconstruct::add_constant_u16_rows_with(
+                backend,
+                words,
+                block,
+                value,
+                bit_depth.max_sample(),
             );
+            return true;
         }
-        false
-    }
-
-    #[expect(
-        clippy::inline_always,
-        reason = "measured inverse transform add hot path"
-    )]
-    #[inline(always)]
-    fn add_base<T: ReconSample>(
-        &self,
-        backend: SimdBackend,
-        coeffs: &[i32],
-        (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
         #[cfg(target_arch = "aarch64")]
         if self.w_log2 > 5 || self.h_log2 > 5 {
             return self.add_scaled_with(
@@ -570,33 +596,10 @@ impl InverseTransformAdd {
                 scratch,
             );
         }
-        let (w, h) = (self.w(), self.h());
-        if !self.fits(dst.len(), stride) || coeffs.len() > w * h {
-            return false;
-        }
-        #[cfg(target_arch = "x86_64")]
-        let avx2 = backend
-            .avx2_token()
-            .filter(|_| coeffs.len().is_multiple_of(w));
-        #[cfg(target_arch = "x86_64")]
-        if let (Some(token), Some(dst)) = (avx2, T::u16_slice_mut(&mut *dst)) {
-            let block = (dst, stride, bit_depth);
-            if avx2::transform_words(token, self, dequant, coeffs, false, block, &mut scratch[0]) {
-                return true;
-            }
-        }
+        #[cfg(target_arch = "aarch64")]
+        let h = self.h();
         #[cfg(target_arch = "aarch64")]
         if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst)) {
-            if let Some(residual) = self.flat_residual(coeffs, dequant, bit_depth) {
-                crate::reconstruct::add_constant_u16_rows_with(
-                    backend,
-                    words,
-                    (0, stride, w, h),
-                    residual,
-                    bit_depth.max_sample(),
-                );
-                return true;
-            }
             let (input, block) = ((coeffs, w, dequant), (words, stride, bit_depth));
             let Err(coded) = neon::add_words(token, *self, input, block, &mut scratch[1]) else {
                 return true;
@@ -607,48 +610,29 @@ impl InverseTransformAdd {
             let t = self.transform8(dequant, bit_depth);
             return self.run_add(backend, t, (coeffs, w, coded > 0), dst, stride, scratch);
         }
-        let Some(dst) = T::u8_slice_mut(dst).filter(|_| bit_depth == BitDepth::Eight) else {
-            return self.run_add(
-                backend,
-                self.transform8(dequant, bit_depth),
-                (coeffs, w, false),
-                dst,
-                stride,
-                scratch,
-            );
-        };
-        #[cfg(target_arch = "x86_64")]
-        if let Some(token) = avx2 {
-            let sink = avx2::Sink::Add { dst, stride };
-            avx2::transform(token, self, dequant, coeffs, false, sink, &mut scratch[0]);
-            return true;
-        }
         #[cfg(target_arch = "aarch64")]
-        if let Some(token) = backend.neon_token() {
-            match coeffs {
-                [] => {}
-                [dc, rest @ ..] if self.flat && rest.len() < w && rest.iter().all(|&c| c == 0) => {
-                    neon::add_flat(token, *self, (*dc, dequant), (dst, stride));
-                }
-                _ if w * h <= 32 => neon::add_small(token, *self, (coeffs, dequant), (dst, stride)),
-                _ => neon::add(
+        if let Some(token) = backend.neon_token()
+            && let Some(dst) = T::u8_slice_mut(&mut *dst)
+        {
+            if self.flat
+                && let Some(dc) = dc_prefix(coeffs, w)
+            {
+                neon::add_flat(token, *self, (dc, dequant), (dst, stride));
+            } else if w * h <= 32 {
+                neon::add_small(token, *self, (coeffs, dequant), (dst, stride));
+            } else {
+                neon::add(
                     token,
                     *self,
                     (coeffs, w, dequant),
                     (dst, stride),
                     &mut scratch[0],
-                ),
+                );
             }
             return true;
         }
-        self.run_add(
-            backend,
-            self.transform8(dequant, bit_depth),
-            (coeffs, w, false),
-            dst,
-            stride,
-            scratch,
-        )
+        let t = self.transform8(dequant, bit_depth);
+        self.run_add(backend, t, (coeffs, w, false), dst, stride, scratch)
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -663,21 +647,8 @@ impl InverseTransformAdd {
         scratch: &mut InverseTransformAddScratch,
     ) -> bool {
         let adj_w = self.adj_w();
-        if !self.fits(dst.len(), stride) || coeffs.len() > adj_w * self.adj_h() {
-            return false;
-        }
         let mut wide = false;
         if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst)) {
-            if let Some(res) = self.flat_residual(coeffs, dequant, bit_depth) {
-                crate::reconstruct::add_constant_u16_rows_with(
-                    backend,
-                    words,
-                    (0, stride, self.w(), self.h()),
-                    res,
-                    bit_depth.max_sample(),
-                );
-                return true;
-            }
             let block = (words, stride, bit_depth);
             let Err(coded) =
                 neon::add_scaled_words(token, *self, (coeffs, dequant), block, scratch)
@@ -689,28 +660,19 @@ impl InverseTransformAdd {
                 wide = true;
             }
         } else if let Some(token) = backend.neon_token()
-            && bit_depth == BitDepth::Eight
             && let Some(dst) = T::u8_slice_mut(&mut *dst)
         {
-            match coeffs {
-                [] => {}
-                [dc, rest @ ..]
-                    if self.flat && rest.len() < adj_w && rest.iter().all(|&c| c == 0) =>
-                {
-                    neon::add_flat(token, *self, (*dc, dequant), (dst, stride));
-                }
-                _ => neon::add_scaled(token, *self, (coeffs, dequant), (dst, stride), scratch),
+            if self.flat
+                && let Some(dc) = dc_prefix(coeffs, adj_w)
+            {
+                neon::add_flat(token, *self, (dc, dequant), (dst, stride));
+            } else {
+                neon::add_scaled(token, *self, (coeffs, dequant), (dst, stride), scratch);
             }
             return true;
         }
-        self.run_add(
-            backend,
-            self.transform8(dequant, bit_depth),
-            (coeffs, adj_w, wide),
-            dst,
-            stride,
-            scratch,
-        )
+        let t = self.transform8(dequant, bit_depth);
+        self.run_add(backend, t, (coeffs, adj_w, wide), dst, stride, scratch)
     }
 
     /// Adds the secondary and primary inverse transforms using either row-major coefficients or the active primary-scan prefix, using `backend`.
@@ -858,54 +820,32 @@ impl InverseTransformAdd {
     ) -> bool {
         let (w, aw, ah) = (self.w(), self.adj_w(), self.adj_h());
         let tile = &mut tile[..aw * ah / 2];
+        if !T::supports_bit_depth(t.bit_depth) || !run(backend, t, input, tile, rows, false) {
+            return false;
+        }
+        let max = t.bit_depth.max_sample() as i16;
         #[cfg(target_arch = "aarch64")]
         if (w, self.h()) != (aw, ah) {
-            if (T::u8_slice_mut(&mut *dst).is_some() && t.bit_depth != BitDepth::Eight)
-                || !run(backend, t, input, tile, rows, false)
-            {
-                return false;
-            }
             let scale = (aw, w / aw, self.h() / ah);
-            let max = t.bit_depth.max_sample() as i16;
             splot_core::with_simd!(backend, simd => add_tile_scaled(simd, tile, scale, dst, stride, max));
             return true;
         }
         if let Some(dst) = T::u8_slice_mut(&mut *dst) {
-            if t.bit_depth != BitDepth::Eight || !run(backend, t, input, tile, rows, false) {
-                return false;
-            }
             splot_core::with_simd!(backend, simd => add_tile_u8(simd, tile, w, dst, stride));
-            return true;
-        }
-        let Some(dst) = T::u16_slice_mut(dst) else {
-            return false;
-        };
-        let max = t.bit_depth.max_sample() as i16;
-        if w >= 8
-            && input.1 == w
-            && let Some(value) = self.flat_residual(input.0, t.dequant, t.bit_depth)
-        {
-            crate::reconstruct::add_constant_u16_rows_with(
-                backend,
-                dst,
-                (0, stride, w, self.h()),
-                value,
-                t.bit_depth.max_sample(),
-            );
-            return true;
-        }
-        if !run(backend, t, input, tile, rows, false) {
+        } else if let Some(dst) = T::u16_slice_mut(dst) {
+            splot_core::with_simd!(backend, simd => add_tile_u16(simd, tile, w, (dst, stride), max));
+        } else {
             return false;
         }
-        splot_core::with_simd!(backend, simd => add_tile_u16(simd, tile, w, (dst, stride), max));
         true
     }
 
-    fn fits(self, len: usize, stride: usize) -> bool {
-        (self.h() - 1)
-            .checked_mul(stride)
-            .and_then(|span| span.checked_add(self.w()))
-            .is_some_and(|span| stride >= self.w() && span <= len)
+    fn fits(&self, len: usize, stride: usize) -> bool {
+        let w = self.w();
+        stride >= w
+            && stride
+                .checked_mul(self.h())
+                .is_some_and(|end| end - stride + w <= len)
     }
 
     const fn transform8(self, dequant: Option<FlatDequant>, bit_depth: BitDepth) -> Transform8 {
@@ -934,13 +874,8 @@ impl InverseTransformAdd {
         if !self.flat {
             return None;
         }
-        let (&dc, rest) = coeffs.split_first()?;
-        if rest.len() >= self.adj_w() || rest.iter().fold(0, |bits, &coeff| bits | coeff) != 0 {
-            return None;
-        }
-        let dc = dequant.map_or(dc, |dq| {
-            dequant_coefficient(dc, dq.dc, 1 << dq.denom_shift, bit_depth)
-        });
+        let t = self.transform8(dequant, bit_depth);
+        let dc = dc_only(&t, coeffs, t.w)?;
         let (row_bound, col_bound) = bounds(bit_depth);
         let round = |v: i32, shift: u8| (v + (1 << (shift - 1))) >> shift;
         let dc = if self.rescale {
@@ -970,30 +905,32 @@ pub(crate) fn inverse_transform_2d_8bit(
         InverseTransformAdd::of(t.row, t.col, dims, (t.row_shift, t.col_shift), t.rescale)
     };
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = backend.avx512_v4()
-        && t.w >= 16
-        && let Some(shape) = shape().filter(|s| s.w() == t.w && s.h() == t.h)
-        && crate::avx512_v4::itx_residual(
-            v4,
-            &shape,
-            t.dequant,
-            dequant,
-            t.bit_depth,
-            residual,
-            scratch,
-        )
-    {
-        return true;
-    }
+    let v4 = backend.avx512_v4().filter(|_| t.w >= 16);
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token()
-        && t.bit_depth == crate::BitDepth::Eight
-        && dequant.len().is_multiple_of(t.w)
-        && let Some(shape) = shape().filter(|s| s.w() == t.w && s.h() == t.h)
+        && (t.bit_depth == BitDepth::Eight || v4.is_some())
+        && let Some(shape) = shape()
+        && shape.w() == t.w
+        && shape.h() == t.h
     {
-        let sink = avx2::Sink::Residual(residual);
-        avx2::transform(token, &shape, t.dequant, dequant, false, sink, scratch);
-        return true;
+        if let Some(v4) = v4
+            && crate::avx512_v4::itx_residual(
+                v4,
+                &shape,
+                t.dequant,
+                dequant,
+                t.bit_depth,
+                residual,
+                scratch,
+            )
+        {
+            return true;
+        }
+        if t.bit_depth == BitDepth::Eight && shape.whole_rows(dequant.len()) {
+            let sink = avx2::Sink::Residual(residual);
+            avx2::transform(token, &shape, t.dequant, dequant, false, sink, scratch);
+            return true;
+        }
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(token) = backend.neon_token()
@@ -1015,13 +952,41 @@ fn valid(t: &Transform8, dequant: &[i32]) -> bool {
     dequant.len() <= t.w * t.h && matches!(t.w, 4 | 8 | 16 | 32) && matches!(t.h, 4 | 8 | 16 | 32)
 }
 
+#[inline]
+fn dc_prefix(coeffs: &[i32], w: usize) -> Option<i32> {
+    use fearless_simd::prelude::*;
+    if coeffs.len() > w {
+        return None;
+    }
+    let &dc = coeffs.first()?;
+    #[cfg(target_arch = "x86_64")]
+    let s = fearless_simd::Level::baseline().as_sse2()?;
+    #[cfg(target_arch = "aarch64")]
+    let s = fearless_simd::Level::baseline().as_neon()?;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let s = fearless_simd::Fallback::new();
+    let (chunks, tail) = coeffs.as_chunks::<4>();
+    let bits = if let Some((first, rest)) = chunks.split_first() {
+        let ac = i32x4::load_array(s, [dc, 0, 0, 0]) ^ i32x4::from_slice(s, first);
+        let all = rest.iter().fold(ac, |v, row| v | i32x4::from_slice(s, row));
+        if tail.is_empty() {
+            all
+        } else {
+            all | i32x4::from_slice(s, coeffs.last_chunk::<4>()?)
+        }
+    } else {
+        let a = coeffs.get(1).copied().unwrap_or(0);
+        let b = coeffs.get(2).copied().unwrap_or(0);
+        i32x4::load_array(s, [0, a, b, 0])
+    };
+    bits.simd_eq(i32x4::splat(s, 0)).all_true().then_some(dc)
+}
+
 fn dc_only(t: &Transform8, dequant: &[i32], in_w: usize) -> Option<i32> {
-    let (&dc, rest) = dequant.split_first()?;
-    (rest.len() < in_w && rest.iter().all(|&coeff| coeff == 0)).then(|| {
-        t.dequant.map_or(dc, |dq| {
-            dequant_coefficient(dc, dq.dc, 1 << dq.denom_shift, t.bit_depth)
-        })
-    })
+    let dc = dc_prefix(dequant, in_w)?;
+    Some(t.dequant.map_or(dc, |dq| {
+        dequant_coefficient(dc, dq.dc, 1 << dq.denom_shift, t.bit_depth)
+    }))
 }
 
 const fn bounds(bit_depth: crate::BitDepth) -> (i32, i32) {
@@ -1176,17 +1141,33 @@ fn transform<S: Simd>(
         && (1..=2).contains(&rows.coded)
         && let Some((kernel, true)) = col
     {
-        let (dc, ac) = (kernel.row(0).0[0], kernel.row(1).0);
+        let ac = kernel.row(1).0;
         let chunks = pass.w / 8;
         let input = scratch.as_chunks::<8>().0;
         for c in 0..chunks {
-            let even = i32x8::load_array_ref(simd, &input[c]).mul_weight(i32x8::splat(simd, dc));
+            let even = i32x8::load_array_ref(simd, &input[c]) << 6;
             let odd = if rows.coded == 2 {
                 i32x8::load_array_ref(simd, &input[chunks + c])
             } else {
                 i32x8::splat(simd, 0)
             };
+            #[cfg(target_arch = "x86_64")]
+            let narrow = {
+                use fearless_simd::prelude::*;
+                matches!(simd.level(), fearless_simd::Level::Sse2(_))
+                    && ((odd << 16) >> 16).simd_eq(odd).all_true()
+            };
             for (r, &weight) in ac.iter().take(pass.h / 2).enumerate() {
+                #[cfg(target_arch = "x86_64")]
+                let v = if narrow {
+                    simd.pairwise_dot_product_i16x16(
+                        odd.bitcast(),
+                        i32x8::splat(simd, weight & 0xffff).bitcast(),
+                    )
+                } else {
+                    odd.mul_weight(i32x8::splat(simd, weight))
+                };
+                #[cfg(not(target_arch = "x86_64"))]
                 let v = odd.mul_weight(i32x8::splat(simd, weight));
                 for (y, sum) in [(r, even + v), (pass.h - 1 - r, even - v)] {
                     put_out(
@@ -1669,6 +1650,109 @@ fn col_pass<S: Simd, V: Lanes<S>, const M: usize, const SPLIT: bool, const REV: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dc_prefix_rejects_each_nonzero_ac_lane() {
+        let mut seed = 0x726b_8839;
+        let mut row = [0; 33];
+        for width in [4, 8, 16, 32] {
+            for n in 0..=width + 1 {
+                row[0] = crate::lcg_next(&mut seed) as i32;
+                assert_eq!(
+                    dc_prefix(&row[..n], width),
+                    (1..=width).contains(&n).then_some(row[0])
+                );
+                for i in 1..n {
+                    row[i] = [i32::MIN, i32::MAX, 1, -1][i % 4];
+                    assert_eq!(dc_prefix(&row[..n], width), None, "{width} {n} {i}");
+                    row[i] = 0;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_add_validates_storage_and_preserves_the_prediction() {
+        let block = InverseTransformAdd::new(0, 4, 4, false).unwrap();
+        let (_, backend) = crate::kernel_backend::policy_and_backend();
+        let mut scratch = [[i32::MAX; 1024]; 2];
+        let mut bytes = [215u8; 16 + 15 * 19];
+        let mut words = [913u16; 16 + 15 * 19];
+        let q8 = (None, BitDepth::Eight);
+        let q10 = (None, BitDepth::Ten);
+        for (len, stride, expected) in [
+            (301, 19, true),
+            (300, 19, false),
+            (301, 15, false),
+            (301, 0, false),
+            (301, usize::MAX, false),
+        ] {
+            let b = &mut bytes[..len];
+            let w = &mut words[..len];
+            assert_eq!(
+                block.add_with(backend, &[], q8, b, stride, &mut scratch),
+                expected
+            );
+            assert_eq!(
+                block.add_with(backend, &[], q10, w, stride, &mut scratch),
+                expected
+            );
+        }
+        assert!(!block.add_with(backend, &[], q10, &mut bytes, 19, &mut scratch));
+        assert_eq!(bytes, [215; 301]);
+        assert_eq!(words, [913; 301]);
+        assert_eq!(scratch, [[i32::MAX; 1024]; 2]);
+    }
+
+    #[test]
+    fn short_dct_columns_match_signed_matrix_products() {
+        let (_, backend) = crate::kernel_backend::policy_and_backend();
+        let col = Some((select_kernel(8, InverseTransform1dType::Dct).unwrap(), true));
+        let load = Load {
+            rescale: false,
+            dequant: None,
+        };
+        let mut seed = 0x7dc7_04a5;
+        let mut scratch = [0; 1024];
+        let mut tile = [0; 32];
+        for i in 0..24 {
+            for x in 0..8 {
+                scratch[x] = (crate::lcg_next(&mut seed) as i32) >> 15;
+                scratch[8 + x] = match i {
+                    0 => [0, -1, 32_767, -32_768][x % 4],
+                    1 => [32_768, -32_769, 131_071, -131_072][x % 4],
+                    _ => (crate::lcg_next(&mut seed) as i32) >> (15 + i % 3),
+                };
+            }
+            for coded in [1, 2] {
+                let rows = Rows {
+                    input: &[],
+                    in_w: 8,
+                    coded,
+                    load,
+                    shift: 0,
+                    bound: 1 << 17,
+                };
+                let pass = ColPass {
+                    w: 8,
+                    h: 8,
+                    shift: 11,
+                    bound: 1024,
+                    residual: false,
+                };
+                splot_core::with_simd!(backend, simd => transform(simd,(None,col),(rows,true),pass,&mut tile,&mut scratch));
+                let expected: [i16; 64] = core::array::from_fn(|j| {
+                    let x = j % 8;
+                    let y = j / 8;
+                    let sum = (0..coded)
+                        .map(|k| scratch[k * 8 + x] * DCT_KERNEL8[k][y])
+                        .sum::<i32>();
+                    ((sum + 1024) >> 11) as i16
+                });
+                assert_eq!(tile.as_slice(), tile_words(&expected));
+            }
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]

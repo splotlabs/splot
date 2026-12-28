@@ -57,7 +57,7 @@ fn check_sec<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
             continue;
         };
         let (dq, mut deq) = (dqp!(24, 36, aw, ah, 2, bd), vec![0; aw * ah]);
-        for transpose in [false, true] {
+        for (transpose, limit) in [(false, 200), (true, 200), (false, 32768), (true, 32768)] {
             let sec = SecondaryInverseTransform {
                 w: aw,
                 h: ah,
@@ -69,13 +69,16 @@ fn check_sec<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                 bit_depth: bd,
             };
             let q: Vec<_> = (0..=aw * ah / 2)
-                .map(|_| lcg(&mut rng, 400) - 200)
+                .map(|_| lcg(&mut rng, 2 * limit) - limit as i32)
                 .collect();
             let pred: Vec<T> = (0..st * bh)
                 .map(|_| T::try_from_u16(lcg(&mut rng, max + 1) as u16).unwrap())
                 .collect();
             let (mut exp, mut dst, mut scr) = (pred.clone(), pred, [[i32::MAX; 1024]; 2]);
             let coded = deq_sec(be, &dq, &q, Some(&sec), &mut deq).unwrap();
+            if bd == BitDepth::Ten && limit > 200 {
+                assert!(deq[..coded].iter().any(|c| c.unsigned_abs() > 32767));
+            }
             assert!(tbl.add_with(be, &deq[..coded], (None, bd), &mut exp, st, &mut scr));
             let r = tbl.add_secondary_quant_with(
                 be,

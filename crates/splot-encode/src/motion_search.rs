@@ -516,12 +516,17 @@ impl MotionSearch {
                 let Some((first, row)) = found else {
                     return;
                 };
+                let nearest = MotionVector {
+                    row: (y * FULL) << level,
+                    col: pred_mv.col,
+                };
+                let room = best.0.saturating_sub(self.rate(nearest, pred_mv));
                 let least = row.iter().copied().min();
-                if least.is_none_or(|sad| u64::from(sad) >= best.0) {
+                if least.is_none_or(|sad| u64::from(sad) >= room) {
                     return;
                 }
                 for (x, &sad) in (first..).zip(row) {
-                    if u64::from(sad) >= best.0 {
+                    if u64::from(sad) >= room {
                         continue;
                     }
                     let mv = MotionVector {

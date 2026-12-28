@@ -27,7 +27,7 @@ use splot_decode::codec_shared::prediction::inter::block::residual::{
 };
 use splot_decode::codec_shared::prediction::inter::block::resolve::{
     CompoundMotionSyntax, InterBlockSyntax, InterMotionSyntax, MvResolutionState,
-    ResolvedInterBlock, SingleMotionSyntax, compound_motion, compound_mv_stack,
+    ResolvedInterBlock, SingleMotionSyntax, WarpModelSource, compound_motion, compound_mv_stack,
     predict_by_translation_under_integer_mv, resolve_inter_block, resolve_single, single_mode_mv,
     single_mv_stack, warp_motion,
 };
@@ -1317,7 +1317,15 @@ impl EncoderInterTile {
                 })
             }
             InterMotionSyntax::Warp(warp) => {
-                self.with_resolution_state(block, |state| warp_motion(block, syntax, warp, state))
+                let listed = !matches!(warp.source, WarpModelSource::Candidate);
+                let stack =
+                    listed.then(|| self.list_stack(block, (false, warp.use_temporal_first)));
+                self.with_resolution_state(block, |state| {
+                    let need = usize::from(warp.ref_mv_idx);
+                    let search =
+                        || single_mv_stack(block, false, warp.use_temporal_first, state, need);
+                    warp_motion(block, syntax, warp, || stack.unwrap_or_else(search), state)
+                })
             }
             InterMotionSyntax::Bru => Ok(ResolvedInterBlock {
                 mv: [MotionVector::ZERO, MotionVector::ZERO],
@@ -1333,10 +1341,14 @@ impl EncoderInterTile {
                     let candidate = || resolve::compound_candidate(block, c, state);
                     compound_motion(block, syntax, c, candidate, state)
                 }
-                InterMotionSyntax::Warp(w) => warp_motion(block, syntax, w, state),
+                InterMotionSyntax::Warp(w) => {
+                    let need = usize::from(w.ref_mv_idx);
+                    let stack = || single_mv_stack(block, false, w.use_temporal_first, state, need);
+                    warp_motion(block, syntax, w, stack, state)
+                }
                 InterMotionSyntax::Bru => Ok(ResolvedInterBlock { ..resolved }),
             })?;
-            let read = |r: &ResolvedInterBlock| (r.mv, r.blend);
+            let read = |r: &ResolvedInterBlock| (r.mv, r.warp_params, r.blend);
             assert_eq!(read(&resolved), read(&decoded), "{block:?}: a kept stack");
         }
         Ok(resolved)

@@ -45,7 +45,7 @@ use crate::kernels::tcq::{TcqScratch, tcq};
 use crate::kernels::{ForwardTransform2d, Quantizer, kernels};
 use crate::level::removal_timing_obu;
 use crate::loop_filter::{CodedTile, FilteredFrame, FirstPass, FrameDecisions, finish_frame};
-use crate::mode_decision::refine_tree;
+use crate::mode_decision::{TrialScratch, TrialWorkers, refine_tree};
 use crate::motion_search::MotionSearch;
 use crate::padded_source::Source;
 use crate::palette::PaletteSearch;
@@ -728,13 +728,14 @@ impl IntraFrameCoder {
         })
     }
 
-    /// The importance of the blocks of `plan`, unless `src` has another size
-    /// than the lookahead frames.
+    /// The importance of the blocks of `plan`, unless `src` has another size than the
+    /// frames of the lookahead.
     fn importance(&self, plan: &GopFrame, src: &SourceFrame) -> Option<tpl::FrameImportance<'_>> {
         let max_size = (self.params.width, self.params.height);
         crate::resize::frame_size_override(src, max_size)
             .is_none()
-            .then(|| self.window.importance.frame(plan.display_index))?
+            .then(|| self.window.importance.frame(plan))
+            .flatten()
     }
 
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of `plan`
@@ -894,6 +895,7 @@ impl IntraFrameCoder {
                 &state.references,
                 plan,
                 source,
+                self.importance(plan, source),
                 self.superblock_grid(plan, source),
                 (
                     qindex,
@@ -1131,7 +1133,6 @@ impl IntraFrameCoder {
         let open_loop_slice = motion.map_or(&[][..], MotionSearch::open_loop);
         let guide = self.preset.guide(context);
         let fast_inputs = crate::fast_md::FastMdInputs {
-            guide: guide.as_ref(),
             preset,
             context,
             motion,
@@ -1230,6 +1231,7 @@ impl IntraFrameCoder {
                 );
                 coder.importance = importance.map(|f| tpl::SuperblockImportance::new(f, lambda));
                 coder.intrabc = bv_search;
+                coder.guide = guide.as_ref();
                 coder.context = context;
                 coder.opfl_refine_type = tools.2.5;
                 coder.cancel = Some(&self.cancel);
@@ -1262,7 +1264,8 @@ impl IntraFrameCoder {
                     trace: trace.as_ref(),
                 });
             }
-            let sb_rows = writer.superblock_grid().0;
+            let grid = writer.superblock_grid();
+            let sb_rows = grid.0;
             let trial_worker = || {
                 let refs = &state.references;
                 let mut syntax =
@@ -1270,38 +1273,45 @@ impl IntraFrameCoder {
                 syntax.samples.set_source(padded)?;
                 Ok((syntax, new_coder()))
             };
-            let workers = self.pool.as_ref();
+            let threads = self.pool.as_ref().filter(|pool| pool.threads().get() > 1);
+            let inputs = (&fast_inputs, guide.as_ref());
             let workers =
-                workers.map(|pool| crate::mode_decision::TrialWorkers::new(pool, &trial_worker));
-            if wavefront && sb_rows > 1 {
-                let row_writer = || new_writer(tile).and_then(with_source);
-                let row_coder = || {
-                    let mut c = new_coder();
-                    c.workers = workers.as_ref();
-                    c
+                threads.map(|pool| TrialWorkers::new(pool, &trial_worker, inputs, grid.0 * grid.1));
+            let code = || {
+                if wavefront && sb_rows > 1 {
+                    let row_writer = || new_writer(tile).and_then(with_source);
+                    let row_coder = || {
+                        let mut c = new_coder();
+                        c.workers.clone_from(&workers);
+                        c
+                    };
+                    return wavefront::code_tile(
+                        self.pool.as_ref(),
+                        writer,
+                        row_writer,
+                        row_coder,
+                        search,
+                    );
+                }
+                let mut coder = new_coder();
+                coder.workers.clone_from(&workers);
+                let mut decisions = if may_replay {
+                    FrameDecisions::default()
+                } else {
+                    FrameDecisions::without_replay()
                 };
-                return wavefront::code_tile(
-                    self.pool.as_ref(),
-                    writer,
-                    row_writer,
-                    row_coder,
-                    search,
-                );
-            }
-            let mut coder = new_coder();
-            coder.workers = workers.as_ref();
-            let mut decisions = if may_replay {
-                FrameDecisions::default()
-            } else {
-                FrameDecisions::without_replay()
+                while writer.next_superblock_root().is_some() {
+                    let decided = search(&mut writer, &mut coder)?;
+                    decisions
+                        .write_superblock(&mut writer, decided, &mut coder)
+                        .map_err(coding("superblock"))?;
+                }
+                CodedTile::finish(writer, decisions).map_err(coding("tile finish"))
             };
-            while writer.next_superblock_root().is_some() {
-                let decided = search(&mut writer, &mut coder)?;
-                decisions
-                    .write_superblock(&mut writer, decided, &mut coder)
-                    .map_err(coding("superblock"))?;
+            match &workers {
+                Some(workers) => workers.serve(code),
+                None => code(),
             }
-            CodedTile::finish(writer, decisions).map_err(coding("tile finish"))
         })?;
         let intra = intra.into_inner().map_err(|_| Error::Unsupported {
             what: "intra cells of a search that panicked",
@@ -1506,6 +1516,9 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) palette: PaletteSearch,
     /// The block hashes of the frame source, in a frame with IntraBC.
     pub(crate) intrabc: Option<&'a BvSearch>,
+    /// The preset of the first search of each superblock, with a
+    /// [`PresetParams::guide_margin`].
+    pub(crate) guide: Option<&'a PresetParams>,
     /// The context of the frame's [`crate::preset::Levels`] fields.
     pub(crate) context: PresetContext,
     /// Active frame `opfl_refine_type` (§ 5.18.3.2): `0` none, `1` switchable, `2` all.
@@ -1515,9 +1528,9 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// The decision trace of the superblock in search.
     pub(crate) trace: Option<crate::trace::SearchTrace>,
     /// Per-superblock scratch buffers reused across the superblock searches.
-    pub(crate) trial_scratch: crate::mode_decision::TrialScratch,
+    pub(crate) trial_scratch: TrialScratch,
     /// The workers of the tile that take leaf trials when idle.
-    pub(crate) workers: Option<&'a crate::mode_decision::TrialWorkers<'a>>,
+    pub(crate) workers: Option<Arc<TrialWorkers<'a>>>,
     /// The buffers of the first partition pass, reused in the same way.
     pub(crate) first_pass: Option<crate::fast_md::FirstPass>,
 }
@@ -1561,6 +1574,7 @@ impl<'a> SourceResidualCoder<'a> {
             types: None,
             palette: PaletteSearch::default(),
             intrabc: None,
+            guide: None,
             context: PresetContext::default(),
             opfl_refine_type: match (preset.opfl, preset.opfl_refine_all) {
                 (false, _) => gop::REFINE_NONE,
@@ -1569,7 +1583,7 @@ impl<'a> SourceResidualCoder<'a> {
             },
             cancel: None,
             trace: None,
-            trial_scratch: crate::mode_decision::TrialScratch::default(),
+            trial_scratch: TrialScratch::default(),
             workers: None,
             first_pass: None,
         }

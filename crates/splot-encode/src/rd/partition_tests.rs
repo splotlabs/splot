@@ -8,7 +8,7 @@ use core::result::Result;
 use super::*;
 use crate::encoder_syntax::Samples;
 use crate::preset::{PRESETS, PresetParams};
-use crate::rd::partition::{Candidates, PartitionSearch, search_partition};
+use crate::rd::partition::{Candidates, PartitionSearch, ShapeHooks, search_partition};
 use crate::tile_writer::LeafChoice;
 use splot_recon::BitDepth;
 
@@ -90,6 +90,8 @@ impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
     }
 }
 
+impl<F: Fn(Rect) -> RdCost> ShapeHooks for Synthetic<F> {}
+
 impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
     type Node = Rect;
     type Saved = Vec<Rect>;
@@ -138,10 +140,6 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
             ],
             _ => Vec::new(),
         })
-    }
-
-    fn key(&self, (x, y, w, h): Rect) -> u64 {
-        u64::from(x) << 48 | u64::from(y) << 32 | u64::from(w) << 16 | u64::from(h)
     }
 
     fn block_log2(&self, (_, _, w, h): Rect) -> Result<(u32, u32), Self::Error> {

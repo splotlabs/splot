@@ -123,7 +123,7 @@ impl TemporalBandPlan {
                     })?;
                     if self.tip_mode {
                         if let Some(refs) = self.tip { prepare_tip_field(backend, &mut field, refs, self.config.step, self.config.unit_size8, self.fill_tip_holes)?; }
-                    } else { fill_temporal_sampling_gaps(&mut field, self.config.step, self.config.unit_size8); }
+                    } else { fill_temporal_sampling_gaps(backend, &mut field, self.config.step, self.config.unit_size8); }
                     Ok(())
                 })();
                 let finished = trajectories.map(OwnedTrajectoryBand::finish);

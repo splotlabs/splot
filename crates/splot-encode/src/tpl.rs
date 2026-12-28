@@ -26,6 +26,12 @@
 //! The moves average to zero over the blocks weighted by `e / (e + D)`, the
 //! share of a block's coefficients that the quantizer leaves: a flat block
 //! costs no bits, so its move must not push up the blocks that do.
+//!
+//! With `xpsnr_aq` the superblocks of every frame also move by how visible an error
+//! is in them. A later block that copies an error shows it with its own visibility,
+//! so a block takes the mean over the units of noise that it answers for. These
+//! moves average to zero with each block counted once, as in the XPSNR paper, where
+//! the weights of a frame are 1 on average.
 
 mod importance;
 
@@ -90,7 +96,7 @@ pub(crate) struct TplFrame {
     /// The suggested change to the base qindex.
     pub(crate) qindex_offset: i16,
     /// The [`BlockLog`] of each block in raster order; empty for a frame
-    /// below the top layer.
+    /// below the top layer without `xpsnr_aq`.
     pub(crate) block_importance: Vec<BlockLog>,
 }
 
@@ -101,6 +107,9 @@ pub(crate) struct BlockLog {
     pub(crate) log2: u16,
     /// Its weight in a mean, at least one.
     pub(crate) weight: u16,
+    /// `log2` in Q8 of the mean visibility of an error of this block in its frame and
+    /// in the later ones that copy it (`xpsnr::Activity::visibility`); 0 without.
+    pub(crate) visibility: u16,
 }
 
 /// The block importances the encoder hands its frame coder.
@@ -110,17 +119,21 @@ pub(crate) struct BlockImportance {
     pub(crate) grid: (usize, usize, usize),
     /// The `tpl_delta_q` strength in percent.
     pub(crate) strength: u8,
+    /// The `xpsnr_aq` strength in percent.
+    pub(crate) xpsnr_aq: u8,
     /// [`TplFrame::block_importance`] by display index.
     pub(crate) frames: BTreeMap<u64, Vec<BlockLog>>,
 }
 
 impl BlockImportance {
-    /// The importance of the blocks of `display_index`, a key or base frame.
-    pub(crate) fn frame(&self, display_index: u64) -> Option<FrameImportance<'_>> {
+    /// The importance of the blocks of `plan`. Only a key or base frame moves them by
+    /// what later frames predict from them.
+    pub(crate) fn frame(&self, plan: &GopFrame) -> Option<FrameImportance<'_>> {
         Some(FrameImportance {
-            logs: self.frames.get(&display_index)?,
+            logs: self.frames.get(&plan.display_index)?,
             grid: self.grid,
-            strength: self.strength,
+            strength: if plan.layer == 0 { self.strength } else { 0 },
+            xpsnr_aq: self.xpsnr_aq,
         })
     }
 }
@@ -330,7 +343,9 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                 complexity: passed.complexity,
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
                 qindex_offset: offset as i16,
-                block_importance: if frame.layer == 0 {
+                block_importance: if frame.layer == 0
+                    || !lookahead.visibility(frame.display_index).is_empty()
+                {
                     passed.importance
                 } else {
                     Vec::new()
@@ -384,6 +399,7 @@ impl Window<'_> {
             complexity: 0,
             importance: Vec::with_capacity(intra.len()),
         };
+        let visibility = self.lookahead.visibility(display);
         for (index, &cost) in intra.iter().enumerate() {
             let [first, second] = closest(
                 cost,
@@ -396,9 +412,12 @@ impl Window<'_> {
             let own = received[slot][index];
             let coded_error =
                 first.map_or_else(|| satd_error(u64::from(cost)), |(_, block)| block.error);
+            let visible = u64::from(visibility.get(index).copied().unwrap_or(0));
+            let visible = (ONE * visible + own.visible_noise) / (ONE + own.noise);
             passed.importance.push(BlockLog {
                 log2: log2_ratio((ONE + own.noise) >> 8),
                 weight: coded_weight(coded_error, self.noise),
+                visibility: log2_q8((visible as u32).max(1)) as u16,
             });
             let Some((_, block)) = first else {
                 continue;
@@ -416,7 +435,11 @@ impl Window<'_> {
                     0
                 };
                 if let Some(target) = target {
-                    let amount = Received { cost, noise };
+                    let amount = Received {
+                        cost,
+                        noise,
+                        visible_noise: noise * visible,
+                    };
                     spread(
                         &mut received[target],
                         (cols, rows),
@@ -513,6 +536,8 @@ struct Received {
     cost: u64,
     /// In units of quantization noise, [`ONE`] each.
     noise: u64,
+    /// `noise`, each unit times its visibility in the later block.
+    visible_noise: u64,
 }
 
 /// The share of its intra cost and of `received` that a block takes from its
@@ -682,6 +707,31 @@ fn ssim_scores<T: ReconSample>(
     luma: &[T],
     size: PlaneSize,
     depth_shift: u8,
+    grid: (usize, usize, usize),
+) -> Vec<Option<i64>> {
+    #[cfg(target_arch = "x86_64")]
+    if size.width() >= 64
+        && grid.2 >= 64
+        && let Some(wide) = backend.avx512_token()
+    {
+        use fearless_simd::Simd as _;
+        return wide.vectorize(
+            #[inline(always)]
+            || ssim_scores_simd(wide, luma, size, depth_shift, grid),
+        );
+    }
+    crate::kernels::encode_simd!(Some(backend), simd =>
+        ssim_scores_simd(simd, luma, size, depth_shift, grid)
+    )
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn ssim_scores_simd<S: fearless_simd::Simd, T: ReconSample>(
+    simd: S,
+    luma: &[T],
+    size: PlaneSize,
+    depth_shift: u8,
     (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
 ) -> Vec<Option<i64>> {
     let width = size.width();
@@ -690,51 +740,241 @@ fn ssim_scores<T: ReconSample>(
     let per_sb = (sb_luma / SSIM_BLOCK).max(1);
     let mut sb_vals = Vec::with_capacity(per_sb * per_sb);
     let mut scores = Vec::with_capacity(sb_rows * sb_cols);
-    crate::kernels::encode_simd!(Some(backend), simd => {
-        for index in 0..sb_rows * sb_cols {
-            let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
-            sb_vals.clear();
-            for r in row..(row + per_sb).min(rows) {
-                let end_c = (col + per_sb).min(cols);
-                let mut c = col;
-                while c + 1 < end_c {
+    for index in 0..sb_rows * sb_cols {
+        let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
+        sb_vals.clear();
+        for r in row..(row + per_sb).min(rows) {
+            let end_c = (col + per_sb).min(cols);
+            let mut c = col;
+            #[cfg(target_arch = "x86_64")]
+            if simd.level().as_avx2().is_some() {
+                while c + 8 <= end_c {
                     let at = (r * width + c) * SSIM_BLOCK;
-                    let block = luma.get(at..).unwrap_or_default();
-                    for (sum, squares) in moments8x8_pair(simd, block, width) {
-                        let variance = (64 * squares - sum * sum) >> shift;
-                        sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
-                    }
-                    c += 2;
+                    let values = variances8x8(simd, &luma[at..], width, u32::from(shift));
+                    sb_vals.extend_from_slice(&values);
+                    c += 8;
                 }
-                if c < end_c {
-                    let at = (r * width + c) * SSIM_BLOCK;
-                    let block = luma.get(at..).unwrap_or_default();
-                    let (sum, squares) = moments8x8(simd, block, width);
+            }
+            while c + 1 < end_c {
+                let at = (r * width + c) * SSIM_BLOCK;
+                let block = luma.get(at..).unwrap_or_default();
+                for (sum, squares) in moments8x8_pair(simd, block, width) {
                     let variance = (64 * squares - sum * sum) >> shift;
                     sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
                 }
+                c += 2;
             }
-            let len = sb_vals.len();
-            scores.push((len != 0).then(|| {
-                let log = |v: u16| i64::from(log2_q8(u32::from(v) + 936));
-                let (i2, i3, i4) = (len / 4, len * 3 / 8, len / 2);
-                let (lo, &mut v4, _) = sb_vals.select_nth_unstable(i4);
-                let (lo, v3) = if i3 < lo.len() {
-                    let (prefix, &mut v, _) = lo.select_nth_unstable(i3);
-                    (prefix, v)
-                } else {
-                    (lo, v4)
-                };
-                let v2 = if i2 < lo.len() {
-                    *lo.select_nth_unstable(i2).1
-                } else {
-                    v3
-                };
-                (log(v2) + 2 * log(v3) + log(v4)) / 4
-            }));
+            if c < end_c {
+                let at = (r * width + c) * SSIM_BLOCK;
+                let block = luma.get(at..).unwrap_or_default();
+                let (sum, squares) = moments8x8(simd, block, width);
+                let variance = (64 * squares - sum * sum) >> shift;
+                sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
+            }
         }
-    });
+        #[cfg(target_arch = "x86_64")]
+        if sb_vals.len() >= 32 {
+            use fearless_simd::{prelude::*, u16x32};
+            let count = sb_vals.len();
+            let first = sb_vals[0];
+            let same = {
+                #[inline(always)]
+                |a: &[u16]| u16x32::from_slice(simd, a).simd_eq(first).all_true()
+            };
+            if fearless_simd::u16x8::from_slice(simd, &sb_vals[..8])
+                .simd_eq(first)
+                .all_true()
+                && sb_vals.chunks_exact(32).all(same)
+                && (count.is_multiple_of(32) || same(&sb_vals[count - 32..]))
+            {
+                scores.push(Some(ssim_blend([first; 3])));
+                continue;
+            }
+            let padded = count.next_power_of_two();
+            if simd.level().as_avx2().is_some() {
+                sb_vals.resize(padded, u16::MAX);
+                scores.push(Some(ssim_blend(full_ranks(simd, &mut sb_vals, count))));
+                continue;
+            }
+        }
+        scores.push(ssim_score(&mut sb_vals));
+    }
+
     scores
+}
+
+/// Eight neighboring blocks. Column sums fit i16 at 8 × 1023 and
+/// both variance terms fit u32 at (64 × 1023)².
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn variances8x8<S: fearless_simd::Simd, T: ReconSample>(
+    simd: S,
+    block: &[T],
+    stride: usize,
+    shift: u32,
+) -> [u16; 8] {
+    use fearless_simd::{i16x32, i32x16, prelude::*, u32x8};
+    let mut low = i16x32::splat(simd, 0);
+    let mut high = low;
+    let mut low_sq = i32x16::splat(simd, 0);
+    let mut high_sq = low_sq;
+    for y in 0..8 {
+        let samples = block[y * stride..][..64].as_chunks::<16>().0;
+        let lanes = {
+            #[inline(always)]
+            |i: usize| T::lanes(simd, &samples[i]).cast_signed()
+        };
+        let left = simd.combine_i16x16(lanes(0), lanes(1));
+        let right = simd.combine_i16x16(lanes(2), lanes(3));
+        low += left;
+        high += right;
+        low_sq += left.pairwise_dot_product(left);
+        high_sq += right.pairwise_dot_product(right);
+    }
+    let reduce = {
+        #[inline(always)]
+        |a: i32x16<S>, b: i32x16<S>| {
+            let (even, odd) = a.deinterleave(b);
+            let (lo, hi) = (even + odd).split();
+            let (even, odd) = lo.deinterleave(hi);
+            (even + odd).cast_unsigned()
+        }
+    };
+    let sum = reduce(low.pairwise_widening_add(), high.pairwise_widening_add());
+    let squares = reduce(low_sq, high_sq);
+    let variance = ((squares << 6) - sum * sum) >> shift;
+    let (a, b) = variance
+        .min(u32x8::splat(simd, MAX_SSIM_TWICE_VAR_Q4 as u32))
+        .split();
+    simd.saturating_narrow_u32x4(a, b).to_array()
+}
+
+#[inline(never)]
+fn ssim_score(sb_vals: &mut [u16]) -> Option<i64> {
+    let len = sb_vals.len();
+    (len != 0).then(|| {
+        let (i2, i3, i4) = (len / 4, len * 3 / 8, len / 2);
+        let (lo, &mut v4, _) = sb_vals.select_nth_unstable(i4);
+        let (lo, v3) = if i3 < lo.len() {
+            let (prefix, &mut v, _) = lo.select_nth_unstable(i3);
+            (prefix, v)
+        } else {
+            (lo, v4)
+        };
+        let v2 = if i2 < lo.len() {
+            *lo.select_nth_unstable(i2).1
+        } else {
+            v3
+        };
+        ssim_blend([v2, v3, v4])
+    })
+}
+
+fn ssim_blend([v2, v3, v4]: [u16; 3]) -> i64 {
+    let log = |v: u16| i64::from(log2_q8(u32::from(v) + 936));
+    (log(v2) + 2 * log(v3) + log(v4)) / 4
+}
+
+/// Sort padded variances in place and read the ranks for the original count.
+/// Padding exceeds the cap. A run with a fully padded upper half needs no merge.
+/// In each 32-lane bitonic merge, `flip` is the XOR distance to a lane's
+/// partner and `step` selects which lane takes the smaller value.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn full_ranks<S: fearless_simd::Simd>(simd: S, values: &mut [u16], count: usize) -> [u16; 3] {
+    use fearless_simd::{prelude::*, u8x64, u16x32};
+    debug_assert!(values.len().is_power_of_two() && values.len() >= 32);
+    let bytes = u8x64::load_array(simd, core::array::from_fn(|i| i as u8));
+    let lanes = u16x32::load_array(simd, core::array::from_fn(|i| i as u16));
+    let compare = {
+        #[inline(always)]
+        |a: u16x32<S>, step: u16, flip: u8| {
+            let order = bytes ^ (2 * flip);
+            let b = if simd.level().as_avx512().is_some() {
+                simd.swizzle_dyn_u16x32(a, order)
+            } else {
+                let swapped = simd.swizzle_dyn_within_blocks_u16x32(a, order & 15);
+                let (low, high) = swapped.split();
+                let (low, high) = if flip & 16 != 0 {
+                    (high, low)
+                } else {
+                    (low, high)
+                };
+                if flip & 8 == 0 {
+                    low.combine(high)
+                } else {
+                    let (lo0, lo1) = low.split();
+                    let (hi0, hi1) = high.split();
+                    lo1.combine(lo0).combine(hi1.combine(hi0))
+                }
+            };
+            (lanes & step)
+                .simd_eq(u16x32::splat(simd, 0))
+                .select(a.min(b), a.max(b))
+        }
+    };
+    let rows = values.as_chunks_mut::<32>().0;
+    let active = count.div_ceil(32);
+    for row in rows.iter_mut().take(active) {
+        let mut a = u16x32::load_array(simd, *row);
+        for (step, flip) in [
+            (1, 1),
+            (2, 3),
+            (1, 1),
+            (4, 7),
+            (2, 2),
+            (1, 1),
+            (8, 15),
+            (4, 4),
+            (2, 2),
+            (1, 1),
+            (16, 31),
+            (8, 8),
+            (4, 4),
+            (2, 2),
+            (1, 1),
+        ] {
+            a = compare(a, step, flip);
+        }
+        *row = a.to_array();
+    }
+    let mut width = 2;
+    while width <= rows.len() {
+        for (i, run) in rows.chunks_exact_mut(width).enumerate() {
+            if i * width + width / 2 >= active {
+                break;
+            }
+            let (left, right) = run.split_at_mut(width / 2);
+            for (x, y) in left.iter_mut().zip(right.iter_mut().rev()) {
+                let a = u16x32::load_array(simd, *x);
+                let b = simd.reverse_u16x32(u16x32::load_array(simd, *y));
+                *x = a.min(b).to_array();
+                *y = simd.reverse_u16x32(a.max(b)).to_array();
+            }
+            let mut step = width / 4;
+            while step > 0 {
+                for group in run.chunks_exact_mut(2 * step) {
+                    let (lo, hi) = group.split_at_mut(step);
+                    for (x, y) in lo.iter_mut().zip(hi) {
+                        let a = u16x32::load_array(simd, *x);
+                        let b = u16x32::load_array(simd, *y);
+                        *x = a.min(b).to_array();
+                        *y = a.max(b).to_array();
+                    }
+                }
+                step /= 2;
+            }
+            for row in run.iter_mut() {
+                let mut a = u16x32::load_array(simd, *row);
+                for step in [16, 8, 4, 2, 1] {
+                    a = compare(a, step, step as u8);
+                }
+                *row = a.to_array();
+            }
+        }
+        width *= 2;
+    }
+    [values[count / 4], values[count * 3 / 8], values[count / 2]]
 }
 
 /// Adds `amount` to the blocks of `target` under block `(col, row)` moved by
@@ -762,6 +1002,7 @@ fn spread(
             let block = &mut target[r as usize * cols + c as usize];
             block.cost += amount.cost * area / (side * side);
             block.noise += amount.noise * area / (side * side);
+            block.visible_noise += amount.visible_noise * area / (side * side);
         }
     }
 }
@@ -772,7 +1013,9 @@ mod tests {
     use core::num::NonZeroU32;
 
     use super::*;
+    use crate::preset::PresetParams;
     use crate::test_simd_backend as backend;
+    use crate::xpsnr::Activity;
 
     use crate::config::Config;
     use crate::gop::{GopPlanner, GopStep};
@@ -789,6 +1032,67 @@ mod tests {
     /// A textured superblock takes a larger lambda than a flat one, the moves
     /// sum to about zero, and 10-bit samples four times the 8-bit ones move
     /// it alike.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn ssim_rank_network_keeps_the_unpadded_octiles() {
+        use fearless_simd::Simd as _;
+        fn check<S: fearless_simd::Simd>(s: S) {
+            for n in [32usize, 33, 63, 64, 65, 123, 256, 511, 544, 1024] {
+                for step in [0, 1, 7, 193, 6139] {
+                    let mut values: Vec<u16> =
+                        (0..n).map(|i| ((i * step + 3) % 6145) as u16).collect();
+                    let mut sorted = values.clone();
+                    sorted.sort_unstable();
+                    values.resize(n.next_power_of_two(), u16::MAX);
+                    let want = [sorted[n / 4], sorted[3 * n / 8], sorted[n / 2]];
+                    assert_eq!(full_ranks(s, &mut values, n), want);
+                }
+            }
+        }
+        let b = backend();
+        if let Some(t) = b.avx512_token() {
+            t.vectorize(
+                #[inline(always)]
+                || check(t),
+            );
+        } else {
+            crate::kernels::encode_simd!(Some(b), t => check(t));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn ssim_variances_keep_the_eight_blocks_separate() {
+        use fearless_simd::Simd as _;
+        fn check<S: fearless_simd::Simd>(s: S, bytes: &[u8], words: &[u16], expected: [u16; 8]) {
+            assert_eq!(variances8x8(s, bytes, 67, 7), expected);
+            assert_eq!(variances8x8(s, words, 67, 11), expected);
+        }
+
+        let deltas = [0u16, 1, 2, 7, 9, 20, 27, 128];
+        let words: Vec<u16> = (0..67 * 8)
+            .map(|i| {
+                let x = i % 67;
+                if x < 64 && x % 2 == 0 {
+                    1023 - 4 * deltas[x / 8]
+                } else {
+                    1023
+                }
+            })
+            .collect();
+        let bytes: Vec<u8> = words.iter().map(|&v| (v >> 2) as u8).collect();
+        let expected = deltas.map(|d| (8 * u32::from(d).pow(2)).min(6144) as u16);
+        let b = backend();
+        if let Some(t) = b.avx512_token() {
+            t.vectorize(
+                #[inline(always)]
+                || check(t, &bytes, &words, expected),
+            );
+        } else {
+            crate::kernels::encode_simd!(Some(b), t => check(t, &bytes, &words, expected));
+        }
+    }
+
     #[test]
     fn ssim_lambda_follows_the_block_variance() {
         let (width, height) = (64, 32);
@@ -962,10 +1266,12 @@ mod tests {
         let amount = Received {
             cost: 64,
             noise: 127,
+            visible_noise: 254,
         };
         spread(&mut received, (2, 2), (0, 0), (-1, 3), amount);
         assert_eq!(received.map(|r| r.cost), [35, 0, 21, 0]);
         assert_eq!(received.map(|r| r.noise), [69, 0, 41, 0]);
+        assert_eq!(received.map(|r| r.visible_noise), [138, 0, 83, 0]);
     }
 
     #[test]
@@ -988,32 +1294,78 @@ mod tests {
         assert_eq!(slots(400, &[400, 500]), [None; 2]);
     }
 
+    /// The model of three still frames in the coding order 0, 2, 1, with the
+    /// visibility of their errors when `xpsnr_aq` is set.
+    fn still_model(xpsnr_aq: u8, noise: u32, goes_on: bool) -> (Vec<TplFrame>, [Vec<u32>; 3]) {
+        let config = Config::new(64, 64);
+        let params = PresetParams {
+            xpsnr_aq,
+            ..*config.preset.params()
+        };
+        let mut lookahead = Lookahead::new(&config, &params, None);
+        let still = frame(&config, 0, 0, 0);
+        for i in 0..3 {
+            let mut frame = still.clone();
+            let past = (i > 0).then_some(&still);
+            let activity = Activity::new(crate::simd_backend(), &still, [past; 2], (30, 1));
+            frame.activity = Some(activity.unwrap().into());
+            lookahead.push(&frame, i);
+        }
+        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 2);
+        let plan: Vec<GopFrame> = [1, 2]
+            .into_iter()
+            .flat_map(|len| planner.plan(len).unwrap())
+            .filter_map(|step| match step {
+                GopStep::Code(frame) => Some(frame),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let options = TplOptions {
+            goes_on,
+            noise,
+            ..TplOptions::default()
+        };
+        let model = analyze(&mut lookahead, &plan, None, options);
+        (model, [0, 1, 2].map(|i| lookahead.visibility(i).to_vec()))
+    }
+
+    /// The picture of a new page is new in its first frame, which hides errors, and
+    /// stands still in the later frames, which show them. The page takes the mean of
+    /// the frames that copy it, and only its own without copies.
+    #[test]
+    fn blocks_take_the_visibility_of_the_frames_that_copy_them() {
+        let (model, [new, still, last]) = still_model(100, 100, false);
+        assert_eq!(still, last);
+        assert!(new.iter().zip(&still).all(|(new, still)| new < still));
+        let log = |visible: u64| log2_q8(visible as u32) as u16;
+        let logs = |model: &TplFrame| {
+            let blocks = model.block_importance.iter();
+            blocks.map(|block| block.visibility).collect::<Vec<_>>()
+        };
+        let pairs = || new.iter().zip(&still);
+        let page =
+            pairs().map(|(&new, &still)| log((2 * u64::from(new) + 3 * u64::from(still)) / 5));
+        assert_eq!(logs(&model[0]), page.collect::<Vec<_>>());
+        for later in &model[1..] {
+            assert_eq!(
+                logs(later),
+                still.iter().map(|&v| log(v.into())).collect::<Vec<_>>()
+            );
+        }
+        let (alone, _) = still_model(100, 0, false);
+        assert_eq!(
+            logs(&alone[0]),
+            new.iter().map(|&v| log(v.into())).collect::<Vec<_>>()
+        );
+    }
+
     /// On still content every block passes all its units on, a quarter to each
     /// of two references; without quantization noise nothing is passed on. When
     /// the scene goes on, the base frame counts two more mini-GOPs.
     #[test]
     fn still_blocks_pass_their_units_to_their_references() {
         let logs = |noise, goes_on| {
-            let config = Config::new(64, 64);
-            let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
-            for i in 0..3 {
-                lookahead.push(&frame(&config, i, 0, 0), i);
-            }
-            let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 2);
-            let plan: Vec<GopFrame> = [1, 2]
-                .into_iter()
-                .flat_map(|len| planner.plan(len).unwrap())
-                .filter_map(|step| match step {
-                    GopStep::Code(frame) => Some(frame),
-                    GopStep::ShowExisting { .. } => None,
-                })
-                .collect();
-            let options = TplOptions {
-                goes_on,
-                noise,
-                ..TplOptions::default()
-            };
-            let model = analyze(&mut lookahead, &plan, None, options);
+            let (model, _) = still_model(0, noise, goes_on);
             assert!(model[2].block_importance.is_empty());
             [0, 1].map(|i| {
                 let blocks = &model[i].block_importance;

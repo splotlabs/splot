@@ -326,6 +326,128 @@ fn ssim_tuned_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     assert!(stream(2).0 == units, "2");
 }
 
+/// [`half_flat_frame`] with one step of noise in the flat half, which gives it
+/// activity.
+fn half_quiet_frame(config: &Config, index: u32) -> SourceFrame {
+    let mut planes = half_flat_frame(config, index).samples();
+    let width = config.width as usize;
+    for (at, sample) in planes[0].iter_mut().enumerate() {
+        *sample -= u16::from(at % width < width / 2 && at * 7 % 5 == 0);
+    }
+    SourceFrame::new(config, u64::from(index), planes).unwrap()
+}
+
+/// `xpsnr_aq` codes superblock offsets in each rate-control mode, with and
+/// without the temporal model. The stream decodes to the encoder recon and has the same
+/// bytes on 1, 2 and 8 threads. A lossless stream does not change.
+#[test]
+fn xpsnr_aq_streams_decode_in_each_rate_control_mode() {
+    let rate_modes = [
+        RateControlMode::ConstantQp { qp: 150 },
+        RateControlMode::Crf { crf: 40 },
+        RateControlMode::CappedCrf {
+            crf: 20,
+            max_bitrate_kbps: 200,
+            buffer_ms: 1000,
+            initial_ms: 600,
+        },
+        RateControlMode::Vbr { bitrate_kbps: 200 },
+        RateControlMode::Cbr {
+            bitrate_kbps: 200,
+            buffer_ms: 1000,
+            initial_ms: 600,
+        },
+    ];
+    each_case(rate_modes.into_iter().enumerate(), |(at, rate_control)| {
+        let depth = [BitDepth::Eight, BitDepth::Ten][at % 2];
+        let mut config = config(136, 136, depth, [9, 10][at % 2], 0);
+        (config.rate_control, config.chroma) = (rate_control, CHROMAS[at % CHROMAS.len()]);
+        let stream = |aq: &str, tpl, threads| {
+            let mut config = config.clone();
+            config.preset_overrides.push(("xpsnr_aq".into(), aq.into()));
+            tpl_stream_of(config, tpl, threads, half_quiet_frame)
+        };
+        let name = format!("{rate_control:?}");
+        let tpl = [80, 0][at % 2];
+        let (units, recon, tools) = stream("100", tpl, 1);
+        assert_same_samples(&decode(&units.concat()), &recon, &name);
+        assert!(tools.iter().any(|t| t[0]), "{name}: {tools:?}");
+        assert!(units != stream("0", tpl, 1).0, "{name}: no change");
+        for threads in [2, 8] {
+            assert!(stream("100", tpl, threads).0 == units, "{name}: {threads}");
+        }
+    });
+}
+
+/// Lossless frames keep their bytes with `xpsnr_aq`.
+#[test]
+fn xpsnr_aq_does_not_change_lossless_frames() {
+    let mut config = config(72, 72, BitDepth::Eight, 9, 0);
+    config
+        .preset_overrides
+        .push(("xpsnr_aq".into(), "0".into()));
+    let stream = |config: &Config| {
+        let mut encoder = Encoder::new(config.clone()).unwrap();
+        for index in 0..3 {
+            encoder.send_frame(half_quiet_frame(config, index)).unwrap();
+        }
+        encoder.flush().unwrap();
+        std::iter::from_fn(|| encoder.receive_packet().unwrap())
+            .map(|packet| packet.data)
+            .collect::<Vec<_>>()
+    };
+    let off = stream(&config);
+    config.preset_overrides.last_mut().unwrap().1 = "100".into();
+    assert_eq!(stream(&config), off);
+}
+
+/// Each frame moves its superblocks by the visibility of errors in them, and only key
+/// and base frames by their importance. Segments take the visibility over in a frame
+/// that has them, so no block gets it twice.
+#[test]
+fn xpsnr_aq_weights_each_block_once() {
+    let mut config = config(200, 136, BitDepth::Eight, 9, 150);
+    for (name, value) in [("delta_q_res", "1"), ("xpsnr_aq", "100")] {
+        config.preset_overrides.push((name.into(), value.into()));
+    }
+    let source = half_quiet_frame(&config, 0);
+    let plan = crate::gop::plan(0, config.keyint);
+    let leaf = GopFrame { layer: 1, ..plan };
+    let logs = (0..13 * 9).map(|at| crate::tpl::BlockLog {
+        log2: 0,
+        weight: 1,
+        visibility: if at % 13 < 4 { 2048 } else { 1024 },
+    });
+    let importance = crate::tpl::BlockImportance {
+        grid: (13, 9, 16),
+        strength: 100,
+        xpsnr_aq: 100,
+        frames: [(plan.display_index, logs.collect())].into(),
+    };
+    let mut coder = IntraFrameCoder::new(&config).unwrap();
+    coder.set_block_importance(importance.clone());
+    let quant = coder.superblock_quant(&plan, &source, 100);
+    assert!(quant[0].1 < -512 && quant[1].1 > 256, "{quant:?}");
+    assert_eq!(coder.superblock_quant(&leaf, &source, 100), quant);
+    config
+        .preset_overrides
+        .push(("segmentation".into(), "1".into()));
+    let mut coder = IntraFrameCoder::new(&config).unwrap();
+    coder.set_block_importance(importance);
+    assert!(coder.superblock_quant(&plan, &source, 100).is_empty());
+    let (units, recon, tools) = tpl_stream_of(config.clone(), 0, 1, half_quiet_frame);
+    assert_same_samples(&decode(&units.concat()), &recon, "segments");
+    assert!(
+        tools.iter().all(|t| !t[0]) && tools.iter().any(|t| t[6]),
+        "{tools:?}"
+    );
+    config
+        .preset_overrides
+        .push(("xpsnr_aq".into(), "0".into()));
+    let (off, ..) = tpl_stream_of(config, 0, 1, half_quiet_frame);
+    assert!(off.concat() != units.concat());
+}
+
 /// `Tune::Ssim` and `Tune::Vq` with the temporal model, and a strength that
 /// moves the lambda of leaves but no superblock qindex in the search with trials
 /// and in the single pass, write the same bytes on any thread count.
@@ -389,7 +511,11 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(1, config.keyint);
     let (cols, rows) = (13, 9);
-    let block = |log2| crate::tpl::BlockLog { log2, weight: 1 };
+    let block = |log2| crate::tpl::BlockLog {
+        log2,
+        weight: 1,
+        visibility: 0,
+    };
     let mut logs = vec![block(0); cols * rows];
     logs[0] = block(2560);
     let grid = (cols, rows, 16);
@@ -398,6 +524,7 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
         coder.set_block_importance(crate::tpl::BlockImportance {
             grid,
             strength,
+            xpsnr_aq: 0,
             frames: [(plan.display_index, logs.clone())].into(),
         });
         let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1), 128);
@@ -405,6 +532,7 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
             logs: &logs,
             grid,
             strength,
+            xpsnr_aq: 0,
         };
         let model = importance.superblock_quant((4, 3, 64));
         let snaps_to_zero = model.iter().all(|&(offset, _)| offset.abs() <= half_step);
@@ -578,7 +706,11 @@ fn sub_half_step_offsets_snap_lambda_to_zero_under_step_two() {
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(1, config.keyint);
     let grid = (12, 4, 16);
-    let block = |log2| crate::tpl::BlockLog { log2, weight: 1 };
+    let block = |log2| crate::tpl::BlockLog {
+        log2,
+        weight: 1,
+        visibility: 0,
+    };
     let mut logs = vec![block(150); grid.0 * grid.1];
     for r in 0..4 {
         for c in 0..4 {
@@ -588,6 +720,7 @@ fn sub_half_step_offsets_snap_lambda_to_zero_under_step_two() {
     coder.set_block_importance(crate::tpl::BlockImportance {
         grid,
         strength: 100,
+        xpsnr_aq: 0,
         frames: [(plan.display_index, logs)].into(),
     });
     let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1), 128);

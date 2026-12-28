@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The moves of the quantizer and the lambda of a key or base frame with the
-//! importance of its blocks to later frames.
+//! The moves of the quantizer and the lambda of a frame with the importance of its
+//! blocks to later frames and with how visible an error is in them.
 
 use super::{
     BlockLog, MAX_SUPERBLOCK_MOVE, QINDEX_PER_IMPORTANCE_OCTAVE, quant_of, snap_delta_q_grid,
@@ -14,6 +14,9 @@ use crate::intra_frame::SourceResidualCoder;
 use crate::preset::PresetParams;
 use crate::rd::Lambda;
 
+/// `(x, y, width, height)` in luma samples.
+type Rectangle = (usize, usize, usize, usize);
+
 /// The [`BlockLog`]s of a frame.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrameImportance<'a> {
@@ -22,32 +25,53 @@ pub(crate) struct FrameImportance<'a> {
     pub(crate) grid: (usize, usize, usize),
     /// The `tpl_delta_q` strength in percent.
     pub(crate) strength: u8,
+    /// The `xpsnr_aq` strength in percent.
+    pub(crate) xpsnr_aq: u8,
+}
+
+/// The weighted sums of the logs of some blocks, each with the sum of its weights.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sums {
+    importance: (i64, i64),
+    visibility: (i64, i64),
 }
 
 impl FrameImportance<'_> {
-    /// The weighted sum of the logs of the blocks in the `(x, y, width,
-    /// height)` luma rectangle and their weight.
-    fn sum(&self, (x, y, w, h): (usize, usize, usize, usize)) -> (i64, i64) {
+    /// The sums of the blocks in the `(x, y, width, height)` luma rectangle. Each block
+    /// counts once in the visibility, and not at all if it has none.
+    fn sums(&self, (x, y, w, h): Rectangle) -> Sums {
         let (cols, rows, side) = self.grid;
         (y / side..(y + h).div_ceil(side).min(rows))
             .flat_map(|r| (x / side..(x + w).div_ceil(side).min(cols)).map(move |c| r * cols + c))
             .filter_map(|i| self.logs.get(i))
-            .map(|b| (i64::from(b.log2) * i64::from(b.weight), i64::from(b.weight)))
-            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+            .fold(Sums::default(), |sums, block| {
+                let add = |(sum, weights): (i64, i64), log2: u16, weight: i64| {
+                    (sum + i64::from(log2) * weight, weights + weight)
+                };
+                let weight = i64::from(block.weight);
+                let visible = i64::from(block.visibility > 0);
+                Sums {
+                    importance: add(sums.importance, block.log2, weight),
+                    visibility: add(sums.visibility, block.visibility, visible),
+                }
+            })
     }
 
-    /// The lambda move in Q8 octaves of blocks with the `sum` inside blocks
-    /// with the `outer` sum, scaled by the strength and bounded at
-    /// [`MAX_SUPERBLOCK_MOVE`].
-    fn lambda_log2(&self, sum: (i64, i64), outer: (i64, i64)) -> i32 {
+    /// The lambda move in Q8 octaves of `blocks` inside `outer` blocks, scaled by the
+    /// strengths: to finer steps with more importance and with more visible errors.
+    /// The part of the importance is bounded at [`MAX_SUPERBLOCK_MOVE`].
+    fn lambda_log2(&self, blocks: Sums, outer: Sums) -> i32 {
         const MAX_LOG2: i32 = MAX_SUPERBLOCK_MOVE * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i32;
-        let mean = |(sum, weight): (i64, i64)| (sum / weight.max(1)) as i32;
-        let above = if sum.1 == 0 {
-            0
-        } else {
-            mean(sum) - mean(outer)
+        let above = |blocks: (i64, i64), outer: (i64, i64), strength: u8| {
+            let mean = |(sum, weights): (i64, i64)| (sum / weights.max(1)) as i32;
+            if blocks.1 == 0 {
+                return 0;
+            }
+            (mean(blocks) - mean(outer)) * i32::from(strength) / 100
         };
-        (-above * i32::from(self.strength) / 100).clamp(-MAX_LOG2, MAX_LOG2)
+        let importance = above(blocks.importance, outer.importance, self.strength);
+        let visibility = above(blocks.visibility, outer.visibility, self.xpsnr_aq);
+        -importance.clamp(-MAX_LOG2, MAX_LOG2) - visibility
     }
 
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of a
@@ -58,13 +82,12 @@ impl FrameImportance<'_> {
         &self,
         (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
     ) -> Vec<(i16, i16)> {
-        let sums: Vec<_> = (0..sb_rows * sb_cols)
+        let (width, height) = (self.grid.0 * self.grid.2, self.grid.1 * self.grid.2);
+        let frame = self.sums((0, 0, width, height));
+        (0..sb_rows * sb_cols)
             .map(|i| (i % sb_cols * sb_luma, i / sb_cols * sb_luma))
-            .map(|(x, y)| self.sum((x, y, sb_luma, sb_luma)))
-            .collect();
-        let frame = sums.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        sums.into_iter()
-            .map(|sum| quant_of(self.lambda_log2(sum, frame)))
+            .map(|(x, y)| self.sums((x, y, sb_luma, sb_luma)))
+            .map(|superblock| quant_of(self.lambda_log2(superblock, frame)))
             .collect()
     }
 }
@@ -73,26 +96,30 @@ impl FrameImportance<'_> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SuperblockImportance<'a> {
     frame: FrameImportance<'a>,
-    sum: (i64, i64),
+    superblock: Sums,
     lambda: Lambda,
 }
 
 impl<'a> SuperblockImportance<'a> {
-    pub(crate) const fn new(frame: FrameImportance<'a>, lambda: Lambda) -> Self {
-        let sum = (0, 0);
-        Self { frame, sum, lambda }
+    pub(crate) fn new(frame: FrameImportance<'a>, lambda: Lambda) -> Self {
+        Self {
+            frame,
+            superblock: Sums::default(),
+            lambda,
+        }
     }
 
     /// Moves to the `superblock` luma rectangle, which codes at `lambda`.
-    pub(crate) fn start(&mut self, superblock: (usize, usize, usize, usize), lambda: Lambda) {
-        (self.sum, self.lambda) = (self.frame.sum(superblock), lambda);
+    pub(crate) fn start(&mut self, superblock: Rectangle, lambda: Lambda) {
+        (self.superblock, self.lambda) = (self.frame.sums(superblock), lambda);
     }
 
     /// The lambda of the leaf at the luma rectangle `leaf`: it moves with its
     /// blocks around the superblock as the superblock does around the frame.
-    pub(crate) fn leaf_lambda(&self, leaf: (usize, usize, usize, usize)) -> Lambda {
-        let sum = self.frame.sum(leaf);
-        self.lambda.scaled(self.frame.lambda_log2(sum, self.sum))
+    pub(crate) fn leaf_lambda(&self, leaf: Rectangle) -> Lambda {
+        let blocks = self.frame.sums(leaf);
+        self.lambda
+            .scaled(self.frame.lambda_log2(blocks, self.superblock))
     }
 }
 
@@ -113,11 +140,12 @@ impl SourceResidualCoder<'_> {
 
 /// The `(qindex offset, lambda log2 Q8)` of each superblock of `src`, a frame at
 /// `qindex`, on the `grid` of [`FrameImportance::superblock_quant`]: the moves by
-/// `importance` and by [`PresetParams::ssim_aq`], aligned to the coded steps.
+/// `importance` and [`PresetParams::ssim_aq`], aligned to the coded steps. In a frame
+/// with segments, these take over the moves by activity and by visibility.
 /// Empty when no superblock moves its qindex.
 pub(crate) fn superblock_quant(
     backend: splot_core::simd::SimdBackend,
-    importance: Option<FrameImportance<'_>>,
+    mut importance: Option<FrameImportance<'_>>,
     (src, qindex): (&SourceFrame, u16),
     grid: (usize, usize, usize),
     preset: &PresetParams,
@@ -126,13 +154,18 @@ pub(crate) fn superblock_quant(
     if importance.is_none() && !use_ssim_aq {
         return Vec::new();
     }
+    if preset.segmentation > 0
+        && let Some(importance) = &mut importance
+    {
+        importance.xpsnr_aq = 0;
+    }
     let mut quant = importance.map_or_else(
         || vec![(0, 0); grid.0 * grid.1],
         |importance| importance.superblock_quant(grid),
     );
     if use_ssim_aq {
-        let boost = ssim_lambda_log2(backend, src, grid, preset.ssim_aq, Some(qindex));
-        for (sb_quant, lambda_log2) in quant.iter_mut().zip(boost) {
+        let moves = ssim_lambda_log2(backend, src, grid, preset.ssim_aq, Some(qindex));
+        for (sb_quant, lambda_log2) in quant.iter_mut().zip(moves) {
             *sb_quant = quant_of(i32::from(sb_quant.1) + lambda_log2);
         }
     }
@@ -159,13 +192,18 @@ mod tests {
             let logs: Vec<BlockLog> = logs
                 .into_iter()
                 .zip(weights)
-                .map(|(log2, weight)| BlockLog { log2, weight })
+                .map(|(log2, weight)| BlockLog {
+                    log2,
+                    weight,
+                    visibility: 0,
+                })
                 .collect();
             let grid = (3, 2, 16);
             let frame = FrameImportance {
                 logs: &logs,
                 grid,
                 strength,
+                xpsnr_aq: 0,
             };
             frame.superblock_quant((2, 1, 32))
         };
@@ -183,6 +221,7 @@ mod tests {
             logs: &[],
             grid: (0, 0, 16),
             strength: 100,
+            xpsnr_aq: 0,
         };
         assert_eq!(empty.superblock_quant((1, 1, 64)), [(0, 0)]);
     }
@@ -192,13 +231,18 @@ mod tests {
     /// weighted cost of a leaf keeps the order of its choices.
     #[test]
     fn leaves_follow_the_importance_of_their_blocks() {
-        let logs = [512, 0, 0, 0].map(|log2| BlockLog { log2, weight: 1 });
+        let logs = [512, 0, 0, 0].map(|log2| BlockLog {
+            log2,
+            weight: 1,
+            visibility: 0,
+        });
         let lambda = Lambda::from_qindex(120, BitDepth::Eight).unwrap();
         let of = |strength, leaf| {
             let frame = FrameImportance {
                 logs: &logs,
                 grid: (2, 2, 16),
                 strength,
+                xpsnr_aq: 0,
             };
             let mut superblock = SuperblockImportance::new(frame, lambda);
             superblock.start((0, 0, 32, 32), lambda);
