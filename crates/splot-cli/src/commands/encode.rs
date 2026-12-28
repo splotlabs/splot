@@ -160,7 +160,7 @@ struct EncodeArgs {
     #[arg(long, value_name = "N", default_value_t = ThreadCount::Auto, help_heading = SPEED)]
     threads: ThreadCount,
     /// Quality metric to tune for.
-    #[arg(long, value_name = "METRIC", value_enum, default_value_t = TuneArg::Psnr, help_heading = SPEED)]
+    #[arg(long, value_name = "METRIC", value_enum, default_value_t = TuneArg::Xpsnr, help_heading = SPEED)]
     tune: TuneArg,
     /// Type of the content; it selects the values of the preset.
     #[arg(long, value_enum, value_name = "TYPE", default_value = "auto", help_heading = SPEED, hide_short_help = true)]
@@ -428,9 +428,11 @@ val_enum!(
         High,
     },
     TuneArg => Tune {
-        /// The values of the preset, without a change.
+        /// The errors that a viewer sees, with the weights of XPSNR.
+        Xpsnr,
+        /// The same weight for each error, for PSNR tests (xpsnr_aq=0).
         Psnr,
-        /// Structural similarity: more weight on it (ssim_aq=30).
+        /// Structural similarity (ssim_aq=30).
         Ssim,
         /// Visual quality: as ssim, and keep the texture (psy_rd=50).
         Vq,

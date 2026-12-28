@@ -258,14 +258,14 @@ pub struct PresetParams {
     pub tpl_pyramid: bool,
     /// SSIM adaptive quantization in percent: each superblock moves its
     /// lambda and qindex by this share of the SSIM weight of its 8x8 luma
-    /// blocks against the frame (`tpl::ssim_lambda_log2`). `25` in natural
-    /// rows, `0` in screen rows; `Tune::Ssim` and `Tune::Vq` set 30.
+    /// blocks against the frame (`tpl::ssim_lambda_log2`). `0` in every row;
+    /// `Tune::Ssim` and `Tune::Vq` set 30.
     pub ssim_aq: u8,
     /// XPSNR adaptive quantization in percent: each superblock moves its lambda and
     /// qindex, and each leaf its lambda, by this share of the XPSNR weight of its
     /// source blocks against the frame, averaged over the later frames that copy them
-    /// (`tpl::BlockLog::visibility`). It adds to `tpl_delta_q`. A value above 0 sets
-    /// `ssim_aq` to 0. `0` in every row.
+    /// (`tpl::BlockLog::visibility`). It adds to `tpl_delta_q`. `50` in every row;
+    /// `Tune::Psnr` sets 0, and so does an `ssim_aq` above 0.
     pub xpsnr_aq: u8,
     /// Segmentation (§ 5.18.7.1), `0..=2`: `0` off; `1` codes a source
     /// activity map of 4 `SEG_LVL_ALT_Q` segments; `2` enables
