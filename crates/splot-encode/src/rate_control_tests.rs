@@ -1377,11 +1377,12 @@ fn vbr_limits_a_frame_to_what_it_can_repay() {
 fn vbr_limits_a_screen_key_to_its_plan() {
     let mut vbr = Vbr::new(300, (30, 1)).unwrap();
     let window = |start: u64| {
-        let mut window: Vec<_> = (start..start + 8)
-            .map(|i| plan(i, FrameType::Inter, 0))
-            .collect();
+        let screen = |i| FramePlanInfo {
+            is_screen: true,
+            ..plan(i, FrameType::Inter, 0)
+        };
+        let mut window: Vec<_> = (start..start + 8).map(screen).collect();
         window[0].frame_type = FrameType::Key;
-        window.iter_mut().for_each(|info| info.is_screen = true);
         window
     };
     let first = window(0);
