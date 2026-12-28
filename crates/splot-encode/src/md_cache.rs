@@ -3,9 +3,8 @@
 
 //! Per-superblock leaf mode cache and stage gating for [`super::TrialCoder`].
 
-use std::collections::HashMap;
-
 use crate::encoder_syntax::{LeafBlock, MotionVector};
+use crate::fast_hash::FastMap;
 use crate::preset::{Levels, PresetContext, PresetParams};
 use crate::tile_writer::LeafChoice;
 
@@ -42,13 +41,13 @@ type MvCacheKey = (
     Option<MotionVector>,
 );
 
-type ModeCacheEntries = HashMap<(usize, usize, usize), Vec<(LeafBlock, CachedLeafModes)>>;
+type ModeCacheEntries = FastMap<(usize, usize, usize), Vec<(LeafBlock, CachedLeafModes)>>;
 
 /// Per-superblock mode decision cache for leaf modes and `NEWMV` searches.
 #[derive(Default)]
 pub(crate) struct MdModeCache {
     entries: ModeCacheEntries,
-    mvs: HashMap<MvCacheKey, MotionVector>,
+    mvs: FastMap<MvCacheKey, MotionVector>,
 }
 
 impl MdModeCache {

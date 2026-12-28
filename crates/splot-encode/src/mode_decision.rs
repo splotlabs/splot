@@ -11,7 +11,6 @@
 //! trial.
 
 use core::ops::Range;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::encoder_syntax::{
@@ -22,6 +21,7 @@ use crate::encoder_syntax::{
 use splot_recon::InterpolationFilter;
 
 use crate::coded_state::IntraCells;
+use crate::fast_hash::FastMap;
 use crate::fast_md::{ScreenTree, ShapeCosts};
 use crate::hme::FrameMotion;
 use crate::intra_frame::SourceResidualCoder;
@@ -136,9 +136,9 @@ const ALL: Range<usize> = 0..3;
 /// Per-superblock scratch buffers reused across [`TrialCoder`] runs in a tile.
 #[derive(Default)]
 pub(crate) struct TrialScratch {
-    luma: HashMap<u64, Partition>,
+    luma: FastMap<u64, Partition>,
     scored: Vec<(InterPrediction, u64, Bits)>,
-    leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
+    leaves: FastMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
     modes: md_cache::MdModeCache,
     memo: PartitionMemo<PartitionNode>,
 }
@@ -152,7 +152,7 @@ pub(crate) struct TrialCoder<'a, 'b> {
     motion: Option<&'a MotionSearch>,
     /// The partition of each node of the coded luma tree, by key, while a
     /// chroma tree is searched.
-    luma: HashMap<u64, Partition>,
+    luma: FastMap<u64, Partition>,
     /// The luma prediction SATD and mode and filter rate of the inter
     /// candidates of the current leaf whose search measured them.
     scored: Vec<(InterPrediction, u64, Bits)>,
@@ -169,7 +169,7 @@ pub(crate) struct TrialCoder<'a, 'b> {
     /// The choice of each leaf searched so far, by position and block size:
     /// a partition path that reaches the same block again may code it
     /// (`preset.leaf_reuse`).
-    leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
+    leaves: FastMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
     /// Per-superblock winning leaf choices reused when a partition revisit
     /// searches the same block again.
     modes: md_cache::MdModeCache,

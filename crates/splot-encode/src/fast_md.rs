@@ -36,7 +36,6 @@ pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
 pub(crate) use zero::EMPTY_BLOCKS;
 pub(crate) use zero::FastZeroCache;
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -48,6 +47,7 @@ use crate::encoder_syntax::{
     MotionVector, PartitionNode, SyntaxSnapshot, TransformBlock, TxPartition, TxType,
 };
 use crate::error::{Error, Result, coding};
+use crate::fast_hash::FastMap;
 use crate::headers::EncoderSegmentation;
 use crate::hme::FrameMotion;
 use crate::intra_frame::{
@@ -144,7 +144,7 @@ type NodeKey = (usize, usize, usize, usize);
 /// chroma tree has none.
 #[derive(Default)]
 pub(crate) struct ShapeCosts {
-    costs: HashMap<NodeKey, Vec<(Partition, u128)>>,
+    costs: FastMap<NodeKey, Vec<(Partition, u128)>>,
     /// How much more than the best shape of its node a shape may cost, in
     /// percent.
     margin: u8,
@@ -281,8 +281,8 @@ fn staged_search(
         coder,
         inputs,
         lambda,
-        luma_tree: HashMap::new(),
-        leaves: HashMap::new(),
+        luma_tree: FastMap::default(),
+        leaves: FastMap::default(),
         coded: false,
         costs,
     };
@@ -354,7 +354,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
     };
     let mut blocks = Vec::with_capacity(8);
     let mut intra_out = Vec::new();
-    let mut luma_partitions = HashMap::new();
+    let mut luma_partitions = FastMap::default();
     let mut first_pass = None;
     let depth = u32::from(bit_depth.bits()) - 8;
 
@@ -508,7 +508,7 @@ struct SinglePassWalk<'a, 'b> {
     levels: &'a FastLevels,
     blocks: &'a mut Vec<TransformBlock>,
     decisions: &'a mut FrameDecisions,
-    luma_partitions: &'a mut HashMap<NodeKey, Partition>,
+    luma_partitions: &'a mut FastMap<NodeKey, Partition>,
     intra_leaves: Option<&'a mut Vec<(usize, usize, usize, usize)>>,
     record: bool,
 }
@@ -1710,8 +1710,8 @@ struct FastPartitionCoder<'a, 'b> {
     coder: &'a mut SourceResidualCoder<'b>,
     inputs: &'a FastMdInputs<'a>,
     lambda: Lambda,
-    luma_tree: HashMap<NodeKey, Partition>,
-    leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
+    luma_tree: FastMap<NodeKey, Partition>,
+    leaves: FastMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
     coded: bool,
     costs: Option<&'a mut ShapeCosts>,
 }
