@@ -1202,11 +1202,12 @@ impl Encoder {
                 }
             })
             .collect();
-        if self.row.tpl_delta_q > 0 {
+        if self.row.tpl_delta_q > 0 || self.row.xpsnr_aq > 0 {
             let (cols, rows) = self.lookahead.grid();
             self.coder.set_block_importance(tpl::BlockImportance {
                 grid: (cols, rows, self.lookahead.block_luma()),
                 strength: self.row.tpl_delta_q,
+                xpsnr_aq: self.row.xpsnr_aq,
                 frames: self.block_importance.clone(),
             });
         }
@@ -1798,6 +1799,8 @@ struct RowSettings {
     lookahead_frames: usize,
     /// The preset's `tpl_delta_q` strength in percent.
     tpl_delta_q: u8,
+    /// The preset's `xpsnr_aq` strength in percent.
+    xpsnr_aq: u8,
     lambda_pct: u8,
     tpl_pyramid: bool,
     dynamic_mini_gop: bool,
@@ -1851,6 +1854,7 @@ impl RowSetup {
             settings: RowSettings {
                 lookahead_frames,
                 tpl_delta_q: params.tpl_delta_q,
+                xpsnr_aq: params.xpsnr_aq,
                 lambda_pct: params.lambda_pct,
                 tpl_pyramid,
                 dynamic_mini_gop: can_adapt_mini_gop(
