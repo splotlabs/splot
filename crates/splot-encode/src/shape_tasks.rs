@@ -85,8 +85,10 @@ impl<'a> TrialWorkers<'a> {
     }
 
     fn make_ready(&self, task: Task<'a>) {
-        lock(&self.ready.1).push(task);
-        self.ready.0.fetch_add(1, Ordering::Relaxed);
+        let mut ready = lock(&self.ready.1);
+        ready.push(task);
+        self.ready.0.store(ready.len(), Ordering::Relaxed);
+        drop(ready);
         if let Some(tasks) = self.tasks.get() {
             tasks.push();
         }
@@ -95,8 +97,9 @@ impl<'a> TrialWorkers<'a> {
     fn take_ready(&self, best: impl Fn(&[Task<'a>]) -> Option<usize>) -> Option<Task<'a>> {
         let mut ready = lock(&self.ready.1);
         let at = best(&ready)?;
-        self.ready.0.fetch_sub(1, Ordering::Relaxed);
-        Some(ready.swap_remove(at))
+        let task = ready.swap_remove(at);
+        self.ready.0.store(ready.len(), Ordering::Relaxed);
+        Some(task)
     }
 
     /// Suspends `task` until its need is met.
