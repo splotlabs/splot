@@ -195,6 +195,16 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
                 );
             }
         }
+        for xy in [[512, 0], [0, 512]] {
+            let mut prm = full_pel_params(InterpolationFilter::Bilinear, 65, 3, 0, 0, 32, 32);
+            [prm.start_x, prm.start_y] = xy;
+            let mut out = [0u8; 65 * 3];
+            strided_into(be, &v8, &prm, &mut out, 65).unwrap();
+            assert_eq!(
+                out.map(u16::from).as_slice(),
+                reference_subpel(&w8, 32, 32, &prm)
+            );
+        }
         let narrow = [2, 4].map(|w| [2, 4, 6, 8, 16, 34].map(|h| (w, h)));
         for (case, &(w, h)) in narrow.iter().flatten().enumerate() {
             let mut prm = full_pel_params(FILTERS[case % 4], w, h, 0, 0, 32, 32);
