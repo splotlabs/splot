@@ -96,6 +96,7 @@ mod motion_search;
 pub mod mux;
 mod padded_source;
 mod palette;
+mod placed;
 pub mod preset;
 pub mod progress;
 pub mod rate_control;

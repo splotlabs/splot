@@ -27,7 +27,8 @@ use partition::{FastLevels, guide_levels, select_fast_levels};
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
 use crate::mode_decision::{
-    codable, filter_satd, guided_partition, luma_prediction_satd, two_pass_partition, with_filter,
+    SearchedLeaves, ShapeParts, ShapeSearch, SharesShapes, codable, filter_satd, guided_partition,
+    luma_prediction_satd, node_hash, replays, run_search, two_pass_partition, with_filter,
 };
 pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
@@ -81,9 +82,17 @@ pub(crate) struct FastMdInputs<'a> {
     /// frame of a mini-GOP with more than one frame. That whole mini-GOP
     /// predicts from it, so the single pass also searches its second reference.
     pub(crate) far_references: bool,
-    /// The preset of the first search of each superblock, with a
-    /// [`PresetParams::guide_margin`].
-    pub(crate) guide: Option<&'a PresetParams>,
+}
+
+impl<'a> FastMdInputs<'a> {
+    /// The inputs of the first search with the preset `guide`.
+    pub(crate) fn for_guide(&self, guide: &'a PresetParams) -> Self {
+        Self {
+            preset: guide,
+            level: 1,
+            ..*self
+        }
+    }
 }
 
 /// Resolves the superblock quantizer target and lambda from `sb_quant` and
@@ -151,6 +160,22 @@ pub(crate) struct ShapeCosts {
 }
 
 impl ShapeCosts {
+    pub(crate) fn new(margin: u8) -> Self {
+        let costs = FastMap::default();
+        Self { costs, margin }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.costs.clear();
+    }
+
+    /// Adds the costs of `other`.
+    pub(crate) fn extend(&mut self, other: &Self) {
+        for (&node, costs) in &other.costs {
+            self.costs.entry(node).or_default().extend(costs);
+        }
+    }
+
     /// The most that a shape may cost beside one of cost `best`.
     fn most(&self, best: u128) -> u128 {
         best * (100 + u128::from(self.margin)) / 100
@@ -175,37 +200,35 @@ impl ShapeCosts {
     }
 }
 
+/// The coder of the search of preset `guide` in the superblock of `coder`.
+pub(crate) fn guide_coder<'a>(
+    coder: &SourceResidualCoder<'a>,
+    guide: &'a PresetParams,
+    lambda: Lambda,
+) -> SourceResidualCoder<'a> {
+    let (subsampling, qindex) = (coder.subsampling, coder.qindex);
+    let mut first = SourceResidualCoder::new(subsampling, qindex, coder.bit_depth, guide, lambda);
+    first.importance = coder.importance;
+    first.context = coder.context;
+    first.opfl_refine_type = coder.opfl_refine_type;
+    first.cancel = coder.cancel;
+    first.workers.clone_from(&coder.workers);
+    first
+}
+
 /// The costs of the search of preset `guide` in the superblock at `root`;
 /// `syntax` keeps its state.
-fn guide_costs(
+fn guide_costs<'a>(
     syntax: &mut IntraTileSyntax,
-    coder: &SourceResidualCoder<'_>,
+    coder: &SourceResidualCoder<'a>,
     lambda: Lambda,
-    (inputs, guide): (&FastMdInputs<'_>, &PresetParams),
+    (inputs, guide): (&FastMdInputs<'_>, &'a PresetParams),
     root: PartitionNode,
 ) -> core::result::Result<ShapeCosts, TileWriterError> {
-    let mut first_coder = SourceResidualCoder::new(
-        coder.subsampling,
-        coder.qindex,
-        coder.bit_depth,
-        guide,
-        lambda,
-    );
-    first_coder.importance = coder.importance;
-    first_coder.context = coder.context;
-    first_coder.opfl_refine_type = coder.opfl_refine_type;
-    first_coder.cancel = coder.cancel;
+    let mut first_coder = guide_coder(coder, guide, lambda);
     let start = syntax.snapshot(root)?;
-    let first = FastMdInputs {
-        preset: guide,
-        level: 1,
-        guide: None,
-        ..*inputs
-    };
-    let mut costs = ShapeCosts {
-        margin: inputs.preset.guide_margin.at(inputs.context),
-        ..ShapeCosts::default()
-    };
+    let first = inputs.for_guide(guide);
+    let mut costs = ShapeCosts::new(inputs.preset.guide_margin.at(inputs.context));
     staged_search(
         syntax,
         &mut first_coder,
@@ -226,8 +249,11 @@ pub(crate) fn search_superblock(
     inputs: &FastMdInputs<'_>,
     root: PartitionNode,
 ) -> core::result::Result<PartitionTree, TileWriterError> {
+    if let (Some(workers), Some(_)) = (&coder.workers, &coder.intrabc) {
+        workers.share_sources(syntax)?;
+    }
     if inputs.level == 0 {
-        if let Some(guide) = inputs.guide
+        if let Some(guide) = coder.guide
             && !syntax.leaf_segment_forces_globalmv()
         {
             let costs = guide_costs(syntax, coder, lambda, (inputs, guide), root)?;
@@ -276,24 +302,19 @@ fn staged_search(
         (inputs.preset, inputs.context),
     )?;
     let mut memo = PartitionMemo::default();
-    let mut search = FastPartitionCoder {
-        syntax,
-        coder,
-        inputs,
-        lambda,
-        luma_tree: FastMap::default(),
-        leaves: FastMap::default(),
-        coded: false,
-        costs,
+    let mut trial = FastPartitionCoder::new(syntax, coder, (inputs, lambda), costs);
+    let helped = match &trial.costs {
+        Some(costs) => {
+            let limits = (Arc::default(), Some(costs.margin));
+            let mut parts = trial.parts();
+            parts.share_search(inputs.preset, (lambda, levels.as_ref()), limits)
+        }
+        None => None,
     };
-    let result = search_guided_with_memo(
-        &mut search,
-        root,
-        inputs.preset,
-        lambda,
-        levels.as_ref(),
-        &mut memo,
-    );
+    let (preset, levels) = (inputs.preset, levels.as_ref());
+    let search = search_guided_with_memo(&mut trial, root, preset, lambda, levels, &mut memo);
+    let result = run_search(helped.as_ref(), search);
+    trial.parts().end_tasks();
     coder.first_pass = first_pass;
     Ok(result?.0)
 }
@@ -1705,18 +1726,38 @@ pub(super) fn trace_estimated(
 /// [`PartitionSearch`] implementation for `fast_md = 1` (or `fast_md = 2` with
 /// `fast_partition < 4`): estimates leaf RD costs via [`choose_leaf`] without
 /// candidate transform/entropy trials.
-struct FastPartitionCoder<'a, 'b> {
+pub(crate) struct FastPartitionCoder<'a, 'b> {
     syntax: &'a mut IntraTileSyntax,
     coder: &'a mut SourceResidualCoder<'b>,
     inputs: &'a FastMdInputs<'a>,
     lambda: Lambda,
-    luma_tree: FastMap<NodeKey, Partition>,
-    leaves: FastMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
+    pub(crate) luma_tree: FastMap<u64, Partition>,
+    leaves: SearchedLeaves,
     coded: bool,
     costs: Option<&'a mut ShapeCosts>,
+    shape_search: Option<ShapeSearch>,
 }
 
-impl FastPartitionCoder<'_, '_> {
+impl<'a, 'b> FastPartitionCoder<'a, 'b> {
+    pub(crate) fn new(
+        syntax: &'a mut IntraTileSyntax,
+        coder: &'a mut SourceResidualCoder<'b>,
+        (inputs, lambda): (&'a FastMdInputs<'a>, Lambda),
+        costs: Option<&'a mut ShapeCosts>,
+    ) -> Self {
+        Self {
+            syntax,
+            coder,
+            inputs,
+            lambda,
+            luma_tree: FastMap::default(),
+            leaves: SearchedLeaves::default(),
+            coded: false,
+            costs,
+            shape_search: None,
+        }
+    }
+
     /// The rival of a trial after `best`, unless a trace wants the cost of each
     /// one.
     fn rival(&self, best: RdCost, kept: u64) -> Option<Rival> {
@@ -1811,14 +1852,14 @@ impl FastPartitionCoder<'_, '_> {
     ) -> crate::tile_writer::Result<()> {
         match tree {
             PartitionTree::Split { kind, children } => {
-                self.luma_tree.insert(node_key(node)?, *kind);
+                self.luma_tree.insert(node_hash(node), *kind);
                 for (child, subtree) in self.syntax.children(node, *kind)?.into_iter().zip(children)
                 {
                     self.record_luma(child, subtree)?;
                 }
             }
             PartitionTree::Leaf(_) => {
-                self.luma_tree.insert(node_key(node)?, Partition::None);
+                self.luma_tree.insert(node_hash(node), Partition::None);
             }
             _ => {}
         }
@@ -1826,10 +1867,23 @@ impl FastPartitionCoder<'_, '_> {
     }
 }
 
+impl<'b> SharesShapes<'b> for FastPartitionCoder<'_, 'b> {
+    fn parts(&mut self) -> ShapeParts<'_, 'b> {
+        ShapeParts {
+            syntax: self.syntax,
+            coder: self.coder,
+            leaves: &mut self.leaves,
+            luma: &self.luma_tree,
+            costs: self.costs.as_deref_mut(),
+            reuse: u8::MAX,
+            search: &mut self.shape_search,
+        }
+    }
+}
+
 impl PartitionSearch for FastPartitionCoder<'_, '_> {
     fn replays(&self, tree: &PartitionTree) -> bool {
-        !self.syntax.intrabc_local_area()
-            || tree.count_leaves(&|choice: &LeafChoice| choice.intrabc.is_some()) == 0
+        replays(self.syntax, tree)
     }
 
     type Node = PartitionNode;
@@ -1856,8 +1910,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
     }
 
     fn key(&self, node: Self::Node) -> u64 {
-        let (w, h) = node.dimensions().unwrap_or_default();
-        (node.row4() as u64) << 40 | (node.col4() as u64) << 16 | (w as u64) << 8 | h as u64
+        node_hash(node)
     }
 
     fn block_log2(&self, node: Self::Node) -> crate::tile_writer::Result<(u32, u32)> {
@@ -1892,9 +1945,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             && !self.luma_tree.is_empty()
             && self.inputs.preset.sdp_chroma_search == 0
         {
-            let luma = node_key(node)
-                .ok()
-                .and_then(|k| self.luma_tree.get(&k).copied());
+            let luma = self.luma_tree.get(&node_hash(node)).copied();
             let merges = |&(p, _): &(Partition, _)| p == Partition::None || Some(p) == luma;
             if allowed.iter().any(merges) {
                 allowed.retain(merges);
@@ -1977,12 +2028,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         before: Option<&Self::Saved>,
     ) -> crate::tile_writer::Result<SearchedLeaf<Self::Saved>> {
         let leaf = self.syntax.leaf(node)?;
-        let key = (leaf.row4(), leaf.col4(), leaf.block_size());
-        if let Some(choice) = self.leaves.get(&key).and_then(|seen| {
-            seen.iter()
-                .find(|(block, _)| block.same_block(&leaf))
-                .map(|&(_, choice)| choice)
-        }) {
+        if let Some(choice) = self.parts().known_leaf(&leaf) {
             let start = self.save_leaf_start(node, before)?;
             let prev_cand = self.coder.candidate;
             self.coder.candidate = true;
@@ -2137,12 +2183,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             self.coder.candidate = prev_cand;
             (rd_cost?, choice, None)
         };
-        let seen = self.leaves.entry(key).or_default();
-        if let Some(entry) = seen.iter_mut().find(|(block, _)| block.same_block(&leaf)) {
-            entry.1 = choice;
-        } else {
-            seen.push((leaf, choice));
-        }
+        self.parts().keep_leaf(leaf, choice);
         Ok((rd_cost, choice, end))
     }
 

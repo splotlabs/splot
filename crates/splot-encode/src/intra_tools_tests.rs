@@ -1305,6 +1305,8 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
         .unwrap();
         let padded = install_source(writer.syntax_mut(), &tiled_frame, tiled_coder.chroma);
         let lambda = Lambda::from_qindex(90, BitDepth::Eight).unwrap();
+        let bv_search =
+            crate::intrabc::BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
         let mut residual = SourceResidualCoder::new(
             padded.subsampling(),
             90,
@@ -1312,8 +1314,6 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
             &tiled_coder.preset,
             lambda,
         );
-        let bv_search =
-            crate::intrabc::BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
         residual.intrabc = Some(&bv_search);
         while writer.next_superblock_root().is_some() {
             let (tree, _) = writer
@@ -1386,6 +1386,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let source = tiled_text(&config, 0);
     let padded = install_source(writer.syntax_mut(), &source, coder.chroma);
     let lambda = Lambda::from_qindex(90, BitDepth::Eight).unwrap();
+    let bv_search =
+        crate::intrabc::BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
     let mut residual = SourceResidualCoder::new(
         padded.subsampling(),
         90,
@@ -1393,8 +1395,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &coder.preset,
         lambda,
     );
-    let bv_search =
-        crate::intrabc::BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
     residual.intrabc = Some(&bv_search);
     for _ in 0..6 {
         let tree = PartitionTree::Leaf(LeafChoice::largest(crate::encoder_syntax::IntraModes::DC));
@@ -1576,6 +1576,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     )
     .unwrap();
     let padded_hit = install_source(syntax, &hit_frame, coder.chroma);
+    let hit_search =
+        crate::intrabc::BvSearch::of_source(&padded_hit, syntax.superblock_size4() * 4);
     let mut residual_hit = SourceResidualCoder::new(
         padded_hit.subsampling(),
         90,
@@ -1583,8 +1585,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &coder.preset,
         lambda,
     );
-    let hit_search =
-        crate::intrabc::BvSearch::of_source(&padded_hit, syntax.superblock_size4() * 4);
     residual_hit.intrabc = Some(&hit_search);
     let mut hit_default = Vec::new();
     crate::intrabc::intrabc_choices(
@@ -1622,6 +1622,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     )
     .unwrap();
     let padded_unique = install_source(syntax, &unique, coder.chroma);
+    let unique_search =
+        crate::intrabc::BvSearch::of_source(&padded_unique, syntax.superblock_size4() * 4);
     let mut residual_unique = SourceResidualCoder::new(
         padded_unique.subsampling(),
         90,
@@ -1629,8 +1631,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &coder.preset,
         lambda,
     );
-    let unique_search =
-        crate::intrabc::BvSearch::of_source(&padded_unique, syntax.superblock_size4() * 4);
     residual_unique.intrabc = Some(&unique_search);
     let mut off = Vec::new();
     crate::intrabc::intrabc_choices(

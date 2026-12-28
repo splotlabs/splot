@@ -418,11 +418,19 @@ pub struct SyntaxSnapshot {
     generation: u64,
     mark: usize,
     sdp: super::SdpPartitionState,
-    /// The mark of the cell stamps; `None` for a [`IntraTileSyntax::snapshot_since`].
-    stamps: Option<(usize, u64)>,
+    stamps: Stamped,
     region: Arc<Region>,
     #[cfg(debug_assertions)]
     check: Option<Box<WholeState>>,
+}
+
+/// How a rollback puts the cell stamps back.
+#[derive(Clone, Copy)]
+enum Stamped {
+    /// To this mark.
+    At((usize, u64)),
+    /// With this version in every cell of the region, for a [`IntraTileSyntax::snapshot_since`].
+    Since(u64),
 }
 
 /// What a [`SyntaxSnapshot`] saves besides the CDFs and the SDP state. It
@@ -433,6 +441,8 @@ struct Region {
     /// The palettes before the node; [`Buffers::palettes`] follow them.
     palettes: usize,
     buffers: Buffers,
+    /// Whether another thread drops this region, so no thread keeps its buffers.
+    lent: bool,
     inter: super::inter::InterSnapshot,
     /// The segment counters and active leaf segment.
     segment: super::segment::SegmentSnapshot,
@@ -440,6 +450,9 @@ struct Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
+        if self.lent {
+            return;
+        }
         let mut buffers = core::mem::take(&mut self.buffers);
         buffers.clear();
         let _ = SPARE_BUFFERS.try_with(|spare| spare.borrow_mut().push(buffers));
@@ -496,6 +509,22 @@ impl IntraTileSyntax {
         self.save(node, start.mark, buffers, Some(start))
     }
 
+    /// [`Self::snapshot_since`] for [`Self::adopt_end`] on another thread.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] when `start` is no longer live.
+    pub(crate) fn snapshot_to_lend(
+        &mut self,
+        start: &SyntaxSnapshot,
+        node: PartitionNode,
+    ) -> Result<SyntaxSnapshot> {
+        let mut end = self.snapshot_since(start, node)?;
+        if let Some(region) = Arc::get_mut(&mut end.region) {
+            region.lent = true;
+        }
+        Ok(end)
+    }
+
     /// [`Self::snapshot`] of a node that has coded only its partition symbols
     /// since `start`, a live snapshot of it: they change no cell and no sample.
     /// `start` holds no CDF rows, because their replay would undo the symbols.
@@ -525,7 +554,7 @@ impl IntraTileSyntax {
     /// Returns [`EncoderSyntaxError`] when the snapshot is no longer live.
     pub fn restore(&mut self, snapshot: &SyntaxSnapshot) -> Result<()> {
         self.check_live(snapshot)?;
-        let kept = snapshot.stamps.is_some_and(|mark| self.stamps.holds(mark));
+        let kept = matches!(snapshot.stamps, Stamped::At(mark) if self.stamps.holds(mark));
         self.journal.rollback(&mut self.cdfs, snapshot.mark)?;
         self.sdp = snapshot.sdp;
         self.recon.set_leaf(None);
@@ -563,8 +592,8 @@ impl IntraTileSyntax {
             &saved.block_decoded,
         );
         match snapshot.stamps {
-            Some(mark) => self.stamps.restore(mark),
-            None => self.stamps.change(&region.rows, &region.cols),
+            Stamped::At(mark) => self.stamps.restore(mark),
+            Stamped::Since(version) => self.stamps.change(&region.rows, &region.cols, version),
         }
         self.samples.restore(saved.samples.as_ref().ok_or(STALE)?)
     }
@@ -572,7 +601,7 @@ impl IntraTileSyntax {
     /// Whether another facade can copy the state of `snapshot`.
     #[must_use]
     pub(crate) const fn can_share(&self, snapshot: &SyntaxSnapshot) -> bool {
-        self.segments.is_none() && snapshot.stamps.is_some()
+        self.segments.is_none() && matches!(snapshot.stamps, Stamped::At(_))
     }
 
     /// The snapshot `start` of another facade as one of this facade, whose
@@ -580,11 +609,20 @@ impl IntraTileSyntax {
     pub(super) fn adopt(&mut self, start: &SyntaxSnapshot) -> SyntaxSnapshot {
         self.sdp = start.sdp;
         SyntaxSnapshot {
+            stamps: Stamped::At(self.stamps.mark()),
+            ..self.adopt_end(start)
+        }
+    }
+
+    /// The state `end` after a shape, a [`Self::snapshot_to_lend`] of another facade that coded it
+    /// from the state of this one.
+    pub(crate) fn adopt_end(&mut self, end: &SyntaxSnapshot) -> SyntaxSnapshot {
+        SyntaxSnapshot {
             generation: self.journal.generation,
             mark: self.journal.mark(),
-            sdp: self.sdp,
-            stamps: Some(self.stamps.mark()),
-            region: Arc::clone(&start.region),
+            sdp: end.sdp,
+            stamps: end.stamps,
+            region: Arc::clone(&end.region),
             #[cfg(debug_assertions)]
             check: None,
         }
@@ -645,12 +683,16 @@ impl IntraTileSyntax {
             generation: self.journal.generation,
             mark,
             sdp: self.sdp,
-            stamps: since.is_none().then_some(self.stamps.mark()),
+            stamps: match since {
+                Some(_) => Stamped::Since(self.stamps.version),
+                None => Stamped::At(self.stamps.mark()),
+            },
             region: Arc::new(Region {
                 rows,
                 cols,
                 palettes,
                 buffers,
+                lent: false,
                 inter: self.inter_snapshot((x, y, w, h), since.map(|start| &start.region.inter)),
                 segment: self.segment_snapshot(),
             }),
