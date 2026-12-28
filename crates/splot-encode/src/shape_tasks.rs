@@ -85,8 +85,8 @@ impl<'a> TrialWorkers<'a> {
     }
 
     fn make_ready(&self, task: Task<'a>) {
-        lock(&self.ready.1).push(task);
         self.ready.0.fetch_add(1, Ordering::Relaxed);
+        lock(&self.ready.1).push(task);
         if let Some(tasks) = self.tasks.get() {
             tasks.push();
         }
