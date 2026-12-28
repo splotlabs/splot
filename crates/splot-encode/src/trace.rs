@@ -275,8 +275,7 @@ pub struct TrialCost {
     /// The estimated rate in units of 1/256 bit.
     pub rate: u64,
     /// The sum of squared sample errors, or its estimate for
-    /// [`ModeStage::Estimated`]. With the preset's `psy_rd` it also
-    /// has the AC energy loss of luma. A leaf or chroma that the search prices
+    /// [`ModeStage::Estimated`]. A leaf or chroma that the search prices
     /// with its own multiplier has it scaled to that of the superblock.
     pub distortion: u64,
     /// `distortion * 2^24 + lambda_q16 * rate`, with the multiplier of the

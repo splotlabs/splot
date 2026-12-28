@@ -60,7 +60,7 @@ use super::{EncoderSyntaxError, IntraMode, Result, TransformBlock, rule, tx_log2
 use crate::frame::{ByDepth, by_depth, depth_methods};
 use crate::intrabc::BvSearch;
 use crate::kernels::{BlockDims, kernels, satd_with, sse_rows};
-use crate::padded_source::{PaddedSource, Source, ac_energy_loss};
+use crate::padded_source::{PaddedSource, Source};
 use crate::rd::Lambda;
 
 const NO_SOURCE: EncoderSyntaxError = EncoderSyntaxError::Samples("no source frame");
@@ -108,7 +108,6 @@ impl Samples {
         pub(crate) fn block_residual(&mut self, tx: &TransformBlock, out: &mut Vec<i32>)
             -> Result<()>;
         pub(crate) fn block_satd(&mut self, tx: &TransformBlock) -> Result<u64>;
-        pub(crate) fn block_ac_loss(&self, tx: &TransformBlock, psy_rd: u8) -> Result<u64>;
         pub(crate) fn hash_block(&self, tx: &TransformBlock, state: &mut impl Hasher)
             -> Result<()>;
         pub(crate) fn copy_source(&mut self, tx: &TransformBlock) -> Result<()>;
@@ -373,18 +372,6 @@ impl<T: ReconSample> TileSamples<T> {
             (samples, stride),
             dims(size)?,
         ))
-    }
-
-    /// The [`ac_energy_loss`] of `tx`; `0` for a block that crosses the edge of
-    /// the visible frame.
-    pub(crate) fn block_ac_loss(&self, tx: &TransformBlock, psy_rd: u8) -> Result<u64> {
-        let (source, size, shown) = shown(self.source.as_deref(), tx)?;
-        if shown != size {
-            return Ok(0);
-        }
-        let samples = inside(&self.workspace, tx, size)?;
-        let dims = dims(size)?;
-        Ok(ac_energy_loss(self.backend, source, samples, dims, psy_rd))
     }
 
     /// Feeds the samples of `tx` that the frame stores to `state`.
@@ -739,8 +726,6 @@ mod tests {
                             .map(|i| u64::from(source[i].abs_diff(samples[i])).pow(2))
                             .sum()
                     };
-                    let whole = x + w <= shown.0 && y + h <= shown.1;
-                    let loss = ac_energy_loss(tile.backend(), (&source, w), (&recon, w), size, 60);
                     assert_eq!(tile.copy(&tx).unwrap(), recon, "{tx:?}");
                     assert_eq!(tile.block_sse(&tx).unwrap(), sse(&recon), "{tx:?}");
                     if w.min(h) >= 8 {
@@ -785,11 +770,6 @@ mod tests {
                     let less = source.iter().zip(&recon);
                     let less: Vec<i32> = less.map(|(&a, &b)| i32::from(a) - i32::from(b)).collect();
                     assert_eq!(residual, less, "{tx:?}");
-                    assert_eq!(
-                        tile.block_ac_loss(&tx, 60).unwrap(),
-                        if whole { loss } else { 0 },
-                        "{tx:?}"
-                    );
                     let hash = |tile: &Samples| {
                         let mut state = DefaultHasher::new();
                         tile.hash_block(&tx, &mut state).unwrap();

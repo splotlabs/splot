@@ -733,21 +733,13 @@ pub(crate) struct Walk<'a, S> {
 pub(crate) struct Rival {
     pub(crate) cost: u128,
     pub(crate) lambda: Lambda,
-    pub(crate) psy_rd: u8,
     pub(crate) kept: u64,
 }
 
-pub(crate) fn leaf_distortion(
-    syntax: &IntraTileSyntax,
-    blocks: &[TransformBlock],
-    psy_rd: u8,
-) -> Result<u64> {
+pub(crate) fn leaf_distortion(syntax: &IntraTileSyntax, blocks: &[TransformBlock]) -> Result<u64> {
     let mut distortion = 0u64;
     for tx in blocks {
         distortion += syntax.samples.block_sse(tx)?;
-        if psy_rd > 0 && tx.plane == 0 {
-            distortion += syntax.samples.block_ac_loss(tx, psy_rd)?;
-        }
     }
     Ok(distortion)
 }
@@ -775,7 +767,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         if !BEATEN.get().0 {
             return Ok(());
         }
-        let distortion = leaf_distortion(self.syntax, blocks, rival.psy_rd)?;
+        let distortion = leaf_distortion(self.syntax, blocks)?;
         self.distortion = Some(distortion);
         let rate = Bits(self.sink.rate());
         let rd = RdCost { distortion, rate };

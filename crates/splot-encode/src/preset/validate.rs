@@ -45,7 +45,6 @@ impl PresetParams {
             inter_tx_split = 0;
             tpl_delta_q = 0;
             tpl_pyramid = false;
-            ssim_aq = 0;
             xpsnr_aq = 0;
             segmentation = 0;
             quant_matrices = 0;
@@ -247,10 +246,14 @@ impl PresetParams {
              § 5.4.10 codes gdf_unit_matches_sb_size with enable_gdf at BLOCK_64X64)",
         )?;
         check!(tpl_delta_q)?;
-        check!(ssim_aq)?;
         check!(xpsnr_aq)?;
         check!(segmentation)?;
-        check!(psy_rd)?;
+        check(
+            "segmentation",
+            self.segmentation,
+            PresetIntegerRange::new(0, if self.xpsnr_aq > 0 { 2 } else { 0 }),
+            " (1 and 2 need xpsnr_aq, the activity of the map)",
+        )?;
         check!(chroma_lambda_pct)?;
         check!(lambda_pct)?;
         for &frames in self.tf_frames.values() {

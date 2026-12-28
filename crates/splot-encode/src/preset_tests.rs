@@ -112,7 +112,6 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.tpl_delta_q <= slow.tpl_delta_q);
         assert!(fast.xpsnr_aq <= slow.xpsnr_aq);
         assert!(fast.segmentation <= slow.segmentation);
-        assert!(fast.psy_rd <= slow.psy_rd);
         assert!(at_most(&fast.tf_frames, &slow.tf_frames));
         assert!(guided || fast.compound_candidates <= slow.compound_candidates);
         assert!(fast.compound_refs <= slow.compound_refs);
@@ -552,9 +551,9 @@ fn validate_rejects_unsupported_ranges() {
         (&[("intra_modes", "3,3,0,3")], "intra_modes"),
         (&[("tf_frames", "9")], "tf_frames"),
         (&[("gdf_candidates", "17")], "gdf_candidates"),
-        (&[("ssim_aq", "201")], "ssim_aq"),
+        (&[("xpsnr_aq", "201")], "xpsnr_aq"),
         (&[("segmentation", "3")], "segmentation"),
-        (&[("psy_rd", "201")], "psy_rd"),
+        (&[("segmentation", "1"), ("xpsnr_aq", "0")], "segmentation"),
         (&[("chroma_lambda_pct", "24")], "chroma_lambda_pct"),
         (&[("chroma_lambda_pct", "201")], "chroma_lambda_pct"),
         (&[("lambda_pct", "24")], "lambda_pct"),

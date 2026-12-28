@@ -6,10 +6,9 @@
 
 use super::{
     BlockLog, MAX_SUPERBLOCK_MOVE, MIN_BLOCK_COMPLEXITY, QINDEX_PER_IMPORTANCE_OCTAVE, quant_of,
-    snap_delta_q_grid, ssim_lambda_log2,
+    snap_delta_q_grid,
 };
 use crate::encoder_syntax::PartitionNode;
-use crate::frame::SourceFrame;
 use crate::intra_frame::SourceResidualCoder;
 use crate::preset::PresetParams;
 use crate::rd::{Lambda, times_exp2};
@@ -154,37 +153,22 @@ impl SourceResidualCoder<'_> {
     }
 }
 
-/// The `(qindex offset, lambda log2 Q8)` of each superblock of `src`, a frame at
-/// `qindex`, on the `grid` of [`FrameImportance::superblock_quant`]: the moves by
-/// `importance` and [`PresetParams::ssim_aq`], aligned to the coded steps. In a frame
-/// with segments, these take over the moves by activity and by visibility.
-/// Empty when no superblock moves its qindex.
+/// The `(qindex offset, lambda log2 Q8)` of each superblock on the `grid` of
+/// [`FrameImportance::superblock_quant`], aligned to the coded steps. In a frame with
+/// segments, these take over the moves by visibility. Empty when no superblock moves
+/// its qindex.
 pub(crate) fn superblock_quant(
-    backend: splot_core::simd::SimdBackend,
-    mut importance: Option<FrameImportance<'_>>,
-    (src, qindex): (&SourceFrame, u16),
+    importance: Option<FrameImportance<'_>>,
     grid: (usize, usize, usize),
     preset: &PresetParams,
 ) -> Vec<(i16, i16)> {
-    let use_ssim_aq = preset.ssim_aq > 0 && preset.segmentation == 0;
-    if importance.is_none() && !use_ssim_aq {
+    let Some(mut importance) = importance else {
         return Vec::new();
-    }
-    if preset.segmentation > 0
-        && let Some(importance) = &mut importance
-    {
+    };
+    if preset.segmentation > 0 {
         importance.xpsnr_aq = 0;
     }
-    let mut quant = importance.map_or_else(
-        || vec![(0, 0); grid.0 * grid.1],
-        |importance| importance.superblock_quant(grid),
-    );
-    if use_ssim_aq {
-        let moves = ssim_lambda_log2(backend, src, grid, preset.ssim_aq, Some(qindex));
-        for (sb_quant, lambda_log2) in quant.iter_mut().zip(moves) {
-            *sb_quant = quant_of(i32::from(sb_quant.1) + lambda_log2);
-        }
-    }
+    let mut quant = importance.superblock_quant(grid);
     if snap_delta_q_grid(&mut quant, preset.delta_q_res) {
         quant
     } else {
