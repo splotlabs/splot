@@ -1090,10 +1090,19 @@ impl Encoder {
         let low_delay = self.planner.low_delay_hierarchy();
         let low_delay_ended = (self.state == State::Flushed || self.pending.len() < window)
             && planned >= self.pending.len();
+        let scene_end = planner.window_ends_at_scene();
         let goes_on = if layered {
-            !ended && !planner.window_ends_at_scene()
+            !ended && !scene_end
         } else {
-            low_delay && !low_delay_ended && !planner.window_ends_at_scene()
+            low_delay && !low_delay_ended && !scene_end
+        };
+        let group_end = if ended || scene_end {
+            planner.next_display()
+        } else {
+            self.config
+                .frame_count_hint
+                .unwrap_or(u64::MAX)
+                .min(planner.window_key())
         };
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
@@ -1189,6 +1198,7 @@ impl Encoder {
                         },
                     bit_depth: self.config.bit_depth,
                     is_screen,
+                    group_end,
                 }
             })
             .collect();

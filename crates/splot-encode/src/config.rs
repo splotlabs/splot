@@ -513,6 +513,10 @@ pub struct Config {
     /// in place, copying unchanged frames (`bru_inactive = 1`) or unchanged
     /// superblocks (`BRU_INACTIVE` / `BRU_SUPPORT`). Off by default.
     pub bru: bool,
+    /// Expected number of input frames, if known. Rate control can use it
+    /// to limit borrowing from future frames. This does not limit input or
+    /// change when the encoder needs a flush. Defaults to `None` for streams.
+    pub frame_count_hint: Option<u64>,
     /// The coded bits of each input frame in a first pass, in input order
     /// ([`Self::first_pass_config`]); [`RateControlMode::Vbr`] splits its
     /// budget over the frames in proportion to them. Empty (the default) is
@@ -601,6 +605,7 @@ impl Config {
             film_grain_update: false,
             cbr_padding: false,
             tune: Tune::Psnr,
+            frame_count_hint: None,
             first_pass: Vec::new(),
             fast_decode: false,
             multi_frame_header: false,

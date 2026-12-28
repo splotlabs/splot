@@ -21,6 +21,7 @@ fn attempt(display_index: u64) -> FrameAttempt {
             qindex_offset: 0,
             bit_depth: BitDepth::Eight,
             is_screen: false,
+            group_end: u64::MAX,
         },
         pts: display_index,
         attempt: 0,
