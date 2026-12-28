@@ -312,6 +312,13 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         write_bytes(Path::new(&path), &summary).context("failed to write GITHUB_STEP_SUMMARY")?;
     }
+    let comparison = std::process::Command::new("python3")
+        .arg(root.join("scripts/check-rate-study.py"))
+        .args([&base.bin, &head, &streams, &work])
+        .status()?;
+    if !comparison.success() {
+        bail!("the rate control comparison failed");
+    }
     if !options.report_only && lines.iter().any(|l| l.4 == Verdict::Fail) {
         bail!(
             "BD-rate or target accuracy is worse than the limit; see the table, or add a `{ACCEPT_KEY}: <row> +X% <reason>` trailer"

@@ -11,6 +11,8 @@ confirm every hash, and write the same samples as `splot decode`.
 import argparse
 import concurrent.futures
 import filecmp
+import hashlib
+import shutil
 import os
 import pathlib
 import subprocess
@@ -21,11 +23,16 @@ import time
 SKY = "BlueSky_360p25_v2_qp110_130f.ivf"
 PEOPLE = "FourPeople_480x270_60_qp110_130f.ivf"
 VERTICAL = "Vertical_Bayshore_270x480_2997_qp110_130f.ivf"
+DRIVING = "Netflix_DrivingPOV_720p_60fps_10bit_420_qp160_209f.ivf"
 HD_10BIT = "RitualDance_1920x1080_60fps_10bit_420_qp160_120f.ivf"
 SCREEN = "SceneComposition_1_screen_qp135_130f.ivf"
 
 # (sample, frames, `splot encode` flags), longest encode first. Presets 0 to 2 are too slow for CI.
 CASES = [
+    (SKY, 49, "--preset 6 --rc cbr --bitrate 500"),
+    (DRIVING, 33, "--preset 8 --rc vbr --bitrate 2500"),
+    (DRIVING, 33, "--preset 10 --rc vbr --bitrate 2500"),
+    (DRIVING, 33, "--preset 8 --rc cbr --bitrate 2500"),
     (SCREEN, 9, "--preset 9"),
     (SKY, 33, "--preset 6"),
     (SCREEN, 3, "--preset 6"),
@@ -83,6 +90,68 @@ def check_case(splot, avmdec, work, sizes, sample, frames, flags):
         return f"{stream.stat().st_size} bytes, encode {encoded:.1f} s, total {time.monotonic() - start:.1f} s"
 
 
+def ffmpeg_tool(work):
+    """Use a checksum-pinned FFmpeg executable in the benchmark directory only."""
+    import tarfile
+    import urllib.request
+    tool = work / "ffmpeg"
+    bundle = "ffmpeg-n8.1.4-49-gaa9f7a5289-linux64-lgpl-8.1"
+    url = ("https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/"
+           "autobuild-2026-12-27-12-42/" + bundle + ".tar.xz")
+    archive = work / (bundle + ".tar.xz")
+    with urllib.request.urlopen(url, timeout=90) as r, archive.open("wb") as f:
+        shutil.copyfileobj(r, f)
+    if digest(archive) != "e20bc4f94aee6605ae0a3e510cb4616f60fe47b4732a36655d9a500b7278ae9c":
+        raise RuntimeError("FFmpeg release hash mismatch")
+    with tarfile.open(archive, "r:xz") as tar:
+        member, = [m for m in tar if m.name.endswith("/bin/ffmpeg")]
+        if not member.isfile():
+            raise RuntimeError("unexpected FFmpeg archive")
+        with tar.extractfile(member) as f, tool.open("wb") as out:
+            shutil.copyfileobj(f, out)
+    tool.chmod(0o700)
+    version = subprocess.check_output([tool, "-version"], text=True).splitlines()
+    print("RCtool", version[0], "libvmaf", any("enable-libvmaf" in l for l in version))
+    return tool
+
+
+def scale(ffmpeg, source, dest, n, w, h, pix):
+    subprocess.run([ffmpeg, "-v", "error", "-threads", "1", "-filter_threads", "1",
+                    "-f", "yuv4mpegpipe", "-i", source, "-vf",
+                    f"trim=start_frame=0,setpts=PTS-STARTPTS,scale={w}:{h}:flags=lanczos,setsar=1",
+                    "-fps_mode", "passthrough", "-pix_fmt", pix, "-strict", "-1",
+                    "-frames:v", str(n), "-y", dest], check=True)
+    print("RCsource", dest.name, digest(dest))
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def exact(splot, avmdec, samples, work):
+    ffmpeg = ffmpeg_tool(work)
+    original = work / "camera.y4m"
+    src = work / "lanczos.y4m"
+    run(splot, "decode", samples / DRIVING, "--output-format", "y4m", "--limit", 66, "--threads", 2, "-o", original)
+    scale(ffmpeg, original, src, 65, 640, 360, "yuv420p10le")
+    assert digest(src) == "3cf686259f0edd089fd0c7d7d35ae82dbca2d1d180cd07f1e49d67c9c22d2fd2"
+    for hashes in (False, True):
+        stream = work / f"report-{hashes}.ivf"
+        ours = stream.with_suffix(".raw")
+        oracle = stream.with_suffix(".avm")
+        flags = ["--frame-hash", "frame"] if hashes else []
+        run(splot, "encode", "--threads", 1, "--keyint", 120, "--preset", 6, "--limit", 49,
+            "--bitrate", 692, "--stats", "--rc", "cbr", *flags, "-o", stream, src)
+        run(splot, "validate", "--strict", stream)
+        verify = ["--verify=fatal"] if hashes else []
+        run(avmdec, *verify, "--rawvideo", "-o", oracle, stream)
+        run(splot, "decode", "--output-format", "raw", "--threads", 1, "-o", ours, stream)
+        assert oracle.stat().st_size == 49*640*360*3
+        assert filecmp.cmp(oracle, ours, shallow=False)
+        print("RCavm", hashes, stream.stat().st_size, digest(stream), digest(ours), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("samples", type=pathlib.Path, help="directory for the EwoutH samples; absent ones are fetched")
@@ -92,13 +161,15 @@ def main():
     splot, avmdec = args.splot.resolve(), args.avmdec.resolve()
     names = sorted({sample for sample, _, _ in CASES})
     args.samples.mkdir(parents=True, exist_ok=True)
-    subprocess.run([sys.executable, pathlib.Path(__file__).with_name("check-external-vectors.py"), "ewouth-av2",
-                    args.samples, *(part for name in names for part in ("--fetch", name))], check=True)
+    for name in names:
+        subprocess.run([sys.executable, pathlib.Path(__file__).with_name("check-external-vectors.py"),
+                        "ewouth-av2", args.samples, "--fetch", name], check=True)
 
     failed = 0
     with tempfile.TemporaryDirectory() as temp, \
             concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
         work = pathlib.Path(temp)
+        exact(splot, avmdec, args.samples, work)
         sizes = dict(zip(names, pool.map(lambda name: decode_source(splot, args.samples, work, name), names)))
         jobs = {pool.submit(check_case, splot, avmdec, work, sizes, *case): case for case in CASES}
         for job in concurrent.futures.as_completed(jobs):
