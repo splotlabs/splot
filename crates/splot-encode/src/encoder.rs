@@ -318,12 +318,14 @@ impl Encoder {
     #[cold]
     #[inline(never)]
     fn open(
-        config: Config,
+        mut config: Config,
         presets: &[PresetParams; 2],
         rate_control: Box<dyn RateController + Send>,
         custom_rate_control: bool,
     ) -> Result<Self> {
+        let first_pass = core::mem::take(&mut config.first_pass);
         let resized = config.resized();
+        config.first_pass = first_pass;
         let handles = (CancelToken::default(), Progress::default());
         let rows = row_setups(
             crate::simd_backend(),
@@ -873,7 +875,7 @@ impl Encoder {
     }
 
     /// Stops the encoder after `error`; a cancelled encoder reports the cancel.
-    fn fail(&mut self, error: Error) -> Error {
+    pub(crate) fn fail(&mut self, error: Error) -> Error {
         self.state = State::Failed;
         self.cancel.check().err().unwrap_or(error)
     }

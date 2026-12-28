@@ -257,6 +257,120 @@ fn explicit_tiles_outside_the_frame_are_refused() {
     ));
 }
 
+#[test]
+fn two_pass_tiles_keep_the_final_superblock_edges() {
+    let [one, many] = [1_usize, 4].map(|threads| {
+        let mut config = Config::new(200, 136);
+        config.preset = Preset::new(7).unwrap();
+        config.rate_control = RateControlMode::Vbr { bitrate_kbps: 200 };
+        config.threads = splot_parallel::ThreadCount::from(threads);
+        config.tiles = TileLayout::Explicit {
+            widths: vec![1, 3],
+            heights: vec![2, 1],
+        };
+        let mut pass = crate::FirstPass::new(&config).unwrap();
+        for index in 0..2 {
+            pass.send_frame(panning_frame(&config, index)).unwrap();
+        }
+        config.first_pass = pass.finish().unwrap();
+        assert_eq!(config.first_pass.len(), 2);
+
+        let frames = (0..2).map(|index| panning_frame(&config, index));
+        let (units, recon) = crate::test_support::encode_base_layer(&config, frames);
+        assert_eq!(units.len(), 2);
+        let stream = units.concat();
+        let headers = crate::test_support::coded_frame_headers(&stream);
+        assert_eq!(headers.len(), 2);
+        for (_, core) in headers {
+            let tiles = core.tile_info.unwrap();
+            let params = tiles.tile_params.unwrap();
+            assert!(!params.uniform_spacing);
+            assert_eq!((params.sb_cols, params.sb_rows), (4, 3));
+            assert_eq!(tiles.mi_col_starts.as_ref(), &[0, 16, 50]);
+            assert_eq!(tiles.mi_row_starts.as_ref(), &[0, 32, 34]);
+        }
+        assert_same_samples(&decode(&stream), &recon.concat(), "two-pass tiles");
+        (config.first_pass, stream)
+    });
+    assert_eq!(one, many);
+}
+
+#[test]
+fn first_pass_tiles_use_each_resized_grid() {
+    let mut config = Config::new(329, 211);
+    config.bit_depth = BitDepth::Ten;
+    config.preset = Preset::new(7).unwrap();
+    config.rate_control = RateControlMode::Vbr { bitrate_kbps: 200 };
+    config.resize_denominator = Some(12);
+    config.tile_groups = core::num::NonZeroU32::new(4).unwrap();
+    let explicit = |widths, heights| TileLayout::Explicit { widths, heights };
+    for (layout, fits) in [
+        (TileLayout::Auto, true),
+        (explicit(vec![1], vec![1]), true),
+        (explicit(vec![1, 3], vec![1]), false),
+        (explicit(vec![1], vec![2, 1]), false),
+    ] {
+        config.tiles = layout;
+        let first = config.first_pass_config().unwrap();
+        let resolved = first.resolve().unwrap();
+        assert_eq!((resolved.coded_width, resolved.coded_height), (165, 106));
+        if fits {
+            assert_eq!(first.tiles, config.tiles);
+            assert_eq!(first.tile_groups, config.tile_groups);
+        } else {
+            assert_eq!(first.tiles, TileLayout::Auto);
+            assert_eq!(first.tile_groups.get(), 1);
+        }
+    }
+}
+
+#[test]
+fn first_pass_tiles_respect_the_level_when_superblocks_shrink() {
+    let mut config = Config::new(2304, 768);
+    config.preset = Preset::new(10).unwrap();
+    config.preset_overrides = vec![
+        ("max_block_log2".into(), "8".into()),
+        ("sb256_min_height".into(), "512".into()),
+    ];
+    config.threads = splot_parallel::ThreadCount::from(1_usize);
+    config.rate_control = RateControlMode::Vbr { bitrate_kbps: 200 };
+    config.resize_denominator = Some(12);
+    config.level = Some(crate::LevelIdx::from_bits(3));
+    let mut probe = config.clone();
+    probe.resize_denominator = Some(16);
+    let explicit = |widths, heights| TileLayout::Explicit { widths, heights };
+    for layout in [
+        explicit(vec![1; 6], vec![]),
+        explicit(vec![1; 5], vec![1, 1]),
+        TileLayout::Uniform {
+            cols_log2: 4,
+            rows_log2: 0,
+        },
+    ] {
+        probe.tiles = layout.clone();
+        assert!(matches!(
+            probe.first_pass_config(),
+            Err(Error::LevelExceeded { .. })
+        ));
+        config.tiles = layout;
+        let first = config.first_pass_config().unwrap();
+        assert_eq!(first.tiles, TileLayout::Auto);
+        first.resolve().unwrap();
+    }
+
+    config.tiles = explicit(vec![7], vec![]);
+    probe.tiles = config.tiles.clone();
+    probe.resolve().unwrap();
+    assert!(matches!(
+        crate::FirstPass::new(&config),
+        Err(Error::InvalidTiles { .. })
+    ));
+    assert!(matches!(
+        Encoder::new(config),
+        Err(Error::InvalidTiles { .. })
+    ));
+}
+
 /// AVM decodes a stream of explicit tiles like splot.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
