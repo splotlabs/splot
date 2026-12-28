@@ -104,6 +104,7 @@ type Coded = Box<(CodedFrame, FrameStats)>;
 
 struct PlannedFrame {
     plan: GopFrame,
+    measure_quality: bool,
     qp: u16,
     source: Arc<SourceFrame>,
     filtered: Option<SourceFrame>,
@@ -119,7 +120,14 @@ impl PlannedFrame {
     fn code(&self, coder: &IntraFrameCoder, qp: u16) -> Result<Coded> {
         let coded = coder.code_planned(self.input(), &self.plan, qp)?;
         let backend = Some(coder.state.references.backend);
-        let stats = frame_stats(backend, &self.source, &self.plan, qp, &coded)?;
+        let stats = frame_stats(
+            self.measure_quality,
+            backend,
+            &self.source,
+            &self.plan,
+            qp,
+            &coded,
+        )?;
         Ok(Box::new((coded, stats)))
     }
 }
@@ -765,6 +773,7 @@ impl Encoder {
             .map(|((plan, qp), filtered)| {
                 Ok(PlannedFrame {
                     plan,
+                    measure_quality: self.measure_quality,
                     qp,
                     source: Arc::clone(source(plan.display_index)?.0),
                     filtered,

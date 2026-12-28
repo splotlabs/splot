@@ -272,6 +272,7 @@ pub struct Encoder {
     /// The decision capture in progress.
     trace: Option<Capture>,
     source_opening: bool,
+    measure_quality: bool,
     opening_class: Option<bool>,
     pub(crate) observations: Option<Box<crate::observation::Observations>>,
 }
@@ -325,6 +326,15 @@ impl Encoder {
     }
     pub(crate) fn analysis(source: &Config) -> Result<Self> {
         let mut this = Self::analysis_encoder(source)?;
+        this.measure_quality = match std::env::var("SPLOT_RND_METRICS").as_deref() {
+            Ok("on") | Err(_) => true,
+            Ok("off") => false,
+            _ => {
+                return Err(Error::Unsupported {
+                    what: "unknown analysis metric setting",
+                });
+            }
+        };
         this.source_opening = match std::env::var("SPLOT_RND_ROW").as_deref() {
             Ok("legacy") | Err(_) => false,
             Ok("source") => true,
@@ -338,10 +348,45 @@ impl Encoder {
     }
     fn analysis_encoder(source: &Config) -> Result<Self> {
         let probe = Self::analysis_config(source)?;
+        let speed = std::env::var("SPLOT_RND_PRESET");
         if let RateControlMode::ConstantQp { .. } = probe.rate_control {
+            if speed.is_ok() {
+                return Err(Error::Unsupported {
+                    what: "speed test needs aligned planner",
+                });
+            }
             return Self::new(probe);
         }
-        let rows = probe.validated_presets(|_, _| {})?;
+        let mut rows = probe.validated_presets(|_, _| {})?;
+        if let Ok(value) = speed {
+            let mut coding = probe.clone();
+            coding.preset = crate::Preset::new(value.parse().map_err(|_| Error::Unsupported {
+                what: "invalid analysis preset",
+            })?)?;
+            let faster = coding.validated_presets(|_, _| {})?;
+            for (p, row) in rows.iter_mut().zip(faster) {
+                *p = PresetParams {
+                    mini_gop_size: p.mini_gop_size,
+                    bitrate_mini_gop_size: p.bitrate_mini_gop_size,
+                    lookahead_frames: p.lookahead_frames,
+                    reference_layers: p.reference_layers,
+                    tpl_pyramid: p.tpl_pyramid,
+                    num_ref_frames: p.num_ref_frames,
+                    intra_only: p.intra_only,
+                    open_loop_key: p.open_loop_key,
+                    switch_frames: p.switch_frames,
+                    switch_type: p.switch_type,
+                    implicit_output: p.implicit_output,
+                    sef_repeat: p.sef_repeat,
+                    max_tlayer_id: p.max_tlayer_id,
+                    layer_records: p.layer_records,
+                    explicit_refs: p.explicit_refs,
+                    short_refresh: p.short_refresh,
+                    ..row
+                };
+                p.validate()?;
+            }
+        }
         Self::open(
             probe,
             &rows,
@@ -445,6 +490,7 @@ impl Encoder {
             seq_display_base: 0,
             trace: None,
             source_opening: false,
+            measure_quality: true,
             opening_class: None,
             observations: None,
         }
@@ -1484,17 +1530,25 @@ impl Encoder {
 
 /// The statistics of `coded`, the frame `source` coded as `plan` at `qp`.
 fn frame_stats(
+    measure_quality: bool,
     backend: Option<splot_core::simd::SimdBackend>,
     source: &SourceFrame,
     plan: &GopFrame,
     qp: u16,
     coded: &CodedFrame,
 ) -> Result<FrameStats> {
-    let pair = source.depth_views().zip(coded.recon.as_ref());
-    let quality = by_depth!(pair.map_err(coding("frame error"))?, (planes, recon) => {
+    let quality = if measure_quality {
+        let pair = source.depth_views().zip(coded.recon.as_ref());
+        by_depth!(pair.map_err(coding("frame error"))?, (planes, recon) => {
         let recon = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| Some(recon.plane(id)?.as_plane_ref()));
         Quality::of_planes(backend, source.activity.as_deref(), source.bit_depth(), planes, recon)?
-    });
+        })
+    } else {
+        Quality {
+            xpsnr: [f64::NAN; 3],
+            psnr: [f64::NAN; 3],
+        }
+    };
     let ([xpsnr_y, xpsnr_u, xpsnr_v], [psnr_y, psnr_u, psnr_v]) = (quality.xpsnr, quality.psnr);
     Ok(FrameStats {
         frame_index: plan.frame_index,
