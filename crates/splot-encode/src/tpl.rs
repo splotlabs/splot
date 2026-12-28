@@ -91,6 +91,8 @@ pub(crate) struct TplFrame {
     /// Sum of the blocks' best costs, intra costs in a key frame, in the
     /// SATD of the full analysis, each at least [`MIN_BLOCK_COMPLEXITY`].
     pub(crate) complexity: u64,
+    /// See [`FrameImportance::moved_complexity`].
+    pub(crate) moved_complexity: u64,
     /// The complexity of a frame whose blocks all cost the minimum.
     pub(crate) min_complexity: u64,
     /// The suggested change to the base qindex.
@@ -161,6 +163,8 @@ pub(crate) struct TplOptions {
     pub(crate) goes_on: bool,
     /// The [`quantization_noise`] of the frames.
     pub(crate) noise: u32,
+    /// The `xpsnr_aq` strength in percent.
+    pub(crate) xpsnr_aq: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -338,9 +342,22 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
             } else {
                 qindex_offset(decrease, frame, raise, options.low_delay, options.base_q8)
             };
+            let complexity = passed.costs.iter().map(|&cost| u64::from(cost)).sum();
+            let (cols, rows) = lookahead.grid();
+            let importance = FrameImportance {
+                logs: &passed.importance,
+                grid: (cols, rows, lookahead.block_luma()),
+                strength: 0,
+                xpsnr_aq: options.xpsnr_aq,
+            };
             TplFrame {
                 display_index: frame.display_index,
-                complexity: passed.complexity,
+                complexity,
+                moved_complexity: if options.xpsnr_aq > 0 && !passed.importance.is_empty() {
+                    importance.moved_complexity(&passed.costs, lookahead.is_screen)
+                } else {
+                    complexity
+                },
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
                 qindex_offset: offset as i16,
                 block_importance: if frame.layer == 0
@@ -357,7 +374,8 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
 
 /// What [`Window::pass_on`] found about a frame.
 struct Passed {
-    complexity: u64,
+    /// The part of each block in [`TplFrame::complexity`].
+    costs: Vec<u32>,
     importance: Vec<BlockLog>,
 }
 
@@ -382,11 +400,10 @@ impl Window<'_> {
     /// references. A reference without a grid still takes its share of a tie.
     fn pass_on(&self, slot: usize, received: &mut [Vec<Received>]) -> Passed {
         let (cols, rows) = self.lookahead.grid();
-        let floor = u64::from(MIN_BLOCK_COMPLEXITY);
         let display = self.plan[slot].display_index;
         let Some(intra) = self.lookahead.intra(display) else {
             return Passed {
-                complexity: (cols * rows) as u64 * floor,
+                costs: vec![MIN_BLOCK_COMPLEXITY; cols * rows],
                 importance: Vec::new(),
             };
         };
@@ -396,7 +413,7 @@ impl Window<'_> {
             Some((self.target(reference), motion))
         });
         let mut passed = Passed {
-            complexity: 0,
+            costs: Vec::with_capacity(intra.len()),
             importance: Vec::with_capacity(intra.len()),
         };
         let visibility = self.lookahead.visibility(display);
@@ -408,7 +425,7 @@ impl Window<'_> {
                 }),
             );
             let best_cost = first.map_or(cost, |(_, block)| block.cost);
-            passed.complexity += u64::from(best_cost).max(floor);
+            passed.costs.push(best_cost.max(MIN_BLOCK_COMPLEXITY));
             let own = received[slot][index];
             let coded_error =
                 first.map_or_else(|| satd_error(u64::from(cost)), |(_, block)| block.error);
@@ -1447,6 +1464,7 @@ mod tests {
             low_delay: false,
             goes_on: false,
             noise: quantization_noise(128, BitDepth::Eight),
+            xpsnr_aq: 0,
         };
         let res = analyze(&mut lookahead, &plan, None, options);
         assert_eq!(res.len(), plan.len());
