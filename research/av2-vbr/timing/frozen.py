@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+"""Map the reviewed #3222 title register to timing settings without opening footage."""
+
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "bench"))
+from qualification import manifest
+from report import extra_points
+
+BASE = "abf4940d3f0cd83f0cb5c6dafa4a346b5dce999a"
+FIELDS = (
+    "title_id",
+    "input_sha256",
+    "split",
+    "suite",
+    "class",
+    "width",
+    "height",
+    "depth",
+    "fps",
+    "frames",
+    "chroma",
+    "full_range",
+)
+
+
+def title_register(plan, check_staging):
+    if plan["mode"] != "frozen" or plan["base_sha"] != BASE or plan["candidate_sha"] == BASE:
+        raise ValueError("unapproved freeze or incorrect stock revision")
+    if not re.fullmatch("[0-9a-f]{64}", plan["sealed_sha256"]):
+        raise ValueError("missing frozen manifest digest")
+    stocks = [b for b in plan["builds"].values() if b["revision"] == BASE]
+    if not stocks or plan["tool_hashes"]["scorer_sha256"] not in {
+        b["binary_sha256"] for b in stocks
+    }:
+        raise ValueError("scorer differs from frozen stock")
+    path = Path(plan["sealed_file"])
+    report = manifest.validate(path, Path(stocks[0]["checkout"]), expect=plan["sealed_sha256"])
+    if check_staging:
+        staging = json.loads(
+            Path(plan["staging_file"]).read_text(), object_pairs_hook=manifest.unique
+        )
+        if staging != dict(report, verified_y4m=report["titles"]):
+            raise ValueError("missing, incomplete or stale Y4M staging evidence")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != report["manifest_sha256"]:
+        raise ValueError("title register changed during validation")
+    entries = json.loads(raw, object_pairs_hook=manifest.unique)["titles"]
+    return {entry["title_id"]: entry for entry in entries}
+
+
+def parameters(plan, title):
+    root = Path(plan["media_root"])
+    if not root.is_absolute():
+        raise ValueError("use an absolute staging root")
+    return dict({key: title[key] for key in FIELDS}, source=str(root / title["source"]))
+
+
+def expand(profile):
+    """Expand a compact metadata-only recipe before calculating its independent lock."""
+    titles = title_register(profile, check_staging=False)
+    settings = profile["settings"]
+    if not settings or any(not re.fullmatch("[a-zA-Z0-9_-]+", k) for k in settings):
+        raise ValueError("missing or invalid setting names")
+    midpoints = set(profile.get("midpoints_for", []))
+    if not midpoints.issubset(titles):
+        raise ValueError("unknown title requested for midpoint grid")
+    jobs, pairs = {}, []
+    for index, (key, title) in enumerate(titles.items()):
+        targets = title["targets_kbps"]
+        if key in midpoints:
+            targets = sorted(targets + extra_points(targets))
+        for rate in targets:
+            names = {}
+            for label, config in settings.items():
+                name = f"t{index:02d}-{label}-{rate}"
+                names[label] = name
+                jobs[name] = dict(
+                    config, **parameters(profile, title), setting=label, target_kbps=rate
+                )
+            pairs.extend([names[a], names[b]] for a, b in profile["comparisons"])
+    plan = {
+        k: v for k, v in profile.items() if k not in ("settings", "comparisons", "midpoints_for")
+    }
+    plan.update(points=jobs, pairs=pairs)
+    check_grid(plan, jobs, titles)
+    return plan
+
+
+def check_grid(plan, jobs, titles):
+    covered = set()
+    roles = {}
+    seen = set()
+    for name, job in jobs.items():
+        key = job["title_id"]
+        rate = job["target_kbps"]
+        if key not in titles:
+            raise ValueError(f"{name}: unapproved title")
+        title = titles[key]
+        for field, value in parameters(plan, title).items():
+            if type(job.get(field)) is not type(value) or job[field] != value:
+                raise ValueError(f"{name}: sealed title mismatch for {field}")
+        targets = title["targets_kbps"]
+        if type(rate) is not int or rate not in targets + extra_points(targets):
+            raise ValueError(f"{name}: invalid sealed rate")
+        identity = (key, rate, job["setting"])
+        if identity in seen:
+            raise ValueError("duplicate setting for title and target")
+        seen.add(identity)
+        revision = plan["builds"][job["binary"]]["revision"]
+        roles[name] = (job["engine"], revision, job["passes"])
+    for a, b in plan["pairs"]:
+        first, second = jobs[a], jobs[b]
+        if any(first[k] != second[k] for k in ("title_id", "target_kbps", "keyint")):
+            raise ValueError("cross-title, rate or key interval mismatch")
+        if roles[b] == ("splot", plan["candidate_sha"], 2):
+            covered.add((first["title_id"], first["target_kbps"], roles[a]))
+    expected = {
+        (key, rate, ("splot", BASE, count))
+        for key, title in titles.items()
+        for rate in title["targets_kbps"]
+        for count in (1, 2)
+    }
+    if not expected.issubset(covered):
+        raise ValueError("missing stock vs candidate controls or reversed primary comparison")
+
+
+def audit_grid(plan, jobs):
+    """Reconstruct only the public cells and numeric constraints from archived points."""
+    cells = {manifest.cell_key(row): row for row in manifest.cells()}
+    titles = {}
+    for job in jobs.values():
+        key = job["title_id"]
+        if key in titles:
+            continue
+        expected = cells.pop(manifest.cell_key(job), None)
+        if expected is None:
+            raise ValueError("duplicate or unknown sealed cell")
+        title = {k: job[k] for k in FIELDS}
+        title.update(expected)
+        title["source"] = str(Path(job["source"]).relative_to(plan["media_root"]))
+        titles[key] = title
+    if cells or len({t["input_sha256"] for t in titles.values()}) != len(titles):
+        raise ValueError("incomplete or duplicated archived title grid")
+    check_grid(plan, jobs, titles)

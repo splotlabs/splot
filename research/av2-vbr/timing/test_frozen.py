@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+"""Metadata fixtures only. No holdout or native benchmark result is generated."""
+
+import hashlib
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import frozen
+import native
+import setup_plan
+from native import campaign, digest, load
+
+
+class RegisterTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        repo = os.environ.get("SPLOT_BASE")
+        if not repo:
+            substitute = patch.object(frozen.manifest, "exclusions", return_value=(set(), set()))
+            substitute.start()
+            self.addCleanup(substitute.stop)
+            repo = self.root
+        register = frozen.manifest.template()
+        for index, row in enumerate(register["titles"]):
+            row.update(
+                title_id=f"Metadata-{index}",
+                original_id=f"Stub-{index}",
+                provenance=f"studio/metadata-{index}",
+                rights="Test-only metadata",
+                raw_master=True,
+                full_range=False,
+                source=f"private/frame{index}.y4m",
+                chroma="420jpeg" if row["depth"] == 8 else "420p10",
+                input_sha256=hashlib.sha256(str(index).encode()).hexdigest(),
+            )
+        path = self.root / "sealed.json"
+        campaign.write_json(path, register)
+        stage = self.root / "staging.json"
+        self.report = frozen.manifest.validate(path, Path(repo))
+        # A local fixture for checking receipt integration. No master files are used.
+        campaign.write_json(stage, dict(self.report, verified_y4m=41))
+        builds = {}
+        executables = {}
+        for name, revision in (("stock", frozen.BASE), ("test", "2" * 40)):
+            exe = self.root / name
+            exe.write_bytes(name.encode())
+            exe.chmod(0o700)
+            executables[name] = str(exe)
+            builds[str(exe)] = {
+                "revision": revision,
+                "checkout": str(repo),
+                "binary_sha256": digest(exe),
+                "build_command": "example",
+                "target_flags": "example",
+                "toolchain": "example",
+            }
+        stock = executables["stock"]
+        settings = {}
+        for name, label, count in (
+            ("one", "stock", 1),
+            ("two", "stock", 2),
+            ("candidate", "test", 2),
+        ):
+            settings[name] = {
+                "engine": "splot",
+                "binary": executables[label],
+                "preset": 8,
+                "passes": count,
+                "keyint": 120,
+            }
+        self.profile = {
+            "mode": "frozen",
+            "base_sha": frozen.BASE,
+            "candidate_sha": "2" * 40,
+            "sealed_file": str(path),
+            "sealed_sha256": digest(path),
+            "staging_file": str(stage),
+            "media_root": str(self.root / "never-opened"),
+            "builds": builds,
+            "tools": {k: stock for k in ("splot", "avmdec", "frame_score")},
+            "tool_hashes": {
+                k + "_sha256": digest(stock) for k in ("scorer", "avmdec", "frame_score")
+            },
+            "settings": settings,
+            "comparisons": [["two", "candidate"], ["one", "candidate"]],
+        }
+        self.info = {
+            "os": "Darwin",
+            "arch": "arm64",
+            "model": "Apple M2 Max",
+            "translated": "0",
+            "performance": "8",
+            "efficiency": "4",
+            "logical": 12,
+        }
+        self.plan = frozen.expand(self.profile)
+        self.profile["suite_sha256"] = native.suite_digest(self.plan, self.plan["points"])
+
+    def configure(self, profile):
+        with (
+            patch.object(native, "verify_build"),
+            patch.object(native.host, "inventory", return_value=self.info),
+        ):
+            setup_plan.configure(profile, "apple", "1T", self.root / "plan")
+
+    def test_metadata_only_expansion_and_locked_plan(self):
+        self.configure(self.profile)
+        stored = load(self.root / "plan/plan.json")
+        jobs = load(self.root / "plan/campaign.json")["points"]
+        self.assertEqual(len(jobs), 41 * 4 * 3)
+        self.assertEqual(len(stored["pairs"]), 41 * 4 * 2)
+        self.assertEqual(stored["suite_sha256"], self.profile["suite_sha256"])
+        frozen.audit_grid(stored, jobs)
+        self.assertFalse(Path(stored["media_root"]).exists())
+        self.assertEqual({j["suite"] for j in jobs.values()}, {"short", "long", "main"})
+        self.assertTrue(all(j["split"] == "sealed" for j in jobs.values()))
+
+    def test_reject_incomplete_staging_and_failed_freeze(self):
+        profile = self.profile
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.configure(dict(profile, sealed_sha256="b" * 64))
+        with self.assertRaisesRegex(ValueError, "suite differs"):
+            self.configure(dict(profile, suite_sha256="c" * 64))
+        with self.assertRaisesRegex(ValueError, "incorrect stock"):
+            self.configure(dict(profile, base_sha="3" * 40))
+        with self.assertRaisesRegex(ValueError, "no approved"):
+            self.configure({"mode": "no-go"})
+        campaign.write_json(Path(profile["staging_file"]), self.report)
+        with self.assertRaisesRegex(ValueError, "staging"):
+            self.configure(profile)
+
+    def test_reject_swapped_titles_rates_roles_or_duplicate_controls(self):
+        titles = frozen.title_register(self.profile, True)
+        jobs = self.plan["points"]
+        first = next(iter(jobs))
+        for field, value in (
+            ("class", "wrong"),
+            ("fps", "24"),
+            ("input_sha256", "other"),
+            ("source", "wrong"),
+            ("target_kbps", 1),
+            ("title_id", "missing"),
+            ("keyint", 99),
+            ("frames", 1),
+            ("split", "dev"),
+        ):
+            changed = dict(jobs)
+            changed[first] = dict(jobs[first], **{field: value})
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                frozen.check_grid(self.plan, changed, titles)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            frozen.check_grid(self.plan, dict(jobs, duplicate=jobs[first]), titles)
+        with self.assertRaisesRegex(ValueError, "missing stock"):
+            frozen.expand(dict(self.profile, comparisons=[["two", "candidate"]]))
+        with self.assertRaisesRegex(ValueError, "reversed"):
+            frozen.expand(
+                dict(self.profile, comparisons=[["candidate", "two"], ["one", "candidate"]])
+            )
+
+    def test_approved_extra_grid_and_archive_replay(self):
+        plan = frozen.expand(dict(self.profile, midpoints_for=["Metadata-0"]))
+        self.assertEqual(len(plan["points"]), (41 * 4 + 3) * 3)
+        self.assertNotEqual(native.suite_digest(plan, plan["points"]), self.profile["suite_sha256"])
+        frozen.audit_grid(plan, plan["points"])
+        partial = {k: v for k, v in plan["points"].items() if v["suite"] != "long"}
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            frozen.audit_grid(plan, partial)
+        with self.assertRaisesRegex(ValueError, "unknown title"):
+            frozen.expand(dict(self.profile, midpoints_for=["not-approved"]))

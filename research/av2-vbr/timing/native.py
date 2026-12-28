@@ -3,15 +3,19 @@
 """Run one predeclared, serial timing plan against independently scored streams."""
 
 import argparse
+import csv
 import datetime
 import fcntl
+import itertools
 import json
+import math
 import re
 import sys
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 
+import frozen
 import host
 from fronts import compare, diagnostic, medians, positive, reduce_pairs, schedule
 
@@ -46,7 +50,10 @@ def suite_digest(plan, jobs):
         point = {k: v for k, v in params.items() if k not in local}
         point["revision"] = plan["builds"][params["binary"]]["revision"]
         points[name] = point
-    data = json.dumps([points, plan["pairs"]], sort_keys=True, separators=(",", ":"))
+    contract = [points, plan["pairs"]]
+    if plan["mode"] == "frozen":
+        contract.extend([plan["sealed_sha256"], plan["base_sha"], plan["candidate_sha"]])
+    data = json.dumps(contract, sort_keys=True, separators=(",", ":"))
     return sha256(data.encode()).hexdigest()
 
 
@@ -93,7 +100,12 @@ OUTPUT = (
     "abs_error_pct",
     "xpsnr_y",
     "xpsnr_611",
+    "psnr_y",
     "worst_s_y",
+    "worst_at",
+    "last_s_y",
+    "p95_jump_y",
+    "std_y",
     "peak_bits",
     "p95_bits",
     "decode_wall_s",
@@ -103,6 +115,76 @@ OUTPUT = (
     "raw_sha256",
     "packets",
 )
+
+
+def verify_processes(folder, params, data):
+    source = Path(params["source"]).resolve()
+    commands = campaign.commands(campaign.tool(params["binary"]), params, source, data)
+    if len(commands) != len(data["processes"]):
+        raise ValueError("unexpected process count")
+    for i, (cmd, process) in enumerate(zip(commands, data["processes"], strict=True), 1):
+        cpus = params.get("cpus", [])
+        argv = process.get("argv", [])
+        if cpus:
+            if not argv or Path(argv[0]).name != "taskset":
+                raise ValueError("missing process affinity")
+            cmd = [argv[0], "-c", ",".join(map(str, cpus))] + cmd
+        if (
+            process.get("exit") != 0
+            or argv != cmd
+            or process != load(folder / f"encode{i}.json")
+            or not all(positive(process.get(k)) for k in ("wall_s", "cpu_s", "peak_kib"))
+        ):
+            raise ValueError("invalid process receipt or command")
+
+
+def verify_quality(folder, data, bits, pts):
+    if load(folder / "packets.json") != {"bits": bits, "pts": pts}:
+        raise ValueError("packet receipts differ from IVF")
+    for step in ("validate", "inspect", "decode", "scores", "reference"):
+        process = load(folder / f"{step}.json")
+        if process["exit"] != 0:
+            raise ValueError(f"{step} failed")
+        if step == "reference" and any(
+            process[k] != data["decode_" + k] for k in ("wall_s", "cpu_s")
+        ):
+            raise ValueError("decoder cost mismatch")
+    with (folder / "reference.csv").open(newline="") as stream:
+        if [8 * int(p["bytes"]) for p in csv.DictReader(stream)] != bits:
+            raise ValueError("AVM packet sizes differ from IVF")
+    with (folder / "scores.stdout").open(newline="") as stream:
+        scores = list(csv.DictReader(stream))
+    count = data["frames"]
+    if len(scores) != count + 1 or any(
+        int(row["index"]) != i or row["kind"] != ("video" if i == count else "frame")
+        for i, row in enumerate(scores)
+    ):
+        raise ValueError("missing, reordered or duplicate frame scores")
+    quality = [float(row["xpsnr_y"]) for row in scores[:-1]]
+    if not all(map(math.isfinite, quality)):
+        raise ValueError("saturated frame score")
+    # Prefix sums and order statistics replay the rolling scorer independently.
+    prefix = list(itertools.accumulate(quality, initial=0.0))
+    span = min(count, math.ceil(Fraction(data["fps"])))
+    windows = [(prefix[i] - prefix[i - span]) / span for i in range(span, count + 1)]
+    changes = sorted(abs(b - a) for a, b in itertools.pairwise(quality))
+    mean = math.fsum(quality) / count
+    y, u, v = (float(scores[-1]["xpsnr_" + k]) for k in "yuv")
+    expected = {
+        "psnr_y": float(scores[-1]["psnr_y"]),
+        "xpsnr_y": y,
+        "xpsnr_611": 0.75 * y + 0.125 * (u + v),
+        "worst_s_y": min(windows),
+        "last_s_y": windows[-1],
+        "p95_jump_y": changes[(95 * len(changes) - 1) // 100] if changes else 0,
+        "std_y": math.sqrt(math.fsum((x - mean) ** 2 for x in quality) / count),
+    }
+    at = data["worst_at"]
+    if not 0 <= at < len(windows) or abs(windows[at] - min(windows)) > 1e-8:
+        raise ValueError("worst window location disagrees with frame scores")
+    for field, value in expected.items():
+        if not math.isfinite(value) or not math.isclose(data[field], value, abs_tol=1e-8):
+            raise ValueError(f"archived {field} disagrees with reference scores")
 
 
 def verify_score(folder, params, meta, binary_sha, tool_hashes):
@@ -130,7 +212,7 @@ def verify_score(folder, params, meta, binary_sha, tool_hashes):
     verify_input(stream, data["ivf_sha256"])
     fps = Fraction(data["fps"])
     splot = params["engine"] == "splot"
-    bits, _ = ivf(
+    bits, pts = ivf(
         stream,
         data["frames"],
         fps,
@@ -150,10 +232,9 @@ def verify_score(folder, params, meta, binary_sha, tool_hashes):
     ):
         if rate[k] != data[k]:
             raise ValueError(f"{folder.name}: inconsistent {k}")
-    logs = [
-        (folder / f"encode{i + 1}.stderr").read_text(errors="replace")
-        for i in range(len(data["processes"]))
-    ]
+    verify_quality(folder, data, bits, pts)
+    verify_processes(folder, params, data)
+    logs = campaign.read_pass_logs(folder, params["engine"], len(data["processes"]))
     if data["analysis_bytes"]:
         verify_input(folder / "pass.log", data["stats_sha256"])
         if (folder / "pass.log").stat().st_size != data["analysis_bytes"]:
@@ -163,8 +244,22 @@ def verify_score(folder, params, meta, binary_sha, tool_hashes):
     campaign.check_passes(
         params["engine"], params["passes"], logs, data["analysis_bytes"], audit=True
     )
+    if params["engine"] == "nyav2":
+        if data["analysis_bytes"]:
+            campaign.verify_nyav2(folder / "pass.log", data["frames"], logs[0])
+        evidence = rf"^{data['frames']} pictures, .* {params['threads']} threads,"
+        if any(not re.search(evidence, log, re.MULTILINE) for log in logs):
+            raise ValueError("unverified NYAV2 picture count or worker budget")
     latency = folder / "latency.json"
-    values, gaps = diagnostic(data, load(latency) if latency.is_file() else None)
+    sample = load(latency) if latency.is_file() else None
+    if sample and sample.get("schema") == 1 and splot:
+        from latency import replay
+
+        if sample != replay(folder, params, data):
+            raise ValueError("latency receipt disagrees with raw traces")
+    values, gaps = diagnostic(data, sample)
+    if sample and (sample.get("schema") != 1 or not splot):
+        gaps.append("latency receipt lacks independently replayed probe evidence")
     return dict(
         {k: data[k] for k in KEYS + OUTPUT},
         point=folder.name,
@@ -210,6 +305,8 @@ def validate_manifest(plan, manifest, info):
         or {b["revision"] for b in splot} != {plan["base_sha"], plan["candidate_sha"]}
     ):
         raise ValueError("frozen revisions are missing or inconsistent")
+    if plan["mode"] == "frozen":
+        frozen.check_grid(plan, jobs, frozen.title_register(plan, check_staging=True))
     settings = {}
     for name in sorted(jobs):
         params = jobs[name]
@@ -222,7 +319,7 @@ def validate_manifest(plan, manifest, info):
             params["threads"] != count
             or params.get("cpus", []) != plan["cpus"]
             or params["split"]
-            not in (("holdout",) if plan["mode"] == "frozen" else ("dev", "calibration"))
+            not in (("sealed",) if plan["mode"] == "frozen" else ("dev", "calibration"))
             or not params.get("class")
             or not params.get("setting")
         ):
@@ -234,6 +331,7 @@ def validate_manifest(plan, manifest, info):
                 "binary",
                 "passes",
                 "preset",
+                "analysis_preset",
                 "lp",
                 "tune",
                 "content",
@@ -261,15 +359,21 @@ def prepare(plan, manifest, scores, info):
             raise ValueError("source aliases disagree")
         build = plan["builds"][params["binary"]]
         row = verify_score(scores / name, params, known[path], build["binary_sha256"], tools)
-        row.update(setting=params["setting"], source_sha=build["revision"])
+        row.update(
+            setting=params["setting"],
+            source_sha=build["revision"],
+            executable=campaign.tool(params["binary"]),
+            source=str(path),
+        )
         row["class"] = params["class"]
+        row["suite"] = params.get("suite", params["split"])
         if params["engine"] == "svt" and not plan["cpus"]:
             row["diagnostic_gaps"].append("SVT logical processor level does not pin workers")
         rows[name] = row
     for a, b in plan["pairs"]:
         if a == b or rows[a]["setting"] == rows[b]["setting"]:
             raise ValueError("no distinct comparator")
-        check_pairs([rows[a]], [rows[b]], KEYS + ("class",))
+        check_pairs([rows[a]], [rows[b]], KEYS + ("class", "suite"))
     return rows
 
 
@@ -285,6 +389,7 @@ def trial(folder, job, score):
         if not all(positive(receipt.get(k)) for k in ("wall_s", "cpu_s", "peak_kib")):
             raise ValueError("invalid trial cost")
         info.update(receipt)
+        verify_processes(folder, params, dict(score, processes=receipt["processes"]))
         stream = folder / "out.ivf"
         info["ivf_sha256"] = digest(stream)
         if any(info[k] != score[k] for k in ("ivf_sha256", "exe_sha256")):

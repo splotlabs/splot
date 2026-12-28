@@ -19,7 +19,7 @@ import setup_plan
 from native import campaign, digest, rate_metrics
 
 
-class TimingTests(unittest.TestCase):
+class TimingFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -73,17 +73,43 @@ class TimingTests(unittest.TestCase):
                 "split": "dev",
             }
             data = dict(campaign.y4m(self.video), **self.jobs[point], **self.tools)
+            campaign.write_json(folder / "requested.json", self.jobs[point])
             data.update(rate_metrics([8] * 3, Fraction(30), 100))
+            (cmd,) = campaign.commands(
+                campaign.tool(sys.executable), data, self.video.resolve(), data
+            )
+            process = {
+                "argv": ["taskset", "-c", "0"] + cmd,
+                "wall_s": 1,
+                "cpu_s": 1,
+                "peak_kib": 1,
+                "exit": 0,
+            }
+            campaign.write_json(folder / "encode1.json", process)
+            for step in ("reference", "decode", "scores", "validate", "inspect"):
+                campaign.write_json(folder / f"{step}.json", {"exit": 0, "wall_s": 1, "cpu_s": 1})
+            campaign.write_json(folder / "packets.json", {"bits": [8] * 3, "pts": [0, 1, 2]})
+            (folder / "reference.csv").write_text("bytes,qp\n" + "1,50\n" * 3)
+            (folder / "scores.stdout").write_text(
+                "kind,index,xpsnr_y,xpsnr_u,xpsnr_v,psnr_y\n"
+                "frame,0,30,28,28,33\nframe,1,32,28,28,33\nframe,2,28,28,28,33\n"
+                "video,3,32,28,28,33\n"
+            )
             data.update(
                 xpsnr_y=32,
                 xpsnr_611=31,
+                psnr_y=33,
                 worst_s_y=30,
+                last_s_y=30,
+                worst_at=0,
+                p95_jump_y=4,
+                std_y=(8 / 3) ** 0.5,
                 decode_wall_s=1,
                 decode_cpu_s=1,
                 keys=[0],
                 immediate=3,
                 implicit=0,
-                processes=[{}],
+                processes=[process],
                 analysis_bytes=0,
                 exe_sha256=self.exe,
                 ivf_sha256=digest(stream),
@@ -96,6 +122,8 @@ class TimingTests(unittest.TestCase):
             "tools": {k: sys.executable for k in ("splot", "avmdec", "frame_score")},
         }
 
+
+class TimingTests(TimingFixture):
     def prepare(self):
         with patch.object(native, "verify_build"):
             return native.prepare(self.plan, self.manifest, self.root, self.info)
@@ -104,6 +132,8 @@ class TimingTests(unittest.TestCase):
         self.assertFalse(params["audit"])
         (folder / "out.ivf").write_bytes(self.ivf)
         process = {"wall_s": 1, "cpu_s": 1, "peak_kib": 10, "user_s": 0.8, "sys_s": 0.2, "exit": 0}
+        (cmd,) = campaign.commands(campaign.tool(params["binary"]), params, source, score)
+        process["argv"] = ["taskset", "-c", "0"] + cmd
         campaign.write_json(folder / "encode1.json", process)
         return dict(process, processes=[process], exe_sha256=self.exe)
 
@@ -142,6 +172,16 @@ class TimingTests(unittest.TestCase):
             ):
                 native.main()
         self.assertEqual(audit.audit(out), 1)
+        trial = out / "0/0-aa-0-b/trial.json"
+        good = native.load(trial)
+        for field, value, reason in (
+            ("before", {"ac": False}, "drift"),
+            ("started", "2099-01-01T00:00:00+00:00", "reordered"),
+        ):
+            campaign.write_json(trial, dict(good, **{field: value}))
+            with self.assertRaisesRegex(ValueError, reason):
+                audit.audit(out)
+        campaign.write_json(trial, good)
         process = out / "0/0-ab-1-a/encode1.json"
         campaign.write_json(process, dict(native.load(process), cpu_s=99))
         with self.assertRaisesRegex(ValueError, "process"):
@@ -227,6 +267,57 @@ class TimingTests(unittest.TestCase):
             self.prepare()
         campaign.write_json(path, dict(data, keys=[0, 2]))
         with self.assertRaisesRegex(ValueError, "keys mismatch"):
+            self.prepare()
+
+    def test_independent_temporal_and_payload_evidence(self):
+        score = self.root / "a/scored.json"
+        data = native.load(score)
+        for field in ("last_s_y", "p95_jump_y", "std_y", "xpsnr_611"):
+            campaign.write_json(score, dict(data, **{field: 99}))
+            with self.assertRaisesRegex(ValueError, field):
+                self.prepare()
+        campaign.write_json(score, data)
+        (self.root / "a/reference.csv").write_text("bytes,qp\n1,50\n")
+        with self.assertRaisesRegex(ValueError, "AVM packet"):
+            self.prepare()
+
+    def test_external_two_process_evidence(self):
+        root = self.root / "b"
+        stats = root / "pass.log"
+        stats.write_text("nyav2-pass-stats 1\ndisplay\tdecode\tbits\n0\t0\t8\n2\t1\t8\n1\t2\t8\n")
+        for engine in ("avm", "nyav2"):
+            params = self.jobs["b"]
+            params["engine"] = engine
+            data = native.load(root / "scored.json")
+            commands = campaign.commands(
+                campaign.tool(sys.executable), params, self.video.resolve(), data
+            )
+            self.assertEqual(len(commands), 2)
+            template = data["processes"][0]
+            data.update(
+                engine=engine,
+                processes=[],
+                stats_sha256=digest(stats),
+                analysis_bytes=stats.stat().st_size,
+            )
+            for i, cmd in enumerate(commands, 1):
+                process = dict(template, argv=["taskset", "-c", "0"] + cmd)
+                data["processes"].append(process)
+                campaign.write_json(root / f"encode{i}.json", process)
+                text = (
+                    f"pass {i}/2"
+                    if engine == "avm"
+                    else "3 pictures, 3 bytes in 1.0 seconds, 1 threads, stream digest abcd,"
+                )
+                (root / f"encode{i}.stderr").write_text("")
+                (root / f"encode{i}.stdout").write_text(text)
+            campaign.write_json(root / "scored.json", data)
+            self.assertEqual(self.prepare()["b"]["engine"], engine)
+            (root / "encode2.stdout").write_text("")
+            with self.assertRaisesRegex(ValueError, "absent"):
+                self.prepare()
+        (root / "encode2.stdout").write_text(text.replace("1 threads", "2 threads"))
+        with self.assertRaisesRegex(ValueError, "worker budget"):
             self.prepare()
 
     def test_no_comparator_and_no_go(self):
@@ -326,6 +417,19 @@ class TimingTests(unittest.TestCase):
         comparison = fronts.compare(rows, costs)
         self.assertEqual(comparison["guards"], ["peak_kib", "drain_s"])
         self.assertFalse(comparison["gaps"])
+
+    def test_tail_and_burst_flags_at_achieved_rates(self):
+        costs = fronts.medians(samples())
+        rows = {side: dict(row, **costs[side]) for side, row in self.scores.items()}
+        rows["b"].update(last_s_y=29.4, p95_jump_y=4.51, peak_bits=16)
+        expected = ["last_s_y", "p95_jump_y", "peak_bits"]
+        comparison = fronts.compare(rows, costs)
+        self.assertEqual(comparison["guards"], expected)
+        rows["b"]["actual_kbps"] *= 1.1
+        comparison = fronts.compare(rows, costs)
+        self.assertFalse(comparison["guards"])
+        self.assertTrue(comparison["at_observed_rates"]["requires_rate_match"])
+        self.assertEqual(comparison["at_observed_rates"]["temporal_or_burst_flags"], expected)
 
     def test_topology(self):
         cpu = dict(

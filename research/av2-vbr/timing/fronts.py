@@ -27,6 +27,12 @@ def medians(rows):
         raise ValueError("invalid trial cost")
     sides = {s: [r for r in rows if r["pair"] and r["side"] == s] for s in "ab"}
     summary = {s: {k: median(r[k] for r in group) for k in metrics} for s, group in sides.items()}
+    for side, group in sides.items():
+        if "processes" in group[0]:
+            processes = zip(*(r["processes"] for r in group), strict=True)
+            summary[side]["process_medians"] = [
+                {k: median(p[k] for p in jobs) for k in metrics} for jobs in processes
+            ]
     ratios = {
         k: [b[k] / a[k] for a, b in zip(sides["a"], sides["b"], strict=True)] for k in metrics
     }
@@ -53,7 +59,10 @@ def diagnostic(row, sample):
     ):
         if sample.get(field) != row[field]:
             raise ValueError(f"{field} in latency receipt differs from scored stream")
-    gaps = []
+    gaps = sample.get("measurement_gaps", [])
+    if not isinstance(gaps, list) or not all(isinstance(item, str) and item for item in gaps):
+        raise ValueError("invalid diagnostic gaps")
+    gaps = list(gaps)
     times = (
         "first_packet_s",
         "p99_packet_interval_s",
@@ -78,7 +87,9 @@ def diagnostic(row, sample):
         "[a-f0-9]{64}", sample["instrumented_exe_sha256"]
     ):
         raise ValueError("invalid instrumented executable digest")
-    if sample.get("latency_source") not in ("encoder-events", "externally observed writes"):
+    if sample.get("latency_source") == "external-process":
+        gaps.append("process boundaries only")
+    elif sample.get("latency_source") not in ("encoder-events", "externally observed writes"):
         gaps.append("unknown latency source")
     return sample, gaps
 
@@ -95,11 +106,29 @@ def compare(rows, costs):
         b[k] >= a[k] for k in ("xpsnr_y", "xpsnr_611", "worst_s_y")
     )
     result["ratios"] = {k: b[k] / a[k] for k in ("wall_s", "cpu_s", "peak_kib", "actual_kbps")}
-    result["delta_db"] = {k: b[k] - a[k] for k in ("xpsnr_y", "xpsnr_611", "worst_s_y")}
+    result["delta_db"] = {
+        k: b[k] - a[k] for k in ("xpsnr_y", "xpsnr_611", "worst_s_y", "last_s_y", "p95_jump_y")
+    }
+    flags = [k for k in ("worst_s_y", "last_s_y") if result["delta_db"][k] < -0.5]
+    if result["delta_db"]["p95_jump_y"] > 0.5:
+        flags.append("p95_jump_y")
+    for k in ("p95_bits", "peak_bits"):
+        result["ratios"][k] = b[k] / a[k]
+        if result["ratios"][k] > 1.20:
+            flags.append(k)
+    result["at_observed_rates"] = {
+        "requires_rate_match": a["actual_kbps"] != b["actual_kbps"],
+        "temporal_or_burst_flags": flags,
+    }
+    if a["actual_kbps"] == b["actual_kbps"]:
+        result["guards"].extend(flags)
     if result["ratios"]["peak_kib"] > 1.02:
         result["guards"].append("peak_kib")
     for side in "ab":
         result["gaps"].extend(f"{side}: {name}" for name in rows[side]["diagnostic_gaps"])
+        row = rows[side]
+        if row["engine"] != "splot" and row["passes"] != len(row.get("process_medians", [])):
+            result["gaps"].append(f"{side}: no external pass boundary")
     if a["diagnostic"].get("latency_source") != b["diagnostic"].get("latency_source"):
         result["gaps"].append("different latency definitions")
     else:
@@ -149,6 +178,8 @@ def reduce_pairs(pairs):
         fronts.append(
             {
                 "title_id": key[0],
+                "suite": group[0]["a"].get("suite", group[0]["a"]["split"]),
+                "class": group[0]["a"]["class"],
                 "target_kbps": key[1],
                 "anchor": key[2],
                 "matched_time": sorted(
@@ -181,6 +212,8 @@ def reduce_pairs(pairs):
         curve_results.append(
             {
                 "title_id": title,
+                "suite": group[0]["a"].get("suite", group[0]["a"]["split"]),
+                "class": group[0]["a"]["class"],
                 "input_sha256": sha,
                 "a": first,
                 "b": second,
@@ -193,5 +226,9 @@ def reduce_pairs(pairs):
         "fronts": fronts,
         "curves": curve_results,
         "no_comparator": not any(row["matched_time"] for row in fronts),
+        "no_external_match": not any(
+            pair.get("matched_time") and pair["b"]["engine"] != pair["a"]["engine"]
+            for pair in pairs
+        ),
         "no_matched_curve": not any(not row["blockers"] for row in curve_results),
     }

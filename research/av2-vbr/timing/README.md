@@ -1,6 +1,9 @@
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+<!-- SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com> -->
+
 # Paired AV2 timing for #3221–25
 
-This offline harness uses Python 3.11+ and the neighboring `campaign.py` and `measure.py` modules. All measurements require a native executable, Y4M input and the quality campaign's verified outputs. Run in this directory.
+This offline harness uses Python 3.11+ and the neighboring `campaign.py`, `measure.py`, `report.py` and [qualification](../qualification/README.md) modules. All measurements require a native executable, Y4M input and the quality campaign's verified outputs. Run in this directory.
 
 ```sh
 python3 -m unittest discover -s . -v
@@ -45,7 +48,55 @@ campaign.write_json(Path(os.environ["RUN"]) / "development.json", recipe)
 PY
 ```
 
-A development smoke plan does not qualify a host. For qualification, require the #3222 freeze first. A `no-go` recipe stops before opening inputs. Set `mode` to `frozen` only after a go decision. Supply the published `base_sha`, `candidate_sha` and `suite_sha256`, both Splot revisions, the selected one-pass controls, approved rivals and all `holdout` points. Predeclare all pairs, source metadata, hashes and settings. Keep the 2 s challenge, 30 s set and long title distinct. Before consuming any holdouts the release owner can calculate the cross-host lock from approved metadata with `native.suite_digest(recipe, recipe["points"])`. It includes input hashes, point parameters, revisions and pair order. Host paths, worker placement, timeouts and progress logging are excluded. Both hosts must use that published lock. Changing the title selection or settings after evaluation invalidates the run.
+## Lock the native workload
+
+A development smoke plan does not qualify a host. Require the #3222 freeze first. A `no-go` recipe stops before opening inputs. Set `mode` to `frozen` only after a go decision. Follow the [staging instructions](../qualification/README.md) to review the 41-title manifest and produce a local `staging.json` on each host. Keep rights information, private paths, raw logs and identifying details off public branches.
+
+Use a host-local recipe with the same `builds`, `tools` and `tool_hashes` fields as above. Include every selected Splot build, the fixed stock scorer and supported competitors. For the compact recipe, replace `points` and `pairs` with `settings` and `comparisons`.
+
+| Field | Value |
+|---|---|
+| `base_sha`, `candidate_sha` | Exact published stock and approved candidate revisions |
+| `sealed_file`, `sealed_sha256` | Absolute private manifest path and reviewed SHA-256 from the freeze |
+| `staging_file`, `media_root` | Absolute local verification receipt and read-only staging root |
+| `settings` | Map each setting label to the approved `engine`, `binary`, `passes`, `preset`, `keyint` and any other campaign arguments. Use identical binary names within `settings` and `builds` |
+| `comparisons` | Ordered pairs of labels, anchor first. Include stock two-pass vs candidate and stock one-pass vs candidate. Compare the candidate and approved rivals explicitly |
+| `midpoints_for` | Optional list of approved title IDs for the geometric midpoint grid |
+| `suite_sha256` | Cross-host lock from the reviewed metadata and settings |
+
+The helper fills every prescribed target, metadata field and staging path from the sealed register. All five classes, both bit depths and the main, short and long suites remain identifiable in output. The mandatory comparisons keep the candidate on side B. A missing rival, unmatched time, absent diagnostic or incomplete grid precludes a leadership claim. Use settings selected on development data. Do not select presets on sealed titles.
+
+The release owner can calculate the cross-host lock from approved metadata before opening the media. Set `FROZEN_RECIPE` to the host-local recipe path and publish the independently reviewed hash in #3222. Include that value as `suite_sha256` in both host recipes. The lock covers the original manifest digest, source revisions, settings, input hashes, point parameters and pair order. Host paths, placement, timeouts and progress logging are excluded.
+
+```sh
+python3 - "$FROZEN_RECIPE" <<'PYLOCK'
+from pathlib import Path
+import sys
+import frozen, native
+recipe = frozen.expand(native.load(Path(sys.argv[1])))
+print(native.suite_digest(recipe, recipe["points"]))
+PYLOCK
+```
+
+At setup, an incomplete staging receipt, changed title, unapproved rate, reversed primary comparison or changed lock stops the run before scoring. The test suite exercises the same expansion on generated metadata. Export `SPLOT_BASE` as in the staging instructions to include the stock catalogue checks in those tests.
+
+## Build diagnostic binaries separately
+
+Use one fresh, clean, recursive Splot checkout per revision alongside the untouched release builds. Set `PROBE_TREE` to that checkout and `BASELINE` to the clean release executable. Pin `REVISION` to the full 40-character commit for that executable. Keep the patch, binary and receipts outside the clean release tree. Use the same toolchain, profile and target flags. Do not push this experimental branch.
+
+```sh
+set -eu
+PROBE_BASE="$RUN/probe-$REVISION"
+git -C "$PROBE_TREE" fetch --no-tags origin main
+git -C "$PROBE_TREE" switch -c "experiment/latency-$REVISION" "$REVISION"
+python3 instrument.py patch "$PROBE_TREE" "$PROBE_BASE" --revision "$REVISION"
+(cd "$PROBE_TREE" && cargo build --release --locked -p splot-cli)
+python3 instrument.py bind "$PROBE_BASE" --baseline "$BASELINE" \
+    --probe "$PROBE_TREE/target/release/splot" \
+    --build-command 'cargo build --release --locked -p splot-cli'
+```
+
+For a frozen run repeat the commands with the candidate checkout, clean candidate release, revision and `PROBE_CANDIDATE` destination. Keep the first `PROBE_BASE` path. The probe binary is for diagnostics only. A timing campaign can run without probes by leaving both shell variables unset. Its missing measurements remain explicit.
 
 ## Run one job at a time
 
@@ -62,7 +113,14 @@ run_splot_pairing() {
     python3 setup_plan.py "$recipe" "$profile" "$budget" "$folder"
     hash=$(python3 -c 'from native import digest; import sys; print(digest(sys.argv[1]))' "$folder/plan.json")
     python3 "$CAMPAIGN" "$folder/campaign.json" "$folder/scores"
-    # Collect optional latency sidecars here, separately from the timed processes.
+    if [ -n "${PROBE_BASE:-}" ]; then
+        set -- --binding "$PROBE_BASE"
+        if [ -n "${PROBE_CANDIDATE:-}" ]; then
+            set -- "$@" --binding "$PROBE_CANDIDATE"
+        fi
+        python3 latency.py "$folder/scores" --plan-dir "$folder" --plan-sha256 "$hash" "$@"
+        python3 latency.py "$folder/scores" --plan-dir "$folder" --plan-sha256 "$hash" --audit
+    fi
     python3 native.py "$folder/plan.json" "$folder/campaign.json" "$folder/scores" "$folder/preflight" --plan-sha256 "$hash" --check-only
     python3 native.py "$folder/plan.json" "$folder/campaign.json" "$folder/scores" "$folder/timed" --plan-sha256 "$hash"
     python3 audit.py "$folder/timed"
@@ -85,6 +143,24 @@ done
 
 Linux pins both sides to the same sorted P-cores, one logical sibling per core. The whole-CPU diagnostic uses all online logical CPUs and includes SMT and efficiency cores. Apple records the P/E mix, scheduler, power and thermal output. No hard Apple affinity is claimed. SVT's `--lp` is a parallelism level. Without a verified resource cap it cannot establish a fixed-budget comparison. Missing telemetry, emulation, changing limits, dissimilar hardware and background load need explicit review. System snapshots bracket each encode and can miss transient events. Keep vendor logs with the receipts.
 
+## Inspect diagnostic runs
+
+For one existing development score, the following commands preflight, measure and replay the result. `POINT` is the directory containing the untraced `requested.json`, `scored.json`, process receipts, logs and canonical `out.ivf`. Preflight works without a binding if only the score needs checking. Frozen and calibration inputs require the locked plan interface above. Use `--point NAME` with that interface for a specific Splot point.
+
+```sh
+python3 latency.py "$POINT" --binding "$PROBE_BASE" --check-only
+python3 latency.py "$POINT" --binding "$PROBE_BASE"
+python3 latency.py "$POINT" --audit
+```
+
+The wrapper uses the scored command with the probe executable and progress off. Every run must reproduce the archived IVF hash. The parser checks packet count, timestamp and length against independent IVF framing. Keep `driver.patch`, `source.json`, `binding.json`, `latency.raw/` and `latency.json`. A failure leaves raw evidence without a success receipt. The runner refuses to replace existing trials.
+
+The probe reserves up to 65,536 packet records, approximately 2 MiB on the target machines. Longer clips require separate diagnostic planning. It stores monotonic instants in memory immediately after the buffered IVF writer accepts each packet. Disk visibility can occur later. CSV output starts only after final publication. The runtime SIMD label describes the selected encoder backend. Individual kernels may use a narrower path. The analysis endpoint follows successful first-pass completion. The split immediately before final encoder creation includes any input rewind and header checks. An internal clock starts at driver entry and epoch samples connect it to the external process launch. The enclosing interval minus child wall time bounds launch uncertainty. Compare `clock_drift_s` with the interval before drawing millisecond-level conclusions.
+
+The first-packet interval includes process startup and all analysis work. The separate `encode_to_first_packet_s` starts at the split for two-pass runs. The packet p99 uses consecutive packet completions and excludes startup. Drain spans the final flush call through publication. Separate fields report flush to EOS, writer finish and publication. Phase wall time ends before CSV output, while diagnostic process totals include it. Cumulative process CPU is sampled at the split and publication via Linux `/proc/self/stat` ticks or macOS `/bin/ps`. CPU estimates can be coarse or unavailable. The split probe itself is timed and charged to phase two. Its cost and CPU precision are reported separately.
+
+Each point uses one discarded warm-up and three measured trials. Report the median of each diagnostic and maximum relative deviation from that median. A deviation above 3% is a review gap. Keep per-run clocks, host conditions and measurements. Diagnostics do not determine matched time or peak memory. AVM and NYAV2 expose separate process boundaries in the timed `process_medians` array. The combined SVT process provides no such split. Rival packet latency and runtime SIMD need separate evidence.
+
 ## Read the evidence
 
 Each comparison runs A/A first. A successful phase has a separate warm-up on each side and then AB, BA, AB, BA. Trials run serially in new directories. Reject a batch if either A/A wall or CPU shows more than 3% absolute drift between medians or median absolute paired drift. Throttling, power loss and policy drift quarantine the batch. At most two additional complete batches run. A failed process or a changed output blocks that comparison. All attempts and process logs remain available. Duplicate timed streams are discarded only after their digest matches the archived, independently decoded stream.
@@ -97,7 +173,7 @@ Archive `request.json`, `verified.json`, every `trial.json`, stderr, process JSO
 
 A clean timing receipt alone cannot establish leadership. Pass matched rows to the common `report.py` analysis for BD-rate, interpolation sensitivity, title-level uncertainty and additional points. Review throughput, class losses, failed comparisons, 1.10× latency and 1.02× RSS guards, rate errors, burst, recode counts and independent diagnostics. Check repeated and cross-thread hashes for the same title, setting and rate. Independently decode any cross-platform variation. Never pool hosts or use the whole-CPU diagnostic as a substitute for the fixed budgets.
 
-After copying the five timed result directories into one evidence folder, run the cross-host audit. The check rejects an incomplete native set, changed workloads and within-host Splot hash differences. It reports cross-host and rival hash differences for investigation. This is a receipt check. A release decision still requires the separate quality and performance gates.
+After copying the five timed result directories into one evidence folder, run the cross-host audit. The check rejects an incomplete native set, changed workloads, incorrect CPU budgets, altered job commands or process costs, environmental drift, reordered trials and within-host Splot hash differences. It reports cross-host and rival hash differences for investigation. This is a receipt check. A release decision still requires the separate quality and performance gates.
 
 ```sh
 python3 audit.py --native-set "$RUN/apple-1T/timed" "$RUN/apple-4T/timed" \

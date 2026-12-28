@@ -5,6 +5,7 @@
 import argparse
 from pathlib import Path
 
+import frozen
 import host
 from native import campaign, digest, load, suite_digest, validate_manifest
 
@@ -29,6 +30,8 @@ def configure(recipe, profile, budget, folder):
         raise ValueError("no approved run")
     if recipe["mode"] == "frozen" and profile == "development":
         raise ValueError("no holdouts on development hardware")
+    if recipe["mode"] == "frozen" and "settings" in recipe:
+        recipe = frozen.expand(recipe)
     info = host.inventory()
     count, cpus = placement(info, profile, budget)
     plan = {key: value for key, value in recipe.items() if key not in ("points", "tools")}
