@@ -527,9 +527,17 @@ pub fn run(
     if req.stats && req.output.as_os_str() == "-" {
         return Err("--stats and -o - cannot both write to standard output".to_owned());
     }
-    let mut input_file = None;
-    let input: Box<dyn Read> = if req.input.as_os_str() == "-" {
-        Box::new(io::stdin().lock())
+    if req.two_pass {
+        if req.cbr || req.bitrate.is_none() {
+            return Err("--two-pass needs VBR".to_owned());
+        }
+        if !req.sequence_change.is_empty() {
+            return Err("--two-pass cannot be used with --sequence-change".to_owned());
+        }
+    }
+    let mut input_info = None;
+    let file = if req.input.as_os_str() == "-" {
+        None
     } else {
         let mut options = File::options();
         options.read(true);
@@ -543,14 +551,32 @@ pub fn run(
         let file = ctx(options.open(&req.input), || {
             format!("failed to open input file: {}", req.input.display())
         })?;
-        input_file = Some(ctx(file.metadata(), || {
+        input_info = Some(ctx(file.metadata(), || {
             "failed to inspect input file".to_owned()
         })?);
-        Box::new(file)
+        Some(file)
     };
-    let mut reader = ctx(Y4mReader::new(BufReader::new(input)), || {
-        "failed to read Y4M input".to_owned()
-    })?;
+    let analysis_input = if req.two_pass {
+        let Some(mut input) = file.as_ref() else {
+            return Err("--two-pass needs a seekable input file".to_owned());
+        };
+        ctx(input.stream_position(), || {
+            "--two-pass needs a seekable input file".to_owned()
+        })?;
+        Some(input)
+    } else {
+        None
+    };
+    let input_reader = || {
+        let input: Box<dyn Read + '_> = match &file {
+            Some(file) => Box::new(file),
+            None => Box::new(io::stdin().lock()),
+        };
+        ctx(Y4mReader::new(BufReader::new(input)), || {
+            "failed to read Y4M input".to_owned()
+        })
+    };
+    let mut reader = input_reader()?;
     let header = *reader.header();
     let mut config = y4m_config(&header)?;
     config.content = header.content_description();
@@ -656,7 +682,7 @@ pub fn run(
     }
     let requested = req.limit.map_or(u64::MAX, NonZeroU64::get);
     let limit = if req.still { 1 } else { requested };
-    let frames = input_file
+    let frames = input_info
         .as_ref()
         .filter(|file| file.is_file())
         .map(|file| reader.frames_in(file.len()).min(limit))
@@ -665,20 +691,21 @@ pub fn run(
     let trace_path = std::env::var_os("SPLOT_OBSERVE").map(PathBuf::from);
     let mut observation = None;
     let mut setup = config.clone();
-    if req.two_pass {
+    if let Some(mut input) = analysis_input {
         ctx(config.validate(), || {
             "failed to create the encoder".to_owned()
         })?;
-        (setup.first_pass, observation) = first_pass(
-            req,
-            &config,
-            &header,
-            limit,
-            frames,
-            on_event,
-            trace_path.is_some(),
-        )?;
+        (setup.first_pass, observation) =
+            first_pass(&mut reader, &config, limit, on_event, trace_path.is_some())?;
+        ctx(input.rewind(), || {
+            "failed to rewind the two-pass input".to_owned()
+        })?;
+        reader = input_reader()?;
+        if reader.header() != &header {
+            return Err("the Y4M header changed between passes".to_owned());
+        }
     }
+    let accepted = setup.first_pass.len() as u64;
     let mut encoder = ctx(Encoder::new(setup), || {
         "failed to create the encoder".to_owned()
     })?;
@@ -705,7 +732,7 @@ pub fn run(
         let sink = if let Some(output) = &mut writer {
             output
         } else {
-            let output = ctx(pending.open(req, input_file.as_ref()), || {
+            let output = ctx(pending.open(req, input_info.as_ref()), || {
                 format!("failed to create output file: {}", req.output.display())
             })?;
             let output = BufWriter::new(output);
@@ -745,12 +772,15 @@ pub fn run(
     let mut next_change = 0usize;
     let mut frames_read = 0u64;
     for pts in 0..limit {
-        let Some(frame) = ctx(reader.read_source(&config, pts), || {
+        let frame = ctx(reader.read_source(&config, pts), || {
             "failed to read Y4M input".to_owned()
-        })?
-        else {
-            break;
-        };
+        })?;
+        if req.two_pass && frame.is_some() != (pts < accepted) {
+            return Err(format!(
+                "the two passes read different frame counts (first pass {accepted}, mismatch at index {pts})"
+            ));
+        }
+        let Some(frame) = frame else { break };
         frames_read += 1;
         if let Some(&(_, width, height)) = req
             .sequence_change
@@ -787,9 +817,6 @@ pub fn run(
             "--sequence-change at frame {frame} was not reached (input ended after {frames_read} frames)"
         ));
     }
-    if req.two_pass && encoder.config().first_pass.len() as u64 != frames_read {
-        return Err("different input length across passes".into());
-    }
     encoder.flush().map_err(|e| e.to_string())?;
     while let Some(packet) = encoder.receive_packet().map_err(|e| e.to_string())? {
         emit_packet(&packet)?;
@@ -816,24 +843,12 @@ pub fn run(
 }
 
 fn first_pass(
-    req: &CliEncodeRequest,
+    reader: &mut Y4mReader<BufReader<Box<dyn Read + '_>>>,
     config: &Config,
-    header: &Y4mHeader,
     limit: u64,
-    frames: Option<u64>,
     on_event: &mut dyn FnMut(EncodeEvent<'_>),
     trace: bool,
 ) -> Result<(Vec<u64>, Option<Box<crate::observation::Observations>>), String> {
-    if req.cbr {
-        return Err("--two-pass needs VBR, not --rc cbr".to_owned());
-    }
-    if req.input.as_os_str() == "-" {
-        return Err("--two-pass reads the input twice and needs a file, not stdin".to_owned());
-    }
-    let mut reader = open_y4m(&req.input)?;
-    if reader.header() != header {
-        return Err("different input header across passes".into());
-    }
     let mut first = ctx(FirstPass::new(config), || {
         "failed to create the first pass".to_owned()
     })?;
@@ -848,7 +863,7 @@ fn first_pass(
     on_event(EncodeEvent::Pass {
         analysis: true,
         config,
-        frames,
+        frames: config.frame_count_hint,
         progress: first.progress(),
     });
     for pts in 0..limit {

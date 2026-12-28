@@ -58,9 +58,11 @@ impl<'a> Implementation<'a> {
         }
     }
 
-    pub(in crate::kernels) fn offset_row(native: bool) -> Self {
+    pub(in crate::kernels) fn offset_row(native: bool, count: usize) -> Self {
         let name = "encoder-sad-row-offsets";
-        if native {
+        if native && (3..=5).contains(&count) {
+            Self::new(name, KernelSource::NativeSimd("sse2"))
+        } else if native {
             Self::new(
                 name,
                 KernelSource::NativeSimd(crate::test_simd_backend().name()),
@@ -542,7 +544,7 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
         });
         if offset == 0 {
             let counts: &[usize] = if width == 4 {
-                &[16, 5, 6, 7, 8, 9]
+                &[16, 3, 5, 6, 7, 8, 9]
             } else {
                 &[16]
             };
