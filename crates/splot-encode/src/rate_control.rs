@@ -16,6 +16,7 @@
 mod blend;
 mod ledger;
 mod opening;
+pub(crate) mod probe;
 use opening::Opening;
 use std::collections::VecDeque;
 

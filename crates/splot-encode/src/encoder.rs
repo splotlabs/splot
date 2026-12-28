@@ -303,6 +303,10 @@ impl Encoder {
 
     pub(crate) fn analysis_config(source: &Config) -> Result<Config> {
         let mut probe = source.first_pass_config()?;
+        probe.resize_denominator = crate::rate_control::probe::scale()?;
+        probe.rate_control = RateControlMode::ConstantQp {
+            qp: crate::rate_control::probe::qp(source)?,
+        };
         match std::env::var("SPLOT_RND_PLAN").as_deref() {
             Ok("legacy") | Err(_) => {}
             Ok("aligned") if matches!(source.rate_control, RateControlMode::Vbr { .. }) => {
@@ -348,7 +352,12 @@ impl Encoder {
             fn update(&mut self, _: &FrameStats) {}
         }
         let rows = probe.validated_presets(|_, _| {})?;
-        Self::open(probe, &rows, Box::new(Fixed(Config::FIRST_PASS_QP)), false)
+        Self::open(
+            probe,
+            &rows,
+            Box::new(Fixed(crate::rate_control::probe::qp(source)?)),
+            false,
+        )
     }
 
     /// Creates an encoder whose quantizers come from `rate_control` instead

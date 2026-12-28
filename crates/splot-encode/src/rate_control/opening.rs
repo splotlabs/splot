@@ -17,11 +17,12 @@ pub(super) enum Opening {
 
 impl Opening {
     pub(super) fn from_source(config: &Config, frame_bits: u64) -> Result<Self> {
+        let probe = super::probe::size(config)?;
+        let qp = super::probe::qp(config)?;
         let q = || {
             let depth = config.bit_depth;
             let source = (config.width, config.height);
             let final_size = config.resized_dimensions().unwrap_or(source);
-            let probe = crate::config::scale_dimensions(source.0, source.1, 16);
             let area = |(w, h): (u32, u32)| u128::from(w) * u128::from(h);
             let mass = config
                 .first_pass
@@ -29,7 +30,7 @@ impl Opening {
                 .fold(0u128, |v, &x| v + u128::from(x));
             let Some(demand) = mass
                 .checked_mul(area(final_size))
-                .and_then(|n| n.checked_mul(u128::from(step(Config::FIRST_PASS_QP, depth))))
+                .and_then(|n| n.checked_mul(u128::from(step(qp, depth))))
             else {
                 return max_qindex(depth);
             };
