@@ -64,6 +64,11 @@ impl Task<'_> {
 }
 
 impl<'a> TrialWorkers<'a> {
+    /// Whether a thread stays without a task when another one takes the next.
+    fn lacks_tasks(&self) -> bool {
+        self.pool.idle() > self.ready.0.load(Ordering::Relaxed) + 1
+    }
+
     /// How many shapes of `fork` to offer: each thread that gets free finds a task of its size.
     fn wanted(&self, fork: &Fork) -> usize {
         let ready = lock(&self.ready.1);
@@ -376,8 +381,8 @@ pub(crate) struct ShapeParts<'t, 'b> {
     pub(crate) costs: Option<&'t mut ShapeCosts>,
     /// Which choices the search codes again, as `preset.leaf_reuse`.
     pub(crate) reuse: u8,
-    /// The least area of a node whose shapes other threads take: in smaller ones, the trials of
-    /// this search take less time than a task.
+    /// The least area of a node that always offers its shapes. The trials of a smaller one take
+    /// less time than a task, so it offers them only while threads lack tasks.
     pub(crate) least: usize,
     pub(crate) search: &'t mut Option<ShapeSearch>,
 }
@@ -435,7 +440,7 @@ impl<'b> ShapeParts<'_, 'b> {
         start: &SyntaxSnapshot,
         (extended, budget): (bool, Option<u128>),
     ) -> Result<Option<Arc<Fork>>> {
-        let Some(own) = &self.search else {
+        let (Some(own), Some(workers)) = (&self.search, &self.coder.workers) else {
             return Ok(None);
         };
         if own.repeats > 0 {
@@ -447,7 +452,7 @@ impl<'b> ShapeParts<'_, 'b> {
         let (w, h) = node.dimensions()?;
         let later = candidates.iter().skip(1);
         if later.len() == 0
-            || w * h < self.least
+            || w * h < self.least && !workers.lacks_tasks()
             || later.clone().any(|(shape, _)| *shape == Partition::None)
             || !self.syntax.can_share(start)
         {
