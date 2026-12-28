@@ -1,0 +1,3 @@
+arm,id,frames,probe_key,key,order_diff,group_diff,role_diff,ref_diff,anchor_diff,layer_diff,tlayer_diff,refresh_diff,row_diff,probe_screen,screen,probe_bits,probe_display,committed_bits,display_bits,retries,max_retries,first_q,last_q,p95_dq,predicted_bits,median_abs_residual,archived_order,archived_q,archived_bits,archived_l1,fresh_order,fresh_q,fresh_bits,fresh_l1
+book,moving-auto-p8-r96-2p-k120-t1,96,0,0,80,68,81,94,90,80,0,13,96,0,96,132128,1880,379688,1880,0,0,1,255,73,277236,266.5,,,,,,,,
+floor,moving-auto-p8-r96-2p-k120-t1,96,0,0,80,68,81,94,90,80,0,13,96,0,96,132128,1880,379688,1880,0,0,1,255,73,277236,266.5,,,,,,,,

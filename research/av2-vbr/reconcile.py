@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+"""Replay every title reservation from committed packet bytes and the observed probe."""
+
+import argparse
+import collections
+import itertools
+import json
+import re
+from fractions import Fraction
+from pathlib import Path
+
+from campaign import write_json
+from ledger_oracle import CAP, allocate, target
+from traces import load
+
+
+def expect(log, **expected):
+    for k, v in expected.items():
+        if log.get(k) != str(v):
+            raise ValueError(f"{k} expected {v} got {log.get(k)} in {log}")
+
+
+def replay(metadata, first, last, log):
+    fps = Fraction(metadata["fps"])
+    rate, period = metadata["target_kbps"], metadata["keyint"]
+    rules = metadata["experiment"]
+    mean = min(CAP, max(1, rate * 1000 * fps.denominator // fps.numerator))
+    weights = [r["bits"] for r in first]
+    mode = rules.get("SPLOT_RND_WEIGHTS", "probe")
+    if mode == "uniform":
+        weights = [1] * len(weights)
+    elif mode != "probe":
+        raise ValueError("unrecognized weights")
+    if rules["SPLOT_RND_ALLOC"] == "floor":
+        minimum = [
+            40 if not w else max(40, mean if i % period == 0 else mean // 8)
+            for i, w in enumerate(weights)
+        ]
+    elif rules["SPLOT_RND_ALLOC"] == "book":
+        minimum = [0] * len(weights)
+    else:
+        raise ValueError("unrecognized allocation")
+    budget = target(rate, len(first), fps.numerator, fps.denominator)
+    events = []
+    active = {}
+    charges = collections.Counter()
+    expected = collections.Counter()
+    for r in last:
+        display = r["display"]
+        if r["kind"] == "Display":
+            expected[display, r["display_bits"]] += 1
+        else:
+            expected[display, r["bits"]] += 1
+            if r["display_bits"]:
+                expected[None, r["display_bits"]] += 1
+    spent = next_start = 0
+    opened = done = False
+    for line in log.splitlines():
+        if not line.startswith(("title ", "admit ", "bill ", "settle ")):
+            continue
+        event, *fields = line.split()
+        info = dict(f.split("=", 1) for f in fields)
+        if done or opened == (event == "title"):
+            raise ValueError("out of order or ambiguous ledger")
+        inflight = sum(active.values())
+        funds = max(0, budget - spent - inflight)
+        if event == "title":
+            opened = True
+            expect(
+                info,
+                frames=len(first),
+                bits=budget,
+                mass=sum(weights),
+                floor=sum(minimum),
+                excess=max(0, budget - CAP * len(weights)),
+            )
+        elif event == "admit":
+            size = int(info["count"])
+            total = sum(minimum[next_start:])
+            expect(
+                info,
+                next=next_start,
+                committed=spent,
+                active=inflight,
+                available=funds,
+                minimum=total,
+                missing=max(0, total - funds),
+            )
+            if not (0 < size <= int(info["forecast"]) <= len(first) - next_start):
+                raise ValueError("invalid span")
+            grants = list(
+                itertools.islice(allocate(funds, weights[next_start:], minimum[next_start:]), size)
+            )
+            for i, grant in enumerate(grants, start=next_start):
+                if last[i]["group"] != next_start or (
+                    last[i]["kind"] != "Display" and last[i]["grant"] != grant
+                ):
+                    raise ValueError(
+                        f"grant or group mismatch at {i}: expected {grant}, got {last[i]['grant']}"
+                    )
+                active[i] = grant
+            events.append(
+                {
+                    "start": next_start,
+                    "count": size,
+                    "committed": spent,
+                    "active": inflight,
+                    "granted": sum(grants),
+                    "remaining": budget - spent - sum(active.values()),
+                    "floor_deficit": max(0, total - funds),
+                }
+            )
+            next_start += size
+        elif event == "bill":
+            if info["index"] == "None":
+                index, release = None, 0
+            else:
+                index = int(re.fullmatch(r"Some\((\d+)\)", info["index"])[1])
+                if index not in active:
+                    raise ValueError("no open reservation")
+                release = active.pop(index)
+            bits = int(info["bits"])
+            charges[index, bits] += 1
+            if charges[index, bits] > expected[index, bits]:
+                raise ValueError("unrecognized committed payload")
+            spent += bits
+            balance = budget - spent - sum(active.values())
+            expect(
+                info,
+                released=release,
+                committed=spent,
+                active=sum(active.values()),
+                available=max(0, balance),
+                overdraw=max(0, -balance),
+            )
+        else:
+            done = True
+            expect(
+                info,
+                committed=spent,
+                packets=spent,
+                active=0,
+                remaining=0,
+                overdraw=max(0, spent - budget),
+            )
+    if (
+        not done
+        or active
+        or charges != expected
+        or next_start != len(first)
+        or spent != metadata["payload_bits"]
+    ):
+        raise ValueError("incomplete or inconsistent settlement")
+    return {"target": budget, "committed": spent, "residual": budget - spent, "admissions": events}
+
+
+def reconcile(root):
+    metadata = json.loads((root / "scored.json").read_text())
+    first, last = load(root)
+    out = replay(metadata, first, last, (root / "encode1.stderr").read_text())
+    write_json(root / "reconciled.json", out)
+    return out
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("roots", nargs="+", type=Path)
+    for root in cli.parse_args().roots:
+        out = reconcile(root)
+        print(root.name, out["target"], out["committed"], out["residual"], len(out["admissions"]))

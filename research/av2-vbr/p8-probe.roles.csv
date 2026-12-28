@@ -1,0 +1,6 @@
+arm,id,frames,probe_key,key,order_diff,group_diff,role_diff,ref_diff,anchor_diff,layer_diff,tlayer_diff,refresh_diff,row_diff,probe_screen,screen,probe_bits,probe_display,committed_bits,display_bits,retries,max_retries,first_q,last_q,p95_dq,predicted_bits,median_abs_residual,archived_order,archived_q,archived_bits,archived_l1,fresh_order,fresh_q,fresh_bits,fresh_l1
+obs,Bayshore-auto-p8-r500-2p-k120-t1,130,0 120,0 120,0,0,63,124,61,0,0,63,0,0,0,299296,2520,2162672,2520,0,0,121,116,25,2141562,621.5,0,0,130,67072,0,0,0,0
+obs,BlueSky-auto-p8-r500-2p-k120-t1,130,0 120,0 120,0,0,63,124,61,0,0,63,0,0,0,733784,2520,2581024,2520,0,0,131,137,28,2501818,648.5,0,0,124,334336,0,0,0,0
+obs,FourPeople-auto-p8-r500-2p-k120-t1,130,0 120,0 120,0,0,63,124,61,0,0,63,0,0,0,212416,2520,1079304,2520,0,0,91,131,46,1022333,253.0,0,0,77,40656,0,0,0,0
+obs,moving-auto-p8-r96-2p-k120-t1,96,0,0,80,68,81,94,90,80,0,13,96,0,96,132128,1880,460384,1880,0,0,1,170,64,345110,408.0,,,,,,,,
+obs,moving-auto-p8-r96-2p-k120-t4,96,0,0,80,68,81,94,90,80,0,13,96,0,96,132128,1880,460384,1880,0,0,1,170,64,345110,408.0,,,,,,,,
