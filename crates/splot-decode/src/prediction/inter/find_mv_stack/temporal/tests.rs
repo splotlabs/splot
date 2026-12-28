@@ -145,28 +145,31 @@ helpers! {
                 };
             });
         }
-        if step == 2 {
-            let anchors = field.cells.clone();
-            for (i, dst) in field.cells.iter_mut().enumerate() {
-                let ((y, x), (ay, ax)) = ((i / w8, i % w8), ((i / w8) & !1, (i % w8) & !1));
-                if (y, x) == (ay, ax) { continue; }
-                let (Some((mut sum, offset)), mut count) = (unpack_projected(anchors[ay * w8 + ax]), 1) else { continue; };
-                for dy in (0..=2 * (y - ay)).step_by(2) {
-                    for dx in (0..=2 * (x - ax)).step_by(2) {
-                        let (ny, nx) = (ay + dy, ax + dx);
-                        if (dy, dx) == (0, 0) || ny >= h8 || nx >= w8 || ny / unit != ay / unit || nx / unit != ax / unit { continue; }
-                        if let Some((nb, held)) = unpack_projected(anchors[ny * w8 + nx]) {
-                            let v = project_tmvp_mv(nb, offset, held);
-                            sum.row += v.row.clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
-                            sum.col += v.col.clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
-                            count += 1;
-                        }
+        if step == 2 { reference_sampling_gaps(field, unit); }
+    }
+
+    fn reference_sampling_gaps(field: &mut ProjectedTemporalMotionField, unit: usize) {
+        let (w8, h8) = (field.width8, field.height8);
+        let anchors = field.cells.clone();
+        for (i, dst) in field.cells.iter_mut().enumerate() {
+            let ((y, x), (ay, ax)) = ((i / w8, i % w8), ((i / w8) & !1, (i % w8) & !1));
+            if (y, x) == (ay, ax) { continue; }
+            let (Some((mut sum, offset)), mut count) = (unpack_projected(anchors[ay * w8 + ax]), 1) else { continue; };
+            for dy in (0..=2 * (y - ay)).step_by(2) {
+                for dx in (0..=2 * (x - ax)).step_by(2) {
+                    let (ny, nx) = (ay + dy, ax + dx);
+                    if (dy, dx) == (0, 0) || ny >= h8 || nx >= w8 || ny / unit != ay / unit || nx / unit != ax / unit { continue; }
+                    if let Some((nb, held)) = unpack_projected(anchors[ny * w8 + nx]) {
+                        let v = project_tmvp_mv(nb, offset, held);
+                        sum.row += v.row.clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
+                        sum.col += v.col.clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
+                        count += 1;
                     }
                 }
-                let weight = (256 + count / 2) / count;
-                let avg = |v: i32| splot_recon::math::round2_signed(i64::from(v * weight), 8) as i32;
-                *dst = pcell(mv(avg(sum.row), avg(sum.col)), offset);
             }
+            let weight = (256 + count / 2) / count;
+            let avg = |v: i32| splot_recon::math::round2_signed(i64::from(v * weight), 8) as i32;
+            *dst = pcell(mv(avg(sum.row), avg(sum.col)), offset);
         }
     }
 }
@@ -447,25 +450,50 @@ test_fns! {
         assert!(o_rej.cells.iter().all(|&c| unpack_projected(c).is_none()));
     }
 
+    fn sampling_gaps_match_scalar_for_mixed_offsets_and_missing_anchors() {
+        use splot_core::simd::{SimdPolicy, resolve_backend};
+        let policies = [SimdPolicy::Auto, SimdPolicy::Sse2, SimdPolicy::Avx2, SimdPolicy::Avx512, SimdPolicy::Neon];
+        let backends: Vec<_> = policies.into_iter().filter_map(|p| resolve_backend(p).ok()).collect();
+        for (w, h) in [(1, 1), (2, 1), (7, 9), (8, 8), (13, 5), (16, 16), (17, 7), (18, 1), (35, 18)] {
+            for unit in [8, 16, 32] {
+                for seed in 0..37 {
+                    let cells = (0..w * h).map(|i| {
+                        let j = (i * 13 + seed) as i32;
+                        let v = mv((j * 73 % 4096) - 2048, 2047 - (j * 53 % 4096));
+                        projected_cell(match seed % 7 { 0 => false, 1 => j % 13 == 0, 2 => j % 16 == 0, _ => j % 5 != 0 }, v, j % 71 - 35)
+                    }).collect();
+                    let input = ProjectedTemporalMotionField { width8: w, height8: h, cells };
+                    let mut expected = input.clone();
+                    reference_sampling_gaps(&mut expected, unit);
+                    for &backend in &backends {
+                        let mut actual = input.clone();
+                        fill_temporal_sampling_gaps(backend, &mut actual, 2, unit);
+                        assert_eq!(actual.cells, expected.cells, "{w}x{h} unit {unit} seed {seed} {}", backend.name());
+                    }
+                }
+            }
+        }
+    }
+
     fn sampling_gaps_unit_bounds_and_tip_edge_cases() {
         let mut src = tmv_field(8, 8, &[Some(0)]);
         for x8 in 0..src.width8 { set_cell(&mut src, 0, x8, [0, INVALID_TEMPORAL_REF], [compress_tmvp_mv(mv(0, -64)), CompressedTemporalMv::ZERO]); }
         let mut c2 = TemporalMvContext::from_references((8, 8), 2, proj_cfg((32, 32), 2, 8, false), &[0, 1], &[true, true], &[1, 3], &[Some(Arc::new(src)), Some(Arc::new(tmv_field(8, 8, &[])))]).unwrap();
         assert_eq!([0, 1].map(|x8| unpack_projected(c2.field.cell(0, x8).unwrap()).is_some()), [true, false]);
-        c2.fill_sampling_gaps(2, 16);
+        crate::test_support::with_auto_backend!(b => c2.fill_sampling_gaps(b, 2, 16));
         assert_eq!((c2.field.cell(0, 1), c2.field.cell(0, 3)), (c2.field.cell(0, 0), c2.field.cell(0, 2)));
 
         let mut g_iso = tip_context(2, vec![Some(0)], 2, 36);
         g_iso.field.set(0, 14, mv(8, 16), 2, true);
         g_iso.field.set(0, 16, mv(24, 80), 4, true);
-        g_iso.fill_sampling_gaps(2, 16);
+        crate::test_support::with_auto_backend!(b => g_iso.fill_sampling_gaps(b, 2, 16));
         assert_eq!((g_iso.field.cell(0, 15), g_iso.field.cell(0, 17)), (g_iso.field.cell(0, 14), g_iso.field.cell(0, 16)));
 
         let mut g_avg = tip_context(2, vec![Some(0)], 6, 10);
         for (y, x, r, c, o) in [(0, 0, 32, -6, 4), (0, 2, 9, 11, 2), (2, 0, -33, 23, 8), (2, 2, 12, -18, 4), (0, 4, -2048, 2047, 0)] {
             g_avg.field.set(y, x, mv(r, c), o, true);
         }
-        g_avg.fill_sampling_gaps(2, 8);
+        crate::test_support::with_auto_backend!(b => g_avg.fill_sampling_gaps(b, 2, 8));
         for (y, x, r, c, o) in [(0, 1, 25, 8, 4), (1, 0, 8, 3, 4), (1, 1, 11, 3, 4), (0, 3, 5, 6, 2), (1, 3, 5, 1, 2), (1, 4, -2048, 2047, 0)] {
             assert_eq!(g_avg.field.cell(y, x), Some(pcell(mv(r, c), o)));
         }
