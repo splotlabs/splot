@@ -14,7 +14,7 @@ def positive(value):
 
 def schedule():
     # One warm-up on each side, then four balanced pairs.
-    for index, order in enumerate(("ab", "ab", "ba", "ab", "ba")):
+    for index, order in enumerate((("a", "b"), ("a", "b"), ("b", "a"), ("a", "b"), ("b", "a"))):
         for side in order:
             yield index, side
 
