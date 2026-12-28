@@ -750,6 +750,31 @@ fn ssim_scores_simd<S: fearless_simd::Simd, T: ReconSample>(
                 sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        if sb_vals.len() >= 32 {
+            use fearless_simd::{prelude::*, u16x32};
+            let count = sb_vals.len();
+            let first = sb_vals[0];
+            let same = {
+                #[inline(always)]
+                |a: &[u16]| u16x32::from_slice(simd, a).simd_eq(first).all_true()
+            };
+            if fearless_simd::u16x8::from_slice(simd, &sb_vals[..8])
+                .simd_eq(first)
+                .all_true()
+                && sb_vals.chunks_exact(32).all(same)
+                && (count.is_multiple_of(32) || same(&sb_vals[count - 32..]))
+            {
+                scores.push(Some(ssim_blend([first; 3])));
+                continue;
+            }
+            let padded = count.next_power_of_two();
+            if simd.level().as_avx2().is_some() {
+                sb_vals.resize(padded, u16::MAX);
+                scores.push(Some(ssim_blend(full_ranks(simd, &mut sb_vals, count))));
+                continue;
+            }
+        }
         scores.push(ssim_score(&mut sb_vals));
     }
 
@@ -806,7 +831,6 @@ fn variances8x8<S: fearless_simd::Simd, T: ReconSample>(
 fn ssim_score(sb_vals: &mut [u16]) -> Option<i64> {
     let len = sb_vals.len();
     (len != 0).then(|| {
-        let log = |v: u16| i64::from(log2_q8(u32::from(v) + 936));
         let (i2, i3, i4) = (len / 4, len * 3 / 8, len / 2);
         let (lo, &mut v4, _) = sb_vals.select_nth_unstable(i4);
         let (lo, v3) = if i3 < lo.len() {
@@ -820,8 +844,115 @@ fn ssim_score(sb_vals: &mut [u16]) -> Option<i64> {
         } else {
             v3
         };
-        (log(v2) + 2 * log(v3) + log(v4)) / 4
+        ssim_blend([v2, v3, v4])
     })
+}
+
+fn ssim_blend([v2, v3, v4]: [u16; 3]) -> i64 {
+    let log = |v: u16| i64::from(log2_q8(u32::from(v) + 936));
+    (log(v2) + 2 * log(v3) + log(v4)) / 4
+}
+
+/// Sort padded variances in place and read the ranks for the original count.
+/// Padding exceeds the cap. A run with a fully padded upper half needs no merge.
+/// In each 32-lane bitonic merge, `flip` is the XOR distance to a lane's
+/// partner and `step` selects which lane takes the smaller value.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn full_ranks<S: fearless_simd::Simd>(simd: S, values: &mut [u16], count: usize) -> [u16; 3] {
+    use fearless_simd::{prelude::*, u8x64, u16x32};
+    debug_assert!(values.len().is_power_of_two() && values.len() >= 32);
+    let bytes = u8x64::load_array(simd, core::array::from_fn(|i| i as u8));
+    let lanes = u16x32::load_array(simd, core::array::from_fn(|i| i as u16));
+    let compare = {
+        #[inline(always)]
+        |a: u16x32<S>, step: u16, flip: u8| {
+            let order = bytes ^ (2 * flip);
+            let b = if simd.level().as_avx512().is_some() {
+                simd.swizzle_dyn_u16x32(a, order)
+            } else {
+                let swapped = simd.swizzle_dyn_within_blocks_u16x32(a, order & 15);
+                let (low, high) = swapped.split();
+                let (low, high) = if flip & 16 != 0 {
+                    (high, low)
+                } else {
+                    (low, high)
+                };
+                if flip & 8 == 0 {
+                    low.combine(high)
+                } else {
+                    let (lo0, lo1) = low.split();
+                    let (hi0, hi1) = high.split();
+                    lo1.combine(lo0).combine(hi1.combine(hi0))
+                }
+            };
+            (lanes & step)
+                .simd_eq(u16x32::splat(simd, 0))
+                .select(a.min(b), a.max(b))
+        }
+    };
+    let rows = values.as_chunks_mut::<32>().0;
+    let active = count.div_ceil(32);
+    for row in rows.iter_mut().take(active) {
+        let mut a = u16x32::load_array(simd, *row);
+        for (step, flip) in [
+            (1, 1),
+            (2, 3),
+            (1, 1),
+            (4, 7),
+            (2, 2),
+            (1, 1),
+            (8, 15),
+            (4, 4),
+            (2, 2),
+            (1, 1),
+            (16, 31),
+            (8, 8),
+            (4, 4),
+            (2, 2),
+            (1, 1),
+        ] {
+            a = compare(a, step, flip);
+        }
+        *row = a.to_array();
+    }
+    let mut width = 2;
+    while width <= rows.len() {
+        for (i, run) in rows.chunks_exact_mut(width).enumerate() {
+            if i * width + width / 2 >= active {
+                break;
+            }
+            let (left, right) = run.split_at_mut(width / 2);
+            for (x, y) in left.iter_mut().zip(right.iter_mut().rev()) {
+                let a = u16x32::load_array(simd, *x);
+                let b = simd.reverse_u16x32(u16x32::load_array(simd, *y));
+                *x = a.min(b).to_array();
+                *y = simd.reverse_u16x32(a.max(b)).to_array();
+            }
+            let mut step = width / 4;
+            while step > 0 {
+                for group in run.chunks_exact_mut(2 * step) {
+                    let (lo, hi) = group.split_at_mut(step);
+                    for (x, y) in lo.iter_mut().zip(hi) {
+                        let a = u16x32::load_array(simd, *x);
+                        let b = u16x32::load_array(simd, *y);
+                        *x = a.min(b).to_array();
+                        *y = a.max(b).to_array();
+                    }
+                }
+                step /= 2;
+            }
+            for row in run.iter_mut() {
+                let mut a = u16x32::load_array(simd, *row);
+                for step in [16, 8, 4, 2, 1] {
+                    a = compare(a, step, step as u8);
+                }
+                *row = a.to_array();
+            }
+        }
+        width *= 2;
+    }
+    [values[count / 4], values[count * 3 / 8], values[count / 2]]
 }
 
 /// Adds `amount` to the blocks of `target` under block `(col, row)` moved by
@@ -876,6 +1007,34 @@ mod tests {
     /// A textured superblock takes a larger lambda than a flat one, the moves
     /// sum to about zero, and 10-bit samples four times the 8-bit ones move
     /// it alike.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn ssim_rank_network_keeps_the_unpadded_octiles() {
+        use fearless_simd::Simd as _;
+        fn check<S: fearless_simd::Simd>(s: S) {
+            for n in [32usize, 33, 63, 64, 65, 123, 256, 511, 544, 1024] {
+                for step in [0, 1, 7, 193, 6139] {
+                    let mut values: Vec<u16> =
+                        (0..n).map(|i| ((i * step + 3) % 6145) as u16).collect();
+                    let mut sorted = values.clone();
+                    sorted.sort_unstable();
+                    values.resize(n.next_power_of_two(), u16::MAX);
+                    let want = [sorted[n / 4], sorted[3 * n / 8], sorted[n / 2]];
+                    assert_eq!(full_ranks(s, &mut values, n), want);
+                }
+            }
+        }
+        let b = backend();
+        if let Some(t) = b.avx512_token() {
+            t.vectorize(
+                #[inline(always)]
+                || check(t),
+            );
+        } else {
+            crate::kernels::encode_simd!(Some(b), t => check(t));
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn ssim_variances_keep_the_eight_blocks_separate() {
