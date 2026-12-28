@@ -1891,6 +1891,8 @@ fn search_frame_at(
         Vec::new(),
     )
     .unwrap();
+    let bv_search =
+        crate::intrabc::BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
     let mut residual = SourceResidualCoder::new(
         padded.subsampling(),
         u32::from(qindex),
@@ -1899,8 +1901,6 @@ fn search_frame_at(
         lambda,
     );
     residual.context = coder.preset_context(plan, u32::from(qindex));
-    let bv_search =
-        crate::intrabc::BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
     residual.intrabc = (core.allow_intrabc == Some(true)).then_some(&bv_search);
     let (mut trees, mut counts) = (Vec::new(), [0; 2]);
     while writer.next_superblock_root().is_some() {

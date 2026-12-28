@@ -461,6 +461,7 @@ fn uses_estimate_gates_lossless_and_screen_tools() {
 
     let (cfg, p8, writer, padded) = setup(100, 8);
     let lambda = Lambda::from_qindex(100, cfg.bit_depth).unwrap();
+    let bv = BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
     let mut residual =
         SourceResidualCoder::new(padded.subsampling(), 100, cfg.bit_depth, &p8, lambda);
     assert!(uses_estimate(&p8, writer.syntax(), &residual));
@@ -476,7 +477,6 @@ fn uses_estimate_gates_lossless_and_screen_tools() {
     idtx.idtx_intra = true;
     assert!(!uses_estimate(&idtx, writer.syntax(), &residual));
 
-    let bv = BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
     residual.intrabc = Some(&bv);
     assert!(!uses_estimate(&p8, writer.syntax(), &residual));
 

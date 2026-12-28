@@ -446,6 +446,7 @@ mod tests {
         let padded = Source::for_tile(&source, config.chroma, writer.syntax());
         writer.syntax_mut().samples.set_source(&padded).unwrap();
         let lambda = Lambda::from_qindex(100, config.bit_depth).unwrap();
+        let copies = BvSearch::of_source(&padded, SIDE);
         let mut residual = SourceResidualCoder::new(
             padded.subsampling(),
             100,
@@ -453,7 +454,6 @@ mod tests {
             presets.0,
             lambda,
         );
-        let copies = BvSearch::of_source(&padded, SIDE);
         residual.intrabc = Some(&copies);
         core::array::from_fn(|_| {
             let tree = writer
