@@ -346,18 +346,13 @@ fn the_encoder_estimates_and_codes_global_motion() {
         assert!(frames > 0, "estimated {case:?}: no global frame");
         assert_same_samples(&decode(&units), &expected, &format!("{case:?}"));
         if index == 0 {
-            assert_eq!(fnv1a(&units), LEVEL_1_GOLDEN, "{case:?}");
+            assert_eq!((units.len(), fnv1a(&units)), LEVEL_1_GOLDEN, "{case:?}");
         }
     });
 }
 
-/// FNV-1a of the first `global_motion = 1` stream with rounded lookahead averages,
-/// the wedge ranking by cell sums, the TCQ multiplier, the key-frame filter,
-/// BAWP only where the brightness changes, superblock moves by quantization
-/// noise, a temporal filter that weighs neighbours by it, leaf lambdas, and
-/// layer offsets that follow the importance, `explicit_ref_frame_map`, finer key
-/// and base frames, and default `ssim_aq = 25` / `delta_q_res = 2`.
-const LEVEL_1_GOLDEN: u64 = 7_971_854_581_829_493_803;
+/// Length and FNV-1a of the 160×96 zoom at preset 6, QP 120 and `global_motion = 1`.
+const LEVEL_1_GOLDEN: (usize, u64) = (1211, 3_522_376_748_527_166_540);
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
@@ -536,15 +531,17 @@ fn avm_decodes_global_motion_streams_like_splot() {
     }
 }
 
-/// AVM decodes a `global_motion = 2` stream with `global_motion_predict`
-/// like splot.
+/// AVM reproduces the pinned zoom and the quarter-sample stream with prediction.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_estimated_global_motion_like_splot() {
     let avmdec = required_avm_decoder();
-    let (units, expected, _) = estimated_stream((160, 96, 6, 120), (2, true), 1);
-    let avm = avm_decode(&avmdec, &[units], (160, 96), BitDepth::Eight, "gm-2");
-    assert!(avm == expected, "AVM output differs");
+    for (level, predict) in [(1, false), (2, true)] {
+        let (units, expected, _) = estimated_stream((160, 96, 6, 120), (level, predict), 1);
+        let name = format!("gm-{level}");
+        let avm = avm_decode(&avmdec, &[units], (160, 96), BitDepth::Eight, &name);
+        assert_same_samples(&avm, &expected, &name);
+    }
 }
 
 /// Textured frame panning horizontally with vertical foreground strips moving

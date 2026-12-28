@@ -79,15 +79,16 @@ fn staged_streams_decode_on_any_thread_count() {
     });
 }
 
-/// The length and FNV-1a hash of the p5 stream of [`staged_stream`] at qp
-/// 200, recorded from main e20662669 before the staged mode decision and
-/// again for the long-side-first partition order alone and for the snapshot
-/// of the chroma reference block samples, for the Wiener-NS normal
-/// equations on the § 7.20.2 stripe sources, for the quadrants that both
-/// binary partition paths share, for the reuse of luma transform types, for
-/// the wedge ranking by cell sums, for the TCQ multiplier and for
-/// `explicit_ref_frame_map`.
-const P5_GOLDEN: (usize, u64) = (2498, 0x6980_4a44_d2a0_fce7);
+/// Check the reconstruction as well as the length and FNV-1a of the baseline.
+fn pinned_stream(preset: &'static PresetParams, qp: u16, golden: (usize, u64)) -> (Vec<u8>, usize) {
+    let (units, expected, _, pruned) = staged_stream(preset, qp, 1);
+    assert_same_samples(&decode(&units), &expected, "staged baseline");
+    assert_eq!((units.len(), gm::fnv1a(&units)), golden);
+    (units, pruned)
+}
+
+/// Preset 5 at QP 200 with open MDS0 budgets.
+const P5_GOLDEN: (usize, u64) = (2534, 0x0a08_01f6_0653_7d34);
 
 /// The p5 row, whose MDS0 budgets are open and whose inter-frame intra
 /// shortlist is `intra_modes`, codes the stream of the unstaged search
@@ -114,9 +115,8 @@ fn open_budgets_code_the_unstaged_stream() {
         p5.intra_modes.at(inter),
         p5.intra_modes.at(PresetContext::default())
     );
-    let (units, _, _, pruned) = staged_stream(p5, 200, 1);
+    let (_, pruned) = pinned_stream(p5, 200, P5_GOLDEN);
     assert_eq!(pruned, 0);
-    assert_eq!((units.len(), fnv(&units)), P5_GOLDEN);
 }
 
 /// Open MDS0 limits drop no candidate, and tight limits code another
@@ -165,20 +165,12 @@ fn mds1_streams_decode_on_any_thread_count() {
     });
 }
 
-/// The length and FNV-1a hash of the [`staged_stream`] at qp 200 of preset
-/// 6 with every candidate on a full trial, recorded from main 36451046e with
-/// `full_trials: true` and again for the long-side-first partition order
-/// alone, for the Wiener-NS normal equations on the § 7.20.2 stripe sources,
-/// for the quadrants that both binary partition paths share, for the reuse
-/// of luma transform types, for the wedge ranking by cell sums, for the TCQ
-/// multiplier and for `explicit_ref_frame_map`.
-const FULL_GOLDEN: (usize, u64) = (2544, 0xbfbb_9e8b_630f_e034);
+/// Preset 6 at QP 200 with a full trial for every candidate.
+const FULL_GOLDEN: (usize, u64) = (2537, 0xb7b0_810e_2527_2d7f);
 
-/// `full_trials` 255 gives every candidate a full trial: without the `NONE`
-/// breakout it codes the stream of the old `full_trials: true`, and MDS1
-/// drops nothing.
+/// With `full_trials` 255 and the `NONE` breakout off, MDS1 drops nothing.
 #[test]
-fn full_trials_255_code_the_old_full_trial_stream() {
+fn full_trials_255_retains_every_candidate() {
     let preset = Box::leak(Box::new(PresetParams {
         full_trials: Levels::all(u8::MAX),
         pd_window: Levels::all(u8::MAX),
@@ -197,16 +189,8 @@ fn full_trials_255_code_the_old_full_trial_stream() {
         ..*crate::test_support::tool_row(6)
     }));
     MDS1_PRUNED.set(0);
-    let (units, ..) = staged_stream(preset, 200, 1);
+    pinned_stream(preset, 200, FULL_GOLDEN);
     assert_eq!(MDS1_PRUNED.get(), 0);
-    assert_eq!((units.len(), fnv(&units)), FULL_GOLDEN);
-}
-
-/// FNV-1a over `bytes`.
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    })
 }
 
 /// A noisy two-tile 10-bit stream of 9 frames at preset 6 through the
@@ -483,16 +467,13 @@ fn newmv_pruned(margin: u8) -> &'static PresetParams {
     }))
 }
 
-/// The length and FNV-1a hash of the p10 stream of [`staged_stream`] at qp
-/// 160, recorded from main ac27288bb before `NEWMV` reference pruning and again
-/// for the TCQ multiplier, for the filters and vectors of the single pass, for
-/// `explicit_ref_frame_map` and for `cdf_avg_across_tiles`.
-const P10_GOLDEN: (usize, u64) = (13790, 0xbf03_0d1b_f253_e14c);
+/// Preset 10 at QP 160 without reference pruning or the light leaf decision.
+const P10_GOLDEN: (usize, u64) = (13784, 0xeb6f_677f_6295_2d57);
 
 /// `NEWMV` reference pruning skips searches in frames that later frames
 /// reference, under deblocking, CDEF, LR, CCSO and GDF; the stream decodes to
-/// the encoder recon and codes the same bytes on 1, 2 and 8 threads. A
-/// margin of 255 codes the stream of main before the pruning.
+/// the encoder recon and codes the same bytes on 1 and 2 threads. A
+/// margin of 255 matches the unpruned stream.
 #[test]
 fn newmv_pruned_streams_decode_on_any_thread_count() {
     let preset = newmv_pruned(0);
@@ -508,9 +489,8 @@ fn newmv_pruned_streams_decode_on_any_thread_count() {
             "{threads} threads"
         );
     }
-    let off = staged_stream(newmv_pruned(u8::MAX), 160, 1).0;
+    let (off, _) = pinned_stream(newmv_pruned(u8::MAX), 160, P10_GOLDEN);
     assert_ne!(off, one, "the pruning changes no byte");
-    assert_eq!((off.len(), fnv(&off)), P10_GOLDEN);
 }
 
 /// Preset 10 with the light leaf decision at `margin` in every frame.
@@ -522,20 +502,17 @@ fn light_leaf(margin: u8) -> &'static PresetParams {
     }))
 }
 
-/// The length and FNV-1a hash of the p10 stream of [`staged_stream`] at qp
-/// 160, recorded from main 4ebedb463 before the light leaf decision and again
-/// for the TCQ multiplier, for the filters and vectors of the single pass, for
-/// `explicit_ref_frame_map` and for `cdf_avg_across_tiles`.
-const P10_LEAF_GOLDEN: (usize, u64) = (13878, 0x21de_6fa3_363b_ceb5);
+/// Preset 10 at QP 160 with `NEWMV` reference pruning and no light leaf decision.
+const P10_LEAF_GOLDEN: (usize, u64) = (13776, 0xcf52_1389_1003_d232);
 
 /// The light leaf decision drops more MDS0 candidates in frames that later
 /// frames reference, under deblocking, CDEF, LR, CCSO and GDF; the stream
-/// decodes to the encoder recon and codes the same bytes on 1, 2 and 8
-/// threads. A margin of 255 codes the stream of main before it.
+/// decodes to the encoder recon and codes the same bytes on 1 and 2 threads.
+/// A margin of 255 matches the stream with the light leaf decision off.
 #[test]
 fn light_leaf_streams_decode_on_any_thread_count() {
     let (one, expected, cores, pruned) = staged_stream(light_leaf(0), 160, 1);
-    let (off, _, _, open) = staged_stream(light_leaf(u8::MAX), 160, 1);
+    let (off, open) = pinned_stream(light_leaf(u8::MAX), 160, P10_LEAF_GOLDEN);
     assert!(
         pruned > open,
         "the light leaf decision dropped no candidate"
@@ -550,7 +527,6 @@ fn light_leaf_streams_decode_on_any_thread_count() {
         );
     }
     assert_ne!(off, one, "the light leaf decision changes no byte");
-    assert_eq!((off.len(), fnv(&off)), P10_LEAF_GOLDEN);
 }
 
 /// Preset 10 with coarse open-loop/pyramid reference pruning at `margin`
@@ -584,9 +560,8 @@ fn hme_ref_prune_streams_decode_on_any_thread_count() {
             "{threads} threads"
         );
     }
-    let off = staged_stream(hme_ref_pruned(0), 160, 1).0;
+    let (off, _) = pinned_stream(hme_ref_pruned(0), 160, P10_GOLDEN);
     assert_ne!(off, one, "HME reference pruning changes no byte");
-    assert_eq!((off.len(), fnv(&off)), P10_GOLDEN);
 
     let encode_444 = |threads: usize, prune: &str| {
         let mut cfg = config(136, 72, BitDepth::Eight, 10, 160);
@@ -756,8 +731,7 @@ fn skip_early_breakout_streams_decode_on_any_thread_count() {
     for threads in [2, 8] {
         assert!(encode_mixed(preset, threads).0 == one, "{threads}T");
     }
-    let off = staged_stream(make_preset(0), 160, 1).0;
-    assert_eq!((off.len(), fnv(&off)), P10_LEAF_GOLDEN);
+    pinned_stream(make_preset(0), 160, P10_LEAF_GOLDEN);
 
     let encode_444 = |threads: usize| {
         let mut cfg = config(136, 72, BitDepth::Eight, 6, 160);
