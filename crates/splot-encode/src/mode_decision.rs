@@ -23,7 +23,7 @@ use splot_recon::InterpolationFilter;
 
 use crate::coded_state::IntraCells;
 use crate::fast_hash::FastMap;
-use crate::fast_md::{ScreenTree, ShapeCosts};
+use crate::fast_md::{FastMdInputs, ScreenTree};
 use crate::hme::FrameMotion;
 use crate::intra_frame::SourceResidualCoder;
 use crate::intra_frame::codable_children;
@@ -32,8 +32,7 @@ use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::partition::{
-    Candidates, Levels, PartitionMemo, PartitionSearch, search_guided_with_memo,
-    select_first_pass_levels,
+    Candidates, Levels, PartitionMemo, PartitionSearch, select_first_pass_levels,
 };
 use crate::rd::stages::{CandidateClass, StageLimits};
 use crate::rd::{Bits, Lambda, RdCost};
@@ -174,7 +173,7 @@ pub(crate) struct TrialCoder<'a, 'b> {
     /// The only partition of each luma node of a screen key frame.
     tree: Option<ScreenTree>,
     /// What a first search found, which limits the shapes of this one.
-    shapes: Arc<ShapeCosts>,
+    guide: Arc<Guide>,
     /// This search among those of its superblock, when other threads take part.
     shape_search: Option<ShapeSearch>,
 }
@@ -221,7 +220,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             leaves: scratch.leaves,
             modes: scratch.modes,
             tree: None,
-            shapes: Arc::default(),
+            guide: Arc::default(),
             shape_search: None,
         }
     }
@@ -1735,20 +1734,24 @@ pub(crate) fn two_pass_partition(
         (preset, lambda),
         motion,
         (root, reference_intra),
-        (levels.as_ref(), tree, ShapeCosts::default()),
+        (levels.as_ref(), tree, None),
     )
 }
 
 /// The partition tree of the superblock at `root`, searched with `preset` at
 /// `lambda` in the `levels` of a first pass, along the `tree` of a screen first
-/// pass, or among the best `shapes` of a guide.
+/// pass, or among the best shapes of the guide of `coder`, which searches `guided` first.
 pub(crate) fn guided_partition(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
     (preset, lambda): (&PresetParams, Lambda),
     motion: Option<&MotionSearch>,
     (root, reference_intra): (PartitionNode, Option<&IntraCells>),
-    (levels, tree, shapes): (Option<&Levels>, Option<ScreenTree>, ShapeCosts),
+    (levels, tree, guided): (
+        Option<&Levels>,
+        Option<ScreenTree>,
+        Option<&FastMdInputs<'_>>,
+    ),
 ) -> Result<PartitionTree> {
     let mut scratch = core::mem::take(&mut coder.trial_scratch);
     scratch.luma.clear();
@@ -1761,20 +1764,12 @@ pub(crate) fn guided_partition(
     let mut memo = core::mem::take(&mut scratch.memo);
     let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
     trial.reference_intra = reference_intra;
-    (trial.tree, trial.shapes) = (tree, Arc::new(shapes));
+    trial.tree = tree;
     trial.estimate = estimate_search::uses_estimate(preset, trial.syntax, trial.coder);
     let context = trial.coder.context;
     let alone_only =
         trial.estimate || trial.tree.is_some() || md_cache::staged_md_active(preset, context);
-    let shapes = Arc::clone(&trial.shapes);
-    let helped = if alone_only {
-        None
-    } else {
-        let mut parts = trial.parts();
-        parts.share_search(preset, (lambda, levels), (shapes, None))
-    };
-    let search = search_guided_with_memo(&mut trial, root, preset, lambda, levels, &mut memo);
-    let result = run_search(helped.as_ref(), search);
+    let result = trial.search_shapes(root, (levels, guided), !alone_only, &mut memo);
     trial.parts().end_tasks();
     let mut scratch = trial.into_scratch();
     scratch.memo = memo;
@@ -2069,7 +2064,7 @@ impl PartitionSearch for TrialCoder<'_, '_> {
     }
 
     fn admits(&self, node: PartitionNode, partition: Partition) -> bool {
-        self.shapes.admits(node, partition)
+        self.guide.admits(node, partition)
     }
 
     fn trace_partition(
@@ -2440,6 +2435,9 @@ pub(crate) use leaf_reuse::SearchedLeaves;
 #[path = "shape_search.rs"]
 mod shape_search;
 pub(crate) use shape_search::{Bound, Fork, ShapeSearch};
+#[path = "shape_guide.rs"]
+mod shape_guide;
+pub(crate) use shape_guide::Guide;
 #[path = "shape_tasks.rs"]
 mod shape_tasks;
 pub(crate) use shape_tasks::{ShapeParts, SharesShapes, run_search};
