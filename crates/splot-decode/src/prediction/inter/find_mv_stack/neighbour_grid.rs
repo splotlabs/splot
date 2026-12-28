@@ -419,7 +419,7 @@ pub const ZERO_NEIGHBOUR_MOTION_VALUES: NeighbourMotionValues = NeighbourMotionV
     splat_warp: [None, None],
 };
 
-/// Backing storage of the sentinel-padded grid plane and its leaf table, recycled as one unit.
+/// Backing storage of the sentinel-padded grid plane and its leaf table.
 #[derive(Default)]
 pub struct GridPlanes {
     /// Leaf index covering each padded cell; `0` indexes `leaves[0] == LeafRecord::SENTINEL`.
@@ -441,9 +441,6 @@ fn reset_grid_planes(
         planes.cells.clear();
         return Ok(());
     }
-    take_spare_plane(&mut planes.cells, cells);
-    take_spare_plane(&mut planes.leaves, table_reserve + 1);
-    take_spare_plane(&mut planes.models, 0);
     if planes.leaves.capacity() == 0 {
         planes.leaves.try_reserve(table_reserve.max(1) + 1)?;
     }
@@ -456,24 +453,6 @@ fn reset_grid_planes(
         planes.cells.resize(cells, 0);
     }
     Ok(())
-}
-
-fn take_spare_plane<T: crate::support::reusable_scratch::PooledSlot>(
-    plane: &mut Vec<T>,
-    cells: usize,
-) {
-    if plane.capacity() == 0 {
-        *plane = crate::support::reusable_scratch::take_pooled_vec(cells);
-    }
-}
-
-impl Drop for NeighbourMvGrid {
-    fn drop(&mut self) {
-        use crate::support::reusable_scratch::recycle_pooled_vec;
-        recycle_pooled_vec(core::mem::take(&mut self.planes.cells));
-        recycle_pooled_vec(core::mem::take(&mut self.planes.leaves));
-        recycle_pooled_vec(core::mem::take(&mut self.planes.models));
-    }
 }
 
 #[derive(Default)]

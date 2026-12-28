@@ -19,7 +19,7 @@ fn blk(i: usize) -> BlockSize {
     BlockSize::new(i).unwrap()
 }
 fn st(r: usize, c: usize) -> TileMiSizeState {
-    let mut s = TileMiSizeState::new_for_tile(0..r, 0..c, blk(B64)).unwrap();
+    let mut s = TileMiSizeState::new_for_tile(0..r, 0..c, blk(B64), None).unwrap();
     s.enter_sb_row();
     s
 }
@@ -56,9 +56,11 @@ fn mrl(sec: u8) -> MrlSelection {
 
 #[test]
 fn layout_allocation_updates_neighbours_palettes_and_uv_edges() {
-    let mut snap = st(16, 16);
+    let mut kept = st(80, 80);
     let pal = LumaPalette::from_size_symbol(Symbol::new(0), [11, 17, 0, 0, 0, 0, 0, 0]);
-    snap.palettes.push(pal);
+    kept.palettes.push(pal);
+    kept.above.fill(!CLR);
+    kept.above_facts.fill(IntraFacts::ABSENT);
     let ptrs = |s: &TileMiSizeState| {
         (
             s.above.as_ptr(),
@@ -66,11 +68,10 @@ fn layout_allocation_updates_neighbours_palettes_and_uv_edges() {
             s.palettes.as_ptr(),
         )
     };
-    let retired = ptrs(&snap.clone());
-    let mut next = snap.clone();
-    ok! { ptrs(&next) == retired; next == snap; }
-    next.palettes.clear();
-    assert_eq!(snap.palettes.len(), 1);
+    let retired = ptrs(&kept);
+    let next = |kept| TileMiSizeState::new_for_tile(0..18, 0..18, blk(B256), kept).unwrap();
+    let reused = next(Some(kept));
+    ok! { ptrs(&reused) == retired; reused == next(None); }
     let init = st(2, 3);
     for p in 0..2 {
         ok! { (0..2).all(|r| init.left_at(p, r) == CLR); (0..3).all(|c| init.above_plane(p)[c] == CLR); }
@@ -78,7 +79,7 @@ fn layout_allocation_updates_neighbours_palettes_and_uv_edges() {
     let al = TileMiSizeState::allocation(18, 18, blk(B64)).unwrap();
     eqs! { init.above_plane(0).len() => 16; (al.padded_rows(), al.padded_cols(), al.entry_count()) => (32, 32, 128); }
     for (rs, cs) in [(0, 1), (1, 0)] {
-        let e = TileMiSizeState::new_for_tile(0..rs, 0..cs, blk(B64)).unwrap_err();
+        let e = TileMiSizeState::new_for_tile(0..rs, 0..cs, blk(B64), None).unwrap_err();
         ok! { matches!(e, TileMiSizeStateError::EmptyDimensions { mi_rows, mi_cols } if (mi_rows, mi_cols) == (rs, cs)); }
     }
     let mut luma = st(6, 6);
@@ -105,7 +106,7 @@ fn layout_allocation_updates_neighbours_palettes_and_uv_edges() {
         partition_context_above(B64).unwrap(),
     );
     ok! { (16..32).all(|i| edge.left_at(0, i) == el && edge.above_plane(0)[i] == ea); }
-    let mut origin = TileMiSizeState::new_for_tile(16..32, 16..32, blk(B64)).unwrap();
+    let mut origin = TileMiSizeState::new_for_tile(16..32, 16..32, blk(B64), None).unwrap();
     let (mut big, mut ovf) = (st(16, 16), st(2, 2));
     let (b_o, b_b, b_v) = (origin.clone(), big.clone(), ovf.clone());
     ok! {
@@ -125,12 +126,12 @@ fn layout_allocation_updates_neighbours_palettes_and_uv_edges() {
         (cn.luma_left, cn.luma_above) => (nb.left_at(0, 4), nb.above_plane(0)[4]);
     }
     ok! { nb.check_extent(0, 0, 16, 16).is_ok(); nb.check_extent(0, 0, 17, 16).is_err(); nb.check_extent(0, 1, 16, 16).is_err(); }
-    let mut s = TileMiSizeState::new_for_tile(0..32, 0..32, blk(B256)).unwrap();
+    let mut s = TileMiSizeState::new_for_tile(0..32, 0..32, blk(B256), None).unwrap();
     eqs! { s.intra_neighbours(0, 0, 16, 16).y_mode_index_ctx() => 0; }
     rec_j(&mut s, (0, 16), 16, 36);
     rec_j(&mut s, (16, 0), 16, 36);
     let both = s.intra_neighbours(16, 16, 16, 16);
-    let mut sm = TileMiSizeState::new_for_tile(0..8, 0..8, blk(B256)).unwrap();
+    let mut sm = TileMiSizeState::new_for_tile(0..8, 0..8, blk(B256), None).unwrap();
     rec_j(&mut sm, (3, 1), 1, 36);
     rec_j(&mut sm, (1, 3), 1, 4);
     eqs! { (both.joint_modes(), both.y_mode_index_ctx()) => ([jnt(36); 2], 2); sm.intra_neighbours(2, 2, 2, 2).joint_modes() => [jnt(36), jnt(4)]; }
