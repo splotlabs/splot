@@ -27,7 +27,7 @@ pub(crate) fn source_weights<'a>(
     plan: &GopFrame,
     source: &'a SourceFrame,
 ) -> Option<(&'a Activity, i32)> {
-    let activity = source.activity.as_ref()?;
+    let activity = source.activity.as_deref()?;
     (preset.xpsnr_aq > 0 && plan.layer == 0 && activity.has_weights())
         .then_some((activity, i32::from(preset.xpsnr_aq)))
 }

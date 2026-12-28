@@ -646,12 +646,8 @@ impl Encoder {
             self.swap_rows();
         }
         let history = self.recent.each_ref().map(Option::as_deref);
-        frame.activity = Some(Activity::new(
-            backend,
-            &frame,
-            history,
-            self.config.frame_rate,
-        )?);
+        let activity = Activity::new(backend, &frame, history, self.config.frame_rate)?;
+        frame.activity = Some(Arc::new(activity));
         let frame = Arc::new(frame);
         self.recent.rotate_right(1);
         self.recent[0] = Some(Arc::clone(&frame));
@@ -1769,7 +1765,7 @@ fn frame_stats(
     let pair = source.depth_views().zip(coded.recon.as_ref());
     let quality = by_depth!(pair.map_err(coding("frame error"))?, (planes, recon) => {
         let recon = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| Some(recon.plane(id)?.as_plane_ref()));
-        Quality::of_planes(backend, source.activity.as_ref(), source.bit_depth(), planes, recon)?
+        Quality::of_planes(backend, source.activity.as_deref(), source.bit_depth(), planes, recon)?
     });
     let ([xpsnr_y, xpsnr_u, xpsnr_v], [psnr_y, psnr_u, psnr_v]) = (quality.xpsnr, quality.psnr);
     Ok(FrameStats {
@@ -1884,6 +1880,10 @@ fn row_setups(
     let background = flies.then(|| flight.background());
     let pool = crate::intra_frame::worker_pool(config, background)?;
     let setup = |params: &PresetParams, is_screen| {
+        let params = &PresetParams {
+            xpsnr_aq: xpsnr_strength(config, params, is_screen),
+            ..*params
+        };
         let mut coder =
             IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id, backend)?;
         coder.cancel = cancel.clone();
@@ -1913,6 +1913,17 @@ fn row_setups(
         .then(|| setup(screen, true).map(Box::new))
         .transpose()?;
     Ok((first, other))
+}
+
+/// [`PresetParams::xpsnr_aq`] for the mini-GOPs of `config`. In a short one many
+/// frames are base frames, and each takes bits from the others for its static
+/// areas. That needs less strength, and screen content is mostly static.
+fn xpsnr_strength(config: &Config, params: &PresetParams, is_screen: bool) -> u8 {
+    match (base_mini_gop_size(config, params), is_screen) {
+        (8.., _) => params.xpsnr_aq,
+        (_, true) => 0,
+        (_, false) => (u16::from(params.xpsnr_aq) * 3 / 5) as u8,
+    }
 }
 
 /// The coding-order planner of `config` with the preset `params`.

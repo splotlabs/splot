@@ -270,10 +270,13 @@ fn superblock_moves_follow_the_weights_of_the_metric() {
             assert_eq!(moves, [0]);
             continue;
         }
-        let logs: Vec<_> = weights.iter().map(|w| 256.0 * w.log2()).collect();
-        let mean = logs.iter().sum::<f64>() / logs.len() as f64;
+        let active = activity.sums.iter().map(|sums| *sums != [0; 2]);
+        let logs = weights.iter().map(|w| 256.0 * w.log2()).zip(active);
+        let logs: Vec<_> = logs.map(|(log, active)| active.then_some(log)).collect();
+        let count = logs.iter().flatten().count() as f64;
+        let mean = logs.iter().flatten().sum::<f64>() / count;
         for (at, (&found, log)) in moves.iter().zip(&logs).enumerate() {
-            let expected = (mean - log).min(64.0);
+            let expected = log.map_or(0.0, |log| (mean - log).min(64.0));
             assert!(
                 (f64::from(found) - expected).abs() < 4.0,
                 "{:?} block {at}: {found} is not {expected}",
@@ -286,6 +289,29 @@ fn superblock_moves_follow_the_weights_of_the_metric() {
     }
 }
 
+/// Blocks without activity, as in black bars, have no error to weigh: they do
+/// not move, and the mean of the others does not count them.
+#[test]
+fn blocks_without_activity_do_not_move() {
+    let case = &CASES[0];
+    let [source, _] = case.planes(0);
+    let source = SourceFrame::new(&case.config(), 0, source).unwrap();
+    let past = [Some(&source); 2];
+    let mut activity = Activity::new(crate::simd_backend(), &source, past, (30, 1)).unwrap();
+    let block = activity.block;
+    let columns = activity.size.0.div_ceil(block);
+    let bars = 2 * columns;
+    activity.sums[..bars].fill([0; 2]);
+    let grid = (columns, activity.size.1.div_ceil(block), block);
+    // A strength of 1% stays below the limit to coarser steps.
+    let moves = activity.superblock_moves(grid, 1);
+    let (still, others) = moves.split_at(bars);
+    assert!(still.iter().all(|&m| m == 0), "{still:?}");
+    let sum = others.iter().sum::<i32>().unsigned_abs() as usize;
+    assert!(sum <= others.len(), "{others:?}");
+    assert!(others.iter().any(|&m| m < -4) && others.iter().any(|&m| m > 4));
+}
+
 /// The activity stays with a frame of the same size, and not with another size.
 #[test]
 fn a_changed_frame_of_the_same_size_keeps_the_activity() {
@@ -294,7 +320,7 @@ fn a_changed_frame_of_the_same_size_keeps_the_activity() {
     let [source, _] = case.planes(0);
     let mut frame = SourceFrame::new(&config, 0, source).unwrap();
     let activity = Activity::new(crate::simd_backend(), &frame, [None, None], (30, 1));
-    frame.activity = Some(activity.unwrap());
+    frame.activity = Some(activity.unwrap().into());
     let sizes = frame.plane_sizes();
     let planes = || crate::frame::PlaneStorage::Eight(Default::default());
     assert_eq!(frame.with_planes(sizes, planes()).activity, frame.activity);

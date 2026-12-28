@@ -4,6 +4,8 @@
 //! Owned source frames: three tightly packed planes, `u8` for 8-bit samples and
 //! `u16` for 10-bit samples; the chroma planes of a monochrome frame are empty.
 
+use std::sync::Arc;
+
 use core::any::Any;
 
 use fearless_simd::{Simd, SimdBase as _, SimdMask as _, u16x16};
@@ -140,7 +142,7 @@ pub struct SourceFrame {
     plane_count: u8,
     planes: PlaneStorage,
     /// Set when the encoder takes the frame.
-    pub(crate) activity: Option<Activity>,
+    pub(crate) activity: Option<Arc<Activity>>,
 }
 
 fn pack_plane_sizes(sizes: &[PlaneSize]) -> ([PlaneSize; 3], u8) {

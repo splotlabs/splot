@@ -164,7 +164,8 @@ impl Activity {
     /// `2^32` over the activity in Q8. Empty in a frame without a past, whose
     /// change is not known, and in one that is too small for weights. The change
     /// between frames counts twice as much as in the metric: with that weight VMAF
-    /// and MS-SSIM gain more too.
+    /// and MS-SSIM gain more too. A block without activity, as in black bars or a
+    /// screen background, has no error to weigh and the weight 0.
     fn sensitivity(&self) -> &[u32] {
         self.sensitivity.get_or_init(|| {
             if !self.has_past {
@@ -180,6 +181,9 @@ impl Activity {
                 })
                 .collect::<Vec<_>>();
             self.limit(&mut weights);
+            for (weight, sums) in weights.iter_mut().zip(&self.sums) {
+                *weight *= u32::from(*sums != [0; 2]);
+            }
             weights
         })
     }
@@ -190,7 +194,7 @@ impl Activity {
     }
 
     /// `log2` in Q8 of the mean weight of the samples in the `(x, y, width,
-    /// height)` luma rectangle; `None` outside the frame and without weights.
+    /// height)` luma rectangle that have one; `None` if there is none.
     pub(crate) fn log2(&self, (x, y, w, h): (usize, usize, usize, usize)) -> Option<i32> {
         let (right, bottom) = ((x + w).min(self.size.0), (y + h).min(self.size.1));
         let columns = self.size.0.div_ceil(self.block.max(1));
@@ -205,9 +209,10 @@ impl Activity {
         }
         for row in y / self.block..bottom.div_ceil(self.block) {
             for column in x / self.block..right.div_ceil(self.block) {
+                let weight = u64::from(*weights.get(row * columns + column)?);
                 let area = overlap(row, y, bottom) * overlap(column, x, right);
-                sum += u64::from(*weights.get(row * columns + column)?) * area;
-                samples += area;
+                sum += weight * area;
+                samples += if weight > 0 { area } else { 0 };
             }
         }
         (samples > 0).then(|| log2_q8((sum / samples) as u32) as i32)

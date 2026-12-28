@@ -265,7 +265,8 @@ pub struct PresetParams {
     /// superblock moves its lambda and qindex, and each leaf its lambda, by this
     /// share of the XPSNR weight of its source blocks against the frame
     /// (`xpsnr::Activity::superblock_moves`). It adds to `tpl_delta_q` and turns
-    /// `ssim_aq` off in every frame. `0` in every row.
+    /// `ssim_aq` off in every frame. Mini-GOPs below 8 frames use 60% of it, and
+    /// none for screen content. `0` in every row.
     pub xpsnr_aq: u8,
     /// Segmentation (§ 5.18.7.1), `0..=2`: `0` off; `1` codes a source
     /// activity map of 4 `SEG_LVL_ALT_Q` segments; `2` enables

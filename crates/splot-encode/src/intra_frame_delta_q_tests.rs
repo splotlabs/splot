@@ -324,6 +324,17 @@ fn ssim_tuned_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     assert!(stream(2).0 == units, "2");
 }
 
+/// [`half_flat_frame`] with one step of noise in the flat half, which gives it
+/// activity.
+fn half_quiet_frame(config: &Config, index: u32) -> SourceFrame {
+    let mut planes = half_flat_frame(config, index).samples();
+    let width = config.width as usize;
+    for (at, sample) in planes[0].iter_mut().enumerate() {
+        *sample -= u16::from(at % width < width / 2 && at * 7 % 5 == 0);
+    }
+    SourceFrame::new(config, u64::from(index), planes).unwrap()
+}
+
 /// `xpsnr_aq` codes superblock offsets in each rate-control mode, with and
 /// without the temporal model. The stream decodes to the encoder recon and has the same
 /// bytes on 1, 2 and 8 threads. A lossless stream does not change.
@@ -352,7 +363,7 @@ fn xpsnr_aq_streams_decode_in_each_rate_control_mode() {
         let stream = |aq: &str, tpl, threads| {
             let mut config = config.clone();
             config.preset_overrides.push(("xpsnr_aq".into(), aq.into()));
-            tpl_stream_of(config, tpl, threads, half_flat_frame)
+            tpl_stream_of(config, tpl, threads, half_quiet_frame)
         };
         let name = format!("{rate_control:?}");
         let tpl = [80, 0][at % 2];
@@ -375,7 +386,7 @@ fn xpsnr_aq_does_not_change_lossless_frames() {
         .push(("xpsnr_aq".into(), "0".into()));
     let stream = |config: &Config| {
         let mut encoder = Encoder::new(config.clone()).unwrap();
-        encoder.send_frame(half_flat_frame(config, 0)).unwrap();
+        encoder.send_frame(half_quiet_frame(config, 0)).unwrap();
         encoder.flush().unwrap();
         encoder.receive_packet().unwrap().unwrap().data
     };
@@ -394,7 +405,7 @@ fn xpsnr_aq_weights_each_block_once() {
     config
         .preset_overrides
         .push(("xpsnr_aq".into(), "100".into()));
-    let mut planes = half_flat_frame(&config, 0).samples();
+    let mut planes = half_quiet_frame(&config, 0).samples();
     for (at, sample) in planes[0]
         .iter_mut()
         .enumerate()
@@ -405,7 +416,7 @@ fn xpsnr_aq_weights_each_block_once() {
     let mut source = SourceFrame::new(&config, 0, planes).unwrap();
     let activity =
         crate::xpsnr::Activity::new(crate::simd_backend(), &source, [Some(&source); 2], (30, 1));
-    source.activity = Some(activity.unwrap());
+    source.activity = Some(activity.unwrap().into());
     let plan = crate::gop::plan(0, config.keyint);
     let coder = IntraFrameCoder::new(&config).unwrap();
     let quant = coder.superblock_quant(&plan, &source, 100);
@@ -421,13 +432,13 @@ fn xpsnr_aq_weights_each_block_once() {
         .push(("segmentation".into(), "1".into()));
     let coder = IntraFrameCoder::new(&config).unwrap();
     assert!(coder.superblock_quant(&plan, &source, 100).is_empty());
-    let (units, recon, tools) = tpl_stream_of(config.clone(), 0, 1, half_flat_frame);
+    let (units, recon, tools) = tpl_stream_of(config.clone(), 0, 1, half_quiet_frame);
     assert_same_samples(&decode(&units.concat()), &recon, "segments");
     assert!(tools.iter().all(|t| !t[0] && t[6]), "{tools:?}");
     config
         .preset_overrides
         .push(("xpsnr_aq".into(), "0".into()));
-    let (off, ..) = tpl_stream_of(config, 0, 1, half_flat_frame);
+    let (off, ..) = tpl_stream_of(config, 0, 1, half_quiet_frame);
     assert!(off[0] == units[0] && off != units);
 }
 
