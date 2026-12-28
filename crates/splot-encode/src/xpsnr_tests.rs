@@ -290,7 +290,8 @@ fn superblock_moves_follow_the_weights_of_the_metric() {
 }
 
 /// Blocks without activity, as in black bars, have no error to weigh: they do
-/// not move, and the mean of the others does not count them.
+/// not move, and the mean of the others does not count them. The strength of 1%
+/// keeps the others below the limit to coarser steps.
 #[test]
 fn blocks_without_activity_do_not_move() {
     let case = &CASES[0];
@@ -303,7 +304,6 @@ fn blocks_without_activity_do_not_move() {
     let bars = 2 * columns;
     activity.sums[..bars].fill([0; 2]);
     let grid = (columns, activity.size.1.div_ceil(block), block);
-    // A strength of 1% stays below the limit to coarser steps.
     let moves = activity.superblock_moves(grid, 1);
     let (still, others) = moves.split_at(bars);
     assert!(still.iter().all(|&m| m == 0), "{still:?}");
