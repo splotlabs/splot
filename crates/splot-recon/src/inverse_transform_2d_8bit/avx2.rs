@@ -1074,14 +1074,12 @@ fn add_words(t: Avx2, out: &mut [u16], res: __m256i, max: __m256i) {
             _mm256_castsi256_si128(clip(_mm256_castsi128_si256(pred))).simd_into(t);
         sum.store_array(out);
     } else if let Some(out) = out.first_chunk_mut::<4>() {
-        let pred = out
-            .iter()
-            .rev()
-            .fold(0, |bits, &p| bits << 16 | i64::from(p));
-        let sum = _mm_cvtsi128_si64(_mm256_castsi256_si128(clip(_mm256_castsi128_si256(
-            _mm_cvtsi64_si128(pred),
-        ))));
-        *out = core::array::from_fn(|lane| (sum >> (16 * lane)) as u16);
+        let [p0, p1, p2, p3] = *out;
+        let pred = fearless_simd::u16x8::load_array(t, [p0, p1, p2, p3, 0, 0, 0, 0]);
+        let sum: fearless_simd::u16x8<Avx2> =
+            _mm256_castsi256_si128(clip(_mm256_castsi128_si256(pred.into()))).simd_into(t);
+        let [p0, p1, p2, p3, ..] = sum.to_array();
+        *out = [p0, p1, p2, p3];
     }
 }
 
@@ -1096,11 +1094,12 @@ fn add_block_words(
 ) {
     let max = _mm256_set1_epi16(max);
     for (r, row) in dst.chunks_mut(stride.max(1)).take(h).enumerate() {
-        for c in 0..w.div_ceil(16) {
-            let Some(out) = row.get_mut(16 * c..w) else {
-                return;
-            };
-            add_words(t, out, res(r, c), max);
+        let Some(out) = row.get_mut(..w) else {
+            return;
+        };
+        add_words(t, out, res(r, 0), max);
+        if let Some(tail) = out.get_mut(16..32) {
+            add_words(t, tail, res(r, 1), max);
         }
     }
 }
@@ -1502,7 +1501,14 @@ fearless_simd::kernel!(
         let max = bit_depth.max_sample() as i16;
         if let Some(value) = shape.flat_residual(coeffs, dequant, bit_depth) {
             let flat = _mm256_set1_epi16(value as i16);
-            add_block_words(t, (w, h), (dst, stride), max, |_, _| flat);
+            if stride == w {
+                let limit = _mm256_set1_epi16(max);
+                for slot in dst.as_chunks_mut::<16>().0.iter_mut().take(w * h / 16) {
+                    add_words(t, slot, flat, limit);
+                }
+            } else {
+                add_block_words(t, (w, h), (dst, stride), max, |_, _| flat);
+            }
             return true;
         }
         if !inputs_fit(t, coeffs, dequant.as_ref()) {
