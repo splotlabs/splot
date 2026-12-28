@@ -640,15 +640,8 @@ impl<'a> TrialCoder<'a, '_> {
                     push(alt.mv, alt);
                 }
                 if (self.preset.warp > 0 || self.preset.interintra || self.preset.bawp)
-                    && let Some(cost) = self.newmv_cost(leaf, coded)?
+                    && let Some(cost) = self.newmv_cost(leaf, motion, coded)?
                 {
-                    let mut filter = RateSink::adapting();
-                    self.syntax.price_interp_filter(
-                        leaf,
-                        InterPrediction::Single(coded),
-                        &mut filter,
-                    )?;
-                    let cost = cost + motion.bits_cost(filter.bits);
                     bases.push((cost, found, coded));
                 }
             }
@@ -809,7 +802,7 @@ impl<'a> TrialCoder<'a, '_> {
             return Ok((modes, None));
         };
         let rect = leaf_rect(leaf)?;
-        let rate_scale = if rect.2.min(rect.3) >= 8 { 4 } else { 2 };
+        let rate_scale = crate::kernels::satd_tile(rect.2, rect.3) / 2;
         let mut satds: Vec<(MotionVector, u64)> = Vec::new();
         let Some(base_cost) =
             self.mvd_candidate_cost(leaf, motion, rect, rate_scale, modes, &mut satds)?
@@ -932,25 +925,28 @@ impl<'a> TrialCoder<'a, '_> {
         Ok(Some(satd + rate_scale * motion.bits_cost(sink.bits)))
     }
 
-    /// `SATD + rate` of the `NEWMV` `modes` at `leaf`, in SAD units; `None`
-    /// when the leaf cannot code it.
-    fn newmv_cost(&mut self, leaf: &LeafBlock, modes: InterModes) -> Result<Option<u64>> {
-        let Some(motion) = self.motion else {
-            return Ok(None);
-        };
+    /// Luma SATD plus the mode, vector and filter rate for a codable `NEWMV`.
+    fn newmv_cost(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: &MotionSearch,
+        modes: InterModes,
+    ) -> Result<Option<u64>> {
+        let prediction = InterPrediction::Single(modes);
         let mut sink = RateSink::adapting();
-        let priced = self
-            .syntax
-            .price_inter_modes(leaf, InterPrediction::Single(modes), &mut sink);
+        let priced = self.syntax.price_inter_modes(leaf, prediction, &mut sink);
         if codable(priced.map_err(Into::into))?.is_none() {
             return Ok(None);
         }
-        let rate = motion.bits_cost(sink.bits);
+        self.syntax
+            .price_interp_filter(leaf, prediction, &mut sink)?;
+        let rect = leaf_rect(leaf)?;
+        let rate = motion.satd_bits_cost((rect.2, rect.3), sink.bits);
         let satd = motion.prediction_satd(
             self.syntax,
             &[(modes.ref_frame, modes.mv)],
             InterpolationFilter::EightTap,
-            leaf_rect(leaf)?,
+            rect,
         )?;
         Ok(Some(satd + rate))
     }
@@ -962,6 +958,7 @@ impl<'a> TrialCoder<'a, '_> {
         let Some(motion) = self.motion else {
             return Ok(());
         };
+        let dims = leaf.dimensions()?;
         let mut best: Option<(u64, InterpolationFilter)> = None;
         for filter in INTERP_FILTERS {
             let candidate = with_filter(*prediction, filter);
@@ -973,7 +970,7 @@ impl<'a> TrialCoder<'a, '_> {
                 return Ok(());
             }
             let satd = filter_satd(self.syntax, motion, leaf, candidate)?;
-            let cost = satd.unwrap_or(0) + motion.bits_cost(sink.bits);
+            let cost = satd.unwrap_or(0) + motion.satd_bits_cost(dims, sink.bits);
             if best.is_none_or(|(best_cost, _)| cost < best_cost) {
                 best = Some((cost, filter));
             }
@@ -1313,12 +1310,13 @@ impl<'a> TrialCoder<'a, '_> {
         ranked.sort_by_key(|&(cost, ..)| cost);
         ranked.truncate(keep * PRICED_COMPOUND_SHARE);
         let mut priced = Vec::with_capacity(ranked.len());
+        let dims = leaf.dimensions()?;
         for (mut cost, _, trial) in ranked {
             if !rate_aware {
                 let mut sink = RateSink::adapting();
                 self.syntax
                     .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)?;
-                cost += motion.bits_cost(sink.bits);
+                cost += motion.satd_bits_cost(dims, sink.bits);
             }
             let optflow_sse = if self.preset.optflow_typed_rank
                 && self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
@@ -1504,6 +1502,7 @@ impl<'a> TrialCoder<'a, '_> {
         if len == 1 {
             return Ok(trial);
         }
+        let dims = leaf.dimensions()?;
         let mut best = (u64::MAX, trial, 0, Bits::default());
         for &variant in &variants[..len] {
             let prediction = InterPrediction::Compound(variant);
@@ -1514,7 +1513,7 @@ impl<'a> TrialCoder<'a, '_> {
             self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
             self.syntax
                 .price_interp_filter(leaf, prediction, &mut sink)?;
-            let cost = satd + motion.bits_cost(sink.bits);
+            let cost = satd + motion.satd_bits_cost(dims, sink.bits);
             let cost = if variant.refinemv {
                 cost.saturating_mul(100) / REFINEMV_MARGIN_PCT
             } else {
@@ -1626,8 +1625,6 @@ impl<'a> TrialCoder<'a, '_> {
         if active <= 2 {
             return Ok(allowed);
         }
-        let (w, h) = leaf.dimensions()?;
-        let rate_scale = if w.min(h) >= 8 { 8 } else { 4 };
         let mut scores = [u64::MAX; 16];
         for (ref_frame, mvs) in all_mvs.iter().take(count).enumerate() {
             if (allowed >> ref_frame) & 1 == 0 {
@@ -1661,8 +1658,8 @@ impl<'a> TrialCoder<'a, '_> {
                     interintra: None,
                     bawp: None,
                 });
-                if let Some((satd, bits)) = self.luma_score(leaf, prediction)? {
-                    best = best.min(satd + rate_scale * motion.bits_cost(bits));
+                if let Some(cost) = self.prediction_cost(leaf, motion, prediction)? {
+                    best = best.min(cost);
                 }
             }
             scores[ref_frame] = best;
@@ -2177,7 +2174,7 @@ impl TrialCoder<'_, '_> {
         }
         let (w, h) = leaf.dimensions()?;
         let samples = u128::from(w as u64 * h as u64);
-        let tile = if w.min(h) >= 8 { 8u64 } else { 4u64 };
+        let tile = crate::kernels::satd_tile(w, h);
         let lambda_q16 = u128::from(self.lambda.sse_per_bit_q16());
         let sad_lambda_q8 = self.lambda.sse_per_bit_q16().isqrt();
         let mut best: Option<(u64, u64, InterPrediction)> = None;

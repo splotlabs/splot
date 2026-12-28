@@ -157,11 +157,10 @@ impl TrialCoder<'_, '_> {
         motion: &MotionSearch,
         prediction: InterPrediction,
     ) -> Result<Option<u64>> {
-        let (w, h) = leaf.dimensions()?;
-        let scale = if w.min(h) >= 8 { 8 } else { 4 };
+        let dims = leaf.dimensions()?;
         Ok(self
             .luma_score(leaf, prediction)?
-            .map(|(satd, bits)| satd + scale * motion.bits_cost(bits)))
+            .map(|(satd, bits)| satd + motion.satd_bits_cost(dims, bits)))
     }
 
     /// The highest intra luma SATD that still competes with the `inter`

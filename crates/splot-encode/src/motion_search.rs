@@ -96,8 +96,8 @@ pub(crate) struct MotionSearch {
     fast_me: u8,
     fast_md: u8,
     hash_index: Option<InterHashIndex>,
-    /// The bits per sample whose cost the translation of a leaf must reach for
-    /// a warp search.
+    /// Warp search threshold in SAD bit costs per sample, independent of the
+    /// tile scale used to rank the models.
     pub(crate) warp_bits: u64,
 }
 
@@ -1169,6 +1169,11 @@ impl MotionSearch {
         .0)
     }
 
+    /// The cost of `bits` in the same units as the block's luma SATD.
+    pub(crate) fn satd_bits_cost(&self, (w, h): (usize, usize), bits: Bits) -> u64 {
+        crate::kernels::satd_tile(w, h) * self.bits_cost(bits)
+    }
+
     /// The cost of `bits` in SAD units.
     pub(crate) fn bits_cost(&self, bits: Bits) -> u64 {
         (bits.0 * self.sad_lambda_q8) >> 16
@@ -1205,7 +1210,7 @@ impl MotionSearch {
         by_depth!(&self.planes, planes => planes.integer_satd(ref_frame, block, mv))
     }
 
-    /// The approximate rate of coding `mv` against `pred`, in SAD units: two
+    /// Full-pel and subpel probes share this approximate SAD penalty of two
     /// bits per binary order of the joint difference in `NEWMV` steps.
     pub(crate) fn rate(&self, mv: MotionVector, pred: MotionVector) -> u64 {
         let shell = ((mv.row - pred.row).unsigned_abs() + (mv.col - pred.col).unsigned_abs())
@@ -1547,6 +1552,32 @@ mod tests {
             fast_md: 0,
             hash_index: None,
             warp_bits: 0,
+        }
+    }
+
+    /// A single row of equal errors gives one nonzero coefficient per
+    /// transform row. Its SATD is the tile side times the row's SAD.
+    #[test]
+    fn satd_rate_matches_the_kernel_at_both_depths() {
+        use crate::kernels::{BlockDims, satd_with};
+
+        let backend = crate::simd_backend();
+        let plane = Plane::build(16, 8, 0, |_, row| row.fill(0));
+        let source = Pyramid::build(backend, Arc::new(plane), false, false);
+        let mut motion = search_of(vec![], source, 0, 0);
+        for (w, h) in [(4, 8), (8, 4), (8, 8), (16, 8)] {
+            let dims = BlockDims::new(w, h).unwrap();
+            let mut row = [0u8; 128];
+            row[..w].fill(1);
+            let high = row.map(|v| 512 + 4 * u16::from(v));
+            let low_satd = satd_with(backend, (&row, w), (&[0; 128], w), dims);
+            let high_satd = satd_with(backend, (&high, w), (&[512; 128], w), dims);
+            let bits = Bits::whole(w as u32);
+            for (step, satd) in [(1, low_satd), (4, high_satd)] {
+                motion.sad_lambda_q8 = step << 8;
+                assert_eq!(motion.bits_cost(bits), step * w as u64);
+                assert_eq!(motion.satd_bits_cost((w, h), bits), satd, "{w}x{h}");
+            }
         }
     }
 

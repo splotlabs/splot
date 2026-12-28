@@ -172,6 +172,7 @@ impl TrialCoder<'_, '_> {
         motion: &MotionSearch,
         variants: impl IntoIterator<Item = InterPrediction>,
     ) -> Result<Option<InterPrediction>> {
+        let dims = leaf.dimensions()?;
         let mut best: Option<(u64, InterPrediction)> = None;
         for prediction in variants {
             let Some(mut cost) = luma_prediction_satd(self.syntax, leaf, prediction)? else {
@@ -183,7 +184,7 @@ impl TrialCoder<'_, '_> {
                 self.syntax
                     .price_interp_filter(leaf, prediction, &mut sink)?;
             }
-            cost += motion.bits_cost(sink.bits);
+            cost += motion.satd_bits_cost(dims, sink.bits);
             if best.is_none_or(|(c, _)| cost < c) {
                 best = Some((cost, prediction));
             }

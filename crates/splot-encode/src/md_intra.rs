@@ -265,13 +265,13 @@ impl TrialCoder<'_, '_> {
         let (tile, lambda) = if chroma {
             let (sx, sy) = self.coder.subsampling;
             let (cw, ch) = ((w >> usize::from(sx)).max(4), (h >> usize::from(sy)).max(4));
-            let tile = if cw.min(ch) >= 8 { 8u64 } else { 4u64 };
+            let tile = crate::kernels::satd_tile(cw, ch);
             let lambda = self
                 .lambda
                 .for_chroma(self.preset.chroma_lambda_pct, sx, sy);
             (tile, lambda)
         } else {
-            (if w.min(h) >= 8 { 8u64 } else { 4u64 }, self.lambda)
+            (crate::kernels::satd_tile(w, h), self.lambda)
         };
         let sad_lambda_q8 = lambda.sse_per_bit_q16().isqrt();
         self.syntax.without_cdf_journal(|syntax| {

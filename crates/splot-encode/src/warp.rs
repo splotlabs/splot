@@ -69,6 +69,7 @@ pub(crate) fn search(
         syntax,
         motion,
         leaf,
+        dims: (width, height),
         found,
         scored: Vec::new(),
         bases: [None; WARP_CANDIDATES + 1],
@@ -140,6 +141,7 @@ struct Scorer<'a, 'b> {
     syntax: &'a mut IntraTileSyntax,
     motion: &'b MotionSearch,
     leaf: &'b LeafBlock,
+    dims: (usize, usize),
     found: MotionVector,
     scored: Vec<(u64, u64, WarpModes)>,
     /// The difference base of each `WARPMV` candidate, then the one every
@@ -202,7 +204,8 @@ impl Scorer<'_, '_> {
         }
         let mut sink = RateSink::adapting();
         self.syntax.price_warp(self.leaf, motion, &mut sink)?;
-        Ok((satd + self.motion.bits_cost(sink.bits), satd))
+        let rate = self.motion.satd_bits_cost(self.dims, sink.bits);
+        Ok((satd + rate, satd))
     }
 
     /// Moves the vector of the cheapest `WARP_NEWMV` candidate by one

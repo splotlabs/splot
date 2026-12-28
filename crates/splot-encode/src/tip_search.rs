@@ -52,7 +52,7 @@ impl TrialCoder<'_, '_> {
         let mut start = (u64::MAX, MotionVector::default());
         for (drl, &mv) in tip.near.iter().enumerate() {
             let near = InterPrediction::Single(modes(InterMode::Near, drl, mv));
-            if let Some(cost) = self.tip_cost(leaf, motion, near)?
+            if let Some(cost) = self.prediction_cost(leaf, motion, near)?
                 && cost < start.0
             {
                 start = (cost, mv);
@@ -81,7 +81,8 @@ impl TrialCoder<'_, '_> {
                         continue;
                     }
                     seen.push(coded.mv);
-                    let Some(cost) = self.tip_cost(leaf, motion, InterPrediction::Single(coded))?
+                    let Some(cost) =
+                        self.prediction_cost(leaf, motion, InterPrediction::Single(coded))?
                     else {
                         continue;
                     };
@@ -142,7 +143,7 @@ impl TrialCoder<'_, '_> {
         let initial_cost = match known_cost {
             Some(c) => c,
             None => self
-                .tip_cost(leaf, motion, InterPrediction::Single(coded))?
+                .prediction_cost(leaf, motion, InterPrediction::Single(coded))?
                 .unwrap_or(u64::MAX),
         };
         let mut best = (initial_cost, coded);
@@ -160,25 +161,13 @@ impl TrialCoder<'_, '_> {
                 continue;
             }
             let candidate = InterModes { mv, ..template };
-            if let Some(cost) = self.tip_cost(leaf, motion, InterPrediction::Single(candidate))?
+            if let Some(cost) =
+                self.prediction_cost(leaf, motion, InterPrediction::Single(candidate))?
                 && cost < best.0
             {
                 best = (cost, candidate);
             }
         }
         Ok(best.1)
-    }
-
-    /// The decoder luma prediction SATD plus mode rate of the TIP
-    /// `prediction`, in SAD units; `None` when the leaf cannot code it.
-    fn tip_cost(
-        &mut self,
-        leaf: &LeafBlock,
-        motion: &MotionSearch,
-        prediction: InterPrediction,
-    ) -> Result<Option<u64>> {
-        Ok(self
-            .luma_score(leaf, prediction)?
-            .map(|(satd, bits)| satd + motion.bits_cost(bits)))
     }
 }

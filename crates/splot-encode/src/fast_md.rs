@@ -978,7 +978,7 @@ fn choose_inter_leaf_inner(
 ) -> crate::tile_writer::Result<LeafChoice> {
     let screen_tools = inputs.preset.palette || inputs.preset.fsc || coder.intrabc.is_some();
     let (_, _, w, h) = rect;
-    let rate_scale: u64 = if w.min(h) >= 8 { 8 } else { 4 };
+    let rate_scale = crate::kernels::satd_tile(w, h);
     let area = (w * h) as u64;
     let size = (w.ilog2(), h.ilog2());
 

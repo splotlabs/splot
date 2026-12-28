@@ -437,7 +437,7 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
                             coded += syntax.samples.block_satd(&tx)?;
                         }
                         assert_eq!(satd, coded, "{warp:?}");
-                        assert_eq!(cost, coded + motion.bits_cost(sink.bits), "{warp:?}");
+                        assert_eq!(cost, coded + 8 * motion.bits_cost(sink.bits), "{warp:?}");
                     }
                     if let Some(&(cost, ..)) = warps.first() {
                         let mut under = |bar| {
