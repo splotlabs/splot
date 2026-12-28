@@ -319,6 +319,7 @@ pub(crate) fn nine_sads<S: Simd>(
 }
 
 /// The fewest offsets that [`byte_offsets`] takes for bytes `width` samples wide.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn least_offsets(width: usize) -> usize {
     if width == 4 { 13 } else { 9 }
