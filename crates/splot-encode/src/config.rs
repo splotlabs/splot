@@ -1161,17 +1161,16 @@ impl Config {
     /// The constant qindex of [`Self::first_pass_config`].
     pub const FIRST_PASS_QP: u16 = 128;
 
-    /// The first pass of a two-pass VBR encode of this configuration: the
-    /// frames at half size, at the constant qindex [`Self::FIRST_PASS_QP`],
-    /// in the mini-GOPs that VBR codes (the preset's
-    /// `bitrate_mini_gop_size`), so the first pass sees the second pass's
-    /// prediction structure; no film grain, no cropping window and no first
-    /// pass of its own.
+    /// Half-size analysis at [`Self::FIRST_PASS_QP`] with VBR's mini-GOP size,
+    /// no film grain, crop or first pass of its own. A smaller frame can have
+    /// more superblocks if their size changes. If the final layout exceeds
+    /// this pass's grid or tile count limits, analysis uses automatic tiling
+    /// with one group.
     ///
     /// # Errors
-    /// Returns the error of [`Self::validate`].
+    /// Returns the configuration and frame setup errors of [`Self::resolve`].
     pub fn first_pass_config(&self) -> Result<Self> {
-        let [params, _] = self.validated_presets(|_, _| {})?;
+        let mini_gop = self.resolve()?.normal.params.bitrate_mini_gop_size;
         let mut first = self.clone();
         first.resize_denominator = Some(16);
         first.resize_schedule.clear();
@@ -1191,10 +1190,26 @@ impl Config {
         first.atlas = false;
         first.bru = false;
         first.first_pass = Vec::new();
-        first.preset_overrides.push((
-            "mini_gop_size".to_owned(),
-            params.bitrate_mini_gop_size.to_string(),
-        ));
+        first
+            .preset_overrides
+            .push(("mini_gop_size".to_owned(), mini_gop.to_string()));
+        if first.tiles != TileLayout::Auto {
+            match first.resolve() {
+                Ok(_) => {}
+                Err(
+                    Error::InvalidTiles { .. }
+                    | Error::LevelExceeded {
+                        limit: "TileCols" | "NumTiles",
+                        ..
+                    },
+                ) => {
+                    first.tiles = TileLayout::Auto;
+                    first.tile_groups = NonZeroU32::MIN;
+                    first.resolve()?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         Ok(first)
     }
 
