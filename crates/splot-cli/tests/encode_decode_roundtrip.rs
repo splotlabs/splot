@@ -567,16 +567,18 @@ fn tile_group_clips_validate_and_decode() {
 }
 #[test]
 fn explicit_tile_clips_validate_and_decode() {
-    round_trip(
-        8,
-        YUV420,
+    for flags in [
         "--qp 90 --preset 10 --tile-widths 1 --tile-groups 2",
-    );
-    enc_exit2(
-        &y4m8(FRAMES),
-        &Tmp::out("ivf"),
-        &["--tiles 2x1 --tile-widths 1"],
-    );
+        "--bitrate 200 --preset 7 --two-pass --tile-widths 1,1 --tile-groups 2 --threads 4",
+    ] {
+        round_trip(8, YUV420, flags);
+    }
+    let invalid = [
+        "--tiles 2x1 --tile-widths 1",
+        "--bitrate 200 --preset 7 --tile-widths 3",
+        "--bitrate 200 --preset 7 --tile-widths 3 --two-pass",
+    ];
+    enc_exit2(&y4m8(FRAMES), &Tmp::out("ivf"), &invalid);
 }
 #[test]
 fn content_flags_write_a_content_interpretation_obu() {
