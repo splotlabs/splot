@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Snapshots of validate, inspect, encode, compose, mux and explain help (CONF-CLI-SNAPSHOT-COVERAGE).
+//! Snapshots of validate, inspect, encode, decode, compose, mux and explain help (CONF-CLI-SNAPSHOT-COVERAGE).
 
 #![expect(clippy::expect_used, reason = "fails the test")]
 
@@ -51,6 +51,24 @@ fn encode_short_help() {
     let crf = splot_encode::Config::DEFAULT_CRF;
     assert!(help.contains(&format!("[default: {crf}]")) && help.contains(&format!("--crf {crf} ")));
     insta::assert_snapshot!("encode_short_help", help);
+}
+
+#[test]
+fn decode_help() {
+    insta::assert_snapshot!("decode_help", help("decode"));
+}
+
+#[test]
+fn decode_short_help() {
+    insta::assert_snapshot!("decode_short_help", help_page("decode", "-h"));
+}
+
+#[test]
+fn long_help_fits_80_columns() {
+    for page in [help("encode"), help("decode")] {
+        let long: Vec<_> = page.lines().filter(|line| line.len() > 80).collect();
+        assert!(long.is_empty(), "{long:#?}");
+    }
 }
 
 #[test]

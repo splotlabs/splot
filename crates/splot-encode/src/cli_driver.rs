@@ -276,7 +276,7 @@ pub fn parse_preset_set(value: &str) -> Result<(String, String), String> {
         .ok_or_else(|| format!("`{value}` is not FIELD=VALUE"))?;
     if !PresetParams::FIELDS.contains(&field) {
         return Err(format!(
-            "no preset field `{field}`; `splot presets` lists the fields"
+            "no preset field `{field}`; `splot encode presets` lists the fields"
         ));
     }
     Ok((field.to_owned(), value.to_owned()))

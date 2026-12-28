@@ -238,6 +238,15 @@ fn decode_hash_and_null_reject_an_output_path() {
     }
     assert_eq!(out_p.read(), b"output sentinel");
 }
+#[test]
+fn decode_does_not_replace_its_input() {
+    let stream = std::fs::read(conformance_vector("syn-flat-intra-64x64-minimal.ivf")).unwrap();
+    let input = Tmp::input("ivf", &stream);
+    let out = splot(&["decode", input.s(), "-o", input.s()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("input and output are the same file"));
+    assert_eq!(input.read(), stream);
+}
 #[cfg(unix)]
 #[test]
 fn decode_writes_through_a_symlink_and_keeps_the_file_mode() {

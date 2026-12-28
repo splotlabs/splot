@@ -8,8 +8,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::Result;
-use clap::{Arg, ArgGroup, Args, ValueEnum, value_parser};
+use anyhow::{Context as _, Result, ensure};
+use clap::{ArgGroup, Args, Subcommand, ValueEnum, value_parser};
 use splot_encode::cli_driver::{
     self, CliEncodeRequest, EncodeEvent, parse_content_light, parse_crop, parse_level,
     parse_mastering_display, parse_preset_set, parse_sar, parse_sequence_change, parse_tiles,
@@ -22,6 +22,8 @@ use splot_encode::{
 };
 
 use crate::progress::{Meter, ProgressMode, Status};
+
+mod presets;
 
 /// Headings of `splot encode --help`.
 const FILES: &str = "Input and output";
@@ -52,35 +54,33 @@ Examples:
   splot encode in.y4m -o out.ivf --crf 28 --preset 3
   ffmpeg -i in.mov -f yuv4mpegpipe - | splot encode - -o out.ivf --bitrate 2000";
 
-/// Breaks the long help of `arg` at 80 columns, 10 of which clap indents. Clap itself breaks lines only with one more dependency.
-fn wrap_long_help(arg: Arg) -> Arg {
-    let Some(help) = arg.get_long_help().map(ToString::to_string) else {
-        return arg;
-    };
-    let (mut wrapped, mut column) = (String::new(), 0);
-    for word in help.split_inclusive(char::is_whitespace) {
-        if column > 0 && column + word.trim_end().len() > 70 {
-            wrapped.truncate(wrapped.trim_end().len());
-            wrapped.push('\n');
-            column = 0;
-        }
-        wrapped.push_str(word);
-        column = if word.ends_with('\n') {
-            0
-        } else {
-            column + word.len()
-        };
-    }
-    arg.long_help(wrapped)
+/// `splot encode`, or `splot encode presets`.
+#[derive(Args, Debug)]
+#[command(subcommand_negates_reqs = true, disable_help_subcommand = true)]
+#[command(
+    override_usage = "splot encode [OPTIONS] --output <FILE> <INPUT>\n       splot encode presets [PRESET]"
+)]
+pub(crate) struct EncodeCommand {
+    #[command(subcommand)]
+    list: Option<EncodeList>,
+    #[command(flatten)]
+    encode: Option<EncodeArgs>,
+}
+
+/// The lists that `splot encode` prints.
+#[derive(Subcommand, Debug)]
+enum EncodeList {
+    /// List the fields of a preset, for --preset-set.
+    Presets(presets::PresetsArgs),
 }
 
 /// Arguments for `splot encode`.
 #[derive(Args, Debug)]
-#[command(after_help = GUIDE, mut_args = wrap_long_help)]
+#[command(after_help = GUIDE)]
 #[command(group(ArgGroup::new("mode").args(["crf", "bitrate", "qp", "lossless"])))]
 #[command(group(ArgGroup::new("buffered").multiple(true).args(["rc", "max_bitrate"])))]
 #[command(group(ArgGroup::new("film_grain_mode").multiple(true).args(["film_grain", "denoise_noise_level"])))]
-pub(crate) struct EncodeArgs {
+struct EncodeArgs {
     /// Y4M video to encode, or - for standard input.
     input: PathBuf,
     /// Output file, or - for standard output.
@@ -172,7 +172,7 @@ pub(crate) struct EncodeArgs {
     fast_decode: bool,
     /// Change one field of the preset; repeat for more fields.
     ///
-    /// splot presets lists each field with its value and its meaning. The value applies to screen content too.
+    /// splot encode presets lists each field with its value and its meaning. The value applies to screen content too.
     #[arg(long, value_name = "FIELD=VALUE", value_parser = parse_preset_set, help_heading = SPEED, hide_short_help = true)]
     preset_set: Vec<(String, String)>,
 
@@ -504,7 +504,12 @@ fn event_observer(meter: &Meter, args: &EncodeArgs) -> impl FnMut(EncodeEvent<'_
     }
 }
 
-pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
+pub(crate) fn run(command: &EncodeCommand) -> Result<ExitCode> {
+    if let Some(EncodeList::Presets(args)) = &command.list {
+        ensure!(command.encode.is_none(), "presets takes no encode options");
+        return presets::run(args);
+    }
+    let args = command.encode.as_ref().context("no input file")?;
     let req = build_req!(args;
         copy: [
             qp, lossless, crf, max_bitrate, bitrate, buffer, initial_buffer, two_pass, preset,

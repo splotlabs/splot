@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `splot presets` — list the fields of an encoder preset for `splot encode --preset-set`.
+//! `splot encode presets` — list the fields of an encoder preset for `splot encode --preset-set`.
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
@@ -14,9 +14,9 @@ use splot_encode::preset::{
 };
 use splot_encode::{Preset, PresetParams};
 
-/// Arguments for `splot presets`.
+/// Arguments for `splot encode presets`.
 #[derive(Args, Debug)]
-pub(crate) struct PresetsArgs {
+pub(super) struct PresetsArgs {
     /// Preset to show, 0 to 10.
     #[arg(default_value_t = Preset::default().get(), value_parser = value_parser!(u8).range(0..=i64::from(Preset::MAX)))]
     preset: u8,
@@ -34,7 +34,7 @@ fn text(value: PresetFieldValue) -> String {
     }
 }
 
-pub(crate) fn run(args: &PresetsArgs) -> Result<ExitCode> {
+pub(super) fn run(args: &PresetsArgs) -> Result<ExitCode> {
     let params = Preset::new(args.preset)?.params();
     let mut out = String::new();
     writeln!(

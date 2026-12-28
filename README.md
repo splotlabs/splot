@@ -79,7 +79,7 @@ The first six rows are modes. Choose one: two modes together are an error.
 | HDR10 static metadata   | `--mastering-display "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,1)" --content-light 1000,400` (chromaticity in 0.00002, luminance in 0.0001 cd/m²) |
 | More cores in parallel  | `--tiles 2x2 --threads 8`; presets 8 to 10 choose the tiles themselves, `--tiles 1x1` codes one |
 | Per-frame quality data  | `--stats` (CSV with bits, PSNR and XPSNR) |
-| Full control            | `--preset-set FIELD=VALUE`; `splot presets 5` lists each field and its value |
+| Full control            | `--preset-set FIELD=VALUE`; `splot encode presets 5` lists each field and its value |
 
 `splot encode -h` shows the options for daily use, and `--help` shows them all.
 
@@ -108,7 +108,8 @@ splot decode movie.ivf -o clean.y4m --skip-film-grain      # no film grain
 ```
 
 The decoder reads IVF files and raw Annex B streams. A raw stream has no frame
-rate, so give one for Y4M output: `--frame-rate 30:1`.
+rate, so give one for Y4M output: `--frame-rate 30:1`. `splot decode -h` shows the
+options for daily use, and `--help` shows them all, also those for layers.
 
 `--verify` stops with an error at the first frame that differs from the decoded frame
 hash in its metadata, such as one from `splot encode --frame-hash frame`. If all match,

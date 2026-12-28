@@ -525,7 +525,10 @@ fn encode_rejects_conflicting_rate_control_flags() {
             "--cbr-padding needs --rc cbr",
         ),
         ("--bru", "--low-delay"),
-        ("--preset-set foo=1", "`splot presets` lists the fields"),
+        (
+            "--preset-set foo=1",
+            "`splot encode presets` lists the fields",
+        ),
         ("--stats", "cannot both write to standard output"),
         ("--bitrate 100 --rc cbr --two-pass", "--two-pass needs VBR"),
         ("--buffer 500", "--rc <MODE>"),
@@ -556,10 +559,25 @@ fn encode_rejects_conflicting_rate_control_flags() {
 }
 
 #[test]
-fn presets_lists_values_that_preset_set_accepts() {
+fn encode_presets_does_not_hide_the_errors_of_encode() {
+    for (args, expected) in [
+        (&["in.y4m", "out.ivf"][..], "unexpected argument 'out.ivf'"),
+        (&["in.y4m"], "--output <FILE>"),
+        (&["in.y4m", "-o", "x", "presets"], "takes no encode options"),
+        (&["in.y4m", "presets"], "output"),
+    ] {
+        let out = splot(&[&["encode"], args].concat());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {error}");
+        assert!(error.contains(expected), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn encode_presets_lists_values_that_preset_set_accepts() {
     use splot_encode::preset::{CoeffLevel, PRESETS, PresetContext, PresetParams, ResolutionClass};
     for (index, preset) in PRESETS.iter().enumerate() {
-        let out = splot(&["presets", &index.to_string()]);
+        let out = splot(&["encode", "presets", &index.to_string()]);
         let text = String::from_utf8_lossy(&out.stdout);
         let mut listed = *preset;
         let (mut names, mut marked) = (Vec::new(), Vec::new());
