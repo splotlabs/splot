@@ -782,7 +782,7 @@ mod tests {
     #[test]
     fn packet_bytes_include_hidden_frames_and_display_only_payload() {
         let fixture = include_bytes!(
-            "../../tests/conformance/vectors/valid/syn-3frame-restricted-switch-bawp-gate-176x144.ivf"
+            "../../tests/conformance/vectors/valid/syn-tip-seg-skip-globalmv-64x64.ivf"
         );
         let mut ivf = fixture.to_vec();
         let fps = (30000u32, 1001u32);
@@ -791,19 +791,19 @@ mod tests {
         ivf[16..20].copy_from_slice(&fps.0.to_le_bytes());
         ivf[20..24].copy_from_slice(&fps.1.to_le_bytes());
         let bytes = ivf_bytes(&ivf[..], fps, 3, true).unwrap();
-        assert_eq!(bytes, 1971 + 1360 + 5);
+        assert_eq!(bytes, 518 + 472 + 5);
         assert_eq!(bytes as usize, ivf.len() - 36 - 3 * 12);
-        assert!((bitrate(bytes, fps, 3) - 266_880.0 / 1001.0).abs() < 1e-12);
+        assert!((bitrate(bytes, fps, 3) - 79_600.0 / 1001.0).abs() < 1e-12);
         for n in 0..ivf.len() {
             assert!(ivf_bytes(&ivf[..n], fps, 3, true).is_err(), "{n}");
         }
         for (at, value) in [
             (0, 0),
-            (4, 1),
-            (6, 31),
+            (4, 36 << 16 | 1),
+            (4, 31 << 16),
             (8, 0),
-            (12, 0),
-            (14, 0),
+            (12, 64 << 16),
+            (12, 64),
             (16, 0),
             (20, 0),
             (24, 4),
