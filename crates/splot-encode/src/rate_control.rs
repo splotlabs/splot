@@ -936,6 +936,24 @@ impl Cbr {
         })
     }
 
+    /// Coarse inter pictures with almost no residual can make a finer
+    /// reference hierarchy look cheap. At a new key, use the next lower
+    /// layer's calibration only when both it and the prior disagree.
+    fn refresh_inter_models(&mut self, bit_depth: BitDepth) {
+        let models = &mut self.vbr.model_q8[0];
+        for i in 2..CLASSES {
+            let (Some(lower), Some(detail)) = (models[i - 1][0], models[i][0]) else {
+                continue;
+            };
+            let prior = INITIAL_MODEL_Q8[i] << (bit_depth.bits() - 8);
+            let estimate = u128::from(lower) * u128::from(INITIAL_MODEL_Q8[i])
+                / u128::from(INITIAL_MODEL_Q8[i - 1]);
+            if detail < prior / 2 && u128::from(detail) * 4 < estimate {
+                models[i][0] = Some(estimate as u64);
+            }
+        }
+    }
+
     /// Reprice the remaining pictures after each wave. Count pictures in
     /// flight at their predicted size, then use actual bits as they arrive.
     /// A frame period on each side damps tiny remainders. Apply ten of the
@@ -960,15 +978,18 @@ impl RateController for Cbr {
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         self.key_reserve = 0;
         if let [key, anchor, ..] = window
-            && key.frame_index == 0
             && key.frame_type == FrameType::Key
             && !key.is_screen
-            && anchor.display_index > 1
-            && !is_flat(anchor)
         {
-            let hidden = window[1..].iter().take_while(|f| f.display_index > 1);
-            let reserve = (hidden.count() as u64).saturating_mul(256);
-            self.key_reserve = self.vbr.frame_bits.max(reserve);
+            if key.frame_index == 0 {
+                if anchor.display_index > 1 && !is_flat(anchor) {
+                    let hidden = window[1..].iter().take_while(|f| f.display_index > 1);
+                    let reserve = (hidden.count() as u64).saturating_mul(256);
+                    self.key_reserve = self.vbr.frame_bits.max(reserve);
+                }
+            } else if self.vbr.excess < 0 && window.iter().any(|f| f.layer > 0 && !is_flat(f)) {
+                self.refresh_inter_models(key.bit_depth);
+            }
         }
         self.vbr.plan_window(window);
         self.tail.clear();

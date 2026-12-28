@@ -353,6 +353,42 @@ fn short_cbr_credit_yields_to_a_burst_of_motion() {
 }
 
 #[test]
+fn cbr_stays_on_budget_when_a_key_follows_a_burst_of_motion() {
+    let mut config = Config::new(192, 128);
+    config.threads = splot_parallel::ThreadCount::from(1usize);
+    config.preset = Preset::new(6).unwrap();
+    config.keyint = core::num::NonZeroU32::new(32).unwrap();
+    config.frame_count_hint = Some(49);
+    config.rate_control = RateControlMode::Cbr {
+        bitrate_kbps: 260,
+        buffer_ms: 2000,
+        initial_ms: 1000,
+    };
+    let frames = (0..49u64).map(|i| {
+        let shift = i.saturating_sub(15) * 3;
+        let mut y = Vec::with_capacity(192 * 128);
+        for v in 0..128 {
+            for u in shift..shift + 192 {
+                let tile = (u / 12 * 5 + v / 9 * 3) % 7 * 17;
+                let mut noise = (u * 73_471 + v * 14_599) ^ (u / 3 * v * 3121);
+                if i >= 16 {
+                    noise ^= i * ((u + 1) * 143 + v * 1177);
+                }
+                y.push((30 + tile + ((noise >> 6) & 63)) as u16);
+            }
+        }
+        let uv = vec![128; 96 * 64];
+        SourceFrame::new(&config, i, [y, uv.clone(), uv]).unwrap()
+    });
+    let units = crate::test_support::encode_units(&config, frames);
+    assert_eq!(units.len(), 49);
+    assert!(underflows(&units, 260, (2000, 1000)).is_empty());
+    let bits = units.iter().map(|u| u.len() as u64 * 8).sum::<u64>();
+    let target = 260_000 * 49 / 30;
+    assert!(bits.abs_diff(target) * 10 < target, "{bits} bits");
+}
+
+#[test]
 fn the_first_inter_projection_leaves_the_initial_buffer_deficit_alone() {
     let mut cbr = Cbr::new(60, (1000, 250), (30, 1)).unwrap();
     let key = plan(0, FrameType::Key, 0);

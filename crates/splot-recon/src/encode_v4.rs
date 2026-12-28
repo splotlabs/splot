@@ -255,11 +255,11 @@ mod tests {
             let rs = cols * 8 + 7;
             let src: Vec<u8> = samples(&mut seed, rows * 8 * ss, false);
             let refs: Vec<u8> = samples(&mut seed, rows * 8 * rs, true);
-            let sad = |a: usize, b: usize| {
-                (0..64)
+            let sad = |a: usize, b: usize, w: usize| {
+                (0..8 * w)
                     .map(|i| {
                         u32::from(
-                            src[a + i / 8 * ss + i % 8].abs_diff(refs[b + i / 8 * rs + i % 8]),
+                            src[a + i / w * ss + i % w].abs_diff(refs[b + i / w * rs + i % w]),
                         )
                     })
                     .sum::<u32>()
@@ -270,22 +270,26 @@ mod tests {
             if ran {
                 for (i, costs) in out.into_iter().enumerate() {
                     let at = |stride| 8 * ((i / cols) * stride + i % cols);
-                    assert_eq!(costs, core::array::from_fn(|k| sad(at(ss), at(rs) + k)));
+                    assert_eq!(costs, core::array::from_fn(|k| sad(at(ss), at(rs) + k, 8)));
                 }
             }
             #[cfg(target_arch = "x86_64")]
             if let Some(v4) = be.and_then(splot_core::simd::SimdBackend::avx512_v4) {
-                let n = 8 * cols - 7 - usize::from(rows > 1);
-                let end = 7 * rs + n + 7;
-                let mut costs = vec![u32::MAX; n];
-                let run = |len, dst: &mut [u32]| {
-                    motion::sad8x8_row_v4(v4, (&src[..7 * ss + 8], ss), (&refs[..len], rs), dst)
-                };
-                assert!(!run(end - 1, &mut costs));
-                assert!(!run(end, &mut costs[..8]));
-                assert!(costs.iter().all(|&x| x == u32::MAX));
-                assert!(run(end, &mut costs));
-                assert!(costs.into_iter().eq((0..n).map(|x| sad(0, x))));
+                let tail = 8 * cols - usize::from(rows > 1);
+                let end = 7 * rs + tail;
+                for w in [4, 8] {
+                    let n = tail + 1 - w;
+                    let mut costs = vec![u32::MAX; n];
+                    let src = (&src[..7 * ss + w], ss);
+                    let run = |len, dst: &mut [u32]| {
+                        motion::sad_offsets_v4(v4, src, (&refs[..len], rs), (w, 8), dst)
+                    };
+                    assert!(!run(end - 1, &mut costs));
+                    assert!(!run(end, &mut costs[..16 - w]));
+                    assert!(costs.iter().all(|&x| x == u32::MAX));
+                    assert!(run(end, &mut costs));
+                    assert!(costs.into_iter().eq((0..n).map(|x| sad(0, x, w))));
+                }
             }
         }
     }
