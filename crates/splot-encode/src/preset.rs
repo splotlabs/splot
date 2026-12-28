@@ -253,10 +253,10 @@ pub struct PresetParams {
     /// Adaptive mini-GOP sizing, and a temporal model that searches every reference
     /// of the decoded picture buffer. A mini-GOP of more than 2 frames can grow to 32, so the encoder
     /// queues 48 frames, or 64 when `reference_layers` overlaps two mini-GOPs. VBR and
-    /// CBR stop at 16, with half of these queues. It takes 16 or 8 frames when inter
-    /// prediction fails in a quarter of a longer base frame, and 16 when it fails across
-    /// 8 frames too. Screen content allows 15 % and then takes 4 frames: pages that
-    /// scroll gain from it.
+    /// CBR stop at 16, with half of these queues. It gets shorter, down to 16 frames, while
+    /// inter prediction fails in a quarter of its base frame. VBR and CBR go down to 8
+    /// frames and allow a third. Screen content goes down to 4 frames and allows 15 %:
+    /// pages that scroll gain from it.
     pub tpl_pyramid: bool,
     /// XPSNR adaptive quantization in percent: each superblock moves its lambda and
     /// qindex, and each leaf its lambda, by this share of the XPSNR weight of its

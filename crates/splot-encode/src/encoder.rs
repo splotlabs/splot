@@ -1147,24 +1147,28 @@ impl Encoder {
         Ok(())
     }
 
-    /// The longest mini-GOP of `max_len` frames, or of a half, or of a quarter of
-    /// them, whose base frame predicts well from the last one: intra prediction wins
-    /// in few of its blocks. When none does, short mini-GOPs only add base frames that
-    /// code like intra frames, so camera content then takes 16 frames.
+    /// `max_len` frames, or fewer when the base frame of such a mini-GOP is too
+    /// far from the last one: the next smaller power of two while inter prediction
+    /// loses against intra in too many of its blocks. Camera content that predicts
+    /// badly across 16 frames mostly does so across 8 too, so constant quality does
+    /// not pay for the additional base frames.
     fn choose_mini_gop_len(&mut self, planner: &GopPlanner, max_len: usize) -> usize {
         let anchor = planner.next_display().saturating_sub(1);
-        let (unpredicted, max_intra_percent) = if self.lookahead.is_screen {
+        let (shortest, max_intra_percent) = if self.lookahead.is_screen {
             (4, 15)
+        } else if self.config.rate_control.has_target_bitrate() {
+            (8, 35)
         } else {
             (16, 25)
         };
-        let shorter = |&len: &usize| (len > 8).then(|| len.div_ceil(2).next_power_of_two());
-        core::iter::successors(Some(max_len), shorter)
-            .find(|&len| {
-                let percent = self.lookahead.intra_percent(anchor + len as u64, anchor);
-                percent.is_none_or(|percent| percent < max_intra_percent)
-            })
-            .unwrap_or(unpredicted.min(max_len))
+        let mut len = max_len;
+        while len > shortest
+            && let Some(percent) = self.lookahead.intra_percent(anchor + len as u64, anchor)
+            && percent >= max_intra_percent
+        {
+            len = len.div_ceil(2).next_power_of_two();
+        }
+        len
     }
 
     /// Emits a show-existing frame step and finishes its temporal unit packet.
