@@ -358,9 +358,15 @@ impl Window {
     }
 
     #[inline(always)]
-    pub(super) fn origin(
+    pub(super) fn origin(&self, geometry: Geometry, bounds: [i32; 4]) -> Option<usize> {
+        self.origin_with(geometry, reach(usize::from(self.w)), bounds)
+    }
+
+    #[inline(always)]
+    pub(super) fn origin_with(
         &self,
         [stride, width, rows, len]: Geometry,
+        end_width: usize,
         [first_x, first_y, last_x, last_y]: [i32; 4],
     ) -> Option<usize> {
         let inside = self.column >= first_x.max(0)
@@ -371,8 +377,7 @@ impl Window {
             return None;
         }
         let origin = self.row as usize * stride + self.column as usize;
-        let end =
-            origin + usize::from(self.rows).checked_sub(1)? * stride + reach(usize::from(self.w));
+        let end = origin + usize::from(self.rows).checked_sub(1)? * stride + end_width;
         (end <= len).then_some(origin)
     }
 

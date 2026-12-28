@@ -200,6 +200,21 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
                 );
             }
         }
+        for stride in [65, 96] {
+            for (xy, rows) in [([512, 0], 3), ([0, 512], 4)] {
+                let samples = &s8[..(rows - 1) * stride + 65];
+                let view = PlaneSlice::from_strided(samples, stride, 65, rows).unwrap();
+                let mut prm =
+                    full_pel_params(InterpolationFilter::Bilinear, 64, 3, 0, 0, 65, rows as i32);
+                [prm.start_x, prm.start_y] = xy;
+                let mut out = [0u8; 64 * 3];
+                strided_into(be, &view, &prm, &mut out, 64).unwrap();
+                assert_eq!(
+                    out.map(u16::from).as_slice(),
+                    reference_subpel(&w8, stride, rows, &prm)
+                );
+            }
+        }
         for (w, xy) in [
             (65, [512, 0]),
             (65, [0, 512]),
