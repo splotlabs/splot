@@ -873,7 +873,7 @@ impl Encoder {
     }
 
     /// Stops the encoder after `error`; a cancelled encoder reports the cancel.
-    fn fail(&mut self, error: Error) -> Error {
+    pub(crate) fn fail(&mut self, error: Error) -> Error {
         self.state = State::Failed;
         self.cancel.check().err().unwrap_or(error)
     }

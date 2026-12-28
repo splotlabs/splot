@@ -270,9 +270,9 @@ impl TypeMemo {
     /// Gives what this memo adds from `place` on to the shape tasks too.
     pub(crate) fn share(&mut self, types: &Arc<SharedTypes>, place: u128) {
         match &mut self.shared {
-            Some(shared) => shared.place = place,
-            None => {
-                self.shared = Some(Shared {
+            Some(shared) if Arc::ptr_eq(&shared.types, types) => shared.place = place,
+            shared => {
+                *shared = Some(Shared {
                     types: Arc::clone(types),
                     place,
                     from: 0,
