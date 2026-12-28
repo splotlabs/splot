@@ -353,7 +353,7 @@ async fn search_again<'a, S: SharesShapes<'a>>(
     let cost = cost.map(|cost| trial.slack(cost));
     let parts = trial.parts();
     let end = match &found {
-        Some(_) => Some(parts.syntax.snapshot_to_lend(start, fork.node)?),
+        Some(_) => Some(parts.syntax.snapshot_since(start, fork.node)?),
         None => None,
     };
     let mut own = parts.search.take();
