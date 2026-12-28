@@ -32,80 +32,24 @@ fn noisy_frame(config: &Config, index: u32) -> SourceFrame {
 /// source it was coded from and its mini-GOP layer, by display index.
 type Coded = Arc<Mutex<BTreeMap<u64, (Vec<u8>, [bool; 5], [Vec<u16>; 3], u8)>>>;
 
-struct SourceRecording {
-    coder: IntraFrameCoder,
-    bit_depth: BitDepth,
-    frames: Coded,
-}
-
-impl FrameCoder for SourceRecording {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let coded = self.coder.encode_wave(wave)?;
-        for ((source, plan, _), frame) in wave.iter().zip(&coded) {
-            let core = frame
-                .reference
+fn source_recording(bit_depth: BitDepth, frames: &Coded) -> Tap {
+    let frames = Arc::clone(frames);
+    Box::new(move |_, source, plan, _, frame| {
+        let core = frame.header();
+        let tools = [
+            core.deblocking_filter_params
+                .is_some_and(|df| df.apply_deblocking_filter.contains(&true)),
+            core.cdef_params.is_some_and(|cdef| cdef.cdef_frame_enable),
+            core.lr_params.as_ref().is_some_and(|lr| lr.uses_lr),
+            core.ccso_params
                 .as_ref()
-                .map(|reference| &reference.0)
-                .or(frame.tip_output.as_ref())
-                .unwrap();
-            let tools = [
-                core.deblocking_filter_params
-                    .is_some_and(|df| df.apply_deblocking_filter.contains(&true)),
-                core.cdef_params.is_some_and(|cdef| cdef.cdef_frame_enable),
-                core.lr_params.as_ref().is_some_and(|lr| lr.uses_lr),
-                core.ccso_params
-                    .as_ref()
-                    .is_some_and(|ccso| ccso.ccso_frame_flag == Some(true)),
-                core.gdf_params.is_some_and(|gdf| gdf.gdf_frame_enable),
-            ];
-            let entry = (
-                recon_bytes(frame, self.bit_depth),
-                tools,
-                source.samples(),
-                plan.layer,
-            );
-            self.frames
-                .lock()
-                .unwrap()
-                .insert(plan.display_index, entry);
-        }
-        Ok(coded)
-    }
-
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-
-    fn start_wave(&mut self, first: &crate::gop::GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: crate::gop::ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-
-    fn set_steady_frames(&mut self, frames: Vec<u64>) {
-        self.coder.set_steady_frames(frames);
-    }
-
-    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
-        self.coder.set_block_importance(importance);
-    }
-
-    fn pool(&self) -> Option<splot_parallel::WorkerPool> {
-        self.coder.pool()
-    }
-
-    fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
-        self.coder.set_open_loop_motion(motion);
-    }
+                .is_some_and(|ccso| ccso.ccso_frame_flag == Some(true)),
+            core.gdf_params.is_some_and(|gdf| gdf.gdf_frame_enable),
+        ];
+        let recon = recon_bytes(frame, bit_depth);
+        let entry = (recon, tools, source.samples(), plan.layer);
+        frames.lock().unwrap().insert(plan.display_index, entry);
+    })
 }
 
 /// A filtered stream: its units, their statistics, the encoder recon in display order, the
@@ -147,12 +91,8 @@ fn tf_stream_of(
             .map(|&(field, value)| (field.into(), value.into())),
     );
     let coded = Arc::default();
-    let coder = SourceRecording {
-        coder: IntraFrameCoder::new(&config).unwrap(),
-        bit_depth: config.bit_depth,
-        frames: Arc::clone(&coded),
-    };
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
+    let tap = source_recording(config.bit_depth, &coded);
+    let mut encoder = Encoder::new(config.clone()).unwrap().with_tap(tap);
     let (mut units, mut stats) = (Vec::new(), Vec::new());
     let mut push = |packet: crate::Packet| {
         units.push(packet.data);

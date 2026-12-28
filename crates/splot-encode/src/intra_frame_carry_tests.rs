@@ -55,9 +55,7 @@ pub(super) fn planned_stream_frames(
                 .unwrap();
             match step {
                 GopStep::Code(plan) => {
-                    let mut coded = coder
-                        .code_frame(&coder.state, &source, &plan, qp, &[])
-                        .unwrap();
+                    let mut coded = coder.code_frame(&source, &plan, qp, &[]).unwrap();
                     cores.push(
                         coded
                             .tip_output

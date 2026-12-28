@@ -19,7 +19,7 @@ use crate::tile_writer::{PartitionTree, TileWriterError};
 use crate::warp::WarpGate;
 
 /// The references of a frame: the committed frames, and with [`Self::after`]
-/// the frames of its wave that it references.
+/// those on the line that it references.
 pub(crate) struct CodedState {
     pub(crate) references: EncoderReferences,
     /// The intra superblocks of the frame in each reference slot.
@@ -46,6 +46,11 @@ pub(crate) struct SlotFrame {
 }
 
 impl SlotFrame {
+    #[cfg(test)]
+    pub(crate) fn header(&self) -> &FrameHeaderCore {
+        &self.settled.3
+    }
+
     /// The same frame; the two share all samples.
     pub(crate) fn share(&self) -> Self {
         Self {

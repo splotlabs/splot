@@ -62,7 +62,7 @@ fn source_stream(
             Vec::new()
         };
         let mut coded = coder
-            .code_frame(&coder.state, &source(&config, index), &plan, qp, &offsets)
+            .code_frame(&source(&config, index), &plan, qp, &offsets)
             .unwrap();
         coder.commit(&mut coded).unwrap();
         recon.extend(recon_bytes(&coded, config.bit_depth));

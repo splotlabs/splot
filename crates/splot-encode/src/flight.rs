@@ -1,36 +1,46 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Frames that code while the encoder reads and plans the next ones.
+//! The line of the frames that the encoder planned and did not output.
 //!
-//! With [`independent`] frames no result of a frame changes a plan. So the
-//! encoder puts each mini-GOP on a [`Line`] when it is planned, and the free
-//! threads of the pool code its frames, each one as soon as the frames that it
-//! references are coded. The [`WarpGate`] of a frame can depend on more frames:
-//! a thread that finds no other work codes it with the gate after the known ones,
-//! and again when this gate decides otherwise. Without a pool the
-//! encoder codes the frames itself. It waits for a frame only when its packet is
-//! due, which is when [`Encoder::packet_delay`] ends.
+//! The free threads of the pool code the frames of a [`Line`], each one as soon as the
+//! frames that it references are coded. The [`WarpGate`] of a frame can depend on more
+//! frames: a thread that finds no other work codes it with the gate after the known ones,
+//! and again when this gate decides otherwise. Without a pool the encoder codes the frames
+//! itself.
+//!
+//! With [`independent`] frames no result of a frame changes a plan. So the encoder puts
+//! each mini-GOP on the line when it is planned, reads and plans the next ones, and waits
+//! for a frame only when its packet is due, which is when [`Encoder::packet_delay`] ends.
+//! The plan of other frames needs the results of the waves before theirs, see
+//! [`gop::next_wave`]: the encoder plans such a wave when these are committed.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use splot_core::headers::frame::FrameSize;
+use splot_core::types::EmbeddedLayerId;
 use splot_parallel::{AbortOnUnwind, Background, WorkerPool};
 
-use super::{CodedFrame, Encoder, FrameCoder, MiniGop, frame_stats};
+use super::{
+    CodedFrame, Encoder, MiniGop, State, coarser, frame_stats, frames_later_in_unit, plan_info,
+    prepend_bytes,
+};
 use crate::cancel::CancelToken;
 use crate::coded_state::{PastFrames, SlotFrame};
 use crate::config::{Config, RateControlMode};
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
 use crate::gop::{self, GopFrame, GopStep, ShowExistingFlags};
+use crate::grain::GrainInput;
 use crate::intra_frame::IntraFrameCoder;
 use crate::preset::PresetParams;
 use crate::progress::Progress;
 use crate::rate_control::FrameType;
 use crate::resize::WaveResized;
 use crate::stats::FrameStats;
+use crate::trace::{Capture, CommittedFrame, FrameAttempt, FrameOutcome, FrameTrace};
 use crate::warp::{WARP_LAYERS, WarpGate, WarpUse};
 
 /// Whether a frame of `config` needs only its plan, its source, its references
@@ -89,11 +99,39 @@ const fn missing() -> Error {
     }
 }
 
+/// A coded frame and its statistics.
+type Coded = Box<(CodedFrame, FrameStats)>;
+
 struct PlannedFrame {
     plan: GopFrame,
     qp: u16,
     source: Arc<SourceFrame>,
     filtered: Option<SourceFrame>,
+}
+
+impl PlannedFrame {
+    /// The samples to code.
+    fn input(&self) -> &SourceFrame {
+        self.filtered.as_ref().unwrap_or(&self.source)
+    }
+
+    /// Codes the frame at `qp` with `coder`.
+    fn code(&self, coder: &IntraFrameCoder, qp: u16) -> Result<Coded> {
+        let coded = coder.code_planned(self.input(), &self.plan, qp)?;
+        let backend = Some(coder.state.references.backend);
+        let stats = frame_stats(backend, &self.source, &self.plan, qp, &coded)?;
+        Ok(Box::new((coded, stats)))
+    }
+}
+
+/// A step on the line.
+struct LineStep {
+    step: GopStep,
+    /// The hidden and the shown frames after the step in its unit; `None` for a step that the
+    /// encoder planned ahead, whose size has no limit and which no decision trace reads.
+    later: Option<(u64, u64)>,
+    /// The bridge frames in front of the frame.
+    bridges: Vec<u8>,
 }
 
 /// A planned mini-GOP, and a coder in the state before it, which lacks the
@@ -104,19 +142,24 @@ struct Flown {
 }
 
 /// A frame of a [`Flown`] mini-GOP: its index there.
+#[derive(Clone)]
 struct Planned {
     mini_gop: Arc<Flown>,
     index: usize,
 }
 
 impl Planned {
+    fn get(&self) -> &PlannedFrame {
+        &self.mini_gop.frames[self.index]
+    }
+
     fn plan(&self) -> &GopFrame {
-        &self.mini_gop.frames[self.index].plan
+        &self.get().plan
     }
 
     /// Codes the frame as `start` says.
-    fn code(&self, start: &Start) -> Result<(CodedFrame, FrameStats)> {
-        let frame = &self.mini_gop.frames[self.index];
+    fn code(&self, start: &Start) -> Result<Coded> {
+        let frame = self.get();
         let mut coder = self.mini_gop.coder.fork()?;
         if !start.before.is_empty() {
             coder.state = coder.state.after(start.before.iter().map(Arc::as_ref))?;
@@ -124,21 +167,11 @@ impl Planned {
         coder.state.warp_gate = start.gate.clone();
         coder.cancel = start.run.cancel.clone();
         coder.progress = start.run.progress.clone();
-        let source = frame.filtered.as_ref().unwrap_or(&frame.source);
-        let mut coded = coder.code_planned(&coder.state, source, &frame.plan, frame.qp)?;
-        let stats = frame_stats(
-            Some(coder.state.references.backend),
-            &frame.source,
-            &frame.plan,
-            frame.qp,
-            &coded,
-        )?;
-        if coded.reference.is_some() {
-            coded.settled = Some(Arc::new(coder.state.settle(&mut coded)?));
+        let mut coded = frame.code(&coder, frame.qp)?;
+        if coded.0.reference.is_some() {
+            coded.0.settled = Some(Arc::new(coder.state.settle(&mut coded.0)?));
         }
-        let (columns, rows, _) = coder.superblock_grid(&frame.plan, source);
-        coder.progress.end_frame(columns * rows);
-        Ok((coded, stats))
+        Ok(coded)
     }
 }
 
@@ -163,10 +196,11 @@ struct Run {
 struct Outcome {
     inputs: Inputs,
     id: u64,
-    /// What the frames that reference this one read of it.
+    /// What the frames that reference this one read of it; `None` for a failed frame and for one
+    /// that refreshes no slot by itself.
     settled: Option<Arc<SlotFrame>>,
     /// `None` when the encoder took it.
-    coded: Option<Result<Box<(CodedFrame, FrameStats)>>>,
+    coded: Option<Result<Coded>>,
 }
 
 /// A frame on the line.
@@ -271,6 +305,10 @@ impl Line {
                 && before.first() != Some(&key)
             {
                 before.insert(0, key);
+            }
+            #[cfg(test)]
+            if mini_gop.coder.fake.is_some() {
+                before.clear();
             }
             for at in &mut before {
                 *at += self.committed;
@@ -383,10 +421,7 @@ impl Line {
         let coder = &entry.frame.mini_gop.coder;
         let start = Start {
             position: self.first + next,
-            frame: Planned {
-                mini_gop: Arc::clone(&entry.frame.mini_gop),
-                index: entry.frame.index,
-            },
+            frame: entry.frame.clone(), // splot-copy-ok: a handle
             run: Run {
                 inputs: entry.inputs.clone()?,
                 cancel: coder.cancel.child(),
@@ -401,7 +436,7 @@ impl Line {
 
     /// Adds the result of `start`, unless the frame cannot use it. Only the first
     /// result of a frame counts as progress.
-    fn finish(&mut self, start: Start, coded: Result<(CodedFrame, FrameStats)>) {
+    fn finish(&mut self, start: Start, coded: Result<Coded>) {
         let Run {
             inputs, progress, ..
         } = start.run;
@@ -424,7 +459,7 @@ impl Line {
             inputs,
             id: self.outcomes,
             settled: settled.and_then(|coded| coded.0.settled.clone()),
-            coded: Some(coded.map(Box::new)),
+            coded: Some(coded),
         });
         self.outcomes += 1;
         self.settle();
@@ -432,7 +467,7 @@ impl Line {
 
     /// Takes the first frame that is not committed; `None` until it is final. A
     /// failed one ends the line.
-    fn commit(&mut self) -> Result<Option<Box<(CodedFrame, FrameStats)>>> {
+    fn commit(&mut self) -> Result<Option<(Planned, Coded)>> {
         let next = self.entries.get_mut(self.committed - self.first);
         let entry = next.ok_or_else(missing)?;
         if !entry.is_final {
@@ -441,11 +476,12 @@ impl Line {
         let outcome = entry.outcomes.first_mut();
         let coded = outcome.and_then(|outcome| outcome.coded.take());
         let coded = coded.ok_or_else(missing)?;
+        let frame = entry.frame.clone(); // splot-copy-ok: a handle
         if coded.is_err() {
             self.entries.clear();
         }
         self.committed += 1;
-        coded.map(Some)
+        Ok(Some((frame, coded?)))
     }
 
     /// Removes the committed frames before the first one that a frame can read.
@@ -524,15 +560,16 @@ impl Shared {
     }
 }
 
-/// The frames of an [`Encoder`] that code in the background.
+/// The frames of an [`Encoder`] that are planned and not output.
 pub(super) struct Flight {
-    /// Whether the frames code on the line; see [`independent`].
-    on: bool,
+    /// Whether the encoder plans frames before the ones on the line are committed; see
+    /// [`independent`].
+    ahead: bool,
     /// The frames after a frame in input order when its packet is due.
     delay: usize,
     pub(super) shared: Arc<Shared>,
     /// The steps on the line that are not output.
-    steps: VecDeque<GopStep>,
+    steps: VecDeque<LineStep>,
     /// What the planned frames leave for the next mini-GOP; `None` when no frame
     /// is on the line.
     past: Option<PastFrames>,
@@ -545,14 +582,14 @@ pub(super) struct Flight {
 
 impl Flight {
     pub(super) fn new(
-        (shared, delay): (Option<Arc<Shared>>, usize),
+        (shared, ahead, delay): (Arc<Shared>, bool, usize),
         cancel: &CancelToken,
         pool: Option<WorkerPool>,
     ) -> Self {
         Self {
-            on: shared.is_some(),
+            ahead,
             delay,
-            shared: shared.unwrap_or_default(),
+            shared,
             steps: VecDeque::new(),
             past: None,
             cancel: cancel.child(),
@@ -564,9 +601,13 @@ impl Flight {
         self.steps.is_empty()
     }
 
+    fn outputs(&self) -> impl Iterator<Item = u64> {
+        self.steps.iter().filter_map(|step| step.step.output())
+    }
+
     /// Whether the line has no room for the next planned mini-GOPs.
     pub(super) fn is_full(&self) -> bool {
-        self.steps.iter().filter_map(GopStep::output).count() > self.delay
+        self.outputs().count() > self.delay
     }
 
     pub(super) const fn delay(&self) -> u64 {
@@ -575,7 +616,7 @@ impl Flight {
 
     /// Whether a packet is due when the encoder has the frames before `received`.
     pub(super) fn is_due(&self, received: u64) -> bool {
-        let first = self.steps.iter().filter_map(GopStep::output).min();
+        let first = self.outputs().min();
         first.is_some_and(|first| first + self.delay() <= received)
     }
 }
@@ -597,33 +638,89 @@ impl Drop for Flight {
 
 impl Encoder {
     /// Puts the steps of `mini_gop` that are not there on the line, and moves it
-    /// past its next wave; `false` when that wave codes now.
-    pub(super) fn launch(&mut self, mini_gop: &mut MiniGop) -> Result<bool> {
-        if !self.row.flight.on {
-            return Ok(false);
-        }
-        let launched = core::mem::take(&mut mini_gop.launched);
-        if self.trace.is_some() || self.coder.as_intra().is_none() {
-            while !self.row.flight.is_empty() {
-                self.land()?;
-            }
-            mini_gop.position += launched;
-            return Ok(mini_gop.steps_left().is_empty());
+    /// past its next wave. When the plan needs earlier results, or a decision trace the order
+    /// of the waves, only that wave goes on the line, and codes now.
+    pub(super) fn launch(&mut self, mini_gop: &mut MiniGop) -> Result<()> {
+        let ahead = self.row.flight.ahead && self.trace.is_none();
+        if !ahead {
+            self.land_all()?;
+            mini_gop.position += core::mem::take(&mut mini_gop.launched);
         }
         let left = mini_gop.steps_left();
-        let start = self.row.flight.shared.line().end();
-        for steps in left[launched..].chunk_by(|_, next| !next.is_base()) {
-            let frames = self.plan_frames(mini_gop, steps)?;
-            self.launch_mini_gop(steps, frames, start)?;
-        }
-        let wave = if self.row.overlap {
-            gop::next_wave(left, true).len()
-        } else {
+        let wave = if ahead && !self.row.overlap {
             left.len()
+        } else {
+            gop::next_wave(left, self.row.overlap).len()
         };
-        mini_gop.launched = left.len() - wave;
+        if ahead {
+            let start = self.row.flight.shared.line().end();
+            for steps in left[mini_gop.launched..].chunk_by(|_, next| !next.is_base()) {
+                let frames = self.plan_frames(mini_gop, steps)?;
+                let steps = steps.iter().map(|&step| LineStep {
+                    step,
+                    later: None,
+                    bridges: Vec::new(),
+                });
+                self.launch_frames(steps.collect(), frames, start)?;
+            }
+            mini_gop.launched = left.len() - wave;
+        } else {
+            self.code_wave(left, wave, mini_gop)?;
+        }
         mini_gop.position += wave;
-        Ok(true)
+        Ok(())
+    }
+
+    /// Codes the first `wave` steps of `left`, the steps left of `mini_gop`, after the
+    /// committed frames. A bridge frame changes the references of the frame after it, so with
+    /// them each frame waits for the one before.
+    fn code_wave(&mut self, left: &[GopStep], wave: usize, mini_gop: &MiniGop) -> Result<()> {
+        let mut frames = self.plan_frames(mini_gop, &left[..wave])?.into_iter();
+        self.cancel.check()?;
+        if let Some(first) = frames.as_slice().first() {
+            self.coder.start_wave(&first.plan)?;
+        }
+        let part = if self.config.bridge_frames {
+            1
+        } else {
+            wave.max(1)
+        };
+        for at in (0..wave).step_by(part) {
+            let mut steps = Vec::new();
+            for at in at..at + part {
+                let (mut later, crosses) = frames_later_in_unit(&left[at..]);
+                if crosses {
+                    let ended = self.state == State::Flushed;
+                    let queued = self.pending.len();
+                    later.0 += self.planner.next_hidden_before_flush(queued, ended);
+                }
+                steps.push(LineStep {
+                    step: left[at],
+                    later: Some(later),
+                    bridges: Vec::new(),
+                });
+            }
+            let codes = |step: &&LineStep| matches!(step.step, GopStep::Code(_));
+            let count = steps.iter().filter(codes).count();
+            let mut frames: Vec<_> = frames.by_ref().take(count).collect();
+            if self.config.bridge_frames
+                && let (Some(frame), Some(step)) = (frames.first_mut(), steps.first_mut())
+            {
+                let size = frame.input().plane_sizes()[0];
+                let protected = crate::bridge::protected_sef_slots(
+                    frame.plan.refresh_frame_flags,
+                    &left[at + 1..],
+                    self.planner.pending_sef_slot(),
+                );
+                let size = FrameSize::new(size.width() as u32, size.height() as u32);
+                step.bridges = self.coder.emit_bridges(&mut frame.plan, size, protected)?;
+            }
+            let start = self.row.flight.shared.line().end();
+            self.launch_frames(steps, frames, start)?;
+            self.land_all()?;
+        }
+        self.progress.set_frames(self.frames_coded);
+        Ok(())
     }
 
     /// Plans the frames of `steps`, which are of `mini_gop`.
@@ -634,34 +731,60 @@ impl Encoder {
                 planned.push((plan, self.frame_qp(&plan)?));
             }
         }
-        self.plan_grain(mini_gop, steps, &WaveResized::default())?;
-        let filtered = self.temporal_filter(&planned, &mini_gop.frames, mini_gop.first);
+        let mut filtered = self.temporal_filter(&planned, &mini_gop.frames, mini_gop.first);
+        let last = self.last_coded.as_ref();
+        let last = last.map(|last| (last, self.last_coded_original.as_ref()));
+        let resized = if self.config.resize_schedule.is_empty() {
+            WaveResized::default()
+        } else {
+            let input = |display_index| mini_gop.input(display_index, last);
+            WaveResized::build(
+                self.lookahead.backend,
+                &self.config,
+                steps,
+                &planned,
+                &mut filtered,
+                |display_index| Ok(input(display_index)?.0),
+                |display_index| input(display_index).ok()?.1,
+            )?
+        };
+        let source = |display_index| match resized.raw(display_index) {
+            Some(frame) => Ok((frame, resized.original(display_index))),
+            None => mini_gop.input(display_index, last),
+        };
+        if self.config.film_grain_enabled() {
+            for step in steps {
+                let (frame, original) = source(step.display_index())?;
+                self.coder
+                    .plan_grain(step, GrainInput::new(frame, original))?;
+            }
+        }
         planned
             .into_iter()
             .zip(filtered)
             .map(|((plan, qp), filtered)| {
-                let index = plan.display_index.checked_sub(mini_gop.first);
-                let source = index
-                    .and_then(|index| mini_gop.frames.get(usize::try_from(index).ok()?))
-                    .ok_or_else(missing)?;
                 Ok(PlannedFrame {
                     plan,
                     qp,
-                    source: Arc::clone(source),
+                    source: Arc::clone(source(plan.display_index)?.0),
                     filtered,
                 })
             })
             .collect()
     }
 
-    fn launch_mini_gop(
+    /// Puts `steps`, whose coded ones are `frames`, on the line, with those from the coding
+    /// position `start` on in one plan.
+    fn launch_frames(
         &mut self,
-        steps: &[GopStep],
+        steps: Vec<LineStep>,
         frames: Vec<PlannedFrame>,
         start: usize,
     ) -> Result<()> {
         let flight = &mut self.row.flight;
-        let mut coder = self.coder.as_intra().ok_or_else(missing)?.fork()?;
+        let trace = self.trace.as_ref().and_then(Capture::spec);
+        self.coder.set_decision_trace(trace);
+        let mut coder = self.coder.fork()?;
         coder.cancel = flight.cancel.clone();
         if let Some(past) = flight.past.take() {
             coder.past = past;
@@ -682,17 +805,25 @@ impl Encoder {
         Ok(())
     }
 
+    /// Waits for all frames of the line, and commits them.
+    fn land_all(&mut self) -> Result<()> {
+        while !self.row.flight.is_empty() {
+            self.land()?;
+        }
+        Ok(())
+    }
+
     /// Waits for the next frame of the line in coding order, and commits it.
     pub(super) fn land(&mut self) -> Result<()> {
         self.cancel.check()?;
         let flight = &mut self.row.flight;
-        let step = flight.steps.pop_front().ok_or_else(missing)?;
-        match step {
+        let next = flight.steps.pop_front().ok_or_else(missing)?;
+        match next.step {
             GopStep::Code(plan) => {
                 let mut line = flight.shared.line();
-                let (mut coded, stats) = loop {
+                let (frame, coded) = loop {
                     if let Some(coded) = line.commit()? {
-                        break *coded;
+                        break coded;
                     }
                     line = if flight.pool.is_some() {
                         flight.shared.wait(line)
@@ -708,9 +839,24 @@ impl Encoder {
                 let released = line.release();
                 drop(line);
                 drop(released);
+                let room = next.later.and_then(|later| self.frame_room(&plan, later));
+                let (mut coded, stats) = *self.fit_room(&frame, coded, room, &next.bridges)?;
+                drop(frame);
+                let outcome = FrameOutcome::Committed(CommittedFrame {
+                    frame_type: coded.frame_type,
+                    packet: self.packets,
+                    offset: self.tu_data.len(),
+                    tip_output: coded.tip_output.is_some(),
+                });
                 self.coder.commit(&mut coded)?;
+                if plan.mlayer == EmbeddedLayerId::BASE {
+                    self.last_qindex = Some(stats.qp);
+                }
                 self.record(&plan, &stats);
-                self.output_frame(&step, stats, coded.temporal_unit)?;
+                if next.later.is_some() {
+                    self.trace_frame(&plan, &stats, (room, outcome), coded.trace.take());
+                }
+                self.output_frame(&next.step, stats, coded.temporal_unit)?;
             }
             GopStep::ShowExisting {
                 slot,
@@ -732,5 +878,70 @@ impl Encoder {
             flight.shared.join(flight.shared.line());
         }
         Ok(())
+    }
+
+    /// Tells the decision trace that `plan` is coded with `stats`.
+    fn trace_frame(
+        &mut self,
+        plan: &GopFrame,
+        stats: &FrameStats,
+        (room, outcome): (Option<u64>, FrameOutcome),
+        trace: Option<FrameTrace>,
+    ) {
+        let Some(capture) = &mut self.trace else {
+            return;
+        };
+        let attempt = |plan| FrameAttempt {
+            plan,
+            pts: stats.pts,
+            attempt: 0,
+            qindex: u32::from(stats.qp),
+            bits: stats.bits,
+            buffer_room_bits: room,
+            outcome,
+        };
+        capture.frame(plan_info(&self.window, plan).map(attempt), trace);
+    }
+
+    /// `coded`, the coding of `frame`, with the `bridges` in front of it. While it takes more
+    /// than `room` bits below `MaxQ`, the frame coded again at a [`coarser`] qindex. A new
+    /// coding reruns the frame coder only (mode decision, loop filters and entropy coding)
+    /// with the lookahead motion, TPL and filtered source of the first.
+    fn fit_room(
+        &mut self,
+        frame: &Planned,
+        mut coded: Coded,
+        room: Option<u64>,
+        bridges: &[u8],
+    ) -> Result<Coded> {
+        let mut tries = Vec::new();
+        loop {
+            let planned = frame.get();
+            let (result, stats) = &mut *coded;
+            prepend_bytes(bridges, &mut result.temporal_unit);
+            stats.bits = result.temporal_unit.len() as u64 * 8;
+            #[cfg(test)]
+            if let Some(tap) = &mut self.tap {
+                let coder = &frame.mini_gop.coder;
+                tap(coder, planned.input(), &planned.plan, stats.qp, result);
+            }
+            tries.push((stats.qp, stats.bits));
+            let depth = self.config.bit_depth;
+            let Some(qp) = room.and_then(|room| coarser(&tries, room, depth)) else {
+                break;
+            };
+            self.trace_frame(&planned.plan, stats, (room, FrameOutcome::Recoded), None);
+            self.progress.rewind_frame(self.frames_coded);
+            let urgent = planned.plan.refresh_frame_flags != 0;
+            let code = || WorkerPool::urgent(urgent, || planned.code(&self.coder, qp));
+            coded = match self.coder.pool() {
+                Some(pool) => pool.install(code),
+                None => code(),
+            }?;
+        }
+        if let Some(buffer) = &mut self.buffer {
+            buffer.add(coded.1.bits);
+        }
+        Ok(coded)
     }
 }

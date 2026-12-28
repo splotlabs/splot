@@ -178,9 +178,7 @@ pub(super) fn zooming_stream(
             match step {
                 crate::gop::GopStep::Code(plan) => {
                     let source = zooming_frame(config, plan.display_index as u32);
-                    let mut coded = coder
-                        .code_frame(&coder.state, &source, &plan, qp, &[])
-                        .unwrap();
+                    let mut coded = coder.code_frame(&source, &plan, qp, &[]).unwrap();
                     let core = coded
                         .tip_output
                         .clone()
@@ -325,7 +323,7 @@ fn zoom_frames_code_warp_leaves() {
     for frame in 0..2 {
         let plan = crate::gop::plan(u64::from(frame), config.keyint);
         let mut coded = coder
-            .code_frame(&coder.state, &zooming_frame(&config, frame), &plan, 90, &[])
+            .code_frame(&zooming_frame(&config, frame), &plan, 90, &[])
             .unwrap();
         warps += coded.warp.map_or(0, |used| used.leaves.0);
         expected.extend(recon_bytes(&coded, config.bit_depth));
@@ -368,7 +366,6 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
     let mut coder = IntraFrameCoder::with_preset(&config, with_warp(|_| {})).unwrap();
     let mut key = coder
         .code_frame(
-            &coder.state,
             &zooming_frame(&config, 0),
             &crate::gop::plan(0, config.keyint),
             90,

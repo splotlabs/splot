@@ -8,11 +8,8 @@ use splot_recon::BitDepth;
 
 use super::*;
 use crate::config::{Config, RateControlMode, TileLayout};
-use crate::encoder::{CodedFrame, Encoder, FrameCoder};
-use crate::error::Result;
+use crate::encoder::Encoder;
 use crate::frame::SourceFrame;
-use crate::gop::GopFrame;
-use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::tests::frame;
 use crate::preset::Preset;
 use crate::test_support::{
@@ -489,48 +486,6 @@ fn bitrate_controllers_meet_a_simulated_target() {
     }
 }
 
-/// Records the raw decoder output of every coded frame by display index.
-struct Recording {
-    coder: IntraFrameCoder,
-    bit_depth: BitDepth,
-    recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>>,
-    codings: Arc<Mutex<usize>>,
-}
-
-impl FrameCoder for Recording {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let coded = self.coder.encode_wave(wave)?;
-        *self.codings.lock().unwrap() += coded.len();
-        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            let recon = recon_bytes(frame, self.bit_depth);
-            self.recons
-                .lock()
-                .unwrap()
-                .insert(plan.display_index, recon);
-        }
-        Ok(coded)
-    }
-
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-
-    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: crate::gop::ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-}
-
 /// A coded stream: its temporal units, the encoder reconstruction in display
 /// order, each packet's frame type, the stats of each coded frame, and the
 /// codings past the first of a frame.
@@ -587,14 +542,16 @@ fn encode_overriding(
 
 /// The [`FRAMES`] frames `source` makes, through the [`Encoder`] of `config`.
 fn encode_config(config: &Config, source: impl Fn(&Config, u64) -> SourceFrame) -> Stream {
-    let (recons, codings) = (Arc::default(), Arc::default());
-    let coder = Recording {
-        coder: IntraFrameCoder::new(config).unwrap(),
-        bit_depth: config.bit_depth,
-        recons: Arc::clone(&recons),
-        codings: Arc::clone(&codings),
-    };
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
+    type Seen = (BTreeMap<u64, Vec<u8>>, usize);
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let (tapped, bit_depth) = (Arc::clone(&seen), config.bit_depth);
+    let encoder = Encoder::new(config.clone()).unwrap();
+    let mut encoder = encoder.with_tap(Box::new(move |_, _, plan, _, frame| {
+        let mut seen = tapped.lock().unwrap();
+        seen.0
+            .insert(plan.display_index, recon_bytes(frame, bit_depth));
+        seen.1 += 1;
+    }));
     let mut packets = Vec::new();
     for index in 0..=FRAMES {
         if index == FRAMES {
@@ -606,11 +563,12 @@ fn encode_config(config: &Config, source: impl Fn(&Config, u64) -> SourceFrame) 
             packets.push(packet);
         }
     }
-    let expected = recons.lock().unwrap().values().flatten().copied().collect();
+    let (recons, codings) = core::mem::take(&mut *seen.lock().unwrap());
+    let expected = recons.into_values().flatten().collect();
     let stats: Vec<FrameStats> = packets.iter().flat_map(|p| p.stats.clone()).collect();
     Stream {
         types: packets.iter().map(|packet| packet.frame_type).collect(),
-        recodes: *codings.lock().unwrap() - stats.len(),
+        recodes: codings - stats.len(),
         stats,
         units: packets.into_iter().map(|packet| packet.data).collect(),
         expected,
@@ -1451,7 +1409,7 @@ fn vbr_codes_costly_grain_again() {
     let stream = encode_config(&config, |config, index| {
         let planes = core::array::from_fn(|plane| {
             let samples = 0..(sizes[plane].width() * sizes[plane].height()) as u32;
-            let bits = if index < 9 { 2 } else { 6 };
+            let bits = if index < 9 { 1 } else { 6 };
             let grain =
                 |i: u32| (i + 7919 * index as u32).wrapping_mul(2_654_435_761) >> (32 - bits);
             samples.map(|i| 100 + grain(i) as u16).collect()

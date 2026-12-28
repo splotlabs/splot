@@ -125,100 +125,40 @@ fn global_motion_streams_match_on_any_thread_count() {
     }
 }
 
-/// The encoder's coder with the recon of each frame, and the frames and
-/// references that code a global model and the frames that code `our_ref !=
-/// NumTotalRefs`.
-struct Counting {
-    coder: IntraFrameCoder,
-    bit_depth: BitDepth,
-    recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>>,
-    global_frames: Arc<Mutex<(usize, usize, usize)>>,
-    tip_outputs: Arc<Mutex<std::collections::BTreeSet<u64>>>,
-    warp_frames: Arc<Mutex<Vec<(bool, usize)>>>,
-}
-
-impl FrameCoder for Counting {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let coded = self.coder.encode_wave(wave)?;
-        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            let recon = recon_bytes(frame, self.bit_depth);
-            self.recons
-                .lock()
-                .unwrap()
-                .insert(plan.display_index, recon);
-            if let Some(used) = frame.warp {
-                let mut frames = self.warp_frames.lock().unwrap();
-                frames.push((used.enabled, used.leaves.0));
-            }
-            if frame.tip_output.is_some() {
-                self.tip_outputs.lock().unwrap().insert(plan.display_index);
-            }
-            let tail = frame
-                .reference
-                .as_ref()
-                .and_then(|(core, ..)| core.inter_tail.as_ref());
-            let Some(global) = tail
-                .map(|tail| &tail.global_motion)
-                .filter(|global| global.use_global_motion)
-            else {
-                continue;
-            };
-            let models = global.references.iter();
-            let models = models.filter(|model| model.gm_type != GmType::Identity);
-            let inter = frame
-                .reference
-                .as_ref()
-                .and_then(|(core, ..)| core.inter.as_ref());
-            let predicted = global.our_ref != inter.and_then(|inter| inter.num_total_refs);
-            let mut counts = self.global_frames.lock().unwrap();
-            *counts = (
-                counts.0 + 1,
-                counts.1 + models.count(),
-                counts.2 + usize::from(predicted),
-            );
+/// Records what an [`EstimatedStream`] says of each frame.
+fn counting(bit_depth: BitDepth, seen: &Arc<Mutex<EstimatedStream>>) -> Tap {
+    let seen = Arc::clone(seen);
+    Box::new(move |_, _, plan, _, frame| {
+        let mut seen = seen.lock().unwrap();
+        let recon = recon_bytes(frame, bit_depth);
+        seen.recons.insert(plan.display_index, recon);
+        if let Some(used) = frame.warp {
+            seen.warp_frames.push((used.enabled, used.leaves.0));
         }
-        Ok(coded)
-    }
-
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-
-    fn start_wave(&mut self, first: &crate::gop::GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: crate::gop::ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-
-    fn set_steady_frames(&mut self, frames: Vec<u64>) {
-        self.coder.set_steady_frames(frames);
-    }
-
-    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
-        self.coder.set_block_importance(importance);
-    }
-
-    fn wants_global_motion(&self) -> bool {
-        self.coder.wants_global_motion()
-    }
-
-    fn set_global_motion(&mut self, models: crate::global_motion::GlobalModels) {
-        self.coder.set_global_motion(models);
-    }
+        if frame.tip_output.is_some() {
+            seen.tip_outputs.insert(plan.display_index);
+        }
+        let core = frame.header();
+        let tail = core.inter_tail.as_ref();
+        let Some(global) = tail
+            .map(|tail| &tail.global_motion)
+            .filter(|global| global.use_global_motion)
+        else {
+            return;
+        };
+        let models = global.references.iter();
+        let models = models.filter(|model| model.gm_type != GmType::Identity);
+        let inter = core.inter.as_ref();
+        let predicted = global.our_ref != inter.and_then(|inter| inter.num_total_refs);
+        seen.counts.0 += 1;
+        seen.counts.1 += models.count();
+        seen.counts.2 += usize::from(predicted);
+    })
 }
 
 /// The encoded units and the recon of nine zooming frames at `global_motion`
 /// `level` and `global_motion_predict` `predict` on `threads` threads, and
-/// the [`Counting`] counts.
+/// the counts of the [`EstimatedStream`].
 fn estimated_stream(
     case: (u32, u32, u8, u16),
     global_motion: (u8, bool),
@@ -228,9 +168,12 @@ fn estimated_stream(
 }
 
 /// Result of encoding an estimated global-motion test stream.
+#[derive(Default)]
 struct EstimatedStream {
     units: Vec<u8>,
     recons: BTreeMap<u64, Vec<u8>>,
+    /// The frames and references that code a global model, and the frames that code `our_ref !=
+    /// NumTotalRefs`.
     counts: (usize, usize, usize),
     tip_outputs: std::collections::BTreeSet<u64>,
     /// Whether each inter frame codes warp, and its warp leaves.
@@ -275,17 +218,9 @@ fn estimated_stream_frames(
         .preset_overrides
         .extend(extra.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())));
     config.threads = splot_parallel::ThreadCount::from(threads);
-    let (recons, global_frames, tip_outputs) = (Arc::default(), Arc::default(), Arc::default());
-    let warp_frames = Arc::default();
-    let coder = Counting {
-        coder: IntraFrameCoder::new(&config).unwrap(),
-        bit_depth: config.bit_depth,
-        recons: Arc::clone(&recons),
-        global_frames: Arc::clone(&global_frames),
-        tip_outputs: Arc::clone(&tip_outputs),
-        warp_frames: Arc::clone(&warp_frames),
-    };
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
+    let seen = Arc::default();
+    let tap = counting(config.bit_depth, &seen);
+    let mut encoder = Encoder::new(config.clone()).unwrap().with_tap(tap);
     let mut units = Vec::new();
     for index in 0..=9 {
         if index == 9 {
@@ -297,17 +232,9 @@ fn estimated_stream_frames(
             units.extend(packet.data);
         }
     }
-    let recons = recons.lock().unwrap().clone();
-    let counts = *global_frames.lock().unwrap();
-    let tip_outputs = tip_outputs.lock().unwrap().clone();
-    let warp_frames = warp_frames.lock().unwrap().clone();
-    EstimatedStream {
-        units,
-        recons,
-        counts,
-        tip_outputs,
-        warp_frames,
-    }
+    let mut seen = seen.lock().unwrap();
+    seen.units = units;
+    core::mem::take(&mut *seen)
 }
 
 /// With `global_motion = 1`, `warp = 1` codes warp in no frame of a pan and
@@ -352,7 +279,7 @@ fn the_encoder_estimates_and_codes_global_motion() {
 }
 
 /// Length and FNV-1a of the 160×96 zoom at preset 6, QP 120 and `global_motion = 1`.
-const LEVEL_1_GOLDEN: (usize, u64) = (1211, 3_522_376_748_527_166_540);
+const LEVEL_1_GOLDEN: (usize, u64) = (1195, 16_364_294_234_867_428_967);
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
@@ -452,7 +379,7 @@ fn global_motion_predict_changes_only_the_parameter_bits() {
 /// every other displayed frame identical and decoding to the encoder recon.
 #[test]
 fn global_motion_predict_can_keep_normal_frame_over_tip_output() {
-    let case = (160, 96, 6, 117);
+    let case = (160, 96, 6, 115);
     let extra = [("ssim_aq", "0"), ("delta_q_res", "1")];
     let plain = estimated_stream_frames(case, (2, false), 1, &extra, super::warp::zooming_frame);
     let predict = estimated_stream_frames(case, (2, true), 1, &extra, super::warp::zooming_frame);

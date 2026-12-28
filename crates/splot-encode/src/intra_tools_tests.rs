@@ -2167,13 +2167,7 @@ fn fast_decode_stream(
     for index in 0..4 {
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         let mut coded = coder
-            .code_frame(
-                &coder.state,
-                &panning_frame(&config, index),
-                &plan,
-                220,
-                &[],
-            )
+            .code_frame(&panning_frame(&config, index), &plan, 220, &[])
             .unwrap();
         cores.push(coded.reference.as_ref().unwrap().0.clone());
         coder.commit(&mut coded).unwrap();
