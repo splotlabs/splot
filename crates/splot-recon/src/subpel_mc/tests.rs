@@ -138,12 +138,13 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
     );
     let base = full_pel_params(FILTERS[0], 1, 1, 0, 0, 32, 32);
     let mut negative = false;
-    for pat in 0..4usize {
+    for pat in 0..5usize {
         let s16: Vec<u16> = match pat {
             0 => vec![0; 1024],
             1 => vec![1023; 1024],
             2 => (0..1024).map(|i| ext(i % 32).min(ext(i / 32))).collect(),
-            _ => (0..1024).map(|_| (lcg(&mut state) % 1024) as u16).collect(),
+            3 => (0..1024).map(|_| (lcg(&mut state) % 1024) as u16).collect(),
+            _ => [0, 1023].into_iter().cycle().take(1024).collect(),
         };
         let s8: Vec<u8> = s16.iter().map(|&sv| (sv & 255) as u8).collect();
         let w8: Vec<u16> = s8.iter().map(|&sv| u16::from(sv)).collect();
