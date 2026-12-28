@@ -111,11 +111,22 @@ fn run<T: ReconSample + PaletteSample>(sel @ (_, be): (SimdPolicy, SimdBackend),
             let desc = format!(
                 r#"{{"version":1,"parity":true,"operation":"paeth","bit_depth":{bits},"sample_bytes":{bytes},"shape":[{bw},{bh}],"stride":{bw},"offset":1,"guard":{GUARD},"active_seed":"expected-xor-1","timed_work":"production-entry"}}"#
             );
+            let selected = paeth_kernel(be, size);
+            let source = table_source(selected);
+            #[cfg(target_arch = "x86_64")]
+            let source = if bytes == 1
+                && selected.avx512_token().is_some()
+                && crate::intra_basic::byte_paeth_wide(size)
+            {
+                ("fearless", KernelSource::generic("avx512"))
+            } else {
+                source
+            };
             case::<T, _>(
                 sel,
                 &lbl,
                 &desc,
-                table_source(paeth_kernel(be, size)),
+                source,
                 input[..bw + bh].iter().copied().chain([corner.to_u16()]),
                 (&rf, ()),
                 |out| {
