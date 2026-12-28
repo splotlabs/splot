@@ -1219,11 +1219,27 @@ impl Config {
         if screen_row && !explicit_bitrate_mini_gop {
             row.bitrate_mini_gop_size = row.bitrate_mini_gop_size.min(row.mini_gop_size);
         }
+        if row.xpsnr_aq > 0 {
+            row.ssim_aq = 0;
+            row.xpsnr_aq = self.xpsnr_strength(&row, screen_row);
+        }
         if self.is_lossless() {
             row.set_lossless_with(|name| record(name, PresetOrigin::Lossless));
         }
         row.validate()?;
         Ok(row)
+    }
+
+    /// [`PresetParams::xpsnr_aq`] of `row` for its configured mini-GOP size. In a
+    /// short mini-GOP many frames are base frames, and each takes bits from the
+    /// others for its static areas. That needs less strength, and screen content
+    /// is mostly static.
+    fn xpsnr_strength(&self, row: &PresetParams, screen_row: bool) -> u8 {
+        match (crate::encoder::base_mini_gop_size(self, row), screen_row) {
+            (8.., _) => row.xpsnr_aq,
+            (_, true) => 0,
+            (_, false) => (u16::from(row.xpsnr_aq) * 3 / 5) as u8,
+        }
     }
 
     /// Validates the configuration and resolves both possible preset rows.

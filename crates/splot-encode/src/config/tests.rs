@@ -31,6 +31,44 @@ fn preset_overrides_win_over_tune_and_fast_decode() -> Result<()> {
     Ok(())
 }
 
+/// A short configured mini-GOP takes 60% of `xpsnr_aq`, and 0 for screen content.
+/// Each value above 0 sets `ssim_aq` to 0, also one that ends at 0.
+#[test]
+fn xpsnr_aq_follows_the_mini_gop_size_and_replaces_ssim_aq() -> Result<()> {
+    let vbr = RateControlMode::Vbr { bitrate_kbps: 400 };
+    let long = [("mini_gop_size", "8"), ("bitrate_mini_gop_size", "8")];
+    let short = [("mini_gop_size", "4"), ("bitrate_mini_gop_size", "4")];
+    for (rate_control, sizes, value, natural, screen) in [
+        (None, long, "50", (50, 0), (50, 0)),
+        (Some(vbr), long, "50", (50, 0), (50, 0)),
+        (None, short, "50", (30, 0), (0, 0)),
+        (Some(vbr), short, "50", (30, 0), (0, 0)),
+        (Some(vbr), short, "1", (0, 0), (0, 0)),
+        (Some(vbr), short, "0", (0, 30), (0, 30)),
+    ] {
+        let mut config = Config::new(64, 64);
+        config.tune = Tune::Ssim;
+        config.rate_control = rate_control.unwrap_or(config.rate_control);
+        config.preset_overrides = [("xpsnr_aq", value)]
+            .into_iter()
+            .chain(sizes)
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        let resolved = config.resolve()?;
+        let strengths = |row: PresetParams| (row.xpsnr_aq, row.ssim_aq);
+        let found = (
+            strengths(resolved.normal.params),
+            strengths(resolved.screen.unwrap().params),
+        );
+        assert_eq!(
+            found,
+            (natural, screen),
+            "{rate_control:?} {sizes:?} {value}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn default_config_is_valid() {
     assert!(Config::new(64, 64).validate().is_ok());

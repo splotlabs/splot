@@ -26,7 +26,7 @@ fms_fns! {
         debug_assert!(unit.is_power_of_two());
         #[cfg(target_arch = "x86_64")]
         if let Some(wide) = backend.avx512_token() {
-            return splot_core::in_scope!(wide, interpolate_sample_pairs(wide, field, unit));
+            return wide.vectorize(#[inline(always)] || interpolate_sample_pairs(wide, field, unit));
         }
         splot_core::with_simd!(backend, simd => interpolate_sample_pairs(simd, field, unit));
     };
@@ -374,7 +374,7 @@ fms_fns! {
     });
 
     #[inline(never)]
-    fn prepare_tip_units[S: Simd, const C: usize, const STEP: usize](simd: S, backend: splot_core::simd::SimdBackend, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, unit: usize, fill_holes: bool) -> crate::Result<()> => splot_core::in_scope!(simd, {
+    fn prepare_tip_units[S: Simd, const C: usize, const STEP: usize](simd: S, backend: splot_core::simd::SimdBackend, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, unit: usize, fill_holes: bool) -> crate::Result<()> => simd.vectorize(#[inline(always)] || {
         let (width8, height8) = (field.width8, field.height8);
         if unit == 0 || !unit.is_multiple_of(STEP) || unit > 8 * C * STEP || 8 * C > MAX_TIP_UNIT8 || width8.checked_mul(height8) != Some(field.cells.len()) {
             return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());

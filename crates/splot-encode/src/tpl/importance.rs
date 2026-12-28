@@ -10,9 +10,27 @@ use super::{
 };
 use crate::encoder_syntax::PartitionNode;
 use crate::frame::SourceFrame;
+use crate::gop::GopFrame;
 use crate::intra_frame::SourceResidualCoder;
 use crate::preset::PresetParams;
 use crate::rd::Lambda;
+use crate::xpsnr::Activity;
+
+/// `(x, y, width, height)` in luma samples.
+type Rectangle = (usize, usize, usize, usize);
+
+/// The activity of `source` and the strength of [`PresetParams::xpsnr_aq`] in a
+/// frame that uses the weights: a key or base frame that has them. Later frames
+/// keep the quality of those.
+pub(crate) fn source_weights<'a>(
+    preset: &PresetParams,
+    plan: &GopFrame,
+    source: &'a SourceFrame,
+) -> Option<(&'a Activity, i32)> {
+    let activity = source.activity.as_deref()?;
+    (preset.xpsnr_aq > 0 && plan.layer == 0 && activity.has_weights())
+        .then_some((activity, i32::from(preset.xpsnr_aq)))
+}
 
 /// The [`BlockLog`]s of a frame.
 #[derive(Debug, Clone, Copy)]
@@ -22,12 +40,15 @@ pub(crate) struct FrameImportance<'a> {
     pub(crate) grid: (usize, usize, usize),
     /// The `tpl_delta_q` strength in percent.
     pub(crate) strength: u8,
+    /// How visible an error is in each block of the source, and the `xpsnr_aq`
+    /// strength in percent.
+    pub(crate) source: Option<(&'a Activity, i32)>,
 }
 
 impl FrameImportance<'_> {
     /// The weighted sum of the logs of the blocks in the `(x, y, width,
     /// height)` luma rectangle and their weight.
-    fn sum(&self, (x, y, w, h): (usize, usize, usize, usize)) -> (i64, i64) {
+    fn sum(&self, (x, y, w, h): Rectangle) -> (i64, i64) {
         let (cols, rows, side) = self.grid;
         (y / side..(y + h).div_ceil(side).min(rows))
             .flat_map(|r| (x / side..(x + w).div_ceil(side).min(cols)).map(move |c| r * cols + c))
@@ -74,25 +95,40 @@ impl FrameImportance<'_> {
 pub(crate) struct SuperblockImportance<'a> {
     frame: FrameImportance<'a>,
     sum: (i64, i64),
+    /// The source of `frame`, with the `log2` of its weight in the superblock.
+    source: Option<(&'a Activity, i32, i32)>,
     lambda: Lambda,
 }
 
 impl<'a> SuperblockImportance<'a> {
     pub(crate) const fn new(frame: FrameImportance<'a>, lambda: Lambda) -> Self {
-        let sum = (0, 0);
-        Self { frame, sum, lambda }
+        Self {
+            frame,
+            sum: (0, 0),
+            source: None,
+            lambda,
+        }
     }
 
     /// Moves to the `superblock` luma rectangle, which codes at `lambda`.
-    pub(crate) fn start(&mut self, superblock: (usize, usize, usize, usize), lambda: Lambda) {
+    pub(crate) fn start(&mut self, superblock: Rectangle, lambda: Lambda) {
         (self.sum, self.lambda) = (self.frame.sum(superblock), lambda);
+        let source = self.frame.source;
+        self.source = source.and_then(|(source, strength)| {
+            let log2 = source.log2(superblock)?;
+            Some((source, strength, log2))
+        });
     }
 
     /// The lambda of the leaf at the luma rectangle `leaf`: it moves with its
     /// blocks around the superblock as the superblock does around the frame.
-    pub(crate) fn leaf_lambda(&self, leaf: (usize, usize, usize, usize)) -> Lambda {
-        let sum = self.frame.sum(leaf);
-        self.lambda.scaled(self.frame.lambda_log2(sum, self.sum))
+    pub(crate) fn leaf_lambda(&self, leaf: Rectangle) -> Lambda {
+        let importance = self.frame.lambda_log2(self.frame.sum(leaf), self.sum);
+        let source = self.source.and_then(|(source, strength, superblock)| {
+            let log2 = source.log2(leaf)?;
+            Some((superblock - log2) * strength / 100)
+        });
+        self.lambda.scaled(importance + source.unwrap_or(0))
     }
 }
 
@@ -113,7 +149,9 @@ impl SourceResidualCoder<'_> {
 
 /// The `(qindex offset, lambda log2 Q8)` of each superblock of `src`, a frame at
 /// `qindex`, on the `grid` of [`FrameImportance::superblock_quant`]: the moves by
-/// `importance` and by [`PresetParams::ssim_aq`], aligned to the coded steps.
+/// `importance` and by the activity of `src`, aligned to the coded steps. The
+/// activity moves are those of [`PresetParams::xpsnr_aq`], or else of
+/// [`PresetParams::ssim_aq`]; the segments take them over in a frame that has them.
 /// Empty when no superblock moves its qindex.
 pub(crate) fn superblock_quant(
     backend: splot_core::simd::SimdBackend,
@@ -130,11 +168,16 @@ pub(crate) fn superblock_quant(
         || vec![(0, 0); grid.0 * grid.1],
         |importance| importance.superblock_quant(grid),
     );
-    if use_ssim_aq {
-        let boost = ssim_lambda_log2(backend, src, grid, preset.ssim_aq, Some(qindex));
-        for (sb_quant, lambda_log2) in quant.iter_mut().zip(boost) {
-            *sb_quant = quant_of(i32::from(sb_quant.1) + lambda_log2);
-        }
+    let source = importance.and_then(|frame| frame.source);
+    let moves = if let Some((source, strength)) = source.filter(|_| preset.segmentation == 0) {
+        source.superblock_moves(grid, strength)
+    } else if use_ssim_aq {
+        ssim_lambda_log2(backend, src, grid, preset.ssim_aq, Some(qindex))
+    } else {
+        Vec::new()
+    };
+    for (sb_quant, lambda_log2) in quant.iter_mut().zip(moves) {
+        *sb_quant = quant_of(i32::from(sb_quant.1) + lambda_log2);
     }
     if snap_delta_q_grid(&mut quant, preset.delta_q_res) {
         quant
@@ -166,6 +209,7 @@ mod tests {
                 logs: &logs,
                 grid,
                 strength,
+                source: None,
             };
             frame.superblock_quant((2, 1, 32))
         };
@@ -183,6 +227,7 @@ mod tests {
             logs: &[],
             grid: (0, 0, 16),
             strength: 100,
+            source: None,
         };
         assert_eq!(empty.superblock_quant((1, 1, 64)), [(0, 0)]);
     }
@@ -199,6 +244,7 @@ mod tests {
                 logs: &logs,
                 grid: (2, 2, 16),
                 strength,
+                source: None,
             };
             let mut superblock = SuperblockImportance::new(frame, lambda);
             superblock.start((0, 0, 32, 32), lambda);

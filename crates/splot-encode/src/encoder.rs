@@ -646,12 +646,8 @@ impl Encoder {
             self.swap_rows();
         }
         let history = self.recent.each_ref().map(Option::as_deref);
-        frame.activity = Some(Activity::new(
-            backend,
-            &frame,
-            history,
-            self.config.frame_rate,
-        )?);
+        let activity = Activity::new(backend, &frame, history, self.config.frame_rate)?;
+        frame.activity = Some(Arc::new(activity));
         let frame = Arc::new(frame);
         self.recent.rotate_right(1);
         self.recent[0] = Some(Arc::clone(&frame));
@@ -1779,7 +1775,7 @@ fn frame_stats(
     let pair = source.depth_views().zip(coded.recon.as_ref());
     let quality = by_depth!(pair.map_err(coding("frame error"))?, (planes, recon) => {
         let recon = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| Some(recon.plane(id)?.as_plane_ref()));
-        Quality::of_planes(backend, source.activity.as_ref(), source.bit_depth(), planes, recon)?
+        Quality::of_planes(backend, source.activity.as_deref(), source.bit_depth(), planes, recon)?
     });
     let ([xpsnr_y, xpsnr_u, xpsnr_v], [psnr_y, psnr_u, psnr_v]) = (quality.xpsnr, quality.psnr);
     Ok(FrameStats {

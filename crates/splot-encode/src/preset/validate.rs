@@ -46,6 +46,7 @@ impl PresetParams {
             tpl_delta_q = 0;
             tpl_pyramid = false;
             ssim_aq = 0;
+            xpsnr_aq = 0;
             segmentation = 0;
             quant_matrices = 0;
             tf_frames = Levels::all(0);
@@ -247,6 +248,7 @@ impl PresetParams {
         )?;
         check!(tpl_delta_q)?;
         check!(ssim_aq)?;
+        check!(xpsnr_aq)?;
         check!(segmentation)?;
         check!(psy_rd)?;
         check!(chroma_lambda_pct)?;

@@ -37,6 +37,7 @@ CASES = [
     (VERTICAL, 33, "--preset 8 --tiles 2x2 --tile-groups 2 --fast-decode"),
     (SKY, 9, "--preset 5"),
     (SKY, 17, "--preset 7 --tune ssim"),
+    (SKY, 33, "--preset 8 --crf 40 --preset-set xpsnr_aq=50"),
     (SKY, 65, "--preset 10"),
     (SKY, 12, "--preset 6 --crf 32 --preset-set switch_frames=1 --preset-set switch_type=0"),
     (SKY, 3, "--preset 8 --lossless"),
