@@ -257,9 +257,9 @@ pub struct PresetParams {
     /// to 4 frames and allows half of that: pages that scroll gain from it.
     pub tpl_pyramid: bool,
     /// SSIM adaptive quantization in percent: each superblock moves its
-    /// lambda and qindex by this share of the SSIM weight of its 16x16 luma
-    /// blocks against the frame (`tpl::ssim_lambda_log2`). `0` in every
-    /// row; `Tune::Ssim` and `Tune::Vq` set 30.
+    /// lambda and qindex by this share of the SSIM weight of its 8x8 luma
+    /// blocks against the frame (`tpl::ssim_lambda_log2`). `25` in natural
+    /// rows, `0` in screen rows; `Tune::Ssim` and `Tune::Vq` set 30.
     pub ssim_aq: u8,
     /// XPSNR adaptive quantization in percent: in key and base frames each
     /// superblock moves its lambda and qindex, and each leaf its lambda, by this

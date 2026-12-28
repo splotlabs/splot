@@ -167,6 +167,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             },
             ssim_aq: 0,
             xpsnr_aq: 0,
+            delta_q_res: 1,
             mds0_budgets: Levels::all(match i {
                 0..=5 => [255; 3],
                 6 => [4, 2, 2],

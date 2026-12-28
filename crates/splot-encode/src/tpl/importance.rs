@@ -150,8 +150,8 @@ impl SourceResidualCoder<'_> {
 /// The `(qindex offset, lambda log2 Q8)` of each superblock of `src`, a frame at
 /// `qindex`, on the `grid` of [`FrameImportance::superblock_quant`]: the moves by
 /// `importance` and by the activity of `src`, aligned to the coded steps. The
-/// activity moves are those of [`PresetParams::xpsnr_aq`], which segments take
-/// over in a frame that has them, or else of [`PresetParams::ssim_aq`].
+/// activity moves are those of [`PresetParams::xpsnr_aq`], or else of
+/// [`PresetParams::ssim_aq`]; the segments take them over in a frame that has them.
 /// Empty when no superblock moves its qindex.
 pub(crate) fn superblock_quant(
     backend: splot_core::simd::SimdBackend,
@@ -160,7 +160,8 @@ pub(crate) fn superblock_quant(
     grid: (usize, usize, usize),
     preset: &PresetParams,
 ) -> Vec<(i16, i16)> {
-    if importance.is_none() && preset.ssim_aq == 0 {
+    let use_ssim_aq = preset.ssim_aq > 0 && preset.xpsnr_aq == 0 && preset.segmentation == 0;
+    if importance.is_none() && !use_ssim_aq {
         return Vec::new();
     }
     let mut quant = importance.map_or_else(
@@ -170,7 +171,7 @@ pub(crate) fn superblock_quant(
     let source = importance.and_then(|frame| frame.source);
     let moves = if let Some((source, strength)) = source.filter(|_| preset.segmentation == 0) {
         source.superblock_moves(grid, strength)
-    } else if preset.xpsnr_aq == 0 && preset.ssim_aq > 0 {
+    } else if use_ssim_aq {
         ssim_lambda_log2(backend, src, grid, preset.ssim_aq, Some(qindex))
     } else {
         Vec::new()

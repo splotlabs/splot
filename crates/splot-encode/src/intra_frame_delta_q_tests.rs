@@ -309,11 +309,13 @@ pub(super) fn half_flat_frame(config: &Config, index: u32) -> SourceFrame {
 /// `Tune::Ssim` alone (the temporal model off) moves superblock qindex and
 /// lambda: frames code `delta_q_present`, every loop filter codes in some
 /// frame, the stream decodes to the encoder recon with the same bytes on 1,
-/// 2 and 8 threads, and `Tune::Psnr` codes no `delta_q_present`.
+/// 2 and 8 threads, and `ssim_aq = 0` codes no `delta_q_present`.
 #[test]
 fn ssim_tuned_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     let mut config = config(136, 136, BitDepth::Ten, 9, 0);
-    let (_, _, psnr) = tpl_stream_of(config.clone(), 0, 1, half_flat_frame);
+    let mut off = config.clone();
+    off.preset_overrides.push(("ssim_aq".into(), "0".into()));
+    let (_, _, psnr) = tpl_stream_of(off, 0, 1, half_flat_frame);
     assert!(psnr.iter().all(|t| !t[0]), "{psnr:?}");
     config.tune = crate::Tune::Ssim;
     let stream = |threads| tpl_stream_of(config.clone(), 0, threads, half_flat_frame);
@@ -454,10 +456,13 @@ fn tuned_wavefront_streams_are_thread_count_invariant() {
         (crate::Tune::Psnr, 10, 4),
     ];
     each_case(cases, |(tune, preset, strength)| {
-        let config = Config {
+        let mut config = Config {
             tune,
             ..config(136, 136, BitDepth::Eight, preset, 0)
         };
+        if tune == crate::Tune::Psnr {
+            config.preset_overrides.push(("ssim_aq".into(), "0".into()));
+        }
         let stream =
             |strength, threads| tpl_stream_of(config.clone(), strength, threads, half_flat_frame);
         let (units, _, tools) = stream(strength, 1);
@@ -496,7 +501,9 @@ fn sb256_sequences_use_the_128_grid_for_intra_frames() {
 /// codes no `delta_q_present`; one offset beyond half a step codes it.
 #[test]
 fn offsets_that_snap_to_zero_code_no_delta_q() {
-    let config = config(200, 136, BitDepth::Eight, 9, 150);
+    let mut config = config(200, 136, BitDepth::Eight, 9, 150);
+    config.preset_overrides.push(("ssim_aq".into(), "0".into()));
+    let half_step = 1i16 << (config.preset.params().delta_q_res - 1);
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(1, config.keyint);
     let (cols, rows) = (13, 9);
@@ -519,7 +526,7 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
             source: None,
         };
         let model = importance.superblock_quant((4, 3, 64));
-        let snaps_to_zero = model.iter().all(|&(offset, _)| offset.abs() <= 1);
+        let snaps_to_zero = model.iter().all(|&(offset, _)| offset.abs() <= half_step);
         assert_eq!(quant.is_empty(), snaps_to_zero, "{strength}: {model:?}");
         (empty, coded) = (empty || snaps_to_zero, coded || !snaps_to_zero);
     }

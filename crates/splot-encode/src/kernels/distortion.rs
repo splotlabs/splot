@@ -529,6 +529,29 @@ pub(crate) fn moments8x8<S: Simd, T: ReconSample>(
     (sum.reduce_sum() as u64, squares.reduce_sum() as u64)
 }
 
+/// Sum and sum of squares of two horizontally adjacent 8x8 blocks (`[left, right]`).
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn moments8x8_pair<S: Simd, T: ReconSample>(
+    simd: S,
+    block: &[T],
+    stride: usize,
+) -> [(u64, u64); 2] {
+    let mut sum = i32x8::splat(simd, 0);
+    let mut squares = i32x8::splat(simd, 0);
+    for y in 0..8 {
+        let v = T::lanes(simd, &block[y * stride..].as_chunks().0[0]).cast_signed();
+        sum += v.pairwise_widening_add();
+        squares += products(v, v);
+    }
+    let (sl, sr) = sum.split();
+    let (ql, qr) = squares.split();
+    [
+        (sl.reduce_sum() as u64, ql.reduce_sum() as u64),
+        (sr.reduce_sum() as u64, qr.reduce_sum() as u64),
+    ]
+}
+
 /// Variances of the row and column sums, scaled by the squared line counts.
 /// Each sum of up to 64 ten-bit samples fits in a word and its square in a double word.
 pub(crate) fn line_variances<T: ReconSample>(
