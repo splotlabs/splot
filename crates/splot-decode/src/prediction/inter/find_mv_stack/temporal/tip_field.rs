@@ -96,13 +96,19 @@ fms_fns! {
                         let cross = {
                             #[inline(always)]
                             |p: &[i32]| -> TipRow<S, C> {
-                                let [ctr, up, left, down, right] = [at, at - TIP_GRID, at - 1, at + TIP_GRID, at + 1].map(|a| load(p, a));
-                                splot_core::simd::lanes_from_fn(#[inline(always)] |i| ctr[i] + up[i] + left[i] + down[i] + right[i])
+                                splot_core::simd::lanes_from_fn(#[inline(always)] |c| {
+                                    let x = at + 8 * c;
+                                    get(p, x) + get(p, x - TIP_GRID) + get(p, x - 1) + get(p, x + TIP_GRID) + get(p, x + 1)
+                                })
                             }
                         };
                         let count = cross(&planes[0]);
                         let weight: TipRow<S, C> = splot_core::simd::lanes_from_fn(#[inline(always)] |c| {
-                            TIP_AVERAGE_WEIGHTS.iter().enumerate().skip(1).fold(splat(0), |w, (i, &v)| count[c].simd_eq(splat(i as i32)).select(splat(v), w))
+                            let mut w = splat(0);
+                            for (i, &v) in TIP_AVERAGE_WEIGHTS.iter().enumerate().skip(1) {
+                                w = count[c].simd_eq(splat(i as i32)).select(splat(v), w);
+                            }
+                            w
                         });
                         let avg = |p: &[i32]| -> TipRow<S, C> {
                             let s = cross(p);
