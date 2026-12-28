@@ -5,6 +5,7 @@
 
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use splot_parallel::CompletionCell;
 
@@ -25,18 +26,10 @@ pub_structs! {
         layout: MotionFieldLayout, metadata: CompletionCell<Option<TemporalMotionFieldMetadata>>,
         field: CompletionCell<Option<Arc<TemporalMotionField>>>, bands: Vec<MotionBandSlot>,
         spare_field: Mutex<Option<Arc<TemporalMotionField>>>,
+        pending_bands: AtomicUsize,
     }
-    #[derive(Debug)]
-    struct MotionBandSlot { ready: CompletionCell<Option<TemporalMotionBand>>, building: Mutex<Option<TemporalMotionBand>> }
-}
-
-impl MotionBandSlot {
-    fn new() -> Self {
-        Self {
-            ready: CompletionCell::new(),
-            building: Mutex::new(None),
-        }
-    }
+    #[derive(Debug, Default)]
+    struct MotionBandSlot { ready: CompletionCell<Option<TemporalMotionBand>>, building: Mutex<Option<TemporalMotionBand>>, pending: AtomicUsize }
 }
 
 /// One frame's § 7.9 temporal motion field, named before it is derived.
@@ -54,14 +47,18 @@ impl MotionFieldHandle {
         pub fn settled(field: TemporalMotionField) -> Self => {
             let (layout, metadata, field) = (field.layout(), field.metadata(), Arc::new(field));
             let mut bands = Vec::with_capacity(layout.band_count());
-            TemporalMotionField::shared_bands(&field, |b| bands.push(MotionBandSlot { ready: CompletionCell::completed(Some(b)), building: Mutex::new(None) }));
-            Self(Arc::new(MotionFieldPublication { layout, metadata: CompletionCell::completed(Some(metadata)), field: CompletionCell::completed(Some(field)), bands, spare_field: Mutex::new(None) }))
+            TemporalMotionField::shared_bands(&field, |b| bands.push(MotionBandSlot { ready: CompletionCell::completed(Some(b)), ..Default::default() }));
+            Self(Arc::new(MotionFieldPublication {
+                layout, metadata: CompletionCell::completed(Some(metadata)), field: CompletionCell::completed(Some(field)), bands, spare_field: Mutex::new(None),
+                pending_bands: AtomicUsize::new(0),
+            }))
         };
 
         pub(crate) fn pending_with_layout(layout: MotionFieldLayout) -> Self => Self(Arc::new(MotionFieldPublication {
             layout, metadata: CompletionCell::new(), field: CompletionCell::new(),
-            bands: (0..layout.band_count()).map(|_| MotionBandSlot::new()).collect(),
+            bands: (0..layout.band_count()).map(|_| MotionBandSlot::default()).collect(),
             spare_field: Mutex::new(Some(Arc::new(TemporalMotionField::empty()))),
+            pending_bands: AtomicUsize::new(0),
         }));
 
         pub(crate) fn publish_metadata(&self, metadata: TemporalMotionFieldMetadata) => { let _ = self.0.metadata.set(Some(metadata)); };
@@ -77,32 +74,46 @@ impl MotionFieldHandle {
             let _ = self.0.field.set(Some(shared));
         };
 
-        pub(crate) fn begin_bands(&self, metadata: TemporalMotionFieldMetadata) -> crate::Result<()> => {
-            self.publish_metadata(metadata);
-            for (i, slot) in self.0.bands.iter().take(self.0.layout.band_count()).enumerate() {
-                slot.building.lock().get_or_insert_with(|| TemporalMotionBand::vacant(self.0.layout)).reset(self.0.layout, i)?;
+        /// Starts a frame's field whose `units` fold `units_per_band` to a band; bands with no unit publish at once.
+        pub(crate) fn begin_units(&self, field: TemporalMotionField, units: usize, units_per_band: usize) -> crate::Result<()> => {
+            let bands = self.0.layout.band_count();
+            if field.layout() != self.layout() || units > bands.saturating_mul(units_per_band) { return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into()); }
+            self.publish_metadata(field.metadata());
+            drop(field);
+            self.0.pending_bands.store(bands, Ordering::Release);
+            for (index, slot) in self.0.bands.iter().take(bands).enumerate() {
+                slot.building.lock().get_or_insert_with(|| TemporalMotionBand::vacant(self.0.layout)).reset(self.0.layout, index)?;
+                let count = units.saturating_sub(index * units_per_band).min(units_per_band);
+                slot.pending.store(count, Ordering::Release);
+                if count == 0 { self.publish_band(slot); }
             }
             Ok(())
         };
 
-        pub(crate) fn fold_band(&self, index: usize, records: &[TemporalMotionBlock]) -> crate::Result<()> => {
-            let err = || crate::DecodeHeaderStateError::InvalidInterTemporalMotionState;
-            self.0.bands.get(index).ok_or_else(err)?.building.lock().as_mut().ok_or_else(err)?.record_blocks(records)
+        /// Folds one unit's `records` into `band`, whose last unit publishes it. The units of a band fold in any order, because they cover disjoint motion cells.
+        pub(crate) fn fold_unit(&self, band: usize, records: &[TemporalMotionBlock]) -> crate::Result<()> => {
+            let invalid = || { self.fail(); crate::DecodeHeaderStateError::InvalidInterTemporalMotionState };
+            let slot = self.0.bands.get(band).filter(|_| band < self.0.layout.band_count()).ok_or_else(invalid)?;
+            slot.building.lock().as_mut().ok_or_else(invalid)?.record_blocks(records).inspect_err(|_| self.fail())?;
+            match slot.pending.fetch_sub(1, Ordering::AcqRel) { 0 => return Err(invalid().into()), 1 => self.publish_band(slot), _ => {} }
+            Ok(())
         };
 
-        pub(crate) fn publish_builder_band(&self, index: usize) => {
-            if let Some(slot) = self.0.bands.get(index) && let Some(band) = slot.building.lock().take() {
-                let _ = slot.ready.set(Some(band.into_shared()));
-            }
+        fn publish_band(&self, slot: &MotionBandSlot) => {
+            let Some(band) = slot.building.lock().take() else { return; };
+            let _ = slot.ready.set(Some(band.into_shared()));
+            if self.0.pending_bands.fetch_sub(1, Ordering::AcqRel) == 1 { self.publish_whole_from_bands(); }
         };
 
-        pub(crate) fn publish_whole_from_bands(&self) => {
+        /// Publishes the field over its bands. When a failure elsewhere settled it first, the storage stays for the next frame.
+        fn publish_whole_from_bands(&self) => {
             if self.0.field.get().is_some() { return; }
             let Some(metadata) = self.metadata() else { self.fail(); return; };
             if (0..self.0.layout.band_count()).any(|i| self.band(i).is_none()) { self.fail(); return; }
             let Some(mut field) = self.0.spare_field.lock().take() else { self.fail(); return; };
             let valid = Arc::get_mut(&mut field).is_some_and(|s| s.reset_from_bands(self.0.layout, metadata, (0..self.0.layout.band_count()).filter_map(|i| self.band(i).cloned())));
-            if valid { let _ = self.0.field.set(Some(field)); } else { *self.0.spare_field.lock() = Some(field); self.fail(); }
+            let unused = if valid { self.0.field.set(Some(field)).err().flatten() } else { self.fail(); Some(field) };
+            if unused.is_some() { *self.0.spare_field.lock() = unused; }
         };
 
         pub(crate) fn try_retire(&mut self) -> bool => {
@@ -125,7 +136,7 @@ impl MotionFieldHandle {
         pub(crate) fn reset_layout(&mut self, layout: MotionFieldLayout) -> crate::Result<()> => {
             let p = Arc::get_mut(&mut self.0).ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
             p.layout = layout;
-            if p.bands.len() < layout.band_count() { p.bands.resize_with(layout.band_count(), MotionBandSlot::new); }
+            if p.bands.len() < layout.band_count() { p.bands.resize_with(layout.band_count(), MotionBandSlot::default); }
             Ok(())
         };
 
@@ -148,6 +159,8 @@ impl MotionFieldHandle {
 
 #[cfg(test)]
 mod tests {
+    use super::super::MotionVector;
+    use super::super::find_mv_stack::{StoredRef, TemporalRefs};
     use super::*;
 
     #[test]
@@ -160,11 +173,10 @@ mod tests {
         let slots = handle.0.bands.as_ptr();
         let mut terminal = None;
         for _ in 0..1200 {
-            handle.begin_bands(field.metadata())?;
+            handle.begin_units(field.clone(), layout.band_count(), 1)?;
             for index in 0..layout.band_count() {
-                handle.publish_builder_band(index);
+                handle.fold_unit(index, &[])?;
             }
-            handle.publish_whole_from_bands();
             let reader = handle.field().ok_or("published field")?.clone();
             let address = Arc::as_ptr(&reader);
             assert_eq!(*terminal.get_or_insert(address), address);
@@ -184,16 +196,13 @@ mod tests {
         }
         let smaller = MotionFieldLayout::new(4, 4, 16).ok_or("smaller layout")?;
         handle.reset_layout(smaller)?;
-        handle.begin_bands(field.metadata())?;
-        for index in 0..smaller.band_count() {
-            handle.publish_builder_band(index);
-        }
-        handle.publish_whole_from_bands();
+        let vacant = TemporalMotionField::metadata_only(smaller, true, (16, 16), &[]);
+        handle.begin_units(vacant, 0, 1)?;
         assert_eq!(handle.field().ok_or("smaller field")?.layout(), smaller);
         assert!(handle.band_settled(smaller.band_count()));
         assert!(handle.try_retire());
         handle.reset_layout(layout)?;
-        handle.begin_bands(field.metadata())?;
+        handle.begin_units(field, 1, 1)?;
         handle.fail();
         assert!(handle.try_retire());
         Ok(())
@@ -214,5 +223,88 @@ mod tests {
                 .all(|index| matches!(handle.band_publication(index), Some(Some(_))))
         );
         Ok(())
+    }
+
+    #[test]
+    fn bands_publish_when_their_last_unit_folds_in_any_order() {
+        let layout = TemporalMotionField::new(40, 8).expect("field").layout();
+        let mut handle = MotionFieldHandle::pending_with_layout(layout);
+        let mut storage = None;
+        for bands in [[0, 0, 1, 1, 2], [2, 1, 1, 0, 0], [1, 0, 2, 0, 1]] {
+            for _ in 0..400 {
+                let field = TemporalMotionField::metadata_only(layout, true, (32, 160), &[Some(0)]);
+                handle.begin_units(field, 5, 2).unwrap();
+                let mut left = [2, 2, 1];
+                for (n, band) in bands.into_iter().enumerate() {
+                    left[band] -= 1;
+                    handle.fold_unit(band, &[]).unwrap();
+                    assert!((0..3).all(|b| handle.band(b).is_some() == (left[b] == 0)));
+                    assert_eq!(handle.field().is_some(), n == 4);
+                }
+                let cells = handle.band(0).unwrap().storage_ptr();
+                assert_eq!(*storage.get_or_insert(cells), cells);
+                assert!(handle.try_retire());
+                handle.reset_layout(layout).expect("reset layout");
+                assert!(handle.field().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn units_fold_to_the_same_field_in_any_order() {
+        let layout = TemporalMotionField::new(40, 8).expect("field").layout();
+        let refs = TemporalRefs::new(0, [Some(StoredRef::new(1, &[Some(1), Some(2)])), None]);
+        let unit = |u: usize| {
+            let row = i32::try_from(8 * u + 8).unwrap();
+            let mvs = [MotionVector { row, col: 16 }, MotionVector::ZERO];
+            [TemporalMotionBlock::new(
+                [u / 2 * 16, u % 2 * 4, 4, 4],
+                refs.stored(mvs),
+            )]
+        };
+        let fold = |order: [usize; 5], count: usize| {
+            let handle = MotionFieldHandle::pending_with_layout(layout);
+            let field = TemporalMotionField::metadata_only(layout, true, (32, 160), &[Some(1)]);
+            handle.begin_units(field, 5, 2).unwrap();
+            for u in order {
+                handle.fold_unit(u / 2, &unit(u)[..count]).unwrap();
+            }
+            Arc::clone(handle.field().unwrap())
+        };
+        let ordered = fold([0, 1, 2, 3, 4], 1);
+        assert_ne!(ordered, fold([0, 1, 2, 3, 4], 0));
+        for order in [[4, 3, 2, 1, 0], [2, 0, 4, 1, 3]] {
+            assert_eq!(fold(order, 1), ordered);
+        }
+    }
+
+    #[test]
+    fn invalid_or_repeated_unit_fails_the_publication() {
+        let layout = TemporalMotionField::new(40, 8).expect("field").layout();
+        let vacant = || TemporalMotionField::metadata_only(layout, true, (32, 160), &[Some(1)]);
+        for (units, per_band) in [(1, 0), (7, 2)] {
+            assert!(
+                MotionFieldHandle::pending_with_layout(layout)
+                    .begin_units(vacant(), units, per_band)
+                    .is_err()
+            );
+        }
+        for (units, per_band, folds) in [(1, 1, &[3][..]), (3, 2, &[1, 1][..])] {
+            let handle = MotionFieldHandle::pending_with_layout(layout);
+            handle
+                .begin_units(vacant(), units, per_band)
+                .expect("motion units");
+            let (last, first) = folds.split_last().unwrap();
+            for &band in first {
+                handle.fold_unit(band, &[]).expect("first fold");
+            }
+            assert!(matches!(
+                handle.fold_unit(*last, &[]),
+                Err(crate::DecodeError::HeaderState {
+                    source: crate::DecodeHeaderStateError::InvalidInterTemporalMotionState
+                })
+            ));
+            assert!(handle.field().is_none() && (0..3).all(|b| handle.band_settled(b)));
+        }
     }
 }

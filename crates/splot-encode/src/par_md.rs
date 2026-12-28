@@ -286,26 +286,29 @@ impl<'b> TrialCoder<'_, 'b> {
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU32;
+    use std::sync::atomic::Ordering;
+
     use splot_parallel::ThreadCount;
     use splot_recon::BitDepth;
 
+    use super::super::shape_guide::DROPPED;
     use crate::Encoder;
     use crate::config::{Config, RateControlMode};
     use crate::frame::SourceFrame;
     use crate::preset::Preset;
 
-    /// The stream of `frames` pictures of `w`x`h` at preset 0 with a short list of modes.
+    /// The stream of `frames` pictures of `w`x`h` with samples up to `contrast` above 0, at preset 0
+    /// with a short list of modes and `overrides`.
     fn encode(
-        (w, h, frames): (u32, u32, u32),
+        (w, h, frames, contrast): (u32, u32, u32, u32),
         bit_depth: BitDepth,
-        max_block_log2: &str,
+        overrides: &[(&str, &str)],
         threads: usize,
     ) -> Vec<u8> {
         let max_v = (1u32 << bit_depth.bits()) - 1;
         let mut config = Config::new(w, h);
         config.preset = Preset::new(0).unwrap();
         config.preset_overrides = [
-            ("max_block_log2", max_block_log2),
             ("min_block_log2", "4"),
             ("pd_window", "0"),
             ("full_trials", "3"),
@@ -317,8 +320,9 @@ mod tests {
             ("wiener_ns", "0"),
             ("gdf_candidates", "0"),
         ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .iter()
+        .chain(overrides)
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
         config.bit_depth = bit_depth;
         config.rate_control = RateControlMode::ConstantQp { qp: 128 };
@@ -328,7 +332,7 @@ mod tests {
         let mut out = Vec::new();
         for f in 0..frames {
             let y: Vec<u16> = (0..w * h)
-                .map(|i| (((i * 37 + f * 29 + (i / w) * 19) % 256) * max_v / 255) as u16)
+                .map(|i| (((i * 37 + f * 29 + (i / w) * 19) % (contrast + 1)) * max_v / 255) as u16)
                 .collect();
             let uv = vec![(max_v / 2) as u16; y.len() / 4];
             let frame = SourceFrame::new(&config, u64::from(f), [y, uv.clone(), uv]).unwrap();
@@ -347,19 +351,42 @@ mod tests {
     #[test]
     fn parallel_mode_trials_match_single_thread_byte_for_byte() {
         for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            let encode = |threads| encode((96, 64, 2), bit_depth, "5", threads);
+            let encode = |threads| {
+                encode(
+                    (96, 64, 2, 255),
+                    bit_depth,
+                    &[("max_block_log2", "5")],
+                    threads,
+                )
+            };
             assert_eq!(encode(1), encode(4), "bit_depth={bit_depth:?}");
         }
     }
 
     /// Superblocks above 64x64 have shape tasks with separate luma and chroma trees inside, and
-    /// the picture between the key and the base frame searches them in one pass.
+    /// the picture between the key and the base frame searches them in one pass. In a flat picture
+    /// the first search leaves out the first split, so what began before its end is dropped. The
+    /// facades of other threads have no segments.
     #[test]
     fn parallel_partition_shapes_match_single_thread_byte_for_byte() {
-        let encode = |threads| encode((128, 128, 3), BitDepth::Eight, "7", threads);
-        let alone = encode(1);
-        for threads in [2, 4, 12] {
-            assert!(encode(threads) == alone, "threads={threads}");
+        let dropped = || DROPPED.load(Ordering::Relaxed);
+        let before = dropped();
+        for (contrast, segmentation) in [(255, "0"), (0, "0"), (255, "1")] {
+            let overrides = [("max_block_log2", "7"), ("segmentation", segmentation)];
+            let encode = |threads| {
+                encode(
+                    (128, 128, 3, contrast),
+                    BitDepth::Eight,
+                    &overrides,
+                    threads,
+                )
+            };
+            let alone = encode(1);
+            for threads in [2, 4, 12] {
+                let case = (contrast, segmentation, threads);
+                assert!(encode(threads) == alone, "{case:?}");
+            }
         }
+        assert!(dropped() > before);
     }
 }

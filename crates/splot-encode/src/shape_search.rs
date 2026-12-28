@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::Result;
 use super::leaf_reuse::{SearchedLeaves, SharedLeaves, usable};
+use super::shape_guide::Guide;
 use crate::encoder_syntax::{Block, PartitionNode, SyntaxSnapshot};
 use crate::fast_md::ShapeCosts;
 use crate::placed::Placed;
@@ -35,7 +36,8 @@ pub(super) type NodeKey = (PartitionNode, bool, u128);
 pub(super) struct SharedSearch {
     pub(super) lambda: Lambda,
     pub(super) levels: Option<Levels>,
-    pub(super) shapes: Arc<ShapeCosts>,
+    /// What limits the shapes, or what a first search tells the next one.
+    pub(super) guide: Arc<Guide>,
     /// The margin of a first search ([`ShapeCosts::new`]).
     pub(super) margin: Option<u8>,
     pub(super) types: Arc<SharedTypes>,
@@ -48,6 +50,11 @@ pub(super) struct SharedSearch {
 }
 
 impl SharedSearch {
+    /// Whether the first search before this one still runs.
+    pub(super) fn is_early(&self) -> bool {
+        self.margin.is_none() && !self.guide.has_ended()
+    }
+
     /// What the last visit of a node before `place` found.
     pub(super) fn seen(&self, (node, place): Visit) -> Option<Arc<Seen>> {
         lock(&self.visits).last_before(place, node).cloned()
@@ -222,6 +229,28 @@ impl Limit {
 }
 
 impl Fork {
+    /// The shapes `candidates` of the current node of `own` in the extended mode and under the
+    /// budget of `limits`.
+    pub(super) fn new(
+        node: PartitionNode,
+        candidates: Candidates<PartitionNode>,
+        (extended, budget): (bool, Option<u128>),
+        own: &ShapeSearch,
+    ) -> Self {
+        let states = candidates.iter().map(|_| ShapeState::default()).collect();
+        Self {
+            node,
+            candidates,
+            extended,
+            budget,
+            spent: own.spent,
+            at: own.at,
+            above: own.above.clone(),
+            states: Mutex::new(states),
+            closed: AtomicBool::new(false),
+        }
+    }
+
     pub(super) fn area(&self) -> usize {
         let (w, h) = self.node.dimensions().unwrap_or_default();
         w * h
@@ -305,25 +334,28 @@ pub(super) enum Need {
     Before(Above),
     /// The end of a shape or a tree of the node.
     Tree(Above, Visit, Arc<SharedSearch>),
+    /// The first search of the block of the node.
+    Guide(Arc<Guide>, PartitionNode),
 }
 
 impl Need {
-    pub(super) const fn above(&self) -> &Above {
+    pub(super) const fn above(&self) -> Option<&Above> {
         match self {
-            Self::Shape(at) | Self::Before(at) | Self::Tree(at, ..) => at,
+            Self::Shape(at) | Self::Before(at) | Self::Tree(at, ..) => Some(at),
+            Self::Guide(..) => None,
         }
     }
 
     pub(super) fn met(&self) -> bool {
-        let Above { fork, shape } = self.above();
-        fork.is_closed()
+        self.above().is_some_and(|at| at.fork.is_closed())
             || match self {
-                Self::Shape(_) => fork.ended(*shape),
-                Self::Before(_) => fork.limit(*shape).is_some(),
-                Self::Tree(_, visit, shared) => {
+                Self::Shape(Above { fork, shape }) => fork.ended(*shape),
+                Self::Before(Above { fork, shape }) => fork.limit(*shape).is_some(),
+                Self::Tree(Above { fork, shape }, visit, shared) => {
                     fork.ended(*shape)
                         || matches!(shared.seen(*visit).as_deref(), Some(Seen::Tree(_)))
                 }
+                Self::Guide(guide, node) => guide.knows(*node),
             }
     }
 }
@@ -374,6 +406,8 @@ pub(crate) struct ShapeSearch {
     pub(super) outer: Vec<(Place, u128)>,
     /// The forks of the nodes above.
     pub(super) forks: Vec<Arc<Fork>>,
+    /// The fork of the superblock, when a task began with it before the end of the first search.
+    pub(super) begun: Option<Arc<Fork>>,
     /// How many repeated shapes the search is in, and how many it knows.
     pub(super) repeats: usize,
     pub(super) repeated: usize,
@@ -400,6 +434,7 @@ impl ShapeSearch {
             spent: 0,
             outer: Vec::new(),
             forks: Vec::new(),
+            begun: None,
             repeats,
             stale: false,
             reads: Reads::default(),
@@ -471,7 +506,7 @@ impl ShapeSearch {
 
 impl Drop for ShapeSearch {
     fn drop(&mut self) {
-        for fork in &self.forks {
+        for fork in self.forks.iter().chain(&self.begun) {
             fork.close(&self.shared);
         }
     }
