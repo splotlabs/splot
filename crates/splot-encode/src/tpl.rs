@@ -149,7 +149,52 @@ pub(crate) fn quantization_noise(qindex: u16, bit_depth: BitDepth) -> u32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FrameSignal {
+    #[default]
+    Cost,
+    Neutral,
+    Half,
+    Noise,
+}
+
+impl FrameSignal {
+    pub(crate) fn for_second_pass() -> crate::Result<Self> {
+        Ok(match std::env::var("SPLOT_RND_TPL").as_deref() {
+            Err(_) | Ok("stock") => Self::Cost,
+            Ok("neutral") => Self::Neutral,
+            Ok("half") => Self::Half,
+            Ok("noise") => Self::Noise,
+            _ => {
+                return Err(crate::Error::Unsupported {
+                    what: "unknown frame importance",
+                });
+            }
+        })
+    }
+
+    fn octaves(self, costs: u64, blocks: &[BlockLog]) -> u64 {
+        if self != Self::Noise {
+            return costs;
+        }
+        let (sum, total) = blocks.iter().fold((0_u64, 0_u64), |(sum, total), block| {
+            let weight = u64::from(block.weight);
+            (sum + weight * u64::from(block.log2), total + weight)
+        });
+        (sum + total / 2).checked_div(total).unwrap_or(costs)
+    }
+
+    fn apply(self, offset: i32) -> i16 {
+        match self {
+            Self::Half => (offset / 2) as i16,
+            Self::Neutral => 0,
+            Self::Cost | Self::Noise => offset as i16,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct TplOptions {
+    pub(crate) frame_signal: FrameSignal,
     pub(crate) dpb_multi_ref: bool,
     pub(crate) base_q8: Option<u8>,
     /// Whether the mini-GOPs have layers. Without them all frames count alike.
@@ -333,6 +378,7 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
             let gained: u64 = received.iter().map(|r| r.cost).sum();
             let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
             let octaves_q8 = u64::from(log2_ratio(importance_q8));
+            let octaves_q8 = options.frame_signal.octaves(octaves_q8, &passed.importance);
             let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
             let has_future = slot < last_slot || options.goes_on;
             let offset = if options.low_delay && !frame.is_intra() && !has_future {
@@ -357,7 +403,7 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                     complexity
                 },
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
-                qindex_offset: offset as i16,
+                qindex_offset: options.frame_signal.apply(offset),
                 block_importance: if frame.layer == 0
                     || !lookahead.visibility(frame.display_index).is_empty()
                 {
@@ -1007,6 +1053,30 @@ mod tests {
     }
 
     #[test]
+    fn frame_signal_is_a_replacement() {
+        let logs = [
+            BlockLog {
+                log2: 512,
+                weight: 1,
+                visibility: 2,
+            },
+            BlockLog {
+                log2: 0,
+                weight: 3,
+                visibility: 6,
+            },
+        ];
+        assert_eq!(FrameSignal::Noise.octaves(900, &logs), 128);
+        assert_eq!(FrameSignal::Noise.octaves(900, &[]), 900);
+        assert_eq!(FrameSignal::Cost.octaves(900, &logs), 900);
+        for offset in -48..=48 {
+            assert_eq!(FrameSignal::Cost.apply(offset), offset as i16);
+            assert_eq!(FrameSignal::Neutral.apply(offset), 0);
+            assert_eq!(FrameSignal::Half.apply(offset), (offset / 2) as i16);
+        }
+    }
+
+    #[test]
     fn analyze_with_dpb_and_pyramid_populates_all_frames_and_orders_layers() {
         let config = Config::new(64, 64);
         let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
@@ -1024,6 +1094,7 @@ mod tests {
             })
             .collect();
         let options = TplOptions {
+            frame_signal: FrameSignal::Cost,
             dpb_multi_ref: true,
             base_q8: None,
             layered: true,
