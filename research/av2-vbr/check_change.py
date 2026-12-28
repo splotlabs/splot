@@ -12,7 +12,7 @@ from measure import verify_input
 from smoke import SAMPLES
 
 
-def run(binary, original, folder):
+def run(binary, original, folder, grow=False):
     verify_input(original, SAMPLES["moving"])
     data = original.read_bytes()
     path = folder / "source.y4m"
@@ -42,7 +42,12 @@ def run(binary, original, folder):
         if not header.startswith(b"frame,pts,qp,bits"):
             raise ValueError(f"missing stats header {header}")
         with path.open("rb+") as f:
-            f.truncate(len(data) - 6 - 192 * 128 * 3 // 2)
+            stride = 6 + 192 * 128 * 3 // 2
+            if grow:
+                f.seek(0, 2)
+                f.write(data[-stride:])
+            else:
+                f.truncate(len(data) - stride)
         stats, err = child.communicate(timeout=120)
     after = y4m(path)
     print(
@@ -65,7 +70,8 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("binary")
     cli.add_argument("moving", type=Path)
+    cli.add_argument("--grow", action="store_true")
     args = cli.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        if not run(args.binary, args.moving, Path(tmp)):
+        if not run(args.binary, args.moving, Path(tmp), args.grow):
             raise SystemExit("did not reject or did not preserve the output")

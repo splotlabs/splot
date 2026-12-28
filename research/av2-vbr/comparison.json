@@ -1,0 +1,71 @@
+{
+  "base": "cf5101f23d4b4acba2b19bcefa198fc4e2adc17815cf68a928fa8502f2c88413",
+  "head": "232681518ff235e982486b88c8fa69517f3b3284bbedf306042a1df9a10a5eff",
+  "oracle": "b027e8673866d34180b88b3de76eafdda74a5625fce7efcda06d809713105e82",
+  "inputs": {
+    "moving": "3a0bc06c84529a6510aee19caffe3dae2dc98302bd7abc79a4fb0fae889b437f",
+    "zoom10": "5ccaf4d51a3f129face4b4f729cc40e559f276f8f23233fa9ae0cc120b0eaeb6"
+  },
+  "rows": {
+    "moving-normal": {
+      "ivf": "eee0d1c5c02bba8abbf5c8516d286f75a0d4b0880371ca4725114cf5e978842a",
+      "stats": "2c48f6dbc3c5b9fb3e9371396d4dd93897bb7bfd53e21942792ece7ef901ce82",
+      "payload_bytes": 57783,
+      "size": [
+        192,
+        128
+      ],
+      "raw": "fe4e28e103ddaec83592da504fb92bc52cfc1230893874a55a447f6a5ec1404a"
+    },
+    "moving-resize": {
+      "ivf": "d8d20fb12b81b5780cd93264558c05f9500d4244aa0c9480cf862c651d3e6379",
+      "stats": "5fa59befd60ea49c8442e93cba33eff8365192dd92278a23b6115cb711f20383",
+      "payload_bytes": 33053,
+      "size": [
+        128,
+        85
+      ],
+      "raw": "99ecf8a37410aaf31f8c73f7641f9ba35faf73e38a328f6848a1538f8a814af3"
+    },
+    "moving-ld": {
+      "ivf": "8f376a69c81b327b2ab232111ac8a860296c06c6bc0d701a2818ffa5f3faa134",
+      "stats": "8ff5588bc400e2f510643c9c05c047a3af7702a5fcfa93562fd0787d0da0b1e3",
+      "payload_bytes": 10107,
+      "size": [
+        192,
+        128
+      ],
+      "raw": "5b653e2c918db65a3fcaf01ffabfcec9979daf4ea7a6f56b11dedfc11526fb5d"
+    },
+    "zoom10-normal": {
+      "ivf": "08126e9d6e5e10dbedae39e750dba8625f8e42b6e7cbdc2b864d76a3046998c1",
+      "stats": "e548a9bd082441a3593f8808d201b50102a1853f0f4203d8c170f4217ab6e78d",
+      "payload_bytes": 38254,
+      "size": [
+        192,
+        128
+      ],
+      "raw": "03773060d2377b59b27f23da9de8345a84653b3d900c665ec2d5df4e240c4f5a"
+    },
+    "zoom10-resize": {
+      "ivf": "177445c4f4ad3a48ff2c0c56c26b50deba80c41c51dafb5582d7f0b9998aa70a",
+      "stats": "b88a1f7a5bfdab6eac041bd62e778ed9210a0266a8bcad1097bc6ff98a3d7ade",
+      "payload_bytes": 6645,
+      "size": [
+        128,
+        85
+      ],
+      "raw": "7737e5c5ef879a964d684fa26a1e8f632d217370960037fce299f47f67789754"
+    },
+    "zoom10-ld": {
+      "ivf": "812dbc69fa7cab6daf456b9cb56ee316c30eef5979f9010bd93ae5f52643d7e0",
+      "stats": "59bb1b4d73aa4c8e77abc0fbf49cf8670cfcae5cfb6c51eba38f0598ee19ec2b",
+      "payload_bytes": 3779,
+      "size": [
+        192,
+        128
+      ],
+      "raw": "0574b6f5078f13c0968027d6df67c4b95fb80667e3918ef88b99bb728d3035bb"
+    }
+  }
+}
