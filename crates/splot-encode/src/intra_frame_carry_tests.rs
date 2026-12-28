@@ -49,12 +49,12 @@ pub(super) fn planned_stream_frames(
     while let Some(len) = planner.next_len(queued, true) {
         queued -= len;
         for step in planner.plan(len).unwrap() {
+            let source = frame(config, step.display_index() as u32);
+            coder
+                .plan_grain(&step, grain::GrainInput::new(&source, None))
+                .unwrap();
             match step {
                 GopStep::Code(plan) => {
-                    let source = frame(config, plan.display_index as u32);
-                    coder
-                        .prepare_frame_grain(grain::GrainInput::new(&source, None), &plan)
-                        .unwrap();
                     let mut coded = coder
                         .code_frame(&coder.state, &source, &plan, qp, &[])
                         .unwrap();

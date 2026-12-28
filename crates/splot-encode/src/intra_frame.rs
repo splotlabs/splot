@@ -37,7 +37,7 @@ use crate::encoder::{CodedFrame, FrameCoder};
 pub(crate) use crate::error::coding;
 use crate::error::{Error, Result};
 use crate::frame::{SourceFrame, by_depth};
-use crate::gop::{self, GopFrame};
+use crate::gop::{self, GopFrame, GopStep};
 use crate::grain;
 use crate::intrabc::BvSearch;
 use crate::kernels::rdoq::{CoeffRates, QuantizedSpan, RdoqBlock, hide_parity, rdoq};
@@ -118,9 +118,7 @@ pub(crate) struct IntraFrameCoder {
     global_motion: [Option<[i32; 6]>; splot_core::headers::frame::REFS_PER_FRAME],
     /// What the plan knows about the next frames to code.
     pub(crate) window: PlannedWindow,
-    /// Show-existing frames output so far, which seed their film grain.
-    shown_existing: u64,
-    /// Film grain estimation, slot table, and prepared per-wave decisions.
+    /// The film grain of the planned frames.
     grain: grain::GrainSession,
     /// Active § 5.13 user-defined quantizer matrices (`quant_matrices == 4`).
     user_qm: Option<Arc<user_qm::UserQmConfig>>,
@@ -367,7 +365,6 @@ impl IntraFrameCoder {
             #[cfg(test)]
             global_motion: [None; splot_core::headers::frame::REFS_PER_FRAME],
             window: PlannedWindow::default(),
-            shown_existing: 0,
             grain,
             user_qm: user_qm.map(Arc::new),
             past: PastFrames::default(),
@@ -478,6 +475,7 @@ impl FrameCoder for IntraFrameCoder {
         if let Some(used) = frame.warp {
             self.state.warp_gate.record(used);
         }
+        self.grain.commit();
         let index = self.past.frames;
         self.past.frames += 1;
         if let Some(core) = frame.tip_output.take() {
@@ -506,7 +504,6 @@ impl FrameCoder for IntraFrameCoder {
         if frame.frame_type == FrameType::Key {
             self.past.key_frames = self.past.key_frames.wrapping_add(1);
             self.past.presentation.key(frame.display_index);
-            self.grain.commit_key();
         }
         Ok(())
     }
@@ -543,9 +540,11 @@ impl FrameCoder for IntraFrameCoder {
         flags: gop::ShowExistingFlags,
         display_index: u64,
     ) -> Result<Vec<u8>> {
-        let (film_grain, grain_obu) = self
-            .grain
-            .pop_sef_grain(self.params.tools.film_grain, &mut self.shown_existing)?;
+        let (film_grain, grain_obu) = if self.params.tools.film_grain {
+            self.grain.take_shown()?
+        } else {
+            (None, Vec::new())
+        };
         let tlayer = self
             .state
             .references
@@ -614,36 +613,25 @@ impl FrameCoder for IntraFrameCoder {
         self.set_tools(tools)
     }
 
-    fn start_grain_wave(&mut self) {
-        self.grain.start_wave();
-    }
-
-    fn prepare_frame_grain(&mut self, input: grain::GrainInput<'_>, plan: &GopFrame) -> Result<()> {
-        if self.params.tools.film_grain {
-            self.grain
-                .prepare_frame(input, plan, self.chroma, self.params.chroma)?;
-        }
-        Ok(())
-    }
-
-    fn prepare_sef_grain(
-        &mut self,
-        input: grain::GrainInput<'_>,
-        slot: u32,
-        leading: bool,
-    ) -> Result<()> {
+    fn plan_grain(&mut self, step: &GopStep, input: grain::GrainInput<'_>) -> Result<()> {
         if !self.params.tools.film_grain {
             return Ok(());
         }
-        let tlayer = self
-            .state
-            .references
-            .slot_tlayer_id(slot)
-            .ok_or(Error::Unsupported {
-                what: "a show-existing frame of a slot outside the sequence",
-            })?;
-        self.grain
-            .prepare_sef(input, self.chroma, self.params.chroma, tlayer, leading)
+        let (chroma, chroma_idc) = (self.chroma, self.params.chroma);
+        match *step {
+            GopStep::Code(plan) => self.grain.plan_frame(input, &plan, chroma, chroma_idc),
+            GopStep::ShowExisting { slot, leading, .. } => {
+                let tlayer =
+                    self.state
+                        .references
+                        .slot_tlayer_id(slot)
+                        .ok_or(Error::Unsupported {
+                            what: "a show-existing frame of a slot outside the sequence",
+                        })?;
+                self.grain
+                    .plan_shown(input, chroma, chroma_idc, tlayer, leading)
+            }
+        }
     }
 }
 
@@ -910,7 +898,7 @@ impl IntraFrameCoder {
             Vec::new()
         };
         let (film_grain, grain_obu) = if self.params.tools.film_grain {
-            self.grain.frame_grain(plan)?
+            self.grain.of_frame(plan)?
         } else {
             (None, &[][..])
         };
