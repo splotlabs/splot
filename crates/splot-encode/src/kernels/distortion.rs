@@ -1492,13 +1492,9 @@ fn residual_kernel<S: Simd, T: ReconSample>(
     );
 }
 
-/// The SATD tile side for `dims`: 8 when both sides allow it, else 4.
-pub(super) fn satd_tile(dims: BlockDims) -> usize {
-    if dims.width() >= 8 && dims.height() >= 8 {
-        8
-    } else {
-        4
-    }
+/// Tile side of the unnormalized Hadamard transform, also the scale for SAD costs.
+pub(crate) const fn satd_tile(w: usize, h: usize) -> u64 {
+    if w >= 8 && h >= 8 { 8 } else { 4 }
 }
 
 #[cfg(test)]
@@ -1509,7 +1505,7 @@ pub(super) fn satd_scalar<T: ReconSample>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u64 {
-    let tile = satd_tile(dims);
+    let tile = satd_tile(dims.width(), dims.height()) as usize;
     let mut residual = vec![0; dims.width() * dims.height()];
     residual_scalar(
         None,
@@ -1580,7 +1576,7 @@ pub(crate) fn satd_with<T: ReconSample>(
         return super::encode_simd!(backend, simd => satd8x8_with(simd,src,pred));
     }
     let size = (dims.width(), dims.height());
-    if satd_tile(dims) == 4 {
+    if satd_tile(dims.width(), dims.height()) == 4 {
         return super::encode_simd!(backend, simd => satd4x4_tiles(simd, src, pred, size));
     }
     if let Some(sum) = splot_recon::encode_v4::distortion::satd_8x8_block_v4(

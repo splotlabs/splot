@@ -358,7 +358,7 @@ fn refine_direction(
 /// The score scale of the intra search on a block: SATD tiles of side 8 (or 4)
 /// scale each coefficient by their side.
 fn intra_scale(lambda: Lambda, (w, h): (usize, usize)) -> (Lambda, u64) {
-    let rate_scale = if w.min(h) >= 8 { 8 } else { 4 };
+    let rate_scale = crate::kernels::satd_tile(w, h);
     (lambda, rate_scale * lambda.sse_per_bit_q16().isqrt())
 }
 

@@ -80,10 +80,8 @@ impl Slots {
             .is_none_or(|inter| cost * 16 <= inter.cost * margin_pct)
     }
 
-    /// Prices `pred` and offers it to `slot` and `second`; returns its raw
-    /// and its scaled cost. A candidate whose SATD alone is no less than the
-    /// last of these slots and than `also`, a cost that the caller compares
-    /// with, cannot win: it is not priced and costs `u64::MAX`.
+    /// Prices `pred` and offers it to the slots. Returns `u64::MAX` without
+    /// pricing when the SATD alone cannot beat the last slot or `also`.
     #[inline(never)]
     fn push_inter(
         slot: &mut Option<ScoredCandidate>,
@@ -93,15 +91,13 @@ impl Slots {
         pred: InterPrediction,
         (satd, also): (u64, u64),
         fallback_bits: u32,
-    ) -> crate::tile_writer::Result<(u64, u64)> {
+    ) -> crate::tile_writer::Result<u64> {
         let last = second.as_deref().unwrap_or(slot);
         if satd >= also && last.is_some_and(|last| satd >= last.cost) {
-            return Ok((u64::MAX, u64::MAX));
+            return Ok(u64::MAX);
         }
         let bits = price_inter_bits(syntax, leaf, pred, fallback_bits)?;
-        let rate_cost = motion.bits_cost(bits);
-        let raw_cost = satd.saturating_add(rate_cost);
-        let cost = satd.saturating_add(rate_scale * rate_cost);
+        let cost = satd.saturating_add(rate_scale * motion.bits_cost(bits));
         let choice = LeafChoice::inter(pred);
         if let Some((trace, lambda)) = trace {
             let scale = (lambda, rate_scale * motion.sad_lambda_q8());
@@ -112,7 +108,7 @@ impl Slots {
             Some(sec) => Self::update_pair(slot, sec, cand),
             None => Self::update(slot, cand),
         }
-        Ok((raw_cost, cost))
+        Ok(cost)
     }
 
     #[inline(never)]
@@ -307,7 +303,7 @@ fn inter_shortlist(
     let screen_tools = inputs.preset.palette || inputs.preset.fsc || coder.intrabc.is_some();
     let (_, _, w, h) = rect;
     let eval_filter = InterpolationFilter::EightTap;
-    let rate_scale: u64 = if w.min(h) >= 8 { 8 } else { 4 };
+    let rate_scale = crate::kernels::satd_tile(w, h);
     let area = (w * h) as u64;
     let traced = coder.trace.as_ref().map_or(0, SearchTrace::len);
     let ref_count = syntax.reference_count();
@@ -375,9 +371,21 @@ fn inter_shortlist(
     );
 
     let mut searched_mvs: [Option<(MotionVector, u64)>; 4] = [None; 4];
+    let push_new = |slots: &mut Slots, trace: Option<&mut SearchTrace>, (cost, satd, pred)| {
+        let choice = LeafChoice::inter(pred);
+        if let Some(trace) = trace {
+            let scale = (lambda, rate_scale * motion.sad_lambda_q8());
+            trace_estimated(trace, leaf, scale, 0..1, choice, (satd, cost - satd));
+        }
+        Slots::update_pair(
+            &mut slots.best_new,
+            &mut slots.second_new,
+            ScoredCandidate { cost, satd, choice },
+        );
+    };
     let mut best_single_satd = u64::MAX;
     let mut best_sad0 = u64::MAX;
-    let mut best_single: Option<(usize, InterModes, u64, u64)> = None;
+    let mut best_single: Option<(InterModes, u64)> = None;
 
     for (rf, mvs) in all_mvs_buf.iter().enumerate() {
         if bru_ref == Some(rf) {
@@ -400,18 +408,18 @@ fn inter_shortlist(
             }
             let modes = single_inter_modes(rf, InterMode::Near, drl, MotionVector::default());
             let pred = InterPrediction::Single(modes);
-            let (raw_cost, cost) = Slots::push_inter(
+            let cost = Slots::push_inter(
                 &mut slots.best_mvp,
                 Some(&mut slots.second_mvp),
                 (syntax, motion, leaf, rate_scale),
                 coder.trace.as_mut().map(|t| (t, lambda)),
                 pred,
-                (satd, best_single.map_or(u64::MAX, |(.., cost)| cost)),
+                (satd, best_single.map_or(u64::MAX, |(_, cost)| cost)),
                 3 + drl as u32 + rf as u32,
             )?;
             best_single_satd = best_single_satd.min(satd);
-            if best_single.is_none_or(|(.., bc)| cost < bc) {
-                best_single = Some((rf, modes, raw_cost, cost));
+            if best_single.is_none_or(|(_, bc)| cost < bc) {
+                best_single = Some((modes, cost));
             }
             if satd == 0 && rf == 0 && drl == 0 {
                 return Ok(single_shortlist(
@@ -426,18 +434,18 @@ fn inter_shortlist(
             let satd = costs.satd(syntax, (rf, mvs.global))?;
             let modes = single_inter_modes(rf, InterMode::Global, 0, MotionVector::default());
             let pred = InterPrediction::Single(modes);
-            let (raw_cost, cost) = Slots::push_inter(
+            let cost = Slots::push_inter(
                 &mut slots.best_mvp,
                 Some(&mut slots.second_mvp),
                 (syntax, motion, leaf, rate_scale),
                 coder.trace.as_mut().map(|t| (t, lambda)),
                 pred,
-                (satd, best_single.map_or(u64::MAX, |(.., cost)| cost)),
+                (satd, best_single.map_or(u64::MAX, |(_, cost)| cost)),
                 4 + rf as u32,
             )?;
             best_single_satd = best_single_satd.min(satd);
-            if best_single.is_none_or(|(.., bc)| cost < bc) {
-                best_single = Some((rf, modes, raw_cost, cost));
+            if best_single.is_none_or(|(_, bc)| cost < bc) {
+                best_single = Some((modes, cost));
             }
         }
 
@@ -483,28 +491,18 @@ fn inter_shortlist(
             let modes = single_inter_modes(rf, InterMode::New, drl, snapped);
             let pred = InterPrediction::Single(modes);
             let satd = costs.satd(syntax, (rf, snapped))?;
-            let raw_cost = satd.saturating_add(motion.bits_cost(bits));
             let cost = satd.saturating_add(rate_scale * motion.bits_cost(bits));
             best_single_satd = best_single_satd.min(satd);
             if rf < searched_mvs.len() {
                 searched_mvs[rf] = Some((snapped, satd));
             }
-            if best_single.is_none_or(|(.., bc)| cost < bc) {
-                best_single = Some((rf, modes, raw_cost, cost));
+            if best_single.is_none_or(|(_, bc)| cost < bc) {
+                best_single = Some((modes, cost));
             }
             let dup =
                 snapped == mvs.global || mvs.near.iter().take(near_limit).any(|&n| n == snapped);
             if !dup {
-                let choice = LeafChoice::inter(pred);
-                if let Some(trace) = &mut coder.trace {
-                    let scale = (lambda, rate_scale * motion.sad_lambda_q8());
-                    trace_estimated(trace, leaf, scale, 0..1, choice, (satd, cost - satd));
-                }
-                Slots::update_pair(
-                    &mut slots.best_new,
-                    &mut slots.second_new,
-                    ScoredCandidate { cost, satd, choice },
-                );
+                push_new(&mut slots, coder.trace.as_mut(), (cost, satd, pred));
             }
         }
     }
@@ -739,27 +737,18 @@ fn inter_shortlist(
 
     if w.min(h) >= 8
         && best_single_satd > area
-        && let Some((rf, modes, _, scaled_cost)) = best_single
+        && let Some((modes, cost)) = best_single
     {
         if inputs.preset.warp > 0 {
+            let rf = modes.ref_frame;
             let warp_mv = searched_mvs
                 .get(rf)
                 .and_then(|x| *x)
                 .map_or(modes.mv, |(m, _)| m);
-            let beat = slots
-                .best_comp
-                .map_or(scaled_cost, |comp| scaled_cost.min(comp.cost));
+            let beat = slots.best_comp.map_or(cost, |comp| cost.min(comp.cost));
             let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, beat), 1)?;
-            if let Some(&(_, satd, wpred)) = warps.first() {
-                Slots::push_inter(
-                    &mut slots.best_new,
-                    Some(&mut slots.second_new),
-                    (syntax, motion, leaf, rate_scale),
-                    coder.trace.as_mut().map(|t| (t, lambda)),
-                    wpred,
-                    (satd, 0),
-                    6,
-                )?;
+            if let Some(&warp) = warps.first() {
+                push_new(&mut slots, coder.trace.as_mut(), warp);
             }
         }
         if syntax.allow_bawp() {

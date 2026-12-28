@@ -454,7 +454,7 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
                 (black_box(pred), stride),
                 dims
             ));
-        let satd = format!("encoder-satd-tile{}", distortion::satd_tile(dims));
+        let satd = format!("encoder-satd-tile{}", distortion::satd_tile(width, height));
         let implementation = Implementation::with_v4(&satd, width >= 32);
         workload("satd").entry(
             implementation,
