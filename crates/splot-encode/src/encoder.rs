@@ -1569,9 +1569,12 @@ fn can_adapt_mini_gop(
         && params.ref_slots() >= 6
 }
 
+/// The most frames that a mini-GOP of VBR and CBR grows to. They pick one base
+/// qindex per mini-GOP, so they get shorter ones than constant quality.
+const BITRATE_MINI_GOP_FRAMES: u8 = 16;
+
 /// The most frames that a mini-GOP grows to, `None` when it keeps the size of
-/// the preset. A bitrate controller picks one base qindex per mini-GOP, so it
-/// gets shorter ones.
+/// the preset.
 fn longest_mini_gop(
     config: &Config,
     params: &PresetParams,
@@ -1579,8 +1582,11 @@ fn longest_mini_gop(
     tpl_pyramid: bool,
 ) -> Option<u8> {
     let base = base_mini_gop_size(config, params);
-    let bitrate = config.rate_control.has_target_bitrate();
-    let longest = base.max(if bitrate { 16 } else { 32 });
+    let longest = base.max(if config.rate_control.has_target_bitrate() {
+        BITRATE_MINI_GOP_FRAMES
+    } else {
+        32
+    });
     (base > 2
         && can_adapt_mini_gop(config, params, custom_rate_control, tpl_pyramid)
         && params.ref_slots() >= params.required_slots(longest))
@@ -1663,15 +1669,17 @@ pub(crate) fn overlaps(config: &Config, params: &PresetParams, custom_rate_contr
         && reference_layers(config, params) != u8::MAX
 }
 
-/// The lookahead of VBR and CBR at every preset and key interval: three mini-GOPs
-/// of 16 frames and ten more. Their rate controllers plan all of it.
-const BITRATE_LOOKAHEAD_FRAMES: usize = 58;
+/// The lookahead of VBR and CBR at every key interval: three of their longest
+/// mini-GOPs and ten more frames. Their rate controllers plan all of it.
+fn bitrate_lookahead_frames(config: &Config, params: &PresetParams) -> usize {
+    3 * usize::from(base_mini_gop_size(config, params).max(BITRATE_MINI_GOP_FRAMES)) + 10
+}
 
 /// The frames the encoder queues before it plans: the preset's
 /// `lookahead_frames`, and at least two mini-GOPs under a limit of
 /// [`reference_layers`]. When their waves overlap, one mini-GOP waits while the
 /// next is planned: a short one then sees half a mini-GOP after its base frame.
-/// With a target bitrate and hidden frames, [`BITRATE_LOOKAHEAD_FRAMES`] if that
+/// With a target bitrate and hidden frames, [`bitrate_lookahead_frames`] if that
 /// is more.
 fn lookahead_frames(
     config: &Config,
@@ -1690,7 +1698,7 @@ fn lookahead_frames(
     };
     let mut frames = run.max(usize::from(params.lookahead_frames));
     if config.rate_control.has_target_bitrate() && mini_gop_size > 1 {
-        frames = frames.max(BITRATE_LOOKAHEAD_FRAMES);
+        frames = frames.max(bitrate_lookahead_frames(config, params));
     }
     if let Some(longest) = longest_mini_gop(config, params, custom_rate_control, tpl_pyramid) {
         let longest = usize::from(longest);

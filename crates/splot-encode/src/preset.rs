@@ -227,8 +227,9 @@ pub struct PresetParams {
     /// frames between hierarchically. A key frame or the end of the input
     /// splits the last frames into powers of two. `8` in every row.
     pub mini_gop_size: u8,
-    /// The mini-GOP of VBR and CBR, at most `mini_gop_size`: their rate
-    /// controllers pick one base qindex per mini-GOP.
+    /// The mini-GOP of VBR and CBR, at most `mini_gop_size`. `8` in every row of
+    /// natural content. Screen content has `2` at preset 9 and `1` at preset 10,
+    /// where a scroll frame far from its reference cannot copy the text.
     pub bitrate_mini_gop_size: u8,
     /// Frames the lookahead analyses before the next mini-GOP is coded, at
     /// least `mini_gop_size`; scene cuts and the temporal model see this

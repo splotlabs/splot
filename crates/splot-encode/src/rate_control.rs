@@ -202,7 +202,7 @@ pub const MAX_BITRATE_KBPS: u32 = 1_000_000;
 pub const MAX_BUFFER_MS: u32 = 600_000;
 /// Initial 8-bit `k` in Q8. Complexity stays in 8-bit units. Only this
 /// prior needs to scale with sample depth, as observations use native steps.
-const INITIAL_MODEL_Q8: [u64; CLASSES] = [40 << 8, 20 << 8, 10 << 8, 8 << 8];
+const INITIAL_MODEL_Q8: [u64; CLASSES] = [40 << 8, 32 << 8, 17 << 8, 11 << 8];
 /// Half a step octave without credit. A larger drop can spend the window budget
 /// refining a coarse reference even when lookahead sees little motion.
 const INTER_QINDEX_DROP: u16 = 12;
@@ -585,11 +585,15 @@ impl Vbr {
     fn fit_window(&self, window: &[FramePlanInfo], budget: u64, max: u16) -> u16 {
         first_fitting_qindex(1, max, |base| {
             let debit = |left: u64, info: &FramePlanInfo| {
-                let q = with_offset(base, info.qindex_offset, info.bit_depth);
-                left.checked_sub(self.charge(window, info, self.predict(info, q)))
+                left.checked_sub(self.charge(window, info, self.predict_at(base, info)))
             };
             window.iter().try_fold(budget, debit).is_some()
         })
+    }
+
+    /// [`Self::predict`] at the qindex of the frame in a plan with this base.
+    fn predict_at(&self, base: u16, info: &FramePlanInfo) -> u64 {
+        self.predict(info, with_offset(base, info.qindex_offset, info.bit_depth))
     }
 
     fn plan_screen_window(
@@ -850,6 +854,9 @@ pub struct Cbr {
     /// The predicted drift of the frames of this wave that have a qindex.
     pending: i64,
     key_reserve: u64,
+    /// The lowest base qindex at which the window fits the buffer. It holds for one
+    /// plan: the base of the budget does not remember it.
+    buffer_base: u16,
     /// Inter pictures after the anchor in a closing plan, in reverse coding order.
     tail: Vec<FramePlanInfo>,
 }
@@ -881,7 +888,44 @@ impl Cbr {
             buffer_bits,
             pending: 0,
             key_reserve: 0,
+            buffer_base: 1,
             tail: Vec::new(),
+        })
+    }
+
+    fn base(&self) -> u16 {
+        self.vbr.base.max(self.buffer_base)
+    }
+
+    /// The lowest base qindex at which a natural key and the mini-GOP after it, or the
+    /// next mini-GOP, never overflow the encoder buffer. Without it a key takes the bits
+    /// of the base frame that the whole mini-GOP copies. Later frames have a later plan.
+    /// The buffer drains when a frame is shown, so a hidden frame shares that with the
+    /// next frame shown.
+    fn fit_buffer(&self, window: &[FramePlanInfo]) -> u16 {
+        let anchor = window.iter().find(|f| f.frame_type == FrameType::Inter);
+        let Some(anchor) = anchor.filter(|info| !info.is_screen) else {
+            return 1;
+        };
+        let coded = window.partition_point(|f| f.display_index <= anchor.display_index);
+        let window = &window[..coded];
+        let mut shown: Vec<u64> = window.iter().map(|info| info.display_index).collect();
+        for i in (1..shown.len()).rev() {
+            shown[i - 1] = shown[i - 1].min(shown[i]);
+        }
+        let (lowest, highest) = (-self.vbr.drift_limits.0, self.vbr.drift_limits.1);
+        first_fitting_qindex(1, highest_base(window, anchor.bit_depth), |base| {
+            let mut drift = self.vbr.drift;
+            let mut before = shown[0];
+            window.iter().zip(&shown).all(|(info, &shown)| {
+                let drained = self.vbr.frame_bits.saturating_mul(shown - before);
+                before = shown;
+                drift = drift
+                    .saturating_sub_unsigned(drained)
+                    .max(lowest)
+                    .saturating_add_unsigned(self.vbr.predict_at(base, info));
+                drift <= highest
+            })
         })
     }
 
@@ -915,8 +959,7 @@ impl Cbr {
             .saturating_sub(spent)
             .max(0) as u64;
         let estimate = self.tail.iter().fold(0u64, |sum, f| {
-            let q = with_offset(self.vbr.base, f.qindex_offset, f.bit_depth);
-            sum.saturating_add(self.vbr.predict(f, q))
+            sum.saturating_add(self.vbr.predict_at(self.base(), f))
         });
         let delta = log2_q8(estimate.saturating_add(frame)) - log2_q8(budget.saturating_add(frame));
         (delta * 10 / 256).clamp(-8, 8) as i16
@@ -941,6 +984,7 @@ impl RateController for Cbr {
             }
         }
         self.vbr.plan_window(window);
+        self.buffer_base = self.fit_buffer(window);
         self.tail.clear();
         let Some(first) = window.first() else {
             return;
@@ -959,7 +1003,8 @@ impl RateController for Cbr {
 
     /// Adjust the closing plan before enforcing the decoder buffer limit.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
-        let mut qindex = self.vbr.frame_qp(info);
+        let limit = with_offset(self.buffer_base, info.qindex_offset, info.bit_depth);
+        let mut qindex = self.vbr.frame_qp(info).max(limit);
         if self
             .tail
             .last()
@@ -1004,7 +1049,7 @@ impl RateController for Cbr {
     }
 
     fn window_base_qindex(&self) -> Option<u16> {
-        self.vbr.window_base_qindex()
+        (self.vbr.planned_end > 0).then(|| self.base())
     }
 
     fn update(&mut self, stats: &FrameStats) {

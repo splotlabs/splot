@@ -1141,6 +1141,41 @@ fn cbr_keeps_a_whole_wave_inside_the_buffer() {
 /// never underflow or overflow it, and the first second spends more the
 /// fuller the buffer starts.
 #[test]
+fn a_cbr_key_leaves_room_for_the_mini_gop_after_it() {
+    let hidden = [(0, 0, -50), (4, 0, -32), (2, 1, -16), (1, 2, 0), (3, 2, 0)];
+    let still = (5..58).map(|display| (display, 2, 0));
+    let window: Vec<_> = (0..)
+        .zip(hidden.into_iter().chain(still))
+        .map(|(index, (display_index, layer, offset))| {
+            let kind = if index == 0 {
+                FrameType::Key
+            } else {
+                FrameType::Inter
+            };
+            FramePlanInfo {
+                display_index,
+                layer,
+                complexity: if index < 5 { 50_000 } else { 1_000 },
+                ..plan(index, kind, offset)
+            }
+        })
+        .collect();
+    let mut cbr = Cbr::new(200, (1000, 500), (30, 1)).unwrap();
+    cbr.plan_window(&window);
+    let sizes: Vec<_> = window[..4]
+        .iter()
+        .map(|info| {
+            let qindex = cbr.frame_qp(info);
+            cbr.vbr.predict(info, qindex)
+        })
+        .collect();
+    let room = 200 * 500 + 200_000 / 30;
+    let used = sizes.iter().sum::<u64>();
+    assert!(used <= room, "{sizes:?} in {room} bits");
+    assert!(used > room * 9 / 10, "{sizes:?} in {room} bits");
+}
+
+#[test]
 fn cbr_keeps_the_decoder_buffer_from_any_initial_level() {
     let (frame_bits, buffer) = (200_000 / 30, 200 * 500);
     let mut first_second = Vec::new();
