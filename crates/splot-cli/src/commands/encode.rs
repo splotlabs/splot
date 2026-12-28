@@ -122,9 +122,9 @@ struct EncodeArgs {
     /// How to hold --bitrate [default: vbr].
     #[arg(long, value_name = "MODE", value_enum, requires = "bitrate", conflicts_with_all = ["crf", "max_bitrate", "qp", "lossless"], help_heading = RATE)]
     rc: Option<RcMode>,
-    /// Read the input two times, to give each frame its share of --bitrate.
+    /// Read the input twice to give each frame its share of --bitrate.
     ///
-    /// The first pass codes at half size. Needs VBR and an input file, not standard input.
+    /// Analyze at half size. Use VBR and a stable, seekable Y4M file.
     #[arg(long, requires = "bitrate", conflicts_with_all = ["crf", "max_bitrate", "qp", "lossless"], help_heading = RATE, hide_short_help = true)]
     two_pass: bool,
     /// Decoder buffer, in milliseconds [default: 1000].
@@ -577,7 +577,12 @@ mod tests {
         fs::File::create_new(&req.output)?.write_all(b"keep")?;
         let header = b"YUV4MPEG2 W96 H64 F30:1 Ip C420jpeg\n";
         let samples = [100; 96 * 64 * 3 / 2];
-        for (analysis, expected) in [(true, "header changed"), (false, "different frame counts")] {
+        for (count, expected) in [
+            (3, "header changed"),
+            (2, "different frame counts"),
+            (4, "different frame counts"),
+        ] {
+            let analysis = count == 3;
             input.rewind()?;
             input.write_all(header)?;
             for _ in 0..3 {
@@ -591,6 +596,10 @@ mod tests {
                         input.rewind().and_then(|()| {
                             input.write_all(b"YUV4MPEG2 W96 H64 F60:1 Ip C420jpeg\n")
                         })
+                    } else if count == 4 {
+                        input
+                            .write_all(b"FRAME\n")
+                            .and_then(|()| input.write_all(&samples))
                     } else {
                         input.set_len((header.len() + 2 * (6 + samples.len())) as u64)
                     });
@@ -603,6 +612,9 @@ mod tests {
             );
             assert_eq!(fs::read(&req.output)?, b"keep");
         }
+        req.sequence_change.push((1, 64, 64));
+        let err = cli_driver::run(&req, &mut |_| ());
+        assert!(matches!(err, Err(msg) if msg.contains("--sequence-change")));
         fs::remove_file(req.input)?;
         fs::remove_file(req.output)?;
         Ok(())

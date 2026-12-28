@@ -527,6 +527,14 @@ pub fn run(
     if req.stats && req.output.as_os_str() == "-" {
         return Err("--stats and -o - cannot both write to standard output".to_owned());
     }
+    if req.two_pass {
+        if req.cbr || req.bitrate.is_none() {
+            return Err("--two-pass needs VBR".to_owned());
+        }
+        if !req.sequence_change.is_empty() {
+            return Err("--two-pass cannot be used with --sequence-change".to_owned());
+        }
+    }
     let mut input_info = None;
     let file = if req.input.as_os_str() == "-" {
         None
@@ -547,6 +555,17 @@ pub fn run(
             "failed to inspect input file".to_owned()
         })?);
         Some(file)
+    };
+    let analysis_input = if req.two_pass {
+        let Some(mut input) = file.as_ref() else {
+            return Err("--two-pass needs a seekable input file".to_owned());
+        };
+        ctx(input.stream_position(), || {
+            "--two-pass needs a seekable input file".to_owned()
+        })?;
+        Some(input)
+    } else {
+        None
     };
     let input_reader = || {
         let input: Box<dyn Read + '_> = match &file {
@@ -670,16 +689,10 @@ pub fn run(
         .or_else(|| (limit != u64::MAX).then_some(limit));
     config.frame_count_hint = frames;
     let mut setup = config.clone();
-    if req.two_pass {
+    if let Some(mut input) = analysis_input {
         ctx(config.validate(), || {
             "failed to create the encoder".to_owned()
         })?;
-        if req.cbr {
-            return Err("--two-pass needs VBR, not --rc cbr".to_owned());
-        }
-        let Some(mut input) = file.as_ref() else {
-            return Err("--two-pass reads the input twice and needs a file, not stdin".to_owned());
-        };
         setup.first_pass = first_pass(&mut reader, &config, limit, on_event)?;
         ctx(input.rewind(), || {
             "failed to rewind the two-pass input".to_owned()
@@ -689,6 +702,7 @@ pub fn run(
             return Err("the Y4M header changed between passes".to_owned());
         }
     }
+    let accepted = setup.first_pass.len() as u64;
     let mut encoder = ctx(Encoder::new(setup), || {
         "failed to create the encoder".to_owned()
     })?;
@@ -752,12 +766,15 @@ pub fn run(
     let mut next_change = 0usize;
     let mut frames_read = 0u64;
     for pts in 0..limit {
-        let Some(frame) = ctx(reader.read_source(&config, pts), || {
+        let frame = ctx(reader.read_source(&config, pts), || {
             "failed to read Y4M input".to_owned()
-        })?
-        else {
-            break;
-        };
+        })?;
+        if req.two_pass && frame.is_some() != (pts < accepted) {
+            return Err(format!(
+                "the two passes read different frame counts (first pass {accepted}, mismatch at index {pts})"
+            ));
+        }
+        let Some(frame) = frame else { break };
         frames_read += 1;
         if let Some(&(_, width, height)) = req
             .sequence_change
@@ -792,12 +809,6 @@ pub fn run(
     if let Some(&(frame, _, _)) = req.sequence_change.get(next_change) {
         return Err(format!(
             "--sequence-change at frame {frame} was not reached (input ended after {frames_read} frames)"
-        ));
-    }
-    let accepted = encoder.config().first_pass.len();
-    if req.two_pass && frames_read != accepted as u64 {
-        return Err(format!(
-            "the two passes read different frame counts ({accepted} and {frames_read})"
         ));
     }
     encoder.flush().map_err(|e| e.to_string())?;
