@@ -301,16 +301,15 @@ fn staged_search(
         lambda,
         (inputs.preset, inputs.context),
     )?;
+    if let Some(types) = &mut coder.types {
+        types.clear()?;
+    }
     let mut memo = PartitionMemo::default();
     let mut trial = FastPartitionCoder::new(syntax, coder, (inputs, lambda), costs);
-    let helped = match &trial.costs {
-        Some(costs) => {
-            let limits = (Arc::default(), Some(costs.margin));
-            let mut parts = trial.parts();
-            parts.share_search(inputs.preset, (lambda, levels.as_ref()), limits)
-        }
-        None => None,
-    };
+    let margin = trial.costs.as_ref().map(|costs| costs.margin);
+    let limits = (Arc::default(), margin);
+    let mut parts = trial.parts();
+    let helped = parts.share_search(inputs.preset, (lambda, levels.as_ref()), limits);
     let (preset, levels) = (inputs.preset, levels.as_ref());
     let search = search_guided_with_memo(&mut trial, root, preset, lambda, levels, &mut memo);
     let result = run_search(helped.as_ref(), search);

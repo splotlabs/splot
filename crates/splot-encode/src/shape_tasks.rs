@@ -217,7 +217,7 @@ async fn search_shape<'a>(
     };
     let sources = workers.take_sources(&mut worker);
     let TrialWorker { syntax, coder, .. } = &mut *worker;
-    let lambda = shared.lambda;
+    let (lambda, inputs) = (shared.lambda, workers.inputs);
     let own = (&above, &shared, &link);
     let result = match (sources, shared.margin, &workers.guide) {
         (Err(error), ..) => Err(error),
@@ -234,16 +234,22 @@ async fn search_shape<'a>(
                 result
             })
         }
+        _ if inputs.level > 0 => {
+            coder.workers = Some(Arc::clone(&workers));
+            let mut trial = FastPartitionCoder::new(syntax, coder, (inputs, lambda), None);
+            trial.luma_tree = luma;
+            search_again(&mut trial, own, (&workers, inputs.preset), &start).await
+        }
         _ => {
             coder.workers = Some(Arc::clone(&workers));
             let scratch = TrialScratch {
                 luma,
                 ..TrialScratch::default()
             };
-            let (preset, motion) = (workers.preset, workers.motion);
+            let (preset, motion) = (inputs.preset, inputs.motion);
             let mut trial =
                 TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
-            trial.reference_intra = workers.reference_intra;
+            trial.reference_intra = inputs.reference_intra;
             trial.shapes = Arc::clone(&shared.shapes);
             search_again(&mut trial, own, (&workers, preset), &start).await
         }
