@@ -364,6 +364,8 @@ pub struct Vbr {
     screen_key_weight: u128,
     screen_inter_weight: u128,
     screen_inter_count: u64,
+    /// The most bits that the last plan of a screen window allows a key frame.
+    screen_key_limit: u64,
 }
 
 impl Vbr {
@@ -402,6 +404,7 @@ impl Vbr {
             budgets: Vec::new(),
             screen_ref_qp: u16::MAX,
             screen_key_weight: 0,
+            screen_key_limit: 0,
             screen_inter_weight: 0,
             screen_inter_count: 0,
         }
@@ -661,11 +664,16 @@ impl Vbr {
                 sum.checked_add(charge)
             })
         };
+        let key_limit = |budget: u64| {
+            let bits = u128::from(budget) * key_h as u128 / frames as u128;
+            u64::try_from(bits).unwrap_or(u64::MAX)
+        };
         if is_first {
             self.base = first_fitting_qindex(1, max, |b| {
                 win_bits(b, key_h).is_some_and(|bits| bits <= target as u64)
             });
             self.ending_limit = self.base;
+            self.screen_key_limit = key_limit(target as u64);
             return;
         }
         let proj = if ending {
@@ -744,6 +752,7 @@ impl Vbr {
             let future_bits = future.saturating_mul(avg_inter / d + key_reserve_w / d);
             u128::from(wb_key).saturating_add(future_bits) <= proj_budget
         });
+        self.screen_key_limit = key_limit(win_budget);
         let (mut fall, mut rise) = SCREEN_QINDEX_STEPS;
         if all_flat {
             fall = 24;
@@ -842,11 +851,16 @@ impl RateController for Vbr {
     }
 
     /// The budget of the frame and the largest overspend that the drift holds:
-    /// VBR never repays more. Screen content has no limit, because the size of
-    /// its frames hardly depends on the qindex.
+    /// VBR never repays more. A key frame of screen content may take what its plan
+    /// allows, because its size is only known when it is coded: a flat background
+    /// with faint noise costs far more below the step that removes the noise. The
+    /// size of the other screen frames hardly depends on the qindex: no limit.
     fn frame_limit(&self, info: &FramePlanInfo) -> Option<u64> {
+        if info.is_screen {
+            return (info.frame_type == FrameType::Key).then_some(self.screen_key_limit);
+        }
         let overspend = self.drift_limits.1 as u64;
-        (!info.is_screen).then(|| overspend.saturating_add(self.budget(info.display_index)))
+        Some(overspend.saturating_add(self.budget(info.display_index)))
     }
 
     fn window_base_qindex(&self) -> Option<u16> {

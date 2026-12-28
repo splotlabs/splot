@@ -1371,6 +1371,33 @@ fn vbr_limits_a_frame_to_what_it_can_repay() {
     assert_eq!(vbr.frame_limit(&screen), None);
 }
 
+/// A key frame of screen content may take the 96 frame budgets that its plan
+/// allows, and a later one up to twice as many after frames that saved bits.
+#[test]
+fn vbr_limits_a_screen_key_to_its_plan() {
+    let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+    let window = |start: u64| {
+        let mut window: Vec<_> = (start..start + 8)
+            .map(|i| plan(i, FrameType::Inter, 0))
+            .collect();
+        window[0].frame_type = FrameType::Key;
+        window.iter_mut().for_each(|info| info.is_screen = true);
+        window
+    };
+    let first = window(0);
+    vbr.plan_window(&first);
+    assert_eq!(vbr.frame_limit(&first[0]), Some(96 * 10_000));
+    assert_eq!(vbr.frame_limit(&first[1]), None);
+    for (i, info) in first.iter().enumerate() {
+        let qindex = vbr.frame_qp(info);
+        vbr.update(&stats(i as u64, qindex, 100));
+    }
+    let later = window(8);
+    vbr.plan_window(&later);
+    let limit = vbr.frame_limit(&later[0]).unwrap();
+    assert!((96 * 10_000..=2 * 96 * 10_000).contains(&limit), "{limit}");
+}
+
 /// Faint grain disappears at a coarse quantizer, so nine such frames say little
 /// about the stronger grain after them. VBR codes the frame that costs more
 /// than it can repay again.
