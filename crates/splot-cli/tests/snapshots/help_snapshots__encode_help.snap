@@ -81,10 +81,9 @@ Quality or bitrate (choose one mode):
           - cbr: Hold a steady rate within a decoder buffer; for live streams
 
       --two-pass
-          Read the input two times, to give each frame its share of --bitrate.
+          Read the input twice to give each frame its share of --bitrate.
           
-          The first pass codes at half size. Needs VBR and an input file, not
-          standard input.
+          Analyze at half size. Use VBR and a stable, seekable Y4M file.
 
       --buffer <MS>
           Decoder buffer, in milliseconds [default: 1000].
