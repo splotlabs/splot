@@ -93,7 +93,7 @@ fn check_sad_row<T: ReconSample>(
 ) {
     let dims = BlockDims::new(w, h).unwrap();
     let a: Vec<T> = samples((h - 1) * sa + w, seed);
-    let b: Vec<T> = samples((h - 1) * sb + w + count + spare, !seed);
+    let b: Vec<T> = samples((h - 1) * sb + w + count.saturating_sub(1) + spare, !seed);
     let (mut simd, mut scalar) = (vec![0; count], vec![1; count]);
     SimdKernels.sad_row(&a, sa, &b, sb, dims, &mut simd);
     ScalarKernels.sad_row(&a, sa, &b, sb, dims, &mut scalar);
@@ -472,8 +472,10 @@ fn sad_row_matches_scalar_at_lane_and_accumulator_boundaries() {
     }
     check_all::<u8>(255);
     check_all::<u16>(1023);
-    for spare in 0..=1 {
-        check_sad_row::<u8>((4, 4), (7, 11), (3, spare), 73);
+    for count in 3..=5 {
+        for spare in 0..=2 {
+            check_sad_row::<u8>((4, 4), (7, 11), (count, spare), 73);
+        }
     }
 }
 
