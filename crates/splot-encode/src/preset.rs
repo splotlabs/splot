@@ -256,19 +256,14 @@ pub struct PresetParams {
     /// inter prediction fails in a third of its base frame. Screen content goes down
     /// to 4 frames and allows half of that: pages that scroll gain from it.
     pub tpl_pyramid: bool,
-    /// SSIM adaptive quantization in percent: each superblock moves its
-    /// lambda and qindex by this share of the SSIM weight of its 8x8 luma
-    /// blocks against the frame (`tpl::ssim_lambda_log2`). `25` in natural
-    /// rows, `0` in screen rows; `Tune::Ssim` and `Tune::Vq` set 30.
-    pub ssim_aq: u8,
     /// XPSNR adaptive quantization in percent: each superblock moves its lambda and
     /// qindex, and each leaf its lambda, by this share of the XPSNR weight of its
     /// source blocks against the frame, averaged over the later frames that copy them
-    /// (`tpl::BlockLog::visibility`). It adds to `tpl_delta_q`. A value above 0 sets
-    /// `ssim_aq` to 0. `0` in every row.
+    /// (`tpl::BlockLog::visibility`). It adds to `tpl_delta_q`. `50` in every row;
+    /// `Tune::Psnr` sets 0.
     pub xpsnr_aq: u8,
-    /// Segmentation (§ 5.18.7.1), `0..=2`: `0` off; `1` codes a source
-    /// activity map of 4 `SEG_LVL_ALT_Q` segments; `2` enables
+    /// Segmentation (§ 5.18.7.1), `0..=2`: `0` off; `1` codes the moves by
+    /// `xpsnr_aq`, which it needs, as a map of 4 `SEG_LVL_ALT_Q` segments; `2` enables
     /// `enable_ext_seg` (16 segments), `SEG_LVL_GLOBALMV` / `SEG_LVL_SKIP` on
     /// static inter superblocks, `segmentation_temporal_update` over a
     /// compatible primary reference, and per-segment quantizer matrices
@@ -937,10 +932,6 @@ pub struct PresetParams {
     /// frames at p0 and p1 and the base and mid frames of p0 take the full
     /// decision.
     pub fast_md: Levels<u8>,
-    /// Psychovisual RD in percent: the trial distortion of a luma block
-    /// adds its AC-energy loss (`TileSamples::block_ac_loss`). `0` in every row;
-    /// `Tune::Vq` sets 50.
-    pub psy_rd: u8,
     /// Wavefront search: the superblocks of one tile search in parallel,
     /// each once its left and top-right neighbours are committed, and price
     /// from CDFs averaged three to one from those two neighbours; one

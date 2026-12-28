@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The unscaled § 7.13.3.18 convolution on 128-bit `i16` lanes, for every sample type and block width.
+//! Scaled and unscaled § 7.13.3.18 convolution for every sample type and block width.
+
+mod strips;
 
 use super::block::{Block, Sink, Taps};
 use super::{
@@ -10,6 +12,7 @@ use super::{
 };
 use crate::PlaneSlice;
 use fearless_simd::{Simd, i16x8, i16x16, i32x4, i32x8, prelude::*, u8x16, u16x8, u16x16};
+use strips::Strip;
 
 #[derive(Clone, Copy)]
 enum Src<'a> {
@@ -259,6 +262,26 @@ pub(super) const fn scaled_stage(rows: usize, w: usize) -> usize {
     rows * w + 8 + SCALED_LINE + 16
 }
 
+#[cfg(target_arch = "x86_64")]
+fn direct_output<'a>(sink: &'a mut Sink<'_>) -> Option<Sink<'a>> {
+    Some(match sink {
+        Sink::Put { output, stride } => Sink::Put {
+            output,
+            stride: *stride,
+        },
+        Sink::PutWide {
+            output,
+            stride,
+            max,
+        } => Sink::PutWide {
+            output,
+            stride: *stride,
+            max: *max,
+        },
+        _ => return None,
+    })
+}
+
 pub(super) fn scaled<T: crate::ReconSample>(
     backend: splot_core::simd::SimdBackend,
     reference: &PlaneSlice<'_, T>,
@@ -267,12 +290,44 @@ pub(super) fn scaled<T: crate::ReconSample>(
     (stage, rows): (&mut [i16], usize),
 ) {
     let (src, stride) = (Src::of(reference.samples()), reference.stride_samples());
+    #[cfg(target_arch = "x86_64")]
+    if let Some(token) = backend.avx512_token()
+        && params.w >= 16
+        && let Some(mut out) = direct_output(sink)
+    {
+        let sink = &mut out;
+        if params.w == 16 {
+            return token.vectorize(
+                #[inline(always)]
+                || scaled_with::<_, 1>(token, (src, stride), params, sink, (stage, rows)),
+            );
+        }
+        if params.w <= 32 {
+            return token.vectorize(
+                #[inline(always)]
+                || scaled_with::<_, 2>(token, (src, stride), params, sink, (stage, rows)),
+            );
+        }
+        return token.vectorize(
+            #[inline(always)]
+            || {
+                scaled_with::<_, { super::MAX_BLOCK_DIM / 16 }>(
+                    token,
+                    (src, stride),
+                    params,
+                    sink,
+                    (stage, rows),
+                );
+            },
+        );
+    }
     splot_core::with_simd!(backend, simd => {
-        scaled_with(simd, (src, stride), params, sink, (stage, rows));
+        scaled_with::<_, 0>(simd, (src, stride), params, sink, (stage, rows));
     });
 }
 
-fn scaled_with<S: Simd>(
+#[inline(always)]
+fn scaled_with<S: Simd, const STRIPS: usize>(
     simd: S,
     (ref_samples, ref_stride): (Src<'_>, usize),
     params: &SubpelPredictParams,
@@ -294,6 +349,10 @@ fn scaled_with<S: Simd>(
             last_y,
             ..
         } = *params;
+        let w = if STRIPS == 1 { 16 } else { w };
+        if w > super::MAX_BLOCK_DIM {
+            return;
+        }
         let (h_taps, v_taps) = (
             &SCALED_TAPS[interp.pass_index(w as u32) as usize],
             &SCALED_TAPS[interp.pass_index(h as u32) as usize],
@@ -327,20 +386,26 @@ fn scaled_with<S: Simd>(
         let fold =
             |a: i32x4<S>, b: i32x4<S>| simd.unzip_low_i32x4(a, b) + simd.unzip_high_i32x4(a, b);
         let mut col_plan = [0u16; super::MAX_BLOCK_DIM];
-        let fraction = start_x & ((1 << SCALE_SUBPEL_BITS) - 1);
-        let mut positions = i32x8::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7]) * step_x + fraction;
-        for group in col_plan
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .take(w.div_ceil(8))
-        {
-            let (lo, hi) = simd.split_i32x8(positions >> 6);
-            let p = lo.narrow(hi).bitcast::<u16x8<S>>();
-            ((p >> 4) | (p << 12)).store_array(group);
-            positions += 8 * step_x;
-        }
-        let width = w.next_multiple_of(4);
+        let wide = if STRIPS > 0 {
+            Some(Strip::plan::<STRIPS>(simd, params, w))
+        } else {
+            let fraction = start_x & ((1 << SCALE_SUBPEL_BITS) - 1);
+            let mut positions =
+                i32x8::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7]) * step_x + fraction;
+            for group in col_plan
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .take(w.div_ceil(8))
+            {
+                let (lo, hi) = simd.split_i32x8(positions >> 6);
+                let p = lo.narrow(hi).bitcast::<u16x8<S>>();
+                ((p >> 4) | (p << 12)).store_array(group);
+                positions += 8 * step_x;
+            }
+            None
+        };
+        let width = if STRIPS > 0 { w } else { w.next_multiple_of(4) };
         let plan = col_plan[..width].as_chunks::<4>().0;
         let mut previous = None;
         for r in 0..rows {
@@ -372,7 +437,15 @@ fn scaled_with<S: Simd>(
                 return;
             }
             line[right..span].fill(edge(last_x));
-            let out = stage[r * w..r * w + width].as_chunks_mut::<4>().0;
+            let output = &mut stage[r * w..r * w + width];
+            if let Some(groups) = &wide {
+                for (i, g) in groups.iter().take(w.div_ceil(16)).enumerate() {
+                    let col = (16 * i).min(w - 16);
+                    g.horizontal(simd, line, &mut output[col..col + 16]);
+                }
+                continue;
+            }
+            let out = output.as_chunks_mut::<4>().0;
             for (slot, cols) in out.iter_mut().zip(plan) {
                 let dot = |lane: usize| {
                     const SOURCE_COLUMNS: usize = 2 * super::MAX_BLOCK_DIM;
@@ -399,6 +472,11 @@ fn scaled_with<S: Simd>(
         for r in 0..h {
             let p = scaled_position(start_y & ((1 << SCALE_SUBPEL_BITS) - 1), step_y, r);
             let taps = &v_taps[((p >> 6) & SUBPEL_MASK) as usize];
+            if STRIPS > 0 {
+                let base = (p >> SCALE_SUBPEL_BITS) as usize;
+                Strip::vertical(simd, stage, sink, (r, w, base), taps);
+                continue;
+            }
             let weights = i16x8::load_array_ref(simd, taps)
                 .bitcast::<i32x4<S>>()
                 .to_array()
@@ -449,7 +527,7 @@ fn scaled_with<S: Simd>(
     });
 }
 
-#[inline]
+#[inline(always)]
 fn widen_src_to_i16<S: Simd>(
     simd: S,
     src: Src<'_>,
@@ -457,7 +535,7 @@ fn widen_src_to_i16<S: Simd>(
     n: usize,
     dst: &mut [i16],
 ) -> bool {
-    #[inline]
+    #[inline(always)]
     fn widen<S: Simd, T: Copy + Default>(
         src: &[T],
         start: usize,
@@ -482,13 +560,25 @@ fn widen_src_to_i16<S: Simd>(
         true
     }
     match src {
-        Src::U8(s) => widen(s, start, n, dst, |v| {
-            let (lo, hi) = u8x16::load_array_ref(simd, v).widen();
-            lo.combine(hi).bitcast()
-        }),
-        Src::U16(s) => widen(s, start, n, dst, |v| {
-            u16x16::load_array_ref(simd, v).bitcast()
-        }),
+        Src::U8(s) => widen(
+            s,
+            start,
+            n,
+            dst,
+            #[inline(always)]
+            |v| {
+                let (lo, hi) = u8x16::load_array_ref(simd, v).widen();
+                lo.combine(hi).bitcast()
+            },
+        ),
+        Src::U16(s) => widen(
+            s,
+            start,
+            n,
+            dst,
+            #[inline(always)]
+            |v| u16x16::load_array_ref(simd, v).bitcast(),
+        ),
     }
 }
 

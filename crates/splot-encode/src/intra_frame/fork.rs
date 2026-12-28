@@ -45,7 +45,7 @@ impl IntraFrameCoder {
             self.progress.superblocks(1);
             return fake.code(source, plan, qp);
         }
-        let quant = self.superblock_quant(plan, source, qp);
+        let quant = self.superblock_quant(plan, source);
         let mut frame = self.code_frame(source, plan, qp, &quant)?;
         if (plan.show_frame || plan.implicit_output)
             && let Some(hash) = self.frame_metadata.0.decoded_frame_hash

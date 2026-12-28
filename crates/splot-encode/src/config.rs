@@ -127,15 +127,12 @@ pub(crate) const fn required_order_hint_bits(
 /// [`Tune::overrides`] before [`Config::preset_overrides`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tune {
-    /// The preset without overrides.
+    /// XPSNR: the preset without overrides. Its `xpsnr_aq` weights the errors
+    /// of each block by how well a viewer sees them.
     #[default]
+    Xpsnr,
+    /// PSNR: each squared error has the same weight.
     Psnr,
-    /// SSIM: `ssim_aq`, so superblocks move their lambda and qindex with the
-    /// variance of their 16x16 luma blocks.
-    Ssim,
-    /// Visual quality: `ssim_aq` and `psy_rd`, so trials also keep the AC
-    /// energy of the source.
-    Vq,
 }
 
 impl Tune {
@@ -143,9 +140,8 @@ impl Tune {
     #[must_use]
     pub const fn overrides(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Psnr => &[],
-            Self::Ssim => &[("ssim_aq", "30")],
-            Self::Vq => &[("ssim_aq", "30"), ("psy_rd", "50")],
+            Self::Xpsnr => &[],
+            Self::Psnr => &[("xpsnr_aq", "0")],
         }
     }
 }
@@ -477,7 +473,7 @@ pub struct Config {
     /// `OBU_PADDING` (§ 5.16) of the overflow, so the stream keeps the
     /// bitrate. Off by default; only CBR takes it.
     pub cbr_padding: bool,
-    /// The metric the encoder tunes for; [`Tune::Psnr`] by default.
+    /// The metric the encoder tunes for; [`Tune::Xpsnr`] by default.
     pub tune: Tune,
     /// Fast decode: the preset takes [`Self::FAST_DECODE`] before
     /// [`Self::preset_overrides`]. Off by default.
@@ -621,7 +617,7 @@ impl Config {
             film_grain_overlap: false,
             film_grain_update: false,
             cbr_padding: false,
-            tune: Tune::Psnr,
+            tune: Tune::Xpsnr,
             frame_count_hint: None,
             first_pass: Vec::new(),
             fast_decode: false,
@@ -1226,18 +1222,15 @@ impl Config {
                 return Err(Error::LosslessWith { what: name.clone() });
             }
             let field = row.set_field(name, value)?;
+            record(field, PresetOrigin::Explicit);
             explicit_intrabc_inter |= field == "intrabc_inter";
             explicit_bitrate_mini_gop |= field == "bitrate_mini_gop_size";
-            record(field, PresetOrigin::Explicit);
         }
         if screen_row && !row.intrabc_local && !explicit_intrabc_inter {
             row.intrabc_inter = false;
         }
         if screen_row && !explicit_bitrate_mini_gop {
             row.bitrate_mini_gop_size = row.bitrate_mini_gop_size.min(row.mini_gop_size);
-        }
-        if row.xpsnr_aq > 0 {
-            row.ssim_aq = 0;
         }
         if self.is_lossless() {
             row.set_lossless_with(|name| record(name, PresetOrigin::Lossless));

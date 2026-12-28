@@ -5,12 +5,12 @@
 //! § 5.20.7.2) and per-segment quantizer matrices (§ 5.18.6.2, § 7.14.4) in key
 //! and inter frames.
 
-use super::delta_q::{half_flat_frame, tpl_stream_of};
+use super::delta_q::{half_quiet_frame, tpl_stream_of};
 use super::intra_tools::tiled_text;
 use super::*;
 use splot_core::types::ObuType;
 
-/// [`tpl_stream_of`] of half-flat frames with `segmentation = 1`.
+/// [`tpl_stream_of`] of [`half_quiet_frame`] with `segmentation = 1`.
 fn segment_stream(
     mut config: Config,
     strength: u8,
@@ -19,14 +19,14 @@ fn segment_stream(
     config
         .preset_overrides
         .push(("segmentation".into(), "1".into()));
-    tpl_stream_of(config, strength, threads, half_flat_frame)
+    tpl_stream_of(config, strength, threads, half_quiet_frame)
 }
 
-/// [`half_flat_frame`] with [`tiled_text`] luma in its right half. Skipped
-/// IntraBC leaves of the text take the segment of the flat half (§ 5.20.5.8),
+/// [`half_quiet_frame`] with [`tiled_text`] luma in its right half. Skipped
+/// IntraBC leaves of the text take the segment of the quiet half (§ 5.20.5.8),
 /// and the `CHROMA_PART` leaves over them inherit it.
 fn half_text_frame(config: &Config, index: u32) -> SourceFrame {
-    let mut planes = half_flat_frame(config, index).samples();
+    let mut planes = half_quiet_frame(config, index).samples();
     let text = tiled_text(config, index).samples();
     let width = config.width as usize;
     for (row, text) in planes[0].chunks_mut(width).zip(text[0].chunks(width)) {
@@ -39,7 +39,11 @@ fn half_text_frame(config: &Config, index: u32) -> SourceFrame {
 /// and IntraBC.
 fn text_segment_stream(segmentation: &str) -> (Vec<Vec<u8>>, Vec<u8>) {
     let mut config = config(200, 136, BitDepth::Eight, 9, 0);
-    for (field, value) in [("segmentation", segmentation), ("intrabc", "true")] {
+    for (field, value) in [
+        ("segmentation", segmentation),
+        ("xpsnr_aq", "100"),
+        ("intrabc", "true"),
+    ] {
         config.preset_overrides.push((field.into(), value.into()));
     }
     let (units, recon, _) = tpl_stream_of(config, 0, 1, half_text_frame);
@@ -114,6 +118,7 @@ fn ext_segment_stream_mode(
     cfg.threads = splot_parallel::ThreadCount::from(threads);
     cfg.preset_overrides
         .push(("segmentation".into(), segmentation.to_string()));
+    cfg.preset_overrides.push(("xpsnr_aq".into(), "100".into()));
     cfg.preset_overrides
         .push(("quant_matrices".into(), quant_matrices.to_string()));
     cfg.preset_overrides
@@ -129,6 +134,18 @@ fn ext_segment_stream_mode(
     let (mut units, mut recons, mut cores) =
         (Vec::new(), std::collections::BTreeMap::new(), Vec::new());
     let mut queued = 5usize;
+    let logs = (0..17 * 13).map(|at| crate::tpl::BlockLog {
+        log2: 0,
+        weight: 1,
+        visibility: if at % 17 < 8 { 2048 } else { 1024 },
+    });
+    let logs: Vec<_> = logs.collect();
+    coder.set_block_importance(crate::tpl::BlockImportance {
+        grid: (17, 13, 16),
+        strength: 0,
+        xpsnr_aq: 100,
+        frames: (0..queued as u64).map(|at| (at, logs.clone())).collect(),
+    });
     while let Some(len) = planner.next_len(queued, true) {
         queued -= len;
         for step in planner.plan(len).unwrap() {
@@ -214,6 +231,9 @@ fn segment_maps_decode_to_the_encoder_recon_on_any_thread_count() {
             config
                 .preset_overrides
                 .push(("quant_matrices".into(), quant_matrices.into()));
+            config
+                .preset_overrides
+                .push(("xpsnr_aq".into(), "100".into()));
             let name = format!("{bit_depth:?} {chroma:?} {strength}");
             let (units, recon, tools) = segment_stream(config.clone(), strength, 1);
             assert_same_samples(&decode(&units.concat()), &recon, &name);
@@ -221,7 +241,7 @@ fn segment_maps_decode_to_the_encoder_recon_on_any_thread_count() {
             assert_eq!(tools.iter().any(|t| t[0]), strength > 0, "{name}");
             let used: [bool; 5] = core::array::from_fn(|i| tools.iter().any(|t| t[i + 1]));
             assert_eq!(used, [true; 5], "{name}: {tools:?}");
-            let (off, _, off_tools) = tpl_stream_of(config.clone(), strength, 1, half_flat_frame);
+            let (off, _, off_tools) = tpl_stream_of(config.clone(), strength, 1, half_quiet_frame);
             assert!(off != units && off_tools.iter().all(|t| !t[6]), "{name}");
             if strength > 0 {
                 assert!(segment_stream(config, strength, 2).0 == units, "{name}: 2");
@@ -399,6 +419,7 @@ fn ext_segmentation_keeps_globalmv_lambda_neutral_and_respects_chroma_changes() 
     cfg.threads = splot_parallel::ThreadCount::from(1usize);
     cfg.preset_overrides
         .push(("segmentation".into(), "2".into()));
+    cfg.preset_overrides.push(("xpsnr_aq".into(), "100".into()));
     let mut coder = IntraFrameCoder::new(&cfg).unwrap();
     let mut base_planes = panning_frame(&cfg, 0).samples();
     base_planes[0].fill(64);
@@ -428,7 +449,11 @@ fn ext_segmentation_keeps_globalmv_lambda_neutral_and_respects_chroma_changes() 
 fn avm_decodes_segment_maps_like_splot() {
     let avmdec = required_avm_decoder();
     for (bit_depth, strength) in [(BitDepth::Eight, 0), (BitDepth::Ten, 100)] {
-        let (units, recon, _) = segment_stream(config(200, 136, bit_depth, 6, 0), strength, 2);
+        let mut config = config(200, 136, bit_depth, 6, 0);
+        config
+            .preset_overrides
+            .push(("xpsnr_aq".into(), "100".into()));
+        let (units, recon, _) = segment_stream(config, strength, 2);
         let avm = avm_decode(&avmdec, &units, (200, 136), bit_depth, "segmentation");
         assert!(avm == recon, "{bit_depth:?} {strength}: AVM output differs");
     }

@@ -33,7 +33,7 @@ Quality or bitrate (choose one mode):
 Speed and tuning:
       --preset <0-10>  Speed: 0 is the slowest and best, 10 is the fastest [default: 5]
       --threads <N>    Worker threads; auto uses each core [default: auto]
-      --tune <METRIC>  Quality metric to tune for [default: psnr] [possible values: psnr, ssim, vq]
+      --tune <METRIC>  Quality metric to tune for [default: xpsnr] [possible values: xpsnr, psnr]
 
 Key frames and delay:
       --low-delay        Low delay for live video: one packet for each frame, in display order

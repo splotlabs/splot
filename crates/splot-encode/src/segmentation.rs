@@ -137,18 +137,19 @@ pub(crate) fn plan_frame(
     if preset.segmentation == 0 {
         return Ok(None);
     }
-    let activity: Vec<i32> = if let Some(importance) = importance.filter(|i| i.xpsnr_aq > 0) {
-        let visibility = tpl::FrameImportance {
-            strength: 0,
-            ..importance
-        };
-        let moves = visibility.superblock_quant(grid).into_iter();
-        moves
-            .map(|(_, lambda_log2)| i32::from(lambda_log2))
-            .collect()
-    } else {
-        tpl::ssim_lambda_log2(refs.backend, source, grid, 100, None)
-    };
+    let activity: Vec<i32> = importance.map_or_else(
+        || vec![0; grid.0 * grid.1],
+        |importance| {
+            let visibility = tpl::FrameImportance {
+                strength: 0,
+                ..importance
+            };
+            let moves = visibility.superblock_quant(grid).into_iter();
+            moves
+                .map(|(_, lambda_log2)| i32::from(lambda_log2))
+                .collect()
+        },
+    );
     let floor = 1 - qindex as i16;
     if preset.segmentation == 1 {
         let alt_q = tpl::SEGMENT_LAMBDA_LOG2.map(|log2| tpl::quant_of(log2).0.max(floor));
@@ -206,7 +207,7 @@ pub(crate) fn plan_frame(
     }))
 }
 
-/// Maps `ssim_lambda_log2` into `0..bins` (`bins` is 8 or 9) across `-256..=256`.
+/// Maps the lambda move `log2` of a superblock into `0..bins` (`bins` is 8 or 9) across `-256..=256`.
 #[cold]
 #[inline(never)]
 const fn ext_activity_segment(log2: i32, bins: u8) -> u8 {

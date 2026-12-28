@@ -203,8 +203,9 @@ pub(super) fn tpl_stream_of(
     )
 }
 
-/// The temporal model's superblock qindex and lambda change the stream, which
-/// decodes to the encoder recon in mini-GOPs at both superblock sizes, every
+/// Without a perceptual weight, the temporal model's superblock qindex and
+/// lambda change the stream, which decodes to the encoder recon in mini-GOPs at
+/// both superblock sizes, every
 /// chroma format, with the same bytes on 1, 2 and 8 threads. Some
 /// frames code `delta_q_present` and some do not, and every loop filter
 /// codes in some frame.
@@ -221,6 +222,7 @@ fn tpl_delta_q_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         |(index, (preset, bit_depth, qp, sb128))| {
             let mut config = config(200, 136, bit_depth, preset, qp);
             config.chroma = CHROMAS[index];
+            config.tune = crate::Tune::Psnr;
             if sb128 {
                 config
                     .preset_overrides
@@ -255,29 +257,9 @@ pub(super) fn half_flat_frame(config: &Config, index: u32) -> SourceFrame {
     SourceFrame::new(config, u64::from(index), planes).unwrap()
 }
 
-/// `Tune::Ssim` alone (the temporal model off) moves superblock qindex and
-/// lambda: frames code `delta_q_present`, every loop filter codes in some
-/// frame, the stream decodes to the encoder recon with the same bytes on 1,
-/// 2 and 8 threads, and `ssim_aq = 0` codes no `delta_q_present`.
-#[test]
-fn ssim_tuned_streams_decode_to_the_encoder_recon_on_any_thread_count() {
-    let mut config = config(136, 136, BitDepth::Ten, 9, 0);
-    let mut off = config.clone();
-    off.preset_overrides.push(("ssim_aq".into(), "0".into()));
-    let (_, _, psnr) = tpl_stream_of(off, 0, 1, half_flat_frame);
-    assert!(psnr.iter().all(|t| !t[0]), "{psnr:?}");
-    config.tune = crate::Tune::Ssim;
-    let stream = |threads| tpl_stream_of(config.clone(), 0, threads, half_flat_frame);
-    let (units, recon, tools) = stream(1);
-    assert_same_samples(&decode(&units.concat()), &recon, "ssim");
-    let used: [bool; 6] = core::array::from_fn(|i| tools.iter().any(|t| t[i]));
-    assert_eq!(used, [true; 6], "{tools:?}");
-    assert!(stream(2).0 == units, "2");
-}
-
 /// [`half_flat_frame`] with one step of noise in the flat half, which gives it
 /// activity.
-fn half_quiet_frame(config: &Config, index: u32) -> SourceFrame {
+pub(super) fn half_quiet_frame(config: &Config, index: u32) -> SourceFrame {
     let mut planes = half_flat_frame(config, index).samples();
     let width = config.width as usize;
     for (at, sample) in planes[0].iter_mut().enumerate() {
@@ -375,15 +357,15 @@ fn xpsnr_aq_weights_each_block_once() {
     };
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     coder.set_block_importance(importance.clone());
-    let quant = coder.superblock_quant(&plan, &source, 100);
+    let quant = coder.superblock_quant(&plan, &source);
     assert!(quant[0].1 < -512 && quant[1].1 > 256, "{quant:?}");
-    assert_eq!(coder.superblock_quant(&leaf, &source, 100), quant);
+    assert_eq!(coder.superblock_quant(&leaf, &source), quant);
     config
         .preset_overrides
         .push(("segmentation".into(), "1".into()));
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     coder.set_block_importance(importance);
-    assert!(coder.superblock_quant(&plan, &source, 100).is_empty());
+    assert!(coder.superblock_quant(&plan, &source).is_empty());
     let (units, recon, tools) = tpl_stream_of(config.clone(), 0, 1, half_quiet_frame);
     assert_same_samples(&decode(&units.concat()), &recon, "segments");
     assert!(
@@ -392,41 +374,25 @@ fn xpsnr_aq_weights_each_block_once() {
     );
     config
         .preset_overrides
-        .push(("xpsnr_aq".into(), "0".into()));
+        .push(("segmentation".into(), "0".into()));
     let (off, ..) = tpl_stream_of(config, 0, 1, half_quiet_frame);
     assert!(off.concat() != units.concat());
 }
 
-/// `Tune::Ssim` and `Tune::Vq` with the temporal model, and a strength that
-/// moves the lambda of leaves but no superblock qindex in the search with trials
-/// and in the single pass, write the same bytes on any thread count.
+/// A strength of the temporal model that moves the lambda of leaves but no
+/// superblock qindex, in the search with trials and in the single pass, writes the
+/// same bytes on any thread count.
 #[test]
-fn tuned_wavefront_streams_are_thread_count_invariant() {
-    let cases = [
-        (crate::Tune::Ssim, 9, 100),
-        (crate::Tune::Vq, 9, 100),
-        (crate::Tune::Psnr, 8, 4),
-        (crate::Tune::Psnr, 10, 4),
-    ];
-    each_case(cases, |(tune, preset, strength)| {
-        let mut config = Config {
-            tune,
-            ..config(136, 136, BitDepth::Eight, preset, 0)
-        };
-        if tune == crate::Tune::Psnr {
-            config.preset_overrides.push(("ssim_aq".into(), "0".into()));
-        }
+fn leaf_lambda_streams_are_thread_count_invariant() {
+    each_case([8, 10], |preset| {
+        let mut config = config(136, 136, BitDepth::Eight, preset, 0);
+        config.tune = crate::Tune::Psnr;
         let stream =
             |strength, threads| tpl_stream_of(config.clone(), strength, threads, half_flat_frame);
-        let (units, _, tools) = stream(strength, 1);
-        assert!(
-            stream(strength, 2).0 == units,
-            "{tune:?} {preset}: 2 threads"
-        );
-        if tune == crate::Tune::Psnr {
-            assert!(tools.iter().all(|t| !t[0]), "{tools:?}");
-            assert!(stream(0, 1).0 != units, "{preset}: no leaf moves");
-        }
+        let (units, _, tools) = stream(4, 1);
+        assert!(stream(4, 2).0 == units, "{preset}: 2 threads");
+        assert!(tools.iter().all(|t| !t[0]), "{tools:?}");
+        assert!(stream(0, 1).0 != units, "{preset}: no leaf moves");
     });
 }
 
@@ -445,6 +411,7 @@ fn sb256_sequences_use_the_128_grid_for_intra_frames() {
     config.preset_overrides.extend([
         ("intra_only".into(), "1".into()),
         ("segmentation".into(), "1".into()),
+        ("xpsnr_aq".into(), "100".into()),
     ]);
     let (units, recon, _) = tpl_stream(config, 100, 1);
     assert_same_samples(&decode(&units.concat()), &recon, "intra-only");
@@ -455,7 +422,7 @@ fn sb256_sequences_use_the_128_grid_for_intra_frames() {
 #[test]
 fn offsets_that_snap_to_zero_code_no_delta_q() {
     let mut config = config(200, 136, BitDepth::Eight, 9, 150);
-    config.preset_overrides.push(("ssim_aq".into(), "0".into()));
+    config.tune = crate::Tune::Psnr;
     let half_step = 1i16 << (config.preset.params().delta_q_res - 1);
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(1, config.keyint);
@@ -476,7 +443,7 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
             xpsnr_aq: 0,
             frames: [(plan.display_index, logs.clone())].into(),
         });
-        let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1), 128);
+        let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1));
         let importance = crate::tpl::FrameImportance {
             logs: &logs,
             grid,
@@ -506,16 +473,6 @@ fn avm_decodes_delta_q_frames_like_splot() {
         assert!(
             avm == recon,
             "{bit_depth:?}: AVM output of the temporal model differs"
-        );
-        let ssim = Config {
-            tune: crate::Tune::Ssim,
-            ..config
-        };
-        let (units, recon, _) = tpl_stream_of(ssim, 0, 2, half_flat_frame);
-        let avm = avm_decode(&avmdec, &units, (200, 136), bit_depth, "ssim-delta-q");
-        assert!(
-            avm == recon,
-            "{bit_depth:?}: AVM output of the SSIM tune differs"
         );
     }
 }
@@ -671,7 +628,7 @@ fn sub_half_step_offsets_snap_lambda_to_zero_under_step_two() {
         xpsnr_aq: 0,
         frames: [(plan.display_index, logs)].into(),
     });
-    let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1), 128);
+    let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1));
     assert!(!quant.is_empty());
     for &(offset, lambda_log2) in &quant {
         assert_eq!(offset % 2, 0);

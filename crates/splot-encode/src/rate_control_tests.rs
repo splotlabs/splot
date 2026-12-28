@@ -906,9 +906,16 @@ fn static_content_banks_no_unbounded_credit() {
 /// back in four windows, and then it does not swing.
 #[test]
 fn new_text_after_a_still_page_does_not_swing() {
+    for (tune, coarse) in [(crate::Tune::Psnr, 160), (crate::Tune::Xpsnr, 159)] {
+        new_text_after_a_still_page(tune, coarse);
+    }
+}
+
+fn new_text_after_a_still_page(tune: crate::Tune, coarse: u16) {
     let mut config = Config::new(192, 128);
     config.preset = Preset::new(10).unwrap();
     config.rate_control = RateControlMode::Vbr { bitrate_kbps: 50 };
+    config.tune = tune;
     config.keyint = core::num::NonZeroU32::new(240).unwrap();
     let mut encoder = Encoder::new(config.clone()).unwrap();
     let (mut bits, mut qps) = (0, Vec::new());
@@ -939,7 +946,7 @@ fn new_text_after_a_still_page_does_not_swing() {
         }
     }
     assert!(bits <= 50 * 4000, "{bits} bits");
-    assert!(qps[20] <= 8 && qps[63] >= 160, "{qps:?}");
+    assert!(qps[20] <= 8 && qps[63] >= coarse, "{tune:?}: {qps:?}");
     let falls = qps[60..]
         .windows(2)
         .map(|pair| pair[0].saturating_sub(pair[1]));

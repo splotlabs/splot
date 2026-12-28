@@ -709,7 +709,6 @@ fn pick_tried_leaf(
     } else {
         state.lambda.with_scale_pct(INTRA_SCREEN_LAMBDA_PCT)
     };
-    let psy_rd = state.inputs.preset.psy_rd;
     for (idx, &cand) in cands.iter().enumerate() {
         if idx > 0 {
             syntax.restore(&start)?;
@@ -717,7 +716,7 @@ fn pick_tried_leaf(
         let mut sink = RateSink::adapting();
         let mut trial = Walk::trial(syntax, &mut sink);
         if let Some(blocks) = codable(trial.write_leaf(leaf, cand, state.coder, 0..3))? {
-            let distortion = leaf_distortion(syntax, &blocks, psy_rd)?;
+            let distortion = leaf_distortion(syntax, &blocks)?;
             let rd = RdCost {
                 distortion,
                 rate: sink.bits,
@@ -1767,7 +1766,6 @@ impl<'a, 'b> FastPartitionCoder<'a, 'b> {
         self.coder.trace.is_none().then(|| Rival {
             cost: best.cost(self.lambda),
             lambda: self.lambda,
-            psy_rd: self.inputs.preset.psy_rd,
             kept,
         })
     }
@@ -1794,7 +1792,6 @@ impl<'a, 'b> FastPartitionCoder<'a, 'b> {
                 chroma_lambda: self
                     .lambda
                     .for_chroma(self.inputs.preset.chroma_lambda_pct, sx, sy),
-                psy_rd: self.inputs.preset.psy_rd,
                 planes: 0..3,
                 distortion: 0,
                 coded: false,
@@ -1825,7 +1822,7 @@ impl<'a, 'b> FastPartitionCoder<'a, 'b> {
         self.coded = walk.coded;
         let distortion = match walk.distortion {
             Some(distortion) => distortion,
-            None => leaf_distortion(self.syntax, &blocks, self.inputs.preset.psy_rd)?,
+            None => leaf_distortion(self.syntax, &blocks)?,
         };
         Ok(RdCost {
             distortion,

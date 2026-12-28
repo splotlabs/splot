@@ -6,41 +6,40 @@
 use super::*;
 
 /// `preset_overrides` win over the tune and fast-decode overrides:
-/// `--tune ssim` with `ssim_aq=0` codes the `--tune psnr` row, and
+/// `--tune psnr` with the `xpsnr_aq` of the preset codes the default row, and
 /// `max_block_log2=7` undoes the 64x64 superblocks of `--fast-decode`.
 #[test]
 fn preset_overrides_win_over_tune_and_fast_decode() -> Result<()> {
     let mut config = Config::new(64, 64);
-    let psnr = config.override_preset(config.preset.params())?;
-    config.tune = Tune::Ssim;
+    let default = config.override_preset(config.preset.params())?;
+    config.tune = Tune::Psnr;
     config.fast_decode = true;
     let tuned = config.override_preset(config.preset.params())?;
-    assert_eq!((tuned.ssim_aq, tuned.max_block_log2), (30, 6));
+    assert_eq!((tuned.xpsnr_aq, tuned.max_block_log2), (0, 6));
     config.fast_decode = false;
-    config.preset_overrides = vec![("ssim_aq".into(), psnr.ssim_aq.to_string())];
-    assert_eq!(config.override_preset(config.preset.params())?, psnr);
+    config.preset_overrides = vec![("xpsnr_aq".into(), default.xpsnr_aq.to_string())];
+    assert_eq!(config.override_preset(config.preset.params())?, default);
     config.fast_decode = true;
     config
         .preset_overrides
         .push(("max_block_log2".into(), "7".into()));
     let row = config.override_preset(config.preset.params())?;
     assert_eq!(
-        (row.ssim_aq, row.max_block_log2, row.gdf_candidates),
-        (psnr.ssim_aq, 7, 0)
+        (row.xpsnr_aq, row.max_block_log2, row.gdf_candidates),
+        (default.xpsnr_aq, 7, 0)
     );
     Ok(())
 }
 
-/// `xpsnr_aq` replaces `ssim_aq` in the row of each content class.
+/// The tune sets the `xpsnr_aq` of the rows of both content classes.
 #[test]
-fn xpsnr_aq_replaces_ssim_aq() -> Result<()> {
-    for (value, expected) in [("50", (50, 0)), ("0", (0, 30))] {
+fn a_tune_sets_the_weight_of_each_content_class() -> Result<()> {
+    for (tune, expected) in [(Tune::default(), 50), (Tune::Psnr, 0)] {
         let mut config = Config::new(64, 64);
-        config.tune = Tune::Ssim;
-        config.preset_overrides = vec![("xpsnr_aq".to_owned(), value.to_owned())];
+        config.tune = tune;
         let resolved = config.resolve()?;
         for row in [resolved.normal, resolved.screen.unwrap()] {
-            assert_eq!((row.params.xpsnr_aq, row.params.ssim_aq), expected);
+            assert_eq!(row.params.xpsnr_aq, expected);
         }
     }
     Ok(())

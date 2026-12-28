@@ -156,10 +156,19 @@ fn rectangular_motion<T: ReconSample>(
                 .flat_map(|b| b.iter().flat_map(|v| v.to_u16().to_le_bytes())),
         );
         let wide_min = if depth == BitDepth::Ten { 16 } else { 64 };
-        let ran = if w < wide_min || step_x != 1024 {
-            resolved.without_avx512()
+        #[cfg(target_arch = "x86_64")]
+        let scaled_wide = w >= 16 && resolved.avx512_token().is_some();
+        #[cfg(not(target_arch = "x86_64"))]
+        let scaled_wide = false;
+        let wide = if step_x == 1024 {
+            w >= wide_min
         } else {
+            scaled_wide
+        };
+        let ran = if wide {
             resolved
+        } else {
+            resolved.without_avx512()
         };
         let axis = if step_x == 1024 {
             "horizontal"
