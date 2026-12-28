@@ -1147,24 +1147,17 @@ impl Encoder {
         Ok(())
     }
 
-    /// `max_len` frames, or fewer when the base frame of such a mini-GOP is too
-    /// far from the last one: the next smaller power of two while inter prediction
-    /// loses against intra in too many of its blocks. Camera content that predicts
-    /// badly across 16 frames mostly does so across 8 too, so constant quality does
-    /// not pay for the additional base frames.
+    /// `max_len` frames, or fewer on screen content when the base frame of such a
+    /// mini-GOP is too far from the last one: the next smaller power of two while
+    /// inter prediction loses against intra in too many of its blocks. On camera
+    /// content no measure of the lookahead chose better than a fixed length.
     fn choose_mini_gop_len(&mut self, planner: &GopPlanner, max_len: usize) -> usize {
         let anchor = planner.next_display().saturating_sub(1);
-        let (shortest, max_intra_percent) = if self.lookahead.is_screen {
-            (4, 15)
-        } else if self.config.rate_control.has_target_bitrate() {
-            (8, 35)
-        } else {
-            (16, 25)
-        };
         let mut len = max_len;
-        while len > shortest
+        while self.lookahead.is_screen
+            && len > 4
             && let Some(percent) = self.lookahead.intra_percent(anchor + len as u64, anchor)
-            && percent >= max_intra_percent
+            && percent >= 15
         {
             len = len.div_ceil(2).next_power_of_two();
         }
@@ -1567,9 +1560,8 @@ fn can_adapt_mini_gop(
         && params.ref_slots() >= 6
 }
 
-/// The most frames that a mini-GOP of VBR and CBR grows to. They pick one base
-/// qindex per mini-GOP, so they get shorter ones than constant quality.
-const BITRATE_MINI_GOP_FRAMES: u8 = 16;
+/// The most frames that a mini-GOP grows to, in every rate control mode.
+const LONGEST_MINI_GOP: u8 = 16;
 
 /// The most frames that a mini-GOP grows to, `None` when it keeps the size of
 /// the preset.
@@ -1580,11 +1572,7 @@ fn longest_mini_gop(
     tpl_pyramid: bool,
 ) -> Option<u8> {
     let base = base_mini_gop_size(config, params);
-    let longest = base.max(if config.rate_control.has_target_bitrate() {
-        BITRATE_MINI_GOP_FRAMES
-    } else {
-        32
-    });
+    let longest = base.max(LONGEST_MINI_GOP);
     (base > 2
         && can_adapt_mini_gop(config, params, custom_rate_control, tpl_pyramid)
         && params.ref_slots() >= params.required_slots(longest))
@@ -1670,7 +1658,7 @@ pub(crate) fn overlaps(config: &Config, params: &PresetParams, custom_rate_contr
 /// The lookahead of VBR and CBR at every key interval: three of their longest
 /// mini-GOPs and ten more frames. Their rate controllers plan all of it.
 fn bitrate_lookahead_frames(config: &Config, params: &PresetParams) -> usize {
-    3 * usize::from(base_mini_gop_size(config, params).max(BITRATE_MINI_GOP_FRAMES)) + 10
+    3 * usize::from(base_mini_gop_size(config, params).max(LONGEST_MINI_GOP)) + 10
 }
 
 /// The frames the encoder queues before it plans: the preset's
@@ -1700,7 +1688,7 @@ fn lookahead_frames(
     }
     if let Some(longest) = longest_mini_gop(config, params, custom_rate_control, tpl_pyramid) {
         let longest = usize::from(longest);
-        frames = frames.max(longest + if overlap { longest } else { longest / 2 });
+        frames = frames.max(3 * longest + 10);
     }
     frames
 }

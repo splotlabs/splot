@@ -454,18 +454,15 @@ impl Lookahead {
         self.motion.get(&(current, reference)).map(Vec::as_slice)
     }
 
-    /// The blocks of frame `current`, in percent, where intra prediction beats the
-    /// prediction from frame `reference`; `None` when a frame is not held. A tie is a
-    /// flat block: a black bar of camera content, which does not count, or a still
-    /// area of screen content, which does.
+    /// The blocks of frame `current`, in percent, that cost no more with intra
+    /// prediction than from frame `reference`; `None` when a frame is not held.
     pub(crate) fn intra_percent(&mut self, current: u64, reference: u64) -> Option<usize> {
         self.motion(current, reference)?;
         let motion = self.motion.get(&(current, reference))?;
         let intra = self.intra(current)?;
         let blocks = intra.iter().zip(motion);
-        let wins = blocks
-            .filter(|&(&cost, block)| cost < block.cost || (self.is_screen && cost == block.cost));
-        Some(wins.count() * 100 / intra.len().max(1))
+        let wins = blocks.filter(|(cost, block)| **cost <= block.cost).count();
+        Some(wins * 100 / intra.len().max(1))
     }
 
     /// Searches all uncached `(current, reference)` pairs in `pairs` and keeps
