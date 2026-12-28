@@ -491,6 +491,9 @@ fn inspect_json_exposes_mfh_backed_frame_header_core() {
 
 #[test]
 fn encode_rejects_conflicting_rate_control_flags() {
+    let out = run_flags(&["encode", "-", "-o", "-"], "--bitrate 200 --two-pass");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("seekable input file"));
     let inp = Tmp::input("y4m", b"YUV4MPEG2 W16 H16 F30:1\n");
     for (flags, expected) in [
         ("--qp 10 --crf 20", "cannot be used with"),
