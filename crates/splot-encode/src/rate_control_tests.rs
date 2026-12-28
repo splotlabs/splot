@@ -1464,6 +1464,50 @@ fn vbr_codes_costly_grain_again() {
     assert_same_samples(&decode(&stream.units.concat()), &stream.expected, "grain");
 }
 
+fn scrolling_page(cfg: &Config, index: u64, still: u64, dither: bool) -> SourceFrame {
+    let mut planes = frame(cfg, index, 0, 0)
+        .samples()
+        .map(|p| vec![128; p.len()]);
+    let width = cfg.width as usize;
+    let shift = index.saturating_sub(still) as usize * 6;
+    for (at, luma) in planes[0].iter_mut().enumerate() {
+        let (x, y) = (at % width, at / width + shift);
+        let row = y / 12;
+        let bg = if row % 2 == 0 { 236 } else { 226 };
+        let glyph = ((x / 7 * 37 + row * 101 + 1) as u32).wrapping_mul(2_654_435_761);
+        let dot = glyph >> (4 + (y % 12 / 2 * 3 + x % 7 / 2 * 2) % 24) & 3;
+        *luma = if y % 12 < 9 && x % 7 < 5 && dot != 0 {
+            match dot {
+                1 => 24,
+                2 => 72,
+                _ => 136,
+            }
+        } else {
+            bg
+        };
+        if dither {
+            let seed = at as u32 + 7919 * index as u32;
+            *luma += (seed.wrapping_mul(2_654_435_761) >> 31) as u16;
+        }
+    }
+    SourceFrame::new(cfg, index, planes).unwrap()
+}
+
+#[test]
+fn screen_vbr_leaves_room_for_motion_after_a_dithered_page() {
+    let mut cfg = Config::new(192, 128);
+    cfg.preset = Preset::new(8).unwrap();
+    cfg.rate_control = RateControlMode::Vbr { bitrate_kbps: 50 };
+    let frames = (0..FRAMES).map(|i| scrolling_page(&cfg, i, 24, true));
+    let units = crate::test_support::encode_units(&cfg, frames);
+    let bits = |units: &[Vec<u8>]| units.iter().map(Vec::len).sum::<usize>() * 8;
+    assert_eq!(units.len(), FRAMES as usize);
+    let opening = bits(&units[..24]);
+    assert!(opening < 40_000, "{opening} bits before scrolling");
+    let total = bits(&units);
+    assert!((45_000..=55_000).contains(&total), "{total} bits");
+}
+
 /// A still screen page that starts scrolling at 6 lines a frame: VBR and CBR
 /// stay within 3 dB of CRF 28 at its rate, meet the rate within 10%, and CBR
 /// has no decoder buffer underflow.
@@ -1473,29 +1517,6 @@ fn screen_still_and_scroll_vbr_and_cbr_match_crf() {
     base.preset = Preset::new(8).unwrap();
     base.keyint = core::num::NonZeroU32::new(240).unwrap();
     let count = 96u64;
-    let page = |cfg: &Config, index: u64| {
-        let mut planes = frame(cfg, index, 0, 0)
-            .samples()
-            .map(|p| vec![128; p.len()]);
-        let shift = index.saturating_sub(48) as usize * 6;
-        for (at, luma) in planes[0].iter_mut().enumerate() {
-            let (x, y) = (at % 320, at / 320 + shift);
-            let row = y / 12;
-            let bg = if row % 2 == 0 { 236 } else { 226 };
-            let glyph = ((x / 7 * 37 + row * 101 + 1) as u32).wrapping_mul(2_654_435_761);
-            let dot = glyph >> (4 + (y % 12 / 2 * 3 + x % 7 / 2 * 2) % 24) & 3;
-            *luma = if y % 12 < 9 && x % 7 < 5 && dot != 0 {
-                match dot {
-                    1 => 24,
-                    2 => 72,
-                    _ => 136,
-                }
-            } else {
-                bg
-            };
-        }
-        SourceFrame::new(cfg, index, planes).unwrap()
-    };
     let run = |mode| {
         let mut cfg = base.clone();
         cfg.rate_control = mode;
@@ -1505,7 +1526,7 @@ fn screen_still_and_scroll_vbr_and_cbr_match_crf() {
             if i == count {
                 enc.flush().unwrap();
             } else {
-                enc.send_frame(page(&cfg, i)).unwrap();
+                enc.send_frame(scrolling_page(&cfg, i, 48, false)).unwrap();
             }
             while let Some(pkt) = enc.receive_packet().unwrap() {
                 bits += pkt.data.len() as u64 * 8;
