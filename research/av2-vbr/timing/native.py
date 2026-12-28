@@ -52,7 +52,15 @@ def suite_digest(plan, jobs):
         points[name] = point
     contract = [points, plan["pairs"]]
     if plan["mode"] == "frozen":
-        contract.extend([plan["sealed_sha256"], plan["base_sha"], plan["candidate_sha"]])
+        contract.extend(
+            [
+                plan["sealed_sha256"],
+                plan["base_sha"],
+                plan["candidate_sha"],
+                frozen.ORACLE,
+                frozen.sources(),
+            ]
+        )
     data = json.dumps(contract, sort_keys=True, separators=(",", ":"))
     return sha256(data.encode()).hexdigest()
 
@@ -306,6 +314,13 @@ def validate_manifest(plan, manifest, info):
     ):
         raise ValueError("frozen revisions are missing or inconsistent")
     if plan["mode"] == "frozen":
+        oracle = builds.get(manifest["tools"]["avmdec"])
+        if not oracle or oracle["revision"] != frozen.ORACLE:
+            raise ValueError("the pinned AVM decoder source and build are required")
+        for binary in set(builds) | {
+            manifest["tools"][k] for k in ("splot", "avmdec", "frame_score")
+        }:
+            host.require_native(campaign.tool(binary), info["os"])
         frozen.check_grid(plan, jobs, frozen.title_register(plan, check_staging=True))
     settings = {}
     for name in sorted(jobs):
@@ -470,6 +485,7 @@ def main():
             "campaign": manifest,
             "plan_sha256": args.plan_sha256,
             "hardware": info,
+            "harness_sha256": frozen.sources(),
             "started": now(),
             "schema": 1,
         },

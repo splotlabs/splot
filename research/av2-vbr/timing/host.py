@@ -5,6 +5,7 @@
 import os
 import platform
 import re
+import struct
 import subprocess
 from pathlib import Path
 
@@ -32,6 +33,35 @@ def numbers(spec):
         lo, _, hi = group.partition("-")
         result.extend(range(int(lo), int(hi or lo) + 1))
     return sorted(set(result))
+
+
+def require_native(path, system):
+    """Reject scripts, emulation-only binaries and binaries built for the other host."""
+    with Path(path).open("rb") as file:
+        header = file.read(20)
+        if system == "Linux" and len(header) == 20 and header.startswith(b"\x7fELF\x02\x01"):
+            kind, machine = struct.unpack_from("<HH", header, 16)
+            if kind in (2, 3) and machine == 62:
+                return
+        if system == "Darwin" and len(header) == 20:
+            magic = header[:4]
+            arm64 = 0x0100000C
+            if magic == b"\xcf\xfa\xed\xfe":
+                cpu, _, kind = struct.unpack_from("<III", header, 4)
+                if cpu == arm64 and kind == 2:
+                    return
+            if magic in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+                stride = 20 if magic[-1] == 0xBE else 32
+                count = int.from_bytes(header[4:8], "big")
+                if 1 <= count <= 128:
+                    file.seek(8)
+                    table = file.read(count * stride)
+                    if len(table) == count * stride and any(
+                        struct.unpack_from(">I", table, i * stride)[0] == arm64
+                        for i in range(count)
+                    ):
+                        return
+    raise ValueError(f"{path}: native executable unavailable on {system}")
 
 
 def inventory():
@@ -103,8 +133,11 @@ def placement(info, profile, workers, cpus):
     if profile == "apple":
         if (info["os"], info["arch"], info["model"]) != ("Darwin", "arm64", "Apple M2 Max") or (
             info["translated"] not in ("0", None)
-            or not info["performance"]
-            or not info["efficiency"]
+            or any(
+                not str(info[k]).isdigit() or int(info[k]) < 1
+                for k in ("performance", "efficiency")
+            )
+            or int(info["performance"]) + int(info["efficiency"]) != info["logical"]
         ):
             raise ValueError("requires a native Apple M2 Max with known core mix")
     elif profile == "intel":
@@ -115,7 +148,8 @@ def placement(info, profile, workers, cpus):
             or "hypervisor" in info["features"]
         ):
             raise ValueError("requires a native Intel Core i7-12700H Linux host")
-        if not info["performance"] or not info["efficiency"]:
+        p, e = set(info["performance"]), set(info["efficiency"])
+        if not p or not e or p & e or p | e != set(info["online"]):
             raise ValueError("P/E topology unavailable")
         if info.get("quota"):
             quota, period = info["quota"].split()

@@ -4,6 +4,7 @@
 
 import hashlib
 import os
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,9 +48,13 @@ class RegisterTests(unittest.TestCase):
         campaign.write_json(stage, dict(self.report, verified_y4m=41))
         builds = {}
         executables = {}
-        for name, revision in (("stock", frozen.BASE), ("test", "2" * 40)):
+        for name, revision in (
+            ("stock", frozen.BASE),
+            ("test", "2" * 40),
+            ("oracle", frozen.ORACLE),
+        ):
             exe = self.root / name
-            exe.write_bytes(name.encode())
+            exe.write_bytes(struct.pack("<5I", 0xFEEDFACF, 0x0100000C, 0, 2, 0) + name.encode())
             exe.chmod(0o700)
             executables[name] = str(exe)
             builds[str(exe)] = {
@@ -83,9 +88,11 @@ class RegisterTests(unittest.TestCase):
             "staging_file": str(stage),
             "media_root": str(self.root / "never-opened"),
             "builds": builds,
-            "tools": {k: stock for k in ("splot", "avmdec", "frame_score")},
+            "tools": {"splot": stock, "frame_score": stock, "avmdec": executables["oracle"]},
             "tool_hashes": {
-                k + "_sha256": digest(stock) for k in ("scorer", "avmdec", "frame_score")
+                "scorer_sha256": digest(stock),
+                "frame_score_sha256": digest(stock),
+                "avmdec_sha256": digest(executables["oracle"]),
             },
             "settings": settings,
             "comparisons": [["two", "candidate"], ["one", "candidate"]],
@@ -134,6 +141,37 @@ class RegisterTests(unittest.TestCase):
         campaign.write_json(Path(profile["staging_file"]), self.report)
         with self.assertRaisesRegex(ValueError, "staging"):
             self.configure(profile)
+
+    def test_require_exact_decoder_and_harness(self):
+        builds = dict(self.profile["builds"])
+        oracle = self.profile["tools"]["avmdec"]
+        builds[oracle] = dict(builds[oracle], revision="3" * 40)
+        with self.assertRaisesRegex(ValueError, "pinned AVM"):
+            self.configure(dict(self.profile, builds=builds))
+        with (
+            patch.object(frozen, "sources", return_value={"campaign.py": "changed"}),
+            self.assertRaisesRegex(ValueError, "suite differs"),
+        ):
+            self.configure(self.profile)
+
+    def test_native_architecture(self):
+        file = self.root / "host-fixture"
+        elf = b"\x7fELF\x02\x01" + bytes(10) + struct.pack("<HH", 3, 62)
+        arm = struct.pack("<5I", 0xFEEDFACF, 0x0100000C, 0, 2, 0)
+        universal = struct.pack(">III", 0xCAFEBABE, 1, 0x0100000C) + bytes(16)
+        for header, system in ((elf, "Linux"), (arm, "Darwin"), (universal, "Darwin")):
+            file.write_bytes(header)
+            native.host.require_native(file, system)
+            with self.assertRaisesRegex(ValueError, "native executable"):
+                native.host.require_native(file, "Linux" if system == "Darwin" else "Darwin")
+        for invalid in (
+            arm[:10],
+            b"#!/bin/false",
+            struct.pack("<5I", 0xFEEDFACF, 0x01000007, 0, 2, 0),
+        ):
+            file.write_bytes(invalid)
+            with self.assertRaisesRegex(ValueError, "native executable"):
+                native.host.require_native(file, "Darwin")
 
     def test_reject_swapped_titles_rates_roles_or_duplicate_controls(self):
         titles = frozen.title_register(self.profile, True)

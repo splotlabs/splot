@@ -448,6 +448,9 @@ class TimingTests(TimingFixture):
         with self.assertRaisesRegex(ValueError, "quota"):
             host.placement(dict(cpu, quota="200000 100000"), "intel", "4T", [0, 2, 4, 6])
         self.assertEqual(host.placement(cpu, "intel", "all", list(range(10))), 10)
+        for cores in ([7, 8, 9], [9], []):
+            with self.assertRaisesRegex(ValueError, "topology"):
+                host.placement(dict(cpu, efficiency=cores), "intel", "1T", [0])
         for bad in ([0, 1, 2, 4], [0, 2, 4, 8], [0, 0, 2, 4]):
             with self.assertRaises(ValueError):
                 host.placement(cpu, "intel", "4T", bad)
@@ -458,10 +461,13 @@ class TimingTests(TimingFixture):
             "performance": "8",
             "efficiency": "4",
             "translated": "0",
+            "logical": 12,
         }
         self.assertEqual(host.placement(apple, "apple", "1T", []), 1)
         with self.assertRaises(ValueError):
             host.placement(dict(apple, translated="1"), "apple", "1T", [])
+        with self.assertRaises(ValueError):
+            host.placement(dict(apple, efficiency="0"), "apple", "1T", [])
         self.assertEqual(host.numbers("0-2,5,7-8"), [0, 1, 2, 5, 7, 8])
 
 

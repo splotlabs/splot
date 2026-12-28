@@ -226,7 +226,10 @@ def main():
         elif probes or not args.check_only:
             if score["exe_sha256"] not in by_sha:
                 raise ValueError(f"{folder}: missing matching probe")
-            command(job, score, by_sha[score["exe_sha256"]])
+            probe = by_sha[score["exe_sha256"]]
+            if job["split"] == "sealed":
+                host.require_native(probe["probe"], info["os"])
+            command(job, score, probe)
     if args.check_only or args.audit:
         print(len(jobs), "points checked, no encodes")
         return

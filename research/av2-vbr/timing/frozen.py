@@ -15,6 +15,7 @@ from qualification import manifest
 from report import extra_points
 
 BASE = "abf4940d3f0cd83f0cb5c6dafa4a346b5dce999a"
+ORACLE = "01803db6afa5a0616702a3814fc5934ab9e99adf"
 FIELDS = (
     "title_id",
     "input_sha256",
@@ -54,6 +55,25 @@ def title_register(plan, check_staging):
         raise ValueError("title register changed during validation")
     entries = json.loads(raw, object_pairs_hook=manifest.unique)["titles"]
     return {entry["title_id"]: entry for entry in entries}
+
+
+def sources():
+    """Portable identities of the scripts used on both machines."""
+    bench = ROOT / "bench" if (ROOT / "bench/campaign.py").is_file() else ROOT
+    files = [
+        bench / name
+        for name in (
+            "campaign.py",
+            "measure.py",
+            "report.py",
+            "smoke.py",
+            "build-score.sh",
+            "frame_score.rs",
+        )
+    ]
+    files.extend([Path(manifest.__file__), manifest.HISTORY])
+    files.extend(p for p in Path(__file__).parent.glob("*.py") if not p.name.startswith("test_"))
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}
 
 
 def parameters(plan, title):

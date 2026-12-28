@@ -114,6 +114,11 @@ def audit(path):
         raise ValueError("workload lock mismatch")
     threads = host.placement(request["hardware"], plan["host"], plan["budget"], plan["cpus"])
     if plan["mode"] == "frozen":
+        if request["harness_sha256"] != frozen.sources():
+            raise ValueError("audit requires the archived harness revision")
+        oracle = request["campaign"]["tools"]["avmdec"]
+        if plan["builds"][oracle]["revision"] != frozen.ORACLE:
+            raise ValueError("decoder source differs from the frozen oracle")
         frozen.audit_grid(plan, jobs)
     scores = load(path / "verified.json")
     if set(scores) != set(jobs) or any(

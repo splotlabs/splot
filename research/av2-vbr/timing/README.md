@@ -3,6 +3,8 @@
 
 # Paired AV2 timing for #3221–25
 
+Start with the [native handoff](NATIVE.md) for the #3222 entry decision, build pins, architecture checks, development reproductions and owner-only metric policy. No target-host result is implied by these instructions.
+
 This offline harness uses Python 3.11+ and the neighboring `campaign.py`, `measure.py`, `report.py` and [qualification](../qualification/README.md) modules. All measurements require a native executable, Y4M input and the quality campaign's verified outputs. Run in this directory.
 
 ```sh
@@ -52,7 +54,7 @@ PY
 
 A development smoke plan does not qualify a host. Require the #3222 freeze first. A `no-go` recipe stops before opening inputs. Set `mode` to `frozen` only after a go decision. Follow the [staging instructions](../qualification/README.md) to review the 41-title manifest and produce a local `staging.json` on each host. Keep rights information, private paths, raw logs and identifying details off public branches.
 
-Use a host-local recipe with the same `builds`, `tools` and `tool_hashes` fields as above. Include every selected Splot build, the fixed stock scorer and supported competitors. For the compact recipe, replace `points` and `pairs` with `settings` and `comparisons`.
+Use a host-local recipe with the same `builds`, `tools` and `tool_hashes` fields as above. Include every selected Splot build, the fixed stock scorer and supported competitors. Add the [pinned AVM decoder](NATIVE.md#build-and-pin-the-tools) to `builds` under the executable named by `tools.avmdec`. For the compact recipe, replace `points` and `pairs` with `settings` and `comparisons`.
 
 | Field | Value |
 |---|---|
@@ -66,7 +68,7 @@ Use a host-local recipe with the same `builds`, `tools` and `tool_hashes` fields
 
 The helper fills every prescribed target, metadata field and staging path from the sealed register. All five classes, both bit depths and the main, short and long suites remain identifiable in output. The mandatory comparisons keep the candidate on side B. A missing rival, unmatched time, absent diagnostic or incomplete grid precludes a leadership claim. Use settings selected on development data. Do not select presets on sealed titles.
 
-The release owner can calculate the cross-host lock from approved metadata before opening the media. Set `FROZEN_RECIPE` to the host-local recipe path and publish the independently reviewed hash in #3222. Include that value as `suite_sha256` in both host recipes. The lock covers the original manifest digest, source revisions, settings, input hashes, point parameters and pair order. Host paths, placement, timeouts and progress logging are excluded.
+The release owner can calculate the cross-host lock from approved metadata before opening the media. Set `FROZEN_RECIPE` to the host-local recipe path and publish the independently reviewed hash in #3222. Include that value as `suite_sha256` in both host recipes. The lock covers the original manifest digest, source revisions, measurement scripts, scorer source and build script, settings, input hashes, point parameters and pair order. Host paths, placement, timeouts and progress logging are excluded.
 
 ```sh
 python3 - "$FROZEN_RECIPE" <<'PYLOCK'
@@ -163,6 +165,8 @@ Each point uses one discarded warm-up and three measured trials. Report the medi
 
 ## Read the evidence
 
+Preflight checks the actual score command and worker placement, frame order, AVM packet byte counts, complete IVF records and successful validation, decoding and scoring exits. It recomputes 6:1:1 weighting, decoded frame variability, nearest-rank p95 jumps and worst and final one-second means from the frame CSV. The independent calculation uses prefix sums. Keep `packets.json`, `reference.csv`, `scores.stdout` and every process receipt with each score.
+
 Each comparison runs A/A first. A successful phase has a separate warm-up on each side and then AB, BA, AB, BA. Trials run serially in new directories. Reject a batch if either A/A wall or CPU shows more than 3% absolute drift between medians or median absolute paired drift. Throttling, power loss and policy drift quarantine the batch. At most two additional complete batches run. A failed process or a changed output blocks that comparison. All attempts and process logs remain available. Duplicate timed streams are discarded only after their digest matches the archived, independently decoded stream.
 
 Timing uses `campaign.run` from process creation through exit. For separate passes sum wall and user plus system CPU over both processes, including input, output, stats reads and writes, flush and exit. `wait4` accounts for reaped descendants. Peak KiB is the maximum reported process high-water mark, normalized from bytes on macOS, with no sum of simultaneous child RSS. Throughput divides displayed frames by median wall time. Decoder wall and CPU refer to the independent AVM decode from the quality run with Y4M and frame-stat I/O. Decoding, scoring, tracing and progress displays stay outside timed encodes.
@@ -171,7 +175,7 @@ Optional `scores/POINT/latency.json` must match `input_sha256`, `ivf_sha256`, `e
 
 Archive `request.json`, `verified.json`, every `trial.json`, stderr, process JSON, attempt and pair receipts, `summary.json`, and the scoring directories. `audit.py` independently recomputes accepted medians and cost matches from per-process JSON. Timing eligibility requires both ratios of medians and median paired ratios within ±5% for both wall and CPU at **every** target. Fronts report measured alternatives only. Minimize wall, CPU, payload rate and absolute error while maximizing XPSNR-Y, weighted XPSNR and worst-second Y. Exact ties use the lexicographically first point. The separate quality screen requires at least the anchor's three quality values at no greater achieved rate. Unmatched and blocked pairs remain visible.
 
-A clean timing receipt alone cannot establish leadership. Pass matched rows to the common `report.py` analysis for BD-rate, interpolation sensitivity, title-level uncertainty and additional points. Review throughput, class losses, failed comparisons, 1.10× latency and 1.02× RSS guards, rate errors, burst, recode counts and independent diagnostics. Check repeated and cross-thread hashes for the same title, setting and rate. Independently decode any cross-platform variation. Never pool hosts or use the whole-CPU diagnostic as a substitute for the fixed budgets.
+A clean timing receipt alone cannot establish leadership. Pass matched rows to the common `report.py` analysis for BD-rate, interpolation sensitivity, title-level uncertainty and additional points. Review throughput, class losses, failed comparisons, 1.10× latency and 1.02× RSS guards, rate errors, burst, recode counts and independent diagnostics. The `at_observed_rates` field flags worst or last-second losses above 0.5 dB, p95 jumps worsening above 0.5 dB and peak or p95 packet ratios above 1.20×. Different achieved rates require a delivered-rate match for these guards. Check repeated and cross-thread hashes for the same title, setting and rate. Independently decode any cross-platform variation. Never pool hosts or use the whole-CPU diagnostic as a substitute for the fixed budgets.
 
 After copying the five timed result directories into one evidence folder, run the cross-host audit. The check rejects an incomplete native set, changed workloads, incorrect CPU budgets, altered job commands or process costs, environmental drift, reordered trials and within-host Splot hash differences. It reports cross-host and rival hash differences for investigation. This is a receipt check. A release decision still requires the separate quality and performance gates.
 
