@@ -534,7 +534,9 @@ impl Vbr {
             || first.display_index < self.debt_end
             || window.len() <= VBR_HORIZON_FRAMES as usize
             || first.group_end.saturating_sub(self.planned_end) < VBR_HORIZON_FRAMES as u64
-            || window.iter().any(|f| f.frame_type != FrameType::Inter || is_flat(f))
+            || window
+                .iter()
+                .any(|f| f.frame_type != FrameType::Inter || is_flat(f))
         {
             return drift;
         }

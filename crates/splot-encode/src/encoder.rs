@@ -1089,17 +1089,24 @@ impl Encoder {
             remaining -= len;
             planned += len;
         }
-        let end_of_group = self.pending.len() < window && planned >= self.pending.len()
-            || planner.window_ends_at_scene();
+        let ended = self.pending.len() < window && planned >= self.pending.len();
         let layered = self.planner.mini_gop_size() > 1;
-        let goes_on = layered && !end_of_group;
-        let group_end = if end_of_group {
+        let low_delay = self.planner.low_delay_hierarchy();
+        let low_delay_ended = (self.state == State::Flushed || self.pending.len() < window)
+            && planned >= self.pending.len();
+        let scene_end = planner.window_ends_at_scene();
+        let goes_on = if layered {
+            !ended && !scene_end
+        } else {
+            low_delay && !low_delay_ended && !scene_end
+        };
+        let group_end = if ended || scene_end {
             planner.next_display()
         } else {
             self.config
                 .frame_count_hint
                 .unwrap_or(u64::MAX)
-                .min(planner.next_key())
+                .min(planner.window_key())
         };
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
@@ -1111,6 +1118,7 @@ impl Encoder {
             dpb_multi_ref,
             base_q8: Some(base_q8),
             layered,
+            low_delay,
             goes_on,
             noise: tpl::quantization_noise(self.base_qindex_estimate(), self.config.bit_depth),
         };
@@ -1901,6 +1909,13 @@ fn row_setups(
             backend,
         )?;
         setup.lookahead.is_screen = is_screen;
+        let is_bitrate = matches!(
+            config.rate_control,
+            RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. }
+        );
+        if is_screen || is_bitrate {
+            setup.planner = setup.planner.with_low_delay_hierarchy(false);
+        }
         Ok::<_, Error>(setup)
     };
     let first = setup(normal, config.content_class == ContentClass::Screen)?;
@@ -1915,7 +1930,7 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
     gop_planner_with_pyramid(config, params, false, params.tpl_pyramid)
 }
 
-fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
+pub(crate) fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
     if config.embedded_layers > 1 {
         1
     } else {

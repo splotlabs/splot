@@ -504,19 +504,35 @@ fn encode_config(config: &Config, source: impl Fn(&Config, u64) -> SourceFrame) 
 
 #[test]
 fn input_length_guides_the_first_key_without_truncating_the_stream() {
-    let first_qp = |hint| {
-        let mut config = Config::new(96, 64);
-        config.bit_depth = BitDepth::Ten;
-        config.preset = Preset::new(8).unwrap();
-        config.rate_control = RateControlMode::Vbr { bitrate_kbps: 60 };
-        config.content_class = crate::config::ContentClass::Natural;
-        config.scene_cut = false;
-        config.frame_count_hint = hint;
-        let stream = encode_config(&config, |c, i| frame(c, i, 2 * i as usize, 0));
-        assert_eq!(stream.units.len(), FRAMES as usize);
-        stream.stats[0].qp
+    let mut config = Config::new(96, 64);
+    config.bit_depth = BitDepth::Ten;
+    config.preset = Preset::new(8).unwrap();
+    config.rate_control = RateControlMode::Vbr { bitrate_kbps: 60 };
+    config.content_class = crate::config::ContentClass::Natural;
+    config.scene_cut = false;
+    let source = |c: &Config, i: u64| {
+        let picture = frame(c, i, 2 * i as usize, 0);
+        if i == 21 {
+            picture.with_key_frame()
+        } else {
+            picture
+        }
     };
-    assert!(first_qp(Some(8)) > first_qp(None));
+    let stream = encode_config(&config, source);
+    let first = stream.stats[0].qp;
+    for n in [8, FRAMES] {
+        let mut queued = Encoder::new(config.clone()).unwrap();
+        for i in 0..n {
+            queued.send_frame(source(&config, i)).unwrap();
+        }
+        queued.flush().unwrap();
+        let packet = queued.receive_packet().unwrap().unwrap();
+        assert_eq!(packet.stats[0].qp, first);
+    }
+    config.frame_count_hint = Some(8);
+    let short = encode_config(&config, source);
+    assert_eq!(short.units.len(), FRAMES as usize);
+    assert!(short.stats[0].qp > first);
 }
 
 /// `key_qindex_boost` lowers the key frames' qindex in CRF mode by its
