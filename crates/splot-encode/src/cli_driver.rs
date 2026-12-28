@@ -678,6 +678,11 @@ pub fn run(
             on_event,
             trace_path.is_some(),
         )?;
+        match std::env::var("SPLOT_RND_WEIGHTS").as_deref() {
+            Ok("uniform") => setup.first_pass.fill(1),
+            Ok("probe") | Err(_) => {}
+            _ => return Err("unknown allocation weights".into()),
+        }
     }
     let mut encoder = ctx(Encoder::new(setup), || {
         "failed to create the encoder".to_owned()
@@ -793,6 +798,9 @@ pub fn run(
     encoder.flush().map_err(|e| e.to_string())?;
     while let Some(packet) = encoder.receive_packet().map_err(|e| e.to_string())? {
         emit_packet(&packet)?;
+    }
+    if !encoder.reconciled() {
+        return Err("unsettled payload after drain".into());
     }
     if let (Some(first), Some(path)) = (observation, trace_path) {
         let second = encoder

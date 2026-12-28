@@ -423,6 +423,9 @@ impl Encoder {
     pub fn config(&self) -> &Config {
         &self.config
     }
+    pub(crate) fn reconciled(&self) -> bool {
+        self.rate_control.reconciled()
+    }
 
     /// The token that stops this encoder from another thread; see
     /// [`CancelToken`].
@@ -1100,6 +1103,14 @@ impl Encoder {
                 frames: self.block_importance.clone(),
             });
         }
+        if !self
+            .rate_control
+            .admit(next, min_frames, planner.next_display())
+        {
+            return Err(Error::Unsupported {
+                what: "inconsistent title admission",
+            });
+        }
         self.rate_control.plan_window(&window);
         self.window
             .retain(|info| (first..next).contains(&info.display_index));
@@ -1232,6 +1243,7 @@ impl Encoder {
                 .ok_or(Error::Unsupported {
                     what: "an output outside its planned frames",
                 })?;
+        self.rate_control.bill_packet(self.tu_data.len());
         self.packets += 1;
         if let Some(rows) = &mut self.observations {
             rows.packet(self.tu_data.len());
@@ -1728,7 +1740,7 @@ fn rate_controller(config: &Config) -> Result<Box<dyn RateController + Send>> {
             Box::new(Crf { crf })
         }
         RateControlMode::Vbr { bitrate_kbps } => {
-            Box::new(Vbr::new(bitrate_kbps, config.frame_rate)?.with_first_pass(&config.first_pass))
+            Box::new(Vbr::new(bitrate_kbps, config.frame_rate)?.experiment(config, bitrate_kbps)?)
         }
         RateControlMode::Cbr {
             bitrate_kbps,

@@ -13,6 +13,7 @@
 //! for screen content. Each class learns separate values of `k` for flat
 //! and detailed frames. All decisions use integers.
 
+mod ledger;
 use std::collections::VecDeque;
 
 use splot_recon::{BitDepth, max_quantizer_index, quantizer_value};
@@ -73,6 +74,16 @@ pub struct FramePlanInfo {
 /// each show-existing frame, in coding order. Then the next step starts with
 /// the next `plan_window` call.
 pub trait RateController {
+    #[doc(hidden)]
+    fn admit(&mut self, _start: u64, _len: usize, _end: u64) -> bool {
+        true
+    }
+    #[doc(hidden)]
+    fn bill_packet(&mut self, _bytes: usize) {}
+    #[doc(hidden)]
+    fn reconciled(&self) -> bool {
+        true
+    }
     #[doc(hidden)]
     fn estimate(&self, _frame: &FramePlanInfo, _q: u16) -> (u64, u64) {
         (0, 0)
@@ -363,6 +374,7 @@ pub struct Vbr {
     planned_end: u64,
     planned: VecDeque<(FramePlanInfo, u64)>,
     budgets: Vec<u64>,
+    ledger: Option<Box<ledger::Ledger>>,
     screen_ref_qp: u16,
     screen_key_weight: u128,
     screen_inter_weight: u128,
@@ -405,6 +417,7 @@ impl Vbr {
             planned_end: 0,
             planned: VecDeque::new(),
             budgets: Vec::new(),
+            ledger: None,
             screen_ref_qp: u16::MAX,
             screen_key_weight: 0,
             screen_key_limit: 0,
@@ -427,7 +440,39 @@ impl Vbr {
         self
     }
 
+    pub(crate) fn experiment(mut self, config: &crate::Config, kbps: u32) -> Result<Self> {
+        let weights = &config.first_pass;
+        if weights.is_empty() {
+            return Ok(self);
+        }
+        let mean = match std::env::var("SPLOT_RND_ALLOC").as_deref() {
+            Ok("book") => 0,
+            Ok("floor") => self.frame_bits,
+            Ok("legacy") | Err(_) => return Ok(self.with_first_pass(weights)),
+            _ => {
+                return Err(Error::Unsupported {
+                    what: "unknown allocation test",
+                });
+            }
+        };
+        let floor = ledger::Floor {
+            mean,
+            period: config.keyint.get() as usize,
+        };
+        let trace = std::env::var_os("SPLOT_OBSERVE").is_some();
+        let book = ledger::Ledger::new(weights, kbps, config.frame_rate, floor, trace).ok_or(
+            Error::Unsupported {
+                what: "unrepresentable title budget",
+            },
+        )?;
+        self.budgets.clone_from(weights);
+        self.ledger = Some(Box::new(book));
+        Ok(self)
+    }
     fn budget(&self, display_index: u64) -> u64 {
+        if let Some(book) = &self.ledger {
+            return book.grant(display_index).unwrap_or_default();
+        }
         usize::try_from(display_index)
             .ok()
             .and_then(|i| self.budgets.get(i))
@@ -774,6 +819,25 @@ impl Vbr {
 }
 
 impl RateController for Vbr {
+    fn admit(&mut self, start: u64, len: usize, end: u64) -> bool {
+        let Some(book) = &mut self.ledger else {
+            return true;
+        };
+        let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+            return false;
+        };
+        self.drift = 0;
+        self.excess = 0;
+        book.prepare(&self.budgets, start, len, end)
+    }
+    fn bill_packet(&mut self, bytes: usize) {
+        if let Some(book) = &mut self.ledger {
+            book.packet(bytes);
+        }
+    }
+    fn reconciled(&self) -> bool {
+        self.ledger.as_deref().is_none_or(ledger::Ledger::settled)
+    }
     fn estimate(&self, frame: &FramePlanInfo, q: u16) -> (u64, u64) {
         (self.budget(frame.display_index), self.predict(frame, q))
     }
@@ -875,6 +939,9 @@ impl RateController for Vbr {
     /// Learns from the frame. A frame at a higher qindex than planned was
     /// coded again, and raises the base of the rest of the window as far.
     fn update(&mut self, stats: &FrameStats) {
+        if let Some(book) = &mut self.ledger {
+            book.commit(Some(stats.display_index), stats.bits);
+        }
         let Some(frame) = self.learn(stats) else {
             return;
         };
@@ -884,6 +951,9 @@ impl RateController for Vbr {
     }
 
     fn update_show_existing(&mut self, bits: u64) {
+        if let Some(book) = &mut self.ledger {
+            book.commit(None, bits);
+        }
         self.spend(bits, 0);
     }
 
@@ -891,6 +961,9 @@ impl RateController for Vbr {
     /// it saves.
     fn update_repeat(&mut self, bits: u64, display_index: u64) {
         self.spend(bits, self.budget(display_index));
+        if let Some(book) = &mut self.ledger {
+            book.commit(Some(display_index), bits);
+        }
     }
 }
 
