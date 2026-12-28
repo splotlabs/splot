@@ -327,6 +327,22 @@ fn strip32_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub(crate) fn predict_v4(block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
     let key = 5 * pairs(block.horizontal) + pairs(block.vertical);
+    if block.w >= 64
+        && matches!(key, 1 | 5)
+        && block
+            .horizontal
+            .or(block.vertical)
+            .is_some_and(|t| t.dot[..2] == [32, 32])
+        && let Sink::Put { output, stride } = sink
+    {
+        let shift = if key == 5 { 1 } else { block.stride };
+        let next = Block {
+            origin: block.origin + shift,
+            ..*block
+        };
+        still_average64_v4([block, &next], output, *stride);
+        return true;
+    }
     if block.w >= 32 {
         macro_rules! run32 {
             ($h:literal, $v:literal) => {
@@ -344,6 +360,7 @@ pub(crate) fn put_v4(block: &Block<'_, u8>, output: &mut [u8], stride: usize) ->
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[inline]
 pub(crate) fn still_average64_v4(blocks: [&Block<'_, u8>; 2], output: &mut [u8], stride: usize) {
     let (w, h) = (blocks[0].w, blocks[0].h);
     if w < 64 || h == 0 || stride < w {
