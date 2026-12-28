@@ -1,0 +1,350 @@
+{
+  "1s-1t-normal": {
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 30,
+    "input_sha256": "852d1cf5cccff163a4a114a2e54192059c196eefa56251b23bb147d0853b0e94",
+    "ivf_sha256": "fd07992803815360dca9c6bd147f2f7437bf3d7213453caad7772d0c074326f4",
+    "payload_bits": 4168,
+    "peak_kib": 21016,
+    "raw_sha256": "d78e2f3ede8ea520d00ed2ac69451cffbe756f86dc68d45a5dda9956fe89186d",
+    "seconds": 1,
+    "threads": 1,
+    "trace": false
+  },
+  "1s-1t-observe": {
+    "arrays": [
+      [
+        1,
+        30,
+        64,
+        30,
+        1
+      ],
+      [
+        2,
+        30,
+        64,
+        30,
+        1
+      ]
+    ],
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 30,
+    "input_sha256": "852d1cf5cccff163a4a114a2e54192059c196eefa56251b23bb147d0853b0e94",
+    "ivf_sha256": "fd07992803815360dca9c6bd147f2f7437bf3d7213453caad7772d0c074326f4",
+    "payload_bits": 4168,
+    "peak_kib": 21052,
+    "raw_sha256": "d78e2f3ede8ea520d00ed2ac69451cffbe756f86dc68d45a5dda9956fe89186d",
+    "seconds": 1,
+    "threads": 1,
+    "trace": true
+  },
+  "1s-1t-stock": {
+    "binary": "splot-9915",
+    "exe_sha256": "a1d5bb1786a46e33553c08387a9599c06c1801f54348586cf65017ae3af61c28",
+    "fps": "30",
+    "frames": 30,
+    "input_sha256": "852d1cf5cccff163a4a114a2e54192059c196eefa56251b23bb147d0853b0e94",
+    "ivf_sha256": "fd07992803815360dca9c6bd147f2f7437bf3d7213453caad7772d0c074326f4",
+    "payload_bits": 4168,
+    "peak_kib": 18764,
+    "raw_sha256": "d78e2f3ede8ea520d00ed2ac69451cffbe756f86dc68d45a5dda9956fe89186d",
+    "seconds": 1,
+    "threads": 1,
+    "trace": false
+  },
+  "1s-4t-normal": {
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 30,
+    "input_sha256": "852d1cf5cccff163a4a114a2e54192059c196eefa56251b23bb147d0853b0e94",
+    "ivf_sha256": "fd07992803815360dca9c6bd147f2f7437bf3d7213453caad7772d0c074326f4",
+    "payload_bits": 4168,
+    "peak_kib": 24548,
+    "raw_sha256": "d78e2f3ede8ea520d00ed2ac69451cffbe756f86dc68d45a5dda9956fe89186d",
+    "seconds": 1,
+    "threads": 4,
+    "trace": false
+  },
+  "1s-4t-observe": {
+    "arrays": [
+      [
+        1,
+        30,
+        64,
+        30,
+        1
+      ],
+      [
+        2,
+        30,
+        64,
+        30,
+        1
+      ]
+    ],
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 30,
+    "input_sha256": "852d1cf5cccff163a4a114a2e54192059c196eefa56251b23bb147d0853b0e94",
+    "ivf_sha256": "fd07992803815360dca9c6bd147f2f7437bf3d7213453caad7772d0c074326f4",
+    "payload_bits": 4168,
+    "peak_kib": 26312,
+    "raw_sha256": "d78e2f3ede8ea520d00ed2ac69451cffbe756f86dc68d45a5dda9956fe89186d",
+    "seconds": 1,
+    "threads": 4,
+    "trace": true
+  },
+  "1s-4t-stock": {
+    "binary": "splot-9915",
+    "exe_sha256": "a1d5bb1786a46e33553c08387a9599c06c1801f54348586cf65017ae3af61c28",
+    "fps": "30",
+    "frames": 30,
+    "input_sha256": "852d1cf5cccff163a4a114a2e54192059c196eefa56251b23bb147d0853b0e94",
+    "ivf_sha256": "fd07992803815360dca9c6bd147f2f7437bf3d7213453caad7772d0c074326f4",
+    "payload_bits": 4168,
+    "peak_kib": 22392,
+    "raw_sha256": "d78e2f3ede8ea520d00ed2ac69451cffbe756f86dc68d45a5dda9956fe89186d",
+    "seconds": 1,
+    "threads": 4,
+    "trace": false
+  },
+  "300s-1t-normal": {
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 9000,
+    "input_sha256": "78f8c682d16322678a8aad89d5963d83858d04f33605a320da3cb533262fed75",
+    "ivf_sha256": "498bdd17f9644f7e40b38a8168de0003d73beefdbcf4257e177452b10f9f44b5",
+    "payload_bits": 1219328,
+    "peak_kib": 21584,
+    "raw_sha256": "f1f695c31092dab599fcd580f106c4d6998b6488e0f82564ab5f4d329337fc6f",
+    "seconds": 300,
+    "threads": 1,
+    "trace": false
+  },
+  "300s-1t-observe": {
+    "arrays": [
+      [
+        1,
+        9000,
+        64,
+        9000,
+        1
+      ],
+      [
+        2,
+        9000,
+        64,
+        9000,
+        1
+      ]
+    ],
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 9000,
+    "input_sha256": "78f8c682d16322678a8aad89d5963d83858d04f33605a320da3cb533262fed75",
+    "ivf_sha256": "498bdd17f9644f7e40b38a8168de0003d73beefdbcf4257e177452b10f9f44b5",
+    "payload_bits": 1219328,
+    "peak_kib": 27512,
+    "raw_sha256": "f1f695c31092dab599fcd580f106c4d6998b6488e0f82564ab5f4d329337fc6f",
+    "seconds": 300,
+    "threads": 1,
+    "trace": true
+  },
+  "300s-1t-stock": {
+    "binary": "splot-9915",
+    "exe_sha256": "a1d5bb1786a46e33553c08387a9599c06c1801f54348586cf65017ae3af61c28",
+    "fps": "30",
+    "frames": 9000,
+    "input_sha256": "78f8c682d16322678a8aad89d5963d83858d04f33605a320da3cb533262fed75",
+    "ivf_sha256": "498bdd17f9644f7e40b38a8168de0003d73beefdbcf4257e177452b10f9f44b5",
+    "payload_bits": 1219328,
+    "peak_kib": 19596,
+    "raw_sha256": "f1f695c31092dab599fcd580f106c4d6998b6488e0f82564ab5f4d329337fc6f",
+    "seconds": 300,
+    "threads": 1,
+    "trace": false
+  },
+  "300s-4t-normal": {
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 9000,
+    "input_sha256": "78f8c682d16322678a8aad89d5963d83858d04f33605a320da3cb533262fed75",
+    "ivf_sha256": "498bdd17f9644f7e40b38a8168de0003d73beefdbcf4257e177452b10f9f44b5",
+    "payload_bits": 1219328,
+    "peak_kib": 64388,
+    "raw_sha256": "f1f695c31092dab599fcd580f106c4d6998b6488e0f82564ab5f4d329337fc6f",
+    "seconds": 300,
+    "threads": 4,
+    "trace": false
+  },
+  "300s-4t-observe": {
+    "arrays": [
+      [
+        1,
+        9000,
+        64,
+        9000,
+        1
+      ],
+      [
+        2,
+        9000,
+        64,
+        9000,
+        1
+      ]
+    ],
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 9000,
+    "input_sha256": "78f8c682d16322678a8aad89d5963d83858d04f33605a320da3cb533262fed75",
+    "ivf_sha256": "498bdd17f9644f7e40b38a8168de0003d73beefdbcf4257e177452b10f9f44b5",
+    "payload_bits": 1219328,
+    "peak_kib": 64388,
+    "raw_sha256": "f1f695c31092dab599fcd580f106c4d6998b6488e0f82564ab5f4d329337fc6f",
+    "seconds": 300,
+    "threads": 4,
+    "trace": true
+  },
+  "300s-4t-stock": {
+    "binary": "splot-9915",
+    "exe_sha256": "a1d5bb1786a46e33553c08387a9599c06c1801f54348586cf65017ae3af61c28",
+    "fps": "30",
+    "frames": 9000,
+    "input_sha256": "78f8c682d16322678a8aad89d5963d83858d04f33605a320da3cb533262fed75",
+    "ivf_sha256": "498bdd17f9644f7e40b38a8168de0003d73beefdbcf4257e177452b10f9f44b5",
+    "payload_bits": 1219328,
+    "peak_kib": 64388,
+    "raw_sha256": "f1f695c31092dab599fcd580f106c4d6998b6488e0f82564ab5f4d329337fc6f",
+    "seconds": 300,
+    "threads": 4,
+    "trace": false
+  },
+  "30s-1t-normal": {
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 900,
+    "input_sha256": "100a0e141be0a60c7e43309e524a002dc41d482ac69d9acd6c61a7770d5f88e7",
+    "ivf_sha256": "ca98b9f29f6d499053309b9e17096b6e782e01dff13abc1adae4c9f077ff98e4",
+    "payload_bits": 121920,
+    "peak_kib": 21260,
+    "raw_sha256": "dc4471c8f748827a81576eb9cbdff87c15f39b4820215fa39d0677baf0d16056",
+    "seconds": 30,
+    "threads": 1,
+    "trace": false
+  },
+  "30s-1t-observe": {
+    "arrays": [
+      [
+        1,
+        900,
+        64,
+        900,
+        1
+      ],
+      [
+        2,
+        900,
+        64,
+        900,
+        1
+      ]
+    ],
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 900,
+    "input_sha256": "100a0e141be0a60c7e43309e524a002dc41d482ac69d9acd6c61a7770d5f88e7",
+    "ivf_sha256": "ca98b9f29f6d499053309b9e17096b6e782e01dff13abc1adae4c9f077ff98e4",
+    "payload_bits": 121920,
+    "peak_kib": 21920,
+    "raw_sha256": "dc4471c8f748827a81576eb9cbdff87c15f39b4820215fa39d0677baf0d16056",
+    "seconds": 30,
+    "threads": 1,
+    "trace": true
+  },
+  "30s-1t-stock": {
+    "binary": "splot-9915",
+    "exe_sha256": "a1d5bb1786a46e33553c08387a9599c06c1801f54348586cf65017ae3af61c28",
+    "fps": "30",
+    "frames": 900,
+    "input_sha256": "100a0e141be0a60c7e43309e524a002dc41d482ac69d9acd6c61a7770d5f88e7",
+    "ivf_sha256": "ca98b9f29f6d499053309b9e17096b6e782e01dff13abc1adae4c9f077ff98e4",
+    "payload_bits": 121920,
+    "peak_kib": 18992,
+    "raw_sha256": "dc4471c8f748827a81576eb9cbdff87c15f39b4820215fa39d0677baf0d16056",
+    "seconds": 30,
+    "threads": 1,
+    "trace": false
+  },
+  "30s-4t-normal": {
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 900,
+    "input_sha256": "100a0e141be0a60c7e43309e524a002dc41d482ac69d9acd6c61a7770d5f88e7",
+    "ivf_sha256": "ca98b9f29f6d499053309b9e17096b6e782e01dff13abc1adae4c9f077ff98e4",
+    "payload_bits": 121920,
+    "peak_kib": 27480,
+    "raw_sha256": "dc4471c8f748827a81576eb9cbdff87c15f39b4820215fa39d0677baf0d16056",
+    "seconds": 30,
+    "threads": 4,
+    "trace": false
+  },
+  "30s-4t-observe": {
+    "arrays": [
+      [
+        1,
+        900,
+        64,
+        900,
+        1
+      ],
+      [
+        2,
+        900,
+        64,
+        900,
+        1
+      ]
+    ],
+    "binary": "splot-obs",
+    "exe_sha256": "a4f85da8c3f80ca54d5003ba9f2c433d1758ab6e44eebd6f7493a1251965935d",
+    "fps": "30",
+    "frames": 900,
+    "input_sha256": "100a0e141be0a60c7e43309e524a002dc41d482ac69d9acd6c61a7770d5f88e7",
+    "ivf_sha256": "ca98b9f29f6d499053309b9e17096b6e782e01dff13abc1adae4c9f077ff98e4",
+    "payload_bits": 121920,
+    "peak_kib": 29212,
+    "raw_sha256": "dc4471c8f748827a81576eb9cbdff87c15f39b4820215fa39d0677baf0d16056",
+    "seconds": 30,
+    "threads": 4,
+    "trace": true
+  },
+  "30s-4t-stock": {
+    "binary": "splot-9915",
+    "exe_sha256": "a1d5bb1786a46e33553c08387a9599c06c1801f54348586cf65017ae3af61c28",
+    "fps": "30",
+    "frames": 900,
+    "input_sha256": "100a0e141be0a60c7e43309e524a002dc41d482ac69d9acd6c61a7770d5f88e7",
+    "ivf_sha256": "ca98b9f29f6d499053309b9e17096b6e782e01dff13abc1adae4c9f077ff98e4",
+    "payload_bits": 121920,
+    "peak_kib": 26264,
+    "raw_sha256": "dc4471c8f748827a81576eb9cbdff87c15f39b4820215fa39d0677baf0d16056",
+    "seconds": 30,
+    "threads": 4,
+    "trace": false
+  }
+}
