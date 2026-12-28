@@ -472,11 +472,18 @@ impl Vbr {
             period: config.keyint.get() as usize,
         };
         let trace = std::env::var_os("SPLOT_OBSERVE").is_some();
-        let book = ledger::Ledger::new(weights, kbps, config.frame_rate, floor, trace).ok_or(
+        let mut book = ledger::Ledger::new(weights, kbps, config.frame_rate, floor, trace).ok_or(
             Error::Unsupported {
                 what: "unrepresentable title budget",
             },
         )?;
+        if let Ok(value) = std::env::var("SPLOT_RND_REPAY") {
+            book.horizon = Some(value.parse().ok().filter(|&v| v > 0).ok_or(
+                Error::Unsupported {
+                    what: "unknown repayment horizon",
+                },
+            )?);
+        }
         self.budgets = prepared.unwrap_or_else(|| raw.clone());
         self.ledger = Some(Box::new(book));
         Ok(self)

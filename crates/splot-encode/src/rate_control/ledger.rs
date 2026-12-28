@@ -78,6 +78,8 @@ impl Floor {
 #[derive(Clone, Debug)]
 pub(super) struct Ledger {
     target: u128,
+    nominal: u128,
+    pub(super) horizon: Option<usize>,
     pool: Pool,
     floor: Floor,
     next: usize,
@@ -117,6 +119,8 @@ impl Ledger {
         }
         Some(Self {
             target: total,
+            nominal: total,
+            horizon: None,
             pool,
             floor,
             next: 0,
@@ -153,6 +157,7 @@ impl Ledger {
         }
         let mut view = self.pool;
         let mut funds = self.available();
+        let mut nominal = self.nominal;
         if self.trace {
             eprintln!(
                 "admit next={start} count={len} forecast={} committed={} active={} available={funds} minimum={} missing={}",
@@ -165,12 +170,39 @@ impl Ledger {
         }
         self.forecast.clear();
         for (i, &w) in (start..).zip(&weights[start..end]) {
-            let grant = view.issue(&mut funds, w, self.floor.minimum(i, w));
+            let floor = self.floor.minimum(i, w);
+            let grant = if let Some(h) = self.horizon {
+                let mut copy = view;
+                let base_funds = nominal;
+                let base = u128::from(copy.issue(&mut nominal, w, floor));
+                if view.frames <= h || funds < view.floor || h == 0 {
+                    view.issue(&mut funds, w, floor)
+                } else {
+                    // Settle against the original allocation. A short horizon
+                    // repays a miss locally instead of burdening a distant tail.
+                    let difference = base_funds.abs_diff(funds) / h as u128;
+                    let offer = if funds < base_funds {
+                        base.saturating_sub(difference).max(base / 4)
+                    } else {
+                        base + difference.min(base)
+                    };
+                    view = copy;
+                    let lo = u128::from(floor)
+                        .max(funds.saturating_sub(view.frames as u128 * CAP).min(CAP));
+                    let hi = (funds - view.floor).min(CAP);
+                    let grant = offer.clamp(lo, hi);
+                    funds -= grant;
+                    grant as u64
+                }
+            } else {
+                view.issue(&mut funds, w, floor)
+            };
             if i < start + len {
                 self.active.push_back((i, grant));
                 self.reserved += u128::from(grant);
                 self.next += 1;
                 self.pool = view;
+                self.nominal = nominal;
             } else {
                 self.forecast.push(grant);
             }
@@ -275,6 +307,38 @@ mod tests {
             l.target + bill.saturating_sub(l.target)
         );
     }
+    #[test]
+    fn repayment_reserves_only_the_admitted_groups() {
+        let w = [1; 8];
+        for (opening, next, next2) in [(225_000, 75_000, 100_000), (25_000, 175_000, 150_000)] {
+            let mut l = title(&w);
+            l.horizon = Some(2);
+            assert!(l.prepare(&w, 0, 1, 7));
+            assert_eq!(l.nominal, 875_000);
+            assert_eq!(l.reserved, 125_000);
+            l.commit(Some(0), opening);
+            l.packet(opening as usize / 8);
+            assert!(l.prepare(&w, 1, 1, 8));
+            assert_eq!(l.nominal, 750_000);
+            assert_eq!(l.grant(1), Some(next));
+            assert_eq!(l.grant(2), Some(next2));
+            assert!(l.prepare(&w, 2, 1, 6));
+            assert_eq!(l.grant(2), Some(next2));
+            l.commit(Some(2), next2);
+            l.commit(Some(1), next);
+            l.packet((next + next2) as usize / 8);
+            assert!(l.prepare(&w, 3, 5, 8));
+            check(&l);
+            assert_eq!(l.committed + l.reserved, l.target);
+            for i in 3..8 {
+                let value = l.grant(i).unwrap();
+                l.commit(Some(i), value);
+            }
+            l.packet((l.target - l.packets) as usize / 8);
+            assert!(l.settled());
+        }
+    }
+
     #[test]
     fn exact_debt_once_and_only_once() {
         let w = [1; 4];
