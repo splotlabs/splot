@@ -502,13 +502,8 @@ fn event_observer(meter: &Meter, args: &EncodeArgs) -> impl FnMut(EncodeEvent<'_
     }
 }
 
-pub(crate) fn run(command: &EncodeCommand) -> Result<ExitCode> {
-    if let Some(EncodeList::Presets(args)) = &command.list {
-        ensure!(command.encode.is_none(), "presets takes no encode options");
-        return presets::run(args);
-    }
-    let args = command.encode.as_ref().context("no input file")?;
-    let req = build_req!(args;
+fn request(args: &EncodeArgs) -> CliEncodeRequest {
+    build_req!(args;
         copy: [
             qp, lossless, crf, max_bitrate, bitrate, buffer, initial_buffer, two_pass, preset,
             low_delay, bru, fast_decode, multi_frame_header, still, decoder_model, embedded_layers,
@@ -533,7 +528,16 @@ pub(crate) fn run(command: &EncodeCommand) -> Result<ExitCode> {
         full_range: args.color_range.map(|r| r == ColorRangeArg::Full),
         chroma_sample_position: args.chroma_sample_position.map(Into::into),
         frame_hash: args.frame_hash.map(Into::into),
-    );
+    )
+}
+
+pub(crate) fn run(command: &EncodeCommand) -> Result<ExitCode> {
+    if let Some(EncodeList::Presets(args)) = &command.list {
+        ensure!(command.encode.is_none(), "presets takes no encode options");
+        return presets::run(args);
+    }
+    let args = command.encode.as_ref().context("no input file")?;
+    let req = request(args);
     let csv_on_screen = args.stats && io::stdout().is_terminal();
     let meter = Meter::start(args.progress, csv_on_screen, "encode")?;
     let result = match &meter {
@@ -545,4 +549,62 @@ pub(crate) fn run(command: &EncodeCommand) -> Result<ExitCode> {
     }
     result.map_err(anyhow::Error::msg)?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_pass_rejects_input_changes_before_publishing() -> Result<()> {
+        use clap::Parser as _;
+        use std::{
+            fs,
+            io::{Seek as _, Write as _},
+        };
+
+        let flags =
+            "splot encode in.y4m -o out.ivf --bitrate 200 --two-pass --preset 10 --threads 1";
+        let cli = crate::Cli::try_parse_from(flags.split_ascii_whitespace())?;
+        let crate::Command::Encode(command) = cli.command else {
+            anyhow::bail!("expected encode")
+        };
+        let mut req = request(command.encode.as_ref().context("missing encode options")?);
+        let name = format!("splot-two-pass-{}", std::process::id());
+        req.input = std::env::temp_dir().join(name).with_extension("y4m");
+        req.output = req.input.with_extension("ivf");
+        let mut input = fs::File::create_new(&req.input)?;
+        fs::File::create_new(&req.output)?.write_all(b"keep")?;
+        let header = b"YUV4MPEG2 W96 H64 F30:1 Ip C420jpeg\n";
+        let samples = [100; 96 * 64 * 3 / 2];
+        for (analysis, expected) in [(true, "header changed"), (false, "different frame counts")] {
+            input.rewind()?;
+            input.write_all(header)?;
+            for _ in 0..3 {
+                input.write_all(b"FRAME\n")?;
+                input.write_all(&samples)?;
+            }
+            let mut changed = None;
+            let res = cli_driver::run(&req, &mut |event| {
+                if matches!(event, EncodeEvent::Pass { analysis: pass, .. } if pass == analysis) {
+                    changed = Some(if analysis {
+                        input.rewind().and_then(|()| {
+                            input.write_all(b"YUV4MPEG2 W96 H64 F60:1 Ip C420jpeg\n")
+                        })
+                    } else {
+                        input.set_len((header.len() + 2 * (6 + samples.len())) as u64)
+                    });
+                }
+            });
+            changed.context("missing pass")??;
+            ensure!(
+                matches!(&res, Err(msg) if msg.contains(expected)),
+                "{res:?}"
+            );
+            assert_eq!(fs::read(&req.output)?, b"keep");
+        }
+        fs::remove_file(req.input)?;
+        fs::remove_file(req.output)?;
+        Ok(())
+    }
 }
