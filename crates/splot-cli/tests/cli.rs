@@ -492,14 +492,6 @@ fn inspect_json_exposes_mfh_backed_frame_header_core() {
 #[test]
 fn encode_rejects_conflicting_rate_control_flags() {
     let inp = Tmp::input("y4m", b"YUV4MPEG2 W16 H16 F30:1\n");
-    let chk_rc = |flags: &str, expected: &str| {
-        let out = run_flags(&["encode", inp.s(), "-o", "-"], flags);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.code() == Some(2) && stderr.contains(expected),
-            "{flags}: {stderr}"
-        );
-    };
     for (flags, expected) in [
         ("--qp 10 --crf 20", "cannot be used with"),
         ("--lossless --crf 20", "cannot be used with"),
@@ -555,7 +547,12 @@ fn encode_rejects_conflicting_rate_control_flags() {
         ),
         ("--crf 30 --buffer 500", "--rc <MODE>|--max-bitrate <KBPS>"),
     ] {
-        chk_rc(flags, expected);
+        let out = run_flags(&["encode", inp.s(), "-o", "-"], flags);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.code() == Some(2) && stderr.contains(expected),
+            "{flags}: {stderr}"
+        );
     }
 }
 
