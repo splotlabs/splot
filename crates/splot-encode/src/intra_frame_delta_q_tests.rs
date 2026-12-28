@@ -43,13 +43,7 @@ fn delta_q_stream(mut config: Config, threads: usize) -> (Vec<Vec<u8>>, Vec<u8>,
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         let source = panning_frame(&config, index / 2);
         let mut coded = coder
-            .code_frame(
-                &coder.state,
-                &source,
-                &plan,
-                qp,
-                &offsets(&config, index as usize),
-            )
+            .code_frame(&source, &plan, qp, &offsets(&config, index as usize))
             .unwrap();
         let core = &coded.reference.as_ref().unwrap().0;
         present.push(core.delta_q_params.is_some_and(|dq| dq.delta_q_present));
@@ -111,16 +105,14 @@ fn empty_offsets_code_no_delta_q() {
     let coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(0, config.keyint);
     let source = panning_frame(&config, 0);
-    let off = coder
-        .code_frame(&coder.state, &source, &plan, 150, &[])
-        .unwrap();
+    let off = coder.code_frame(&source, &plan, 150, &[]).unwrap();
     let on = coder
-        .code_frame(&coder.state, &source, &plan, 150, &offsets(&config, 1))
+        .code_frame(&source, &plan, 150, &offsets(&config, 1))
         .unwrap();
     let mut short = offsets(&config, 1);
     short.pop();
     assert!(matches!(
-        coder.code_frame(&coder.state, &source, &plan, 150, &short),
+        coder.code_frame(&source, &plan, 150, &short),
         Err(Error::Unsupported { .. })
     ));
     let present = |coded: &CodedFrame| {
@@ -135,66 +127,27 @@ fn empty_offsets_code_no_delta_q() {
 /// CCSO, GDF, segmentation_enabled]` by display index.
 type FrameTools = Arc<Mutex<BTreeMap<u64, (Vec<u8>, [bool; 7])>>>;
 
-/// Forwards to the frame coder and records [`FrameTools`].
-struct ToolRecording {
-    coder: IntraFrameCoder,
-    bit_depth: BitDepth,
-    frames: FrameTools,
-}
-
-impl FrameCoder for ToolRecording {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let coded = self.coder.encode_wave(wave)?;
-        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            let core = &frame.reference.as_ref().unwrap().0;
-            let tools = [
-                core.delta_q_params.is_some_and(|dq| dq.delta_q_present),
-                core.deblocking_filter_params
-                    .is_some_and(|df| df.apply_deblocking_filter.contains(&true)),
-                core.cdef_params.is_some_and(|cdef| cdef.cdef_frame_enable),
-                core.lr_params.as_ref().is_some_and(|lr| lr.uses_lr),
-                core.ccso_params
-                    .as_ref()
-                    .is_some_and(|ccso| ccso.ccso_frame_flag == Some(true)),
-                core.gdf_params.is_some_and(|gdf| gdf.gdf_frame_enable),
-                core.segmentation_params
-                    .is_some_and(|seg| seg.segmentation_enabled),
-            ];
-            let recon = recon_bytes(frame, self.bit_depth);
-            self.frames
-                .lock()
-                .unwrap()
-                .insert(plan.display_index, (recon, tools));
-        }
-        Ok(coded)
-    }
-
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-
-    fn start_wave(&mut self, first: &crate::gop::GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: crate::gop::ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-
-    fn set_steady_frames(&mut self, frames: Vec<u64>) {
-        self.coder.set_steady_frames(frames);
-    }
-
-    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
-        self.coder.set_block_importance(importance);
-    }
+/// Records the [`FrameTools`] of each frame.
+fn tool_recording(bit_depth: BitDepth, frames: &FrameTools) -> Tap {
+    let frames = Arc::clone(frames);
+    Box::new(move |_, _, plan, _, frame| {
+        let core = frame.header();
+        let tools = [
+            core.delta_q_params.is_some_and(|dq| dq.delta_q_present),
+            core.deblocking_filter_params
+                .is_some_and(|df| df.apply_deblocking_filter.contains(&true)),
+            core.cdef_params.is_some_and(|cdef| cdef.cdef_frame_enable),
+            core.lr_params.as_ref().is_some_and(|lr| lr.uses_lr),
+            core.ccso_params
+                .as_ref()
+                .is_some_and(|ccso| ccso.ccso_frame_flag == Some(true)),
+            core.gdf_params.is_some_and(|gdf| gdf.gdf_frame_enable),
+            core.segmentation_params
+                .is_some_and(|seg| seg.segmentation_enabled),
+        ];
+        let entry = (recon_bytes(frame, bit_depth), tools);
+        frames.lock().unwrap().insert(plan.display_index, entry);
+    })
 }
 
 /// Nine frames of a texture that pans every second frame, at constant
@@ -225,12 +178,8 @@ pub(super) fn tpl_stream_of(
         .preset_overrides
         .push(("tpl_delta_q".into(), strength.to_string()));
     let frames = Arc::default();
-    let coder = ToolRecording {
-        coder: IntraFrameCoder::new(&config).unwrap(),
-        bit_depth: config.bit_depth,
-        frames: Arc::clone(&frames),
-    };
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
+    let tap = tool_recording(config.bit_depth, &frames);
+    let mut encoder = Encoder::new(config.clone()).unwrap().with_tap(tap);
     let mut units = Vec::new();
     for index in 0..9 {
         encoder.send_frame(frame(&config, index / 2)).unwrap();
@@ -668,14 +617,13 @@ fn tpl_pyramid_superblock_delta_q_decodes_to_recon_across_threads() {
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let mut cfg = config(128, 64, depth, 6, 140);
         cfg.keyint = core::num::NonZeroU32::new(12).unwrap();
-        cfg.preset_overrides
-            .push(("tpl_delta_q".into(), "100".into()));
+        cfg.preset_overrides.extend(
+            [("tpl_delta_q", "100"), ("tpl_pyramid", "1")].map(|(k, v)| (k.into(), v.into())),
+        );
         let run = |threads: usize| {
             let mut c = cfg.clone();
             c.threads = crate::ThreadCount::from(threads);
-            let coder = IntraFrameCoder::new(&c).unwrap();
-            let mut encoder =
-                Encoder::with_coder_tpl_pyramid(c.clone(), Box::new(coder), true).unwrap();
+            let mut encoder = Encoder::new(c.clone()).unwrap();
             let mut units = Vec::new();
             for index in 0..18 {
                 let frame = crate::lookahead::tests::frame(&c, index, index as usize * 2, 0);

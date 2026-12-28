@@ -185,7 +185,7 @@ pub(crate) fn collect_unscaled_open_loop(
 /// per-frame resize is disabled.
 #[derive(Default)]
 pub(crate) struct WaveResized {
-    raw: BTreeMap<u64, SourceFrame>,
+    raw: BTreeMap<u64, Arc<SourceFrame>>,
     originals: BTreeMap<u64, SourceFrame>,
 }
 
@@ -217,8 +217,8 @@ impl WaveResized {
                 continue;
             }
             if let Ok(frame) = source(display_index) {
-                out.raw
-                    .insert(display_index, frame.resized_to(backend, (w, h), config)?);
+                let frame = frame.resized_to(backend, (w, h), config)?;
+                out.raw.insert(display_index, Arc::new(frame));
             }
             if let Some(orig) = original(display_index) {
                 out.originals
@@ -238,7 +238,7 @@ impl WaveResized {
         Ok(out)
     }
 
-    pub(crate) fn raw(&self, display_index: u64) -> Option<&SourceFrame> {
+    pub(crate) fn raw(&self, display_index: u64) -> Option<&Arc<SourceFrame>> {
         self.raw.get(&display_index)
     }
 

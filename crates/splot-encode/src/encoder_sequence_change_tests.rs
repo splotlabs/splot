@@ -73,74 +73,6 @@ fn synthetic_frame(cfg: &Config, pts: u64) -> SourceFrame {
     SourceFrame::new(cfg, pts, planes).unwrap()
 }
 
-struct RecordingCoder {
-    coder: IntraFrameCoder,
-    bit_depth: BitDepth,
-    recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>>,
-}
-
-impl FrameCoder for RecordingCoder {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let coded = self.coder.encode_wave(wave)?;
-        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            if plan.mlayer == EmbeddedLayerId::BASE {
-                self.recons
-                    .lock()
-                    .unwrap()
-                    .insert(plan.display_index, recon_bytes(frame, self.bit_depth));
-            }
-        }
-        Ok(coded)
-    }
-
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-
-    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-
-    fn start_sequence(&mut self, first: GrainInput<'_>) -> Result<()> {
-        self.coder.start_sequence(first)
-    }
-
-    fn set_steady_frames(&mut self, frames: Vec<u64>) {
-        self.coder.set_steady_frames(frames);
-    }
-
-    fn set_block_importance(&mut self, importance: tpl::BlockImportance) {
-        self.coder.set_block_importance(importance);
-    }
-
-    fn wants_global_motion(&self) -> bool {
-        self.coder.wants_global_motion()
-    }
-
-    fn set_global_motion(&mut self, models: crate::global_motion::GlobalModels) {
-        self.coder.set_global_motion(models);
-    }
-
-    fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
-        self.coder.set_open_loop_motion(motion);
-    }
-
-    fn pool(&self) -> Option<splot_parallel::WorkerPool> {
-        self.coder.pool()
-    }
-}
-
 /// Encodes one standalone segment with `seq_header_id`, returning its packets
 /// and its per-frame raw reconstruction bytes in display order.
 fn encode_single_segment_with_recon(
@@ -150,17 +82,18 @@ fn encode_single_segment_with_recon(
     count: u64,
 ) -> (Vec<Packet>, Vec<Vec<u8>>) {
     let [normal, _] = cfg.validated_presets(|_, _| {}).unwrap();
-    let pool = crate::intra_frame::worker_pool(cfg, None).unwrap();
-    let coder =
-        IntraFrameCoder::from_preset(cfg, &normal, pool, seq_header_id, crate::simd_backend())
-            .unwrap();
-    let recons = Arc::new(Mutex::new(BTreeMap::new()));
-    let recording = RecordingCoder {
-        coder,
-        bit_depth: cfg.bit_depth,
-        recons: Arc::clone(&recons),
-    };
-    let mut enc = Encoder::with_coder(cfg.clone(), Box::new(recording)).unwrap();
+    let rate_control = rate_controller(cfg).unwrap();
+    let mut enc = Encoder::open(cfg.clone(), &[normal; 2], rate_control, false).unwrap();
+    let (pool, backend) = (enc.coder.pool(), crate::simd_backend());
+    enc.coder = IntraFrameCoder::from_preset(cfg, &normal, pool, seq_header_id, backend).unwrap();
+    let recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>> = Arc::default();
+    let (seen, bit_depth) = (Arc::clone(&recons), cfg.bit_depth);
+    let mut enc = enc.with_tap(Box::new(move |_, _, plan, _, frame| {
+        if plan.mlayer == EmbeddedLayerId::BASE {
+            let recon = recon_bytes(frame, bit_depth);
+            seen.lock().unwrap().insert(plan.display_index, recon);
+        }
+    }));
     let mut packets = Vec::new();
     for i in 0..count {
         enc.send_frame(synthetic_frame(cfg, pts_start + i)).unwrap();

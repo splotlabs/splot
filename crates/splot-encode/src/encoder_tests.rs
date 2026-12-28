@@ -6,83 +6,25 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::config::TileLayout;
-use crate::encoder_syntax::ReconFrame;
 use crate::preset::{Preset, PresetError};
+use crate::test_support::{FakeFrames, Tap};
 
-/// Emits the frame index and qp as the frame's OBUs (after `0xd0` when
-/// the frame opens a unit) and a recon that is the source plus one; fails
-/// on the frame index it was told to.
-struct FakeCoder {
-    fail_at: Option<u64>,
-}
-
-impl FrameCoder for FakeCoder {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        wave.iter()
-            .map(|&(source, plan, qp)| self.encode_frame(source, &plan, qp))
-            .collect()
-    }
-
-    fn commit(&mut self, _frame: &mut CodedFrame) -> Result<()> {
-        Ok(())
-    }
-
-    fn start_wave(&mut self, _first: &crate::gop::GopFrame) -> Result<()> {
-        Ok(())
-    }
-
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: ShowExistingFlags,
-        _display_index: u64,
-    ) -> Result<Vec<u8>> {
-        let mut unit = if flags.opens_temporal_unit {
-            vec![0xd0, 0x5e, slot as u8]
-        } else {
-            vec![0x5e, slot as u8]
-        };
-        unit.extend(order_hint.map(|hint| hint as u8));
-        Ok(unit)
-    }
-}
-
-impl FakeCoder {
-    fn encode_frame(&self, source: &SourceFrame, plan: &GopFrame, qp: u16) -> Result<CodedFrame> {
-        if self.fail_at == Some(plan.frame_index) {
-            return Err(Error::Unsupported { what: "test" });
+impl Encoder {
+    /// The encoder of `config` on one thread with [`FakeFrames`], which fail at `fail_at`.
+    fn with_fake_frames(mut config: Config, fail_at: Option<u64>) -> Result<Self> {
+        config.threads = crate::ThreadCount::from(1);
+        let mut encoder = Self::new(config)?;
+        let other = encoder.other.as_deref_mut().map(|row| &mut row.coder);
+        for coder in core::iter::once(&mut encoder.coder).chain(other) {
+            coder.fake = Some(FakeFrames { fail_at });
         }
-        let planes = source
-            .samples()
-            .map(|plane| plane.into_iter().map(|s| s + 1).collect());
-        let recon = SharedRecon::new(ReconFrame::of_words(
-            source.bit_depth(),
-            crate::PixelFormat::Yuv420,
-            source.plane_sizes()[0].width(),
-            planes,
-        ));
-        let mut temporal_unit = if plan.opens_temporal_unit {
-            vec![0xd0]
-        } else {
-            Vec::new()
-        };
-        temporal_unit.extend([plan.frame_index as u8, qp as u8]);
-        Ok(CodedFrame {
-            temporal_unit,
-            recon,
-            frame_type: plan.frame_type,
-            display_index: plan.display_index,
-            reference: None,
-            settled: None,
-            tip_output: None,
-            bru_inactive: None,
-            bru_source: None,
-            warp: None,
-            intra_cells: None,
-            trace: None,
-            global_leaves: 0,
-        })
+        Ok(encoder)
+    }
+
+    /// The encoder whose codings `tap` reads.
+    pub(crate) fn with_tap(mut self, tap: Tap) -> Self {
+        self.tap = Some(tap);
+        self
     }
 }
 
@@ -91,7 +33,7 @@ fn encoder(fail_at: Option<u64>, preset: u8) -> Result<Encoder> {
     config.keyint = core::num::NonZeroU32::MIN.saturating_add(1);
     config.rate_control = RateControlMode::ConstantQp { qp: 40 };
     config.preset = Preset::new(preset).unwrap_or_default();
-    Encoder::with_coder(config, Box::new(FakeCoder { fail_at }))
+    Encoder::with_fake_frames(config, fail_at)
 }
 
 fn frame(encoder: &Encoder, pts: u64) -> Result<SourceFrame> {
@@ -145,7 +87,7 @@ fn mini_gop_and_lookahead_of_one_emit_each_frame_at_once() -> Result<()> {
         ("bitrate_mini_gop_size".into(), "1".into()),
         ("lookahead_frames".into(), "1".into()),
     ];
-    let mut encoder = Encoder::with_coder(config, Box::new(FakeCoder { fail_at: None }))?;
+    let mut encoder = Encoder::with_fake_frames(config, None)?;
     for pts in 0..6 {
         encoder.send_frame(frame(&encoder, pts)?)?;
         let packet = encoder.receive_packet()?.ok_or(Error::Failed)?;
@@ -327,10 +269,17 @@ fn the_first_key_frame_selects_one_row_for_the_sequence() -> Result<()> {
 /// next output: coding order 4 2 1 [2] 3 [4], with 4 and 2 hidden in slots 1 and 2.
 #[test]
 fn packs_hidden_frames_into_the_next_output_unit() -> Result<()> {
-    let mut encoder = encoder(None, 6)?;
-    encoder.config.keyint = core::num::NonZeroU32::new(10).unwrap_or(encoder.config.keyint);
-    encoder.planner = GopPlanner::new(encoder.config.keyint, 4);
-    (encoder.row.lookahead_frames, encoder.row.overlap) = (4, false);
+    let mut config = encoder(None, 6)?.config().clone();
+    config.keyint = Config::DEFAULT_KEYINT;
+    config.preset_overrides = [
+        ("mini_gop_size", "4"),
+        ("lookahead_frames", "4"),
+        ("reference_layers", "255"),
+        ("tpl_pyramid", "0"),
+    ]
+    .map(|(field, value)| (field.to_owned(), value.to_owned()))
+    .into();
+    let mut encoder = Encoder::with_fake_frames(config, None)?;
     for pts in 0..4 {
         let frame = frame(&encoder, pts)?;
         encoder.send_frame(frame)?;
@@ -339,6 +288,7 @@ fn packs_hidden_frames_into_the_next_output_unit() -> Result<()> {
     assert_eq!(key.len(), 1, "the mini-GOP after the key frame waits");
     let frame = frame(&encoder, 4)?;
     encoder.send_frame(frame)?;
+    encoder.flush()?;
     let packets = drain(&mut encoder)?;
     let data: Vec<_> = packets.iter().map(|p| p.data.clone()).collect();
     assert_eq!(
@@ -360,15 +310,14 @@ fn packs_hidden_frames_into_the_next_output_unit() -> Result<()> {
     Ok(())
 }
 
-/// A call codes the waves its packet needs and no more: of a key frame
-/// and a mini-GOP of 8, the last wave (frames 5 and 7) waits for the call
-/// after the units of frames 1 to 4.
+/// A call codes the frames its packet needs and no more: of a mini-GOP of 8, the unit of frame 1
+/// needs frames 8, 4 and 2 too.
 #[test]
-fn a_call_codes_only_the_waves_of_its_packet() -> Result<()> {
+fn a_call_codes_only_the_frames_of_its_packet() -> Result<()> {
     let mut config = encoder(None, 6)?.config().clone();
     config.preset_overrides = crate::test_support::tool_overrides(6);
     config.keyint = Config::DEFAULT_KEYINT;
-    let mut encoder = Encoder::with_coder(config, Box::new(FakeCoder { fail_at: None }))?;
+    let mut encoder = Encoder::with_fake_frames(config, None)?;
     let progress = encoder.progress();
     for pts in 0..9 {
         encoder.send_frame(frame(&encoder, pts)?)?;
@@ -378,12 +327,8 @@ fn a_call_codes_only_the_waves_of_its_packet() -> Result<()> {
     while let Some(packet) = encoder.receive_packet()? {
         coded.push((packet.pts, progress.frames() as u64));
     }
-    let expected = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|pts| match pts {
-        0 => (0, 1),
-        1..=4 => (pts, 7),
-        _ => (pts, 9),
-    });
-    assert_eq!(coded, expected);
+    let expected = [1, 5, 5, 6, 6, 8, 8, 9, 9];
+    assert!(coded.into_iter().eq((0..).zip(expected)));
     Ok(())
 }
 
@@ -426,7 +371,7 @@ fn textured(rate_control: RateControlMode, shift: usize, cut: u64) -> Result<Vec
     let mut config = Config::new(64, 64);
     config.rate_control = rate_control;
     config.preset_overrides = crate::test_support::tool_overrides(6);
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(FakeCoder { fail_at: None }))?;
+    let mut encoder = Encoder::with_fake_frames(config.clone(), None)?;
     for pts in 0..24 {
         let scene = u32::from(pts >= cut);
         let frame = crate::lookahead::tests::frame(&config, pts, shift * pts as usize, scene);
@@ -455,7 +400,7 @@ fn cut_stream(
     content: &dyn Fn(u64) -> SourceFrame,
     chunk: u64,
 ) -> Result<(Vec<u64>, Vec<u8>)> {
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(FakeCoder { fail_at: None }))?;
+    let mut encoder = Encoder::with_fake_frames(config.clone(), None)?;
     let mut packets = Vec::new();
     for pts in 0..40 {
         encoder.send_frame(content(pts))?;
@@ -581,7 +526,7 @@ fn a_change_over_several_frames_starts_at_most_one_key_frame() -> Result<()> {
 #[test]
 fn noise_makes_no_scene_cuts() -> Result<()> {
     let config = Config::new(64, 64);
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(FakeCoder { fail_at: None }))?;
+    let mut encoder = Encoder::with_fake_frames(config.clone(), None)?;
     let mut random = xorshift(5);
     for pts in 0..12 {
         let sizes = config.plane_sizes()?;
@@ -629,7 +574,7 @@ fn a_window_searches_against_the_last_coded_frame() -> Result<()> {
     config.preset_overrides = [("lookahead_frames", "6"), ("mini_gop_size", "4")]
         .map(|(field, value)| (field.to_owned(), value.to_owned()))
         .into();
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(FakeCoder { fail_at: None }))?;
+    let mut encoder = Encoder::with_fake_frames(config.clone(), None)?;
     for pts in 0..12 {
         encoder.send_frame(crate::lookahead::tests::frame(
             &config,

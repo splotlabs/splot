@@ -7,10 +7,11 @@
 #![expect(clippy::unwrap_used, reason = "fails the test")]
 
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use splot_encode::trace::{DecisionTrace, DecisionTraceRequest};
+use splot_encode::trace::{DecisionEvent, DecisionKind, DecisionTrace, DecisionTraceRequest};
 use splot_encode::{
     CancelToken, Config, Encoder, Error, Packet, Preset, RateControlMode, SourceFrame, ThreadCount,
 };
@@ -71,8 +72,11 @@ fn source(config: &Config, index: u64) -> SourceFrame {
 }
 
 /// The packets of a stream, the frames in the order of the stats sink, and the
-/// decisions of frames 20 and 21, captured from input frame `capture` on.
-fn encode(config: &Config, capture: Option<u64>) -> (Vec<Packet>, Vec<u64>, Option<DecisionTrace>) {
+/// decisions of the frames of `capture`, which starts at its first input frame.
+fn encode(
+    config: &Config,
+    capture: Option<&(u64, Range<u64>)>,
+) -> (Vec<Packet>, Vec<u64>, Option<DecisionTrace>) {
     let mut encoder = Encoder::new(config.clone()).unwrap();
     let order = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&order);
@@ -88,8 +92,9 @@ fn encode(config: &Config, capture: Option<u64>) -> (Vec<Packet>, Vec<u64>, Opti
         if index == REQUEST {
             frame = frame.with_key_frame();
         }
-        if capture == Some(index) {
-            encoder.start_decision_trace(DecisionTraceRequest::new(20..22, 1 << 20, 1 << 28));
+        if let Some((_, frames)) = capture.filter(|(start, _)| *start == index) {
+            let request = DecisionTraceRequest::new(frames.clone(), 1 << 20, 1 << 28);
+            encoder.start_decision_trace(request.with_kind(DecisionKind::CommittedBlocks));
         }
         encoder.send_frame(frame).unwrap();
         while let Some(packet) = encoder.receive_packet().unwrap() {
@@ -152,7 +157,7 @@ fn background_frames_do_not_change_the_packets() {
         change(&mut config);
         let expected = encode(&config, None);
         assert_eq!(expected.0.len() as u64, FRAMES, "{name}");
-        let in_waves = encode(&config, Some(0));
+        let in_waves = encode(&config, Some(&(0, 20..22)));
         assert!(in_waves.0 == expected.0, "{name}: in waves");
         with_background(&mut config, |config, context| {
             assert!(encode(config, None) == expected, "{name}: {context}");
@@ -194,13 +199,21 @@ fn a_waiting_key_frame_empties_the_slots() {
 /// The capture starts while frames wait or code.
 #[test]
 fn a_decision_trace_continues_in_order() {
-    let mut config = config(8, &SHORT);
-    let expected = encode(&config, Some(13));
-    let trace = expected.2.as_ref().unwrap();
-    assert!(!trace.events.is_empty() && trace.dropped_events == 0);
-    with_background(&mut config, |config, context| {
-        assert!(encode(config, Some(13)) == expected, "{context}");
-    });
+    let in_waves = [&SHORT[..], &[("warp", "3")]].concat();
+    for overrides in [&SHORT[..], &in_waves] {
+        let mut config = config(8, overrides);
+        let expected = encode(&config, Some(&(13, 20..22)));
+        let trace = expected.2.as_ref().unwrap();
+        assert!(!trace.events.is_empty() && trace.dropped_events == 0);
+        config.threads = ThreadCount::from(12);
+        let events = encode(&config, Some(&(13, 0..22))).2.unwrap().events;
+        let is_frame = |event: &DecisionEvent| matches!(event, DecisionEvent::Frame(_));
+        let without_blocks = events.windows(2).any(|pair| pair.iter().all(is_frame));
+        assert!(!events.is_empty() && !without_blocks, "{overrides:?}");
+        with_background(&mut config, |config, context| {
+            assert!(encode(config, Some(&(13, 20..22))) == expected, "{context}");
+        });
+    }
 }
 
 /// A drop stops the threads that code a frame as a cancel does, but it does not

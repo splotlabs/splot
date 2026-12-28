@@ -19,7 +19,7 @@ use super::ccso::{CcsoInput, class_sums};
 use super::cdef_rate;
 use super::samples::{FilterFrames, Stage};
 use crate::config::{Config, RateControlMode, TileLayout};
-use crate::encoder::{CodedFrame, FrameCoder};
+use crate::encoder::CodedFrame;
 use crate::frame::{SourceFrame, by_depth};
 use crate::intra_frame::IntraFrameCoder;
 use crate::padded_source::Source;
@@ -210,9 +210,11 @@ fn gdf_skips_frames_with_a_lossless_segment() {
     config.preset = Preset::new(9).unwrap();
     let coded = IntraFrameCoder::new(&config)
         .unwrap()
-        .encode_wave(&[(&source(&config, 3), crate::gop::plan(0, config.keyint), 160)])
-        .unwrap()
-        .pop()
+        .code_planned(
+            &source(&config, 3),
+            &crate::gop::plan(0, config.keyint),
+            160,
+        )
         .unwrap();
     let (seq, mut core) = headers(&coded.temporal_unit);
     assert!(!super::gdf::has_lossless_segment(&core));
@@ -327,11 +329,10 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
         rows_log2: u8::from(tiled),
         ..FrameTiles::default()
     };
-    let mut coded = IntraFrameCoder::new(&config)
+    let coded = IntraFrameCoder::new(&config)
         .unwrap()
-        .encode_wave(&[(&source(&config, 5), crate::gop::plan(0, config.keyint), qp)])
+        .code_planned(&source(&config, 5), &crate::gop::plan(0, config.keyint), qp)
         .unwrap();
-    let coded = coded.pop().unwrap();
     let (seq, _) = headers(&coded.temporal_unit);
     assert_eq!(seq.filter.disable_loopfilters_across_tiles, tiled);
     let view = seq.clone();
@@ -663,11 +664,7 @@ fn fast_filter_search_helpers_and_frame_context_match_coder() {
             for step in planner.plan(len).unwrap() {
                 if let crate::gop::GopStep::Code(plan) = step {
                     let frame = source(&config, plan.display_index as u32 + 1);
-                    let mut coded = coder
-                        .encode_wave(&[(&frame, plan, 160)])
-                        .unwrap()
-                        .pop()
-                        .unwrap();
+                    let mut coded = coder.code_planned(&frame, &plan, 160).unwrap();
                     if coded.tip_output.is_some() {
                         outputs += 1;
                     } else {

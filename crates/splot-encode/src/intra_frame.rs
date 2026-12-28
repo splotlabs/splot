@@ -5,7 +5,7 @@
 //! intra and single-reference inter leaves, residual coding, and the temporal
 //! unit of a key or inter frame.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::encoder_syntax::{
     BruMode, EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
@@ -33,7 +33,7 @@ use crate::cfl_filter::cfl_ds_filter;
 pub(crate) use crate::coded_state::{CodedState, PastFrames};
 use crate::coded_state::{IntraCells, intra_leaves};
 use crate::config::{Config, TileLayout};
-use crate::encoder::{CodedFrame, FrameCoder};
+use crate::encoder::CodedFrame;
 pub(crate) use crate::error::coding;
 use crate::error::{Error, Result};
 use crate::frame::{SourceFrame, by_depth};
@@ -111,7 +111,7 @@ pub(crate) struct IntraFrameCoder {
     pub(crate) tiles: FrameTiles,
     /// [`crate::Config::tile_groups`].
     tile_groups: u32,
-    /// Codes the frames of a wave and the tiles of a frame; `None` with one thread.
+    /// Codes the frames of the line and the tiles of a frame; `None` with one thread.
     pool: Option<WorkerPool>,
     /// The global motion models every inter frame codes, set by tests.
     #[cfg(test)]
@@ -130,6 +130,9 @@ pub(crate) struct IntraFrameCoder {
     pub(crate) cancel: crate::cancel::CancelToken,
     /// Counts the searched superblocks of the encoder's frames.
     pub(crate) progress: crate::progress::Progress,
+    /// The frames that tests code in place of real ones.
+    #[cfg(test)]
+    pub(crate) fake: Option<crate::test_support::FakeFrames>,
     /// What the next frames collect for the encoder's decision trace.
     trace: Option<crate::trace::FrameSpec>,
 }
@@ -371,111 +374,70 @@ impl IntraFrameCoder {
             slot0_source: None,
             cancel: crate::cancel::CancelToken::default(),
             progress: crate::progress::Progress::default(),
+            #[cfg(test)]
+            fake: None,
             trace: None,
         })
     }
 }
 
-impl FrameCoder for IntraFrameCoder {
-    fn set_sequence_start(&mut self, next_frame: u64, display_index: u64) {
+impl IntraFrameCoder {
+    /// Starts the sequence at coding index `next_frame` and `display_index`.
+    pub(crate) fn set_sequence_start(&mut self, next_frame: u64, display_index: u64) {
         self.past.frames = next_frame;
         self.past.random_access = next_frame;
         self.past.presentation = crate::content::PresentationClock::at(display_index);
     }
 
-    /// The DAG has the frames in reverse order, so that with few threads the
-    /// frames that others wait for start first.
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let waits: Vec<Vec<usize>> = (0..wave.len())
-            .map(|index| {
-                gop::frames_before(
-                    wave[..index].iter().map(|(_, plan, _)| plan),
-                    &wave[index].1,
-                )
-            })
-            .collect();
-        let refreshes = |index: usize| wave[index].1.refresh_frame_flags != 0;
-        let coded: Vec<OnceLock<CodedFrame>> = wave.iter().map(|_| OnceLock::new()).collect();
-        let missing = || Error::Unsupported {
-            what: "a frame coded before its references",
-        };
-        let code = |index: usize| -> Result<()> {
-            let (source, plan, qp) = &wave[index];
-            let before: Vec<_> = waits[index]
-                .iter()
-                .map(|&frame| coded[frame].get()?.settled.as_deref())
-                .collect::<Option<_>>()
-                .ok_or_else(missing)?;
-            let after = (!before.is_empty())
-                .then(|| self.state.after(before.into_iter()))
-                .transpose()?;
-            let state = after.as_ref().unwrap_or(&self.state);
-            let mut frame = self.code_planned(state, source, plan, *qp)?;
-            if waits.iter().any(|before| before.contains(&index)) {
-                frame.settled = Some(Arc::new(state.settle(&mut frame)?));
-            }
-            let _ = coded[index].set(frame);
-            Ok(())
-        };
-        if let Some(pool) = &self.pool {
-            let index = |node: usize| wave.len() - 1 - node;
-            let waiting: Vec<usize> = (0..wave.len())
-                .map(|node| waits[index(node)].len())
-                .collect();
-            let waits = &waits;
-            pool.run_dag(
-                &waiting,
-                |node| (0..node).filter(move |&next| waits[index(next)].contains(&index(node))),
-                |node| WorkerPool::urgent(refreshes(index(node)), || code(index(node))),
-                || Ok(()),
-                missing,
-            )?;
-        } else {
-            (0..wave.len()).try_for_each(code)?;
-        }
-        coded
-            .into_iter()
-            .map(|frame| frame.into_inner().ok_or_else(missing))
-            .collect()
-    }
-
-    fn set_block_importance(&mut self, importance: tpl::BlockImportance) {
+    /// Receives the block importances of the next frames to code, which
+    /// replace the previous ones.
+    pub(crate) fn set_block_importance(&mut self, importance: tpl::BlockImportance) {
         self.window.importance = Arc::new(importance);
     }
 
-    fn wants_global_motion(&self) -> bool {
+    /// Whether the coder codes global motion models.
+    pub(crate) fn wants_global_motion(&self) -> bool {
         self.preset.global_motion > 0
     }
 
-    fn as_intra(&mut self) -> Option<&mut IntraFrameCoder> {
-        Some(self)
-    }
-
-    fn set_global_motion(&mut self, models: crate::global_motion::GlobalModels) {
+    /// Receives the global motion models of the next frames to code, which
+    /// replace the previous ones.
+    pub(crate) fn set_global_motion(&mut self, models: crate::global_motion::GlobalModels) {
         self.window.global_models = Arc::new(models);
     }
 
-    fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
+    /// Receives the open-loop motion of the next frames to code, which
+    /// replaces the previous one.
+    pub(crate) fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
         self.window.open_loop = Arc::new(motion);
     }
 
-    fn set_steady_frames(&mut self, frames: Vec<u64>) {
+    /// Receives the display indices of the next frames to code that need no
+    /// BAWP, which replace the previous ones.
+    pub(crate) fn set_steady_frames(&mut self, frames: Vec<u64>) {
         self.window.steady_frames = Arc::new(frames);
     }
 
-    fn pool(&self) -> Option<WorkerPool> {
+    /// The worker pool the coder runs on, which the lookahead shares.
+    pub(crate) fn pool(&self) -> Option<WorkerPool> {
         self.pool.clone()
     }
 
-    fn set_decision_trace(&mut self, trace: Option<crate::trace::FrameSpec>) {
+    /// Receives what the next frames collect for the decision trace.
+    pub(crate) fn set_decision_trace(&mut self, trace: Option<crate::trace::FrameSpec>) {
         self.trace = trace;
     }
 
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
+    /// Stores a coded frame in the references, in coding order.
+    pub(crate) fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
         if let Some(used) = frame.warp {
             self.state.warp_gate.record(used);
         }
         self.grain.commit();
+        #[cfg(test)]
+        if self.fake.is_some() {
+            return Ok(());
+        }
         let index = self.past.frames;
         self.past.frames += 1;
         if let Some(core) = frame.tip_output.take() {
@@ -508,7 +470,12 @@ impl FrameCoder for IntraFrameCoder {
         Ok(())
     }
 
-    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
+    /// Makes the reference changes the decoder makes at the header of
+    /// `first`, the first frame of a wave, before the wave codes: the end of
+    /// the leading frames of an open-loop key frame at a regular frame
+    /// (§ 5.18.1) and the restricted references of a restricted switch frame
+    /// (§ 5.18.2).
+    pub(crate) fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
         if !first.leading && first.opens_temporal_unit {
             self.state
                 .references
@@ -524,7 +491,9 @@ impl FrameCoder for IntraFrameCoder {
         Ok(())
     }
 
-    fn emit_bridges(
+    /// Emits `OBU_BRIDGE_FRAME`s (plus a leading temporal delimiter when
+    /// `plan.opens_temporal_unit`) before coding a down-scaled inter frame.
+    pub(crate) fn emit_bridges(
         &mut self,
         plan: &mut GopFrame,
         target: FrameSize,
@@ -533,13 +502,23 @@ impl FrameCoder for IntraFrameCoder {
         crate::bridge::emit_bridges_for_frame(self, plan, target, protected_slots)
     }
 
-    fn show_existing_frame(
+    /// A temporal delimiter (when `opens_temporal_unit`), the metadata OBUs of
+    /// the output frame `display_index` and the show-existing frame that
+    /// outputs the frame in `slot`, with the explicit `order_hint` when given,
+    /// as an `OBU_LEADING_SEF` when `leading`.
+    pub(crate) fn show_existing_frame(
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
         flags: gop::ShowExistingFlags,
         display_index: u64,
     ) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        if self.fake.is_some() {
+            return Ok(crate::test_support::FakeFrames::show(
+                slot, order_hint, flags,
+            ));
+        }
         let (film_grain, grain_obu) = if self.params.tools.film_grain {
             self.grain.take_shown()?
         } else {
@@ -602,7 +581,7 @@ impl FrameCoder for IntraFrameCoder {
     /// infers `apply_grain = 1` (§ 5.18.10.1), so a frame without noise
     /// takes a sequence without film grain.
     #[cold]
-    fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
+    pub(crate) fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
         let mut tools = self.params.tools;
         if self.preset.cfl_filter {
             tools.cfl_ds_filter = cfl_ds_filter(self.state.references.backend, first.frame);
@@ -613,7 +592,13 @@ impl FrameCoder for IntraFrameCoder {
         self.set_tools(tools)
     }
 
-    fn plan_grain(&mut self, step: &GopStep, input: grain::GrainInput<'_>) -> Result<()> {
+    /// Plans the film grain of `step` from its source before a filter, which would smooth the
+    /// noise. The steps come in coding order.
+    pub(crate) fn plan_grain(
+        &mut self,
+        step: &GopStep,
+        input: grain::GrainInput<'_>,
+    ) -> Result<()> {
         if !self.params.tools.film_grain {
             return Ok(());
         }
@@ -752,7 +737,7 @@ impl IntraFrameCoder {
 
     #[cfg(test)]
     fn tip_weight(&self, source: &SourceFrame, core: &FrameHeaderCore) -> Result<u8> {
-        crate::tip_frame::tip_weight((self, &self.state), source, core)
+        crate::tip_frame::tip_weight(self, source, core)
     }
 
     /// The per-frame metadata OBUs of `plan`; none unless it is an output
@@ -803,13 +788,13 @@ impl IntraFrameCoder {
 
     fn code_frame(
         &self,
-        state: &CodedState,
         source: &SourceFrame,
         plan: &GopFrame,
         qp: u16,
         sb_quant: &[(i16, i16)],
     ) -> Result<CodedFrame> {
         self.cancel.check()?;
+        let state = &self.state;
         let plan = &GopFrame {
             primary_slot: plan.primary_slot.filter(|_| self.preset.cdf_carry),
             ..*plan
@@ -942,17 +927,11 @@ impl IntraFrameCoder {
                 tools.2.3 = None;
             } else if let Some(mut tip) = tools.2.3 {
                 if self.preset.tip >= 2 && !self.params.tools.tip_refinemv {
-                    tip.weight = crate::tip_frame::tip_weight((self, state), source, &probe)?;
+                    tip.weight = crate::tip_frame::tip_weight(self, source, &probe)?;
                 }
                 if self.preset.tip_hole_fill_choose {
                     tip.hole_fill = crate::tip_frame::choose_tip_hole_fill(
-                        (self, state),
-                        source,
-                        plan,
-                        qindex,
-                        &tools,
-                        &probe,
-                        tip.weight,
+                        self, source, plan, qindex, &tools, &probe, tip.weight,
                     )?;
                 }
                 tools.2.3 = Some(tip);
@@ -976,14 +955,7 @@ impl IntraFrameCoder {
             }
         }
         let (bru_params, bru_modes) = if self.params.tools.bru {
-            match bru::prepare_bru_frame(
-                (self, state),
-                source,
-                plan,
-                qindex,
-                &mut tools,
-                &key_obus,
-            )? {
+            match bru::prepare_bru_frame(self, source, plan, qindex, &mut tools, &key_obus)? {
                 BruPrepared::Inactive(coded) => return Ok(*coded),
                 BruPrepared::Code { params, modes } => (params, modes),
             }
@@ -1031,7 +1003,6 @@ impl IntraFrameCoder {
                     && plan.show_frame =>
             {
                 let tip = self.tip_output(
-                    state,
                     &padded,
                     plan,
                     (tip, film_grain, tools.0.frame_size),

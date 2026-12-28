@@ -20,8 +20,8 @@ use crate::preset::{Levels, PRESETS, Preset, PresetParams, SCREEN_PRESETS};
 use crate::rate_control::FrameType;
 use crate::rd::partition::search_partition;
 use crate::test_support::{
-    Rng, assert_same_samples, avm_decode, avm_decoder, decode, each_case, encode_layers, raw_bytes,
-    recon_bytes, refs_for, required_avm_decoder,
+    Rng, Tap, assert_same_samples, avm_decode, avm_decoder, decode, each_case, encode_layers,
+    raw_bytes, recon_bytes, refs_for, required_avm_decoder,
 };
 use crate::tile_writer::{
     CompoundModes, InterMode, InterModes, InterPrediction, LeafChoice, MotionVector, PARTITIONS,
@@ -972,7 +972,7 @@ impl IntraFrameCoder {
             &crate::gop::GopStep::Code(*plan),
             grain::GrainInput::new(source, None),
         )?;
-        let mut coded = self.code_frame(&self.state, source, plan, qp, &[])?;
+        let mut coded = self.code_frame(source, plan, qp, &[])?;
         self.commit(&mut coded)?;
         Ok(coded)
     }
