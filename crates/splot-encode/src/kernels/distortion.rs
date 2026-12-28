@@ -542,7 +542,7 @@ pub(crate) fn moments8x8_pair<S: Simd, T: ReconSample>(
     for y in 0..8 {
         let v = T::lanes(simd, &block[y * stride..].as_chunks().0[0]).cast_signed();
         sum += v.pairwise_widening_add();
-        squares += products(v, v);
+        squares += v.pairwise_dot_product(v);
     }
     let (sl, sr) = sum.split();
     let (ql, qr) = squares.split();
