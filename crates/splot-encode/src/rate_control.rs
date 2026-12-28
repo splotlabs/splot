@@ -186,6 +186,8 @@ const VBR_HORIZON_FRAMES: i64 = 8;
 /// [`VBR_HORIZON_FRAMES`] budgets, and its key-frame group repays it.
 const VBR_DEBT_FRAMES: i64 = 32;
 /// Leave a prediction window for correcting the first rate observation.
+/// On a changing screen, the opening key must leave room for inter residuals
+/// whose cost is unknown until the first frames are coded.
 const OPENING_FRAMES: i64 = VBR_DEBT_FRAMES - VBR_HORIZON_FRAMES;
 /// Largest frame budget in bits; it keeps the window sums far from overflow.
 const MAX_FRAME_BITS: u64 = 1 << 40;
@@ -651,8 +653,6 @@ impl Vbr {
         let single_pass = !is_cbr && self.budgets.is_empty();
         let key_h = SCREEN_KEY_HORIZON_FRAMES as u64;
         let short_h = (OPENING_FRAMES.max(frames) as u64).min(key_h);
-        // Inter costs above the floor can hide expensive residuals until the first
-        // samples arrive. Leave a window of the opening debt for that correction.
         let changes =
             |f: &FramePlanInfo| f.frame_type == FrameType::Inter && f.complexity > f.min_complexity;
         let opening = single_pass && is_first && window.iter().any(changes);
