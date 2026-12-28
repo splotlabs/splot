@@ -151,6 +151,20 @@ fn loop_filter_skips_replay_when_tile_filters_are_disabled() {
     );
 }
 
+/// A superblock delta and a segment can together take a superblock of a lossy frame to qindex 0.
+#[test]
+fn the_guide_of_a_lossy_frame_is_lossy() {
+    let preset = crate::test_support::tool_row(0);
+    for (frame, lossless) in [(1, false), (0, true)] {
+        let lambda = Lambda::from_qindex(frame, BitDepth::Eight).unwrap();
+        let new = crate::intra_frame::SourceResidualCoder::new;
+        let mut coder = new((1, 1), frame, BitDepth::Eight, preset, lambda);
+        coder.set_quantizer(0, lambda);
+        let guide = crate::fast_md::guide_coder(&coder, preset, lambda);
+        assert_eq!(guide.lossless, lossless);
+    }
+}
+
 /// The single pass analyses an HD frame like the other rows: the same intra
 /// costs, and vectors of one sample.
 #[test]
