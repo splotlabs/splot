@@ -27,8 +27,9 @@ use partition::{FastLevels, guide_levels, select_fast_levels};
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
 use crate::mode_decision::{
-    SearchedLeaves, ShapeParts, ShapeSearch, SharesShapes, codable, filter_satd, guided_partition,
-    luma_prediction_satd, node_hash, replays, run_search, two_pass_partition, with_filter,
+    Guide, SearchedLeaves, ShapeParts, ShapeSearch, SharesShapes, codable, filter_satd,
+    guided_partition, luma_prediction_satd, node_hash, replays, run_search, two_pass_partition,
+    with_filter,
 };
 pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
@@ -151,7 +152,7 @@ type NodeKey = (usize, usize, usize, usize);
 
 /// The least cost that a first search completed at each node, by [`node_key`],
 /// and for each shape there; a chroma tree has none.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct ShapeCosts {
     costs: FastMap<(NodeKey, Option<Partition>), u128>,
     /// How much more than the best shape of its node a shape may cost, in
@@ -186,7 +187,7 @@ impl ShapeCosts {
         best * (100 + u128::from(self.margin)) / 100
     }
 
-    fn record(&mut self, node: PartitionNode, shape: Partition, cost: u128) {
+    pub(crate) fn record(&mut self, node: PartitionNode, shape: Partition, cost: u128) {
         if let (false, Ok(key)) = (node.is_chroma_part(), node_key(node)) {
             self.lower((key, None), cost);
             self.lower((key, Some(shape)), cost);
@@ -219,14 +220,14 @@ pub(crate) fn guide_coder<'a>(
     first
 }
 
-/// The costs of the search of preset `guide` in the superblock at `root`;
-/// `syntax` keeps its state.
-fn guide_costs<'a>(
+/// The costs of the search of preset `guide` in the superblock at `root`, which `told` gets
+/// block by block; `syntax` keeps its state.
+pub(crate) fn guide_costs<'a>(
     syntax: &mut IntraTileSyntax,
     coder: &SourceResidualCoder<'a>,
     lambda: Lambda,
     (inputs, guide): (&FastMdInputs<'_>, &'a PresetParams),
-    root: PartitionNode,
+    (root, told): (PartitionNode, &Arc<Guide>),
 ) -> core::result::Result<ShapeCosts, TileWriterError> {
     let mut first_coder = guide_coder(coder, guide, lambda);
     let start = syntax.snapshot(root)?;
@@ -237,7 +238,7 @@ fn guide_costs<'a>(
         &mut first_coder,
         lambda,
         &first,
-        (root, Some(&mut costs)),
+        (root, Some((&mut costs, told))),
     )?;
     syntax.restore(&start)?;
     Ok(costs)
@@ -256,17 +257,14 @@ pub(crate) fn search_superblock(
         workers.share_sources(syntax)?;
     }
     if inputs.level == 0 {
-        if let Some(guide) = coder.guide
-            && !syntax.leaf_segment_forces_globalmv()
-        {
-            let costs = guide_costs(syntax, coder, lambda, (inputs, guide), root)?;
+        if coder.guide.is_some() && !syntax.leaf_segment_forces_globalmv() {
             return guided_partition(
                 syntax,
                 coder,
                 (inputs.preset, lambda),
                 inputs.motion,
                 (root, inputs.reference_intra),
-                (None, None, costs),
+                (None, None, Some(inputs)),
             );
         }
         return two_pass_partition(
@@ -290,7 +288,7 @@ fn staged_search(
     coder: &mut SourceResidualCoder<'_>,
     lambda: Lambda,
     inputs: &FastMdInputs<'_>,
-    (root, costs): (PartitionNode, Option<&mut ShapeCosts>),
+    (root, costs): (PartitionNode, Option<(&mut ShapeCosts, &Arc<Guide>)>),
 ) -> core::result::Result<PartitionTree, TileWriterError> {
     let mut first_pass = coder.first_pass.take();
     let levels = guide_levels(
@@ -308,9 +306,12 @@ fn staged_search(
         types.clear()?;
     }
     let mut memo = PartitionMemo::default();
+    let (costs, told) = costs.unzip();
+    let limits = (
+        told.map_or_else(Arc::default, Arc::clone),
+        costs.as_ref().map(|costs| costs.margin),
+    );
     let mut trial = FastPartitionCoder::new(syntax, coder, (inputs, lambda), costs);
-    let margin = trial.costs.as_ref().map(|costs| costs.margin);
-    let limits = (Arc::default(), margin);
     let mut parts = trial.parts();
     let helped = parts.share_search(inputs.preset, (lambda, levels.as_ref()), limits);
     let (preset, levels) = (inputs.preset, levels.as_ref());
