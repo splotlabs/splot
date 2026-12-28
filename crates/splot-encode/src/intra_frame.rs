@@ -729,8 +729,7 @@ impl IntraFrameCoder {
     }
 
     /// The importance of the blocks of `plan`: of the lookahead, unless `src` has
-    /// another size than its frames, and of `src`. Only key and base frames have
-    /// it, because later frames keep their quality.
+    /// another size than its frames, and of `src`.
     fn importance<'a>(
         &'a self,
         plan: &GopFrame,
@@ -741,10 +740,7 @@ impl IntraFrameCoder {
             .is_none()
             .then(|| self.window.importance.frame(plan.display_index))
             .flatten();
-        let xpsnr_aq = self.preset.xpsnr_aq;
-        let source = src.activity.as_ref();
-        let source = source.filter(|_| xpsnr_aq > 0 && plan.layer == 0);
-        let source = source.map(|source| (source, i32::from(xpsnr_aq)));
+        let source = tpl::source_weights(&self.preset, plan, src);
         let without_lookahead = source.map(|_| tpl::FrameImportance {
             logs: &[],
             grid: (0, 0, 1),

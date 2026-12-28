@@ -29,7 +29,9 @@
 
 mod importance;
 
-pub(crate) use importance::{FrameImportance, SuperblockImportance, superblock_quant};
+pub(crate) use importance::{
+    FrameImportance, SuperblockImportance, source_weights, superblock_quant,
+};
 
 use std::collections::BTreeMap;
 

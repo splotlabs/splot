@@ -12,6 +12,8 @@
 //! exceptions: that filter rounds the weighted error of a plane to an integer,
 //! and it gives infinity for a video with one exact frame and very small errors.
 
+use std::sync::OnceLock;
+
 use splot_core::simd::SimdBackend;
 use splot_recon::{BitDepth, PlaneSlice, ReconSample};
 
@@ -27,6 +29,10 @@ const MAX_FINE_SAMPLES: usize = 2048 * 1152;
 /// The largest frames in which a weight has the limit of its neighbours.
 const MAX_LIMITED_SAMPLES: usize = 640 * 480;
 
+/// The largest lambda move in Q8 octaves of a superblock to coarser steps: VMAF
+/// loses with more on busy texture.
+const MAX_COARSER_LOG2: i32 = 64;
+
 /// The luma activity of a source frame. It depends on the frame and the ones
 /// before it in display order, and not on how they are coded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,10 +42,11 @@ pub(crate) struct Activity {
     block: usize,
     /// The spatial and the temporal sum of each block.
     sums: Vec<[u64; 2]>,
-    /// The weight of each block for the decisions of the encoder, an integer:
-    /// `2^32` over the activity in Q8. Empty in a frame without a past, whose
-    /// change is not known, and in one that is too small for weights.
-    sensitivity: Vec<u32>,
+    bit_depth: BitDepth,
+    /// Whether the change to the frame before is known.
+    has_past: bool,
+    /// [`Self::sensitivity`], which only some frames need.
+    sensitivity: OnceLock<Vec<u32>>,
 }
 
 impl Activity {
@@ -71,26 +78,24 @@ impl Activity {
                 activity_sums(backend, luma, [last, older], filter)
             })
         };
-        let mut activity = Self {
+        Ok(Self {
             size,
             block,
             sums,
-            sensitivity: Vec::new(),
-        };
-        if history[0].is_some_and(|past| same_format(frame, past)) {
-            activity.sensitivity = activity.sensitivity(frame.bit_depth());
-        }
-        Ok(activity)
+            bit_depth: frame.bit_depth(),
+            has_past: history[0].is_some_and(|past| same_format(frame, past)),
+            sensitivity: OnceLock::new(),
+        })
     }
 
     /// The side of the luma blocks and their weights.
-    fn weights(&self, bit_depth: BitDepth) -> (usize, Vec<f64>) {
+    fn weights(&self) -> (usize, Vec<f64>) {
         let (width, height) = self.size;
         let samples = width * height;
         if self.block < 4 {
             return (width.max(height), vec![1.0]);
         }
-        let depth = i32::from(bit_depth.bits());
+        let depth = i32::from(self.bit_depth.bits());
         let ratio = (samples as f64 / UHD).max(1e-5);
         let mean_activity = (16.0 * f64::from(2 * depth - 9).exp2() / ratio.sqrt()).sqrt();
         let least = f64::from(depth - 6).exp2();
@@ -155,21 +160,33 @@ impl Activity {
         }
     }
 
-    /// The [`Self::sensitivity`] of each block. The change between frames counts
-    /// twice as much as in the metric: with that weight VMAF and MS-SSIM gain
-    /// more too.
-    fn sensitivity(&self, bit_depth: BitDepth) -> Vec<u32> {
-        let least = 256 << (bit_depth.bits() - 6);
-        let mut weights = self
-            .blocks()
-            .map(|([spatial, temporal], samples, filtered)| {
-                let spatial = spatial * 256 / filtered.max(1);
-                let temporal = temporal * 256 / samples.max(1) * 4;
-                ((1 << 32) / (spatial + temporal).max(least)) as u32
-            })
-            .collect::<Vec<_>>();
-        self.limit(&mut weights);
-        weights
+    /// The weight of each block for the decisions of the encoder, an integer:
+    /// `2^32` over the activity in Q8. Empty in a frame without a past, whose
+    /// change is not known, and in one that is too small for weights. The change
+    /// between frames counts twice as much as in the metric: with that weight VMAF
+    /// and MS-SSIM gain more too.
+    fn sensitivity(&self) -> &[u32] {
+        self.sensitivity.get_or_init(|| {
+            if !self.has_past {
+                return Vec::new();
+            }
+            let least = 256 << (self.bit_depth.bits() - 6);
+            let mut weights = self
+                .blocks()
+                .map(|([spatial, temporal], samples, filtered)| {
+                    let spatial = spatial * 256 / filtered.max(1);
+                    let temporal = temporal * 256 / samples.max(1) * 4;
+                    ((1 << 32) / (spatial + temporal).max(least)) as u32
+                })
+                .collect::<Vec<_>>();
+            self.limit(&mut weights);
+            weights
+        })
+    }
+
+    /// Whether the blocks have weights for the decisions of the encoder.
+    pub(crate) fn has_weights(&self) -> bool {
+        !self.sensitivity().is_empty()
     }
 
     /// `log2` in Q8 of the mean weight of the samples in the `(x, y, width,
@@ -182,13 +199,14 @@ impl Activity {
             last.saturating_sub((at * self.block).max(start)) as u64
         };
         let (mut sum, mut samples) = (0, 0);
-        if self.sensitivity.is_empty() {
+        let weights = self.sensitivity();
+        if weights.is_empty() {
             return None;
         }
         for row in y / self.block..bottom.div_ceil(self.block) {
             for column in x / self.block..right.div_ceil(self.block) {
                 let area = overlap(row, y, bottom) * overlap(column, x, right);
-                sum += u64::from(*self.sensitivity.get(row * columns + column)?) * area;
+                sum += u64::from(*weights.get(row * columns + column)?) * area;
                 samples += area;
             }
         }
@@ -196,12 +214,13 @@ impl Activity {
     }
 
     /// The lambda move in Q8 octaves of each superblock of a `(columns, rows)`
-    /// grid with `side` luma samples that gives the frame the least weighted
-    /// error: the mean `log2` of the weights in the frame less that of the
-    /// superblock.
+    /// grid with `side` luma samples: `strength` percent of the mean `log2` of the
+    /// weights in the frame less that of the superblock. All of it gives the frame
+    /// the least weighted error.
     pub(crate) fn superblock_moves(
         &self,
         (columns, rows, side): (usize, usize, usize),
+        strength: i32,
     ) -> Vec<i32> {
         let logs: Vec<_> = (0..columns * rows)
             .map(|at| self.log2((at % columns * side, at / columns * side, side, side)))
@@ -209,7 +228,8 @@ impl Activity {
         let count = logs.iter().flatten().count().max(1) as i32;
         let mean = logs.iter().flatten().sum::<i32>() / count;
         logs.into_iter()
-            .map(|log2| log2.map_or(0, |log2| mean - log2))
+            .map(|log2| log2.map_or(0, |log2| (mean - log2) * strength / 100))
+            .map(|log2| log2.min(MAX_COARSER_LOG2))
             .collect()
     }
 }
@@ -253,7 +273,7 @@ impl Quality {
         };
         let luma = source[0].ok_or(Error::ReconSizeMismatch)?;
         let (width, height) = (luma.width(), luma.height());
-        let weights = activity.map(|activity| activity.weights(bit_depth));
+        let weights = activity.map(Activity::weights);
         let (block, weights) = weights.unwrap_or_else(|| (width.max(height), vec![f64::NAN]));
         for (plane, pair) in source.into_iter().zip(coded).enumerate() {
             let (source, coded) = match pair {

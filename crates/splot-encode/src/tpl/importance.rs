@@ -10,6 +10,7 @@ use super::{
 };
 use crate::encoder_syntax::PartitionNode;
 use crate::frame::SourceFrame;
+use crate::gop::GopFrame;
 use crate::intra_frame::SourceResidualCoder;
 use crate::preset::PresetParams;
 use crate::rd::Lambda;
@@ -18,9 +19,18 @@ use crate::xpsnr::Activity;
 /// `(x, y, width, height)` in luma samples.
 type Rectangle = (usize, usize, usize, usize);
 
-/// The largest lambda move in Q8 octaves of a superblock to coarser steps for
-/// its source: VMAF loses with more on busy texture.
-const MAX_SOURCE_LOG2: i32 = 64;
+/// The activity of `source` and the strength of [`PresetParams::xpsnr_aq`] in a
+/// frame that uses the weights: a key or base frame that has them. Later frames
+/// keep the quality of those.
+pub(crate) fn source_weights<'a>(
+    preset: &PresetParams,
+    plan: &GopFrame,
+    source: &'a SourceFrame,
+) -> Option<(&'a Activity, i32)> {
+    let activity = source.activity.as_ref()?;
+    (preset.xpsnr_aq > 0 && plan.layer == 0 && activity.has_weights())
+        .then_some((activity, i32::from(preset.xpsnr_aq)))
+}
 
 /// The [`BlockLog`]s of a frame.
 #[derive(Debug, Clone, Copy)]
@@ -161,10 +171,7 @@ pub(crate) fn superblock_quant(
     );
     let source = importance.and_then(|frame| frame.source);
     let moves = if let Some((source, strength)) = source.filter(|_| preset.segmentation == 0) {
-        let moves = source.superblock_moves(grid).into_iter();
-        moves
-            .map(|log2| (log2 * strength / 100).min(MAX_SOURCE_LOG2))
-            .collect()
+        source.superblock_moves(grid, strength)
     } else if preset.xpsnr_aq == 0 && preset.ssim_aq > 0 {
         ssim_lambda_log2(backend, src, grid, preset.ssim_aq, Some(qindex))
     } else {

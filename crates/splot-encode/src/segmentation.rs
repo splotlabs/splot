@@ -134,10 +134,9 @@ pub(crate) fn plan_frame(
     if preset.segmentation == 0 {
         return Ok(None);
     }
-    let weights = source.activity.as_ref().filter(|_| preset.xpsnr_aq > 0);
-    let activity = weights.map_or_else(
+    let activity = tpl::source_weights(preset, plan, source).map_or_else(
         || tpl::ssim_lambda_log2(refs.backend, source, grid, 100, None),
-        |weights| weights.superblock_moves(grid),
+        |(weights, strength)| weights.superblock_moves(grid, strength),
     );
     let floor = 1 - qindex as i16;
     if preset.segmentation == 1 {

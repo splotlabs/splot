@@ -385,7 +385,9 @@ fn xpsnr_aq_does_not_change_lossless_frames() {
 }
 
 /// Only key and base frames take the source weights. Segments take them over in
-/// a frame that has segments, so no block gets the weight twice.
+/// a frame that has segments, so no block gets the weight twice. A frame without
+/// weights keeps its segments: the first one has the bytes of a stream without
+/// `xpsnr_aq`.
 #[test]
 fn xpsnr_aq_weights_each_block_once() {
     let mut config = config(200, 136, BitDepth::Eight, 9, 150);
@@ -419,9 +421,14 @@ fn xpsnr_aq_weights_each_block_once() {
         .push(("segmentation".into(), "1".into()));
     let coder = IntraFrameCoder::new(&config).unwrap();
     assert!(coder.superblock_quant(&plan, &source, 100).is_empty());
-    let (units, recon, tools) = tpl_stream_of(config, 0, 1, half_flat_frame);
+    let (units, recon, tools) = tpl_stream_of(config.clone(), 0, 1, half_flat_frame);
     assert_same_samples(&decode(&units.concat()), &recon, "segments");
     assert!(tools.iter().all(|t| !t[0] && t[6]), "{tools:?}");
+    config
+        .preset_overrides
+        .push(("xpsnr_aq".into(), "0".into()));
+    let (off, ..) = tpl_stream_of(config, 0, 1, half_flat_frame);
+    assert!(off[0] == units[0] && off != units);
 }
 
 /// `Tune::Ssim` and `Tune::Vq` with the temporal model, and a strength that

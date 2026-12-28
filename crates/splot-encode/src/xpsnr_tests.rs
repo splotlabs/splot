@@ -260,12 +260,12 @@ fn superblock_moves_follow_the_weights_of_the_metric() {
         let source = SourceFrame::new(&case.config(), 0, source).unwrap();
         let activity = |past| Activity::new(crate::simd_backend(), &source, past, (30, 1)).unwrap();
         let (first, activity) = (activity([None; 2]), activity([Some(&source); 2]));
-        let (block, weights) = activity.weights(case.bit_depth);
+        let (block, weights) = activity.weights();
         let (columns, rows) = (case.size.0 as usize, case.size.1 as usize);
         let (columns, rows) = (columns.div_ceil(block), rows.div_ceil(block));
         let grid = (columns, rows, block);
-        assert!(first.superblock_moves(grid).iter().all(|&m| m == 0));
-        let moves = activity.superblock_moves(grid);
+        assert!(!first.has_weights());
+        let moves = activity.superblock_moves(grid, 100);
         if activity.sums.is_empty() {
             assert_eq!(moves, [0]);
             continue;
@@ -273,7 +273,7 @@ fn superblock_moves_follow_the_weights_of_the_metric() {
         let logs: Vec<_> = weights.iter().map(|w| 256.0 * w.log2()).collect();
         let mean = logs.iter().sum::<f64>() / logs.len() as f64;
         for (at, (&found, log)) in moves.iter().zip(&logs).enumerate() {
-            let expected = mean - log;
+            let expected = (mean - log).min(64.0);
             assert!(
                 (f64::from(found) - expected).abs() < 4.0,
                 "{:?} block {at}: {found} is not {expected}",
