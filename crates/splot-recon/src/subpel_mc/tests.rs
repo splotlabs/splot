@@ -151,7 +151,7 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
             PlaneSlice::from_contiguous(&s16, 32, 32).unwrap(),
             PlaneSlice::from_contiguous(&s8, 32, 32).unwrap(),
         );
-        for case in 0..36 {
+        for case in 0..72 {
             let bd = if case % 2 == 0 {
                 BitDepth::Ten
             } else {
@@ -164,7 +164,11 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
             };
             let prm = SubpelPredictParams {
                 interp: FILTERS[case % 4],
-                w: dims[case % 6],
+                w: if case < 36 {
+                    dims[case % 6]
+                } else {
+                    [1, 3, 7, 15, 17, 65, 129][case % 7]
+                },
                 h: dims[(case / 3) % 6],
                 start_x: (((lcg(&mut state) as i32 % 40) - 4) << 10)
                     + (((lcg(&mut state) % 16) as i32) << 6),
