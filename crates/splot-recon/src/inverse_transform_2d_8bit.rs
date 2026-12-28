@@ -416,6 +416,7 @@ impl InverseTransformAdd {
         )
     }
 
+    #[inline]
     pub(crate) const fn of(
         row: InverseTransform2dDim,
         col: InverseTransform2dDim,
@@ -428,13 +429,6 @@ impl InverseTransformAdd {
         if w_log2 < 2 || w_log2 > max_log2 || h_log2 < 2 || h_log2 > max_log2 || !shifts_valid {
             return None;
         }
-        #[cfg(target_arch = "x86_64")]
-        let (Some(row_pass), Some(col_pass)) = (
-            avx2::Pass::of(row, 1 << w_log2),
-            avx2::Pass::of(col, 1 << h_log2),
-        ) else {
-            return None;
-        };
         let (width, height) = (1 << w_log2, 1 << h_log2);
         Some(Self {
             row,
@@ -455,7 +449,7 @@ impl InverseTransformAdd {
                 )
             ),
             #[cfg(target_arch = "x86_64")]
-            passes: (row_pass, col_pass),
+            passes: (avx2::Pass::of(row, w_log2), avx2::Pass::of(col, h_log2)),
             #[cfg(target_arch = "aarch64")]
             passes: (
                 neon::Pass::of(row, 1 << if w_log2 < 5 { w_log2 } else { 5 }),
@@ -937,30 +931,32 @@ pub(crate) fn inverse_transform_2d_8bit(
         InverseTransformAdd::of(t.row, t.col, dims, (t.row_shift, t.col_shift), t.rescale)
     };
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = backend.avx512_v4()
-        && t.w >= 16
-        && let Some(shape) = shape().filter(|s| s.w() == t.w && s.h() == t.h)
-        && crate::avx512_v4::itx_residual(
-            v4,
-            &shape,
-            t.dequant,
-            dequant,
-            t.bit_depth,
-            residual,
-            scratch,
-        )
-    {
-        return true;
-    }
+    let v4 = backend.avx512_v4().filter(|_| t.w >= 16);
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token()
-        && t.bit_depth == crate::BitDepth::Eight
-        && dequant.len().is_multiple_of(t.w)
-        && let Some(shape) = shape().filter(|s| s.w() == t.w && s.h() == t.h)
+        && (t.bit_depth == BitDepth::Eight || v4.is_some())
+        && let Some(shape) = shape()
+        && shape.w() == t.w
+        && shape.h() == t.h
     {
-        let sink = avx2::Sink::Residual(residual);
-        avx2::transform(token, &shape, t.dequant, dequant, false, sink, scratch);
-        return true;
+        if let Some(v4) = v4
+            && crate::avx512_v4::itx_residual(
+                v4,
+                &shape,
+                t.dequant,
+                dequant,
+                t.bit_depth,
+                residual,
+                scratch,
+            )
+        {
+            return true;
+        }
+        if t.bit_depth == BitDepth::Eight && shape.whole_rows(dequant.len()) {
+            let sink = avx2::Sink::Residual(residual);
+            avx2::transform(token, &shape, t.dequant, dequant, false, sink, scratch);
+            return true;
+        }
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(token) = backend.neon_token()

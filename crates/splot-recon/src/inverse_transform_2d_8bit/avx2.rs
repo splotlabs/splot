@@ -54,30 +54,30 @@ pub(super) enum Pass {
 }
 
 impl Pass {
-    pub(super) const fn of(dim: InverseTransform2dDim, len: usize) -> Option<Self> {
+    pub(super) const fn of(dim: InverseTransform2dDim, log2_len: u32) -> Self {
         use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
         use InverseTransform2dDim::{Identity, Kernel};
-        Some(match (dim, len) {
-            (Identity, 4) => Self::Identity4,
-            (Identity, 8) => Self::Identity8,
-            (Identity, 16) => Self::Identity16,
-            (Identity, 32) => Self::Identity32,
-            (Kernel(Dct), 4) => Self::Dct4,
-            (Kernel(Adst), 4) => Self::Adst4,
-            (Kernel(Fdst | Ddtx | Fddt), 4) => Self::Fdst4,
-            (Kernel(Dct), 8) => Self::Dct8,
-            (Kernel(Adst), 8) => Self::Adst8,
-            (Kernel(Fdst), 8) => Self::Fdst8,
-            (Kernel(Ddtx), 8) => Self::Ddtx8,
-            (Kernel(Fddt), 8) => Self::Fddt8,
-            (Kernel(Dct), 16) => Self::Dct16,
-            (Kernel(Adst), 16) => Self::Adst16,
-            (Kernel(Fdst), 16) => Self::Fdst16,
-            (Kernel(Ddtx), 16) => Self::Ddtx16,
-            (Kernel(Fddt), 16) => Self::Fddt16,
-            (Kernel(_), 32) => Self::Dct32,
-            _ => return None,
-        })
+        use Pass::{
+            Adst4, Adst8, Adst16, Dct4, Dct8, Dct16, Dct32, Ddtx8, Ddtx16, Fddt8, Fddt16, Fdst4,
+            Fdst8, Fdst16, Identity4, Identity8, Identity16, Identity32,
+        };
+        const PASSES: [[Pass; 4]; 6] = [
+            [Dct4, Dct8, Dct16, Dct32],
+            [Adst4, Adst8, Adst16, Dct32],
+            [Fdst4, Fdst8, Fdst16, Dct32],
+            [Fdst4, Ddtx8, Ddtx16, Dct32],
+            [Fdst4, Fddt8, Fddt16, Dct32],
+            [Identity4, Identity8, Identity16, Identity32],
+        ];
+        let row = match dim {
+            Kernel(Dct) => 0,
+            Kernel(Adst) => 1,
+            Kernel(Fdst) => 2,
+            Kernel(Ddtx) => 3,
+            Kernel(Fddt) => 4,
+            Identity => 5,
+        };
+        PASSES[row][(log2_len - 2) as usize]
     }
 
     pub(super) const fn is_dct(self) -> bool {
