@@ -117,7 +117,16 @@ mod tests {
                     }
                 }
             }
-            let got_satd = distortion::satd_8x8_block_v4(be, &src, stride, &pred, stride, w, h);
+            let end = (h - 1) * stride + w;
+            let block = |a: &[u16], b: &[u16]| {
+                distortion::satd_8x8_block_v4(be, a, stride, b, stride, w, h)
+            };
+            let got_satd = block(&src[..end], &pred[..end]);
+            assert!(block(&src[..end - 1], &pred).is_none());
+            assert!(block(&src, &pred[..end - 1]).is_none());
+            assert!(
+                distortion::satd_8x8_block_v4(be, &src, usize::MAX, &pred, stride, w, h).is_none()
+            );
             assert_eq!(got_satd.is_some(), expect_v4, "satd {w}x{h}");
             if let Some(got_satd) = got_satd {
                 assert_eq!(
