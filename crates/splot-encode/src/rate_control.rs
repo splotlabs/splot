@@ -201,8 +201,8 @@ const INITIAL_MODEL_Q8: [u64; CLASSES] = [30 << 8, 36 << 8, 29 << 8, 22 << 8];
 /// Half a step octave without credit. A larger drop can spend the window budget
 /// refining a coarse reference even when lookahead sees little motion.
 const INTER_QINDEX_DROP: u16 = 12;
-/// [`INITIAL_MODEL_Q8`] of screen content, for its [`divisor`]: a key frame
-/// costs about `2 * complexity / sqrt(step)` bits.
+/// A screen key costs about `2 * complexity / sqrt(step)` bits in 8-bit
+/// units. Single-pass VBR scales this prior with the square root of the step.
 const INITIAL_SCREEN_MODEL_Q8: [u64; CLASSES] = [2 << 16, 12 << 8, 6 << 8, 4 << 8];
 /// GOP-scale horizon over which screen content balances bitrate and banks
 /// still-page credit.
@@ -431,13 +431,19 @@ impl Vbr {
             .unwrap_or(self.frame_bits)
     }
 
+    fn single_pass_vbr(&self) -> bool {
+        self.horizon != 1 && self.budgets.is_empty()
+    }
+
     fn predict(&self, info: &FramePlanInfo, qindex: u16) -> u64 {
         let class = class(info);
         let [detail, flat] = self.model_q8[usize::from(info.is_screen)][class];
+        let depth = info.bit_depth.bits() - 8;
         let initial = if info.is_screen {
-            INITIAL_SCREEN_MODEL_Q8[class]
+            let shift = if self.single_pass_vbr() { depth / 2 } else { 0 };
+            INITIAL_SCREEN_MODEL_Q8[class] << shift
         } else {
-            INITIAL_MODEL_Q8[class] << (info.bit_depth.bits() - 8)
+            INITIAL_MODEL_Q8[class] << depth
         };
         let k = flat.filter(|_| is_flat(info)).or(detail).unwrap_or(initial);
         let bits = (u128::from(k) * u128::from(info.complexity.max(1))
@@ -638,19 +644,16 @@ impl Vbr {
     fn plan_screen_window(
         &mut self,
         window: &[FramePlanInfo],
+        first: &FramePlanInfo,
         (is_first, ending): (bool, bool),
-        start: u64,
         frames: i64,
         target: i64,
     ) {
-        let Some(first) = window.first() else {
-            return;
-        };
         let max = max_qindex(first.bit_depth);
         let is_cbr = self.horizon == 1;
         let frame_bits = self.frame_bits.max(1) as i64;
         let buf_frames = (self.drift_limits.1.saturating_mul(2) / frame_bits).max(frames);
-        let single_pass = !is_cbr && self.budgets.is_empty();
+        let single_pass = self.single_pass_vbr();
         let key_h = SCREEN_KEY_HORIZON_FRAMES as u64;
         let short_h = (OPENING_FRAMES.max(frames) as u64).min(key_h);
         let changes =
@@ -703,7 +706,7 @@ impl Vbr {
             self.excess.clamp(-cap, cap)
         });
         if ending {
-            let tolerance = i128::from(start) * i128::from(self.frame_bits) / 50;
+            let tolerance = i128::from(first.display_index) * i128::from(self.frame_bits) / 50;
             eff_excess = eff_excess.min((i128::from(self.excess) - tolerance).max(0));
         }
         let has_key = window.iter().any(|f| f.frame_type == FrameType::Key);
@@ -715,11 +718,7 @@ impl Vbr {
         let proj_target = i128::from(proj) * i128::from(self.frame_bits);
         let low_buffer = is_cbr && self.drift > self.drift_limits.1 * 3 / 4;
         let min_proj = proj_target / if low_buffer { 4 } else { 2 };
-        let max_proj = if has_key {
-            proj_target * 5 / 4
-        } else {
-            proj_target * 3 / 2
-        };
+        let max_proj = proj_target + proj_target / if has_key { 4 } else { 2 };
         let proj_budget = (proj_target - eff_excess).clamp(min_proj, max_proj) as u128;
         let repay_h = if eff_excess < 0 {
             proj.min(frames.max(24))
@@ -779,9 +778,9 @@ impl RateController for Vbr {
     /// Screen content has its own projection and step limits.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         let first = window.first();
-        let is_screen = first.is_some_and(|info| info.is_screen);
-        if self.is_screen != is_screen {
-            self.is_screen = is_screen;
+        let screen = first.filter(|info| info.is_screen);
+        if self.is_screen != screen.is_some() {
+            self.is_screen = screen.is_some();
             self.planned_end = 0;
         }
         let is_first = self.planned_end == 0;
@@ -796,9 +795,9 @@ impl RateController for Vbr {
             sum.saturating_add(self.budget(info.display_index) as i64)
         });
         let start = first.map_or(0, |info| info.display_index);
-        if is_screen {
+        if let Some(first) = screen {
             self.debt_end = start.saturating_add(VBR_DEBT_FRAMES as u64);
-            self.plan_screen_window(window, (is_first, ending), start, frames, target);
+            self.plan_screen_window(window, first, (is_first, ending), frames, target);
             return;
         }
         let horizon = if ending {

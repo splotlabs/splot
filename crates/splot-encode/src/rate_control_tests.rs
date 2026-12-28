@@ -82,25 +82,32 @@ fn bitrate_plans_keep_the_same_relative_step_at_both_depths() {
         (FrameType::Inter, 1),
         (FrameType::Inter, 3),
     ] {
-        let [eight, ten] = [BitDepth::Eight, BitDepth::Ten].map(|bit_depth| {
-            let frame = FramePlanInfo {
-                layer,
-                bit_depth,
-                ..plan(0, kind, 0)
-            };
-            let mut vbr = Vbr::new(6, (30, 1)).unwrap();
-            vbr.plan_window(&[frame]);
-            let first = vbr.frame_qp(&frame);
-            vbr.update(&stats(0, first, 200));
-            let next = FramePlanInfo {
-                frame_index: 1,
-                display_index: 1,
-                ..frame
-            };
-            vbr.plan_window(&[next]);
-            [first, vbr.frame_qp(&next)]
-        });
-        assert_eq!(ten, eight.map(|q| q + 48), "{kind:?} layer {layer}");
+        for (is_screen, kbps) in [(false, 6), (true, 3)] {
+            let [eight, ten] = [BitDepth::Eight, BitDepth::Ten].map(|bit_depth| {
+                let frame = FramePlanInfo {
+                    is_screen,
+                    layer,
+                    bit_depth,
+                    ..plan(0, kind, 0)
+                };
+                let mut vbr = Vbr::new(kbps, (30, 1)).unwrap();
+                vbr.plan_window(&[frame]);
+                let first = vbr.frame_qp(&frame);
+                vbr.update(&stats(0, first, u64::from(kbps) * 1000 / 30));
+                let next = FramePlanInfo {
+                    frame_index: 1,
+                    display_index: 1,
+                    ..frame
+                };
+                vbr.plan_window(&[next]);
+                [first, vbr.frame_qp(&next)]
+            });
+            assert_eq!(
+                ten,
+                eight.map(|q| q + 48),
+                "{kind:?} layer {layer} screen {is_screen}"
+            );
+        }
     }
 }
 
@@ -1465,9 +1472,10 @@ fn vbr_codes_costly_grain_again() {
 }
 
 fn scrolling_page(cfg: &Config, index: u64, still: u64, dither: bool) -> SourceFrame {
+    let depth_shift = cfg.bit_depth.bits() - 8;
     let mut planes = frame(cfg, index, 0, 0)
         .samples()
-        .map(|p| vec![128; p.len()]);
+        .map(|p| vec![128 << depth_shift; p.len()]);
     let width = cfg.width as usize;
     let shift = index.saturating_sub(still) as usize * 6;
     for (at, luma) in planes[0].iter_mut().enumerate() {
@@ -1489,6 +1497,7 @@ fn scrolling_page(cfg: &Config, index: u64, still: u64, dither: bool) -> SourceF
             let seed = at as u32 + 7919 * index as u32;
             *luma += (seed.wrapping_mul(2_654_435_761) >> 31) as u16;
         }
+        *luma <<= depth_shift;
     }
     SourceFrame::new(cfg, index, planes).unwrap()
 }
@@ -1498,14 +1507,23 @@ fn screen_vbr_leaves_room_for_motion_after_a_dithered_page() {
     let mut cfg = Config::new(192, 128);
     cfg.preset = Preset::new(8).unwrap();
     cfg.rate_control = RateControlMode::Vbr { bitrate_kbps: 50 };
-    let frames = (0..FRAMES).map(|i| scrolling_page(&cfg, i, 24, true));
-    let units = crate::test_support::encode_units(&cfg, frames);
-    let bits = |units: &[Vec<u8>]| units.iter().map(Vec::len).sum::<usize>() * 8;
-    assert_eq!(units.len(), FRAMES as usize);
-    let opening = bits(&units[..24]);
-    assert!(opening < 40_000, "{opening} bits before scrolling");
-    let total = bits(&units);
-    assert!((45_000..=55_000).contains(&total), "{total} bits");
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        cfg.bit_depth = bit_depth;
+        let frames = (0..FRAMES).map(|i| scrolling_page(&cfg, i, 24, true));
+        let units = crate::test_support::encode_units(&cfg, frames);
+        let bits = |units: &[Vec<u8>]| units.iter().map(Vec::len).sum::<usize>() * 8;
+        assert_eq!(units.len(), FRAMES as usize);
+        let opening = bits(&units[..24]);
+        assert!(
+            opening < 40_000,
+            "{bit_depth:?} {opening} bits before scrolling"
+        );
+        let total = bits(&units);
+        assert!(
+            (45_000..=55_000).contains(&total),
+            "{bit_depth:?} {total} bits"
+        );
+    }
 }
 
 /// A still screen page that starts scrolling at 6 lines a frame: VBR and CBR

@@ -16,7 +16,7 @@ use crate::encoder_syntax::{FrameStart, SharedRecon, TileEnd};
 use crate::headers::encode_padding_obu_in_xlayer;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::types::ExtendedLayerId;
-use splot_recon::PlaneId;
+use splot_recon::{BitDepth, PlaneId};
 
 use crate::cancel::CancelToken;
 use crate::config::{Config, ContentClass, RateControlMode};
@@ -1109,14 +1109,15 @@ impl Encoder {
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
         let dpb_multi_ref = self.row.tpl_pyramid;
         let extra_q = u16::from(self.config.bit_depth.bits() - 8) * 24;
-        let base_q8 = self.base_qindex_estimate().saturating_sub(extra_q).min(255) as u8;
+        let base = self.base_qindex_estimate();
+        let base_q8 = base.saturating_sub(extra_q).min(255) as u8;
         let tpl_opts = tpl::TplOptions {
             dpb_multi_ref,
             base_q8: Some(base_q8),
             layered,
             low_delay,
             goes_on,
-            noise: tpl::quantization_noise(self.base_qindex_estimate(), self.config.bit_depth),
+            noise: tpl::quantization_noise(base, self.config.bit_depth),
             xpsnr_aq: self.row.xpsnr_aq,
         };
         let model = tpl::analyze(&mut self.lookahead, &plan, coded_before, tpl_opts);
@@ -1137,12 +1138,9 @@ impl Encoder {
                 Some(index) => pending.get(usize::try_from(index).ok()?).map(Arc::as_ref),
                 None => last_planned.filter(|_| display + 1 == next),
             };
-            let lambda = crate::rd::Lambda::from_qindex(
-                u32::from(self.base_qindex_estimate()),
-                self.config.bit_depth,
-            )
-            .map_err(crate::intra_frame::coding("global motion lambda"))?
-            .with_scale_pct(u16::from(self.row.lambda_pct));
+            let lambda = crate::rd::Lambda::from_qindex(u32::from(base), self.config.bit_depth)
+                .map_err(crate::intra_frame::coding("global motion lambda"))?
+                .with_scale_pct(u16::from(self.row.lambda_pct));
             let sad_per_bit = lambda.sse_per_bit_q16().isqrt();
             let models = crate::global_motion::estimate(
                 &mut self.lookahead,
@@ -1718,25 +1716,27 @@ impl Encoder {
         Ok(qindex)
     }
 
-    /// The base qindex of a constant-qp or constant-quality configuration.
-    fn config_qindex(&self) -> Option<u16> {
-        match self.config.rate_control {
-            RateControlMode::ConstantQp { qp } => Some(qp),
-            RateControlMode::Crf { crf } | RateControlMode::CappedCrf { crf, .. } => {
-                Some(Crf { crf }.base_qindex(self.config.bit_depth))
-            }
-            _ => None,
-        }
-    }
-
     /// The qindex that the frame offsets apply to.
     fn base_qindex_estimate(&self) -> u16 {
-        self.config_qindex()
-            .filter(|_| !self.custom_rate_control)
-            .or_else(|| self.rate_control.window_base_qindex())
-            .or(self.last_qindex)
-            .or_else(|| self.config_qindex())
-            .unwrap_or_else(|| max_qindex(self.config.bit_depth) / 2)
+        let previous = self.rate_control.window_base_qindex().or(self.last_qindex);
+        let depth = self.config.bit_depth;
+        let max = max_qindex(depth);
+        let screen = self.lookahead.is_screen && !self.custom_rate_control;
+        match (self.config.rate_control, previous) {
+            (_, Some(base)) if self.custom_rate_control => base,
+            (RateControlMode::ConstantQp { qp }, _) => qp,
+            (RateControlMode::Crf { crf } | RateControlMode::CappedCrf { crf, .. }, _) => {
+                Crf { crf }.base_qindex(depth)
+            }
+            (_, Some(base)) => base,
+            (RateControlMode::Vbr { .. }, _)
+                if screen && self.config.first_pass.iter().all(|&bits| bits == 0) =>
+            {
+                let eight = max_qindex(BitDepth::Eight);
+                max - eight + eight / 2
+            }
+            _ => max / 2,
+        }
     }
 
     /// Counts a coded frame and reports its statistics to the rate controller
