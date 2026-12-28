@@ -233,6 +233,10 @@ impl<'a, T> Block<'a, T> {
         }
     }
 
+    fn source_rows(&self) -> usize {
+        self.h + self.vertical.map_or(0, |taps| taps.span() - 1)
+    }
+
     #[inline(always)]
     pub(super) fn start(&self, row: usize) -> usize {
         self.origin + row * self.stride
@@ -251,8 +255,7 @@ pub(super) const fn stage_len(rows: usize, w: usize, vertical: Option<&Taps>) ->
 }
 
 pub(super) fn stage_needed<T>(block: &Block<'_, T>) -> usize {
-    let rows = block.h + block.vertical.map_or(0, |taps| taps.span() - 1);
-    stage_len(rows, block.w, block.vertical)
+    stage_len(block.source_rows(), block.w, block.vertical)
 }
 
 pub(super) trait Sample: crate::ReconSample {
@@ -752,7 +755,17 @@ pub(super) fn kernels<T: Sample>(
     sink: &mut Sink<'_>,
     scratch: Option<&mut [i16]>,
 ) {
-    if block.stride >= reach(block.w)
+    let covered = block.stride >= reach(block.w);
+    #[cfg(target_arch = "x86_64")]
+    let covered = covered || {
+        const STRIP_SAMPLES: usize = 16 + 8;
+        block.w >= STRIP_SAMPLES
+            && block.stride >= block.w
+            && backend.avx2_token().is_some()
+            && block.source.len()
+                >= block.start(block.source_rows().saturating_sub(1)) + reach(block.w)
+    };
+    if covered
         && (super::eight_bit::predict(backend, block, sink)
             || super::sixteen_bit::predict(backend, block, sink)
             || (block.w == 2 && two_columns(backend, block, sink)))
