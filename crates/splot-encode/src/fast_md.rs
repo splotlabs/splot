@@ -210,6 +210,7 @@ pub(crate) fn guide_coder<'a>(
 ) -> SourceResidualCoder<'a> {
     let (subsampling, qindex) = (coder.subsampling, coder.qindex);
     let mut first = SourceResidualCoder::new(subsampling, qindex, coder.bit_depth, guide, lambda);
+    first.lossless = coder.lossless;
     first.importance = coder.importance;
     first.context = coder.context;
     first.opfl_refine_type = coder.opfl_refine_type;
