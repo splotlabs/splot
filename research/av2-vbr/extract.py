@@ -187,6 +187,7 @@ def export(dest, arms):
         for path in files:
             meta = read(path)
             root = path.parent
+            meta.setdefault("id", root.name)
             if (
                 (arm, meta["id"]) in seen
                 or root.name != meta["id"]
