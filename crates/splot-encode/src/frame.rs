@@ -325,6 +325,14 @@ impl SourceFrame {
         self.key_frame
     }
 
+    pub(crate) fn mostly_repeated_rows(&self) -> bool {
+        by_depth!(&self.planes, [y, ..] => {
+            let rows = y.chunks_exact(self.sizes[0].width());
+            let half = rows.len() / 2;
+            rows.clone().zip(rows.skip(1)).filter(|(a, b)| a == b).nth(half).is_some()
+        })
+    }
+
     /// Sample bit depth.
     #[must_use]
     pub fn bit_depth(&self) -> BitDepth {
