@@ -119,7 +119,17 @@ def expand(profile):
 def check_grid(plan, jobs, titles):
     covered = set()
     roles = {}
-    seen = set()
+    required = {key: set(title["targets_kbps"]) for key, title in titles.items()}
+    if not required or any(len(rates) != 4 for rates in required.values()):
+        raise ValueError("need four distinct registered targets per title")
+    curves = {}
+
+    def record(curve, rate):
+        seen = curves.setdefault(curve, set())
+        if rate in seen:
+            raise ValueError("duplicate setting or comparison for title and target")
+        seen.add(rate)
+
     for name, job in jobs.items():
         key = job["title_id"]
         rate = job["target_kbps"]
@@ -132,26 +142,33 @@ def check_grid(plan, jobs, titles):
         targets = title["targets_kbps"]
         if type(rate) is not int or rate not in targets + extra_points(targets):
             raise ValueError(f"{name}: invalid sealed rate")
-        identity = (key, rate, job["setting"])
-        if identity in seen:
-            raise ValueError("duplicate setting for title and target")
-        seen.add(identity)
+        # A midpoint selects the whole denser ladder for every arm on this title.
+        if rate not in targets:
+            required[key].update(extra_points(targets))
+        record((key, job["setting"]), rate)
         revision = plan["builds"][job["binary"]]["revision"]
         roles[name] = (job["engine"], revision, job["passes"])
     for a, b in plan["pairs"]:
         first, second = jobs[a], jobs[b]
         if any(first[k] != second[k] for k in ("title_id", "target_kbps", "keyint")):
             raise ValueError("cross-title, rate or key interval mismatch")
+        record((first["title_id"], first["setting"], second["setting"]), first["target_kbps"])
         if roles[b] == ("splot", plan["candidate_sha"], 2):
             covered.add((first["title_id"], first["target_kbps"], roles[a]))
+    for curve, rates in curves.items():
+        targets = required[curve[0]]
+        if len(targets) not in (4, 7) or rates != targets:
+            raise ValueError(f"{curve}: incomplete registered target grid")
     expected = {
         (key, rate, ("splot", BASE, count))
-        for key, title in titles.items()
-        for rate in title["targets_kbps"]
+        for key, targets in required.items()
+        for rate in targets
         for count in (1, 2)
     }
     if not expected.issubset(covered):
         raise ValueError("missing stock vs candidate controls or reversed primary comparison")
+    if set(jobs) != {name for pair in plan["pairs"] for name in pair}:
+        raise ValueError("incomplete comparison coverage for registered settings")
 
 
 def audit_grid(plan, jobs):

@@ -211,3 +211,56 @@ class RegisterTests(unittest.TestCase):
             frozen.audit_grid(plan, partial)
         with self.assertRaisesRegex(ValueError, "unknown title"):
             frozen.expand(dict(self.profile, midpoints_for=["not-approved"]))
+
+    def test_registered_ladder_keeps_all_three_midpoints_or_none(self):
+        title = next(iter(frozen.title_register(self.profile, False).values()))
+        targets = [48, 96, 192, 384]
+        titles = {title["title_id"]: dict(title, targets_kbps=targets)}
+        with patch.object(frozen, "title_register", return_value=titles):
+            frozen.expand(self.profile)
+            full = frozen.expand(dict(self.profile, midpoints_for=list(titles)))
+        for omitted in ({136, 272}, {68}, {96, 136, 272}):
+            jobs = {k: v for k, v in full["points"].items() if v["target_kbps"] not in omitted}
+            pairs = [[a, b] for a, b in full["pairs"] if a in jobs and b in jobs]
+            with self.subTest(omitted=omitted), self.assertRaisesRegex(ValueError, "incomplete"):
+                frozen.check_grid(dict(full, pairs=pairs), jobs, titles)
+
+    def test_reject_partial_settings_and_directed_comparisons_in_archive(self):
+        profile = dict(
+            self.profile,
+            midpoints_for=["Metadata-0"],
+            comparisons=[*self.profile["comparisons"], ["one", "two"]],
+        )
+        full = frozen.expand(profile)
+        jobs = full["points"]
+        frozen.audit_grid(full, jobs)
+        titles = frozen.title_register(self.profile, False)
+        base = titles["Metadata-0"]["targets_kbps"]
+        for dropped in ("setting", "comparison"):
+            points = {
+                k: v
+                for k, v in jobs.items()
+                if not (
+                    dropped == "setting"
+                    and v["setting"] == "one"
+                    and v["title_id"] == "Metadata-0"
+                    and v["target_kbps"] not in base
+                )
+            }
+            pairs = [
+                [a, b]
+                for a, b in full["pairs"]
+                if a in points
+                and b in points
+                and not (
+                    dropped == "comparison"
+                    and jobs[a]["title_id"] == "Metadata-0"
+                    and jobs[b]["setting"] == "two"
+                    and jobs[a]["target_kbps"] not in base
+                )
+            ]
+            plan = dict(full, pairs=pairs)
+            with self.subTest(dropped=dropped), self.assertRaisesRegex(ValueError, "incomplete"):
+                frozen.check_grid(plan, points, titles)
+            with self.subTest(dropped=dropped), self.assertRaisesRegex(ValueError, "incomplete"):
+                frozen.audit_grid(plan, points)

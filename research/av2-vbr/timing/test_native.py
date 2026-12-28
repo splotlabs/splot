@@ -334,6 +334,20 @@ class TimingTests(TimingFixture):
         with self.assertRaisesRegex(ValueError, "worker budget"):
             self.prepare()
 
+    def test_single_rate_diagnostic_allowed_outside_the_frozen_grid(self):
+        pair = self.run_pair(self.fake)
+        self.assertIn(
+            "need four distinct target rates", fronts.reduce_pairs([pair])["curves"][0]["blockers"]
+        )
+        for split in ("dev", "calibration"):
+            for job in self.jobs.values():
+                job["split"] = split
+                job["target_kbps"] = 68
+            with self.subTest(split=split), patch.object(native, "verify_build"):
+                self.assertEqual(
+                    native.validate_manifest(self.plan, self.manifest, self.info), self.tools
+                )
+
     def test_no_comparator_and_no_go(self):
         self.plan["pairs"] = []
         with self.assertRaisesRegex(ValueError, "no comparator"):
