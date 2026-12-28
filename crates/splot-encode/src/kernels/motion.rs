@@ -325,6 +325,8 @@ fn least_offsets(width: usize) -> usize {
     if width == 4 { 13 } else { 9 }
 }
 
+/// Pack two offsets into separate 16-byte SAD groups. For three to five
+/// offsets this costs less than crossing a target-feature boundary.
 #[cfg(target_arch = "x86_64")]
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
@@ -373,19 +375,19 @@ pub(super) fn sad_offsets(
     #[cfg(target_arch = "x86_64")]
     {
         let size = (dims.width(), dims.height());
-        let is_short = |n: usize| size == (4, 4) && (3..=5).contains(&n);
-        if let Some(v4) = backend.and_then(SimdBackend::avx512_v4) {
-            return (is_short(out.len()) || out.len() >= least_offsets(size.0))
-                && splot_recon::encode_v4::motion::sad_offsets_v4(v4, src, refs, size, out);
-        }
-        let short = is_short(out.len());
-        if !short && out.len() < least_offsets(size.0) {
-            return false;
-        }
-        super::encode_simd!(backend, simd => {
-            if short {
+        if size == (4, 4) && (3..=5).contains(&out.len()) {
+            if let Some(simd) = fearless_simd::Level::baseline().as_sse2() {
                 return short_4x4(simd, src, refs, out);
             }
+            return false;
+        }
+        if out.len() < least_offsets(size.0) {
+            return false;
+        }
+        if let Some(v4) = backend.and_then(SimdBackend::avx512_v4) {
+            return splot_recon::encode_v4::motion::sad_offsets_v4(v4, src, refs, size, out);
+        }
+        super::encode_simd!(backend, simd=> {
             let Some(t) = simd.level().as_avx2() else {
                 return false;
             };

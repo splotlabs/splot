@@ -492,37 +492,6 @@ pub(crate) fn sad_offsets_v4_impl(
     dims: (usize, usize),
     out: &mut [u32],
 ) -> bool {
-    if dims == (4, 4) && (3..=5).contains(&out.len()) {
-        use crate::avx512_v4::store_u32x8;
-        use core::arch::x86_64::*;
-        let ((src, ss), (refs, rs)) = (source, reference);
-        if ss > 1 << 24 || rs > 1 << 24 || src.len() < 3 * ss + 4 || refs.len() < 3 * rs + 8 {
-            return false;
-        }
-        let src = &src[..3 * ss + 4];
-        let refs = &refs[..3 * rs + 8];
-        let at = |i: usize| i32::from_le_bytes(src[i * ss..].as_chunks().0[0]);
-        let packed = _mm_setr_epi32(at(0), at(1), at(2), at(3));
-        let lanes = _mm512_permutexvar_epi32(
-            _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
-            _mm512_castsi128_si512(packed),
-        );
-        let row = |i: usize| i64::from_le_bytes(refs[i * rs..].as_chunks().0[0]);
-        let b = _mm256_setr_epi64x(row(0), row(1), row(2), row(3));
-        let windows = _mm512_permutexvar_epi64(
-            _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3),
-            _mm512_castsi256_si512(b),
-        );
-        let v = _mm512_dbsad_epu8::<0x94>(lanes, windows);
-        let mut costs = [0; 8];
-        store_u32x8(&mut costs, offset_costs(v));
-        match out.len() {
-            3 => out.as_chunks_mut().0[0] = costs.as_chunks::<3>().0[0],
-            4 => out.as_chunks_mut().0[0] = costs.as_chunks::<4>().0[0],
-            _ => out.as_chunks_mut().0[0] = costs.as_chunks::<5>().0[0],
-        }
-        return true;
-    }
     if dims == (8, 8) {
         return sad8x8_row_v4_impl(source, reference, out);
     }
@@ -538,21 +507,6 @@ pub(crate) fn sad_offsets_v4_impl(
         (32, 4) => offsets::<32, 4, 4>(source, reference, out),
         _ => false,
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn offset_costs(sums: core::arch::x86_64::__m512i) -> core::arch::x86_64::__m256i {
-    use core::arch::x86_64::*;
-    let q = _mm256_add_epi16(
-        _mm512_castsi512_si256(sums),
-        _mm512_extracti64x4_epi64::<1>(sums),
-    );
-    _mm256_cvtepu16_epi32(_mm_add_epi16(
-        _mm256_castsi256_si128(q),
-        _mm256_extracti128_si256::<1>(q),
-    ))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -596,6 +550,16 @@ fn offsets<const W: usize, const H: usize, const G: usize>(
             join(row(y), row(y + 1), row(y + 2), row(y + 3))
         },
     );
+    let costs = |sums| {
+        let q = _mm256_add_epi16(
+            _mm512_castsi512_si256(sums),
+            _mm512_extracti64x4_epi64::<1>(sums),
+        );
+        _mm256_cvtepu16_epi32(_mm_add_epi16(
+            _mm256_castsi256_si128(q),
+            _mm256_extracti128_si256::<1>(q),
+        ))
+    };
     let last = out.len() - need;
     let mut x = 0;
     loop {
@@ -625,10 +589,10 @@ fn offsets<const W: usize, const H: usize, const G: usize>(
                 }
             }
         }
-        let head = offset_costs(sums[0]);
+        let head = costs(sums[0]);
         store_u32x8(&mut dst.as_chunks_mut().0[0], head);
         if W == 4 {
-            let tail = _mm256_alignr_epi32::<5>(offset_costs(sums[1]), head);
+            let tail = _mm256_alignr_epi32::<5>(costs(sums[1]), head);
             store_u32x8(&mut dst[5..].as_chunks_mut().0[0], tail);
         } else if x == last {
             let q = _mm256_add_epi32(

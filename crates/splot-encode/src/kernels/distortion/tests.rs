@@ -86,10 +86,15 @@ fn check_sad_row<T: ReconSample>(
     let dims = BlockDims::new(w, h).unwrap();
     let a: Vec<T> = samples((h - 1) * sa + w, seed);
     let b: Vec<T> = samples((h - 1) * sb + w + count.saturating_sub(1) + spare, !seed);
-    let (mut simd, mut scalar) = (vec![0; count], vec![1; count]);
-    SimdKernels.sad_row(&a, sa, &b, sb, dims, &mut simd);
+    let (mut simd, mut scalar) = (vec![u32::MAX; count + 2], vec![1; count]);
+    SimdKernels.sad_row(&a, sa, &b, sb, dims, &mut simd[1..][..count]);
     ScalarKernels.sad_row(&a, sa, &b, sb, dims, &mut scalar);
-    assert_eq!(simd, scalar, "{w}x{h}, strides {sa} and {sb}, seed {seed}");
+    assert_eq!((simd[0], simd[count + 1]), (u32::MAX, u32::MAX));
+    assert_eq!(
+        simd[1..][..count],
+        scalar,
+        "{w}x{h}, strides {sa} and {sb}, seed {seed}"
+    );
 }
 
 /// SAD and SATD of the DC, vertical and horizontal prediction of a block.
