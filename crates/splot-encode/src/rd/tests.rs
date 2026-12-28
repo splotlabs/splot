@@ -252,7 +252,7 @@ fn chroma_lambda_attenuates_by_subsampling_and_is_identity_at_100() {
     assert_eq!(tiny.for_chroma(25, 1, 1).scale_q16, 1);
 }
 
-fn headers(
+pub(crate) fn headers(
     width: u32,
     height: u32,
     bit_depth: BitDepthIdc,
