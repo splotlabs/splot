@@ -18,11 +18,10 @@ use splot_parallel::{Tasks, WorkerPool};
 
 use super::shape_search::{Need, lock};
 use super::shape_tasks::Task;
-use super::{IntraCells, Result, TrialCoder, TrialScratch};
+use super::{Result, TrialCoder, TrialScratch};
 use crate::encoder_syntax::{IntraTileSyntax, LeafBlock, Saved, SearchState, SyntaxSnapshot};
 use crate::fast_md::FastMdInputs;
 use crate::intra_frame::SourceResidualCoder;
-use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::tile_writer::LeafChoice;
 
@@ -52,9 +51,7 @@ pub(crate) struct TrialWorkers<'a> {
     new: &'a NewWorker<'a>,
     /// The unused workers of each thread of the pool, then those of other threads.
     spare: Vec<Mutex<Vec<Box<TrialWorker<'a>>>>>,
-    pub(super) preset: &'a PresetParams,
-    pub(super) motion: Option<&'a MotionSearch>,
-    pub(super) reference_intra: Option<&'a IntraCells>,
+    pub(super) inputs: &'a FastMdInputs<'a>,
     /// The inputs of the first search of a superblock.
     pub(super) guide: Option<FastMdInputs<'a>>,
     /// Starts a thread on [`Self::run_next`].
@@ -71,7 +68,7 @@ impl<'a> TrialWorkers<'a> {
     pub(crate) fn new(
         pool: &'a WorkerPool,
         new: &'a NewWorker<'a>,
-        (inputs, guide): (&FastMdInputs<'a>, Option<&'a PresetParams>),
+        (inputs, guide): (&'a FastMdInputs<'a>, Option<&'a PresetParams>),
         superblocks: usize,
     ) -> Arc<Self> {
         let threads = 0..=pool.threads().get();
@@ -79,9 +76,7 @@ impl<'a> TrialWorkers<'a> {
             pool,
             new,
             spare: threads.map(|_| Mutex::default()).collect(),
-            preset: inputs.preset,
-            motion: inputs.motion,
-            reference_intra: inputs.reference_intra,
+            inputs,
             guide: guide.map(|guide| inputs.for_guide(guide)),
             tasks: OnceLock::new(),
             ready: Counted::default(),
@@ -296,8 +291,8 @@ mod tests {
             ("pd_window", "0"),
             ("full_trials", "3"),
             ("intra_modes", "5"),
-            ("mini_gop_size", "1"),
-            ("bitrate_mini_gop_size", "1"),
+            ("mini_gop_size", "2"),
+            ("bitrate_mini_gop_size", "2"),
             ("global_motion", "0"),
             ("ccso_candidates", "0"),
             ("wiener_ns", "0"),
@@ -338,10 +333,11 @@ mod tests {
         }
     }
 
-    /// Superblocks above 64x64 have shape tasks with separate luma and chroma trees inside.
+    /// Superblocks above 64x64 have shape tasks with separate luma and chroma trees inside, and
+    /// the picture between the key and the base frame searches them in one pass.
     #[test]
     fn parallel_partition_shapes_match_single_thread_byte_for_byte() {
-        let encode = |threads| encode((128, 128, 1), BitDepth::Eight, "7", threads);
+        let encode = |threads| encode((128, 128, 3), BitDepth::Eight, "7", threads);
         let alone = encode(1);
         for threads in [2, 4, 12] {
             assert!(encode(threads) == alone, "threads={threads}");
