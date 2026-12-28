@@ -209,6 +209,15 @@ fn reduced_tx_part_set_codes_no_four_way_one_axis_split() {
     assert!(counts.iter().all(|&count| count <= 2), "{counts:?}");
 }
 
+#[test]
+fn repeated_small_partition_search_matches_one_thread() {
+    let encode = |threads| stream(YUV420, 0, &[("reduced_tx_part_set", "1")], threads);
+    let serial = encode(1);
+    for attempt in 1..=4 {
+        assert!(encode(32) == serial, "attempt {attempt}");
+    }
+}
+
 /// An explicit `reduced_tx_set` 2 codes every intra luma block of the key
 /// frame with `DCT_DCT` at a preset that searches types; the derived 0 codes
 /// another type. 1 and 3 decode to the encoder recon.
