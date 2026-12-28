@@ -2326,7 +2326,6 @@ impl TrialCoder<'_, '_> {
             let gate = self.intra_gate(&leaf, &inter_choices)?;
             let cross_gate = if gate.is_none()
                 && staged
-                && self.preset.ref_intra_margin != u8::MAX
                 && !self.syntax.dpcm_allowed()
                 && self.preset.intra_gate.at(self.coder.context) == u8::MAX
                 && let Some(motion) = self.motion

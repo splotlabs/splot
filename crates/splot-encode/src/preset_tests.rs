@@ -494,6 +494,7 @@ fn screen_rows_up_to_p9_keep_the_full_search() {
         assert_eq!(params.estimate_residual, Levels::all(false));
         assert_eq!(params.hme_depth_floor, Levels::all(0));
     }
+    assert!(SCREEN_PRESETS.iter().all(|row| row.ref_intra_margin == 255));
 }
 
 #[test]

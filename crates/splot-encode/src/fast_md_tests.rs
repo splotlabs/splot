@@ -1007,6 +1007,18 @@ fn beaten_trials_end_without_changing_the_stream() {
 /// A page of random text in 32 shades, `step` luma levels apart, scrolled up
 /// by `lines`.
 fn text_page(cfg: &Config, pts: u64, lines: usize, step: u16) -> SourceFrame {
+    let shade = |mixed: u32| 235 - (mixed >> 27) as u16 * step;
+    text_rows(cfg, pts, lines, usize::MAX, shade)
+}
+
+/// The first `rows` luma rows of a page of random text on a blank page.
+fn text_rows(
+    cfg: &Config,
+    pts: u64,
+    lines: usize,
+    rows: usize,
+    shade: impl Fn(u32) -> u16,
+) -> SourceFrame {
     let sizes = cfg.plane_sizes().unwrap();
     let planes = core::array::from_fn(|plane| {
         let (width, height) = (sizes[plane].width(), sizes[plane].height());
@@ -1016,8 +1028,8 @@ fn text_page(cfg: &Config, pts: u64, lines: usize, step: u16) -> SourceFrame {
             let mixed = (mixed ^ mixed >> 15).wrapping_mul(0x85EB_CA77);
             if plane > 0 {
                 128
-            } else if x % 8 < 6 && y % 12 < 8 && mixed >> 8 & 1 == 0 {
-                235 - (mixed >> 27) as u16 * step
+            } else if at / width < rows && x % 8 < 6 && y % 12 < 8 && mixed >> 8 & 1 == 0 {
+                shade(mixed)
             } else {
                 235
             }
@@ -1043,6 +1055,26 @@ fn p10_scrolled_text_codes_its_new_lines_only() {
     let sizes: Vec<usize> = encode_units(&cfg, frames).iter().map(Vec::len).collect();
     let inter: usize = sizes[1..].iter().sum();
     assert!(2 * inter < sizes[0], "{sizes:?}");
+}
+
+/// Half a page of text that appears after 20 still frames costs about half a key frame
+/// of the whole page. Its blocks get the intra tools although those of the references
+/// had no use for them.
+#[test]
+fn new_text_on_a_still_page_gets_the_intra_tools() {
+    for preset in [7, 8, 10] {
+        let mut cfg = Config::new(192, 128);
+        cfg.preset = Preset::new(preset).unwrap();
+        cfg.content_class = crate::ContentClass::Screen;
+        cfg.scene_cut = false;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+        let page = |pts, rows| text_rows(&cfg, pts, 0, rows, |_| 40);
+        let key = encode_units(&cfg, [page(0, 128)])[0].len();
+        let frames = (0..24).map(|pts| page(pts, if pts < 20 { 64 } else { 128 }));
+        let units = encode_units(&cfg, frames);
+        let inter = units[1..].iter().map(Vec::len).max().unwrap();
+        assert!(5 * inter < 3 * key, "p{preset}: {inter} bytes, a key {key}");
+    }
 }
 
 /// The single pass of p10 keeps the samples of shaded text on a key frame with
