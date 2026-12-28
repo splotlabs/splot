@@ -1854,7 +1854,9 @@ const REFINEMV_MARGIN_PCT: u64 = 97;
 pub(crate) fn codable<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(TileWriterError::Syntax(EncoderSyntaxError::Unsupported(_))) => Ok(None),
+        Err(
+            TileWriterError::Beaten | TileWriterError::Syntax(EncoderSyntaxError::Unsupported(_)),
+        ) => Ok(None),
         Err(error) => Err(error),
     }
 }

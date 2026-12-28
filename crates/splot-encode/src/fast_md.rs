@@ -65,7 +65,7 @@ use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::coeffs::{eob, known_eob};
 use crate::tile_writer::{
     InterMode, InterModes, InterPrediction, KeyFrameTileWriter, LeafChoice, PARTITIONS, Partition,
-    PartitionTree, SuperblockDecision, TileWriterError, Walk, snap_mv,
+    PartitionTree, Rival, SuperblockDecision, TileWriterError, Walk, leaf_distortion, snap_mv,
 };
 use crate::trace::{LeafCandidate, ModeOutcome, ModeStage, PartitionOutcome, SearchTrace};
 
@@ -284,6 +284,7 @@ fn staged_search(
         luma_tree: HashMap::new(),
         leaves: HashMap::new(),
         coded: false,
+        rival: None,
         costs,
     };
     let result = search_guided_with_memo(
@@ -660,21 +661,6 @@ const TRIALS: usize = 3;
 /// bit per sample. The leaves below it hold 60% of the trials and a third of
 /// the gain.
 const TRIAL_FLOOR_Q8: u64 = 75;
-
-fn leaf_distortion(
-    syntax: &IntraTileSyntax,
-    blocks: &[TransformBlock],
-    psy_rd: u8,
-) -> crate::tile_writer::Result<u64> {
-    let mut distortion = 0u64;
-    for tx in blocks {
-        distortion += syntax.samples.block_sse(tx)?;
-        if psy_rd > 0 && tx.plane == 0 {
-            distortion += syntax.samples.block_ac_loss(tx, psy_rd)?;
-        }
-    }
-    Ok(distortion)
-}
 
 /// The candidate of `cands` with the least cost of a real trial.
 #[inline(never)]
@@ -1728,10 +1714,25 @@ struct FastPartitionCoder<'a, 'b> {
     luma_tree: HashMap<NodeKey, Partition>,
     leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
     coded: bool,
+    /// What the next trial of a leaf must cost less than.
+    rival: Option<Rival>,
     costs: Option<&'a mut ShapeCosts>,
 }
 
 impl FastPartitionCoder<'_, '_> {
+    /// Makes `best` the rival of the next trial, unless a trace wants the cost
+    /// of each one.
+    fn set_rival(&mut self, best: Option<RdCost>, kept: u64) {
+        self.rival = best
+            .filter(|_| self.coder.trace.is_none())
+            .map(|best| Rival {
+                cost: best.cost(self.lambda),
+                lambda: self.lambda,
+                psy_rd: self.inputs.preset.psy_rd,
+                kept,
+            });
+    }
+
     /// Saves the start of the leaf `node`; only its partition symbols come
     /// between `before`, the live save of the node, and this one. The shortlist
     /// comes later: it writes samples of the block and enters the vector banks
@@ -1968,6 +1969,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             let mut best_trial = None;
             let mut best: Option<(RdCost, LeafChoice, bool, Option<SyntaxSnapshot>)> = None;
             for (idx, &cand) in shortlist[..count].iter().enumerate() {
+                self.set_rival(best.as_ref().map(|(rd, ..)| *rd), area);
                 if idx > 0 {
                     if let Some((.., end @ None)) = &mut best {
                         *end = Some(self.save(node, before.or(Some(&start)))?);
@@ -1981,7 +1983,8 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 let rd = match res {
                     Ok(rd) => rd,
                     Err(
-                        TileWriterError::Unsupported(_)
+                        TileWriterError::Beaten
+                        | TileWriterError::Unsupported(_)
                         | TileWriterError::Syntax(
                             crate::encoder_syntax::EncoderSyntaxError::Unsupported(_),
                         ),
@@ -2026,6 +2029,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                     best_snap = Some(self.save(node, before.or(Some(&start)))?);
                 }
                 self.restore(&start)?;
+                self.set_rival(Some(best_rd), 0);
                 let prev_cand = self.coder.candidate;
                 self.coder.candidate = true;
                 let res = self.code_leaf(node, split_cand);
@@ -2140,6 +2144,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         self.coder.candidate = true;
         self.coder.scalar = true;
         let mut walk = Walk::trial(self.syntax, &mut sink);
+        walk.rival = self.rival.take();
         let blocks = walk.write_leaf(&leaf, choice, self.coder, 0..3);
         self.coder.candidate = prev_cand;
         self.coder.scalar = prev_scalar;
