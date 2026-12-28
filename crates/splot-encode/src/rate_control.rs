@@ -984,6 +984,9 @@ pub struct Cbr {
     /// The lowest base qindex at which the next frames fit the buffer. It holds for
     /// one layer: the base of the budget does not remember it.
     buffer_base: u16,
+    /// The drift before the open plan, and the sizes of its coded frames.
+    plan_drift: i64,
+    coded: Vec<u64>,
     /// Inter pictures after the anchor in a closing plan, in reverse coding order.
     tail: Vec<FramePlanInfo>,
 }
@@ -1016,6 +1019,8 @@ impl Cbr {
             pending: 0,
             key_reserve: 0,
             buffer_base: 1,
+            plan_drift: 0,
+            coded: Vec::new(),
             tail: Vec::new(),
         })
     }
@@ -1024,44 +1029,48 @@ impl Cbr {
         self.vbr.base.max(self.buffer_base)
     }
 
-    /// The lowest base qindex at which a natural key and the mini-GOP after it, or the
-    /// next mini-GOP, never overflow the encoder buffer. Without it a key takes the bits
-    /// of the base frame that the whole mini-GOP copies, and the frames after a base
-    /// frame those of the next one. Later frames have a later plan.
-    /// The buffer drains when a frame is shown, so a hidden frame shares that with the
-    /// next frame shown. The frames before `at` are coded. The drift counts their drain,
-    /// which the hidden ones among them still have ahead.
-    fn fit_buffer(&self, frames: &[FramePlanInfo], at: usize) -> u16 {
-        let (done, window) = frames.split_at(at);
-        let mut inter = window.iter().filter(|f| f.frame_type == FrameType::Inter);
+    /// The lowest base qindex at which the frames of the plan without a size never
+    /// overflow the encoder buffer: a natural key and the mini-GOP after it, or the rest
+    /// of a mini-GOP and the next one. Without it a key takes the bits of the base frame
+    /// that the whole mini-GOP copies, and the frames after a base frame those of the
+    /// next one. Frames after the buffer runs empty do not depend on this choice. The
+    /// buffer drains when a frame is shown, so a hidden frame shares that with the next
+    /// frame shown.
+    fn fit_buffer(&self, frames: &[FramePlanInfo]) -> u16 {
+        let at = self.coded.len();
+        let rest = &frames[at..];
+        let mut inter = rest.iter().filter(|f| f.frame_type == FrameType::Inter);
         let base = inter.clone().find(|f| f.layer == 0);
         let anchor = base.or_else(|| inter.next_back());
         let Some(anchor) = anchor.filter(|info| !info.is_screen) else {
             return 1;
         };
-        let coded = window.partition_point(|f| f.display_index <= anchor.display_index);
-        let window = &window[..coded];
-        let mut shown: Vec<u64> = window.iter().map(|info| info.display_index).collect();
+        let end = at + rest.partition_point(|f| f.display_index <= anchor.display_index);
+        let mut shown: Vec<u64> = frames[..end].iter().map(|f| f.display_index).collect();
         for i in (1..shown.len()).rev() {
             shown[i - 1] = shown[i - 1].min(shown[i]);
         }
-        let hidden = done.iter().filter(|f| f.display_index > shown[0]).count() as u64;
-        let ahead = self.vbr.frame_bits.saturating_mul(hidden);
-        let drift = self.vbr.drift.saturating_add_unsigned(ahead);
         let (lowest, highest) = (-self.vbr.drift_limits.0, self.vbr.drift_limits.1);
-        first_fitting_qindex(1, highest_base(window, anchor.bit_depth), |base| {
-            let mut drift = drift;
+        let max = highest_base(&frames[at..end], anchor.bit_depth);
+        first_fitting_qindex(1, max, |base| {
+            let mut drift = self.plan_drift;
             let mut before = shown[0];
-            let mut sizes = self.vbr.plan_sizes(base, window).zip(&shown);
-            sizes.all(|(bits, &shown)| {
+            let planned = self.vbr.plan_sizes(base, &frames[at..end]);
+            let sizes = self.coded.iter().copied().chain(planned);
+            for (i, (bits, &shown)) in sizes.zip(&shown).enumerate() {
                 let drained = self.vbr.frame_bits.saturating_mul(shown - before);
                 before = shown;
-                drift = drift
-                    .saturating_sub_unsigned(drained)
-                    .max(lowest)
-                    .saturating_add_unsigned(bits);
-                drift <= highest
-            })
+                drift = drift.saturating_sub_unsigned(drained);
+                if i > at && drift <= lowest {
+                    return true;
+                }
+                drift = drift.max(lowest).saturating_add_unsigned(bits);
+                if i >= at && drift > highest {
+                    return false;
+                }
+                drift = drift.min(highest);
+            }
+            true
         })
     }
 
@@ -1119,7 +1128,9 @@ impl RateController for Cbr {
             }
         }
         self.vbr.plan_window(window);
-        self.buffer_base = self.fit_buffer(window, 0);
+        self.plan_drift = self.vbr.drift;
+        self.coded.clear();
+        self.buffer_base = self.fit_buffer(window);
         self.tail.clear();
         let Some(first) = window.first() else {
             return;
@@ -1139,8 +1150,8 @@ impl RateController for Cbr {
     /// Adjust the closing plan before enforcing the decoder buffer limit. After each
     /// layer, fit the frames that are left to the room that the coded ones leave.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
-        if let Some(at) = self.vbr.next_layer(info) {
-            self.buffer_base = self.fit_buffer(&self.vbr.open.frames, at);
+        if self.vbr.next_layer(info) == Some(self.coded.len()) {
+            self.buffer_base = self.fit_buffer(&self.vbr.open.frames);
         }
         let limit = with_offset(self.buffer_base, info.qindex_offset, info.bit_depth);
         let mut qindex = self.vbr.planned_qp(info).max(limit);
@@ -1193,9 +1204,11 @@ impl RateController for Cbr {
 
     fn update(&mut self, stats: &FrameStats) {
         self.pending = 0;
-        if let Some(frame) = self.vbr.learn(stats)
-            && frame.is_screen
-        {
+        let Some(frame) = self.vbr.learn(stats) else {
+            return;
+        };
+        self.coded.push(stats.bits);
+        if frame.is_screen {
             let planned = with_offset(self.vbr.base, frame.qindex_offset, frame.bit_depth);
             self.vbr.base += stats.qp.saturating_sub(planned);
         }

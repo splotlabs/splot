@@ -1225,25 +1225,25 @@ fn a_cbr_key_leaves_room_for_the_mini_gop_after_it() {
         })
         .collect();
     let room = 200 * 500 + 200_000 / 30;
-    let sizes = |key_percent: Option<u64>| -> Vec<u64> {
+    let sizes = |percent: [u64; 2]| -> Vec<u64> {
         let mut cbr = Cbr::new(200, (1000, 500), (30, 1)).unwrap();
         cbr.plan_window(&window);
         let mut code = |info: &FramePlanInfo| {
-            let qindex = cbr.frame_qp(info);
-            let predicted = cbr.vbr.predict(info, qindex);
-            let percent = key_percent.filter(|_| info.frame_index == 0);
-            let bits = predicted * percent.unwrap_or(100) / 100;
-            if key_percent.is_some() {
-                cbr.update(&stats(info.frame_index, qindex, bits));
+            if info.frame_index == 1 {
+                cbr.plan_window(&window[1..]);
             }
+            let qindex = cbr.frame_qp(info);
+            let percent = percent.get(info.frame_index as usize).unwrap_or(&100);
+            let bits = cbr.vbr.predict(info, qindex) * percent / 100;
+            cbr.update(&stats(info.frame_index, qindex, bits));
             bits
         };
         window[..4].iter().map(&mut code).collect()
     };
-    for key_percent in [None, Some(100), Some(70)] {
-        let sizes = sizes(key_percent);
+    for percent in [[100, 100], [70, 100], [100, 70]] {
+        let sizes = sizes(percent);
         let used = sizes.iter().sum::<u64>();
-        let case = format!("{key_percent:?}: {sizes:?} in {room} bits");
+        let case = format!("{percent:?}: {sizes:?} in {room} bits");
         assert!(used <= room, "{case}");
         assert!(used > room * 9 / 10, "{case}");
     }
@@ -1289,6 +1289,51 @@ fn the_frames_after_a_base_frame_leave_room_for_the_next_one() {
     assert!(bases.is_sorted_by(|a, b| a < b), "{bases:?}");
 }
 
+/// Frames that cost almost nothing leave an empty buffer empty, however many of them
+/// are hidden. A key that the buffer reaches empty does not make them coarser.
+#[test]
+fn cheap_frames_in_a_small_buffer_have_no_buffer_limit() {
+    let order = [
+        (16, 0),
+        (8, 1),
+        (4, 2),
+        (2, 3),
+        (1, 4),
+        (3, 4),
+        (6, 3),
+        (5, 4),
+    ];
+    for key in [50_000, 5_000_000] {
+        let mini_gop = order.map(|(display, layer)| (display, layer, FrameType::Inter, 1_000));
+        let next = [
+            (17, 0, FrameType::Key, key),
+            (25, 0, FrameType::Inter, 50_000),
+        ];
+        let window: Vec<_> = (1..)
+            .zip(mini_gop.into_iter().chain(next))
+            .map(
+                |(index, (display_index, layer, kind, complexity))| FramePlanInfo {
+                    display_index,
+                    layer,
+                    complexity,
+                    ..plan(index, kind, 0)
+                },
+            )
+            .collect();
+        let mut cbr = Cbr::new(1000, (133, 133), (30, 1)).unwrap();
+        cbr.plan_window(&window);
+        for info in &window[..5] {
+            let qindex = cbr.frame_qp(info);
+            assert_eq!(
+                cbr.buffer_base, 1,
+                "frame {} before {key}",
+                info.frame_index
+            );
+            cbr.update(&stats(info.frame_index, qindex, 100));
+        }
+    }
+}
+
 /// A base frame with a finer step than its reference also codes the error of the
 /// reference, up to its cost without one. The size of the frame teaches the model the
 /// rest.
@@ -1324,6 +1369,12 @@ fn a_refined_base_frame_codes_the_error_of_its_reference() {
         assert!((growth / error - 1.0).abs() < 0.05, "{growth} for {error}");
         let growth = sizes(&after(max_qindex(bit_depth)))[0] / sizes(&equal)[0];
         assert!((19..=20).contains(&growth), "{growth}");
+        let fine = FramePlanInfo {
+            qindex_offset: -48,
+            ..base
+        };
+        let planned: Vec<u64> = equal.plan_sizes(168, [&base, &fine]).collect();
+        assert_eq!(planned[1], sizes(&coarser)[0]);
 
         let mut vbr = coarser;
         vbr.frame_qp(&base);
