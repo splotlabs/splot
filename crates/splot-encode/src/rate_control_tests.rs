@@ -33,6 +33,25 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
     }
 }
 
+/// A key ahead in the window costs the frames before it only the window's share
+/// of its group. With a first pass each frame has a budget of its own.
+#[test]
+fn a_key_ahead_shares_its_cost_with_its_group() {
+    let base = |group_end, first_pass: &[u64]| {
+        let mut vbr = Vbr::new(200, (30, 1)).unwrap().with_first_pass(first_pass);
+        let mut window: Vec<_> = (0..16).map(|i| plan(i, FrameType::Inter, 0)).collect();
+        window[8] = FramePlanInfo {
+            complexity: 400_000,
+            group_end,
+            ..plan(8, FrameType::Key, 0)
+        };
+        vbr.plan_window(&window);
+        vbr.base
+    };
+    assert!(base(128, &[]) < base(16, &[]));
+    assert_eq!(base(128, &[1; 16]), base(16, &[1; 16]));
+}
+
 #[test]
 fn crf_adds_the_offset_and_clamps() {
     let mut crf = Crf { crf: 30 };
@@ -165,35 +184,17 @@ fn short_cbr_stream_keeps_spending_after_an_expensive_key() {
     }
 }
 
+/// With almost no budget even the frames with a negative offset reach MaxQ.
 #[test]
-fn the_opening_key_borrows_only_when_the_reference_can_live_on() {
-    let q = |len, bit_depth, group_end, first_pass: &[u64]| {
-        let mut frames = vec![FramePlanInfo {
-            bit_depth,
-            group_end,
-            complexity: 150_000,
-            ..plan(0, FrameType::Key, -20)
-        }];
-        frames.extend((1..len).map(|i| FramePlanInfo {
-            bit_depth,
-            group_end,
-            ..plan(i, FrameType::Inter, 0)
-        }));
-        let mut vbr = Vbr::new(60, (30, 1)).unwrap().with_first_pass(first_pass);
-        vbr.plan_window(&frames);
-        vbr.frame_qp(&frames[0])
-    };
-    let ten = BitDepth::Ten;
-    let closed = q(8, ten, 8, &[]);
-    for end in [8, 9, 17, 24, 25, 31] {
-        assert_eq!(q(8, ten, end, &[]), closed);
-    }
-    let open = q(8, ten, 32, &[]);
-    assert!(open < closed);
-    assert_eq!(open, q(8, ten, u64::MAX, &[]));
-    assert_eq!(q(8, ten, u64::MAX, &[1; 8]), closed);
-    for (n, depth) in [(1, ten), (24, ten), (32, ten), (8, BitDepth::Eight)] {
-        assert_eq!(q(n, depth, u64::MAX, &[]), q(n, depth, n, &[]));
+fn a_negative_offset_does_not_keep_a_frame_below_the_maximum() {
+    for is_screen in [false, true] {
+        let mut vbr = Vbr::new(1, (30, 1)).unwrap();
+        let mut window = [plan(0, FrameType::Inter, 0), plan(1, FrameType::Inter, -38)];
+        for info in &mut window {
+            (info.is_screen, info.complexity) = (is_screen, 50_000_000);
+        }
+        vbr.plan_window(&window);
+        assert_eq!(window.map(|info| vbr.frame_qp(&info)), [255; 2]);
     }
 }
 
@@ -213,6 +214,7 @@ fn cbr_spreads_opening_debt_only_while_the_stream_continues() {
                 .map(|i| FramePlanInfo {
                     bit_depth,
                     group_end,
+                    complexity: 90_000,
                     ..plan(i, FrameType::Inter, 0)
                 })
                 .collect();
@@ -242,6 +244,7 @@ fn a_base_only_plan_leaves_more_for_inter_frames() {
         frames[0].qindex_offset = -20;
         frames[1].layer = layer;
         frames[7].frame_type = second;
+        frames[7].group_end = 64;
         let mut vbr = Vbr::new(60, (30, 1)).unwrap();
         vbr.plan_window(&frames);
         vbr.frame_qp(&frames[0])
@@ -604,19 +607,19 @@ fn input_length_guides_the_first_key_without_truncating_the_stream() {
     };
     let stream = encode_config(&config, source);
     let first = stream.stats[0].qp;
-    for n in [8, FRAMES] {
+    let queued = |n| {
         let mut queued = Encoder::new(config.clone()).unwrap();
         for i in 0..n {
             queued.send_frame(source(&config, i)).unwrap();
         }
         queued.flush().unwrap();
-        let packet = queued.receive_packet().unwrap().unwrap();
-        assert_eq!(packet.stats[0].qp, first);
-    }
+        queued.receive_packet().unwrap().unwrap().stats[0].qp
+    };
+    assert_eq!(queued(FRAMES), first);
+    assert!(queued(8) > first);
     config.frame_count_hint = Some(8);
     let short = encode_config(&config, source);
     assert_eq!(short.units.len(), FRAMES as usize);
-    assert!(short.stats[0].qp > first);
 }
 
 /// `key_qindex_boost` lowers the key frames' qindex in CRF mode by its
@@ -1147,6 +1150,90 @@ fn cbr_keeps_a_whole_wave_inside_the_buffer() {
 /// four fifths or all of its size: simulated frames, with a key frame every 30,
 /// never underflow or overflow it, and the first second spends more the
 /// fuller the buffer starts.
+/// A layer that costs more than planned raises the qindex of the next layer. One
+/// that costs less leaves its bits to the next base frame. A layer without a coded
+/// frame takes the size error of the layer below it.
+#[test]
+fn vbr_fits_the_next_layer_to_the_size_of_the_last() {
+    let window: Vec<_> = (0..16)
+        .map(|i| FramePlanInfo {
+            layer: u8::from(i > 0),
+            ..plan(i, FrameType::Inter, 0)
+        })
+        .collect();
+    let next = |scale: u64| {
+        let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+        vbr.plan_window(&window);
+        let qindex = vbr.frame_qp(&window[0]);
+        let before = vbr.predict(&window[1], qindex);
+        let bits = vbr.predict(&window[0], qindex) * scale / 4;
+        vbr.update(&stats(0, qindex, bits));
+        let after = vbr.predict(&window[1], qindex) * 4;
+        assert!(after.abs_diff(before * scale) * 100 <= before * scale);
+        vbr.frame_qp(&window[1]).cast_signed() - qindex.cast_signed()
+    };
+    assert_eq!(next(4), 0);
+    assert!((20..=30).contains(&next(8)), "{}", next(8));
+    assert_eq!(next(1), 0);
+}
+
+/// The last plans of a clip repay the whole debt, and its last frame takes the bits
+/// that are left, however much finer than the frames before it.
+#[test]
+fn the_last_frame_takes_what_is_left() {
+    let window: Vec<_> = (0..4).map(|i| plan(i, FrameType::Inter, 0)).collect();
+    let last = |spent: u64| {
+        let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+        for (i, frame) in window.iter().enumerate() {
+            vbr.plan_window(&window[i..]);
+            let qindex = vbr.frame_qp(frame);
+            if i == 3 {
+                return (qindex, vbr.predict(frame, qindex));
+            }
+            vbr.update(&stats(i as u64, qindex, spent));
+        }
+        unreachable!()
+    };
+    let (qindex, bits) = last(9_000);
+    assert!((12_000..=13_000).contains(&bits), "{bits} bits at {qindex}");
+    assert_eq!(last(14_000).0, max_qindex(BitDepth::Eight));
+}
+
+#[test]
+fn a_cbr_key_leaves_room_for_the_mini_gop_after_it() {
+    let hidden = [(0, 0, -50), (4, 0, -32), (2, 1, -16), (1, 2, 0), (3, 2, 0)];
+    let still = (5..58).map(|display| (display, 2, 0));
+    let window: Vec<_> = (0..)
+        .zip(hidden.into_iter().chain(still))
+        .map(|(index, (display_index, layer, offset))| {
+            let kind = if index == 0 {
+                FrameType::Key
+            } else {
+                FrameType::Inter
+            };
+            FramePlanInfo {
+                display_index,
+                layer,
+                complexity: if index < 5 { 50_000 } else { 1_000 },
+                ..plan(index, kind, offset)
+            }
+        })
+        .collect();
+    let mut cbr = Cbr::new(200, (1000, 500), (30, 1)).unwrap();
+    cbr.plan_window(&window);
+    let sizes: Vec<_> = window[..4]
+        .iter()
+        .map(|info| {
+            let qindex = cbr.frame_qp(info);
+            cbr.vbr.predict(info, qindex)
+        })
+        .collect();
+    let room = 200 * 500 + 200_000 / 30;
+    let used = sizes.iter().sum::<u64>();
+    assert!(used <= room, "{sizes:?} in {room} bits");
+    assert!(used > room * 9 / 10, "{sizes:?} in {room} bits");
+}
+
 #[test]
 fn cbr_keeps_the_decoder_buffer_from_any_initial_level() {
     let (frame_bits, buffer) = (200_000 / 30, 200 * 500);
@@ -1219,7 +1306,7 @@ fn two_pass_vbr_follows_the_first_pass() {
     assert_eq!(first.coded().width, 48);
     assert_eq!(
         first.preset_overrides.last().unwrap(),
-        &("mini_gop_size".to_owned(), "2".to_owned())
+        &("mini_gop_size".to_owned(), "8".to_owned())
     );
     let pass = |threads: usize| {
         let mut config = config.clone();
@@ -1386,16 +1473,21 @@ fn repeats_bank_their_budget() {
 
 /// A frame may take its budget and the 32 budgets of overspend that VBR can
 /// repay, whatever the frames before it took. A frame coded again above its
-/// planned qindex takes the rest of its window with it.
+/// planned qindex takes the rest of its window with it, further if it still costs
+/// more than its share.
 #[test]
 fn vbr_limits_a_frame_to_what_it_can_repay() {
     let mut vbr = Vbr::new(300, (30, 1)).unwrap();
     let window: Vec<_> = (0..4).map(|i| plan(i, FrameType::Inter, 0)).collect();
     vbr.plan_window(&window);
     let planned = vbr.frame_qp(&window[0]);
-    vbr.update(&stats(0, planned + 40, 33 * 10_000));
+    let mut costly = vbr.clone();
+    vbr.update(&stats(0, planned + 40, 10_000));
     assert_eq!(vbr.frame_limit(&window[1]), Some(33 * 10_000));
     assert_eq!(vbr.frame_qp(&window[1]), planned + 40);
+    costly.update(&stats(0, planned + 40, 33 * 10_000));
+    assert_eq!(costly.frame_limit(&window[1]), Some(33 * 10_000));
+    assert!(costly.frame_qp(&window[1]) > planned + 40);
     let screen = FramePlanInfo {
         is_screen: true,
         ..window[2]

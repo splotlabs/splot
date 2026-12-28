@@ -643,6 +643,7 @@ fn accepted_slot_counts_cover_short_and_full_plans() {
     row.switch_frames = 3;
     for size in 1..=32 {
         row.mini_gop_size = size;
+        row.bitrate_mini_gop_size = size;
         for layer in 0..=3 {
             row.max_tlayer_id = layer;
             for switch in 0..=2 {

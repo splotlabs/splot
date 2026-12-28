@@ -59,7 +59,7 @@ pub struct FramePlanInfo {
     pub bit_depth: BitDepth,
     /// Whether the encoder uses the screen-content row of its preset.
     pub is_screen: bool,
-    /// Most luma rows repeat throughout the screen key's window.
+    /// Most luma rows repeat in all planned frames of the screen key's scene.
     pub(crate) repeated_rows: bool,
     /// Exclusive display index of the next key, scene boundary or input end.
     pub(crate) group_end: u64,
@@ -144,6 +144,13 @@ pub(crate) fn with_offset(base: u16, offset: i16, bit_depth: BitDepth) -> u16 {
     (i32::from(base) + i32::from(offset)).clamp(1, i32::from(max_qindex(bit_depth))) as u16
 }
 
+/// The highest base that still changes a frame of `window`. A frame with a
+/// negative offset needs one above the maximum to reach the maximum itself.
+fn highest_base(window: &[FramePlanInfo], bit_depth: BitDepth) -> u16 {
+    let lowest = window.iter().map(|info| info.qindex_offset).min();
+    max_qindex(bit_depth) + lowest.unwrap_or(0).min(0).unsigned_abs()
+}
+
 /// Constant quality: the base qindex is `4 * crf` at 8 bits, plus each
 /// frame's offset.
 ///
@@ -184,12 +191,11 @@ impl RateController for Crf {
 /// Frames over which VBR spreads its overspend or underspend; VBR remembers
 /// at most this many frame budgets of underspend.
 const VBR_HORIZON_FRAMES: i64 = 8;
-/// Frame budgets of overspend VBR remembers: a key frame can cost more than
-/// [`VBR_HORIZON_FRAMES`] budgets, and its key-frame group repays it.
+/// The fewest frame budgets of overspend that VBR remembers: a key frame can cost
+/// more than [`VBR_HORIZON_FRAMES`] budgets, and its key-frame group repays it. A
+/// longer plan can give more to its key, and VBR then remembers as many as it plans.
 const VBR_DEBT_FRAMES: i64 = 32;
-/// Leave a prediction window for correcting the first rate observation.
-/// On a changing screen, the opening key must leave room for inter residuals
-/// whose cost is unknown until the first frames are coded.
+/// The fewest frames that share the cost of a screen key.
 const OPENING_FRAMES: i64 = VBR_DEBT_FRAMES - VBR_HORIZON_FRAMES;
 /// Largest frame budget in bits; it keeps the window sums far from overflow.
 const MAX_FRAME_BITS: u64 = 1 << 40;
@@ -199,7 +205,7 @@ pub const MAX_BITRATE_KBPS: u32 = 1_000_000;
 pub const MAX_BUFFER_MS: u32 = 600_000;
 /// Initial 8-bit `k` in Q8. Complexity stays in 8-bit units. Only this
 /// prior needs to scale with sample depth, as observations use native steps.
-const INITIAL_MODEL_Q8: [u64; CLASSES] = [30 << 8, 36 << 8, 29 << 8, 22 << 8];
+const INITIAL_MODEL_Q8: [u64; CLASSES] = [40 << 8, 32 << 8, 17 << 8, 11 << 8];
 /// Half a step octave without credit. A larger drop can spend the window budget
 /// refining a coarse reference even when lookahead sees little motion.
 const INTER_QINDEX_DROP: u16 = 12;
@@ -213,7 +219,8 @@ const SCREEN_HORIZON_FRAMES: i64 = 120;
 const SCREEN_KEY_HORIZON_FRAMES: u64 = 96;
 /// Bound screen qindex changes because the size of a scroll hardly depends
 /// on the step. New content after a still page needs a faster rise. A coarser
-/// frame within a scroll breaks subsequent copies and saves no bits.
+/// frame within a scroll breaks subsequent copies and saves no bits. A still page
+/// keeps its qindex until small steps up just reach the next change.
 const SCREEN_QINDEX_STEPS: (u16, u16) = (16, 32);
 /// Model classes: key frames, then inter layers `0`, `1` and `2` or deeper.
 const CLASSES: usize = 4;
@@ -337,6 +344,25 @@ fn frame_share(target: u128, bits: u64, total: u128) -> u64 {
     share.min(MAX_FRAME_BITS)
 }
 
+/// What the coded frames of a natural window leave to the others.
+#[derive(Debug, Clone, Default)]
+struct OpenPlan {
+    /// The frames without a qindex, in coding order.
+    frames: Vec<FramePlanInfo>,
+    /// Whether a frame of the window has a qindex.
+    is_started: bool,
+    budget: u64,
+    /// Whether no later frame can repay what these frames overspend.
+    is_last: bool,
+    base: u16,
+}
+
+/// The least that a plan with the budget `target` gets while it repays a debt.
+/// Later frames repay the rest, which the last plan of a clip has not.
+fn least_budget(target: u64, is_last: bool) -> u64 {
+    if is_last { 0 } else { target / 4 }
+}
+
 /// Variable bitrate: the average bitrate meets the target over a few
 /// windows. [`Cbr`] uses the same model.
 #[derive(Debug, Clone)]
@@ -349,11 +375,11 @@ pub struct Vbr {
     /// The models of natural and of screen content.
     model_q8: [[[Option<u64>; 2]; CLASSES]; 2],
     is_screen: bool,
-    /// Detailed inter residuals throughout the screen key's lookahead.
+    /// Detailed inter residuals in all planned frames of the screen key's group.
     screen_motion: bool,
     /// Cost of the first natural key, for the first inter projection.
     opening_complexity: u64,
-    /// Until this display index, spread opening or screen debt over more frames.
+    /// Until this display index, spread screen debt over more frames.
     debt_end: u64,
     /// Bits spent minus bits budgeted so far, within `drift_limits`.
     drift: i64,
@@ -365,6 +391,7 @@ pub struct Vbr {
     /// The display index after the last frame that a window has held.
     planned_end: u64,
     planned: VecDeque<(FramePlanInfo, u64)>,
+    open: OpenPlan,
     budgets: Vec<u64>,
     screen_ref_qp: u16,
     screen_key_weight: u128,
@@ -405,6 +432,7 @@ impl Vbr {
             ending_limit: 0,
             planned_end: 0,
             planned: VecDeque::new(),
+            open: OpenPlan::default(),
             budgets: Vec::new(),
             screen_ref_qp: u16::MAX,
             screen_key_weight: 0,
@@ -453,13 +481,28 @@ impl Vbr {
             let shift = if self.single_pass_vbr() { depth / 2 } else { 0 };
             INITIAL_SCREEN_MODEL_Q8[class] << shift
         } else {
-            INITIAL_MODEL_Q8[class] << depth
+            self.initial_model(class, is_flat(info), depth)
         };
         let k = flat.filter(|_| is_flat(info)).or(detail).unwrap_or(initial);
         let bits = (u128::from(k) * u128::from(info.complexity.max(1))
             / u128::from(divisor(qindex, info, screen)))
             >> 8;
         u64::try_from(bits).unwrap_or(u64::MAX)
+    }
+
+    /// The coefficient of a class of natural frames before its first frame. An inter
+    /// layer takes the error of the initial value in the layer below: the two errors
+    /// have the same cause, the content.
+    fn initial_model(&self, class: usize, is_flat: bool, depth: u8) -> u64 {
+        let initial = INITIAL_MODEL_Q8[class];
+        let lower = (1..class).rev().find_map(|lower| {
+            let [detail, flat] = self.model_q8[0][lower];
+            Some((lower, flat.filter(|_| is_flat).or(detail)?))
+        });
+        lower.map_or(initial << depth, |(lower, k)| {
+            let k = u128::from(k) * u128::from(initial) / u128::from(INITIAL_MODEL_Q8[lower]);
+            u64::try_from(k).unwrap_or(u64::MAX)
+        })
     }
 
     /// Adds the frame to the drift, updates its rate model and returns its
@@ -475,6 +518,7 @@ impl Vbr {
             return None;
         };
         self.spend(stats.bits, budget);
+        self.open.budget = self.open.budget.saturating_sub(stats.bits);
         if frame.frame_index == 0 && frame.frame_type == FrameType::Key && !frame.is_screen {
             self.opening_complexity = frame.complexity;
         }
@@ -559,85 +603,45 @@ impl Vbr {
         drift - debt + debt * 2 / (2 + extra)
     }
 
-    /// A short plan may borrow for the first 10-bit reference. Estimate its
-    /// share at the unmodified fit, before extending the planning horizon.
-    /// In short plans the allowance grows between 1.5 and 2 frame periods
-    /// and tapers over one period above half a hierarchical plan's budget.
-    fn opening_credit(
-        &self,
-        window: &[FramePlanInfo],
-        end: u64,
-        base: u16,
-        budget: u64,
-    ) -> (u64, u64) {
-        let frames = i64::try_from(window.len()).unwrap_or(i64::MAX);
-        let span = if self.horizon == 1 && frames >= OPENING_FRAMES {
-            VBR_DEBT_FRAMES
-        } else {
-            OPENING_FRAMES
-        };
-        let Some((key, rest)) = window.split_first() else {
-            return (0, 0);
-        };
-        if key.frame_index != 0
-            || key.frame_type != FrameType::Key
-            || key.bit_depth != BitDepth::Ten
-            || key.group_end <= end
-            || key.group_end < VBR_DEBT_FRAMES as u64
-            || !self.budgets.is_empty()
-            || !(VBR_HORIZON_FRAMES..span).contains(&frames)
-            || rest.iter().any(|f| f.frame_type != FrameType::Inter)
-        {
-            return (0, 0);
+    /// The bits that the budget of `window` pays for `info`. The frames up to the
+    /// next key share the cost of a key ahead, as far as the drift can carry it, so
+    /// those before the key do not pay it all.
+    fn charge(&self, window: &[FramePlanInfo], info: &FramePlanInfo, bits: u64) -> u64 {
+        let is_first = window.first().map(|f| f.frame_index) == Some(info.frame_index);
+        if info.frame_type != FrameType::Key || is_first || !self.budgets.is_empty() {
+            return bits;
         }
-        let layered = rest.iter().any(|f| f.layer > 0);
-        let q = with_offset(base, key.qindex_offset, key.bit_depth);
-        let cost = self.predict(key, q);
-        let frame = self.frame_bits;
-        let half = budget / 2;
-        let projected = if frames >= OPENING_FRAMES {
-            if cost > half || rest.iter().any(is_flat) {
-                return (0, 0);
-            }
-            frame
-        } else {
-            if !layered && cost > half {
-                return (0, 0);
-            }
-            let low = cost.saturating_mul(2).saturating_sub(3 * frame);
-            frame.min(low).min((half + frame).saturating_sub(cost))
-        };
-        let extra = (span - frames) as u64 * projected;
-        let total = frames as u64 * frame + extra;
-        (extra, total / if layered { 2 } else { 4 })
+        let group = info.display_index..info.group_end;
+        let seen = window.iter().filter(|f| group.contains(&f.display_index));
+        let seen = seen.count().max(1) as u64;
+        let carried = self.drift_limits.1 as u64 / self.frame_bits.max(1);
+        let frames = info.group_end.saturating_sub(info.display_index);
+        let frames = frames.min(carried).max(seen);
+        (u128::from(bits) * u128::from(seen) / u128::from(frames)) as u64
     }
 
-    /// Keep a key above the borrowing ceiling eligible for the original
-    /// window budget. All other frames pay their full predicted cost.
-    fn fit_window(&mut self, window: &[FramePlanInfo], end: u64, budget: u64, max: u16) -> u16 {
-        let fit = |(loan, limit)| {
-            first_fitting_qindex(1, max, |base| {
-                let debit = |mut left: u64, info: &FramePlanInfo| {
-                    let q = with_offset(base, info.qindex_offset, info.bit_depth);
-                    let bits = self.predict(info, q);
-                    if info.frame_index == 0 && bits <= limit {
-                        left = left.saturating_add(loan);
-                    }
-                    left.checked_sub(bits)
-                };
-                window.iter().try_fold(budget, debit).is_some()
-            })
-        };
-        let base = fit((0, 0));
-        let credit = self.opening_credit(window, end, base, budget);
-        if credit.0 == 0 {
-            return base;
+    /// The lowest base at which the budget pays every [`Self::charge`].
+    fn fit_window(&self, window: &[FramePlanInfo], budget: u64, max: u16) -> u16 {
+        first_fitting_qindex(1, max, |base| {
+            let debit = |left: u64, info: &FramePlanInfo| {
+                left.checked_sub(self.charge(window, info, self.predict_at(base, info)))
+            };
+            window.iter().try_fold(budget, debit).is_some()
+        })
+    }
+
+    fn planned_qp(&mut self, info: &FramePlanInfo) -> u16 {
+        if self.planned.len() >= 64 {
+            self.planned.pop_front();
         }
-        let funded = fit(credit);
-        if funded < base && window.len() < OPENING_FRAMES as usize {
-            self.debt_end = end;
-        }
-        funded
+        self.planned
+            .push_back((*info, self.budget(info.display_index)));
+        with_offset(self.base, info.qindex_offset, info.bit_depth)
+    }
+
+    /// [`Self::predict`] at the qindex of the frame in a plan with this base.
+    fn predict_at(&self, base: u16, info: &FramePlanInfo) -> u64 {
+        self.predict(info, with_offset(base, info.qindex_offset, info.bit_depth))
     }
 
     fn plan_screen_window(
@@ -648,24 +652,19 @@ impl Vbr {
         frames: i64,
         target: i64,
     ) {
-        let max = max_qindex(first.bit_depth);
+        let max = highest_base(window, first.bit_depth);
         let is_cbr = self.horizon == 1;
         let frame_bits = self.frame_bits.max(1) as i64;
         let buf_frames = (self.drift_limits.1.saturating_mul(2) / frame_bits).max(frames);
         let single_pass = self.single_pass_vbr();
         let key_h = SCREEN_KEY_HORIZON_FRAMES;
         let short_h = (OPENING_FRAMES.max(frames) as u64).min(key_h);
-        let changes =
-            |f: &FramePlanInfo| f.frame_type == FrameType::Inter && f.complexity > f.min_complexity;
-        let opening = single_pass && is_first && window.iter().any(changes);
         let win_bits = |base: u16| -> Option<u64> {
             window.iter().try_fold(0u64, |sum, info| {
                 let q = with_offset(base, info.qindex_offset, info.bit_depth);
                 let bits = self.predict(info, q);
                 let charge = if info.frame_type == FrameType::Key {
-                    let span = if opening {
-                        short_h
-                    } else if single_pass && !is_first {
+                    let span = if single_pass {
                         info.group_end
                             .saturating_sub(info.display_index)
                             .clamp(short_h, key_h)
@@ -761,16 +760,24 @@ impl Vbr {
             self.ending_limit = base.max(lowest);
         }
         let highest = self.base.saturating_add(rise).min(self.ending_limit);
+        let still = |f: &&FramePlanInfo| f.frame_type == FrameType::Inter && is_flat(f);
+        let still = window.iter().take_while(still).count() as u16;
+        let base = base.min(
+            self.base
+                .max(base.saturating_sub(still.saturating_mul(SCREEN_QINDEX_STEPS.0))),
+        );
         self.base = base.clamp(lowest, highest.max(lowest));
     }
 }
 
 impl RateController for Vbr {
     /// Fit a common base to the predicted window cost after drift repayment.
-    /// Short lookahead can starve the first high-depth reference before a rate
-    /// observation. Borrow within the debt horizon and repay from actual bits.
     /// In CBR, defer part of the opening debt without deferring any initial
     /// buffer deficit. Windows with no new frames settle up within the excess.
+    /// Screen content has its own projection and step limits, and settles up in its
+    /// last 8 frames only: a page can still change before those. The limit on how
+    /// fast natural frames get finer keeps bits for later ones, so the last frame of
+    /// a clip has none.
     /// A screen group with sustained motion uses the residual fit for inter frames.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         let Some((first, rest)) = window.split_first() else {
@@ -781,11 +788,13 @@ impl RateController for Vbr {
             self.planned_end = 0;
         }
         if first.frame_type == FrameType::Key {
+            let in_group = |f: &&FramePlanInfo| f.display_index < first.group_end;
+            let mut group = rest.iter().filter(in_group).peekable();
             self.screen_motion = first.is_screen
                 && !first.repeated_rows
                 && self.single_pass_vbr()
-                && !rest.is_empty()
-                && rest.iter().all(detailed_inter);
+                && group.peek().is_some()
+                && group.all(detailed_inter);
             if self.screen_motion {
                 self.screen_key_limit = self.frame_bits * SCREEN_KEY_HORIZON_FRAMES;
             }
@@ -796,14 +805,25 @@ impl RateController for Vbr {
             end = end.max(info.display_index.saturating_add(1));
             target = target.saturating_add(self.budget(info.display_index) as i64);
         }
-        let ending = end <= self.planned_end;
+        let is_page = first.is_screen && !self.screen_motion;
+        let last = if is_page {
+            VBR_HORIZON_FRAMES as usize
+        } else {
+            usize::MAX
+        };
+        let ending = end <= self.planned_end && window.len() <= last;
         self.planned_end = self.planned_end.max(end);
         let frames = i64::try_from(window.len()).unwrap_or(i64::MAX);
         let start = first.display_index;
-        if first.is_screen && !self.screen_motion {
+        if is_page {
             self.debt_end = start.saturating_add(VBR_DEBT_FRAMES as u64);
+            self.open.frames.clear();
             self.plan_screen_window(window, first, (is_first, ending), frames, target);
             return;
+        }
+        if self.horizon != 1 {
+            let planned = frames.saturating_mul(self.frame_bits as i64);
+            self.drift_limits.1 = self.drift_limits.1.max(planned);
         }
         let horizon = if ending {
             frames
@@ -814,14 +834,16 @@ impl RateController for Vbr {
         };
         let drift = self.window_drift(window, ending);
         let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));
-        let budget = target
-            .saturating_sub(repaid as i64)
-            .clamp(target / 4, target.saturating_mul(2));
-        let max = max_qindex(first.bit_depth);
-        let desired = self.fit_window(window, end, budget as u64, max);
+        let budget = target.saturating_sub(repaid as i64).clamp(
+            least_budget(target as u64, ending) as i64,
+            target.saturating_mul(2),
+        );
+        let max = highest_base(window, first.bit_depth);
+        let desired = self.fit_window(window, budget as u64, max);
         let inter = first.frame_type == FrameType::Inter;
         let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
-        if inter && !is_first && !buffer_high {
+        let is_last_frame = ending && frames == 1;
+        if inter && !is_first && !buffer_high && !is_last_frame {
             let credit = -self.drift.min(0);
             let base_only = self.horizon == 1
                 && frames > 1
@@ -840,15 +862,36 @@ impl RateController for Vbr {
         } else {
             self.base = desired;
         }
+        self.open = OpenPlan {
+            frames: window.to_vec(),
+            is_started: false,
+            budget: budget as u64,
+            is_last: ending,
+            base: self.base,
+        };
     }
 
+    /// The frames of a mini-GOP get their qindex layer by layer. Fit the base of the
+    /// next layer to what the layers before it left of the window budget. Bits to
+    /// spare are for the next base frame, which more frames predict from.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
-        if self.planned.len() >= 64 {
-            self.planned.pop_front();
+        let is_next = |frame: &FramePlanInfo| frame.frame_index == info.frame_index;
+        if let Some(at) = self.open.frames.iter().position(is_next) {
+            self.open.frames.drain(..at);
+            if self.open.is_started && self.planned.is_empty() {
+                let window = &self.open.frames;
+                let target: u64 = window.iter().map(|f| self.budget(f.display_index)).sum();
+                let budget = self
+                    .open
+                    .budget
+                    .max(least_budget(target, self.open.is_last));
+                let desired = self.fit_window(window, budget, highest_base(window, info.bit_depth));
+                self.base = desired.max(self.open.base);
+            }
+            self.open.frames.remove(0);
+            self.open.is_started = true;
         }
-        self.planned
-            .push_back((*info, self.budget(info.display_index)));
-        with_offset(self.base, info.qindex_offset, info.bit_depth)
+        self.planned_qp(info)
     }
 
     /// Limit natural frames to their budget plus the largest repayable debt.
@@ -873,8 +916,7 @@ impl RateController for Vbr {
             return;
         };
         let planned = with_offset(self.base, frame.qindex_offset, frame.bit_depth);
-        let raised = self.base + stats.qp.saturating_sub(planned);
-        self.base = raised.min(max_qindex(frame.bit_depth));
+        self.base += stats.qp.saturating_sub(planned);
     }
 
     fn update_show_existing(&mut self, bits: u64) {
@@ -900,6 +942,9 @@ pub struct Cbr {
     /// The predicted drift of the frames of this wave that have a qindex.
     pending: i64,
     key_reserve: u64,
+    /// The lowest base qindex at which the window fits the buffer. It holds for one
+    /// plan: the base of the budget does not remember it.
+    buffer_base: u16,
     /// Inter pictures after the anchor in a closing plan, in reverse coding order.
     tail: Vec<FramePlanInfo>,
 }
@@ -931,7 +976,44 @@ impl Cbr {
             buffer_bits,
             pending: 0,
             key_reserve: 0,
+            buffer_base: 1,
             tail: Vec::new(),
+        })
+    }
+
+    fn base(&self) -> u16 {
+        self.vbr.base.max(self.buffer_base)
+    }
+
+    /// The lowest base qindex at which a natural key and the mini-GOP after it, or the
+    /// next mini-GOP, never overflow the encoder buffer. Without it a key takes the bits
+    /// of the base frame that the whole mini-GOP copies. Later frames have a later plan.
+    /// The buffer drains when a frame is shown, so a hidden frame shares that with the
+    /// next frame shown.
+    fn fit_buffer(&self, window: &[FramePlanInfo]) -> u16 {
+        let anchor = window.iter().find(|f| f.frame_type == FrameType::Inter);
+        let Some(anchor) = anchor.filter(|info| !info.is_screen) else {
+            return 1;
+        };
+        let coded = window.partition_point(|f| f.display_index <= anchor.display_index);
+        let window = &window[..coded];
+        let mut shown: Vec<u64> = window.iter().map(|info| info.display_index).collect();
+        for i in (1..shown.len()).rev() {
+            shown[i - 1] = shown[i - 1].min(shown[i]);
+        }
+        let (lowest, highest) = (-self.vbr.drift_limits.0, self.vbr.drift_limits.1);
+        first_fitting_qindex(1, highest_base(window, anchor.bit_depth), |base| {
+            let mut drift = self.vbr.drift;
+            let mut before = shown[0];
+            window.iter().zip(&shown).all(|(info, &shown)| {
+                let drained = self.vbr.frame_bits.saturating_mul(shown - before);
+                before = shown;
+                drift = drift
+                    .saturating_sub_unsigned(drained)
+                    .max(lowest)
+                    .saturating_add_unsigned(self.vbr.predict_at(base, info));
+                drift <= highest
+            })
         })
     }
 
@@ -965,8 +1047,7 @@ impl Cbr {
             .saturating_sub(spent)
             .max(0) as u64;
         let estimate = self.tail.iter().fold(0u64, |sum, f| {
-            let q = with_offset(self.vbr.base, f.qindex_offset, f.bit_depth);
-            sum.saturating_add(self.vbr.predict(f, q))
+            sum.saturating_add(self.vbr.predict_at(self.base(), f))
         });
         let delta = log2_q8(estimate.saturating_add(frame)) - log2_q8(budget.saturating_add(frame));
         (delta * 10 / 256).clamp(-8, 8) as i16
@@ -991,26 +1072,27 @@ impl RateController for Cbr {
             }
         }
         self.vbr.plan_window(window);
+        self.buffer_base = self.fit_buffer(window);
         self.tail.clear();
-        let closing = window.first().is_some_and(|first| {
-            !first.is_screen
-                && first.frame_index > 1
-                && window
-                    .iter()
-                    .any(|f| f.display_index.saturating_add(1) >= first.group_end)
-        });
-        if closing
-            && window.len() > 1
-            && window.iter().all(|f| f.frame_type == FrameType::Inter)
-            && window.iter().any(|f| f.layer > 0)
+        let Some(first) = window.first() else {
+            return;
+        };
+        let group = || window.iter().filter(|f| f.display_index < first.group_end);
+        if !first.is_screen
+            && first.frame_index > 1
+            && group().any(|f| f.display_index.saturating_add(1) >= first.group_end)
+            && group().all(|f| f.frame_type == FrameType::Inter)
+            && group().any(|f| f.layer > 0)
         {
-            self.tail.extend(window.iter().skip(1).rev().copied());
+            self.tail.extend(group().skip(1));
+            self.tail.reverse();
         }
     }
 
     /// Adjust the closing plan before enforcing the decoder buffer limit.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
-        let mut qindex = self.vbr.frame_qp(info);
+        let limit = with_offset(self.buffer_base, info.qindex_offset, info.bit_depth);
+        let mut qindex = self.vbr.planned_qp(info).max(limit);
         if self
             .tail
             .last()
@@ -1055,7 +1137,7 @@ impl RateController for Cbr {
     }
 
     fn window_base_qindex(&self) -> Option<u16> {
-        self.vbr.window_base_qindex()
+        (self.vbr.planned_end > 0).then(|| self.base())
     }
 
     fn update(&mut self, stats: &FrameStats) {
@@ -1064,8 +1146,7 @@ impl RateController for Cbr {
             && frame.is_screen
         {
             let planned = with_offset(self.vbr.base, frame.qindex_offset, frame.bit_depth);
-            let raised = self.vbr.base + stats.qp.saturating_sub(planned);
-            self.vbr.base = raised.min(max_qindex(frame.bit_depth));
+            self.vbr.base += stats.qp.saturating_sub(planned);
         }
     }
 

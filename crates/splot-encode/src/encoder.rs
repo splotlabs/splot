@@ -941,7 +941,11 @@ impl Encoder {
         let mut plan = Vec::new();
         let (mut planned, mut steps_count) = (0, 0usize);
         let dynamic = self.row.dynamic_mini_gop;
-        let max_steps = if dynamic { 2 } else { usize::MAX };
+        let max_steps = if dynamic && !self.config.rate_control.has_target_bitrate() {
+            2
+        } else {
+            usize::MAX
+        };
         while steps_count < max_steps
             && let Some(mut len) = planner.next_span(remaining, true)
         {
@@ -1031,7 +1035,9 @@ impl Encoder {
             .retain(|frame, _| (first..next).contains(frame));
         let max_size = (self.config.width, self.config.height);
         let is_screen = self.lookahead.is_screen;
-        let mut sources = self.pending.iter().take(planned);
+        let scene = plan.first().map_or(0, |f| f.scene.end.saturating_sub(next));
+        let scene = usize::try_from(scene).unwrap_or(usize::MAX);
+        let mut sources = self.pending.iter().take(planned.min(scene));
         let repeated_rows = is_screen
             && matches!(self.config.rate_control, RateControlMode::Vbr { .. })
             && plan.first().is_some_and(GopFrame::is_intra)
@@ -1077,7 +1083,11 @@ impl Encoder {
                     bit_depth: self.config.bit_depth,
                     is_screen,
                     repeated_rows,
-                    group_end,
+                    group_end: if frame.scene.end < planner.next_display() {
+                        frame.scene.end
+                    } else {
+                        group_end
+                    },
                 }
             })
             .collect();
@@ -1318,7 +1328,7 @@ impl Encoder {
             (RateControlMode::Crf { crf } | RateControlMode::CappedCrf { crf, .. }, _) => {
                 Crf { crf }.base_qindex(depth)
             }
-            (_, Some(base)) => base,
+            (_, Some(base)) => base.min(max),
             (RateControlMode::Vbr { .. }, _)
                 if screen && self.config.first_pass.iter().all(|&bits| bits == 0) =>
             {
@@ -1501,11 +1511,7 @@ fn row_setups(
             backend,
         )?;
         setup.lookahead.is_screen = is_screen;
-        let is_bitrate = matches!(
-            config.rate_control,
-            RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. }
-        );
-        if is_screen || is_bitrate {
+        if is_screen || config.rate_control.has_target_bitrate() {
             setup.planner = setup.planner.with_low_delay_hierarchy(false);
         }
         Ok::<_, Error>(setup)
@@ -1525,13 +1531,10 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
 pub(crate) fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
     if config.embedded_layers > 1 {
         1
+    } else if config.rate_control.has_target_bitrate() {
+        params.bitrate_mini_gop_size
     } else {
-        match config.rate_control {
-            RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => {
-                params.bitrate_mini_gop_size
-            }
-            _ => params.mini_gop_size,
-        }
+        params.mini_gop_size
     }
 }
 
@@ -1560,9 +1563,12 @@ fn can_adapt_mini_gop(
         && params.ref_slots() >= 6
 }
 
+/// The most frames that a mini-GOP of VBR and CBR grows to. They pick one base
+/// qindex per mini-GOP, so they get shorter ones than constant quality.
+const BITRATE_MINI_GOP_FRAMES: u8 = 16;
+
 /// The most frames that a mini-GOP grows to, `None` when it keeps the size of
-/// the preset. A bitrate controller picks one base qindex per mini-GOP, so it
-/// gets shorter ones.
+/// the preset.
 fn longest_mini_gop(
     config: &Config,
     params: &PresetParams,
@@ -1570,11 +1576,11 @@ fn longest_mini_gop(
     tpl_pyramid: bool,
 ) -> Option<u8> {
     let base = base_mini_gop_size(config, params);
-    let longest = match config.rate_control {
-        RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => 16,
-        _ => 32,
-    };
-    let longest = base.max(longest);
+    let longest = base.max(if config.rate_control.has_target_bitrate() {
+        BITRATE_MINI_GOP_FRAMES
+    } else {
+        32
+    });
     (base > 2
         && can_adapt_mini_gop(config, params, custom_rate_control, tpl_pyramid)
         && params.ref_slots() >= params.required_slots(longest))
@@ -1657,10 +1663,18 @@ pub(crate) fn overlaps(config: &Config, params: &PresetParams, custom_rate_contr
         && reference_layers(config, params) != u8::MAX
 }
 
+/// The lookahead of VBR and CBR at every key interval: three of their longest
+/// mini-GOPs and ten more frames. Their rate controllers plan all of it.
+fn bitrate_lookahead_frames(config: &Config, params: &PresetParams) -> usize {
+    3 * usize::from(base_mini_gop_size(config, params).max(BITRATE_MINI_GOP_FRAMES)) + 10
+}
+
 /// The frames the encoder queues before it plans: the preset's
 /// `lookahead_frames`, and at least two mini-GOPs under a limit of
 /// [`reference_layers`]. When their waves overlap, one mini-GOP waits while the
 /// next is planned: a short one then sees half a mini-GOP after its base frame.
+/// With a target bitrate and hidden frames, [`bitrate_lookahead_frames`] if that
+/// is more.
 fn lookahead_frames(
     config: &Config,
     params: &PresetParams,
@@ -1677,6 +1691,9 @@ fn lookahead_frames(
         2 * mini_gop_size
     };
     let mut frames = run.max(usize::from(params.lookahead_frames));
+    if config.rate_control.has_target_bitrate() && mini_gop_size > 1 {
+        frames = frames.max(bitrate_lookahead_frames(config, params));
+    }
     if let Some(longest) = longest_mini_gop(config, params, custom_rate_control, tpl_pyramid) {
         let longest = usize::from(longest);
         frames = frames.max(longest + if overlap { longest } else { longest / 2 });
