@@ -4,6 +4,7 @@
 //! Decoder output adapters for frame reports, raw, and Y4M publication.
 
 pub(crate) mod film_grain;
+pub(crate) mod frame_hash;
 pub(crate) mod raw;
 pub(crate) mod report;
 pub(crate) mod y4m;

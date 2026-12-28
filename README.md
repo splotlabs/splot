@@ -96,12 +96,17 @@ splot decode movie.ivf -o movie.y4m                        # Y4M video
 splot decode movie.ivf -o movie.yuv --output-format raw    # raw planes
 splot decode movie.ivf --output-format hash                # frame hashes
 splot decode movie.ivf --output-format null --threads 8    # speed test
+splot decode movie.ivf --output-format null --verify       # check the MD5 hashes in the stream
 splot decode movie.ivf -o first.y4m --limit 10             # first 10 frames
 splot decode movie.ivf -o clean.y4m --skip-film-grain      # no film grain
 ```
 
 The decoder reads IVF files and raw Annex B streams. A raw stream has no frame
 rate, so give one for Y4M output: `--frame-rate 30:1`.
+
+`--verify` stops with an error at the first frame that differs from the decoded frame
+hash in its metadata, such as one from `splot encode --frame-hash frame`. If all match,
+standard error gets the number of verified frames, and of unchecked ones with the reason.
 
 ### Compose a multistream atlas
 
@@ -138,7 +143,8 @@ splot explain obu-header/global-xlayer-required
 
 Each finding has a stable rule id, a severity, the AV2 spec section and a byte
 offset. Exit codes are stable too: `0` is clean, `1` means findings or an unsupported
-feature, and `2` means a usage or I/O error.
+feature, and `2` means a usage or I/O error. `validate` does not decode samples, so
+use `splot decode --verify` to check decoded frame hashes.
 
 ## Embed. In a few lines.
 

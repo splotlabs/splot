@@ -15,6 +15,8 @@ pub const MALFORMED_SOURCE_RULE_ID: &str = "decode/malformed-source";
 pub const RESOURCE_LIMIT_RULE_ID: &str = "decode/resource-limit";
 /// Stable rule id for decode output serialization/publication diagnostics.
 pub const OUTPUT_ERROR_RULE_ID: &str = "decode/output-error";
+/// Stable rule id for an output picture that differs from its decoded frame hash.
+pub const FRAME_HASH_MISMATCH_RULE_ID: &str = "decode/frame-hash-mismatch";
 
 pub_structs! {
     /// Diagnostic plus typed details for one `splot decode` result.
@@ -96,6 +98,8 @@ pub_enums! {
         UnsupportedFeature(DecodeUnsupportedFeatureDetails),
         /// The rule is [`OUTPUT_ERROR_RULE_ID`].
         OutputError(DecodeOutputErrorDetails),
+        /// The rule is [`FRAME_HASH_MISMATCH_RULE_ID`].
+        FrameHashMismatch(crate::DecodeFrameHashMismatch),
     }
 }
 macro_rules! diag_fns {
@@ -139,6 +143,10 @@ impl DecodeDiagnosticReport {
                     D::UnsupportedFeature(DecodeUnsupportedFeatureDetails {
                         unsupported_reason: u.reason(), byte_offset: u.byte_offset().map(splot_core::span::ByteOffset::get),
                     }),
+                ),
+                E::FrameHash { source } => (
+                    FRAME_HASH_MISMATCH_RULE_ID, Some("6.16.13"), "a decoded frame differs from the hash that the stream carries for it.",
+                    D::FrameHashMismatch(*source),
                 ),
                 E::Output { source } => return Some(Self::output_error(DecodeOutputErrorDetails {
                     operation: source.operation().as_str(), source_kind: source.source_kind(), source_message: source.source_message(),

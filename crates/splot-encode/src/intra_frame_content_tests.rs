@@ -772,8 +772,8 @@ fn md5_of_output(
 /// Every output frame, coded, implicit or shown again, carries a suffix
 /// decoded frame hash after its frame OBU, and the hash is the MD5 of the
 /// samples that `splot decode` (and AVM, when set) outputs for it, before
-/// film grain; one changed sample changes it; the stream is the same on 1, 2
-/// and 8 threads.
+/// film grain; the decoder verifies each one; one changed sample changes it;
+/// the stream is the same on 1, 2 and 8 threads.
 #[test]
 fn output_frames_carry_their_decoded_frame_hash() {
     use BitDepth::{Eight, Ten};
@@ -847,9 +847,15 @@ fn output_frames_carry_their_decoded_frame_hash() {
         let ctx = splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(
             splot_parallel::ThreadCount::from(1),
         ))
-        .unwrap();
+        .unwrap()
+        .with_output_observer(|picture| {
+            let verified = Some(splot_decode::FrameHashCheck::Verified);
+            assert_eq!(picture.frame_hash, verified);
+        });
         let mut decoded = Vec::new();
-        let options = splot_decode::DecodeOptions::default().with_skip_film_grain(true);
+        let options = splot_decode::DecodeOptions::default()
+            .with_skip_film_grain(true)
+            .with_verify_frame_hashes(true);
         ctx.decode_raw_bytes(&units.concat(), options, &mut decoded)
             .unwrap();
         assert_eq!(

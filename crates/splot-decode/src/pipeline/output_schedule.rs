@@ -15,6 +15,7 @@ use super::frame_tasks::GrainTask;
 use super::{DecodeSession, FrameStore, PipelineDecodedFrame, PipelineFrame, invariant};
 use crate::error::{DecodeHeaderStateError, Result};
 use crate::output::film_grain::DisplayStorage;
+use crate::output::frame_hash;
 use crate::support::pipeline_limits::{checked_add, decoded_frame_storage_budget};
 use crate::{DecodeLimitName, DecodeOptions};
 
@@ -29,7 +30,8 @@ pub_structs! {
     struct PendingOutput { index: usize, grain: Option<Arc<GrainTask>> }
     pub(super) struct EmissionQueue<'a> {
         progress: OutputProgress, failed: bool, pending: VecDeque<PendingOutput>,
-        session: &'a DecodeSession, display: DisplayStorage, emit: &'a mut EmitFrame<'a>,
+        session: &'a DecodeSession, options: &'a DecodeOptions, display: DisplayStorage,
+        emit: &'a mut EmitFrame<'a>, emitted: u64,
     }
     pub(super) struct OutputScheduler {
         pub(super) pending: Vec<Option<(usize, u64)>>, emitted: Vec<usize>, suppressed: Vec<usize>,
@@ -65,9 +67,9 @@ impl Drop for EmissionQueue<'_> {
 
 impl<'a> EmissionQueue<'a> {
     def_fns! {
-        pub(super) fn new(session: &'a DecodeSession, pool: Arc<PlanePool>, progress: OutputProgress, emit: &'a mut EmitFrame<'a>) -> Self => Self {
-            pending: VecDeque::new(), session, display: DisplayStorage { pool, spares: Vec::new() },
-            progress, failed: false, emit,
+        pub(super) fn new(session: &'a DecodeSession, options: &'a DecodeOptions, pool: Arc<PlanePool>, progress: OutputProgress, emit: &'a mut EmitFrame<'a>) -> Self => Self {
+            pending: VecDeque::new(), session, options, display: DisplayStorage { pool, spares: Vec::new() },
+            progress, failed: false, emit, emitted: 0,
         };
         pub(super) fn finish_input_error(&mut self, frames: &FrameStore) -> Result<()> => {
             if !self.failed && matches!(self.progress, OutputProgress::Independent) { self.flush(frames)?; }
@@ -99,11 +101,17 @@ impl<'a> EmissionQueue<'a> {
                 } else {
                     frame.ready_frame()?
                 };
-                let info = samples.info();
-                (self.emit)(frame, samples, &mut self.display)?;
-                if let Some(obs) = &self.session.observer { obs.observe_output(crate::OutputPictureEvent::new(&info, frame)); }
+                self.output(frame, samples)?;
                 self.pending.pop_front();
             }
+            Ok(())
+        };
+        fn output(&mut self, frame: &PipelineFrame, samples: PipelineDecodedFrame) -> Result<()> => {
+            let hash = if self.options.verify_frame_hashes() { frame_hash::check(self.session.backend(), self.options, self.emitted, frame, &samples)? } else { None };
+            let info = samples.info();
+            (self.emit)(frame, samples, &mut self.display)?;
+            self.emitted += 1;
+            if let Some(obs) = &self.session.observer { obs.observe_output(crate::OutputPictureEvent::new(&info, frame, hash)); }
             Ok(())
         };
     }
@@ -216,7 +224,7 @@ def_fns! {
                         queue.flush(frames)?;
                         frame.wait_settled()?;
                         let samples = frame.ready_frame()?.apply_grain(queue.session.backend(), Some(grain), &queue.display.pool, queue.display.spares.pop())?;
-                        (queue.emit)(frame, samples, &mut queue.display)?;
+                        queue.output(frame, samples)?;
                         continue;
                     }
                 };
@@ -360,7 +368,7 @@ mod tests {
         let par = session(2);
         let mut emitted = false;
         let mut emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| { emitted = true; Ok(()) };
-        let mut q = EmissionQueue::new(&par, Arc::default(), OutputProgress::writer(&DecodeOptions::default()), &mut emit);
+        let mut q = EmissionQueue::new(&par, &DecodeOptions::DEFAULT, Arc::default(), OutputProgress::writer(&DecodeOptions::default()), &mut emit);
         charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut q, &[0]).unwrap();
         drop(q);
         assert!(emitted);
@@ -369,7 +377,7 @@ mod tests {
             let frames = FrameStore::from(vec![Some(grain_frame())]);
             let mut attempts = 0;
             let mut emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| { attempts += 1; if fail { Err(missing_display_frame()) } else { Ok(()) } };
-            let mut q = EmissionQueue::new(&par, Arc::default(), OutputProgress::writer(&DecodeOptions::default().with_independent_input(true)), &mut emit);
+            let mut q = EmissionQueue::new(&par, &DecodeOptions::DEFAULT, Arc::default(), OutputProgress::writer(&DecodeOptions::default().with_independent_input(true)), &mut emit);
             let res = charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut q, &[0]);
             let fin = q.finish_input_error(&frames);
             assert_eq!(res.and(fin).is_err(), fail);
@@ -382,7 +390,7 @@ mod tests {
         f.frame = PipelineFrameSlot::Eight(slot);
         let frames = FrameStore::from(vec![Some(f)]);
         let mut no_emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| panic!("unsettled");
-        let mut q = EmissionQueue::new(&par, Arc::default(), OutputProgress::Buffered, &mut no_emit);
+        let mut q = EmissionQueue::new(&par, &DecodeOptions::DEFAULT, Arc::default(), OutputProgress::Buffered, &mut no_emit);
         charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut q, &[0]).unwrap();
         let task = Arc::clone(q.pending[0].grain.as_ref().unwrap());
         assert!(!task.done());
@@ -441,7 +449,7 @@ mod tests {
         layers.get_mut(id).unwrap().scheduler.pending[0] = Some((0, 0));
         let s1 = session(1);
         let mut noop = |_: &PipelineFrame, _, _: &mut DisplayStorage| Ok(());
-        let q = EmissionQueue::new(&s1, Arc::default(), OutputProgress::Buffered, &mut noop);
+        let q = EmissionQueue::new(&s1, &DecodeOptions::DEFAULT, Arc::default(), OutputProgress::Buffered, &mut noop);
         let ring = crate::pipeline::inflight::InflightRing::new(core::num::NonZeroUsize::MIN, crate::support::decode_buffers::DecodeBuffers::new(), 1);
         for _ in 0..128 {
             let mut alias = settled(8, FrameOutputEffects::empty());
@@ -467,7 +475,7 @@ mod tests {
         let mut frames = FrameStore::from(vec![Some(src), Some(alias)]);
         frames.retained_bytes = sb;
         let mut layers = crate::pipeline::XLayerTable::new(crate::ExternalAtlases::default(), false);
-        let mut q = EmissionQueue::new(&s1, Arc::default(), OutputProgress::Buffered, &mut noop);
+        let mut q = EmissionQueue::new(&s1, &DecodeOptions::DEFAULT, Arc::default(), OutputProgress::Buffered, &mut noop);
         q.pending.push_back(PendingOutput { index: 1, grain: None });
         crate::pipeline::reclaim_unowned_frames(&mut frames, &mut layers, &q, &ring).unwrap();
         assert!(frames.get(0).is_some() && frames.retained_bytes == sb);

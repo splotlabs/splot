@@ -458,6 +458,7 @@ size-field byte offset within the bitstream. A continuation with no recorded fir
 
 | Rule ID | Severity | Section | Feature | Matrix Row | Message | Remediation |
 |---|---|---|---|---|---|---|
+| `decode/frame-hash-mismatch` | Error | § 6.16.13 | `CLI-FRAME-HASH-VERIFY` | `cli-frame-hash-verify` | a decoded frame differs from the hash that the stream carries for it. | Decode the stream with another decoder to find out if the encoder or `splot decode` is wrong. |
 | `decode/malformed-source` | Error | optional parser section | `DECODE-BYTE-STREAM-PLANNER` / `DECODE-GENERAL-INTRA-BLOCK-MODES` | `decode-byte-stream-planner` / `decode-general-intra-block-modes` | decode source is malformed and could not be parsed. | Check the AV2 Annex B, IVF container, or tile-payload bytes before retrying `splot decode`. |
 | `decode/output-error` | Error | none | `DECODE-MINIMAL-RAW-RUNTIME-OUTPUT` / `DECODE-Y4M-RUNTIME-OUTPUT` | `decode-minimal-raw-runtime-output` / `decode-y4m-runtime-output` | decode output could not be serialized or written. | Check the output destination and retry the decode operation. |
 | `decode/resource-limit` | Error | optional policy / § 5.2.1 / § 7.1 | `DOC-DECODE-LIMITS-CONTRACT` | `decode-limits-budget` | decode planning stopped because a configured resource limit was exceeded. | Use a smaller input or raise the decode limit policy before retrying. |
@@ -497,6 +498,10 @@ Runtime-deferral `decode/unsupported-feature` includes `detail_kind`,
 
 Runtime-tier `decode/unsupported-feature` includes `detail_kind`,
 `unsupported_reason`, `tier_id`, and optional `byte_offset`.
+
+`decode/frame-hash-mismatch` occurs only with `splot decode --verify`. It includes
+`detail_kind`, `output_index` (zero-based), `plane` (`Y`, `U`, `V` or `all`),
+`has_grain`, `carried_hash` and `decoded_hash`.
 
 `decode/output-error` includes `detail_kind`, `output_operation`,
 `output_source_kind`, and `output_source_message` in CLI JSON/text rendering.

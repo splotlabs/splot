@@ -3,6 +3,7 @@
 
 //! `splot decode` — experimental decoder for the currently supported AV2 subset.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
@@ -10,7 +11,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context as _, Result};
 use clap::{Args, ValueEnum};
@@ -23,8 +24,8 @@ use splot_decode::{
     DecodeContext, DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeError, DecodeOptions,
     DecodeOutputError, DecodeOutputErrorDetails, DecodeRuntimeConfig, EmbeddedLayerId,
     EmbeddedLayerSelection, ExtendedLayerId, ExtendedLayerSelection, ExternalAtlases,
-    OperatingPointSelection, OutputPictureEvent, TemporalLayerId, TemporalLayerSelection,
-    Y4mFrameRate,
+    FrameHashCheck, OperatingPointSelection, OutputPictureEvent, PlaneId, TemporalLayerId,
+    TemporalLayerSelection, Y4mFrameRate,
 };
 use splot_parallel::{FrameDelay, ThreadCount};
 
@@ -91,6 +92,9 @@ pub(crate) struct DecodeArgs {
     /// Output frames without film grain synthesis. Hash output never has it.
     #[arg(long)]
     skip_film_grain: bool,
+    /// Compare each output frame with the MD5 decoded frame hash in its metadata. The first difference is an error; otherwise standard error gets the number of verified frames.
+    #[arg(long)]
+    verify: bool,
     /// Temporal enhancement layers to decode and emit: `all` (default) or `0..=3` (layers `0..=LAYER`).
     #[arg(long, value_name = "LAYER", value_parser = parse_temporal_layer, conflicts_with = "temporal_output_mask")]
     temporal_layer: Option<TemporalLayerSelection>,
@@ -274,9 +278,22 @@ fn render_text_diagnostic(
             "detail_kind: output_error\noutput_operation: {}\noutput_source_kind: {}\noutput_source_message: {}",
             x.operation, x.source_kind, x.source_message
         )?,
+        DecodeDiagnosticDetails::FrameHashMismatch(x) => writeln!(
+            err,
+            "detail_kind: frame_hash_mismatch\noutput_index: {}\nplane: {}\nhas_grain: {}\ncarried_hash: {}\ndecoded_hash: {}",
+            x.output_index,
+            x.plane.map_or("all", PlaneId::name),
+            x.has_grain,
+            md5_hex(x.carried),
+            md5_hex(x.decoded)
+        )?,
         _ => writeln!(err, "detail_kind: unknown")?,
     }
     err.flush()
+}
+
+fn md5_hex(hash: [u8; 16]) -> String {
+    format!("{:032x}", u128::from_be_bytes(hash))
 }
 
 struct DecodeDiagnosticJson<'a>(&'a DecodeDiagnosticReport, DecodeOutputFormat);
@@ -305,6 +322,9 @@ impl Serialize for DecodeDiagnosticJson<'_> {
             }
             DecodeDiagnosticDetails::OutputError(x) => {
                 ser_kv!(m; "detail_kind" => "output_error", "output_operation" => x.operation, "output_source_kind" => x.source_kind, "output_source_message" => &x.source_message);
+            }
+            DecodeDiagnosticDetails::FrameHashMismatch(x) => {
+                ser_kv!(m; "detail_kind" => "frame_hash_mismatch", "output_index" => x.output_index, "plane" => x.plane.map_or("all", PlaneId::name), "has_grain" => x.has_grain, "carried_hash" => md5_hex(x.carried), "decoded_hash" => md5_hex(x.decoded));
             }
             _ => m.serialize_entry("detail_kind", "unknown")?,
         }
@@ -399,6 +419,7 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
         .with_output_frame_limit(args.limit)
         .with_y4m_frame_rate_override(args.frame_rate)
         .with_skip_film_grain(args.skip_film_grain)
+        .with_verify_frame_hashes(args.verify)
         .with_temporal_layer_selection(
             args.temporal_layer
                 .or(args.temporal_output_mask)
@@ -427,9 +448,22 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     let output = args.output.as_deref();
     let to_stdout = output.is_some_and(is_stdout_path);
     let meter = Meter::start(args.progress, to_stdout, "decode")?;
-    if let Some(meter) = &meter {
-        let observer = picture_observer(meter, args, input.get_ref(), &ctx);
-        ctx = ctx.with_output_observer(observer);
+    let progress = meter
+        .as_ref()
+        .map(|meter| picture_observer(meter, args, input.get_ref(), &ctx));
+    let checks = args.verify.then(Arc::<Mutex<BTreeMap<&str, u64>>>::default);
+    if progress.is_some() || checks.is_some() {
+        let checks = checks.clone();
+        ctx = ctx.with_output_observer(move |picture| {
+            if let Some(checks) = &checks {
+                let mut checks = checks.lock().unwrap_or_else(PoisonError::into_inner);
+                let check = picture.frame_hash.map_or("no_hash", FrameHashCheck::as_str);
+                *checks.entry(check).or_default() += 1;
+            }
+            if let Some(progress) = &progress {
+                progress(picture);
+            }
+        });
     }
     let mut hashes = None;
     let result = match (fmt, output) {
@@ -459,6 +493,19 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
         meter.finish(result.is_ok());
     }
     let Err(error) = result else {
+        if let Some(checks) = checks {
+            let mut checks = checks.lock().unwrap_or_else(PoisonError::into_inner);
+            let frames: u64 = checks.values().sum();
+            let verified = checks.remove(FrameHashCheck::Verified.as_str());
+            let verified = verified.unwrap_or(0);
+            let mut line = vec![format!(
+                "verified the hashes of {verified} of {frames} output frames"
+            )];
+            line.extend(checks.iter().map(|(reason, frames)| {
+                format!("{frames} not checked ({})", reason.replace('_', " "))
+            }));
+            eprintln!("{}", line.join("; "));
+        }
         if let Some(report) = &hashes {
             hash::render(report, args.json)?;
         }

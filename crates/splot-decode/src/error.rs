@@ -30,6 +30,7 @@ pub_enums! {
         #[error("decode reconstruction failed: {source}")] Reconstruction { #[from] source: splot_recon::ReconError },
         #[error("decode reference state failed: {source}")] ReferenceState { #[from] source: DecodeReferenceStateError },
         #[error("decode output failed: {source}")] Output { #[from] source: DecodeOutputError },
+        #[error("decoded frame hash mismatch: {source}")] FrameHash { #[from] source: crate::DecodeFrameHashMismatch },
         #[error("failed to read decode input: {source}")] Input { source: io::Error },
         #[error("decoder call refused: {source}")] State { #[from] source: DecoderStateError },
         #[error("unsupported SIMD backend: {source}")] UnsupportedBackend { #[from] source: splot_core::simd::UnsupportedBackendError },

@@ -6,5 +6,5 @@ a9a3e09a88515f120ed24972ce7daba0612ebbe225ec235aadb015bbe4fc2dc8  Cargo.toml (wo
 61348cd4b991034541b429f68b4723bcf3d233e201a59b21859e2c35484c5b43  Cargo (locked product dependencies and features for aarch64-apple-darwin)
 b0e1180d28a77202e376413438f9fcb2d4c948e4eb3f60d960eb309592a6c2f7  Cargo (locked product dependencies and features for x86_64-pc-windows-msvc)
 d75c65992690f9682818131f4c0713d0af2c8033a130a7d06a9b293ce490b158  LICENSE.md
-5f31487086c231a872bdb8d7b6c010cc606c10b49a99ecf91ccd018d24e0ffbb  docs/references/THIRD-PARTY-NOTICES.md
+423c0ef0556338a15d1f6eedc58835181d54c837c22f02bc94f3cd2bc3eaca44  docs/references/THIRD-PARTY-NOTICES.md
 be473bdf655c740a9658f0c81510f54e63dd9a71f08e6ef273847d5b20981ee4  scripts/release/bundle.py
