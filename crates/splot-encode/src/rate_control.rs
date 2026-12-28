@@ -189,8 +189,9 @@ impl RateController for Crf {
 /// Frames over which VBR spreads its overspend or underspend; VBR remembers
 /// at most this many frame budgets of underspend.
 const VBR_HORIZON_FRAMES: i64 = 8;
-/// Frame budgets of overspend VBR remembers: a key frame can cost more than
-/// [`VBR_HORIZON_FRAMES`] budgets, and its key-frame group repays it.
+/// The fewest frame budgets of overspend that VBR remembers: a key frame can cost
+/// more than [`VBR_HORIZON_FRAMES`] budgets, and its key-frame group repays it. A
+/// longer plan can give more to its key, and VBR then remembers as many as it plans.
 const VBR_DEBT_FRAMES: i64 = 32;
 /// The fewest frames that share the cost of a screen key.
 const OPENING_FRAMES: i64 = VBR_DEBT_FRAMES - VBR_HORIZON_FRAMES;
@@ -337,6 +338,26 @@ fn frame_share(target: u128, bits: u64, total: u128) -> u64 {
     share.min(MAX_FRAME_BITS)
 }
 
+/// What the coded frames of a natural window leave to the others.
+#[derive(Debug, Clone, Default)]
+struct OpenPlan {
+    /// The frames without a qindex, in coding order.
+    frames: Vec<FramePlanInfo>,
+    /// Whether a frame of the window has a qindex.
+    is_started: bool,
+    budget: u64,
+    /// Whether no later frame can repay what these frames overspend.
+    is_last: bool,
+    /// The lowest base that a smaller size than planned allows.
+    lowest: u16,
+}
+
+/// The least that a plan with the budget `target` gets while it repays a debt.
+/// Later frames repay the rest, which the last plan of a clip has not.
+fn least_budget(target: u64, is_last: bool) -> u64 {
+    if is_last { 0 } else { target / 4 }
+}
+
 /// Variable bitrate: the average bitrate meets the target over a few
 /// windows. [`Cbr`] uses the same model.
 #[derive(Debug, Clone)]
@@ -364,6 +385,7 @@ pub struct Vbr {
     /// The display index after the last frame that a window has held.
     planned_end: u64,
     planned: VecDeque<(FramePlanInfo, u64)>,
+    open: OpenPlan,
     budgets: Vec<u64>,
     screen_ref_qp: u16,
     screen_key_weight: u128,
@@ -406,6 +428,7 @@ impl Vbr {
             ending_limit: 0,
             planned_end: 0,
             planned: VecDeque::new(),
+            open: OpenPlan::default(),
             budgets: Vec::new(),
             screen_ref_qp: u16::MAX,
             screen_key_weight: 0,
@@ -449,13 +472,28 @@ impl Vbr {
             let shift = if self.single_pass_vbr() { depth / 2 } else { 0 };
             INITIAL_SCREEN_MODEL_Q8[class] << shift
         } else {
-            INITIAL_MODEL_Q8[class] << depth
+            self.initial_model(class, is_flat(info), depth)
         };
         let k = flat.filter(|_| is_flat(info)).or(detail).unwrap_or(initial);
         let bits = (u128::from(k) * u128::from(info.complexity.max(1))
             / u128::from(divisor(qindex, info)))
             >> 8;
         u64::try_from(bits).unwrap_or(u64::MAX)
+    }
+
+    /// The coefficient of a class of natural frames before its first frame. An inter
+    /// layer takes the error of the initial value in the layer below: the two errors
+    /// have the same cause, the content.
+    fn initial_model(&self, class: usize, is_flat: bool, depth: u8) -> u64 {
+        let initial = INITIAL_MODEL_Q8[class];
+        let lower = (1..class).rev().find_map(|lower| {
+            let [detail, flat] = self.model_q8[0][lower];
+            Some((lower, flat.filter(|_| is_flat).or(detail)?))
+        });
+        lower.map_or(initial << depth, |(lower, k)| {
+            let k = u128::from(k) * u128::from(initial) / u128::from(INITIAL_MODEL_Q8[lower]);
+            u64::try_from(k).unwrap_or(u64::MAX)
+        })
     }
 
     /// Adds the frame to the drift, updates its rate model and returns its
@@ -471,6 +509,7 @@ impl Vbr {
             return None;
         };
         self.spend(stats.bits, budget);
+        self.open.budget = self.open.budget.saturating_sub(stats.bits);
         if frame.frame_index == 0 && frame.frame_type == FrameType::Key && !frame.is_screen {
             self.opening_complexity = frame.complexity;
         }
@@ -589,6 +628,15 @@ impl Vbr {
             };
             window.iter().try_fold(budget, debit).is_some()
         })
+    }
+
+    fn planned_qp(&mut self, info: &FramePlanInfo) -> u16 {
+        if self.planned.len() >= 64 {
+            self.planned.pop_front();
+        }
+        self.planned
+            .push_back((*info, self.budget(info.display_index)));
+        with_offset(self.base, info.qindex_offset, info.bit_depth)
     }
 
     /// [`Self::predict`] at the qindex of the frame in a plan with this base.
@@ -753,8 +801,13 @@ impl RateController for Vbr {
         let start = first.map_or(0, |info| info.display_index);
         if let Some(first) = screen {
             self.debt_end = start.saturating_add(VBR_DEBT_FRAMES as u64);
+            self.open.frames.clear();
             self.plan_screen_window(window, first, (is_first, ending), frames, target);
             return;
+        }
+        if self.horizon != 1 {
+            let planned = frames.saturating_mul(self.frame_bits as i64);
+            self.drift_limits.1 = self.drift_limits.1.max(planned);
         }
         let horizon = if ending {
             frames
@@ -765,9 +818,10 @@ impl RateController for Vbr {
         };
         let drift = self.window_drift(window, ending);
         let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));
-        let budget = target
-            .saturating_sub(repaid as i64)
-            .clamp(target / 4, target.saturating_mul(2));
+        let budget = target.saturating_sub(repaid as i64).clamp(
+            least_budget(target as u64, ending) as i64,
+            target.saturating_mul(2),
+        );
         let max = first.map_or(1, |info| highest_base(window, info.bit_depth));
         let desired = self.fit_window(window, budget as u64, max);
         let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);
@@ -793,15 +847,35 @@ impl RateController for Vbr {
             1
         };
         self.base = desired.max(min);
+        self.open = OpenPlan {
+            frames: window.to_vec(),
+            is_started: false,
+            budget: budget as u64,
+            is_last: ending,
+            lowest: self.base.saturating_sub(INTER_QINDEX_DROP).max(1),
+        };
     }
 
+    /// The frames of a mini-GOP get their qindex layer by layer. Fit the base of the
+    /// next layer to what the layers before it left of the window budget.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
-        if self.planned.len() >= 64 {
-            self.planned.pop_front();
+        let is_next = |frame: &FramePlanInfo| frame.frame_index == info.frame_index;
+        if let Some(at) = self.open.frames.iter().position(is_next) {
+            self.open.frames.drain(..at);
+            if self.open.is_started && self.planned.is_empty() {
+                let window = &self.open.frames;
+                let target: u64 = window.iter().map(|f| self.budget(f.display_index)).sum();
+                let budget = self
+                    .open
+                    .budget
+                    .max(least_budget(target, self.open.is_last));
+                let desired = self.fit_window(window, budget, highest_base(window, info.bit_depth));
+                self.base = desired.max(self.open.lowest);
+            }
+            self.open.frames.remove(0);
+            self.open.is_started = true;
         }
-        self.planned
-            .push_back((*info, self.budget(info.display_index)));
-        with_offset(self.base, info.qindex_offset, info.bit_depth)
+        self.planned_qp(info)
     }
 
     /// The budget of the frame and the largest overspend that the drift holds:
@@ -1004,7 +1078,7 @@ impl RateController for Cbr {
     /// Adjust the closing plan before enforcing the decoder buffer limit.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
         let limit = with_offset(self.buffer_base, info.qindex_offset, info.bit_depth);
-        let mut qindex = self.vbr.frame_qp(info).max(limit);
+        let mut qindex = self.vbr.planned_qp(info).max(limit);
         if self
             .tail
             .last()

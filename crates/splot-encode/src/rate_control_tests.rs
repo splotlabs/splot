@@ -1146,6 +1146,33 @@ fn cbr_keeps_a_whole_wave_inside_the_buffer() {
 /// four fifths or all of its size: simulated frames, with a key frame every 30,
 /// never underflow or overflow it, and the first second spends more the
 /// fuller the buffer starts.
+/// A layer that costs more than planned raises the qindex of the next layer, and
+/// less than planned lowers it by half a step octave at most. A layer without a
+/// coded frame takes the size error of the layer below it.
+#[test]
+fn vbr_fits_the_next_layer_to_the_size_of_the_last() {
+    let window: Vec<_> = (0..16)
+        .map(|i| FramePlanInfo {
+            layer: u8::from(i > 0),
+            ..plan(i, FrameType::Inter, 0)
+        })
+        .collect();
+    let next = |scale: u64| {
+        let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+        vbr.plan_window(&window);
+        let qindex = vbr.frame_qp(&window[0]);
+        let before = vbr.predict(&window[1], qindex);
+        let bits = vbr.predict(&window[0], qindex) * scale / 4;
+        vbr.update(&stats(0, qindex, bits));
+        let after = vbr.predict(&window[1], qindex) * 4;
+        assert!(after.abs_diff(before * scale) * 100 <= before * scale);
+        vbr.frame_qp(&window[1]).cast_signed() - qindex.cast_signed()
+    };
+    assert_eq!(next(4), 0);
+    assert!((20..=30).contains(&next(8)), "{}", next(8));
+    assert_eq!(next(1), -12);
+}
+
 #[test]
 fn a_cbr_key_leaves_room_for_the_mini_gop_after_it() {
     let hidden = [(0, 0, -50), (4, 0, -32), (2, 1, -16), (1, 2, 0), (3, 2, 0)];
@@ -1420,16 +1447,21 @@ fn repeats_bank_their_budget() {
 
 /// A frame may take its budget and the 32 budgets of overspend that VBR can
 /// repay, whatever the frames before it took. A frame coded again above its
-/// planned qindex takes the rest of its window with it.
+/// planned qindex takes the rest of its window with it, further if it still costs
+/// more than its share.
 #[test]
 fn vbr_limits_a_frame_to_what_it_can_repay() {
     let mut vbr = Vbr::new(300, (30, 1)).unwrap();
     let window: Vec<_> = (0..4).map(|i| plan(i, FrameType::Inter, 0)).collect();
     vbr.plan_window(&window);
     let planned = vbr.frame_qp(&window[0]);
-    vbr.update(&stats(0, planned + 40, 33 * 10_000));
+    let mut costly = vbr.clone();
+    vbr.update(&stats(0, planned + 40, 10_000));
     assert_eq!(vbr.frame_limit(&window[1]), Some(33 * 10_000));
     assert_eq!(vbr.frame_qp(&window[1]), planned + 40);
+    costly.update(&stats(0, planned + 40, 33 * 10_000));
+    assert_eq!(costly.frame_limit(&window[1]), Some(33 * 10_000));
+    assert!(costly.frame_qp(&window[1]) > planned + 40);
     let screen = FramePlanInfo {
         is_screen: true,
         ..window[2]
