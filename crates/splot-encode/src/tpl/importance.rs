@@ -122,14 +122,15 @@ pub(crate) fn superblock_quant(
     grid: (usize, usize, usize),
     preset: &PresetParams,
 ) -> Vec<(i16, i16)> {
-    if importance.is_none() && preset.ssim_aq == 0 {
+    let use_ssim_aq = preset.ssim_aq > 0 && preset.segmentation == 0;
+    if importance.is_none() && !use_ssim_aq {
         return Vec::new();
     }
     let mut quant = importance.map_or_else(
         || vec![(0, 0); grid.0 * grid.1],
         |importance| importance.superblock_quant(grid),
     );
-    if preset.ssim_aq > 0 {
+    if use_ssim_aq {
         let boost = ssim_lambda_log2(backend, src, grid, preset.ssim_aq, Some(qindex));
         for (sb_quant, lambda_log2) in quant.iter_mut().zip(boost) {
             *sb_quant = quant_of(i32::from(sb_quant.1) + lambda_log2);

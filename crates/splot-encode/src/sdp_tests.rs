@@ -48,6 +48,7 @@ fn sdp_stream(case: SdpCase, threads: usize, chroma: u8) -> (Vec<Vec<u8>>, Vec<u
         sdp_chroma_search: chroma,
         min_block_log2: Levels::by_frame([3, kinds[9], kinds[18], kinds[27]]),
         cctx: false,
+        delta_q_res: 1,
         ..*params
     };
     let mut coder = IntraFrameCoder::with_preset(&config, &preset).unwrap();
