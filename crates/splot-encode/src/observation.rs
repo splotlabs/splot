@@ -27,7 +27,7 @@ const REFRESH: u16 = 32;
 const INTRA: u16 = 64;
 const SCENE: u16 = 128;
 const TIP: u16 = 256;
-const ROLE: u16 = HIDDEN | REFRESH | INTRA | TIP;
+const ROLE: u16 = HIDDEN | REFRESH | INTRA;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Kind {
@@ -297,7 +297,11 @@ impl Observations {
                     d.rejected_bits = d.rejected_bits.checked_add(a.bits).ok_or(BAD)?;
                 }
                 FrameOutcome::Committed(c) => {
-                    if u32::from(row.q) != a.qindex || row.bits != a.bits {
+                    if u32::from(row.q) != a.qindex
+                        || row.bits != a.bits
+                        || (row.flags & TIP != 0) != c.tip_output
+                        || (row.kind == Kind::Key) != (c.frame_type == FrameType::Key)
+                    {
                         return Err(BAD);
                     }
                     d.packet = Some(c.packet);
@@ -354,7 +358,7 @@ impl Observations {
     ) -> std::result::Result<(), String> {
         self.validate_join(other).map_err(|e| e.to_string())?;
         let mut out = BufWriter::new(std::fs::File::create_new(path).map_err(|e| e.to_string())?);
-        writeln!(out,"pass,display,pts,order,group,kind,layer,tlayer,flags,refs,primary,window,bits,display_bits,q,grant,predicted,raw_q,clamped,attempts,rejected_bits,packet,room,complexity,min_complexity,q_offset,role_diff,ref_diff,anchor_diff,residual")
+        writeln!(out,"pass,display,pts,order,group,kind,layer,tlayer,flags,refs,primary,window,bits,display_bits,q,grant,predicted,raw_q,clamped,attempts,rejected_bits,packet,room,complexity,min_complexity,q_offset,role_diff,ref_diff,anchor_diff,residual,tip_diff")
             .map_err(|e|e.to_string())?;
         for (pass, table) in [(1, self), (2, other)] {
             eprintln!(
@@ -377,11 +381,11 @@ impl Observations {
                     || r.tlayer != v.tlayer
                     || (r.flags ^ v.flags) & ROLE != 0;
                 let opt = |x: Option<u64>| x.map_or_else(String::new, |value| value.to_string());
-                writeln!(out,"{pass},{i},{},{},{},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                writeln!(out,"{pass},{i},{},{},{},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                     r.pts,r.order,r.group,r.kind,r.layer,r.tlayer,r.flags,r.refs,r.primary,d.window,r.bits,r.display_bits,r.q,
                     d.grant,d.predicted,d.raw,d.clamped,d.attempts,d.rejected_bits,opt(d.packet),opt(d.room),
                     d.complexity,d.minimum,d.offset,u8::from(role),u8::from(r.refs!=v.refs),u8::from(r.primary!=v.primary),
-                    i128::from(r.bits)-i128::from(d.predicted)).map_err(|e|e.to_string())?;
+                    i128::from(r.bits)-i128::from(d.predicted),u8::from((r.flags ^ v.flags) & TIP != 0)).map_err(|e|e.to_string())?;
             }
         }
         out.flush().map_err(|e| e.to_string())
@@ -539,7 +543,7 @@ mod tests {
         e.flush().unwrap();
         while e.receive_packet().unwrap().is_some() {}
         let trace = e.take_decision_trace().unwrap();
-        for bad in [0, 1, 2] {
+        for bad in [0, 1, 2, 3] {
             let mut damaged = trace.clone();
             let original = e.observations.as_deref().unwrap();
             let mut table = original.final_pass(&cfg).unwrap();
@@ -553,6 +557,7 @@ mod tests {
                     damaged.events.pop();
                 }
                 1 => damaged.events.push(damaged.events[0]),
+                2 => table.rows[1].flags ^= TIP,
                 _ => {
                     damaged.status = DecisionTraceStatus::Partial(crate::DecisionTraceStop::Budget)
                 }

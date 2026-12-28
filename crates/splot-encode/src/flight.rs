@@ -851,21 +851,22 @@ impl Encoder {
                 let room = next.later.and_then(|later| self.frame_room(&plan, later));
                 let (mut coded, stats) = *self.fit_room(&frame, coded, room, &next.bridges)?;
                 drop(frame);
-                let outcome = FrameOutcome::Committed(CommittedFrame {
+                let committed = CommittedFrame {
                     frame_type: coded.frame_type,
                     packet: self.packets,
                     offset: self.tu_data.len(),
                     tip_output: coded.tip_output.is_some(),
-                });
+                };
                 self.coder.commit(&mut coded)?;
                 if plan.mlayer == EmbeddedLayerId::BASE {
                     self.last_qindex = Some(stats.qp);
                 }
                 if let Some(rows) = &mut self.observations {
-                    rows.commit(&plan, &stats, coded.frame_type, coded.tip_output.is_some())?;
+                    rows.commit(&plan, &stats, committed.frame_type, committed.tip_output)?;
                 }
                 self.record(&plan, &stats);
                 if next.later.is_some() {
+                    let outcome = FrameOutcome::Committed(committed);
                     self.trace_frame(&plan, &stats, (room, outcome), coded.trace.take());
                 }
                 self.output_frame(&next.step, stats, coded.temporal_unit)?;
