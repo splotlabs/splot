@@ -1,0 +1,153 @@
+---
+source: crates/splot-cli/tests/help_snapshots.rs
+expression: "help(\"decode\")"
+---
+Decode an AV2 stream to Y4M, raw samples or hashes (experimental, AV2 subset)
+
+Usage: splot decode [OPTIONS] <INPUT>
+
+Arguments:
+  <INPUT>
+          AV2 stream to decode: an IVF file or an Annex B stream
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+
+Input and output:
+  -o, --output <FILE>
+          Output file, or - for standard output.
+          
+          y4m and raw need it. hash and null do not take it. The file appears
+          only when the decode succeeds.
+
+      --output-format <FORMAT>
+          What to write [default: y4m]
+
+          Possible values:
+          - y4m:  Video with a header, for players and encoders
+          - raw:  Planes without a header; 10-bit samples are little-endian
+          - hash: One SHA-256 hash for each frame, without film grain
+          - null: Nothing; the decoder does all other work
+
+      --frame-rate <NUM:DEN>
+          Frame rate in the Y4M header, for example 30000:1001.
+          
+          The default is the rate in the stream, or else the rate of the IVF
+          file. Y4M output from an Annex B stream always needs this option. Only
+          for y4m.
+
+      --limit <FRAMES>
+          Stop after FRAMES output frames
+
+      --skip-film-grain
+          Leave out the film grain that the stream asks for.
+          
+          The hash output never has film grain.
+
+      --verify
+          Compare each output frame with the MD5 hash in the stream.
+          
+          The first difference is an error. If there is none, standard error
+          gets the number of frames that match, and of frames that have no
+          usable hash. splot encode --frame-hash writes the hashes.
+
+      --json
+          Print a decode error or the hash output as JSON.
+          
+          JSON goes to standard output, but with -o - an error goes to standard
+          error. A wrong option or an input file that does not open gives a text
+          error.
+
+      --progress <WHEN>
+          Live status line on standard error.
+          
+          auto shows it on a terminal, unless the video goes to standard output.
+          on shows it always, in a file or a pipe as one line every 10 seconds.
+          off hides it.
+          
+          [default: auto]
+          [possible values: auto, on, off]
+
+Speed:
+      --threads <N>
+          Worker threads; auto uses each core.
+          
+          The number of threads does not change the output.
+          
+          [default: auto]
+
+      --frame-delay <N>
+          Frames to decode at the same time; auto uses the number of threads.
+          
+          The number of threads is also the maximum. A smaller number needs less
+          memory. It does not change the output.
+          
+          [default: auto]
+
+Layers (only for streams that have more than one):
+      --temporal-layer <LAYER>
+          Highest temporal layer to write, 0 to 3 [default: all].
+          
+          Each temporal layer adds frames to the lower ones, so layer 0 has the
+          lowest frame rate.
+
+      --temporal-output-mask <MASK>
+          Temporal layers to write, as a bit mask from 1 to 15 (0xf).
+          
+          Bit 0 is layer 0, so 5 writes the layers 0 and 2. The decoder also
+          decodes the layers that these need, but does not write them.
+
+      --embedded-layer <LAYER>
+          The one embedded layer to write, 0 to 7 [default: all].
+          
+          Embedded layers are versions of one video with different qualities or
+          sizes. Without this option, the output has the frames of all of them,
+          and y4m gives an error if the sizes differ. The decoder also decodes
+          the layers that this layer needs, but does not write them.
+
+      --embedded-output-mask <MASK>
+          Embedded layers to write, as a bit mask from 1 to 255 (0xff)
+
+      --extended-layer <LAYER>
+          The one extended layer to write, 0 to 30 [default: all].
+          
+          Extended layers are independent videos in one stream, for example from
+          splot mux. y4m and raw can hold only one of them, so choose one for
+          such a stream.
+
+      --extended-output-mask <MASK>
+          Extended layers to write, as a bit mask from 1 to 0x7fffffff
+
+      --operating-point <SPEC>
+          Operating point to decode: a set of layers that the stream defines.
+          
+          SPEC is global:OPS_ID:OP_INDEX or local:XLAYER:OPS_ID:OP_INDEX, with
+          XLAYER 0 to 30, OPS_ID 0 to 15 and OP_INDEX 0 to 6. y4m and raw need a
+          point with one extended layer. Not with the other layer options.
+
+      --external-atlas <FILE>
+          File with an atlas OBU that the stream does not have; repeat for more
+          files.
+          
+          The file has one OBU with its Annex B length. An atlas tells how the
+          extended layers go together in one picture; splot compose draws that
+          picture. Here, only the hash output shows the atlas.
+
+Output: choose one format.
+  -o out.y4m                       Y4M video. This is the default.
+  -o out.yuv --output-format raw   Samples without a header.
+  --output-format hash             One hash for each frame, on standard output.
+  --output-format null             No output, for a speed test or --verify.
+
+Layers: the default is all layers. To write fewer, use --operating-point, or
+one option for each type: temporal, embedded and extended. They work together.
+
+Examples:
+  splot decode in.ivf -o out.y4m
+  splot decode in.ivf -o - | ffplay -
+  splot decode in.obu -o out.y4m --frame-rate 30:1
+  splot decode in.ivf --output-format null --verify

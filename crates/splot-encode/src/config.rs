@@ -127,7 +127,7 @@ pub(crate) const fn required_order_hint_bits(
 /// [`Tune::overrides`] before [`Config::preset_overrides`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tune {
-    /// PSNR: plain squared error everywhere, no overrides.
+    /// The preset without overrides.
     #[default]
     Psnr,
     /// SSIM: `ssim_aq`, so superblocks move their lambda and qindex with the
@@ -216,6 +216,23 @@ pub enum RateControlMode {
         /// at the target bitrate, `0..=buffer_ms`.
         initial_ms: u32,
     },
+}
+
+impl core::fmt::Display for RateControlMode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::ConstantQp { qp: 0 } => f.write_str("lossless"),
+            Self::ConstantQp { qp } => write!(f, "qp {qp}"),
+            Self::Crf { crf } => write!(f, "crf {crf}"),
+            Self::CappedCrf {
+                crf,
+                max_bitrate_kbps,
+                ..
+            } => write!(f, "crf {crf} up to {max_bitrate_kbps} kbit/s"),
+            Self::Vbr { bitrate_kbps } => write!(f, "vbr {bitrate_kbps} kbit/s"),
+            Self::Cbr { bitrate_kbps, .. } => write!(f, "cbr {bitrate_kbps} kbit/s"),
+        }
+    }
 }
 
 /// The tile layout of the frames (§ 5.18.7.3).

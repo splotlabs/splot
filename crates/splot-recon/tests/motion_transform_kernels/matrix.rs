@@ -7,16 +7,23 @@ use kernel_timing::{Fixture, KernelSource, fingerprint, measure_case, selected_c
 const GUARD: u16 = 165;
 const ROTATING_BLOCKS: usize = 32;
 
-type MotionCase = (&'static str, [usize; 2], [usize; 2], usize, i32, usize);
-const MOTION_CASES: [MotionCase; 5] = [
-    ("horizontal-compact", [4, 16], [16, 4], 0, 0, 1),
-    ("horizontal-frame1920", [8, 32], [1920, 1920], 0, 0, 1),
+type MotionCase = (&'static str, [usize; 2], [usize; 2], usize, [i32; 2], usize);
+const MOTION_CASES: [MotionCase; 9] = [
+    ("horizontal-compact", [4, 16], [16, 4], 0, [0, 1024], 1),
+    (
+        "horizontal-frame1920",
+        [8, 32],
+        [1920, 1920],
+        0,
+        [0, 1024],
+        1,
+    ),
     (
         "horizontal-border-frame1984",
         [8, 32],
         [1984, 1984],
         1,
-        -1,
+        [-1, 1024],
         1,
     ),
     (
@@ -24,10 +31,21 @@ const MOTION_CASES: [MotionCase; 5] = [
         [8, 32],
         [1984, 1984],
         1,
-        -1,
+        [-1, 1024],
         ROTATING_BLOCKS,
     ),
-    ("horizontal-frame1984", [64, 64], [1984, 1984], 1, 0, 1),
+    (
+        "horizontal-frame1984",
+        [64, 64],
+        [1984, 1984],
+        1,
+        [0, 1024],
+        1,
+    ),
+    ("horizontal-compact", [31, 7], [32, 31], 1, [0, 1024], 1),
+    ("horizontal-compact", [64, 64], [65, 64], 1, [0, 1024], 1),
+    ("scaled-compact", [31, 7], [32, 31], 1, [0, 823], 1),
+    ("scaled-frame1984", [64, 64], [1984, 1984], 1, [0, 823], 1),
 ];
 
 fn run_or_measure<S>(
@@ -62,7 +80,7 @@ fn rectangular_motion<T: ReconSample>(
     check_only: bool,
 ) {
     let guard = T::try_from_u16(GUARD).unwrap();
-    for &(name, [w, h], [src_pitch, dst_pitch], offset, x, blocks) in &MOTION_CASES {
+    for &(name, [w, h], [src_pitch, dst_pitch], offset, [x, step_x], blocks) in &MOTION_CASES {
         let label = format!("subpel/{}/{w}x{h}/{name}", depth.bits());
         if !check_only && !selected_case(&label) {
             continue;
@@ -92,7 +110,7 @@ fn rectangular_motion<T: ReconSample>(
             h,
             start_x: x * 1024 + 512,
             start_y: 1024,
-            step_x: 1024,
+            step_x,
             step_y: 1024,
             first_x: 0,
             first_y: 0,
@@ -111,7 +129,8 @@ fn rectangular_motion<T: ReconSample>(
             black_box(out);
             res
         };
-        let (bytes, access_cols) = (size_of::<T>(), if x < 0 { w } else { w + 1 });
+        let bytes = size_of::<T>();
+        let access_cols = ((params.start_x + (w as i32 - 1) * step_x) >> 10) as usize + 2;
         let mode = if blocks == 1 { "repeated" } else { "rotating" };
         let scope = if x < 0 { "clamped" } else { "interior" };
         let descriptor = format!(
@@ -119,7 +138,7 @@ fn rectangular_motion<T: ReconSample>(
 \"strides\":[{src_pitch},{dst_pitch}],\"offsets\":[{offset},{offset}],\"units\":\"samples\",\
 \"buffer_alignment_bytes\":{PLANE_ALIGNMENT},\"sample_bytes\":{bytes},\
 \"pattern\":\"lcg\",\"seed\":{SAMPLE_SEED},\"guard\":{GUARD},\"reference_shape\":[{src_w},{src_h}],\
-\"filter\":\"bilinear\",\"start_q10\":[{},1024],\"step_q10\":[1024,1024],\
+\"filter\":\"bilinear\",\"start_q10\":[{},1024],\"step_q10\":[{step_x},1024],\
 \"horizontal_halo_samples\":1,\"edge\":\"clamp\",\"mutable_state\":\"overwrite\",\
 \"cache_mode\":\"{mode}\",\"blocks\":{blocks},\"blocks_per_call\":1,\"buffer_span_bytes\":{},\
 \"logical_bytes_per_call\":{},\"working_set_bytes\":{},\"pixels_per_call\":{},\"parity\":true}}",
@@ -136,13 +155,19 @@ fn rectangular_motion<T: ReconSample>(
                 .chain(&outputs)
                 .flat_map(|b| b.iter().flat_map(|v| v.to_u16().to_le_bytes())),
         );
-        let ran = if w < 32 {
+        let wide_min = if depth == BitDepth::Ten { 16 } else { 64 };
+        let ran = if w < wide_min || step_x != 1024 {
             resolved.without_avx512()
         } else {
             resolved
         };
+        let axis = if step_x == 1024 {
+            "horizontal"
+        } else {
+            "scaled"
+        };
         let imp = format!(
-            "subpel.horizontal-bilinear-{scope}.{}.{}",
+            "subpel.{axis}-bilinear-{scope}.{}.{}",
             T::TYPE_NAME,
             ran.kind()
         );
@@ -159,10 +184,13 @@ fn rectangular_motion<T: ReconSample>(
                     for row in 0..h {
                         let base = offset + (row + 1) * src_pitch;
                         for col in 0..w {
-                            let left = x + col as i32;
+                            let pos = params.start_x + col as i32 * step_x;
+                            let left = pos >> 10;
+                            let phase = ((pos >> 6) & 15) as u16;
                             let s0 = input[base + left.max(0) as usize].to_u16();
                             let s1 = input[base + (left + 1).max(0) as usize].to_u16();
-                            expected[offset + row * dst_pitch + col] = (s0 + s1).div_ceil(2);
+                            expected[offset + row * dst_pitch + col] =
+                                (s0 * (16 - phase) + s1 * phase + 8) >> 4;
                         }
                     }
                     run(view, output).unwrap();

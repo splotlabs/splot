@@ -549,7 +549,7 @@ preset_table! {
         tpl_pyramid:           [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
         ssim_aq:               [   25,    25,    25,    25,    25,    25,    25,    25,    25,    25,    25],
-        "Strength of adaptive quantization with the XPSNR weights of the source, in percent." [0, 200]
+        "Strength of adaptive quantization with the XPSNR weights of the source, in percent. A value above 0 turns off ssim_aq." [0, 200]
         xpsnr_aq:              [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]
         segmentation:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],

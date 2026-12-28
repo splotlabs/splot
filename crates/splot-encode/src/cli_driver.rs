@@ -14,8 +14,8 @@ use crate::y4m::{Y4mHeader, Y4mReader};
 use crate::{
     BitDepth, ChromaSamplePosition, Config, ContentClass, ContentLightLevel, CroppingWindow,
     Encoder, FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION,
-    MasteringDisplay, Packet, Preset, ProfileIdc, Progress, RateControlMode, ThreadCount, Tier,
-    TileLayout, Tune,
+    MasteringDisplay, Packet, Preset, PresetParams, ProfileIdc, Progress, RateControlMode,
+    ThreadCount, Tier, TileLayout, Tune,
 };
 
 /// The preset overrides of `--low-delay`.
@@ -269,11 +269,16 @@ pub fn parse_content_light(value: &str) -> Result<ContentLightLevel, String> {
 /// Parses `--preset-set FIELD=VALUE`.
 ///
 /// # Errors
-/// Returns an error message when the value is not `FIELD=VALUE`.
+/// Returns an error message when the value is not `FIELD=VALUE` or no preset field has this name.
 pub fn parse_preset_set(value: &str) -> Result<(String, String), String> {
     let (field, value) = value
         .split_once('=')
         .ok_or_else(|| format!("`{value}` is not FIELD=VALUE"))?;
+    if !PresetParams::FIELDS.contains(&field) {
+        return Err(format!(
+            "no preset field `{field}`; `splot encode presets` lists the fields"
+        ));
+    }
     Ok((field.to_owned(), value.to_owned()))
 }
 
@@ -346,12 +351,6 @@ fn validate_sequence_changes(
     base_config: &Config,
     header: &Y4mHeader,
 ) -> Result<(), String> {
-    if req.still {
-        return Err("--sequence-change cannot be used with --still".to_owned());
-    }
-    if req.two_pass {
-        return Err("--sequence-change cannot be used with --two-pass".to_owned());
-    }
     let mut prev = 0u64;
     for &(frame, width, height) in &req.sequence_change {
         if frame <= prev {
@@ -393,6 +392,14 @@ enum PendingOutput {
 impl PendingOutput {
     fn open(&mut self, req: &CliEncodeRequest, input: Option<&Metadata>) -> io::Result<File> {
         let path = &req.output;
+        if path.as_os_str() == "-" {
+            #[cfg(unix)]
+            let stdout = std::os::fd::AsFd::as_fd(&io::stdout()).try_clone_to_owned()?;
+            #[cfg(windows)]
+            let stdout =
+                std::os::windows::io::AsHandle::as_handle(&io::stdout()).try_clone_to_owned()?;
+            return Ok(File::from(stdout));
+        }
         let mut output = File::options();
         output.write(true);
         let alias = || io::Error::other("the input and output are the same file");
@@ -496,14 +503,6 @@ pub fn run(
     req: &CliEncodeRequest,
     on_event: &mut dyn FnMut(EncodeEvent<'_>),
 ) -> Result<(), String> {
-    if let Some(level) = req.denoise_noise_level
-        && level > Config::MAX_DENOISE_NOISE_LEVEL
-    {
-        return Err(format!(
-            "denoise_noise_level {level} is outside 0..={}",
-            Config::MAX_DENOISE_NOISE_LEVEL
-        ));
-    }
     let denoise_active = req.denoise_noise_level.is_some_and(|level| level > 0);
     if req.lossless && denoise_active {
         return Err("--lossless cannot be used with --denoise-noise-level > 0".to_owned());
@@ -521,6 +520,12 @@ pub fn run(
         && (req.buffer.is_some() || req.initial_buffer.is_some())
     {
         return Err("--buffer and --initial-buffer need --rc cbr or --max-bitrate".to_owned());
+    }
+    if req.cbr_padding && !req.cbr {
+        return Err("--cbr-padding needs --rc cbr".to_owned());
+    }
+    if req.stats && req.output.as_os_str() == "-" {
+        return Err("--stats and -o - cannot both write to standard output".to_owned());
     }
     let mut input_file = None;
     let input: Box<dyn Read> = if req.input.as_os_str() == "-" {
@@ -566,7 +571,7 @@ pub fn run(
         content.chroma_sample_position = Some(position);
     }
     content.sample_aspect_ratio = req.sar.or(content.sample_aspect_ratio);
-    content.timing_info = req.timing_info;
+    content.timing_info = req.timing_info || req.decoder_model || req.temporal_point_info;
     content.mastering_display = req.mastering_display;
     content.content_light_level = req.content_light;
     let read = |path: &Option<PathBuf>| -> Result<Option<Vec<u8>>, String> {

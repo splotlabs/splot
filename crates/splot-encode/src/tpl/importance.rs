@@ -5,14 +5,14 @@
 //! blocks to later frames and with how visible an error is in them.
 
 use super::{
-    BlockLog, MAX_SUPERBLOCK_MOVE, QINDEX_PER_IMPORTANCE_OCTAVE, quant_of, snap_delta_q_grid,
-    ssim_lambda_log2,
+    BlockLog, MAX_SUPERBLOCK_MOVE, MIN_BLOCK_COMPLEXITY, QINDEX_PER_IMPORTANCE_OCTAVE, quant_of,
+    snap_delta_q_grid, ssim_lambda_log2,
 };
 use crate::encoder_syntax::PartitionNode;
 use crate::frame::SourceFrame;
 use crate::intra_frame::SourceResidualCoder;
 use crate::preset::PresetParams;
-use crate::rd::Lambda;
+use crate::rd::{Lambda, times_exp2};
 
 /// `(x, y, width, height)` in luma samples.
 type Rectangle = (usize, usize, usize, usize);
@@ -89,6 +89,22 @@ impl FrameImportance<'_> {
             .map(|(x, y)| self.sums((x, y, sb_luma, sb_luma)))
             .map(|superblock| quant_of(self.lambda_log2(superblock, frame)))
             .collect()
+    }
+
+    /// The complexity of the frame when each block, with its part in `costs`, codes at
+    /// its own `xpsnr_aq` step: most bits are in the busy blocks, which get the coarser
+    /// steps. Its bits go with one over the step, or over the root of it in `is_screen`
+    /// content, like the rate model of the frame; those of its modes do not move.
+    pub(crate) fn moved_complexity(&self, costs: &[u32], is_screen: bool) -> u64 {
+        let halvings = if is_screen { 4 } else { 2 };
+        let blocks = costs.iter().zip(self.superblock_quant(self.grid));
+        blocks
+            .map(|(&cost, (_, lambda_log2))| {
+                let residual = u64::from(cost.saturating_sub(MIN_BLOCK_COMPLEXITY));
+                u64::from(cost) - residual
+                    + times_exp2(residual, -i32::from(lambda_log2) / halvings)
+            })
+            .sum()
     }
 }
 
@@ -224,6 +240,37 @@ mod tests {
             xpsnr_aq: 0,
         };
         assert_eq!(empty.superblock_quant((1, 1, 64)), [(0, 0)]);
+    }
+
+    /// Visibilities 4 octaves apart move the steps of a busy and a smooth block one
+    /// octave up and down. The busy one has most of the bits, so the frame gets smaller.
+    #[test]
+    fn moved_blocks_cost_bits_at_their_own_step() {
+        let moved = |visibility: [u16; 2], xpsnr_aq, costs: [u32; 2], is_screen| {
+            let logs = visibility.map(|visibility| BlockLog {
+                log2: 0,
+                weight: 1,
+                visibility,
+            });
+            let frame = FrameImportance {
+                logs: &logs,
+                grid: (2, 1, 16),
+                strength: 80,
+                xpsnr_aq,
+            };
+            frame.moved_complexity(&costs, is_screen)
+        };
+        let (busy, smooth) = (512, 1536);
+        let costs = [4000, 400].map(|bits| MIN_BLOCK_COMPLEXITY + bits);
+        let modes = 2 * u64::from(MIN_BLOCK_COMPLEXITY);
+        assert_eq!(moved([busy, smooth], 100, costs, false), modes + 2000 + 800);
+        assert_eq!(moved([smooth, busy], 100, costs, false), modes + 8000 + 200);
+        assert_eq!(moved([busy, smooth], 100, costs, true), modes + 2828 + 565);
+        for (visibility, xpsnr_aq) in [([busy; 2], 100), ([busy, smooth], 0)] {
+            assert_eq!(moved(visibility, xpsnr_aq, costs, false), modes + 4400);
+        }
+        let flat = [MIN_BLOCK_COMPLEXITY; 2];
+        assert_eq!(moved([busy, smooth], 100, flat, false), modes);
     }
 
     /// A leaf that more later blocks predict from codes at a lower lambda than

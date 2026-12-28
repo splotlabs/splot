@@ -242,8 +242,15 @@ fn requested_levels_validate_and_decode() {
     );
 }
 #[test]
+fn encode_writes_the_same_stream_to_standard_output() {
+    let (inp, ivf) = (y4m8(2), Tmp::out("ivf"));
+    enc(&inp, &ivf, "");
+    let piped = splot_ok(&["encode", inp.s(), "-o", "-"]);
+    assert!(piped.stdout == ivf.read() && !std::path::Path::new("-").exists());
+}
+#[test]
 fn decoder_model_streams_validate_and_decode() {
-    let m = "--rc cbr --bitrate 300 --timing-info --decoder-model";
+    let m = "--rc cbr --bitrate 300 --decoder-model";
     round_trip(8, YUV420, &format!("{m} --level auto"));
     round_trip(10, YUV444, &format!("{m} --level 4.0 --tier high"));
     let bad_max = format!("{m} --level max");
@@ -715,7 +722,7 @@ fn frame_metadata_flags_write_metadata_obus() {
         let c = json.matches(n).count();
         assert!(c >= FRAMES && c % FRAMES == 0, "{n}: {c}");
     }
-    assert!(!run(&flags[1..]) && !run(&["--banding-hints", bad_banding.s()]));
+    assert!(run(&flags[1..]) && !run(&["--banding-hints", bad_banding.s()]));
 }
 #[test]
 fn decode_verify_checks_the_frame_hashes_of_a_stream() {

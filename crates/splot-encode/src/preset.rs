@@ -1013,7 +1013,7 @@ impl Preset {
 
 impl Default for Preset {
     fn default() -> Self {
-        Self(6)
+        Self(5)
     }
 }
 
