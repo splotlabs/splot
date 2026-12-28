@@ -59,6 +59,8 @@ pub struct FramePlanInfo {
     pub bit_depth: BitDepth,
     /// Whether the encoder uses the screen-content row of its preset.
     pub is_screen: bool,
+    /// Most luma rows repeat throughout the screen key's window.
+    pub(crate) repeated_rows: bool,
     /// Exclusive display index of the next key, scene boundary or input end.
     pub(crate) group_end: u64,
 }
@@ -780,6 +782,7 @@ impl RateController for Vbr {
         }
         if first.frame_type == FrameType::Key {
             self.screen_motion = first.is_screen
+                && !first.repeated_rows
                 && self.single_pass_vbr()
                 && !rest.is_empty()
                 && rest.iter().all(detailed_inter);
@@ -788,16 +791,14 @@ impl RateController for Vbr {
             }
         }
         let is_first = self.planned_end == 0;
-        let ends = window
-            .iter()
-            .map(|info| info.display_index.saturating_add(1));
-        let end = ends.max().unwrap_or(0);
+        let (mut end, mut target) = (0, 0i64);
+        for info in window {
+            end = end.max(info.display_index.saturating_add(1));
+            target = target.saturating_add(self.budget(info.display_index) as i64);
+        }
         let ending = end <= self.planned_end;
         self.planned_end = self.planned_end.max(end);
         let frames = i64::try_from(window.len()).unwrap_or(i64::MAX);
-        let target = window.iter().fold(0i64, |sum, info| {
-            sum.saturating_add(self.budget(info.display_index) as i64)
-        });
         let start = first.display_index;
         if first.is_screen && !self.screen_motion {
             self.debt_end = start.saturating_add(VBR_DEBT_FRAMES as u64);

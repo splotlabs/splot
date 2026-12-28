@@ -28,6 +28,7 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
         qindex_offset: offset,
         bit_depth: BitDepth::Eight,
         is_screen: false,
+        repeated_rows: false,
         group_end: u64::MAX,
     }
 }
@@ -1514,31 +1515,41 @@ fn screen_vbr_leaves_room_for_motion_after_a_dithered_page() {
 }
 
 #[test]
-fn screen_vbr_budgets_a_rotating_four_colour_pattern() {
+fn screen_vbr_preserves_repeated_rows_and_budgets_rotation() {
     let mut cfg = Config::new(96, 64);
     cfg.preset = Preset::new(8).unwrap();
     cfg.rate_control = RateControlMode::Vbr { bitrate_kbps: 30 };
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         cfg.bit_depth = depth;
         let shift = depth.bits() - 8;
-        let frames = (0..FRAMES).map(|i| {
-            let luma = (0..96 * 64)
-                .map(|at| {
-                    let (x, y) = (at % 96, at / 96);
-                    let u = (32 * x + i * y) / 128;
-                    let v = (32 * y + i * (96 - x)) / 128;
-                    (32 + 64 * ((u + 3 * v + u * v) % 4) as u16) << shift
-                })
-                .collect();
-            let chroma = vec![128 << shift; 48 * 32];
-            SourceFrame::new(&cfg, i, [luma, chroma.clone(), chroma]).unwrap()
-        });
-        let units = crate::test_support::encode_units(&cfg, frames);
-        assert_eq!(units.len(), FRAMES as usize);
-        let bits = stream_bits(&units);
+        let pattern = |rotate: bool| {
+            encode_config(&cfg, |cfg, i| {
+                let luma = (0..96 * 64)
+                    .map(|at| {
+                        let (x, y) = (at % 96, at / 96);
+                        let (u, v) = if rotate {
+                            ((32 * x + i * y) / 128, (32 * y + i * (96 - x)) / 128)
+                        } else {
+                            let scale = 128 + 2 * i;
+                            (32 * (x + 4 * i) / scale, 32 * (y + i) / scale)
+                        };
+                        (32 + 64 * ((u + 3 * v + u * v) % 4) as u16) << shift
+                    })
+                    .collect();
+                let chroma = vec![128 << shift; 48 * 32];
+                SourceFrame::new(cfg, i, [luma, chroma.clone(), chroma]).unwrap()
+            })
+        };
+        let moving = pattern(true);
+        assert_eq!(moving.units.len(), FRAMES as usize);
+        let bits = stream_bits(&moving.units);
         assert!(bits.abs_diff(30_000) <= 3_000, "{depth:?} {bits} bits");
-        let opening = stream_bits(&units[..9]);
+        let opening = stream_bits(&moving.units[..9]);
         assert!(opening < 15_000, "{depth:?} opening of {opening} bits");
+        let scaled = pattern(false);
+        assert_eq!(scaled.units.len(), FRAMES as usize);
+        assert!(stream_bits(&scaled.units) < 30_000);
+        assert!(scaled.stats.iter().all(|s| s.psnr_y > 50.0), "{depth:?}");
     }
 }
 

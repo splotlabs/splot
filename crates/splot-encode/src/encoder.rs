@@ -15,7 +15,7 @@ use std::sync::Arc;
 use crate::encoder_syntax::{FrameStart, SharedRecon, TileEnd};
 use crate::headers::encode_padding_obu_in_xlayer;
 use splot_core::headers::frame::FrameHeaderCore;
-use splot_core::types::ExtendedLayerId;
+use splot_core::types::{EmbeddedLayerId, ExtendedLayerId};
 use splot_recon::{BitDepth, PlaneId};
 
 use crate::cancel::CancelToken;
@@ -957,44 +957,32 @@ impl Encoder {
             steps_count += usize::from(!planner.starts_scene());
             let added = planner.plan(len)?;
             plan.extend(added.into_iter().filter_map(|step| match step {
-                GopStep::Code(frame)
-                    if frame.mlayer == splot_core::types::EmbeddedLayerId::BASE =>
-                {
-                    Some(frame)
-                }
+                GopStep::Code(frame) if frame.mlayer == EmbeddedLayerId::BASE => Some(frame),
                 _ => None,
             }));
             remaining -= len;
             planned += len;
         }
-        let ended = self.pending.len() < window && planned >= self.pending.len();
+        let drained = planned >= self.pending.len();
+        let ended = planner.window_ends_at_scene() || (drained && self.pending.len() < window);
         let layered = self.planner.mini_gop_size() > 1;
         let low_delay = self.planner.low_delay_hierarchy();
-        let low_delay_ended = (self.state == State::Flushed || self.pending.len() < window)
-            && planned >= self.pending.len();
-        let scene_end = planner.window_ends_at_scene();
-        let goes_on = if layered {
-            !ended && !scene_end
-        } else {
-            low_delay && !low_delay_ended && !scene_end
-        };
-        let group_end = if ended || scene_end {
+        let flushed = drained && self.state == State::Flushed;
+        let goes_on = !ended && (layered || (low_delay && !flushed));
+        let group_end = if ended {
             planner.next_display()
         } else {
-            self.config
-                .frame_count_hint
-                .unwrap_or(u64::MAX)
-                .min(planner.window_key())
+            let key = planner.window_key();
+            self.config.frame_count_hint.unwrap_or(key).min(key)
         };
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
-        let dpb_multi_ref = self.row.tpl_pyramid;
         let extra_q = u16::from(self.config.bit_depth.bits() - 8) * 24;
         let base = self.base_qindex_estimate();
         let base_q8 = base.saturating_sub(extra_q).min(255) as u8;
         let tpl_opts = tpl::TplOptions {
-            dpb_multi_ref,
+            dpb_multi_ref: self.row.tpl_pyramid,
             base_q8: Some(base_q8),
             layered,
             low_delay,
@@ -1040,6 +1028,12 @@ impl Encoder {
         self.block_importance
             .retain(|frame, _| (first..next).contains(frame));
         let max_size = (self.config.width, self.config.height);
+        let is_screen = self.lookahead.is_screen;
+        let mut sources = self.pending.iter().take(planned);
+        let repeated_rows = is_screen
+            && matches!(self.config.rate_control, RateControlMode::Vbr { .. })
+            && plan.first().is_some_and(GopFrame::is_intra)
+            && sources.all(|f| f.mostly_repeated_rows());
         let window: Vec<FramePlanInfo> = plan
             .iter()
             .zip(model)
@@ -1052,11 +1046,15 @@ impl Encoder {
                     self.block_importance
                         .insert(frame.display_index, model.block_importance);
                 }
-                let is_screen = self.lookahead.is_screen;
+                let (frame_type, boost) = if frame.is_intra() {
+                    (FrameType::Key, self.row.key_boost)
+                } else {
+                    (FrameType::Inter, 0)
+                };
+                let offset = if scaled { 0 } else { model.qindex_offset };
                 let source = self.pending.get((frame.display_index - next) as usize);
-                let source = source.map(Arc::as_ref);
                 let (complexity, min_complexity) = source
-                    .filter(|_| is_screen && frame.is_intra())
+                    .filter(|_| is_screen && frame_type == FrameType::Key)
                     .map_or((model.complexity, model.min_complexity), |source| {
                         crate::screen::key_complexity(self.lookahead.backend, source)
                     });
@@ -1069,22 +1067,14 @@ impl Encoder {
                 FramePlanInfo {
                     frame_index: frame.frame_index,
                     display_index: frame.display_index,
-                    frame_type: if frame.is_intra() {
-                        FrameType::Key
-                    } else {
-                        FrameType::Inter
-                    },
+                    frame_type,
                     layer: frame.layer,
                     complexity,
                     min_complexity,
-                    qindex_offset: if scaled { 0 } else { model.qindex_offset }
-                        - if frame.is_intra() {
-                            self.row.key_boost
-                        } else {
-                            0
-                        },
+                    qindex_offset: offset - boost,
                     bit_depth: self.config.bit_depth,
                     is_screen,
+                    repeated_rows,
                     group_end,
                 }
             })
@@ -1341,7 +1331,7 @@ impl Encoder {
     /// and the stats sink.
     fn record(&mut self, plan: &GopFrame, stats: &FrameStats) {
         self.frames_coded += 1;
-        if plan.mlayer == splot_core::types::EmbeddedLayerId::BASE {
+        if plan.mlayer == EmbeddedLayerId::BASE {
             self.rate_control.update(stats);
         } else {
             self.rate_control.update_show_existing(stats.bits);
@@ -1356,7 +1346,7 @@ impl Encoder {
     fn output_frame(&mut self, step: &GopStep, stats: FrameStats, unit: Vec<u8>) -> Result<()> {
         self.tu_stats.push(stats);
         if let GopStep::Code(plan) = step
-            && plan.mlayer == splot_core::types::EmbeddedLayerId::BASE
+            && plan.mlayer == EmbeddedLayerId::BASE
             && let Some(entry) = self.pending_outputs.get_mut(&plan.display_index)
         {
             entry.1 = plan.frame_type;
