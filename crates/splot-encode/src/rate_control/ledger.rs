@@ -187,6 +187,17 @@ impl Ledger {
         }
     }
 
+    pub(super) fn room(&self, i: u64) -> u64 {
+        let released = self.grant(i).unwrap_or_default();
+        let spare = self.available().saturating_sub(self.pool.floor);
+        u128::from(released).saturating_add(spare).min(CAP) as u64
+    }
+
+    pub(super) fn pace(&self) -> u64 {
+        let count = self.pool.frames.saturating_add(self.active.len()).max(1);
+        (self.target.saturating_sub(self.committed) / count as u128).min(CAP) as u64
+    }
+
     pub(super) fn commit(&mut self, index: Option<u64>, bits: u64) {
         let mut released = 0;
         if let Some(i) = index {

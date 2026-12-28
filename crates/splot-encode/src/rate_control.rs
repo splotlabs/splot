@@ -14,6 +14,8 @@
 //! and detailed frames. All decisions use integers.
 
 mod ledger;
+mod opening;
+use opening::Opening;
 use std::collections::VecDeque;
 
 use splot_recon::{BitDepth, max_quantizer_index, quantizer_value};
@@ -375,6 +377,8 @@ pub struct Vbr {
     planned: VecDeque<(FramePlanInfo, u64)>,
     budgets: Vec<u64>,
     ledger: Option<Box<ledger::Ledger>>,
+    opening: Opening,
+    log_window: bool,
     screen_ref_qp: u16,
     screen_key_weight: u128,
     screen_inter_weight: u128,
@@ -418,6 +422,8 @@ impl Vbr {
             planned: VecDeque::new(),
             budgets: Vec::new(),
             ledger: None,
+            opening: Opening::Legacy,
+            log_window: false,
             screen_ref_qp: u16::MAX,
             screen_key_weight: 0,
             screen_key_limit: 0,
@@ -445,6 +451,8 @@ impl Vbr {
         if weights.is_empty() {
             return Ok(self);
         }
+        self.opening = Opening::from_source(config, self.frame_bits)?;
+        self.log_window = std::env::var_os("SPLOT_OBSERVE").is_some();
         let mean = match std::env::var("SPLOT_RND_ALLOC").as_deref() {
             Ok("book") => 0,
             Ok("floor") => self.frame_bits,
@@ -481,7 +489,7 @@ impl Vbr {
     }
 
     fn single_pass_vbr(&self) -> bool {
-        self.horizon != 1 && self.budgets.is_empty()
+        self.horizon != 1 && (self.budgets.is_empty() || self.opening == Opening::Shared)
     }
 
     fn predict(&self, info: &FramePlanInfo, qindex: u16) -> u64 {
@@ -632,7 +640,7 @@ impl Vbr {
             || key.bit_depth != BitDepth::Ten
             || key.group_end <= end
             || key.group_end < VBR_DEBT_FRAMES as u64
-            || !self.budgets.is_empty()
+            || (!self.budgets.is_empty() && self.opening != Opening::Credit)
             || !(VBR_HORIZON_FRAMES..span).contains(&frames)
             || rest.iter().any(|f| f.frame_type != FrameType::Inter)
         {
@@ -707,13 +715,35 @@ impl Vbr {
         let short_h = (OPENING_FRAMES.max(frames) as u64).min(key_h);
         let changes =
             |f: &FramePlanInfo| f.frame_type == FrameType::Inter && f.complexity > f.min_complexity;
-        let opening = single_pass && is_first && window.iter().any(changes);
+        let changing = window.iter().any(changes);
+        let opening = single_pass && is_first && changing;
+        let price_key = changing && self.opening == Opening::Charge;
+        let guard = matches!(self.opening, Opening::Guard(_));
+        let initial = if self.screen_inter_count == 0 || is_first {
+            self.opening.lower_bound(changing)
+        } else {
+            1
+        };
+        let room = if guard && first.frame_type == FrameType::Key {
+            self.ledger
+                .as_ref()
+                .map_or(u64::MAX, |b| b.room(first.display_index))
+        } else {
+            u64::MAX
+        };
+        let reserve = if guard {
+            self.ledger.as_ref().map_or(self.frame_bits, |b| b.pace())
+        } else {
+            self.frame_bits
+        };
         let win_bits = |base: u16| -> Option<u64> {
             window.iter().try_fold(0u64, |sum, info| {
                 let q = with_offset(base, info.qindex_offset, info.bit_depth);
                 let bits = self.predict(info, q);
                 let charge = if info.frame_type == FrameType::Key {
-                    let span = if opening {
+                    let span = if price_key {
+                        frames as u64
+                    } else if opening {
                         short_h
                     } else if single_pass && !is_first {
                         info.group_end
@@ -734,11 +764,19 @@ impl Vbr {
             u64::try_from(bits).unwrap_or(u64::MAX)
         };
         if is_first {
-            self.base = first_fitting_qindex(1, max, |b| {
+            let chosen = first_fitting_qindex(initial, max, |b| {
                 win_bits(b).is_some_and(|bits| bits <= target as u64)
             });
+            let prediction = win_bits(chosen);
+            self.base = chosen;
             self.ending_limit = self.base;
-            self.screen_key_limit = key_limit(target as u64);
+            self.screen_key_limit = key_limit(target as u64).min(room);
+            if self.log_window {
+                eprintln!(
+                    "screen start={} changing={changing} initial={initial} target={target} projected={:?} base={} key_room={}",
+                    first.display_index, prediction, self.base, self.screen_key_limit
+                );
+            }
             return;
         }
         let proj = if ending {
@@ -764,7 +802,7 @@ impl Vbr {
             self.ending_limit = self.base;
             return;
         }
-        let proj_target = i128::from(proj) * i128::from(self.frame_bits);
+        let proj_target = i128::from(proj) * i128::from(reserve);
         let low_buffer = is_cbr && self.drift > self.drift_limits.1 * 3 / 4;
         let min_proj = proj_target / if low_buffer { 4 } else { 2 };
         let max_proj = proj_target + proj_target / if has_key { 4 } else { 2 };
@@ -785,7 +823,7 @@ impl Vbr {
         } else {
             0
         };
-        let base = first_fitting_qindex(1, max, |b| {
+        let base = first_fitting_qindex(initial, max, |b| {
             let Some(wb_key) = win_bits(b) else {
                 return false;
             };
@@ -796,7 +834,8 @@ impl Vbr {
             let future_bits = future.saturating_mul(avg_inter / d + key_reserve_w / d);
             u128::from(wb_key).saturating_add(future_bits) <= proj_budget
         });
-        self.screen_key_limit = key_limit(win_budget);
+        let projection = win_bits(base);
+        self.screen_key_limit = key_limit(win_budget).min(room);
         let (mut fall, mut rise) = SCREEN_QINDEX_STEPS;
         if all_flat {
             fall = 24;
@@ -815,6 +854,12 @@ impl Vbr {
         }
         let highest = self.base.saturating_add(rise).min(self.ending_limit);
         self.base = base.clamp(lowest, highest.max(lowest));
+        if self.log_window {
+            eprintln!(
+                "screen start={} changing={changing} initial={initial} target={target} projected={projection:?} wanted={base} base={} key_room={} mean={reserve}",
+                first.display_index, self.base, self.screen_key_limit
+            );
+        }
     }
 }
 
