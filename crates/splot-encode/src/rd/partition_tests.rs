@@ -8,7 +8,7 @@ use core::result::Result;
 use super::*;
 use crate::encoder_syntax::Samples;
 use crate::preset::{PRESETS, PresetParams};
-use crate::rd::partition::{Candidates, PartitionSearch, search_partition};
+use crate::rd::partition::{Candidates, PartitionSearch, ShapeHooks, search_partition};
 use crate::tile_writer::LeafChoice;
 use splot_recon::BitDepth;
 
@@ -89,6 +89,8 @@ impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
         out
     }
 }
+
+impl<F: Fn(Rect) -> RdCost> ShapeHooks for Synthetic<F> {}
 
 impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
     type Node = Rect;

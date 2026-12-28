@@ -14,9 +14,7 @@ use core::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::encoder_leaf::InterSearchState;
-use super::{
-    IntraTileSyntax, LeafBlock, MotionVector, PartitionNode, Result, Samples, SyntaxSnapshot,
-};
+use super::{IntraTileSyntax, LeafBlock, PartitionNode, Result, Samples, SyntaxSnapshot};
 use splot_decode::codec_shared::tile_payload::block_decoded_state::TileBlockDecodedState;
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSubset;
 
@@ -26,6 +24,9 @@ const CELL4: usize = 4;
 const COUNT_BITS: u32 = 40;
 
 static FACADES: AtomicU64 = AtomicU64::new(1);
+
+/// The state from which a leaf codes; see [`IntraTileSyntax::state_id`].
+pub(crate) type StateId = (u64, super::SdpPartitionState);
 
 /// The stamps of the cells of one superblock.
 pub(super) struct Stamps {
@@ -87,14 +88,13 @@ impl Stamps {
         rows.map(move |row| row * side + cols.start..row * side + cols.end)
     }
 
-    /// Gives the cells that luma 4x4 `rows` x `cols` reach a new stamp.
-    pub(super) fn change(&mut self, rows: &Range<usize>, cols: &Range<usize>) {
-        self.last += 1;
-        self.version = self.last;
+    /// Gives the cells that luma 4x4 `rows` x `cols` reach the stamp `version` of the state.
+    pub(super) fn change(&mut self, rows: &Range<usize>, cols: &Range<usize>, version: u64) {
+        self.version = version;
         for cells in self.reached(rows, cols) {
             for cell in cells {
                 self.log.push((cell, self.cells[cell]));
-                self.cells[cell] = self.last;
+                self.cells[cell] = version;
             }
         }
     }
@@ -205,11 +205,35 @@ impl IntraTileSyntax {
 
     /// Gives the cells of the planned leaves a new stamp.
     pub(super) fn stamp_planned(&mut self) -> Result<()> {
+        self.stamps.last += 1;
+        self.name_state(self.stamps.last)
+    }
+
+    /// Names the state after the planned leaves `version`, which another facade gave to it.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for a leaf outside the frame.
+    pub(crate) fn name_state(&mut self, version: u64) -> Result<()> {
         while let Some(node) = self.stamps.planned.pop() {
             let (rows, cols) = self.node_cells(node)?;
-            self.stamps.change(&rows, &cols);
+            self.stamps.change(&rows, &cols, version);
         }
         Ok(())
+    }
+
+    /// The name of the state from which the next leaf codes: the version that the leaves before it
+    /// left, which does not name the CDFs of partition symbols, and the SDP state.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for a leaf outside the frame.
+    pub(crate) fn state_id(&mut self) -> Result<StateId> {
+        self.stamp_planned()?;
+        Ok((self.stamps.version, self.sdp))
+    }
+
+    /// Whether this facade has a state of the superblock of `from`.
+    pub(crate) fn is_in(&self, from: &SearchState<'_>) -> bool {
+        self.stamps.base == from.stamps.base
     }
 
     /// Makes the search state of this facade that of `from`, a facade of the
@@ -251,8 +275,8 @@ impl IntraTileSyntax {
             self.intra_facts.clone_from(from.intra_facts);
             let start = |at4: usize| (at4 * 4).saturating_sub(16) & !7;
             let (x, y) = (start(cols.start), start(rows.start));
-            let right = (cols.start + self.sb_size4 * 2) * 4 + 16;
-            let bottom = (rows.start + self.sb_size4) * 4 + 16;
+            let right = (cols.start + self.sb_size4 * 2) * 4;
+            let bottom = rows.end * 4;
             let area = (x, y, right - x, bottom - y);
             self.samples
                 .copy_area(from.samples, area, &mut self.copied)?;
@@ -284,33 +308,60 @@ impl IntraTileSyntax {
         Ok(())
     }
 
+    /// The coded superblocks of the tile that an IntraBC leaf of this superblock can copy from,
+    /// each with its number in raster order and its luma samples.
+    pub(crate) fn copy_sources(&self) -> impl Iterator<Item = (usize, super::LumaRect)> + use<> {
+        let (side, (tops, lefts)) = (self.sb_size4, self.tile.clone());
+        let (row, col) = self.superblock_at();
+        let cols = lefts.len().div_ceil(side);
+        let further = self.copy_reach(row + 1);
+        let above = usize::from(self.copies_globally());
+        let ends = core::iter::once(col)
+            .chain(core::iter::repeat_n(col + 2, above))
+            .chain(further.into_iter().map(move |reach| col + reach + 1));
+        let rows = (0..=row).rev().zip(ends);
+        rows.flat_map(move |(row, end)| {
+            (0..end.min(cols)).map(move |col| {
+                let at = |start: usize, at: usize| (start + at * side) * 4;
+                let area = (
+                    at(lefts.start, col),
+                    at(tops.start, row),
+                    side * 4,
+                    side * 4,
+                );
+                (row * cols + col, area)
+            })
+        })
+    }
+
+    /// The row and the column of the superblock in the tile.
+    fn superblock_at(&self) -> (usize, usize) {
+        let (row, col) = self.stamps.origin;
+        let (tops, lefts) = &self.tile;
+        (
+            (row - tops.start) / self.sb_size4,
+            (col - lefts.start) / self.sb_size4,
+        )
+    }
+
+    /// The number of the superblock in raster order.
+    pub(crate) fn superblock_index(&self) -> usize {
+        let (row, col) = self.superblock_at();
+        row * self.tile.1.len().div_ceil(self.sb_size4) + col
+    }
+
+    /// The reconstruction of `area`, for [`Self::import_samples`].
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for an area outside the frame.
+    pub(crate) fn save_samples(&self, area: super::LumaRect) -> Result<super::Saved> {
+        self.samples.save(area, [true; 3], None)
+    }
+
     /// The luma 4x4 rows and columns of the superblock, also past the tile.
     fn superblock_cells(&self) -> (Range<usize>, Range<usize>) {
         let (row, col) = self.stamps.origin;
         (row..row + self.sb_size4, col..col + self.sb_size4)
-    }
-
-    /// Copies the samples from which an IntraBC `leaf` with the vector `bv`
-    /// predicts, with those that its filters and templates read around them.
-    ///
-    /// # Errors
-    /// Returns [`EncoderSyntaxError`] for a facade of another frame.
-    pub(crate) fn copy_reference(
-        &mut self,
-        from: &SearchState<'_>,
-        leaf: &LeafBlock,
-        bv: MotionVector,
-    ) -> Result<()> {
-        const AROUND: usize = 16;
-        let block = leaf.frontier.chroma_ref_geometry();
-        let span = |at4: usize, size: usize, mv: i32| {
-            let start = (at4 * 4).saturating_add_signed((mv >> 3) as isize);
-            (start.saturating_sub(AROUND), size + 2 * AROUND)
-        };
-        let (x, w) = span(block.col(), block.size().width_samples(), bv.col);
-        let (y, h) = span(block.row(), block.size().height_samples(), bv.row);
-        self.samples
-            .copy_area(from.samples, (x, y, w, h), &mut self.copied)
     }
 
     /// Fails where this facade still differs from `from` in the superblock.
