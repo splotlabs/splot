@@ -359,8 +359,15 @@ fn activity_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
                 )
             },
         );
+        let isa = encoder_isa();
+        #[cfg(target_arch = "x86_64")]
+        let isa = if filter.strip_token(backend, width).is_some() {
+            "avx512"
+        } else {
+            isa
+        };
         workload.entry(
-            "encoder-activity-sums",
+            Implementation::new("encoder-activity-sums", KernelSource::generic(isa)),
             || (),
             |()| scalar((width, height), inputs.map(Some), filter),
             |()| activity_sums(backend, frame, [Some(last), Some(older)], filter),
