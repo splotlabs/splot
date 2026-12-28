@@ -404,9 +404,9 @@ fn xpsnr_aq_does_not_change_lossless_frames() {
 #[test]
 fn xpsnr_aq_weights_each_block_once() {
     let mut config = config(200, 136, BitDepth::Eight, 9, 150);
-    config
-        .preset_overrides
-        .push(("xpsnr_aq".into(), "100".into()));
+    for (name, value) in [("delta_q_res", "1"), ("xpsnr_aq", "100")] {
+        config.preset_overrides.push((name.into(), value.into()));
+    }
     let mut planes = half_quiet_frame(&config, 0).samples();
     for (at, sample) in planes[0]
         .iter_mut()
