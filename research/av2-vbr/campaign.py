@@ -154,6 +154,34 @@ def commands(binary, params, source, data):
         if p == 2:
             cmd += ["--stats", "pass.log"]
         return [list(map(str, cmd))]
+    if engine == "nyav2":
+        if data.get("full_range"):
+            raise ValueError("unverified full-range signalling on nyav2")
+        base = [
+            str(binary),
+            "-i",
+            str(source),
+            "--threads",
+            str(threads),
+            "--keyint",
+            str(k),
+            "--pred-structure",
+            "ra",
+            "--scd",
+            "0",
+            "--rc",
+            "vbr",
+            "--tbr",
+            str(rate),
+            "--preset",
+        ]
+        final = base + [str(preset), "-o", out]
+        if p == 1:
+            return [final]
+        return [
+            base + [str(params.get("analysis_preset", preset)), "--stats", "pass.log"],
+            final + ["--stats-in", "pass.log"],
+        ]
     if engine == "avm":
         cmd = [
             binary,
@@ -170,6 +198,7 @@ def commands(binary, params, source, data):
             f"--bit-depth={data['depth']}",
             f"--input-bit-depth={data['depth']}",
             "--disable-warning-prompt",
+            "--verbose",
         ]
         if p == 1:
             return [cmd + ["-o", out, str(source)]]
@@ -177,19 +206,77 @@ def commands(binary, params, source, data):
     raise ValueError(f"unknown encoder {engine}")
 
 
+def read_pass_logs(root, engine, count):
+    channels = ("stderr", "stdout") if engine in ("avm", "nyav2") else ("stderr",)
+    return [
+        "\n".join((root / f"encode{i + 1}.{ext}").read_text(errors="replace") for ext in channels)
+        for i in range(count)
+    ]
+
+
+def verify_nyav2(stats, frames, summary):
+    cols = ("display", "decode", "bits")
+    seen = bytearray(frames)
+    count = bits = 0
+    with stats.open() as stream:
+        if stream.readline().strip() != "nyav2-pass-stats 1":
+            raise ValueError("unrecognized nyav2 statistics")
+        records = csv.DictReader(stream, delimiter="\t")
+        if not records.fieldnames or not set(cols).issubset(records.fieldnames):
+            raise ValueError("missing nyav2 columns")
+        for row in records:
+            display, decode, size = (int(row[k]) for k in cols)
+            if (
+                decode != count
+                or not 0 <= display < frames
+                or seen[display]
+                or size <= 0
+                or size % 8
+            ):
+                raise ValueError("inconsistent nyav2 pass records")
+            seen[display] = 1
+            count += 1
+            bits += size
+    if count != frames or not re.search(
+        rf"^{frames} pictures, {bits // 8} bytes ", summary, re.MULTILINE
+    ):
+        raise ValueError("nyav2 statistics disagree with encoder summary")
+
+
 def check_passes(engine, passes, logs, stats_bytes, audit=False):
     joint = "\n".join(logs).lower()
+    if engine == "nyav2" and (
+        len(logs) != passes
+        or not all(
+            re.search(r"^\d+ pictures, \d+ bytes .*stream digest [\da-f]+,", log, re.MULTILINE)
+            for log in logs
+        )
+    ):
+        raise ValueError("nyav2 process summary absent")
     if passes == 1:
-        if stats_bytes or "pass 2/2" in joint:
+        if (
+            len(logs) != 1
+            or stats_bytes
+            or "pass 2/2" in joint
+            or re.search(r"num of coding passes\s*:\s*2", joint)
+        ):
             raise ValueError("unexpected multi-pass evidence")
         return
     if "using 1-pass" in joint or "enforcing one-pass" in joint:
         raise ValueError("one-pass fallback")
-    if engine in ("avm", "svt") and not stats_bytes:
+    if engine in ("avm", "svt", "nyav2") and not stats_bytes:
         raise ValueError("no analysis statistics")
     if engine == "avm" and (
         len(logs) != 2
-        or not all(re.search(rf"pass\s+{n}/2", log, re.IGNORECASE) for n, log in enumerate(logs, 1))
+        or not all(
+            re.search(rf"pass\s+{n}/2", log, re.IGNORECASE)
+            or (
+                re.search(r"Num of coding passes\s*:\s*2\b", log)
+                and re.search(r"Stats file\s*:\s*pass\.log\b", log)
+                and bool(re.search(r"^\s*Summary:", log, re.MULTILINE)) == (n == 2)
+            )
+            for n, log in enumerate(logs, 1)
+        )
     ):
         raise ValueError("AVM pass evidence absent")
     needs_logs = engine == "svt" or (engine == "splot" and audit)
@@ -251,15 +338,28 @@ def encode(root, source, params, data):
     if stats.exists() or (root / "out.ivf").exists():
         raise ValueError("stale statistics or output")
     sha = digest(binary)
-    results, logs = [], []
+    results = []
+    pass_sha = None
     for i, cmd in enumerate(cmds):
         if i and (not stats.is_file() or stats.stat().st_size == 0):
             raise ValueError("first process produced no stats")
         name = f"encode{i + 1}"
         results.append(run(cmd, root, name, params.get("timeout", 1800), cpus))
-        logs.append((root / f"{name}.stderr").read_text(errors="replace"))
+        if not i and len(cmds) == 2 and stats.is_file():
+            pass_sha = digest(stats)
+        if i and digest(stats) != pass_sha:
+            raise ValueError("pass statistics changed during consumption")
+    logs = read_pass_logs(root, params["engine"], len(cmds))
     n = stats.stat().st_size if stats.is_file() else 0
     check_passes(params["engine"], params["passes"], logs, n, params.get("audit", False))
+    if params["engine"] == "nyav2":
+        if n:
+            verify_nyav2(stats, data["frames"], logs[0])
+        for log in logs:
+            if not re.search(
+                rf"^{data['frames']} pictures, .* {params['threads']} threads,", log, re.MULTILINE
+            ):
+                raise ValueError("unexpected nyav2 picture count or worker budget")
     return {
         "exe_sha256": sha,
         "processes": results,

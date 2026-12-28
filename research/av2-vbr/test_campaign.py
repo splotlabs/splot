@@ -4,7 +4,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from campaign import check_passes, commands, encode, tool, y4m
+from campaign import (
+    check_passes,
+    commands,
+    encode,
+    read_pass_logs,
+    tool,
+    verify_nyav2,
+    y4m,
+)
 
 
 class Protocol(unittest.TestCase):
@@ -64,7 +72,7 @@ class Protocol(unittest.TestCase):
             commands("missing", dict(self.job, passes=0), self.path, data)
 
     def test_commands(self):
-        for encoder in ("svt", "splot", "avm"):
+        for encoder in ("svt", "splot", "avm", "nyav2"):
             binary = encoder
             one, two = (
                 commands(
@@ -73,13 +81,50 @@ class Protocol(unittest.TestCase):
                 for n in (1, 2)
             )
             self.assertNotEqual(one, two)
-            self.assertEqual(len(two), 2 if encoder == "avm" else 1)
+            self.assertEqual(len(two), 2 if encoder in ("avm", "nyav2") else 1)
+            if encoder == "nyav2":
+                self.assertIn("--stats", two[0])
+                self.assertIn("--stats-in", two[1])
+                self.assertNotIn("--stats-in", one[0])
+                self.assertNotIn("--stats", one[0])
             if encoder == "svt":
                 self.assertIn("pass.log", two[0])
             if encoder == "avm":
                 self.assertIn("--pass=2", two[1])
             if encoder == "splot":
                 self.assertIn("--two-pass", two[0])
+
+    def test_external_pass_receipts(self):
+        desc = "Stats file   : pass.log\nNum of coding passes   : 2\n"
+        avm = [desc, desc + "Summary: 300"]
+        check_passes("avm", 2, avm, 91)
+        for invalid in [avm[::-1], avm[1:] * 2, [desc] * 2]:
+            with self.assertRaises(ValueError):
+                check_passes("avm", 2, invalid, 91)
+        summary = (
+            "2 pictures, 8 bytes in 1.0 s (2 fps), 1 threads, stream digest abcd, reproducible"
+        )
+        for i in [1, 2]:
+            (self.root / f"encode{i}.stdout").write_text(summary)
+            (self.root / f"encode{i}.stderr").write_text("")
+        logs = read_pass_logs(self.root, "nyav2", 2)
+        check_passes("nyav2", 2, logs, 90)
+        for invalid in [logs[:1], ["", summary]]:
+            with self.assertRaises(ValueError):
+                check_passes("nyav2", 2, invalid, 90)
+        stats = self.root / "pass.log"
+        header = "nyav2-pass-stats 1\ndisplay\tdecode\tbits\n"
+        stats.write_text(header + "1\t0\t48\n0\t1\t16\n")
+        verify_nyav2(stats, 2, logs[0])
+        for bad in [
+            "0\t0\t8\n",
+            "1\t0\t16\n1\t1\t48\n",
+            "0\t1\t16\n1\t0\t48\n",
+            "1\t0\t16\n0\t1\t16\n",
+        ]:
+            stats.write_text(header + bad)
+            with self.assertRaises(ValueError):
+                verify_nyav2(stats, 2, logs[0])
 
 
 if __name__ == "__main__":

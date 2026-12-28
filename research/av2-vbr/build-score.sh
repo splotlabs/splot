@@ -20,3 +20,10 @@ args=()
 if test "$(uname -m)" = x86_64; then args+=(-C target-cpu=x86-64-v3); fi
 rustc --edition=2024 -C opt-level=3 -C panic=abort "${args[@]}" \
     --extern "splot_encode=${paths[0]}" "${deps[@]}" "$tool/frame_score.rs" -o "$2"
+if [[ -n ${3:-} ]]; then
+    recon=()
+    while IFS= read -r -d '' lib; do recon+=("$lib"); done < <(find target/release -name 'libsplot_recon-*.rlib' -print0)
+    test "${#recon[@]}" = 1 || { echo "Expected a single release recon library" >&2; exit 1; }
+    rustc --edition=2024 -C opt-level=3 -C panic=abort "${args[@]}" \
+        --extern "splot_recon=${recon[0]}" "${deps[@]}" "$tool/steps.rs" -o "$3"
+fi
