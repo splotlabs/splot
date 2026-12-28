@@ -17,7 +17,6 @@
 //! wrote them. A snapshot enters the node's superblock
 //! row in every windowed grid first, so no trial moves a window.
 
-use core::cell::RefCell;
 use core::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -346,9 +345,7 @@ struct Cells {
     collocated: Vec<CollocatedLuma>,
 }
 
-/// The variable-size contents of a snapshot. A dropped set is empty and
-/// waits on its thread for the next snapshot, so a search allocates only
-/// for its deepest nesting.
+/// The variable-size contents of a snapshot.
 #[derive(Default)]
 struct Buffers {
     rows: Vec<SavedRow>,
@@ -358,25 +355,22 @@ struct Buffers {
     samples: Option<Saved>,
 }
 
-/// The unused buffers for the snapshots that a facade lends to other threads.
+/// The unused buffers of the snapshots of one facade. A snapshot gives its buffers back here on
+/// any thread.
 #[derive(Clone, Default)]
-pub(super) struct Lent(Arc<Mutex<Vec<Buffers>>>);
+pub(super) struct Spare(Arc<Mutex<Vec<Buffers>>>);
 
-impl Lent {
+impl Spare {
     fn lock(&self) -> MutexGuard<'_, Vec<Buffers>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-std::thread_local! {
-    static SPARE_BUFFERS: RefCell<Vec<Buffers>> = const { RefCell::new(Vec::new()) };
+    fn take(&self) -> Buffers {
+        self.lock().pop().unwrap_or_default()
+    }
 }
 
 impl Buffers {
-    fn take() -> Self {
-        SPARE_BUFFERS.with_borrow_mut(Vec::pop).unwrap_or_default()
-    }
-
     fn clear(&mut self) {
         self.rows.clear();
         self.cells.bytes.clear();
@@ -444,8 +438,8 @@ struct Region {
     /// The palettes before the node; [`Buffers::palettes`] follow them.
     palettes: usize,
     buffers: Buffers,
-    /// Where the buffers go when another thread drops this region.
-    home: Option<Lent>,
+    /// Where the buffers go when this region is dropped.
+    spare: Spare,
     inter: super::inter::InterSnapshot,
     /// The segment counters and active leaf segment.
     segment: super::segment::SegmentSnapshot,
@@ -455,12 +449,7 @@ impl Drop for Region {
     fn drop(&mut self) {
         let mut buffers = core::mem::take(&mut self.buffers);
         buffers.clear();
-        match &self.home {
-            Some(home) => home.lock().push(buffers),
-            None => {
-                let _ = SPARE_BUFFERS.try_with(|spare| spare.borrow_mut().push(buffers));
-            }
-        }
+        self.spare.lock().push(buffers);
     }
 }
 
@@ -494,7 +483,7 @@ impl IntraTileSyntax {
     /// Returns [`EncoderSyntaxError::Rule`] for a node outside the frame.
     pub fn snapshot(&mut self, node: PartitionNode) -> Result<SyntaxSnapshot> {
         let mark = self.journal.mark();
-        self.save(node, mark, Buffers::take(), None)
+        self.save(node, mark, self.spare.take(), None)
     }
 
     /// [`Self::snapshot`] of the state a trial reached from `start`, a live
@@ -507,36 +496,11 @@ impl IntraTileSyntax {
         start: &SyntaxSnapshot,
         node: PartitionNode,
     ) -> Result<SyntaxSnapshot> {
-        self.save_since(start, node, Buffers::take())
-    }
-
-    fn save_since(
-        &mut self,
-        start: &SyntaxSnapshot,
-        node: PartitionNode,
-        mut buffers: Buffers,
-    ) -> Result<SyntaxSnapshot> {
         self.check_live(start)?;
+        let mut buffers = self.spare.take();
         self.journal
             .rows_since(&mut self.cdfs, start.mark, &mut buffers.rows)?;
         self.save(node, start.mark, buffers, Some(start))
-    }
-
-    /// [`Self::snapshot_since`] for [`Self::adopt_end`] on another thread.
-    ///
-    /// # Errors
-    /// Returns [`EncoderSyntaxError`] when `start` is no longer live.
-    pub(crate) fn snapshot_to_lend(
-        &mut self,
-        start: &SyntaxSnapshot,
-        node: PartitionNode,
-    ) -> Result<SyntaxSnapshot> {
-        let buffers = self.lent.lock().pop().unwrap_or_default();
-        let mut end = self.save_since(start, node, buffers)?;
-        if let Some(region) = Arc::get_mut(&mut end.region) {
-            region.home = Some(self.lent.clone());
-        }
-        Ok(end)
     }
 
     /// [`Self::snapshot`] of a node that has coded only its partition symbols
@@ -628,7 +592,7 @@ impl IntraTileSyntax {
         }
     }
 
-    /// The state `end` after a shape, a [`Self::snapshot_to_lend`] of another facade that coded it
+    /// The state `end` after a shape, a [`Self::snapshot_since`] of another facade that coded it
     /// from the state of this one.
     pub(crate) fn adopt_end(&mut self, end: &SyntaxSnapshot) -> SyntaxSnapshot {
         SyntaxSnapshot {
@@ -706,7 +670,7 @@ impl IntraTileSyntax {
                 cols,
                 palettes,
                 buffers,
-                home: None,
+                spare: self.spare.clone(),
                 inter: self.inter_snapshot((x, y, w, h), since.map(|start| &start.region.inter)),
                 segment: self.segment_snapshot(),
             }),
@@ -943,6 +907,24 @@ mod tests {
             let mut restored = vec![0; len];
             saved.store(&mut restored);
             assert_eq!(restored, row);
+        }
+    }
+
+    /// A search task can move to another thread and drop its snapshots there.
+    #[test]
+    fn snapshots_that_other_threads_drop_give_their_buffers_back() {
+        let bits = splot_core::headers::sequence::BitDepthIdc::Eight;
+        let (seq, core) = crate::rd::tests::headers(64, 64, bits, 90);
+        let refs = crate::test_support::refs_for(&seq);
+        let mut syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
+        let root = syntax.superblock_root(0, 0);
+        for _ in 0..3 {
+            let start = syntax.snapshot(root).unwrap();
+            let end = syntax.snapshot_since(&start, root).unwrap();
+            std::thread::spawn(move || drop((start, end)))
+                .join()
+                .unwrap();
+            assert_eq!(syntax.spare.lock().len(), 2);
         }
     }
 }

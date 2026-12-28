@@ -998,7 +998,7 @@ pub struct IntraTileSyntax {
     inter: Option<inter::InterLeafState>,
     journal: CdfJournal,
     stamps: search_state::Stamps,
-    lent: rollback::Lent,
+    spare: rollback::Spare,
     /// The memory for samples that a state copy moves.
     copied: Option<samples::Saved>,
     sdp: SdpPartitionState,
@@ -1148,7 +1148,7 @@ impl IntraTileSyntax {
             inter,
             journal,
             stamps: search_state::Stamps::new(sb_size4),
-            lent: rollback::Lent::default(),
+            spare: rollback::Spare::default(),
             copied: None,
             sdp: SdpPartitionState::default(),
             tile: (rows, cols),
