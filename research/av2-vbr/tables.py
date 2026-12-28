@@ -71,6 +71,8 @@ CURVES = [
     "hi",
     "coverage",
     "crossing",
+    "cubic_crossing",
+    "cubic_turnback",
     "sign_conflict",
     "densify",
     "invalid",

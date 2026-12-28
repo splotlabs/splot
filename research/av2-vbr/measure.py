@@ -148,9 +148,22 @@ def check_pairs(left, right, fields=("input_sha256", "frames", "fps", "keyint", 
     a, b = index(left), index(right)
     if a.keys() != b.keys() or not a:
         raise ValueError(f"unpaired rates {sorted(a.keys() ^ b.keys())}")
+    first = a[min(a)]
+    optional = {"scorer_sha256", "width", "height", "depth", "title_id"}
+    identity = set(fields) | {
+        k for k in optional if any(k in r for r in itertools.chain(a.values(), b.values()))
+    }
     for rate in a:
-        for field in fields:
-            if field not in a[rate] or a[rate][field] != b[rate].get(field):
+        for field in sorted(identity):
+            if (
+                field not in first
+                or first[field] is None
+                or first[field] == ""
+                or field not in a[rate]
+                or field not in b[rate]
+                or first[field] != a[rate][field]
+                or first[field] != b[rate][field]
+            ):
                 raise ValueError(f"{field} mismatch at {rate}")
     return tuple([points[k] for k in sorted(points)] for points in (a, b))
 
@@ -180,7 +193,8 @@ def bd(left, right, metric="xpsnr_y", min_coverage=0.5):
     if coverage < min_coverage:
         raise ValueError(f"insufficient common quality range {coverage:.3f}")
     pa, pb = (PchipInterpolator(x, y, extrapolate=False) for x, y in (a, b))
-    ca, cb = (np.polynomial.Polynomial.fit(x, y, 3).integ() for x, y in (a, b))
+    fa, fb = (np.polynomial.Polynomial.fit(x, y, 3) for x, y in (a, b))
+    ca, cb = fa.integ(), fb.integ()
 
     def pct(d):
         return 100 * math.expm1(d / (hi - lo))
@@ -196,6 +210,16 @@ def bd(left, right, metric="xpsnr_y", min_coverage=0.5):
         tests.extend(float(x.real) for x in f.roots() if x.imag == 0 and l < x.real < h)
     gap = pb(tests) - pa(tests)
     cross = bool(np.min(gap) < -1e-10 and np.max(gap) > 1e-10)
+
+    def extrema(poly):
+        x = [lo, hi]
+        x.extend(float(t.real) for t in poly.deriv().roots() if t.imag == 0 and lo < t.real < hi)
+        values = poly(np.array(x))
+        return min(values), max(values)
+
+    mind, maxd = extrema(fb.convert(domain=[lo, hi]) - fa.convert(domain=[lo, hi]))
+    cubic_crossing = bool(mind < -1e-10 and maxd > 1e-10)
+    turnback = any(extrema(poly.deriv())[0] < -1e-10 for poly in (fa, fb))
     return {
         "pchip": p,
         "cubic": c,
@@ -203,8 +227,10 @@ def bd(left, right, metric="xpsnr_y", min_coverage=0.5):
         "hi": float(hi),
         "coverage": float(coverage),
         "crossing": cross,
+        "cubic_crossing": cubic_crossing,
+        "cubic_turnback": turnback,
         "sign_conflict": bool(p * c < -1e-10),
-        "densify": cross or abs(p) < 1 or abs(p - c) > 0.5,
+        "densify": cross or cubic_crossing or turnback or abs(p) < 1 or abs(p - c) > 0.5,
     }
 
 

@@ -50,7 +50,22 @@ def extra_points(rates):
     ]
 
 
-def rd_pair(a, b, metrics=METRICS, match_work=False):
+def missing_points(rates, dense, original=None):
+    seen = sorted(rates)
+    if original is None:
+        if len(seen) not in (4, 7):
+            raise ValueError("partial ladder needs its registered four targets")
+        original = seen if len(seen) == 4 else seen[::2]
+    original = sorted(original)
+    if len(set(original)) != 4 or len(original) != 4 or original[0] <= 0:
+        raise ValueError("invalid registered ladder")
+    mids = set(extra_points(original))
+    if not set(original).issubset(seen) or not set(seen).issubset(set(original) | mids):
+        raise ValueError("incomplete ladder or unregistered midpoint")
+    return sorted(mids.difference(seen)) if dense or seen != original else []
+
+
+def rd_pair(a, b, metrics=METRICS, match_work=False, original=None):
     a, b = check_pairs(a, b)
     if any(p.get("saturated") for p in a + b):
         raise ValueError("saturated quality")
@@ -71,9 +86,7 @@ def rd_pair(a, b, metrics=METRICS, match_work=False):
         "anchor": errors(a),
         "test": errors(b),
         "unmatched_cost": costs,
-        "midpoints": extra_points([int(p["target_kbps"]) for p in a])
-        if dense and len(a) == 4
-        else [],
+        "midpoints": missing_points([int(p["target_kbps"]) for p in a], dense, original),
     }
 
 
@@ -102,12 +115,15 @@ def estimate(classes, seed=1):
     }
 
 
-def pooled(rows, metric, expected_classes):
+def pooled(rows, metric, expected_classes, *, roster):
     """Rows are one original title each under a single locked configuration pair."""
     records = list(rows)
     if not records or len({r["title_id"] for r in records}) != len(records):
         raise ValueError("empty sample or repeated original title")
     blockers = []
+    actual = {r["title_id"]: r["class"] for r in records}
+    if actual != roster:
+        blockers.append(["all", "original title roster or class mismatch"])
     pchip, cubic = collections.defaultdict(list), collections.defaultdict(list)
     bad = []
     for row in records:
@@ -122,6 +138,8 @@ def pooled(rows, metric, expected_classes):
             blockers.append([title, "needs intermediate rates"])
         if series["sign_conflict"]:
             blockers.append([title, "interpolation reverses sign"])
+        if series.get("cubic_turnback"):
+            blockers.append([title, "nonmonotone cubic on the common interval"])
         pchip[row["class"]].append(series["pchip"])
         cubic[row["class"]].append(series["cubic"])
     if len(bad) > 0.2 * len(records):

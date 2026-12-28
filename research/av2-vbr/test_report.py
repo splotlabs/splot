@@ -27,7 +27,15 @@ class Evidence(unittest.TestCase):
     def test_lost_and_inconclusive_results_remain_visible(self):
         def judge(rows):
             return quality_gate(
-                {k: pooled(rows, k, ["a", "b"]) for k in self.row("a0", 0)["metrics"]}
+                {
+                    k: pooled(
+                        rows,
+                        k,
+                        ["a", "b"],
+                        roster={"a1": "a", "b1": "b", **({"a2": "a"} if len(rows) > 2 else {})},
+                    )
+                    for k in self.row("a0", 0)["metrics"]
+                }
             )
 
         a, b = self.row("a1", -2), self.row("b1", -3)
