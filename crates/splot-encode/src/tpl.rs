@@ -682,6 +682,31 @@ fn ssim_scores<T: ReconSample>(
     luma: &[T],
     size: PlaneSize,
     depth_shift: u8,
+    grid: (usize, usize, usize),
+) -> Vec<Option<i64>> {
+    #[cfg(target_arch = "x86_64")]
+    if size.width() >= 64
+        && grid.2 >= 64
+        && let Some(wide) = backend.avx512_token()
+    {
+        use fearless_simd::Simd as _;
+        return wide.vectorize(
+            #[inline(always)]
+            || ssim_scores_simd(wide, luma, size, depth_shift, grid),
+        );
+    }
+    crate::kernels::encode_simd!(Some(backend), simd =>
+        ssim_scores_simd(simd, luma, size, depth_shift, grid)
+    )
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn ssim_scores_simd<S: fearless_simd::Simd, T: ReconSample>(
+    simd: S,
+    luma: &[T],
+    size: PlaneSize,
+    depth_shift: u8,
     (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
 ) -> Vec<Option<i64>> {
     let width = size.width();
@@ -690,51 +715,110 @@ fn ssim_scores<T: ReconSample>(
     let per_sb = (sb_luma / SSIM_BLOCK).max(1);
     let mut sb_vals = Vec::with_capacity(per_sb * per_sb);
     let mut scores = Vec::with_capacity(sb_rows * sb_cols);
-    crate::kernels::encode_simd!(Some(backend), simd => {
-        for index in 0..sb_rows * sb_cols {
-            let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
-            sb_vals.clear();
-            for r in row..(row + per_sb).min(rows) {
-                let end_c = (col + per_sb).min(cols);
-                let mut c = col;
-                while c + 1 < end_c {
+    for index in 0..sb_rows * sb_cols {
+        let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
+        sb_vals.clear();
+        for r in row..(row + per_sb).min(rows) {
+            let end_c = (col + per_sb).min(cols);
+            let mut c = col;
+            #[cfg(target_arch = "x86_64")]
+            if simd.level().as_avx2().is_some() {
+                while c + 8 <= end_c {
                     let at = (r * width + c) * SSIM_BLOCK;
-                    let block = luma.get(at..).unwrap_or_default();
-                    for (sum, squares) in moments8x8_pair(simd, block, width) {
-                        let variance = (64 * squares - sum * sum) >> shift;
-                        sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
-                    }
-                    c += 2;
+                    let values = variances8x8(simd, &luma[at..], width, u32::from(shift));
+                    sb_vals.extend_from_slice(&values);
+                    c += 8;
                 }
-                if c < end_c {
-                    let at = (r * width + c) * SSIM_BLOCK;
-                    let block = luma.get(at..).unwrap_or_default();
-                    let (sum, squares) = moments8x8(simd, block, width);
+            }
+            while c + 1 < end_c {
+                let at = (r * width + c) * SSIM_BLOCK;
+                let block = luma.get(at..).unwrap_or_default();
+                for (sum, squares) in moments8x8_pair(simd, block, width) {
                     let variance = (64 * squares - sum * sum) >> shift;
                     sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
                 }
+                c += 2;
             }
-            let len = sb_vals.len();
-            scores.push((len != 0).then(|| {
-                let log = |v: u16| i64::from(log2_q8(u32::from(v) + 936));
-                let (i2, i3, i4) = (len / 4, len * 3 / 8, len / 2);
-                let (lo, &mut v4, _) = sb_vals.select_nth_unstable(i4);
-                let (lo, v3) = if i3 < lo.len() {
-                    let (prefix, &mut v, _) = lo.select_nth_unstable(i3);
-                    (prefix, v)
-                } else {
-                    (lo, v4)
-                };
-                let v2 = if i2 < lo.len() {
-                    *lo.select_nth_unstable(i2).1
-                } else {
-                    v3
-                };
-                (log(v2) + 2 * log(v3) + log(v4)) / 4
-            }));
+            if c < end_c {
+                let at = (r * width + c) * SSIM_BLOCK;
+                let block = luma.get(at..).unwrap_or_default();
+                let (sum, squares) = moments8x8(simd, block, width);
+                let variance = (64 * squares - sum * sum) >> shift;
+                sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
+            }
         }
-    });
+        scores.push(ssim_score(&mut sb_vals));
+    }
+
     scores
+}
+
+/// Eight neighboring blocks. Column sums fit i16 at 8 × 1023 and
+/// both variance terms fit u32 at (64 × 1023)².
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn variances8x8<S: fearless_simd::Simd, T: ReconSample>(
+    simd: S,
+    block: &[T],
+    stride: usize,
+    shift: u32,
+) -> [u16; 8] {
+    use fearless_simd::{i16x32, i32x16, prelude::*, u32x8};
+    let mut low = i16x32::splat(simd, 0);
+    let mut high = low;
+    let mut low_sq = i32x16::splat(simd, 0);
+    let mut high_sq = low_sq;
+    for y in 0..8 {
+        let samples = block[y * stride..][..64].as_chunks::<16>().0;
+        let lanes = {
+            #[inline(always)]
+            |i: usize| T::lanes(simd, &samples[i]).cast_signed()
+        };
+        let left = simd.combine_i16x16(lanes(0), lanes(1));
+        let right = simd.combine_i16x16(lanes(2), lanes(3));
+        low += left;
+        high += right;
+        low_sq += left.pairwise_dot_product(left);
+        high_sq += right.pairwise_dot_product(right);
+    }
+    let reduce = {
+        #[inline(always)]
+        |a: i32x16<S>, b: i32x16<S>| {
+            let (even, odd) = a.deinterleave(b);
+            let (lo, hi) = (even + odd).split();
+            let (even, odd) = lo.deinterleave(hi);
+            (even + odd).cast_unsigned()
+        }
+    };
+    let sum = reduce(low.pairwise_widening_add(), high.pairwise_widening_add());
+    let squares = reduce(low_sq, high_sq);
+    let variance = ((squares << 6) - sum * sum) >> shift;
+    let (a, b) = variance
+        .min(u32x8::splat(simd, MAX_SSIM_TWICE_VAR_Q4 as u32))
+        .split();
+    simd.saturating_narrow_u32x4(a, b).to_array()
+}
+
+#[inline(never)]
+fn ssim_score(sb_vals: &mut [u16]) -> Option<i64> {
+    let len = sb_vals.len();
+    (len != 0).then(|| {
+        let log = |v: u16| i64::from(log2_q8(u32::from(v) + 936));
+        let (i2, i3, i4) = (len / 4, len * 3 / 8, len / 2);
+        let (lo, &mut v4, _) = sb_vals.select_nth_unstable(i4);
+        let (lo, v3) = if i3 < lo.len() {
+            let (prefix, &mut v, _) = lo.select_nth_unstable(i3);
+            (prefix, v)
+        } else {
+            (lo, v4)
+        };
+        let v2 = if i2 < lo.len() {
+            *lo.select_nth_unstable(i2).1
+        } else {
+            v3
+        };
+        (log(v2) + 2 * log(v3) + log(v4)) / 4
+    })
 }
 
 /// Adds `amount` to the blocks of `target` under block `(col, row)` moved by
@@ -789,6 +873,39 @@ mod tests {
     /// A textured superblock takes a larger lambda than a flat one, the moves
     /// sum to about zero, and 10-bit samples four times the 8-bit ones move
     /// it alike.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn ssim_variances_keep_the_eight_blocks_separate() {
+        use fearless_simd::Simd as _;
+        fn check<S: fearless_simd::Simd>(s: S, bytes: &[u8], words: &[u16], expected: [u16; 8]) {
+            assert_eq!(variances8x8(s, bytes, 67, 7), expected);
+            assert_eq!(variances8x8(s, words, 67, 11), expected);
+        }
+
+        let deltas = [0u16, 1, 2, 7, 9, 20, 27, 128];
+        let words: Vec<u16> = (0..67 * 8)
+            .map(|i| {
+                let x = i % 67;
+                if x < 64 && x % 2 == 0 {
+                    1023 - 4 * deltas[x / 8]
+                } else {
+                    1023
+                }
+            })
+            .collect();
+        let bytes: Vec<u8> = words.iter().map(|&v| (v >> 2) as u8).collect();
+        let expected = deltas.map(|d| (8 * u32::from(d).pow(2)).min(6144) as u16);
+        let b = backend();
+        if let Some(t) = b.avx512_token() {
+            t.vectorize(
+                #[inline(always)]
+                || check(t, &bytes, &words, expected),
+            );
+        } else {
+            crate::kernels::encode_simd!(Some(b), t => check(t, &bytes, &words, expected));
+        }
+    }
+
     #[test]
     fn ssim_lambda_follows_the_block_variance() {
         let (width, height) = (64, 32);
