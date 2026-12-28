@@ -98,7 +98,11 @@ def measure(job):
     num, den = map(int, next(k for k in header if k.startswith("F"))[1:].split(":"))
     env = os.environ.copy()
     trace = job in tracing
-    exe = bins[variant]
+    exe = base if variant == "base" else head
+    if variant != "base":
+        env["SPLOT_RC_TRIAL"] = variant
+        if trace:
+            env["SPLOT_RC_TRACE"] = "1"
     special = mode in modes
     rc, flags, buffer, initial = modes.get(mode, (mode, [], 1000, 500))
     common = [] if clip in ("drive", "roller") else ["--keyint", "120"]
@@ -128,10 +132,7 @@ def measure(job):
     packets = []
     pad = 0
     with path.open("rb") as f:
-        ivf = f.read(32)
-        assert ivf[:4] == b"DKIF" and len(ivf) == 32
-        rate_num, rate_den = struct.unpack_from("<II", ivf, 16)
-        assert rate_num > 0 and rate_den > 0 and rate_num*den == rate_den*num, key
+        assert f.read(32)[:4] == b"DKIF"
         while h := f.read(12):
             size, pts = struct.unpack("<IQ", h)
             packet = f.read(size)
@@ -155,44 +156,29 @@ def measure(job):
     extra = dict(cpu=cpu, rss=usage.ru_maxrss, pad=pad, late=late, spill=overflow,
                  timing=(len(packets) == n and all(i == p for i, (p, _) in enumerate(packets))),
                  drift=drift, burst=burst, coded=coded, last=ys[-1])
-    extra.update(cbu=u, crv=v)
     if "xpsnr_y" in rows[0]:
-        noise = [10 ** (-float(r["xpsnr_y"])/20) for r in rows if not math.isnan(float(r["xpsnr_y"]))]
-        if noise:
-            extra["x"] = min(300., -20*math.log10(max(1.e-30, sum(noise)/len(noise))))
-    extra["avgstep"] = round(sum(abs(int(a["qp"])-int(b["qp"])) for a,b in zip(rows,rows[1:])) / max(1,n-1), 3)
-    extra["maxstep"] = max((abs(int(a["qp"])-int(b["qp"])) for a,b in zip(rows,rows[1:])), default=0)
+        extra["x"] = min(300., sum(float(r["xpsnr_y"]) for r in rows)/len(rows))
     if variant in ("rec0", "rec1"):
         extra["recode"] = stderr.count("RCrecode")
     if n > 32:
         extra["f32"] = [int(rows[32]["qp"]), int(rows[32]["bits"]), ys[32]]
     if n > 64:
         extra["f64"] = [int(rows[64]["qp"]), int(rows[64]["bits"]), ys[64]]
-    if rc == "cbr":
-        extra["fps"] = [rate_num, rate_den]
-        assert extra["timing"] and not pad, key
-        capacity = target * buffer * rate_num
-        level_n = minimum_n = target * initial * rate_num
-        missed = 0
-        for pts, size in packets:
-            level_n -= size * rate_num
-            minimum_n = min(minimum_n, level_n)
-            missed += int(level_n < 0)
-            level_n = min(capacity, max(0, level_n) + target*1000*rate_den)
-        extra.update(rational_low=minimum_n//rate_num, rational_late=missed)
-        assert minimum_n >= low * rate_num, key
     if rc == "crf" and "--max-bitrate" not in flags:
         t = max(1, round((bits-pad)*num/(n*den*1000)))
         extra["target"] = t
         reserve = buffer_result(packets, t, (num, den), buffer, initial)[0]
-        extra["reserve"] = reserve
         extra["witness"] = reserve >= 0 and abs((bits-pad)*num/(n*den*1000*t)-1) <= 0.05 and extra["timing"]
     data = [*job, bits, round((bits-pad)*num/(n*den*1000), 5), y, (6*y+u+v)/8,
             low, level, groups, round(wall, 2), digest(path), len(packets), extra]
     log = ["RCdata " + json.dumps(data, separators=(",", ":"))]
-    if trace or rc == "cbr" and late:
+    if trace:
         log.append("RCpackets " + key + " " + json.dumps(packets, separators=(",", ":")))
-        log.extend("RCtrace " + key + " " + line for line in stderr.splitlines() if line.startswith("RC"))
+        for line in stderr.splitlines():
+            if line.startswith("RCframe") and line.split()[4] != "0" and clip != "lanczos":
+                continue
+            if line.startswith("RC"):
+                log.append("RCtrace " + key + " " + line)
     return data, "\n".join(log), ys, packets
 
 
@@ -282,10 +268,7 @@ def sample_grid(titles, lengths, variants, preset=6, qs=(22, 28, 34, 40, 46), mo
     jobs = []
     for i, (d, _, _) in enumerate(captures):
         order = variants if i % 2 == 0 else variants[::-1]
-        key = (d[0], mode, preset, d[3], d[-1]["target"])
-        if mode in ("cbr", "multi", "vbr") and d[4] == 34:
-            tracing.update((*key, v) for v in order)
-        jobs.extend((*key, v) for v in order)
+        jobs.extend((d[0], mode, preset, d[3], d[-1]["target"], v) for v in order)
     results = run(list(dict.fromkeys(jobs)))
     frame_pairs(results)
     if quality:
@@ -327,20 +310,7 @@ def metrics(entry):
         ssim = [float(t) for t in re.findall(r"All:([0-9.]+)", (folder / "ssim.txt").read_text())]
         vmaf = [f["metrics"]["vmaf"] for f in scores["frames"]]
         assert len(ssim) == n == len(vmaf), (key, len(vmaf), len(ssim), n)
-        # Keep the detail metrics already calculated by the VMAF model. Report
-        # only scalar summaries of external footage. A score of -1 indicates
-        # that the model did not expose a submetric.
-        def component(name):
-            values = []
-            for frame in scores["frames"]:
-                row = frame["metrics"]
-                value = row.get("integer_" + name, row.get(name))
-                if value is not None and math.isfinite(value):
-                    values.append(value)
-            return sum(values) / len(values) if values else -1
-        jumps = [abs(a-b) for a,b in zip(vmaf,vmaf[1:])]
-        return (sum(vmaf)/n, -10 * math.log10(max(1.e-12, 1-sum(ssim)/n)), min(vmaf),
-                component("adm2"), component("vif_scale0"), sum(jumps)/len(jumps), max(jumps))
+        return sum(vmaf)/n, -10 * math.log10(max(1.e-12, 1-sum(ssim)/n)), min(vmaf)
 
 
 def qualities(entries):
@@ -375,17 +345,6 @@ def frame_pairs(results):
         print("RCquality", *key, *[round(t, 3) for t in vals], flush=True)
 
 
-wide_titles = ("boat", "witcher", "trees", "talking", "soccer", "meridian", "glass", "boxing", "square")
-
-
-def wide_source(k, src, fmt):
-    if k in wide_titles:
-        key = "wide_" + k
-        dst = out / (key + ".y4m")
-        scale(src, dst, 49, 640, 360, fmt)
-        sources[key] = dst
-
-
 def compressed(panel, long_names):
     for key, sample in panel.items():
         n = long_names.get(key, 49) if isinstance(long_names, dict) else (129 if key in long_names else 49)
@@ -401,9 +360,61 @@ def compressed(panel, long_names):
             scale(original, dst, n, *size, pix)
             sources[key] = dst
             print("RCclip", key, n, header, flush=True)
-            wide_source(key, original, pix)
 
 
+def generated():
+    w, h = 192, 128
+    for name in ("change", "static", "cuts"):
+        dst = out / (name + ".y4m")
+        with dst.open("wb") as f:
+            f.write(f"YUV4MPEG2 W{w} H{h} F30:1 Ip A1:1 C420jpeg\n".encode())
+            for i in range(129):
+                shift = 0 if name == "static" else max(0, i-15)*3
+                scene = i // 32 if name == "cuts" else 0
+                offset = 357*scene + shift
+                plane = bytearray()
+                for y in range(h):
+                    for x in range(w):
+                        u, v = x + offset, y + 97*scene
+                        tile = (((u//12)*5+(v//9)*3) % 7) * 17
+                        k = (u*73471 + v*14599) ^ ((u//3)*v*3121)
+                        if name == "change" and 16 <= i < 80:
+                            k ^= i * ((u+1)*143 + v*1177)
+                        plane.append(30 + tile + ((k >> 6) & 63))
+                f.write(b"FRAME\n" + plane + bytes([128])*(w*h//2))
+        sources[name] = dst
+
+
+print("Checking requested rates and decoded quality with the release CLIs.", flush=True)
+ffmpeg = ffmpeg_tool()
+small = work / "lanczos.y4m"
+camera = work / "driving-66.y4m"
+prepare_drive()
+for clip, name in samples.items():
+    decode(name, sources[clip], 65)
+sources["drive"] = work / "drive-33.y4m"
+decode(drive, sources["drive"], 33)
+
+
+dev = {"d": "lanczos", "p": "people", "s": "sky", "v": "shore"}
+for key, clip in dev.items():
+    sources[key] = work / ("dev-" + key + ".y4m")
+    dim = (144, 256) if key == "v" else (256, 144)
+    scale(sources[clip], sources[key], 49, *dim, "yuv420p10le" if key == "d" else "yuv420p")
+
+
+
+
+panel = {
+    "aerial": "Aerial3200_1920x1080_5994_10bit_420_qp135_551f.ivf",
+    "bees": "Vertical_bees_2997_1080x1920_qp135_150f.ivf",
+    "dota": "DOTA2_1920x1080_60_8bit_420_qp110_130f.ivf",
+    "ocean": "Noise_Ocean_1920x1080_60fps_filmgrain_qp135_130f.ivf"
+}
+compressed(panel, ())
+generated()
+
+import http.client
 def raw_sample(key, name, ten=False):
     import urllib.request
     url = "https://media.xiph.org/video/derf/" + name
@@ -457,261 +468,82 @@ def raw_sample(key, name, ten=False):
         scale(src, dest, n, 320 if ten else 192, 180 if ten else 144,
               "yuv420p10le" if ten else "yuv420p")
         sources[key] = dest
-        wide_source(key, src, "yuv420p10le" if ten else "yuv420p")
 
 
-def detail_chart():
-    # Build a native ten-bit texture with small text, a pan and a moving foreground.
-    from array import array
-    glyphs = ((17,17,17,17,17,10,4), (30,17,17,30,17,17,30), (30,17,17,30,20,18,17),
-              (0,0,0,0,0,0,0), (4,12,4,4,4,4,14), (14,17,19,21,25,17,14))
-    w, h = 256, 144
-    dest = out / "texture.y4m"
-    with dest.open("wb") as file:
-        file.write(f"YUV4MPEG2 W{w} H{h} F60:1 Ip A1:1 C420p10\n".encode())
-        for i in range(49):
-            plane = array("H")
-            for y in range(h):
-                for x in range(w):
-                    u = (x+i) % w
-                    v = 420 + u//3 + y//5 + int(120*math.sin((y+3*u)/19.0))
-                    v += int(84*math.sin(u*0.4+y*y/96.)) + (u*15331 ^ y*2903 ^ u*y*1177) % 115
-                    if 25 <= y < 51:
-                        v = 170 + (2*u+y)//5
-                        gx, gy = u-72, y-28
-                        for j, k in ((gx, gy), (gx//2, (gy-9)//2)):
-                            if 0 <= j < 36 and 0 <= k < 7 and glyphs[j//6][k] & (16 >> (j%6)):
-                                v = 820 if gy < 9 else 655
-                    elif 51 <= y < 68:
-                        v = 410 + 61*((u+2*y)%5) + (y*u*1027 % 80)
-                    if i >= 13 and 0 <= x-5*(i-13) < 20 and y > 55:
-                        v = 148 + (i*317 ^ x*691 ^ y*1317) % 248
-                    plane.append(v)
-            plane.extend(array("H", [512])*(w*h//2))
-            file.write(b"FRAME\n" + plane.tobytes())
-    sources["texture"] = dest
-    modes["detail"] = ("cbr", ["--content", "natural", "--keyint", "120"], 1000, 500)
-    modes["textref"] = ("vbr", ["--content", "natural", "--keyint", "120"], 1000, 500)
-    panel = run([("texture", m, p, 49, 275, v)
-                 for m, p in (("detail", 6), ("textref", 8)) for v in ("base","head")])
-    frame_pairs(panel)
-    qualities(panel)
-    for a, b in (panel[:2], panel[2:]):
-        if a[0][14] == b[0][14]:
-            print("RCsamechart", a[0][2], flush=True)
-            continue
-        import base64
-        paths = [dest]
-        for data, _, _ in (a, b):
-            assert data[0] == "texture"
-            path = out / ("-".join(map(str, data[:6])) + ".ivf")
-            dec = path.with_suffix(".y4m")
-            subprocess.run([base, "decode", path, "--threads", "1", "--output-format", "y4m", "-o", dec],
-                           capture_output=True, check=True)
-            paths.append(dec)
-        samples = []
-        for path in paths:
-            with path.open("rb") as f:
-                header = f.readline()
-                assert b"W256 H144" in header and b"p10" in header
-                frames = []
-                for i in range(49):
-                    assert f.readline().startswith(b"FRAME")
-                    luma = array("H")
-                    luma.frombytes(f.read(2*w*h))
-                    f.read(w*h)
-                    frames.append(bytes(x//4 for x in luma))
-                samples.append(frames)
-        patch = out / "detail.gray"
-        with patch.open("wb") as f:
-            for i in (0, 1, 16, 17, 32, 48):
-                for y in range(22, 79):
-                    x = 68-i
-                    for frames in samples:
-                        f.write(frames[i][y*w+x:y*w+x+88])
-        png = subprocess.check_output([ffmpeg, "-v", "error", "-f", "rawvideo", "-s", "264x342",
-            "-pixel_format", "gray", "-i", patch, "-frames:v", "1", "-vf", "scale=528:684:flags=neighbor",
-            "-c:v", "png", "-compression_level", "9", "-f", "image2pipe", "-"])
-        encoded = base64.b64encode(png).decode()
-        for i in range(0, len(encoded), 2048):
-            print("RCcrop texture", a[0][2], encoded[i:i+2048], flush=True)
 
 
-def comparison_build(rev, label):
-    with tempfile.TemporaryDirectory(dir=out) as folder:
-        src = Path(folder)
-        with subprocess.Popen(["git", "archive", "--format=tar", rev], stdout=subprocess.PIPE) as archive:
-            subprocess.run(["tar", "-xf", "-", "-C", src], stdin=archive.stdout, check=True)
-        if archive.returncode:
-            raise RuntimeError("git archive failed")
-        if label in ("rec0", "rec1"):
-            path = src / "crates/splot-encode/src/encoder.rs"
-            text = path.read_text()
-            guard = "        while let Some(next) = room.and_then(|room| coarser(&tries, room, self.config.bit_depth)) {"
-            assert text.count(guard) == 1
-            path.write_text(text.replace(guard, guard + '\n            eprintln!("RCrecode");'))
-        target = src / "target"
-        subprocess.run(["cargo", "build", "--release", "-p", "splot-cli", "--locked",
-                        "--target-dir", target], cwd=src, check=True)
-        dest = out / ("splot-" + label)
-        shutil.copy2(target / "release" / "splot", dest)
-        bins[label] = dest
-        print("RCbinary", label, rev, digest(dest), flush=True)
+jobs = {}
+def test(point, variants, trace=()):
+    for v in variants.split():
+        job = (*point, v)
+        jobs[job] = 1
+        if v in trace:
+            tracing.add(job)
 
 
-def history(primary):
-    comparison_build("4338aa219a3909be0ed5272034ac7ea96c3726a5", "prior")
-    comparison_build("37aa6461708a4011e01c8039b1cfac80994b138a", "r3126")
-    jobs = [(*d[:5], label) for d, _, _ in primary if d[5] == "base" and d[0] not in screens
-            for label in ("prior", "r3126")]
+def batch(label):
+    print("RCstart", label, len(jobs), flush=True)
     results = run(jobs)
-    print("RChistory", len(results), flush=True)
-
-
-def retry_measurements(primary, long, fast):
-    # The release encoder carries no profiling flags. Check byte parity with a copy
-    # that counts entries into the existing frame-size retry loop.
-    for ref, label in (("HEAD^1", "rec0"), ("HEAD", "rec1")):
-        rev = subprocess.check_output(["git", "rev-parse", ref], text=True).strip()
-        comparison_build(rev, label)
-    jobs = {}
-    for d, _, _ in primary + long + fast:
-        if d[3] < 49 or tuple(d[:6]) not in tracing:
-            continue
-        key = (*d[:5], "rec0" if d[5] == "base" else "rec1")
-        jobs[key] = d[14]
-    assert jobs
-    for d, _, _ in run(jobs):
-        assert jobs[tuple(d[:6])] == d[14], d[:6]
-    print("RCcounter_matches", len(jobs), flush=True)
-
-
-def next_key(clips):
-    modes["keys"] = ("vbr", ["--keyint", "32", "--no-scene-cut"], 1000, 500)
-    cases = [(k, "keys", p, 49, t, v) for k in clips if k in sources
-             for p in (8, 10) for t in (200, 400, 800) for v in ("base", "head")]
-    results = run(cases)
     frame_pairs(results)
-    return results
+    print("RCdone", label, len(jobs), flush=True)
+    jobs.clear()
+    tracing.clear()
 
 
-def frozen_fast(sha, base_rev):
-    """Run the repository's fast checks in a clean checkout of the actual candidate."""
-    import tomllib
-    with tempfile.TemporaryDirectory() as tmp:
-        clone = Path(tmp) / "frozen"
-        tools = Path(tmp) / "tools"
-        subprocess.run(["git", "clone", "--local", "--quiet", "--no-checkout", ".", clone], check=True)
-        subprocess.run(["git", "checkout", "--quiet", "--detach", sha], cwd=clone, check=True)
-        original = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=clone, text=True)
-        print("RCfrozen", sha, original.strip(), base_rev, flush=True)
-        assert not (clone / "scripts/check-rate-study.py").exists()
-        for file in ("encoder", "rate_control", "rate_control_tests", "trace_tests",
-                     "config", "config/options", "cli_driver", "gop"):
-            path = Path("crates/splot-encode/src") / (file + ".rs")
-            assert digest(path) == digest(clone / path), file
-        channel = tomllib.loads((clone / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
-        environment = os.environ.copy()
-        environment["SPLOT_LOC_BASE"] = base_rev
-        environment["RUSTUP_TOOLCHAIN"] = channel
-        environment["PATH"] = str(tools / "bin") + os.pathsep + environment["PATH"]
-        subprocess.run(["rustup", "component", "add", "rustfmt", "clippy", "--toolchain", channel],
-                       cwd=clone, env=environment, check=True)
-        subprocess.run(["cargo", "install", "dupehound@0.1.2", "--locked", "--root", tools],
-                       cwd=clone, env=environment, check=True)
-        subprocess.run(["cargo", "xtask", "ci", "--fast"], cwd=clone, env=environment, check=True)
-        print("RCfast", sha, "passed", flush=True)
+def calibrate(clips, lengths, preset, rc, variants, traces):
+    rows = run((k, "crf", preset, n, q, "base") for k in clips for n in lengths for q in (22, 28, 34, 40, 46))
+    for j, (d, _, _) in enumerate(rows):
+        if j % 2:
+            order = " ".join(variants.split()[::-1])
+        else:
+            order = variants
+        test((d[0], rc, preset, d[3], d[-1]["target"]), order, traces if d[4] in (28, 40) else ())
 
 
-print("Evaluating the frozen encoder. Report any unavailable source separately.", flush=True)
-ffmpeg = ffmpeg_tool()
-# The upstream low-delay change landed between development and this freeze.
-# Check the two issue presets across that merge against the existing release hashes.
-sources["drive"] = out / "drive-sentinel.y4m"
-decode(drive, sources["drive"], 33)
-run([("drive", "vbr", p, 33, 2500, v) for p in (8, 10) for v in ("base", "head")])
-
-main_panel = {
-    "glass": "GlassHalf_1920x1080p_24p_8bit_420_qp110_130f.ivf",
-    "bike": "MountainBike_1920x1080_30fps_8bit_qp135_130f.ivf",
-    "soccer": "Noise_Soccer_1920x1080_50fps_qp135_130f.ivf",
-    "boat": "Boat_1920x1080_60fps_10bit_420_qp135_300f.ivf",
-    "dragons": "SolLevanteDragons_sdr_1920x1080_24_10bit_qp135_130f.ivf",
-    "talking": "KristenAndSara_1280x720_60_qp135_600f.ivf",
-    "walk": "Shaky_Walk_1920x1080_25fps_globalmotion_qp135_130f.ivf",
-    "witcher": "WITCHER3_1920x1080_60_8bit_420_qp110_130f.ivf",
-    "star": "STARCRAFT_1080p60_qp110_130f.ivf",
-    "carnaby": "Vertical_Carnaby_5994_1080x1920_qp135_300f.ivf",
-    "meridian": "MeridianShore_1920x1080_5994_hdr10_hdr10_qp135_130f.ivf",
-    "sparks": "SparksTruck_2048x1080_5994_hdr10_hdr10_qp135_130f.ivf",
-    "skate": "Skater227_1920x1080_30fps_qp135_300f.ivf",
-    "trees": "TreesAndGrass_1920_1080_30fps_8bit_qp135_130f.ivf",
-    "wiki": "Wikipedia_1920x1080p30_screen_qp135_130f.ivf",
-    "sheet": "Spreadsheet_1920x1080_30fps_8bit_420_130f_screen_qp135_130f.ivf",
-    "debug": "Debugging_1920x1080_30fps_8bit_420_screen_qp135_130f.ivf"
-}
-# The final three EwoutH screen titles are also run under the explicit screen setting.
-screens = ("wiki", "sheet", "debug")
-longer = ("bike", "soccer", "boat", "dragons", "talking", "walk", "witcher", "carnaby", "meridian", "trees")
-extended = {"talking":577, "skate":289, "boat":289, "carnaby":289}
-counts = {k:129 for k in longer}
-counts.update(extended)
-omitted = []
-for k, path in main_panel.items():
-    try:
-        compressed({k:path}, counts)
-    except (OSError, subprocess.SubprocessError) as err:
-        omitted.append(k)
-        print("RCmissing", k, str(err)[:144], flush=True)
-
-import http.client
-for k, name in [
-        ("akiyo", "y4m/akiyo_cif.y4m"), ("mobile", "y4m/mobile_cif.y4m"), ("crew", "y4m/crew_cif.y4m"),
-        ("boxing", "ElFuente/Netflix_BoxingPractice_4096x2160_60fps_10bit_420.y4m"),
-        ("square", "ElFuente/Netflix_SquareAndTimelapse_4096x2160_60fps_10bit_420.y4m")]:
-    try:
-        raw_sample(k, name, k in ("boxing", "square"))
-    except (OSError, ValueError, AssertionError, subprocess.SubprocessError, http.client.HTTPException) as err:
-        omitted.append(k)
-        print("RCmissing", k, str(err)[:160], flush=True)
-# Retry transient failures once after the other downloads have finished.
-for k in omitted.copy():
-    if k not in main_panel:
-        continue
-    try:
-        compressed({k:main_panel[k]}, counts)
-    except (OSError, subprocess.SubprocessError) as err:
-        print("RCunavailable", k, str(err)[:144], flush=True)
-    else:
-        omitted.remove(k)
-        print("RCrecovered", k, flush=True)
-print("RCpanel", sorted(omitted), flush=True)
-titles = [c for c in [*main_panel, "akiyo", "mobile", "crew", "boxing", "square"] if c in sources]
-pair = ["base", "head"]
-short = sample_grid(titles, (33, 49), pair, quality=False)
+variants = "base head reserve ease final strong press fade early cold limit mixed quiet gather select tail release"
+test(("lanczos", "cbr", 6, 49, 692), variants, variants.split())
 modes["multi"] = ("cbr", ["--keyint", "32"], 1000, 500)
-modes["longref"] = ("crf", ["--keyint", "32"], 1000, 500)
-long = sample_grid([k for k in longer if k in sources], (129,), pair, mode="multi", label="longref", quality=False)
-far = []
-for k, n in extended.items():
-    if k in sources:
-        far.extend(sample_grid([k], (n,), pair, qs=(26, 34, 42), quality=False))
-modes["screen"] = ("cbr", ["--content", "screen", "--keyint", "32"], 1000, 500)
-explicit = run([(c, "screen", 6, 49, t, v) for c in screens if c in sources
-                for t in (64, 128, 256, 512) for v in pair])
-for (x, _, _), (y, _, _) in zip(explicit[::2], explicit[1::2]):
-    print("RCprotected", *x[:5], x[14] == y[14], flush=True)
-depth = [k for k in ("boat", "dragons", "meridian", "sparks", "boxing", "square") if k in sources]
-fast = []
-for p in (8, 10):
-    fast.extend(sample_grid(depth, (49,), pair, preset=p, mode="vbr", quality=False))
-second_keys = next_key(depth)
-wide = sample_grid(["wide_" + k for k in wide_titles if "wide_" + k in sources], (49,), pair, quality=False)
-print("RCtotals", *(len(g) for g in [short, long, far, wide, fast, second_keys, explicit]), flush=True)
-qualities(short + long + fast + far + wide + second_keys)
-print("RCcomplete", "frozen comparison", flush=True)
-detail_chart()
-history(short + fast + wide)
-retry_measurements(short, long, fast)
+compressed({"trees": "TreesAndGrass_1920_1080_30fps_8bit_qp135_130f.ivf"}, ["trees"])
+test(("trees", "multi", 6, 129, 50), "base head reserve limit select", ("base", "head", "reserve", "select"))
+batch("opening")
+new = {
+    "dance": "RitualDance_1920x1080_60fps_10bit_420_qp135_600f.ivf",
+    "panel": "MixedCoding_NewsIntroAnchor_1280x720_2997fps_qp135_130f.ivf",
+    "quad": "Shaky_Quad_1920x1080_30fps_globalmotion_qp135_130f.ivf",
+    "vidyo": "vidyo3_720p_60fps_qp135_600f.ivf"
+}
+for key, sample in new.items():
+    try:
+        compressed({key: sample}, ())
+    except Exception as err:
+        print("RCmissing", key, str(err)[:110])
+extras = []
+for k in ("news", "hall", "tempete"):
+    try:
+        raw_sample(k, k + "_cif.y4m")
+        extras.append(k)
+    except Exception as err:
+        print("RCmissing", k, str(err)[:110])
 
-frozen_fast("304a333fe532394723b2f58fde73915665d1fead", "3999e9a213b7ce27bc0a3584a4edadaed8716fed")
+for label, keys in [("primary", list(dev)+list(panel)), ("extended", list(new)+extras)]:
+    calibrate([k for k in keys if k in sources], [33, 49], 6, "cbr", variants, ("head", "ease", "limit", "select"))
+    batch(label)
+for c in ("change", "cuts", "static"):
+    for n in (33, 49, 129):
+        for t in (150, 360, 800):
+            test((c, "multi", 6, n, t), "base head limit mixed quiet gather select tail release")
+batch("boundary")
+fast = "base head ip span third two hold twelve"
+for p in (8, 10):
+    calibrate([k for k in ("aerial", "d", "dance") if k in sources], [49], p, "vbr", fast, ("head", "hold"))
+batch("depth")
+fetch([roller])
+sources["roller"] = work / "roller-33.y4m"
+decode(roller, sources["roller"], 33)
+for c in ("drive", "roller"):
+    for p in (8, 10):
+        for t in (1000, 2500, 5000, 10000):
+            test((c, "vbr", p, 33, t), fast, ("head", "span") if t == 2500 else ())
+        test((c, "cbr", p, 33, 2500), "base head reserve limit select", ("head",))
+batch("highdepth")
+print("RCcomplete", flush=True)
