@@ -62,6 +62,12 @@ jobs:
           "${parity[@]}" --ignored --list | grep -Fx 'frozen_ewouth_streaming_parity: test' ||
             { echo '::error::simd_backend_parity has no ignored test frozen_ewouth_streaming_parity'; exit 1; }
 
+      # On a host without AVX-512 this test falls back to another backend; the step above requires it.
+      - name: Compare the encoded bytes of each backend
+        run: |
+          cargo test -p splot-cli --profile "$SPLOT_TEST_PROFILE" --locked --test encode_decode_roundtrip \
+            each_simd_backend_writes_the_same_bytes -- --exact | tee /dev/stderr | grep -F '1 passed'
+
       - name: Verify registered AVX-512 kernels and their generic counterparts
         env:
           SPLOT_SIMD: avx512
