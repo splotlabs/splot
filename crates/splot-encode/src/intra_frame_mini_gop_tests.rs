@@ -203,8 +203,8 @@ impl FrameCoder for WaveRecording {
 }
 
 /// Under `reference_layers` the frames between two base frames code with the
-/// second one, up to a key frame. Key and base frames, and
-/// no others, have block importances, and the encoder drops those of coded
+/// second one, up to a key frame. Without the XPSNR weights, key and base
+/// frames, and no others, have block importances, and the encoder drops those of coded
 /// frames.
 /// `warp = 3` ends a wave after each reference.
 #[test]
@@ -230,6 +230,7 @@ fn mini_gops_overlap_and_keep_the_plan_of_waiting_frames() {
 fn coded_waves(warp: &str) -> Vec<Vec<u64>> {
     let mut config = config(160, 64, BitDepth::Eight, 8, 160);
     config.keyint = core::num::NonZeroU32::new(25).unwrap();
+    config.tune = crate::Tune::Psnr;
     config.preset_overrides.extend(
         [
             ("reference_layers", "1"),
