@@ -13,12 +13,12 @@ use clap::{Parser, Subcommand};
 mod commands;
 mod progress;
 
-/// splot — an AV2 bitstream validator, inspector, and experimental decoder.
+/// splot — an AV2 encoder, decoder, validator and inspector.
 #[derive(Parser, Debug)]
 #[command(
     name = "splot",
     version,
-    about = "splot — an AV2 bitstream validator, inspector, and experimental decoder",
+    about = "splot — an AV2 encoder, decoder, validator and inspector",
     propagate_version = true,
     after_help = "Licensed for noncommercial use only under PolyForm Noncommercial 1.0.0.\nCommercial use of ANY component (validator, inspector, encoder, CLI) requires a\nseparate written commercial license from Bartosz Tomczyk: bartekplus@gmail.com."
 )]
@@ -44,6 +44,8 @@ enum Command {
     /// Encode a Y4M file to an AV2 IVF or Annex B stream.
     #[command(visible_alias = "enc")]
     Encode(Box<commands::encode::EncodeArgs>),
+    /// List the fields of an encoder preset, for `splot encode --preset-set`.
+    Presets(commands::presets::PresetsArgs),
     /// Mux independent Annex B AV2 streams into a multistream bitstream.
     Mux(commands::mux::MuxArgs),
     /// Print the XPSNR and the PSNR of a decoded Y4M file. `cargo xtask bd-rate` uses it.
@@ -69,6 +71,7 @@ fn main() -> ExitCode {
             splot_parallel::run_on_thread("splot-main", move || commands::encode::run(&args))
                 .unwrap_or_else(|error| Err(error.into()))
         }
+        Command::Presets(args) => commands::presets::run(&args),
         Command::Mux(args) => commands::mux::run(&args),
         Command::Xpsnr(args) => commands::xpsnr::run(&args),
         Command::Explain(args) => commands::explain::run(&args),

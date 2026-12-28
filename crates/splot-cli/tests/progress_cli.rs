@@ -43,7 +43,12 @@ fn encode_reports_each_pass_and_keeps_its_output() {
     assert_eq!(lines.len(), 3, "{shown}");
     assert_contains_all(
         lines[0],
-        &["64x64 yuv420 8-bit 30.00 fps", "preset 10", "2 threads"],
+        &[
+            "64x64 yuv420 8-bit 30.00 fps",
+            "vbr 200 kbit/s",
+            "preset 10",
+            "2 threads",
+        ],
     );
     assert_contains_all(lines[1], &["pass 1/2", "frame 5/5", " fps", "x"]);
     assert_contains_all(

@@ -1,0 +1,55 @@
+---
+source: crates/splot-cli/tests/help_snapshots.rs
+expression: help
+---
+Encode a Y4M file to an AV2 IVF or Annex B stream
+
+Usage: splot encode [OPTIONS] --output <FILE> <INPUT>
+
+Arguments:
+  <INPUT>  Y4M video to encode, or - for standard input
+
+Options:
+  -h, --help     Print help (see more with '--help')
+  -V, --version  Print version
+
+Input and output:
+  -o, --output <FILE>   Output file, or - for standard output
+      --limit <FRAMES>  Encode only the first FRAMES frames
+      --stats           Print bits and quality of each frame as CSV to standard output
+
+Quality or bitrate (choose one mode):
+      --crf <1-63>          Constant quality; higher makes a smaller file [default: 20]
+      --max-bitrate <KBPS>  Bitrate limit for constant quality, in kbit/s
+      --bitrate <KBPS>      Target bitrate, in kbit/s; the quality varies
+      --rc <MODE>           How to hold --bitrate [default: vbr] [possible values: vbr, cbr]
+      --qp <1-303>          Fixed quantizer for every frame; the limit is 255 for 8-bit input
+      --lossless            The decoded video is equal to the input
+
+Speed and tuning:
+      --preset <0-10>  Speed: 0 is the slowest and best, 10 is the fastest [default: 5]
+      --threads <N>    Worker threads; auto uses each core [default: auto]
+      --tune <METRIC>  Quality metric to tune for [default: psnr] [possible values: psnr, ssim, vq]
+
+Key frames and delay:
+      --low-delay        Low delay for live video: one packet for each frame, in display order
+      --keyint <FRAMES>  Most frames from one key frame to the next [default: 120]
+
+Film grain:
+      --film-grain  Measure the grain of the input, and add it again when the video plays
+
+Quality or bitrate: choose one mode. Two modes together are an error.
+  --crf 20                      Constant quality. This is the default.
+  --crf 20 --max-bitrate 4000   Constant quality with a limit of 4000 kbit/s.
+  --bitrate 2000                Average bitrate (VBR), for files.
+  --bitrate 2000 --rc cbr       Steady bitrate (CBR), for live streams.
+  --qp 80                       One fixed quantizer, for tests.
+  --lossless                    An exact copy of the input.
+
+Speed and tuning: the encoder applies the options in this order. The last wins.
+  --preset, --tune, --fast-decode, --low-delay, --preset-set
+
+Examples:
+  splot encode in.y4m -o out.ivf
+  splot encode in.y4m -o out.ivf --crf 28 --preset 3
+  ffmpeg -i in.mov -f yuv4mpegpipe - | splot encode - -o out.ivf --bitrate 2000

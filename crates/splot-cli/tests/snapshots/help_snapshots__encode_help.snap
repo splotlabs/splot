@@ -4,147 +4,417 @@ expression: "help(\"encode\")"
 ---
 Encode a Y4M file to an AV2 IVF or Annex B stream
 
-Usage: splot encode [OPTIONS] --output <OUTPUT> <INPUT>
+Usage: splot encode [OPTIONS] --output <FILE> <INPUT>
 
 Arguments:
-  <INPUT>  Input Y4M file, or `-` for standard input
+  <INPUT>
+          Y4M video to encode, or - for standard input
 
 Options:
-  -o, --output <OUTPUT>
-          Output file, in the container of `--output-format`
-      --output-format <OUTPUT_FORMAT>
-          Output container: `ivf`, or `annexb`, the raw length-delimited OBUs of AV2 Annex B without a container header [default: ivf] [possible values: ivf, annexb]
-      --qp <QP>
-          Constant quantizer (`base_q_idx`) for every frame: 1..=255 at 8 bits, 1..=303 at 10 bits; `--lossless` codes 0
-      --lossless
-          Lossless: every frame at `base_q_idx` 0, so the decoder output equals the input samples
-      --crf <CRF>
-          Constant quality with lookahead offsets: rate factor 1..=63, higher is smaller; the default mode, at 20
-      --max-bitrate <KBPS>
-          Maximum bitrate of constant quality (`--crf` or the default) in kilobits per second: a frame that would underflow the decoder buffer of `--buffer` is coded again more coarsely
-      --bitrate <BITRATE>
-          Target bitrate in kilobits per second
-      --rc <RC>
-          Bitrate mode for `--bitrate`: `vbr` (default) or `cbr` (decoder buffer of `--buffer`) [possible values: vbr, cbr]
-      --buffer <MS>
-          Decoder buffer of `--rc cbr` and `--max-bitrate`, in milliseconds at the bitrate [default: 1000]
-      --initial-buffer <MS>
-          Decoder buffer level before the first frame, in milliseconds at the bitrate [default: half of `--buffer`]
-      --two-pass
-          Two-pass VBR: a first pass at half size and constant qindex reads the input once more and sets each frame's share of the budget. Needs a file input
-      --preset <PRESET>
-          Speed preset: 0 is the slowest and best, 10 the fastest [default: 5]
-      --preset-set <FIELD=VALUE>
-          Overrides one field of the preset, as FIELD=VALUE; repeat for more fields. It wins over the screen-content switch. Flags take 0, 1, false or true; a per-frame-kind field (`intra_modes`, `tcq`, `tf_frames`, `tf_strength`) takes one value or four comma-separated values for key, base, mid and leaf frames; `mvd_tools` takes three comma-separated flags. An unknown FIELD lists the valid names
-      --low-delay
-          Low delay: one packet per input frame, in display order. Sets `mini_gop_size=1` and `bitrate_mini_gop_size=1` (IPPP, every frame shown) and `lookahead_frames=1` before `--preset-set`; off by default
-      --bru
-          Backward Reference Update (BRU): enable `enable_bru = 1` and update the backward reference in place with whole-frame inactive copies and active/support/inactive superblock coding; requires `--low-delay` (IPPP); off by default
-      --tune <TUNE>
-          The metric the encoder tunes for: `psnr` (default), `ssim` (superblock lambda and qindex follow the luma variance) or `vq` (trials keep the AC energy of the source); before `--preset-set` [default: psnr] [possible values: psnr, ssim, vq]
-      --fast-decode
-          Fast decode: 64x64 superblocks, no Wiener-NS or GDF, and at most two CDEF strength sets, before `--preset-set`; off by default
-      --multi-frame-header
-          Write a multi-frame header OBU at each random access point. Each frame header refers to it. Off by default
-      --still
-          Single picture: codes the first input frame as a still picture (`single_picture_header_flag = 1`) and reads no other frame
-      --decoder-model
-          Decoder model: signals the Annex E decoder model with a removal time per decoded frame. Needs `--level` other than `max`, `--timing-info`, and `--rc cbr` or `--max-bitrate` with an initial buffer of 1 to 1000 ms
-      --embedded-layers <N>
-          Embedded quality layers per temporal unit: `1` (default, single layer) or `2` (ML0 base plus ML1 refinement layer, with local LCR and IOP 1+) [default: 1]
-      --extended-layer <N>
-          Extended layer id (`obu_xlayer_id`, `0..=30`): `0` (default) omits the OBU header extension on base-layer OBUs; `1..=30` tags every coded extended-layer OBU with the 2-byte extension header [default: 0]
-      --atlas
-          Write a global (`obu_xlayer_id = 31`) `SINGLE_ATLAS` `OBU_ATLAS_SEGMENT` at each random access point. Off by default
-      --threads <THREADS>
-          Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto) [default: auto]
-      --tiles <COLSxROWS>
-          `auto`, or tile columns x rows, each a power of two up to 64. More tiles code faster on more threads and cost some compression. `auto` codes one tile; presets 8 to 10 code two tiles from 259200 luma samples per frame and four from 518400, but not for screen content or lossless coding [default: auto]
-      --tile-widths <W1,W2,..>
-          Tile column widths in superblocks of the sequence: the first columns of a non-uniform layout; one more column takes the rest of the frame. Needs `--tiles auto` or `1x1`
-      --tile-heights <H1,H2,..>
-          Tile row heights in superblocks of the sequence, as `--tile-widths`
-      --tile-groups <N>
-          Tile groups per frame: the tiles split in raster order into N tile group OBUs; N above the tile count codes one tile per group [default: 1]
-      --disable-loopfilters-across-tiles
-          The in-loop filters stop at tile edges (`disable_loopfilters_across_tiles`)
-      --limit <LIMIT>
-          Stop after this many input frames
-      --resize-denominator <D>
-          Fixed-ratio resize: codes every frame at 8/D of the input size per axis, D in 9..=16; off by default. The IVF, its decode and the `--stats` PSNR (against the resized source) are at the coded size
-      --resize-schedule <D1,D2,..>
-          Per-frame resize schedule: comma-separated denominators in 8..=16 (or 8..=32 with `--bridge-frames`), cycling by display frame index (`8` = full sequence maximum size, `9..=D` = 8/D per axis with scaled references); off by default
-      --bridge-frames
-          Bridge frames: emit `OBU_BRIDGE_FRAME`s before down-scaled inter frames under `--resize-schedule`, chaining <= 2x steps and unlocking denominators 8..=32; off by default
-      --crop <L,R,T,B>
-          Cropping window: cut L, R, T and B luma samples off the left, right, top and bottom of the coded frame (after --resize-denominator); the stream decodes to the rest. L and T fall on a chroma sample (even for 4:2:0, L even for 4:2:2). Off by default. The `--stats` PSNR covers the full coded frame
-      --profile <PROFILE>
-          `seq_profile_idc`: 0, 1 or 2 (4:0:0 and 4:2:0), 3 (adds 4:2:2), 4 (adds 4:4:4) or 31 (Configurable, every format). The default is the lowest profile that allows the input chroma format
-      --level <LEVEL>
-          Level: `max` (default, `seq_level_idx` 31, no level limits), a level from 2.0 to 8.3, or `auto` (the lowest level that holds). The encoder refuses a stream over the picture size, tile, display-rate, header-rate, reference-frame or target-bitrate limit of the level; the other Annex A.4 limits (compressed frame size, symbol count, decode rate, buffer model, CRF bitrate) are not checked [default: max]
-      --tier <TIER>
-          Tier: `main` (default), `high` (level 4.0 and above) or `auto` (main first) [default: main] [possible values: auto, main, high]
-      --film-grain
-          Film grain: each key frame codes a grain model fitted to the noise of its source, and every output frame applies it at decode; off by default. Without `--denoise-noise-level`, the encoder does not denoise, so the stats PSNR does not include the grain
-      --denoise-noise-level <N>
-          Frequency-domain Wiener pre-denoiser strength (`0..=50`, `0` = off): denoises each input frame before coding, enables film grain synthesis, and fits the film grain model to the removed noise residual
-      --film-grain-block-size <FILM_GRAIN_BLOCK_SIZE>
-          Luma block size of film grain synthesis: `16` (default) or `32`; requires `--film-grain` or `--denoise-noise-level` [possible values: 16, 32]
-      --film-grain-overlap
-          Blend the edges of adjacent film grain blocks (`overlap_flag = 1`); requires `--film-grain` or `--denoise-noise-level`, off by default
-      --film-grain-update
-          Update film grain model slots (`fgm_id` 0..7) per output frame across a GOP, reusing matching slots; requires `--film-grain` or `--denoise-noise-level`, off by default
-      --cbr-padding
-          CBR filler: a temporal unit that would overflow the decoder buffer ends with a padding OBU of the overflow, so the stream keeps the target bitrate. Only with `--rc cbr`; off by default
-      --color-primaries <N>
-          H.273 colour primaries code point (1 BT.709, 9 BT.2020), written to the stream as declared; the samples are not converted. Without the colour flags the stream declares no colour
-      --transfer-characteristics <N>
-          H.273 transfer characteristics code point (1 BT.709, 16 PQ, 18 HLG)
-      --matrix-coefficients <N>
-          H.273 matrix coefficients code point (1 BT.709, 9 BT.2020 NCL)
-      --color-range <COLOR_RANGE>
-          Sample range; the default is the Y4M `XCOLORRANGE`, else limited [possible values: limited, full]
-      --chroma-sample-position <CHROMA_SAMPLE_POSITION>
-          Chroma sample position of 4:2:0 or 4:2:2 input; the default is the one of a `C420mpeg2` (left) or `C420paldv` (top-left) Y4M header [possible values: left, center, top-left, top, bottom-left, bottom]
-      --sar <W:H>
-          Sample aspect ratio; the default is the Y4M `A` tag
-      --timing-info
-          Write the frame rate to the stream as timing info; off by default
-      --mastering-display <G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)>
-          HDR mastering display as `G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)`: chromaticities in units of 0.00002, luminance in units of 0.0001 cd/m2 (the SMPTE ST 2086 integers)
-      --content-light <CLL,FALL>
-          HDR content light level, MaxCLL and MaxFALL in cd/m2
-      --icc <FILE>
-          ICC profile file (ISO 15076-1, at least its 128-byte header): every key frame carries its bytes unchanged in an ICC profile metadata OBU
-      --itut-t35 <FILE>
-          ITU-T T.35 file: byte 0 is the country code, byte 1 the extension byte when the code is 0xFF, then the payload (at least one byte, the terminal provider code first). Every key frame carries it unchanged in a T.35 metadata OBU
-      --user-data-unregistered <FILE>
-          Unregistered user data file: a 16-byte UUID, then the payload. Every key frame carries it unchanged in a user data metadata OBU
-      --timecode
-          Every output frame carries a full timecode metadata OBU, counted from 00:00:00 frame 0 at the input frame rate, without dropped counts
-      --temporal-point-info
-          Every output frame carries a temporal point info metadata OBU: its presentation time in frames since the last key frame; a key frame or a leading frame counts from the key frame before. Needs `--timing-info`
-      --scan-type-info
-          Mark each output frame as progressive and unique in a scan type metadata OBU. Write a content interpretation OBU at each random access point
-      --banding-hints <FILE>
-          Banding hints file: the bytes of one metadata_banding_hints() (AV2 § 5.17.8), padded to a byte. Every output frame carries it in a banding hints metadata OBU. The encoder does not detect banding
-      --frame-hash <FRAME_HASH>
-          Every output frame carries an MD5 decoded frame hash metadata OBU (AV2 § 6.16.13) of its samples before film grain, after its frame [possible values: frame, per-plane]
-      --keyint <KEYINT>
-          The most frames from one key frame to the next; a scene cut can start a key frame earlier [default: 120]
-      --min-keyint <FRAMES>
-          The fewest frames from a key frame to a key frame at a scene cut, at most `--keyint`. By default 16, or 1 with temporal layers and where `--content auto` finds other content. A scene that starts earlier gets no key frame, so no decoder can start there
-      --no-scene-cut
-          Start no key frames at scene cuts, only one every `--keyint` frames
-      --content <CLASS>
-          The content: `screen` for text and user interfaces, `natural` for camera content and animation, or `auto` to look at the source at each key frame and scene cut [default: auto] [possible values: auto, screen, natural]
-      --sequence-change <FRAME:WxH>
-          Start a new coded video sequence at input frame FRAME with dimensions WxH; repeat with strictly increasing frame indices > 0. Dimension changes require `--output-format annexb`
-      --stats
-          Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v,xpsnr_y,xpsnr_u,xpsnr_v` CSV lines to stdout
-      --progress <WHEN>
-          Live status line on standard error: `auto` shows it on a terminal unless `--stats` prints there too, `on` always (one line every 10 seconds in a file or pipe), `off` never [default: auto] [possible values: auto, on, off]
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
+
   -V, --version
           Print version
+
+Input and output:
+  -o, --output <FILE>
+          Output file, or - for standard output
+
+      --output-format <FORMAT>
+          Container of the output
+
+          Possible values:
+          - ivf:    IVF file
+          - annexb: Length-delimited OBUs of AV2 Annex B, without a container
+          
+          [default: ivf]
+
+      --limit <FRAMES>
+          Encode only the first FRAMES frames
+
+      --still
+          Encode only the first frame, as a still picture
+
+      --stats
+          Print bits and quality of each frame as CSV to standard output.
+          
+          The columns are frame, pts, qp, bits, psnr_y, psnr_u, psnr_v, xpsnr_y,
+          xpsnr_u and xpsnr_v.
+
+      --progress <WHEN>
+          Live status line on standard error.
+          
+          auto shows it on a terminal, unless --stats prints there too. on shows
+          it always, in a file or a pipe as one line every 10 seconds. off hides
+          it.
+          
+          [default: auto]
+          [possible values: auto, on, off]
+
+Quality or bitrate (choose one mode):
+      --crf <1-63>
+          Constant quality; higher makes a smaller file [default: 20].
+          
+          This is the default mode. Frames that other frames copy from get a
+          finer quantizer.
+
+      --max-bitrate <KBPS>
+          Bitrate limit for constant quality, in kbit/s.
+          
+          Use it with --crf, or alone for the default CRF. A frame that does not
+          fit the decoder buffer (--buffer) is coded again with a coarser
+          quantizer.
+
+      --bitrate <KBPS>
+          Target bitrate, in kbit/s; the quality varies
+
+      --rc <MODE>
+          How to hold --bitrate [default: vbr]
+
+          Possible values:
+          - vbr: Hold the average over the stream; for files
+          - cbr: Hold a steady rate within a decoder buffer; for live streams
+
+      --two-pass
+          Read the input two times, to give each frame its share of --bitrate.
+          
+          The first pass codes at half size. Needs VBR and an input file, not
+          standard input.
+
+      --buffer <MS>
+          Decoder buffer, in milliseconds [default: 1000].
+          
+          Only for --rc cbr and --max-bitrate.
+
+      --initial-buffer <MS>
+          Buffer level at the start, in milliseconds [default: half]
+
+      --cbr-padding
+          Fill the bits that --rc cbr does not use with padding.
+          
+          Padding goes only where the decoder buffer would overflow.
+
+      --qp <1-303>
+          Fixed quantizer for every frame; the limit is 255 for 8-bit input.
+          
+          This is base_q_idx of AV2. The quality changes with the content; --crf
+          is better for normal use.
+
+      --lossless
+          The decoded video is equal to the input.
+          
+          Not with --tune, film grain, noise removal, --resize-denominator or
+          --resize-schedule.
+
+Speed and tuning:
+      --preset <0-10>
+          Speed: 0 is the slowest and best, 10 is the fastest
+          
+          [default: 5]
+
+      --threads <N>
+          Worker threads; auto uses each core.
+          
+          The number of threads does not change the output.
+          
+          [default: auto]
+
+      --tune <METRIC>
+          Quality metric to tune for
+
+          Possible values:
+          - psnr: The values of the preset, without a change
+          - ssim: Structural similarity: more weight on it (ssim_aq=30)
+          - vq:   Visual quality: as ssim, and keep the texture (psy_rd=50)
+          
+          [default: psnr]
+
+      --content <TYPE>
+          Type of the content; it selects the values of the preset
+
+          Possible values:
+          - auto:    Look at the input at each key frame and each scene cut
+          - screen:  Text, user interfaces and other drawn pictures
+          - natural: Camera content and animation
+          
+          [default: auto]
+
+      --fast-decode
+          Make a stream that decodes faster, at a cost in size.
+          
+          Uses 64x64 superblocks, no Wiener-NS or GDF filter, and at most two
+          CDEF strengths.
+
+      --preset-set <FIELD=VALUE>
+          Change one field of the preset; repeat for more fields.
+          
+          splot presets lists each field with its value and its meaning. The
+          value applies to screen content too.
+
+Key frames and delay:
+      --low-delay
+          Low delay for live video: one packet for each frame, in display order.
+          
+          Sets the preset fields mini_gop_size, bitrate_mini_gop_size and
+          lookahead_frames to 1. This costs compression.
+
+      --bru
+          Update a reference frame in place; skip areas that do not change.
+          
+          This is the backward reference update (BRU) of AV2. Needs --low-delay.
+
+      --keyint <FRAMES>
+          Most frames from one key frame to the next.
+          
+          A player can start at a key frame. A scene cut can start a key frame
+          earlier.
+          
+          [default: 120]
+
+      --min-keyint <FRAMES>
+          Fewest frames before a key frame at a scene cut [default: 16].
+          
+          The count starts at the last key frame. At most --keyint. The default
+          is 1 with temporal layers, and where --content auto finds other
+          content. A scene that starts earlier gets no key frame, so a player
+          cannot start there.
+
+      --no-scene-cut
+          Start no key frame at a scene cut, only every --keyint frames
+
+Frame size:
+      --resize-denominator <9-16>
+          Scale each side to 8/N of the input, for N from 9 to 16 (half).
+          
+          The stream decodes to the smaller size. --stats compares with the
+          resized input.
+
+      --resize-schedule <D1,D2,..>
+          Encode each frame at its own size: 8/D of each side, from a list of D.
+          
+          The list repeats. D is 8 (full size) to 16, or to 32 with
+          --bridge-frames. Not with --crop or tile sizes.
+
+      --bridge-frames
+          Go to a much smaller size of --resize-schedule in steps of at most 2x.
+          
+          Each step is a bridge frame, which has no picture of its own. This
+          permits D up to 32.
+
+      --crop <L,R,T,B>
+          Samples to cut off the left, right, top and bottom.
+          
+          The cut applies after --resize-denominator, when the stream is
+          decoded. L and T must be even for 4:2:0, and L for 4:2:2. --stats
+          measures the full frame.
+
+      --sequence-change <FRAME:WxH>
+          Change the frame size at input frame FRAME; repeat for more changes.
+          
+          Starts a new coded video sequence and scales the input to WxH. FRAME
+          counts from 0, is at least 1, and must increase. A new size needs
+          --output-format annexb.
+
+Film grain:
+      --film-grain
+          Measure the grain of the input, and add it again when the video plays.
+          
+          The encoder does not remove the grain first; --denoise-noise-level
+          does. The PSNR of --stats does not include the added grain.
+
+      --denoise-noise-level <0-50>
+          Remove noise first, and add it again as film grain; 0 is off.
+          
+          A higher value removes more noise. Film grain is then on without
+          --film-grain.
+
+      --film-grain-block-size <SIZE>
+          Side of the grain blocks, in luma samples [default: 16]
+          
+          [possible values: 16, 32]
+
+      --film-grain-overlap
+          Blend the edges of the grain blocks
+
+      --film-grain-update
+          Update the grain model at each frame, not only at key frames
+
+Color and HDR (labels only, the samples do not change):
+      --color-primaries <N>
+          Color primaries (H.273): 1 is BT.709, 9 is BT.2020
+
+      --transfer-characteristics <N>
+          Transfer function (H.273): 1 is BT.709, 16 is PQ, 18 is HLG
+
+      --matrix-coefficients <N>
+          Matrix coefficients (H.273): 1 is BT.709, 9 is BT.2020
+
+      --color-range <RANGE>
+          Range of the samples [default: from the Y4M header, else limited]
+          
+          [possible values: limited, full]
+
+      --chroma-sample-position <POSITION>
+          Position of the chroma samples.
+          
+          The default is left for a C420mpeg2 input and top-left for C420paldv.
+          For other input the stream declares no position.
+          
+          [possible values: left, center, top-left, top, bottom-left, bottom]
+
+      --sar <W:H>
+          Sample aspect ratio [default: from the Y4M header]
+
+      --mastering-display <G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)>
+          HDR10 mastering display (SMPTE ST 2086).
+          
+          x and y are in units of 0.00002, and the luminance is in units of
+          0.0001 cd/m2.
+
+      --content-light <CLL,FALL>
+          HDR10 light level, MaxCLL and MaxFALL, in cd/m2
+
+Metadata:
+      --timing-info
+          Write the frame rate to the stream
+
+      --timecode
+          Write a timecode with each frame, which starts at 00:00:00
+
+      --temporal-point-info
+          Write the presentation time of each frame.
+          
+          The time is in frames since the last key frame. This also turns on
+          --timing-info.
+
+      --scan-type-info
+          Mark each frame as progressive
+
+      --frame-hash <SCOPE>
+          Write an MD5 hash of each frame, which splot decode --verify checks.
+          
+          The hash is of the samples before film grain.
+
+          Possible values:
+          - frame:     One hash for the Y, U and V samples together
+          - per-plane: One hash for each plane
+
+      --icc <FILE>
+          ICC profile to copy to each key frame
+
+      --itut-t35 <FILE>
+          ITU-T T.35 data to copy to each key frame.
+          
+          The file starts with the country code. After country code 0xFF, the
+          next byte is the extension byte. Then comes the payload, with the
+          terminal provider code first.
+
+      --user-data-unregistered <FILE>
+          Private data to copy to each key frame: a 16-byte UUID, then the data
+
+      --banding-hints <FILE>
+          Banding hints to copy to each frame.
+          
+          The file is one metadata_banding_hints() of AV2 § 5.17.8, padded to a
+          byte. The encoder does not look for banding.
+
+Tiles:
+      --tiles <COLSxROWS>
+          Tile columns and rows, for more speed on many cores.
+          
+          Each number is a power of two up to 64, and a tile is at least one
+          superblock. More tiles cost some compression. auto uses one tile. With
+          presets 8 to 10 it uses two tiles from 259200 luma samples in a frame
+          and four from 518400, but not for screen content or lossless.
+          
+          [default: auto]
+
+      --tile-widths <W1,W2,..>
+          Widths of the first tile columns, in superblocks.
+          
+          One more column takes the rest of the frame. Needs --tiles auto or
+          1x1.
+
+      --tile-heights <H1,H2,..>
+          Heights of the first tile rows, in superblocks.
+          
+          One more row takes the rest of the frame. Needs --tiles auto or 1x1.
+
+      --tile-groups <N>
+          Tile groups in a frame, at most one for each tile
+          
+          [default: 1]
+
+      --disable-loopfilters-across-tiles
+          Stop the loop filters at the tile edges
+
+Conformance and layers:
+      --profile <N>
+          AV2 profile [default: the lowest that allows the input].
+          
+          0, 1 and 2 allow 4:0:0 and 4:2:0. 3 adds 4:2:2, 4 adds 4:4:4, and 31
+          allows each format.
+
+      --level <LEVEL>
+          AV2 level: max, auto, or a level from 2.0 to 8.3.
+          
+          max has no limits. auto is the lowest level that fits. The encoder
+          refuses a stream above the picture size, tile, display rate, header
+          rate, reference frame or target bitrate limit of the level. It does
+          not check the other limits of Annex A.4: compressed frame size, symbol
+          count, buffer model, CRF bitrate and, without --decoder-model, decode
+          rate.
+          
+          [default: max]
+
+      --tier <TIER>
+          AV2 tier
+
+          Possible values:
+          - auto: Main if the stream fits it, else high
+          - main: The bitrate limits for most uses
+          - high: Higher bitrate limits, from level 4.0
+          
+          [default: main]
+
+      --decoder-model
+          Write the decoder model, with a removal time for each frame (Annex E).
+          
+          Needs a --level other than max, a --keyint of at most 511, and --rc
+          cbr or --max-bitrate with an initial buffer of 1 to 1000 ms. This also
+          turns on --timing-info.
+
+      --multi-frame-header
+          Write the shared frame header data one time for each key frame.
+          
+          Each frame header refers to one multi-frame header OBU.
+
+      --embedded-layers <1-2>
+          Quality layers in each frame; the second layer refines the first
+          
+          [default: 1]
+
+      --extended-layer <0-30>
+          Extended layer ID of the stream (obu_xlayer_id)
+          
+          [default: 0]
+
+      --atlas
+          Write an atlas segment with one picture at each key frame
+
+Quality or bitrate: choose one mode. Two modes together are an error.
+  --crf 20                      Constant quality. This is the default.
+  --crf 20 --max-bitrate 4000   Constant quality with a limit of 4000 kbit/s.
+  --bitrate 2000                Average bitrate (VBR), for files.
+  --bitrate 2000 --rc cbr       Steady bitrate (CBR), for live streams.
+  --qp 80                       One fixed quantizer, for tests.
+  --lossless                    An exact copy of the input.
+
+Speed and tuning: the encoder applies the options in this order. The last wins.
+  --preset, --tune, --fast-decode, --low-delay, --preset-set
+
+Examples:
+  splot encode in.y4m -o out.ivf
+  splot encode in.y4m -o out.ivf --crf 28 --preset 3
+  ffmpeg -i in.mov -f yuv4mpegpipe - | splot encode - -o out.ivf --bitrate 2000

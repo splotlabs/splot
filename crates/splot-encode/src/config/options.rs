@@ -252,7 +252,7 @@ pub const CONTENT_CLASSES: &[VariantDescription] = &[
 
 /// The supported tune values.
 pub const TUNES: &[VariantDescription] = &[
-    variant("psnr", &[], "Use squared error."),
+    variant("psnr", &[], "Use the preset without overrides."),
     variant(
         "ssim",
         &[],
