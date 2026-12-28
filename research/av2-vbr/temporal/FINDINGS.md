@@ -20,7 +20,9 @@ At preset 8, 500 kb/s, 1T, key interval 120, compare each two-pass arm to the tr
 | Ledger, 75% probe | +1.066 | −0.696 | −0.435 | −0.435 |
 | Ledger, 100% probe | +0.541 | −0.633 | −0.285 | −0.285 |
 
-Bayshore loses more than 0.5 dB in the last second at every blend. At 100% probe, its 20 frames before the key inside the final second use 322,160 bits vs 366,208 and lose 0.689 dB. The key moves from qindex 99 to 103. Nine frames after it lose 0.517 dB. FourPeople’s key moves from 94 to 102 and the nine following frames lose 1.712 dB, diluted by its 60-frame window. Test whether protecting both the transition and the next key helps more than just increasing the key grant.
+Bayshore loses more than 0.5 dB in the last second at every blend. At 100% probe the 20 displays before the key within that second lose 0.689 dB. The key moves from qindex 99 to 103. Nine frames after it lose 0.517 dB. FourPeople’s key moves from 94 to 102 and the nine following frames lose 1.712 dB, diluted by its 60-frame window. Test whether protecting both the transition and the next key helps more than just increasing the key grant.
+
+**Packet costs and display decisions differ at this boundary.** Bayshore’s IVF packets [100, 120) fall from 366,208 bits to 322,160. The coded data for display 100 had already been sent in packet 99. Charging each picture’s coded bits to its own display instead gives 412,880 → 364,304 bits for the same display interval. The shortfall survives either convention. To reproduce the latter, read the pass-two rows of `trace.csv` in `obsv1` and `w4` for `Bayshore-auto-p8-r500-2p-k120-t1`. Sum `bits + display_bits` for `100 <= display < 120` after reconciling packet totals via `traces.load`. Use IVF payload lengths for achieved rate.
 
 Two other measured regressions stand out.
 
