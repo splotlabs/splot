@@ -272,6 +272,7 @@ pub struct Encoder {
     /// The decision capture in progress.
     trace: Option<Capture>,
     source_opening: bool,
+    opening_class: Option<bool>,
     pub(crate) observations: Option<Box<crate::observation::Observations>>,
 }
 
@@ -443,6 +444,7 @@ impl Encoder {
             seq_display_base: 0,
             trace: None,
             source_opening: false,
+            opening_class: None,
             observations: None,
         }
     }
@@ -569,9 +571,17 @@ impl Encoder {
         {
             return Err(Error::SecondSinglePicture);
         }
-        let classify_source = self.source_opening
-            && self.planner.next_display() + self.pending.len() as u64 == self.seq_display_base;
-        let swap = classify_source && self.shows_other_content(core::iter::once(&frame));
+        let classify_source =
+            self.source_opening && self.other.is_some() && self.planner.next_display() == 0;
+        if classify_source
+            && self.opening_class.is_none()
+            && self.pending.len() < self.row.lookahead_frames.min(self.planner.key_distance())
+        {
+            self.opening_class = crate::screen::is_screen_content(self.lookahead.backend, &frame);
+        }
+        let swap = classify_source
+            && self.pending.is_empty()
+            && self.opening_class == Some(!self.lookahead.is_screen);
         let backend = self.lookahead.backend;
         let frame = match &self.resized {
             Some(coded) => frame.resized_with(backend, coded)?,
@@ -769,6 +779,9 @@ impl Encoder {
     /// Whether the next frame, the first one of a scene, and the frames after it
     /// up to the next key frame need the other preset row.
     fn needs_other_row(&self) -> bool {
+        if self.source_opening && self.other.is_some() && self.planner.next_display() == 0 {
+            return self.opening_class == Some(!self.lookahead.is_screen);
+        }
         let frames = self.planner.key_distance().min(self.row.lookahead_frames);
         self.shows_other_content(self.pending.iter().take(frames).map(Arc::as_ref))
     }
