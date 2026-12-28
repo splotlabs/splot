@@ -8,9 +8,8 @@ import re
 from fractions import Fraction
 from statistics import median
 
-from measure import ivf, percent_order
-
 from fronts import diagnostic, positive
+from frozen import measure
 from instrument import CAP
 
 NS = 1_000_000_000
@@ -63,7 +62,9 @@ def parse(trace, score, stream):
     frames = score["frames"]
     if not 0 < frames <= CAP or trace.stat().st_size > 256 * (frames + 10):
         raise ValueError("outside diagnostic event budget")
-    bits, pts = ivf(stream, frames, Fraction(score["fps"]), (score["width"], score["height"]))
+    bits, pts = measure.ivf(
+        stream, frames, Fraction(score["fps"]), (score["width"], score["height"])
+    )
     if score["packets"] != len(bits):
         raise ValueError("packet count mismatch")
     with trace.open(newline="") as file:
@@ -161,7 +162,7 @@ def reduce_trace(trace, score, stream, clock, process):
     }
     if len(packets) > 1:
         intervals = [b - a for a, b in itertools.pairwise(packets)]
-        result["p99_packet_interval_s"] = percent_order(intervals, 0.99) / NS
+        result["p99_packet_interval_s"] = measure.percent_order(intervals, 0.99) / NS
     if uncertainty > result["first_packet_s"] * 0.03:
         result["measurement_gaps"].append("launch uncertainty exceeds 3% of first packet")
     ticks = clock["ticks_per_s"]

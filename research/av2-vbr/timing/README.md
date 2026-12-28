@@ -102,6 +102,8 @@ For a frozen run repeat the commands with the candidate checkout, clean candidat
 
 ## Run one job at a time
 
+Start in a clean shell with default SIMD. Remove any `SPLOT_OBSERVE`, `SPLOT_RND_*` or forced `SPLOT_SIMD` values from earlier research work. The runner rejects traced points, command overrides and mismatched prediction structures. Keep each arm's code and supported flags explicit.
+
 Connect AC power, stop competing work and check power and cooling policy. On Linux expose the hybrid CPU masks, SMT siblings, governor, RAPL limits, core temperatures and throttle counters through sysfs. On macOS use native arm64 and the standard scheduler. Use a fresh output directory for every run. Setup prints the suite and plan hashes. Check the printed plan digest against the reviewed host-local lock before launching the timing runner.
 
 ```sh
@@ -147,7 +149,7 @@ Linux pins both sides to the same sorted P-cores, one logical sibling per core. 
 
 ## Inspect diagnostic runs
 
-For one existing development score, the following commands preflight, measure and replay the result. `POINT` is the directory containing the untraced `requested.json`, `scored.json`, process receipts, logs and canonical `out.ivf`. Preflight works without a binding if only the score needs checking. Frozen and calibration inputs require the locked plan interface above. Use `--point NAME` with that interface for a specific Splot point.
+For one existing development score, the following commands preflight, measure and replay the result. `POINT` is the directory containing the untraced `requested.json`, `scored.json`, process receipts, logs and canonical `out.ivf`. Preflight works without a binding if only the score needs checking. Quiet development scores retain the exact arguments and require traced repetitions to establish the analysis count and boundary. The formal paired run separately requires both pass logs from scoring. Frozen and calibration inputs require the locked plan interface above. Use `--point NAME` with that interface for a specific Splot point.
 
 ```sh
 python3 latency.py "$POINT" --binding "$PROBE_BASE" --check-only
@@ -176,6 +178,8 @@ Optional `scores/POINT/latency.json` must match `input_sha256`, `ivf_sha256`, `e
 Archive `request.json`, `verified.json`, every `trial.json`, stderr, process JSON, attempt and pair receipts, `summary.json`, and the scoring directories. `audit.py` independently recomputes accepted medians and cost matches from per-process JSON. Timing eligibility requires both ratios of medians and median paired ratios within ±5% for both wall and CPU at **every** target. Fronts report measured alternatives only. Minimize wall, CPU, payload rate and absolute error while maximizing XPSNR-Y, weighted XPSNR and worst-second Y. Exact ties use the lexicographically first point. The separate quality screen requires at least the anchor's three quality values at no greater achieved rate. Unmatched and blocked pairs remain visible.
 
 A clean timing receipt alone cannot establish leadership. Pass matched rows to the common `report.py` analysis for BD-rate, interpolation sensitivity, title-level uncertainty and additional points. Review throughput, class losses, failed comparisons, 1.10× latency and 1.02× RSS guards, rate errors, burst, recode counts and independent diagnostics. The `at_observed_rates` field flags worst or last-second losses above 0.5 dB, p95 jumps worsening above 0.5 dB and peak or p95 packet ratios above 1.20×. Different achieved rates require a delivered-rate match for these guards. Check repeated and cross-thread hashes for the same title, setting and rate. Independently decode any cross-platform variation. Never pool hosts or use the whole-CPU diagnostic as a substitute for the fixed budgets.
+
+Use the [temporal replay](../temporal/README.md) to distinguish exact measured windows, near observations and rate interpolation. Keep unmatched windows and any unobserved recode counts visible. A near rate or interpolated score cannot clear a measured guard.
 
 After copying the five timed result directories into one evidence folder, run the cross-host audit. The check rejects an incomplete native set, changed workloads, incorrect CPU budgets, altered job commands or process costs, environmental drift, reordered trials and within-host Splot hash differences. It reports cross-host and rival hash differences for investigation. This is a receipt check. A release decision still requires the separate quality and performance gates.
 

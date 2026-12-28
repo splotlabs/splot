@@ -246,3 +246,18 @@ class ProbeTests(TimingFixture):
             latency.main()
             process.assert_not_called()
         self.assertFalse((self.folder / "latency.raw").exists())
+
+    def test_quiet_development_command_needs_a_full_probe(self):
+        request = self.folder / "requested.json"
+        campaign.write_json(request, dict(load(request), audit=False))
+        path = self.folder / "scored.json"
+        data = dict(load(path), audit=False)
+        argv = data["processes"][0]["argv"]
+        argv[argv.index("--progress") + 1] = "off"
+        campaign.write_json(path, data)
+        campaign.write_json(self.folder / "encode1.json", data["processes"][0])
+        (self.folder / "encode1.stderr").write_text("")
+        self.job, self.score = latency.recorded_point(self.folder)
+        with self.assertRaisesRegex(ValueError, "both pass logs"):
+            latency.native.verify_score(self.folder, self.job, {}, self.exe, {})
+        self.assertEqual(self.execute(self.fake)["pass1_wall_s"], 1.13)

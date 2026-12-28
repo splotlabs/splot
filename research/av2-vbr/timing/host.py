@@ -12,6 +12,13 @@ from pathlib import Path
 CPU = Path("/sys/devices/system/cpu")
 
 
+def check_environment():
+    if any(key.startswith("SPLOT_RND_") or key == "SPLOT_OBSERVE" for key in os.environ):
+        raise ValueError("unset experimental Splot overrides and tracing")
+    if os.environ.get("SPLOT_SIMD", "auto") != "auto":
+        raise ValueError("use default SIMD selection")
+
+
 def read(path):
     try:
         return path.read_text().strip()

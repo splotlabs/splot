@@ -48,17 +48,17 @@ def recorded_point(folder):
     path = Path(params["source"]).resolve()
     verify_input(path, params["input_sha256"])
     binary_sha = digest(campaign.tool(params["binary"]))
-    score = native.verify_score(folder, params, campaign.y4m(path), binary_sha, {})
+    # A quiet development command still records --two-pass in argv. Its traced repeats
+    # must independently prove all analysis counts and the boundary before pass two.
+    score = native.verify_score(
+        folder, params, campaign.y4m(path), binary_sha, {}, require_logs=bool(params.get("audit"))
+    )
     return params, score
 
 
 def command(job, score, probe):
     check_match(score, probe)
-    if any(
-        str(arg).startswith(("--stats", "--progress", "--trace", "--output", "-o"))
-        for arg in job.get("extra", [])
-    ):
-        raise ValueError("incompatible diagnostic arguments")
+    native.check_job(job)
     (cmd,) = campaign.commands(
         probe["probe"], dict(job, audit=False), Path(job["source"]).resolve(), score
     )
@@ -212,6 +212,7 @@ def main():
     mode.add_argument("--check-only", action="store_true")
     mode.add_argument("--audit", action="store_true")
     args = cli.parse_args()
+    host.check_environment()
     info = host.inventory()
     jobs = points(args, info)
     probes = [binding(p) for p in args.binding]

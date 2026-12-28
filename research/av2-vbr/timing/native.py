@@ -195,8 +195,33 @@ def verify_quality(folder, data, bits, pts):
             raise ValueError(f"archived {field} disagrees with reference scores")
 
 
-def verify_score(folder, params, meta, binary_sha, tool_hashes):
+def check_job(params):
+    flags = params.get("extra", [])
+    if params.get("trace") or params.get("experiment"):
+        raise ValueError("use untraced campaign points with no experimental environment")
+    if flags and params["engine"] != "splot":
+        raise ValueError("competitor overrides must be explicit campaign settings")
+    reserved = {
+        "--stats",
+        "--progress",
+        "--trace",
+        "--output",
+        "--two-pass",
+        "--threads",
+        "--preset",
+        "--bitrate",
+        "--keyint",
+        "--content",
+        "--rc",
+        "--limit",
+    }
+    if any(str(arg).startswith("-o") or str(arg).partition("=")[0] in reserved for arg in flags):
+        raise ValueError("extra arguments override the measured command or enable diagnostics")
+
+
+def verify_score(folder, params, meta, binary_sha, tool_hashes, *, require_logs=True):
     data = load(folder / "scored.json")
+    check_job(data)
     for key, value in {**params, **meta, **tool_hashes, "exe_sha256": binary_sha}.items():
         if params["split"] == "dev" and key in ("class", "setting") and key not in data:
             continue
@@ -250,7 +275,7 @@ def verify_score(folder, params, meta, binary_sha, tool_hashes):
     elif (folder / "pass.log").exists():
         raise ValueError("stale statistics")
     campaign.check_passes(
-        params["engine"], params["passes"], logs, data["analysis_bytes"], audit=True
+        params["engine"], params["passes"], logs, data["analysis_bytes"], audit=require_logs
     )
     if params["engine"] == "nyav2":
         if data["analysis_bytes"]:
@@ -280,6 +305,7 @@ def verify_score(folder, params, meta, binary_sha, tool_hashes):
 def validate_manifest(plan, manifest, info):
     if plan["mode"] not in ("development", "frozen"):
         raise ValueError("no approved run")
+    host.check_environment()
     if plan["mode"] == "frozen" and plan["host"] not in ("intel", "apple"):
         raise ValueError("cannot consume holdouts on development hardware")
     count = host.placement(info, plan["host"], plan["budget"], plan["cpus"])
@@ -325,11 +351,7 @@ def validate_manifest(plan, manifest, info):
     settings = {}
     for name in sorted(jobs):
         params = jobs[name]
-        if any(
-            str(arg).startswith(("--stats", "--progress", "--trace", "--output", "-o"))
-            for arg in params.get("extra", [])
-        ):
-            raise ValueError("timed extras cannot override outputs or enable diagnostics")
+        check_job(params)
         if (
             params["threads"] != count
             or params.get("cpus", []) != plan["cpus"]
@@ -357,6 +379,15 @@ def validate_manifest(plan, manifest, info):
         )
         if settings.setdefault(params["setting"], setting) != setting:
             raise ValueError("one setting refers to multiple encoder configurations")
+    for a, b in plan["pairs"]:
+        left, right = jobs[a], jobs[b]
+        if a == b or left["setting"] == right["setting"]:
+            raise ValueError("no distinct comparator")
+        for field in ("input_sha256", "title_id", "class", "target_kbps", "keyint"):
+            if left[field] != right[field]:
+                raise ValueError(f"{field} mismatch before encoding")
+        if ("--low-delay" in left.get("extra", [])) != ("--low-delay" in right.get("extra", [])):
+            raise ValueError("prediction structures differ")
     return tools
 
 
@@ -386,8 +417,6 @@ def prepare(plan, manifest, scores, info):
             row["diagnostic_gaps"].append("SVT logical processor level does not pin workers")
         rows[name] = row
     for a, b in plan["pairs"]:
-        if a == b or rows[a]["setting"] == rows[b]["setting"]:
-            raise ValueError("no distinct comparator")
         check_pairs([rows[a]], [rows[b]], KEYS + ("class", "suite"))
     return rows
 

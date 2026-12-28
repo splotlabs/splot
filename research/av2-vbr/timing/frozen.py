@@ -11,6 +11,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "bench"))
+import measure
+import smoke
 from qualification import manifest
 from report import extra_points
 
@@ -64,14 +66,14 @@ def sources():
         bench / name
         for name in (
             "campaign.py",
-            "measure.py",
             "report.py",
-            "smoke.py",
             "build-score.sh",
             "frame_score.rs",
         )
     ]
-    files.extend([Path(manifest.__file__), manifest.HISTORY])
+    files.extend(
+        [Path(measure.__file__), Path(smoke.__file__), Path(manifest.__file__), manifest.HISTORY]
+    )
     files.extend(p for p in Path(__file__).parent.glob("*.py") if not p.name.startswith("test_"))
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}
 

@@ -7,13 +7,14 @@ import itertools
 from fractions import Fraction
 from pathlib import Path
 
-from smoke import SAMPLES
-
 import host
 import setup_plan
+from frozen import smoke
 from native import campaign, digest, ivf, load, rate_metrics, verify_input
 
-INPUTS = dict(SAMPLES, tile="98da33cb2a5b414fc6b651ae3a52ca84407168cdb95c4bd2eafb7ed1d8e710f5")
+INPUTS = dict(
+    smoke.SAMPLES, tile="98da33cb2a5b414fc6b651ae3a52ca84407168cdb95c4bd2eafb7ed1d8e710f5"
+)
 
 
 def payload(stream, meta, target):
@@ -133,6 +134,7 @@ def main():
     parser.add_argument("avmdec")
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
+    host.check_environment()
     hardware = host.inventory()
     configs = [setup_plan.placement(hardware, args.profile, budget) for budget in ("1T", "4T")]
     programs = {k: campaign.tool(getattr(args, k)) for k in ("stock", "candidate", "avmdec")}

@@ -4,6 +4,7 @@
 
 import json
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -124,6 +125,19 @@ class TimingFixture(unittest.TestCase):
 
 
 class TimingTests(TimingFixture):
+    def test_external_launch_without_pythonpath(self):
+        for script in ("audit", "instrument", "latency", "native", "sanity", "setup_plan"):
+            path = Path(__file__).resolve().with_name(f"{script}.py")
+            check = subprocess.run(
+                [sys.executable, "-E", "-B", "-S", path, "--help"],
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(check.returncode, 0, f"{script} failed: {check.stderr}")
+
     def prepare(self):
         with patch.object(native, "verify_build"):
             return native.prepare(self.plan, self.manifest, self.root, self.info)
@@ -338,6 +352,22 @@ class TimingTests(TimingFixture):
         ]
         with patch.object(sys, "argv", argv), self.assertRaisesRegex(SystemExit, "No-go"):
             native.main()
+
+    def test_request_overrides_and_mismatches(self):
+        for key in ("SPLOT_SIMD", "SPLOT_RND_ALLOC", "SPLOT_OBSERVE"):
+            with patch.dict("os.environ", {key: "forced"}), self.assertRaises(ValueError):
+                host.check_environment()
+        for flags in (["--progress=on"], ["--threads", "4"], ["--rc=cbr"], ["--two-pass"]):
+            with self.assertRaisesRegex(ValueError, "override"):
+                native.check_job(dict(self.jobs["a"], extra=flags))
+        with self.assertRaisesRegex(ValueError, "untraced"):
+            native.check_job(dict(self.jobs["a"], trace=True))
+        self.jobs["b"].update(extra=["--low-delay"])
+        with self.assertRaisesRegex(ValueError, "prediction"):
+            self.prepare()
+        self.jobs["b"].update(extra=[], keyint=60)
+        with self.assertRaisesRegex(ValueError, "keyint"):
+            self.prepare()
 
     def test_invalid_times_and_order(self):
         for value in (0, -1, float("inf"), float("nan")):
