@@ -1039,22 +1039,20 @@ fn col_rows<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
 #[inline]
 #[target_feature(enable = "avx2")]
 fn inputs_fit(t: Avx2, coeffs: &[i32], dequant: Option<&FlatDequant>) -> bool {
+    use fearless_simd::prelude::*;
     let (chunks, rest) = coeffs.as_chunks::<8>();
-    let mut tail = [0i32; 8];
-    for (slot, &coeff) in tail.iter_mut().zip(rest) {
-        *slot = coeff;
+    let mut peak = u32x8::splat(t, 0);
+    if !rest.is_empty() {
+        let Ok(last) = <&[i32; 4]>::try_from(rest) else {
+            return false;
+        };
+        let row = i32x4::load_array_ref(t, last);
+        peak = t.combine_i32x4(row, row).abs().bitcast::<u32x8<_>>();
     }
-    let mut largest = _mm256_abs_epi32(i32x8::load_array(t, tail).into());
     for chunk in chunks {
-        let lanes = _mm256_abs_epi32(i32x8::load_array_ref(t, chunk).into());
-        largest = _mm256_max_epu32(largest, lanes);
+        peak = peak.max(i32x8::load_array_ref(t, chunk).abs().bitcast::<u32x8<_>>());
     }
-    let halves = _mm_max_epu32(
-        _mm256_castsi256_si128(largest),
-        _mm256_extracti128_si256::<1>(largest),
-    );
-    let pairs = _mm_max_epu32(halves, _mm_shuffle_epi32::<0x4E>(halves));
-    let largest = _mm_cvtsi128_si32(_mm_max_epu32(pairs, _mm_shuffle_epi32::<0x55>(pairs))) as u32;
+    let largest = peak.reduce_max();
     let level = match dequant {
         Some(dq) => (u64::from(largest) * u64::from(dq.dc.max(dq.ac)) + 4) >> (3 + dq.denom_shift),
         None => u64::from(largest),
