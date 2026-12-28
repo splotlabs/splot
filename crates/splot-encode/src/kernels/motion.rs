@@ -15,7 +15,7 @@ use splot_recon::ReconSample;
 use super::distortion::{
     byte_sad, bytes8x4, bytes16x2, group_sads, load8x2, pair_groups, sample_sad, window,
 };
-use super::{copy_short, lanes32};
+use super::{BlockDims, copy_short, lanes32};
 
 /// The positions one SAD call scores, one sample apart horizontally.
 pub(crate) const WAYS: usize = 4;
@@ -312,10 +312,66 @@ pub(crate) fn nine_sads<S: Simd>(
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = simd.level().as_avx2() {
         let mut out = [0; 9];
-        byte_offsets(t, source, reference, &mut out);
+        byte_offsets::<8, 8>(t, source, reference, &mut out);
         return out;
     }
     block_sads(simd, source, reference, [0, 1, 2, 3, 4, 5, 6, 7, 8])
+}
+
+/// The fewest offsets that [`byte_offsets`] takes for bytes `width` samples wide.
+#[inline]
+fn least_offsets(width: usize) -> usize {
+    if width == 4 { 13 } else { 9 }
+}
+
+/// The SADs of a byte block at `out.len()` consecutive horizontal offsets;
+/// `false`, with `out` as it was, for a block, a count or a CPU without a
+/// kernel that compares offsets together.
+#[inline]
+pub(super) fn sad_offsets(
+    backend: Option<SimdBackend>,
+    src: (&[u8], usize),
+    refs: (&[u8], usize),
+    dims: BlockDims,
+    out: &mut [u32],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if out.len() < least_offsets(dims.width()) {
+            return false;
+        }
+        if dims == BlockDims::SQUARE_8
+            && out.len() >= 18
+            && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
+            && splot_recon::encode_v4::motion::sad8x8_row_v4(v4, src, refs, out)
+        {
+            return true;
+        }
+        super::encode_simd!(backend, simd => {
+            let Some(t) = simd.level().as_avx2() else {
+                return false;
+            };
+            match (dims.width(), dims.height()) {
+                (4, 4) => byte_offsets::<4, 4>(t, src, refs, out),
+                (4, 8) => byte_offsets::<4, 8>(t, src, refs, out),
+                (4, 16) => byte_offsets::<4, 16>(t, src, refs, out),
+                (4, 32) => byte_offsets::<4, 32>(t, src, refs, out),
+                (8, 4) => byte_offsets::<8, 4>(t, src, refs, out),
+                (8, 8) => byte_offsets::<8, 8>(t, src, refs, out),
+                (8, 16) => byte_offsets::<8, 16>(t, src, refs, out),
+                (16, 4) => byte_offsets::<16, 4>(t, src, refs, out),
+                (16, 8) => byte_offsets::<16, 8>(t, src, refs, out),
+                (32, 4) => byte_offsets::<32, 4>(t, src, refs, out),
+                _ => return false,
+            }
+            true
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (backend, src, refs, dims, out);
+        false
+    }
 }
 
 #[inline]
@@ -325,79 +381,86 @@ pub(super) fn sad8x8_row<T: ReconSample>(
     reference: (&[T], usize),
     out: &mut [u32],
 ) {
-    #[cfg(target_arch = "x86_64")]
-    if out.len() >= 9
-        && let (Some(a), Some(b)) = (T::u8_slice(source.0), T::u8_slice(reference.0))
-    {
-        let (src, refs) = ((a, source.1), (b, reference.1));
-        if out.len() >= 18
-            && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
-            && splot_recon::encode_v4::motion::sad8x8_row_v4(v4, src, refs, out)
-        {
-            return;
-        }
-        return super::encode_simd!(backend, simd => {
-            if let Some(t) = simd.level().as_avx2() {
-                byte_offsets(t, src, refs, out);
-            } else {
-                fill_sads(simd, source, reference, 0..out.len(), out);
-            }
-        });
-    }
     super::encode_simd!(backend, simd => fill_sads(simd, source, reference, 0..out.len(), out));
 }
 
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
-    /// Each 128-bit lane compares two four-byte halves at eight consecutive offsets.
-    /// A final eight-byte SAD on the upper halves supplies the ninth offset.
+    /// Each 128-bit lane compares two groups of four bytes of a row at eight
+    /// consecutive offsets. The groups of a block 4 samples wide are the same
+    /// samples, four offsets apart. An eight-byte SAD on the upper halves
+    /// supplies the last offset.
     #[inline]
-    fn byte_offsets(t: Avx2, source: (&[u8], usize), reference: (&[u8], usize), out: &mut [u32]) {
+    fn byte_offsets<const W: usize, const H: usize>(
+        t: Avx2,
+        source: (&[u8], usize),
+        reference: (&[u8], usize),
+        out: &mut [u32],
+    ) {
         use core::arch::x86_64::*;
         use fearless_simd::SimdInto as _;
-        let (src, ss) = source;
-        let (refs, rs) = reference;
-        let src = window(src, ss, 8, 8);
-        let pair = |i: usize| {
-            let row =
-                |y: usize| _mm_set1_epi64x(i64::from_le_bytes(src[y * ss..].as_chunks().0[0]));
-            _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(row(i)), row(i + 1))
+        let ((src, ss), (refs, rs)) = (source, reference);
+        let src = window(src, ss, H, W);
+        const { assert!(W * H <= 256 && W.div_ceil(8) * H <= 32) };
+        let cols = W.div_ceil(8);
+        let mut rows = [_mm256_setzero_si256(); 16];
+        for (i, pair) in rows[..cols * H / 2].iter_mut().enumerate() {
+            let group = |y: usize| {
+                let row = &src[y * ss + i % cols * 8..];
+                if W == 4 {
+                    _mm_set1_epi32(i32::from_le_bytes(row.as_chunks().0[0]))
+                } else {
+                    _mm_set1_epi64x(i64::from_le_bytes(row.as_chunks().0[0]))
+                }
+            };
+            let y = i / cols * 2;
+            *pair = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(group(y)), group(y + 1));
+        }
+        let costs = |sums: __m256i| -> u32x8<_> {
+            let (lo, hi) = (
+                _mm256_castsi256_si128(sums),
+                _mm256_extracti128_si256::<1>(sums),
+            );
+            _mm256_cvtepu16_epi32(_mm_add_epi16(lo, hi)).simd_into(t)
         };
-        let rows = [pair(0), pair(2), pair(4), pair(6)];
-        let last = out.len() - 9;
+        let last = out.len() - least_offsets(W);
         let mut x = 0;
         loop {
-            let block = window(&refs[x..], rs, 8, 16);
-            let row = |y: usize| u8x16::from_slice(t, &block[y * rs..][..16]).into();
-            let mut sums = _mm256_setzero_si256();
+            let block = window(&refs[x..], rs, H, cols * 8 + 8);
+            let mut sums = [_mm256_setzero_si256(); 2];
             let mut end = _mm256_setzero_si256();
-            for (i, &a) in rows.iter().enumerate() {
-                let b = _mm256_inserti128_si256::<1>(
-                    _mm256_castsi128_si256(row(2 * i)),
-                    row(2 * i + 1),
-                );
-                let lo = _mm256_mpsadbw_epu8::<0>(b, a);
-                let hi = _mm256_mpsadbw_epu8::<0x2d>(b, a);
-                sums = _mm256_add_epi16(sums, _mm256_add_epi16(lo, hi));
+            for (i, &a) in rows[..cols * H / 2].iter().enumerate() {
+                let group =
+                    |y: usize| u8x16::from_slice(t, &block[y * rs + i % cols * 8..][..16]).into();
+                let y = i / cols * 2;
+                let b =
+                    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(group(y)), group(y + 1));
+                sums[0] = _mm256_add_epi16(sums[0], _mm256_mpsadbw_epu8::<0>(b, a));
+                sums[1] = _mm256_add_epi16(sums[1], _mm256_mpsadbw_epu8::<0x2d>(b, a));
                 if x == last {
                     end = _mm256_add_epi64(end, _mm256_sad_epu8(a, b));
                 }
             }
-            let both = _mm_add_epi16(
-                _mm256_castsi256_si128(sums),
-                _mm256_extracti128_si256::<1>(sums),
-            );
-            let costs: u32x8<_> = _mm256_cvtepu16_epi32(both).simd_into(t);
-            costs.store_slice(&mut out[x..x + 8]);
+            if W == 4 {
+                costs(sums[0]).store_slice(&mut out[x..x + 8]);
+                costs(sums[1]).store_slice(&mut out[x + 4..x + 12]);
+            } else {
+                costs(_mm256_add_epi16(sums[0], sums[1])).store_slice(&mut out[x..x + 8]);
+            }
             if x == last {
                 let tail = _mm_add_epi64(
                     _mm256_castsi256_si128(end),
                     _mm256_extracti128_si256::<1>(end),
                 );
-                out[x + 8] = _mm_extract_epi32::<2>(tail) as u32;
+                let tail = _mm_extract_epi32::<2>(tail) as u32;
+                if W == 4 {
+                    out[x + 12] = tail - out[x + 8];
+                } else {
+                    out[x + 8] = tail;
+                }
                 break;
             }
-            x = (x + 8).min(last);
+            x = (x + if W == 4 { 12 } else { 8 }).min(last);
         }
     }
 );

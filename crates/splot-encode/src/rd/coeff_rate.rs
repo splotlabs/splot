@@ -111,6 +111,10 @@ impl SymbolSink for RateSink {
         self.bits += unary_cost(value, max_bits);
         Ok(())
     }
+
+    fn rate(&self) -> u64 {
+        self.bits.0
+    }
 }
 
 /// The rate of the coefficient syntax of `tx` with row-major adjusted `levels`;

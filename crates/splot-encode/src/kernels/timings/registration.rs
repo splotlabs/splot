@@ -58,21 +58,17 @@ impl<'a> Implementation<'a> {
         }
     }
 
-    pub(in crate::kernels) fn offset_row(bytes: bool, count: usize) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        if bytes && count >= 18 && crate::test_simd_backend().avx512_v4().is_some() {
-            return Self::new(
-                "encoder-sad-row-offsets",
-                KernelSource::NativeSimd("avx512"),
-            );
+    pub(in crate::kernels) fn offset_row(native: bool, v4: bool) -> Self {
+        let name = "encoder-sad-row-offsets";
+        let v4 = v4 && crate::test_simd_backend().name() == "avx512";
+        if native {
+            Self::new(
+                name,
+                KernelSource::NativeSimd(if v4 { "avx512" } else { "avx2" }),
+            )
+        } else {
+            name.into()
         }
-        #[cfg(target_arch = "x86_64")]
-        if bytes && count >= 9 && encoder_level().as_avx2().is_some() {
-            return Self::new("encoder-sad-row-offsets", KernelSource::NativeSimd("avx2"));
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = (bytes, count);
-        "encoder-sad-row-offsets".into()
     }
 
     fn production(mut self) -> Self {
