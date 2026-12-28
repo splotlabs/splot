@@ -1117,6 +1117,7 @@ impl Encoder {
             low_delay,
             goes_on,
             noise: tpl::quantization_noise(self.base_qindex_estimate(), self.config.bit_depth),
+            xpsnr_aq: self.row.xpsnr_aq,
         };
         let model = tpl::analyze(&mut self.lookahead, &plan, coded_before, tpl_opts);
         self.cancel.check()?;
@@ -1179,6 +1180,12 @@ impl Encoder {
                     .map_or((model.complexity, model.min_complexity), |source| {
                         crate::screen::key_complexity(self.lookahead.backend, source)
                     });
+                let complexity = if scaled {
+                    complexity
+                } else {
+                    let moved = u128::from(complexity) * u128::from(model.moved_complexity);
+                    (moved / u128::from(model.complexity.max(1))) as u64
+                };
                 FramePlanInfo {
                     frame_index: frame.frame_index,
                     display_index: frame.display_index,
