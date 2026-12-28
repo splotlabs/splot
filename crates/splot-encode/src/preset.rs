@@ -261,6 +261,13 @@ pub struct PresetParams {
     /// blocks against the frame (`tpl::ssim_lambda_log2`). `25` in natural
     /// rows, `0` in screen rows; `Tune::Ssim` and `Tune::Vq` set 30.
     pub ssim_aq: u8,
+    /// XPSNR adaptive quantization in percent: in key and base frames each
+    /// superblock moves its lambda and qindex, and each leaf its lambda, by this
+    /// share of the XPSNR weight of its source blocks against the frame
+    /// (`xpsnr::Activity::superblock_moves`). It adds to `tpl_delta_q`. A value
+    /// above 0 sets `ssim_aq` to 0. A configured mini-GOP size below 8 frames then
+    /// takes 60% of the value, and 0 for screen content. `0` in every row.
+    pub xpsnr_aq: u8,
     /// Segmentation (§ 5.18.7.1), `0..=2`: `0` off; `1` codes a source
     /// activity map of 4 `SEG_LVL_ALT_Q` segments; `2` enables
     /// `enable_ext_seg` (16 segments), `SEG_LVL_GLOBALMV` / `SEG_LVL_SKIP` on
