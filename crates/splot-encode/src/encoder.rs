@@ -341,21 +341,13 @@ impl Encoder {
         if let RateControlMode::ConstantQp { .. } = probe.rate_control {
             return Self::new(probe);
         }
-        struct Fixed(u16);
-        impl RateController for Fixed {
-            fn frame_qp(&mut self, _: &FramePlanInfo) -> u16 {
-                self.0
-            }
-            fn window_base_qindex(&self) -> Option<u16> {
-                Some(self.0)
-            }
-            fn update(&mut self, _: &FrameStats) {}
-        }
         let rows = probe.validated_presets(|_, _| {})?;
         Self::open(
             probe,
             &rows,
-            Box::new(Fixed(crate::rate_control::probe::qp(source)?)),
+            Box::new(crate::rate_control::probe::Fixed(
+                crate::rate_control::probe::qp(source)?,
+            )),
             false,
         )
     }
@@ -1819,6 +1811,9 @@ fn rate_controller(config: &Config) -> Result<Box<dyn RateController + Send>> {
             Box::new(Crf { crf })
         }
         RateControlMode::Vbr { bitrate_kbps } => {
+            if let Some(q) = crate::rate_control::probe::endpoint(config)? {
+                return Ok(Box::new(q));
+            }
             Box::new(Vbr::new(bitrate_kbps, config.frame_rate)?.experiment(config, bitrate_kbps)?)
         }
         RateControlMode::Cbr {

@@ -4,6 +4,34 @@
 use super::{BitDepth, RateControlMode, first_fitting_qindex, max_qindex, step};
 use crate::{Config, Error, Result};
 
+pub(crate) struct Fixed(pub u16);
+
+impl super::RateController for Fixed {
+    fn frame_qp(&mut self, _: &super::FramePlanInfo) -> u16 {
+        self.0
+    }
+    fn window_base_qindex(&self) -> Option<u16> {
+        Some(self.0)
+    }
+    fn update(&mut self, _: &super::FrameStats) {}
+}
+
+pub(crate) fn endpoint(config: &Config) -> Result<Option<Fixed>> {
+    if config.first_pass.is_empty() {
+        return Ok(None);
+    }
+    Ok(match std::env::var("SPLOT_RND_BOUND").as_deref() {
+        Err(_) => None,
+        Ok("best") => Some(Fixed(1)),
+        Ok("worst") => Some(Fixed(max_qindex(config.bit_depth))),
+        _ => {
+            return Err(Error::Unsupported {
+                what: "unknown quantizer bound",
+            });
+        }
+    })
+}
+
 fn target(depth: BitDepth, size: (u32, u32), fps: (u32, u32), rate: u32, power: u32) -> u16 {
     // At equal bits per coded pixel, the probe's area cancels. Set the test
     // pivot at one bit per eight luma samples and bound travel to two octaves.
