@@ -1146,9 +1146,9 @@ fn cbr_keeps_a_whole_wave_inside_the_buffer() {
 /// four fifths or all of its size: simulated frames, with a key frame every 30,
 /// never underflow or overflow it, and the first second spends more the
 /// fuller the buffer starts.
-/// A layer that costs more than planned raises the qindex of the next layer, and
-/// less than planned lowers it by half a step octave at most. A layer without a
-/// coded frame takes the size error of the layer below it.
+/// A layer that costs more than planned raises the qindex of the next layer. One
+/// that costs less leaves its bits to the next base frame. A layer without a coded
+/// frame takes the size error of the layer below it.
 #[test]
 fn vbr_fits_the_next_layer_to_the_size_of_the_last() {
     let window: Vec<_> = (0..16)
@@ -1170,7 +1170,29 @@ fn vbr_fits_the_next_layer_to_the_size_of_the_last() {
     };
     assert_eq!(next(4), 0);
     assert!((20..=30).contains(&next(8)), "{}", next(8));
-    assert_eq!(next(1), -12);
+    assert_eq!(next(1), 0);
+}
+
+/// The last plans of a clip repay the whole debt, and its last frame takes the bits
+/// that are left, however much finer than the frames before it.
+#[test]
+fn the_last_frame_takes_what_is_left() {
+    let window: Vec<_> = (0..4).map(|i| plan(i, FrameType::Inter, 0)).collect();
+    let last = |spent: u64| {
+        let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+        for (i, frame) in window.iter().enumerate() {
+            vbr.plan_window(&window[i..]);
+            let qindex = vbr.frame_qp(frame);
+            if i == 3 {
+                return (qindex, vbr.predict(frame, qindex));
+            }
+            vbr.update(&stats(i as u64, qindex, spent));
+        }
+        unreachable!()
+    };
+    let (qindex, bits) = last(9_000);
+    assert!((12_000..=13_000).contains(&bits), "{bits} bits at {qindex}");
+    assert_eq!(last(14_000).0, max_qindex(BitDepth::Eight));
 }
 
 #[test]

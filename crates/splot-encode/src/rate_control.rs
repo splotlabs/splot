@@ -348,8 +348,7 @@ struct OpenPlan {
     budget: u64,
     /// Whether no later frame can repay what these frames overspend.
     is_last: bool,
-    /// The lowest base that a smaller size than planned allows.
-    lowest: u16,
+    base: u16,
 }
 
 /// The least that a plan with the budget `target` gets while it repays a debt.
@@ -778,7 +777,9 @@ impl RateController for Vbr {
     /// In CBR, defer part of the opening debt without deferring any initial
     /// buffer deficit. Windows with no new frames settle up within the excess.
     /// Screen content has its own projection and step limits, and settles up in its
-    /// last [`VBR_HORIZON_FRAMES`] only: a page can still change before those.
+    /// last 8 frames only: a page can still change before those. The limit on how
+    /// fast natural frames get finer keeps bits for later ones, so the last frame of
+    /// a clip has none.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         let first = window.first();
         let screen = first.filter(|info| info.is_screen);
@@ -826,7 +827,8 @@ impl RateController for Vbr {
         let desired = self.fit_window(window, budget as u64, max);
         let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);
         let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
-        let min = if inter && !is_first && !buffer_high {
+        let is_last_frame = ending && frames == 1;
+        let min = if inter && !is_first && !buffer_high && !is_last_frame {
             let credit = -self.drift.min(0);
             let base_only = self.horizon == 1
                 && frames > 1
@@ -852,12 +854,13 @@ impl RateController for Vbr {
             is_started: false,
             budget: budget as u64,
             is_last: ending,
-            lowest: self.base.saturating_sub(INTER_QINDEX_DROP).max(1),
+            base: self.base,
         };
     }
 
     /// The frames of a mini-GOP get their qindex layer by layer. Fit the base of the
-    /// next layer to what the layers before it left of the window budget.
+    /// next layer to what the layers before it left of the window budget. Bits to
+    /// spare are for the next base frame, which more frames predict from.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
         let is_next = |frame: &FramePlanInfo| frame.frame_index == info.frame_index;
         if let Some(at) = self.open.frames.iter().position(is_next) {
@@ -870,7 +873,7 @@ impl RateController for Vbr {
                     .budget
                     .max(least_budget(target, self.open.is_last));
                 let desired = self.fit_window(window, budget, highest_base(window, info.bit_depth));
-                self.base = desired.max(self.open.lowest);
+                self.base = desired.max(self.open.base);
             }
             self.open.frames.remove(0);
             self.open.is_started = true;
