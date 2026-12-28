@@ -21,7 +21,7 @@ use super::shape_search::{
     Above, Bound, Fork, Link, NO_LIMIT, Need, Place, ShapeResult, ShapeSearch, ShapeState,
     SharedSearch, Stage, Visit, levels, lock,
 };
-use super::{Result, TrialCoder, TrialScratch, node_hash, replays};
+use super::{Result, TrialCoder, TrialScratch, replays};
 use crate::encoder_syntax::{IntraTileSyntax, Partition, PartitionNode, SyntaxSnapshot};
 use crate::fast_hash::FastMap;
 use crate::fast_md::{FastPartitionCoder, ShapeCosts};
@@ -30,7 +30,7 @@ use crate::preset::PresetParams;
 use crate::rd::Lambda;
 use crate::rd::partition::{
     AtShape, CHROMA_TREE, Candidates, Joined, Levels, Memo, PartitionSearch, Seen, ShapeHooks,
-    alone, lower, recall, remember, search_split,
+    alone, lower, search_split,
 };
 use crate::tile_writer::TileWriterError;
 use crate::tx_choice::TypeMemo;
@@ -71,6 +71,12 @@ impl<'a> TrialWorkers<'a> {
             .iter()
             .filter(|task| task.at.fork.area() >= fork.area());
         self.pool.threads().get().saturating_sub(large.count())
+    }
+
+    /// The preset of a first search.
+    fn guide_of(&self, shared: &SharedSearch) -> Option<&'a PresetParams> {
+        let guide = self.guide.as_ref().filter(|_| shared.margin.is_some());
+        guide.map(|guide| guide.preset)
     }
 
     fn make_ready(&self, task: Task<'a>) {
@@ -216,17 +222,16 @@ async fn search_shape<'a>(
         result: None,
     };
     let sources = workers.take_sources(&mut worker);
-    let TrialWorker { syntax, coder, .. } = &mut *worker;
+    let (syntax, coder) = worker.parts(workers.guide_of(&shared));
+    coder.workers = Some(Arc::clone(&workers));
     let (lambda, inputs) = (shared.lambda, workers.inputs);
     let own = (&above, &shared, &link);
     let result = match (sources, shared.margin, &workers.guide) {
         (Err(error), ..) => Err(error),
         (_, Some(margin), Some(guide)) => {
-            let mut coder = crate::fast_md::guide_coder(coder, guide.preset, lambda);
-            coder.workers = Some(Arc::clone(&workers));
             let mut costs = ShapeCosts::new(margin);
             let mut trial =
-                FastPartitionCoder::new(syntax, &mut coder, (guide, lambda), Some(&mut costs));
+                FastPartitionCoder::new(syntax, coder, (guide, lambda), Some(&mut costs));
             trial.luma_tree = luma;
             let result = search_again(&mut trial, own, (&workers, guide.preset), &start).await;
             result.map(|mut result| {
@@ -235,13 +240,11 @@ async fn search_shape<'a>(
             })
         }
         _ if inputs.level > 0 => {
-            coder.workers = Some(Arc::clone(&workers));
             let mut trial = FastPartitionCoder::new(syntax, coder, (inputs, lambda), None);
             trial.luma_tree = luma;
             search_again(&mut trial, own, (&workers, inputs.preset), &start).await
         }
         _ => {
-            coder.workers = Some(Arc::clone(&workers));
             let scratch = TrialScratch {
                 luma,
                 ..TrialScratch::default()
@@ -254,7 +257,7 @@ async fn search_shape<'a>(
             search_again(&mut trial, own, (&workers, preset), &start).await
         }
     };
-    worker.coder.workers = None;
+    coder.workers = None;
     if worker.syntax.restore(&start).is_ok() {
         workers.put(worker);
     }
@@ -373,6 +376,9 @@ pub(crate) struct ShapeParts<'t, 'b> {
     pub(crate) costs: Option<&'t mut ShapeCosts>,
     /// Which choices the search codes again, as `preset.leaf_reuse`.
     pub(crate) reuse: u8,
+    /// The least area of a node whose shapes other threads take: in smaller ones, the trials of
+    /// this search take less time than a task.
+    pub(crate) least: usize,
     pub(crate) search: &'t mut Option<ShapeSearch>,
 }
 
@@ -438,8 +444,10 @@ impl<'b> ShapeParts<'_, 'b> {
                 return Ok(None);
             }
         }
+        let (w, h) = node.dimensions()?;
         let later = candidates.iter().skip(1);
         if later.len() == 0
+            || w * h < self.least
             || later.clone().any(|(shape, _)| *shape == Partition::None)
             || !self.syntax.can_share(start)
         {
@@ -494,8 +502,9 @@ impl<'b> ShapeParts<'_, 'b> {
         let state = self.syntax.search_state(start)?;
         for shape in free {
             let (mut worker, start) = workers.take_at(&state)?;
-            worker.coder.follow(self.coder);
-            worker.coder.types = self.coder.types.as_ref().map(|_| TypeMemo::default());
+            let (_, coder) = worker.parts(workers.guide_of(&own.shared));
+            coder.follow(self.coder);
+            coder.types = self.coder.types.as_ref().map(|_| TypeMemo::default());
             workers.make_ready(Task {
                 at: Above {
                     fork: Arc::clone(fork),
@@ -587,12 +596,12 @@ impl<'b> ShapeParts<'_, 'b> {
         let [limit, above @ ..] = &*reads.limits else {
             return Ok(false);
         };
-        let visits = reads.visits.iter().all(|((node, key, _), seen)| {
-            recall(memo, (key.0, key.1), *node)
+        let visits = reads.visits.iter().all(|(((node, extended, _), _), seen)| {
+            memo.get(&(*node, *extended))
                 .map_or(outside || seen.is_none(), |own| seen.as_ref() == Some(own))
         });
         let leaves = reads.leaves.iter().all(|(leaf, _, choice)| {
-            let known = own_leaves.get(leaf).map(|choice| usable(choice, reuse));
+            let known = own_leaves.get(leaf).map(|choice| usable(*choice, reuse));
             known.map_or(task || choice.is_none(), |known| *choice == known)
         });
         if !limit.holds(bound) || !reads.settled_stand() || !visits || !leaves {
@@ -609,25 +618,20 @@ impl<'b> ShapeParts<'_, 'b> {
         if task {
             own.reads.settled.extend(reads.settled.iter().cloned());
             if outside {
-                let new = |(node, key, _): &Visit| recall(memo, (key.0, key.1), *node).is_none();
+                let new =
+                    |((node, extended, _), _): &Visit| !memo.contains_key(&(*node, *extended));
                 let visits = reads.visits.iter().filter(|(visit, _)| new(visit));
                 own.reads.visits.extend(visits.cloned());
             }
             let new = reads.leaves.iter();
-            let new = new.filter(|(leaf, ..)| self.leaves.get(leaf).is_none());
+            let new = new.filter(|(leaf, ..)| !self.leaves.contains_key(leaf));
             own.reads.leaves.extend(new.copied());
         }
-        for (key, visits) in &result.memo {
-            for (node, seen) in visits {
-                remember(memo, *key, *node, Arc::clone(seen));
-            }
-        }
+        memo.extend(result.memo.iter().map(|(at, seen)| (*at, Arc::clone(seen))));
         if let Some(costs) = &mut self.costs {
             costs.extend(&result.costs);
         }
-        for (leaf, choice) in result.leaves.iter() {
-            self.leaves.insert(*leaf, *choice);
-        }
+        self.leaves.extend(&result.leaves);
         Ok(true)
     }
 
@@ -709,8 +713,7 @@ impl<'b> ShapeParts<'_, 'b> {
         let Some(own) = own.filter(|own| own.reads_outside()) else {
             return Poll::Ready(Ok(None));
         };
-        let key = node_hash(node);
-        let visit = (node, (key, extended, own.at.chroma), own.at.order);
+        let visit = ((node, extended, own.at.chroma), own.at.order);
         let mut seen = own.shared.seen(visit);
         let replays = match seen.as_deref() {
             Some(Seen::Tree(tree)) => Some(replays(self.syntax, tree)),
@@ -735,15 +738,15 @@ impl<'b> ShapeParts<'_, 'b> {
         let (Some(own), Some(workers)) = (&self.search, &self.coder.workers) else {
             return;
         };
-        let key = (node_hash(node), extended, own.at.chroma);
+        let key = (node, extended, own.at.chroma);
         let mut visits = lock(&own.shared.visits);
         if own.above().any(|at| at.fork.is_closed()) {
             return;
         }
-        visits.insert(own.at.order, key, (node, Arc::clone(seen)));
+        visits.insert(own.at.order, key, Arc::clone(seen));
         drop(visits);
         workers.wake(|need, _| {
-            matches!(need, Need::Tree(_, (at, ..), _) if *at == node) && need.met()
+            matches!(need, Need::Tree(_, ((at, ..), _), _) if *at == node) && need.met()
         });
     }
 

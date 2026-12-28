@@ -11,6 +11,7 @@
 //! in step. An inter frame codes intra and single-reference inter leaves;
 //! [`EncoderReferences`] keeps the decoder's reference buffer they predict from.
 
+use core::hash::{Hash, Hasher};
 use core::ops::Range;
 use std::sync::Arc;
 
@@ -363,12 +364,21 @@ impl LeafBlock {
         BlockEvidenceId::of_call(tile, self.call)
     }
 
-    /// Whether `other` is the same § 5.20.4.1 `decode_block` call: the same
-    /// position, size, chroma reference, tree part and region, whatever
-    /// partition path reached it.
-    #[must_use]
-    pub fn same_block(&self, other: &Self) -> bool {
-        self.frontier == other.frontier
+    /// The § 5.20.4.1 `decode_block` call of this leaf: its position, size, chroma
+    /// reference, tree part and region, whatever partition path reached it.
+    pub(crate) const fn block(&self) -> Block {
+        Block(self.frontier)
+    }
+}
+
+/// The key of a [`LeafBlock::block`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Block(DecodeBlockFrontier);
+
+impl Hash for Block {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (row, col, size) = (self.0.r as u64, self.0.c as u64, self.0.b_size.index());
+        state.write_u64(row << 40 | col << 16 | size as u64);
     }
 }
 
@@ -988,6 +998,7 @@ pub struct IntraTileSyntax {
     inter: Option<inter::InterLeafState>,
     journal: CdfJournal,
     stamps: search_state::Stamps,
+    lent: rollback::Lent,
     /// The memory for samples that a state copy moves.
     copied: Option<samples::Saved>,
     sdp: SdpPartitionState,
@@ -1137,6 +1148,7 @@ impl IntraTileSyntax {
             inter,
             journal,
             stamps: search_state::Stamps::new(sb_size4),
+            lent: rollback::Lent::default(),
             copied: None,
             sdp: SdpPartitionState::default(),
             tile: (rows, cols),

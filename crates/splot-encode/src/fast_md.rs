@@ -149,11 +149,11 @@ pub(crate) fn resolve_superblock_quant(
 /// The row and column of a node in 4x4 units, its width and its height.
 type NodeKey = (usize, usize, usize, usize);
 
-/// The cost of each shape that a first search completed, by [`node_key`]; a
-/// chroma tree has none.
+/// The least cost that a first search completed at each node, by [`node_key`],
+/// and for each shape there; a chroma tree has none.
 #[derive(Default)]
 pub(crate) struct ShapeCosts {
-    costs: FastMap<NodeKey, Vec<(Partition, u128)>>,
+    costs: FastMap<(NodeKey, Option<Partition>), u128>,
     /// How much more than the best shape of its node a shape may cost, in
     /// percent.
     margin: u8,
@@ -171,9 +171,14 @@ impl ShapeCosts {
 
     /// Adds the costs of `other`.
     pub(crate) fn extend(&mut self, other: &Self) {
-        for (&node, costs) in &other.costs {
-            self.costs.entry(node).or_default().extend(costs);
+        for (&at, &cost) in &other.costs {
+            self.lower(at, cost);
         }
+    }
+
+    fn lower(&mut self, at: (NodeKey, Option<Partition>), cost: u128) {
+        let least = self.costs.entry(at).or_insert(cost);
+        *least = cost.min(*least);
     }
 
     /// The most that a shape may cost beside one of cost `best`.
@@ -183,20 +188,17 @@ impl ShapeCosts {
 
     fn record(&mut self, node: PartitionNode, shape: Partition, cost: u128) {
         if let (false, Ok(key)) = (node.is_chroma_part(), node_key(node)) {
-            self.costs.entry(key).or_default().push((shape, cost));
+            self.lower((key, None), cost);
+            self.lower((key, Some(shape)), cost);
         }
     }
 
     /// Whether the margin admits `shape` at `node`; a node that the first
     /// search has no cost for admits every shape.
     pub(crate) fn admits(&self, node: PartitionNode, shape: Partition) -> bool {
-        let costs = node_key(node).ok().and_then(|key| self.costs.get(&key));
-        let Some(costs) = costs.filter(|_| !node.is_chroma_part()) else {
-            return true;
-        };
-        let best = costs.iter().map(|&(_, cost)| cost).min().unwrap_or(0);
-        let most = self.most(best);
-        costs.iter().any(|&(of, cost)| of == shape && cost <= most)
+        let key = node_key(node).ok().filter(|_| !node.is_chroma_part());
+        let cost = |shape| self.costs.get(&(key?, shape)).copied();
+        cost(None).is_none_or(|best| cost(Some(shape)).is_some_and(|cost| cost <= self.most(best)))
     }
 }
 
@@ -1875,6 +1877,7 @@ impl<'b> SharesShapes<'b> for FastPartitionCoder<'_, 'b> {
             luma: &self.luma_tree,
             costs: self.costs.as_deref_mut(),
             reuse: u8::MAX,
+            least: 16 * 16,
             search: &mut self.shape_search,
         }
     }
@@ -1906,10 +1909,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             self.record_luma(node, tree)?;
         }
         Ok(())
-    }
-
-    fn key(&self, node: Self::Node) -> u64 {
-        node_hash(node)
     }
 
     fn block_log2(&self, node: Self::Node) -> crate::tile_writer::Result<(u32, u32)> {
@@ -2182,7 +2181,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             self.coder.candidate = prev_cand;
             (rd_cost?, choice, None)
         };
-        self.parts().keep_leaf(leaf, choice);
+        self.parts().keep_leaf(&leaf, choice);
         Ok((rd_cost, choice, end))
     }
 

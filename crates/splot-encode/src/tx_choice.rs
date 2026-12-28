@@ -202,7 +202,7 @@ impl SharedTypes {
     /// The type that the last search before `place` gave `key`.
     fn before(&self, key: u64, place: u128) -> Option<LumaType> {
         let types = self.types.read().ok()?;
-        types.last_before(place, key, |_| true).copied()
+        types.last_before(place, key).copied()
     }
 
     /// Drops the types that a search with the places `range` added.
@@ -217,7 +217,7 @@ impl SharedTypes {
             return;
         };
         for &(key, chosen) in added {
-            if types.all(key).any(|other| *other != chosen)
+            if types.all(key).any(|(_, other)| *other != chosen)
                 && let Ok(mut disputed) = self.disputed.lock()
             {
                 disputed.push(key);

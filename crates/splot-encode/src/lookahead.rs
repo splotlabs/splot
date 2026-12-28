@@ -87,6 +87,9 @@ struct Analysis {
     intra: Vec<u32>,
     /// The [`region_sums`] of a row with BAWP; empty without.
     regions: Vec<u32>,
+    /// The [`Activity::visibility`] of the blocks of a row with `xpsnr_aq`; empty
+    /// without.
+    visibility: Vec<u32>,
 }
 
 /// The last scene cut that is no flash so far.
@@ -113,6 +116,8 @@ pub(crate) struct Lookahead {
     pub(crate) is_screen: bool,
     /// The preset's `bawp`.
     bawp: bool,
+    /// Whether the preset has an `xpsnr_aq`.
+    xpsnr_aq: bool,
     frames: VecDeque<Analysis>,
     /// The level of the analysis blocks of the frames before [`Self::frames`]
     /// that [`Self::still_scene`] can read.
@@ -167,6 +172,7 @@ impl Lookahead {
             fast_analysis,
             is_screen: false,
             bawp: preset.bawp,
+            xpsnr_aq: preset.xpsnr_aq > 0,
             frames: VecDeque::new(),
             past: VecDeque::new(),
             motion: BTreeMap::new(),
@@ -211,6 +217,13 @@ impl Lookahead {
             pyramid,
             intra,
             regions,
+            visibility: frame
+                .activity
+                .as_ref()
+                .filter(|_| self.xpsnr_aq)
+                .map_or_else(Vec::new, |activity| {
+                    activity.visibility((self.cols, self.rows, self.block_luma()))
+                }),
         });
         let previous = display_index.checked_sub(1)?;
         let blocks = (self.cols * self.rows) as u64;
@@ -420,6 +433,13 @@ impl Lookahead {
     pub(crate) fn intra(&self, display_index: u64) -> Option<&[u32]> {
         self.frame(display_index)
             .map(|frame| frame.intra.as_slice())
+    }
+
+    /// How visible an error is in each block of a held frame; empty without
+    /// `xpsnr_aq`.
+    pub(crate) fn visibility(&self, display_index: u64) -> &[u32] {
+        let frame = self.frame(display_index);
+        frame.map_or(&[], |frame| frame.visibility.as_slice())
     }
 
     /// The best inter prediction of each block of frame `current` from frame

@@ -15,7 +15,7 @@ const EXT_PARTITION_TYPES: usize = 10;
 
 pub_enums! {
     /// § 5.20.3.2 partition type.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     #[repr(u8)]
     pub enum PartitionType {
         None = 0, Horz = 1, Vert = 2, Horz3 = 3, Vert3 = 4,
