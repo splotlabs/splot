@@ -18,31 +18,43 @@ pub(crate) struct SavedSamples<T> {
 /// The [`SavedSamples`] of a tile in the sample type of the video.
 pub(crate) type Saved = ByDepth<SavedSamples<u8>, SavedSamples<u16>>;
 
-impl Saved {
-    /// Zeroes the samples of each 4x4 cell for which `keep`, called with the
-    /// plane, the column and the row of the cell, is false.
+impl Samples {
+    /// A small inter leaf can mark a whole 4x4 chroma cell. Its luma cells
+    /// identify the samples it predicted. Keep the margin outside the superblock.
     #[cfg(debug_assertions)]
-    pub(in crate::encoder_syntax) fn keep_cells(
-        &mut self,
-        keep: impl Fn(usize, usize, usize) -> bool,
-    ) {
-        by_depth!(self, saved => {
+    pub(in crate::encoder_syntax) fn save_coded(
+        &self,
+        area: LumaRect,
+        state: &super::TileBlockDecodedState,
+        [left4, top4]: [usize; 2],
+    ) -> Result<Saved> {
+        let mut copy = self.save(area, [true; 3], None)?;
+        let format = self.info().pixel_format();
+        let coded = |plane, row: usize, col: usize| state.raw_rows(plane)[row] >> col & 1 != 0;
+        by_depth!(&mut copy, saved => {
             let mut data = saved.data.iter_mut();
-            for (plane, rect) in &saved.rects {
-                for at in 0..rect.width() * rect.height() {
-                    let (x, y) = (rect.x() + at % rect.width(), rect.y() + at / rect.width());
-                    if let Some(sample) = data.next()
-                        && !keep(plane.index(), x / 4, y / 4)
+            for &(plane, rect) in &saved.rects {
+                let (sx, sy) = format.plane_subsampling(plane);
+                let samples = data.by_ref().take(rect.width() * rect.height());
+                for (at, sample) in samples.enumerate() {
+                    let x = rect.x() + at % rect.width();
+                    let y = rect.y() + at / rect.width();
+                    let col = ((x << sx) / 4).wrapping_sub(left4);
+                    let row = ((y << sy) / 4).wrapping_sub(top4);
+                    if row >= state.sb_size4() || col >= state.sb_size4() {
+                        continue;
+                    }
+                    if !coded(plane.index(), row >> sy, col >> sx)
+                        || ((sx, sy) != (0, 0) && !coded(0, row, col))
                     {
-                        *sample = Default::default();
+                        *sample = 0;
                     }
                 }
             }
         });
+        Ok(copy)
     }
-}
 
-impl Samples {
     /// The samples of the luma rectangle `(x, y, w, h)`, clipped to storage, in
     /// the planes that `kept` names and the memory of `reused`. In a subsampled
     /// axis the chroma rectangle starts at the 8-sample luma origin, which a

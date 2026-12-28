@@ -640,6 +640,26 @@ mod tests {
         samples.map(|sample| sample as u16).collect()
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn shared_chroma_cell_compares_only_the_predicted_samples() {
+        let mut samples = tile((8, 8), ChromaFormatIdc::Yuv420, BitDepth::Eight);
+        let mut state = TileBlockDecodedState::default();
+        state.reset(3, 1, 1, 16, 2, 2).unwrap();
+        state.set_block(0, 0, 0, 2, 1);
+        state.set_block(1, 0, 0, 1, 1);
+        let mut coded = |u: &[u16]| {
+            samples.write_plane(PlaneId::U, u);
+            samples.save_coded((0, 0, 8, 8), &state, [0, 0]).unwrap()
+        };
+        let empty = coded(&[0; 16]);
+        for at in 0..16 {
+            let mut u = [0; 16];
+            u[at] = 1;
+            assert_eq!(coded(&u) != empty, at < 8, "U sample {at}");
+        }
+    }
+
     /// A source of another sample type than the references is an error.
     #[test]
     fn a_source_of_another_type_is_refused() {
