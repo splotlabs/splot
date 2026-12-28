@@ -273,6 +273,7 @@ fms_fns! {
         }
         let (num, held, splat) = (references.ref_offset.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE), references.ref_offset & 0xffff, |v: i32| i32x8::splat(simd, v));
         let limit = splat(REFMVS_LIMIT);
+        let cap = splat((REFMVS_LIMIT + 1) << 14);
         let offset = i32::from(held as i16);
         let pair = (super::clamped_tmvp_factor(offset, offset), held, fill_holes);
         let get = { #[inline(always)] |words: &[i32], at: usize| words.get(at..).and_then(<[i32]>::first_chunk::<8>).map_or(splat(0), |l| i32x8::from_slice(simd, l)) };
@@ -307,10 +308,8 @@ fms_fns! {
                         let scale = {
                             #[inline(always)]
                             |mv: i32x8<S>| {
-                                let s = mv * div;
-                                let neg = (s * splat(num.signum())) >> 31;
-                                let prod = (s >> 14) * splat(num) + (((s & splat(0x3fff)) * splat(num) + splat(1 << 13) + neg) >> 14);
-                                prod.max(-limit).min(limit) & -valid
+                                let q14 = (mv * div).max(-cap).min(cap);
+                                round2_signed(q14 * splat(num), 14).max(-limit).min(limit) & -valid
                             }
                         };
                         *count += valid;
