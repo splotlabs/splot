@@ -247,11 +247,10 @@ impl PresetParams {
         )?;
         check!(tpl_delta_q)?;
         check!(xpsnr_aq)?;
-        check!(segmentation)?;
         check(
             "segmentation",
             self.segmentation,
-            PresetIntegerRange::new(0, if self.xpsnr_aq > 0 { 2 } else { 0 }),
+            PresetIntegerRange::new(0, ranges::segmentation.max * i32::from(self.xpsnr_aq > 0)),
             " (1 and 2 need xpsnr_aq, the activity of the map)",
         )?;
         check!(chroma_lambda_pct)?;
