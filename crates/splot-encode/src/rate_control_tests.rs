@@ -1028,8 +1028,14 @@ fn extreme_inputs_do_not_overflow() {
         Err(Error::InvalidFrameRate { .. })
     ));
     let max = u64::MAX;
-    let vbr = Vbr::new(300, (30, 1)).unwrap().with_first_pass(&[max; 2]);
-    assert_eq!([0, 1, 2].map(|i| vbr.budget(i)), [10_000; 3]);
+    for (weights, budgets) in [
+        ([max; 2], [10_000; 3]),
+        ([0; 2], [10_000; 3]),
+        ([max, 0], [20_000, 0, 10_000]),
+    ] {
+        let vbr = Vbr::new(300, (30, 1)).unwrap().with_first_pass(&weights);
+        assert_eq!([0, 1, 2].map(|i| vbr.budget(i)), budgets);
+    }
     assert_eq!(frame_share(1 << 66, 1 << 62, 3 << 88), MAX_FRAME_BITS / 3);
     assert_eq!(frame_share(1 << 66, max, u128::from(max)), MAX_FRAME_BITS);
     let controllers: [Box<dyn RateController>; 4] = [
@@ -1180,6 +1186,20 @@ fn still_then_pan(config: &Config) -> Vec<u64> {
         }
     }
     bits
+}
+
+#[test]
+fn first_pass_stops_on_statistics_without_an_input_slot() {
+    let config = Config::new(64, 64);
+    let mut pass = FirstPass::new(&config).unwrap();
+    pass.encoder.send_frame(frame(&config, 0, 0, 0)).unwrap();
+    pass.encoder.flush().unwrap();
+    assert!(matches!(pass.drain(), Err(Error::Unsupported { .. })));
+    assert!(matches!(
+        pass.send_frame(frame(&config, 1, 0, 0)),
+        Err(Error::Failed)
+    ));
+    assert!(matches!(pass.finish(), Err(Error::Failed)));
 }
 
 /// The first pass codes the frames at half size in the second pass's
