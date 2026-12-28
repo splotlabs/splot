@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex};
 
 use super::leaf_reuse::{SearchedLeaves, SharedLeaves, usable};
 use super::par_md::{TrialWorker, TrialWorkers};
+use super::shape_guide::Guide;
 use super::shape_search::{
-    Above, Bound, Fork, Link, NO_LIMIT, Need, Place, ShapeResult, ShapeSearch, ShapeState,
-    SharedSearch, Stage, Visit, levels, lock,
+    Above, Bound, Fork, Link, NO_LIMIT, Need, Place, ShapeResult, ShapeSearch, SharedSearch, Stage,
+    Visit, levels, lock,
 };
 use super::{Result, TrialCoder, TrialScratch, replays};
 use crate::encoder_syntax::{IntraTileSyntax, Partition, PartitionNode, SyntaxSnapshot};
@@ -56,10 +57,12 @@ struct Offer<'a> {
 }
 
 impl Task<'_> {
-    /// Larger nodes first, then in the order of the search.
-    fn rank(&self) -> (usize, core::cmp::Reverse<u128>) {
+    /// Searches that began before the end of the first search last, then larger nodes first, then
+    /// in the order of the search.
+    fn rank(&self) -> (bool, usize, core::cmp::Reverse<u128>) {
         let fork = &self.at.fork;
-        (fork.area(), core::cmp::Reverse(fork.at.order))
+        let order = core::cmp::Reverse(fork.at.order);
+        (!self.shared.is_early(), fork.area(), order)
     }
 }
 
@@ -70,11 +73,11 @@ impl<'a> TrialWorkers<'a> {
     }
 
     /// How many shapes of `fork` to offer: each thread that gets free finds a task of its size.
-    fn wanted(&self, fork: &Fork) -> usize {
+    fn wanted(&self, fork: &Fork, shared: &SharedSearch) -> usize {
         let ready = lock(&self.ready.1);
-        let large = ready
-            .iter()
-            .filter(|task| task.at.fork.area() >= fork.area());
+        let own = (!shared.is_early(), fork.area());
+        let large = ready.iter().map(Task::rank);
+        let large = large.filter(|&(certain, area, _)| (certain, area) >= own);
         self.pool.threads().get().saturating_sub(large.count())
     }
 
@@ -134,7 +137,8 @@ impl<'a> TrialWorkers<'a> {
     }
 
     fn wake_fork(&self, fork: &Fork) {
-        self.wake(|need, _| core::ptr::eq(Arc::as_ptr(&need.above().fork), fork) && need.met());
+        let of_fork = |at: &Above| core::ptr::eq(Arc::as_ptr(&at.fork), fork);
+        self.wake(|need, _| need.above().is_some_and(of_fork) && need.met());
     }
 
     /// Runs the first ready task, for the search on this thread that waits for `host`.
@@ -261,7 +265,7 @@ async fn search_shape<'a>(
             let mut trial =
                 TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
             trial.reference_intra = inputs.reference_intra;
-            trial.shapes = Arc::clone(&shared.shapes);
+            trial.guide = Arc::clone(&shared.guide);
             search_again(&mut trial, own, (&workers, preset), &start).await
         }
     };
@@ -393,13 +397,13 @@ pub(crate) struct ShapeParts<'t, 'b> {
 impl<'b> ShapeParts<'_, 'b> {
     /// Lets other threads take part in the search of a superblock, which [`run_search`] then runs,
     /// when that decides as in one thread: each leaf reads only the state before it, the types and
-    /// the known choice of its block, and each shape one limit. `shapes` limit the shapes; a first
-    /// search has a `margin` instead ([`ShapeCosts::new`]).
+    /// the known choice of its block, and each shape one limit. `guide` limits the shapes; a first
+    /// search with a `margin` ([`ShapeCosts::new`]) tells it what it found.
     pub(crate) fn share_search(
         &mut self,
         preset: &PresetParams,
         (lambda, levels): (Lambda, Option<&Levels>),
-        (shapes, margin): (Arc<ShapeCosts>, Option<u8>),
+        (guide, margin): (Arc<Guide>, Option<u8>),
     ) -> Option<Helped<'b>> {
         let context = self.coder.context;
         let alike = !preset.partition_early_exit.at(context)
@@ -412,7 +416,7 @@ impl<'b> ShapeParts<'_, 'b> {
             SharedSearch {
                 lambda,
                 levels: levels.cloned(),
-                shapes,
+                guide,
                 margin,
                 types: Arc::default(),
                 visits: Mutex::default(),
@@ -436,12 +440,49 @@ impl<'b> ShapeParts<'_, 'b> {
         }
     }
 
-    fn fork(
+    /// Offers the first split of the superblock `node` with the shapes `candidates`, which start
+    /// from `start`, before the first search has ended.
+    pub(super) fn begin(
+        &mut self,
+        node: PartitionNode,
+        candidates: Candidates<PartitionNode>,
+        start: &SyntaxSnapshot,
+    ) -> Result<()> {
+        let splits = |(shape, _): &(Partition, _)| *shape != Partition::None;
+        let first = candidates.iter().position(splits);
+        let first = first.filter(|_| self.syntax.can_share(start));
+        let (Some(first), Some(own)) = (first, &mut *self.search) else {
+            return Ok(());
+        };
+        own.shared.guide.expect(node, &candidates[first]);
+        let fork = Arc::new(Fork::new(node, candidates, (true, None), own));
+        own.begun = Some(Arc::clone(&fork));
+        self.offer_shapes((&fork, first), start, Some(1))
+    }
+
+    /// The fork that [`Self::begin`] made, after the first search and without the shapes that this
+    /// one does not admit.
+    fn take_begun(&mut self) -> Option<Arc<Fork>> {
+        let own = self.search.as_mut()?;
+        let begun = own.begun.take()?;
+        for (state, (shape, _)) in lock(&begun.states).iter_mut().zip(&begun.candidates) {
+            if !own.shared.guide.admits(begun.node, *shape) {
+                state.stage = Stage::Done;
+            }
+        }
+        if let Some(workers) = &self.coder.workers {
+            workers.wake(|need, _| need.met());
+        }
+        Some(begun)
+    }
+
+    /// The fork for the shapes `candidates` of `node`, when other threads can search them.
+    fn new_fork(
         &mut self,
         node: PartitionNode,
         candidates: &Candidates<PartitionNode>,
         start: &SyntaxSnapshot,
-        (extended, budget): (bool, Option<u128>),
+        limits: (bool, Option<u128>),
     ) -> Result<Option<Arc<Fork>>> {
         let (Some(own), Some(workers)) = (&self.search, &self.coder.workers) else {
             return Ok(None);
@@ -461,43 +502,45 @@ impl<'b> ShapeParts<'_, 'b> {
         {
             return Ok(None);
         }
-        let fork = Arc::new(Fork {
-            node,
-            candidates: candidates.clone(),
-            extended,
-            budget,
-            spent: own.spent,
-            at: own.at,
-            above: own.above.clone(),
-            states: Mutex::new(candidates.iter().map(|_| ShapeState::default()).collect()),
-            closed: AtomicBool::new(false),
-        });
-        self.offer_shapes((&fork, 0), start, false)?;
-        if let Some(own) = self.search {
-            own.forks.push(Arc::clone(&fork));
-        }
-        Ok(Some(fork))
+        let candidates = candidates.clone();
+        Ok(Some(Arc::new(Fork::new(node, candidates, limits, own))))
     }
 
-    /// Offers the free shapes after `shape` to idle threads, or all of them.
+    fn fork(
+        &mut self,
+        node: PartitionNode,
+        candidates: &Candidates<PartitionNode>,
+        start: &SyntaxSnapshot,
+        limits: (bool, Option<u128>),
+    ) -> Result<Option<Arc<Fork>>> {
+        let fork = match self.take_begun() {
+            None => self.new_fork(node, candidates, start, limits)?,
+            begun => begun,
+        };
+        if let Some(fork) = &fork {
+            self.offer_shapes((fork, 1), start, None)?;
+        }
+        if let Some(own) = self.search {
+            own.forks.extend(fork.clone());
+        }
+        Ok(fork)
+    }
+
+    /// Offers `most` of the free shapes from `first` on to other threads, or as many as get free.
     fn offer_shapes(
         &mut self,
-        (fork, shape): AtShape<'_>,
+        (fork, first): AtShape<'_>,
         start: &SyntaxSnapshot,
-        all: bool,
+        most: Option<usize>,
     ) -> Result<()> {
         let (Some(own), Some(workers)) = (&self.search, self.coder.workers.clone()) else {
             return Ok(());
         };
-        let wanted = if all {
-            usize::MAX
-        } else {
-            workers.wanted(fork)
-        };
+        let wanted = most.unwrap_or_else(|| workers.wanted(fork, &own.shared));
         let mut free = Vec::new();
         if wanted > 0 {
             let mut states = lock(&fork.states);
-            let later = states.iter_mut().enumerate().skip(shape + 1);
+            let later = states.iter_mut().enumerate().skip(first);
             let later = later.filter(|(_, state)| state.stage == Stage::Free);
             free.extend(later.take(wanted).map(|(shape, state)| {
                 state.stage = Stage::Offered;
@@ -539,6 +582,7 @@ impl<'b> ShapeParts<'_, 'b> {
     ) -> Poll<Result<Joined<SyntaxSnapshot>>> {
         self.check_reads()?;
         let (fork, shape) = at;
+        let later = (fork, shape + 1);
         let mut states = lock(&fork.states);
         let state = &mut states[shape];
         let (stage, result) = (state.stage, state.result.take());
@@ -548,7 +592,7 @@ impl<'b> ShapeParts<'_, 'b> {
         drop(states);
         match stage {
             Stage::Running => {
-                self.offer_shapes(at, start, true)?;
+                self.offer_shapes(later, start, Some(usize::MAX))?;
                 let above = Above {
                     fork: Arc::clone(fork),
                     shape,
@@ -583,7 +627,7 @@ impl<'b> ShapeParts<'_, 'b> {
             }
             Stage::Free | Stage::Repeated => {}
         }
-        self.offer_shapes(at, start, false)?;
+        self.offer_shapes(later, start, None)?;
         Poll::Ready(Ok(None))
     }
 
@@ -692,9 +736,14 @@ impl<'b> ShapeParts<'_, 'b> {
         }
     }
 
-    fn pause(&mut self) -> Poll<Result<()>> {
+    fn pause(&mut self, node: PartitionNode) -> Poll<Result<()>> {
         self.check_reads()?;
         let own = self.search.as_ref();
+        if let Some(own) = own.filter(|own| own.shared.is_early())
+            && !own.shared.guide.knows(node)
+        {
+            return own.wait(Need::Guide(Arc::clone(&own.shared.guide), node));
+        }
         match own.and_then(|own| lock(&own.link.host).take_if(|need| need.met())) {
             Some(_) => Poll::Pending,
             None => Poll::Ready(Ok(())),
@@ -746,6 +795,11 @@ impl<'b> ShapeParts<'_, 'b> {
         let (Some(own), Some(workers)) = (&self.search, &self.coder.workers) else {
             return;
         };
+        if let Some(costs) = &self.costs
+            && own.shared.guide.leave(node, costs)
+        {
+            workers.wake(|need, _| matches!(need, Need::Guide(..)) && need.met());
+        }
         let key = (node, extended, own.at.chroma);
         let mut visits = lock(&own.shared.visits);
         if own.above().any(|at| at.fork.is_closed()) {
@@ -889,8 +943,15 @@ impl<'b, T: SharesShapes<'b>> ShapeHooks for T {
         self.parts().leave();
     }
 
-    fn pause(&mut self) -> Poll<Result<()>> {
-        self.parts().pause()
+    fn pause(&mut self, node: PartitionNode) -> Poll<Result<()>> {
+        self.parts().pause(node)
+    }
+
+    fn begun(&mut self) -> bool {
+        self.parts()
+            .search
+            .as_ref()
+            .is_some_and(|own| own.begun.is_some())
     }
 
     fn earlier(&mut self, node: PartitionNode, extended: bool) -> Poll<Result<Option<Arc<Seen>>>> {

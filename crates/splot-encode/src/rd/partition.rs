@@ -196,9 +196,15 @@ pub(crate) trait ShapeHooks: PartitionSearch {
     fn enter(&mut self, _shape: usize, _child: usize, _spent: u128) {}
     /// Goes back to the node above.
     fn leave(&mut self) {}
-    /// Suspends the search once when another one needs this thread.
-    fn pause(&mut self) -> Poll<Result<(), Self::Error>> {
+    /// Suspends the search before `node` when another one needs this thread, or until the first
+    /// search has left the node.
+    fn pause(&mut self, _node: Self::Node) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
+    }
+    /// Whether a fork of the superblock waits for this search, with all shapes that its first node
+    /// has. [`Self::fork`] then goes on with it, and at least its first split is admitted.
+    fn begun(&mut self) -> bool {
+        false
     }
     /// What another thread found at the last visit of `node`, when that visit ends.
     fn earlier(
@@ -628,7 +634,7 @@ async fn search<S: ShapeHooks>(
             RdCost::default(),
         )));
     }
-    poll_fn(|_| coder.pause()).await?;
+    poll_fn(|_| coder.pause(node)).await?;
     let mut leaf = None;
     let seen = match memo.get(&(node, extended)) {
         Some(seen) => Some(Arc::clone(seen)),
@@ -718,7 +724,8 @@ async fn search<S: ShapeHooks>(
         return Ok(Some((tree, luma_cost + chroma_cost)));
     }
     let mut candidates = candidates(coder, node, preset, extended)?;
-    if candidates.iter().any(|&(p, _)| coder.admits(node, p)) {
+    let begun = coder.begun();
+    if !begun && candidates.iter().any(|&(p, _)| coder.admits(node, p)) {
         candidates.retain(|&(p, _)| coder.admits(node, p));
     }
     let fast_part = preset.fast_partition.at(coder.context());
@@ -767,7 +774,7 @@ async fn search<S: ShapeHooks>(
             }
         }
     }
-    let start = if candidates.len() > 1 || preset.extended_sdp > 0 {
+    let start = if candidates.len() > 1 || preset.extended_sdp > 0 || begun {
         Some(coder.save(node, None)?)
     } else {
         None
@@ -787,6 +794,9 @@ async fn search<S: ShapeHooks>(
     let breakout = preset.none_breakout.at(coder.context());
     let area = preset.breakout_area.at(coder.context());
     for (index, (partition, children)) in candidates.iter().enumerate() {
+        if begun && !coder.admits(node, *partition) {
+            continue;
+        }
         let best_j = best.as_ref().map(|(j, ..)| *j);
         let slack = best_j.map(|j| coder.slack(j));
         let gate = match extended_shape(*partition) {
@@ -863,7 +873,7 @@ async fn search<S: ShapeHooks>(
                 _ => None,
             };
             let joined = match (shape, &start) {
-                (Some(shape), Some(start)) if index > 0 => {
+                (Some(shape), Some(start)) if index > 0 || begun => {
                     poll_fn(|_| coder.join(shape, start, bound, memo)).await?
                 }
                 _ => None,
@@ -1648,7 +1658,7 @@ pub(crate) type Candidates<N> = Vec<(Partition, Vec<N>)>;
 /// The codable partitions of `node` inside the preset's block limits, `NONE`
 /// first and `SPLIT` second, with their children; extended shapes only when
 /// `extended`.
-fn candidates<S: PartitionSearch>(
+pub(crate) fn candidates<S: PartitionSearch>(
     coder: &S,
     node: S::Node,
     preset: &PresetParams,

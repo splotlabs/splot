@@ -1317,9 +1317,8 @@ impl DecoderBuffer {
     }
 }
 
-/// The first pass of a two-pass VBR encode: send it every input frame in
-/// order, then [`Self::finish`] gives the bits of each, for
-/// [`crate::Config::first_pass`].
+/// The first pass of a two-pass VBR encode. Send frames in input order and
+/// use the result of [`Self::finish`] for [`crate::Config::first_pass`].
 pub struct FirstPass {
     pub(crate) encoder: crate::Encoder,
     bits: Vec<u64>,
@@ -1329,8 +1328,7 @@ impl FirstPass {
     /// A first pass of `config` ([`crate::Config::first_pass_config`]).
     ///
     /// # Errors
-    /// Returns a configuration error, or a coding error when the frame coder
-    /// cannot be set up.
+    /// Returns a configuration or encoder setup error.
     pub fn new(config: &crate::Config) -> Result<Self> {
         Ok(Self {
             encoder: crate::Encoder::analysis(config)?,
@@ -1344,20 +1342,19 @@ impl FirstPass {
         self.encoder.progress()
     }
 
-    /// Codes `frame`, the next input frame, built for the second pass's
-    /// configuration. Request the same key frames in the second pass
-    /// ([`crate::SourceFrame::with_key_frame`]): if not, a key frame gets the
-    /// bits of a different frame type.
+    /// Sends a frame built for the second pass. Repeat key frame requests
+    /// ([`crate::SourceFrame::with_key_frame`]) so budgets match frame types.
     ///
     /// # Errors
-    /// Returns the encoder's error.
+    /// Retry [`Error::FrameConfigMismatch`] with a matching frame.
+    /// A coding error while draining accepted frames stops the pass.
     pub fn send_frame(&mut self, frame: crate::SourceFrame) -> Result<()> {
-        self.bits.push(0);
         self.encoder.send_frame(frame)?;
+        self.bits.push(0);
         self.drain()
     }
 
-    /// The bits of each sent frame, in input order.
+    /// The bits of each accepted frame, in input order.
     ///
     /// # Errors
     /// Returns the encoder's error.
@@ -1379,12 +1376,15 @@ impl FirstPass {
     fn drain(&mut self) -> Result<()> {
         while let Some(packet) = self.encoder.receive_packet()? {
             for stats in packet.stats {
-                if let Some(bits) = usize::try_from(stats.display_index)
+                let Some(bits) = usize::try_from(stats.display_index)
                     .ok()
                     .and_then(|at| self.bits.get_mut(at))
-                {
-                    *bits = bits.saturating_add(stats.bits);
-                }
+                else {
+                    return Err(self.encoder.fail(Error::Unsupported {
+                        what: "first-pass statistics outside the accepted input",
+                    }));
+                };
+                *bits = bits.saturating_add(stats.bits);
             }
         }
         Ok(())
