@@ -85,9 +85,9 @@ fn bitrate_plans_keep_the_same_relative_step_at_both_depths() {
         for (is_screen, kbps) in [(false, 6), (true, 3)] {
             let [eight, ten] = [BitDepth::Eight, BitDepth::Ten].map(|bit_depth| {
                 let frame = FramePlanInfo {
-                    is_screen,
                     layer,
                     bit_depth,
+                    is_screen,
                     ..plan(0, kind, 0)
                 };
                 let mut vbr = Vbr::new(kbps, (30, 1)).unwrap();
