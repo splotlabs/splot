@@ -1162,10 +1162,10 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         }
         self.syntax.residual.coeff_grid = coeff_grid;
         if planes == (0..3) {
-            self.syntax.publish_intra_leaf(leaf, modes)?;
             if let Some(filters) = self.filters.as_deref_mut() {
                 filters.record_leaf(self.syntax, leaf, &blocks, &block_eobs)?;
             }
+            self.syntax.publish_intra_leaf(leaf, modes)?;
         }
         self.syntax.residual.eobs = block_eobs;
         self.syntax.residual.levels = levels;

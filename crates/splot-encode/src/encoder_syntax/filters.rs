@@ -349,7 +349,8 @@ impl FilterRecorder {
     }
 
     /// Records one coded leaf: `transforms` are all its transform blocks in
-    /// § 5.20.7.23 order and `eobs[i]` is the `eob` of `transforms[i]`.
+    /// § 5.20.7.23 order and `eobs[i]` is the `eob` of `transforms[i]`. Call it
+    /// before [`IntraTileSyntax::publish_intra_leaf`], which ends the segment of the leaf.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Unsupported`] when the slices differ in length

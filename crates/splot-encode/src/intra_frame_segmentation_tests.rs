@@ -6,6 +6,7 @@
 //! and inter frames.
 
 use super::delta_q::{half_flat_frame, tpl_stream_of};
+use super::intra_tools::tiled_text;
 use super::*;
 use splot_core::types::ObuType;
 
@@ -19,6 +20,30 @@ fn segment_stream(
         .preset_overrides
         .push(("segmentation".into(), "1".into()));
     tpl_stream_of(config, strength, threads, half_flat_frame)
+}
+
+/// [`half_flat_frame`] with [`tiled_text`] luma in its right half. Skipped
+/// IntraBC leaves of the text take the segment of the flat half (§ 5.20.5.8),
+/// and the `CHROMA_PART` leaves over them inherit it.
+fn half_text_frame(config: &Config, index: u32) -> SourceFrame {
+    let mut planes = half_flat_frame(config, index).samples();
+    let text = tiled_text(config, index).samples();
+    let width = config.width as usize;
+    for (row, text) in planes[0].chunks_mut(width).zip(text[0].chunks(width)) {
+        row[width / 2..].copy_from_slice(&text[width / 2..]);
+    }
+    SourceFrame::new(config, u64::from(index), planes).unwrap()
+}
+
+/// The [`tpl_stream_of`] stream of [`half_text_frame`] with `segmentation`
+/// and IntraBC.
+fn text_segment_stream(segmentation: &str) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut config = config(200, 136, BitDepth::Eight, 9, 0);
+    for (field, value) in [("segmentation", segmentation), ("intrabc", "true")] {
+        config.preset_overrides.push((field.into(), value.into()));
+    }
+    let (units, recon, _) = tpl_stream_of(config, 0, 1, half_text_frame);
+    (units, recon)
 }
 
 /// Frame with four distinct superblock regions (supporting both 64x64 and
@@ -205,6 +230,16 @@ fn segment_maps_decode_to_the_encoder_recon_on_any_thread_count() {
             }
         },
     );
+}
+
+/// A `CHROMA_PART` leaf deblocks at the qindex of the segment it inherits
+/// from its luma leaf, not at that of its superblock (§ 7.17.5).
+#[test]
+fn chroma_leaves_deblock_at_the_segment_of_their_luma_leaf() {
+    each_case(["1", "2"], |segmentation| {
+        let (units, recon) = text_segment_stream(segmentation);
+        assert_same_samples(&decode(&units.concat()), &recon, segmentation);
+    });
 }
 
 /// `segmentation = 2` enables `enable_ext_seg` (16 segments), codes
@@ -398,6 +433,11 @@ fn avm_decodes_segment_maps_like_splot() {
         let (units, recon, _) = segment_stream(config(200, 136, bit_depth, 6, 0), strength, 2);
         let avm = avm_decode(&avmdec, &units, (200, 136), bit_depth, "segmentation");
         assert!(avm == recon, "{bit_depth:?} {strength}: AVM output differs");
+    }
+    for segmentation in ["1", "2"] {
+        let (units, recon) = text_segment_stream(segmentation);
+        let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "text");
+        assert!(avm == recon, "text {segmentation}: AVM output differs");
     }
 }
 
