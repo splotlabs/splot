@@ -28,7 +28,9 @@ fn ibp_angular_blend_matches_avm_reference_and_scalar_oracle() {
     assert!(dr_strided(be, rect(2, 2), 45, &mut [0u8; 16], 3, &[0u8; 16]).is_err());
     assert!(dr_strided(be, rect(2, 2), 45, &mut [0u8; 20], 6, &[0u8; 16]).is_err());
     let floor = resolve_backend(SimdPolicy::Sse2).unwrap_or(be);
-    for ang in (1..ZONE_1_MAX).flat_map(|a| [a, ZONE_3_INDEX_BASE - a]) {
+    let wide = resolve_backend(SimdPolicy::Avx512).unwrap_or(be);
+    let angles = (1..ZONE_1_MAX).flat_map(|a| [a, ZONE_3_INDEX_BASE - a]);
+    for (ang, target) in angles.flat_map(|a| [(a, floor), (a, wide)]) {
         let angle = weight_angle(ang).unwrap();
         let [wts, tr] = ibp_weight_table(angle).unwrap();
         let dy = u32::from(DR_INTRA_DERIVATIVE[usize::from(90 - angle.max(39))]);
@@ -43,6 +45,7 @@ fn ibp_angular_blend_matches_avm_reference_and_scalar_oracle() {
         for (lw, lh) in (2..=6).flat_map(|w| (2..=6).map(move |h| (w, h))) {
             let sz = rect(lw, lh);
             let (bw, bh) = (sz.width(), sz.height());
+            let st = bw + 5;
             let pat = (u16::from(lw + lh) + ang) % 5;
             let mk = |sd: usize| -> Vec<u16> {
                 let mut seed = sd as u32;
@@ -61,7 +64,6 @@ fn ibp_angular_blend_matches_avm_reference_and_scalar_oracle() {
             let (pv, sv) = (mk(3), mk(112));
             let mut lanes = pv.clone();
             dr_blend(sz, ang, &mut lanes, &sv).unwrap();
-            let st = bw + 5;
             let pad = |src: &[u16], guard| {
                 let mut out = vec![guard; (bh - 1) * st + bw];
                 for (i, &sample) in src.iter().enumerate() {
@@ -70,11 +72,11 @@ fn ibp_angular_blend_matches_avm_reference_and_scalar_oracle() {
                 out
             };
             let mut strided = pad(&pv, 777);
-            dr_strided(floor, sz, ang, &mut strided, st, &sv).unwrap();
+            dr_strided(target, sz, ang, &mut strided, st, &sv).unwrap();
             let bytes = |s: &[u16]| s.iter().map(|&v| v as u8).collect::<Vec<_>>();
             let (mut s8, sec8, mut pst8) = (bytes(&pv), bytes(&sv), bytes(&pad(&pv, 99)));
             dr_blend(sz, ang, &mut s8, &sec8).unwrap();
-            dr_strided(floor, sz, ang, &mut pst8, st, &sec8).unwrap();
+            dr_strided(target, sz, ang, &mut pst8, st, &sec8).unwrap();
             for (i, &got) in lanes.iter().enumerate() {
                 let (r, c) = (i / bw, i % bw);
                 let (ri, ci) = (r >> (bh >> 5), c >> (bw >> 5));
