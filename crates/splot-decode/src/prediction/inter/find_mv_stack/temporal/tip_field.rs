@@ -42,18 +42,6 @@ fms_fns! {
         let splat = |n| i32x8::splat(simd, n);
         let x = i32x8::load_array(simd, [0, 2, 4, 6, 8, 10, 12, 14]);
         let across = (x ^ (x + 2)).simd_lt(splat(unit.min(32) as i32));
-        let copy = {
-            #[inline(always)]
-            |dst: &mut [ProjectedTemporalMotionCell], src: &[ProjectedTemporalMotionCell]| {
-                macro_rules! copy_lengths {
-                    ($($n:literal),*) => { match src.len() {
-                        $($n => dst[..$n].copy_from_slice(&src[..$n]),)* // splot-copy-ok: partial SIMD gap cells
-                        _ => {}
-                    }};
-                }
-                copy_lengths!(1, 2, 3, 4, 5, 6, 7);
-            }
-        };
         let slide = { #[inline(always)] |a: u64x8<S>, b: u64x8<S>, n: usize| {
             macro_rules! shifts {
                 ($($n:literal),*) => { match n {
@@ -77,7 +65,7 @@ fms_fns! {
                     read8(a).deinterleave(b)
                 } else {
                     let mut padded = [[0; 2]; 8];
-                    copy(&mut padded, cells);
+                    copy_partial_cells(&mut padded, cells);
                     read8(&padded).deinterleave(z)
                 }
             }
@@ -96,7 +84,7 @@ fms_fns! {
                 } else {
                     let mut padded = [[0; 2]; 8];
                     a.bitcast::<i32x16<S>>().store_slice(padded.as_flattened_mut());
-                    copy(cells, &padded[..n]);
+                    copy_partial_cells(cells, &padded[..n]);
                 }
             }
         };
@@ -254,6 +242,11 @@ fms_fns! {
 
     pub(super) fn prepare_tip_field(backend: splot_core::simd::SimdBackend, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, step: usize, unit: usize, holes: bool) -> crate::Result<()> => {
         #[cfg(target_arch = "x86_64")]
+        if use_tip_rows(step, unit, field.width8) && let Some(wide) = backend.avx512_token() {
+            return prepare_tip_rows(wide, field, references, unit, holes);
+        }
+
+        #[cfg(target_arch = "x86_64")]
         if step == 2 && let Some(wide) = backend.avx512_token() {
             return prepare_tip_units::<_, 1, 2>(wide, backend, field, references, unit, holes);
         }
@@ -264,6 +257,121 @@ fms_fns! {
             _ => Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into()),
         })
     };
+
+    #[inline(always)]
+    fn copy_partial_cells(dst: &mut [ProjectedTemporalMotionCell], src: &[ProjectedTemporalMotionCell]) => {
+        macro_rules! copy_lengths {
+            ($($n:literal),*) => { match src.len() {
+                $($n => dst[..$n].copy_from_slice(&src[..$n]),)* // splot-copy-ok: partial SIMD motion rows
+                _ => {}
+            }};
+        }
+        copy_lengths!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    fn use_tip_rows(step: usize, unit: usize, width: usize) -> bool =>
+        step == 1 && (unit == 16 || (unit == 8 && width > 8));
+
+    /// Processes one 16-cell unit or two independent 8-cell units per vector.
+    /// The next swept row resolves the holes above it. A second delayed row
+    /// provides the lower neighbor for the five-point average in § 7.10.4.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn prepare_tip_rows[S: Simd](simd: S, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, unit: usize, holes: bool) -> crate::Result<()> => splot_core::in_scope!(simd, {
+        use fearless_simd::f32x16;
+        let (width, height) = (field.width8, field.height8);
+        if width.checked_mul(height) != Some(field.cells.len()) { return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into()); }
+        let splat = |v| i32x16::splat(simd, v);
+        let zero = splat(0);
+        let limit = splat(REFMVS_LIMIT);
+        let cap = splat((REFMVS_LIMIT + 1) << 14);
+        let num = splat(references.ref_offset.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE));
+        let held = splat(references.ref_offset & 0xffff);
+        let index = i32x16::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        let lane = index & (unit as i32 - 1);
+        let start = lane.simd_eq(zero);
+        let end = lane.simd_eq(splat(unit as i32 - 1));
+        let left = { #[inline(always)] |p: i32x16<S>| start.select(zero, zero.slide::<15>(p)) };
+        let right = { #[inline(always)] |p: i32x16<S>| end.select(zero, p.slide::<1>(zero)) };
+        let pick = { #[inline(always)] |v: i32x16<S>, b: i32x16<S>| v.simd_ne(zero).select(v, b) };
+        let round = { #[inline(always)] |v: i32x16<S>, n: u32| (v + (1 << (n - 1)) + (v >> 31)) >> n };
+        let empty = if holes { zero } else { held };
+        let project = { #[inline(always)] |cells: &[ProjectedTemporalMotionCell]| {
+            let mut padded = [[0; 2]; 16];
+            let row = if let Some(full) = cells.first_chunk::<16>() { full } else {
+                copy_partial_cells(&mut padded, cells);
+                &padded
+            };
+            let a = row.as_flattened();
+            let (mv, head) = i32x16::from_slice(simd, &a[..16]).deinterleave(i32x16::from_slice(simd, &a[16..]));
+            let valid = head >> 16;
+            let den = ((head << 16) >> 16).max(zero).min(splat(MAX_FRAME_DISTANCE));
+            let div = den.simd_eq(zero).select(zero, (f32x16::splat(simd, 16_384.0) / den.to_float::<f32x16<S>>()).to_int::<i32x16<S>>());
+            let scale = { #[inline(always)] |v: i32x16<S>| {
+                let q = (v * div).max(-cap).min(cap);
+                round(q * num, 14).max(-limit).min(limit) & -valid
+            }};
+            [valid, scale((mv << 16) >> 16), scale(mv >> 16)]
+        }};
+        let write = { #[inline(always)] |dst: &mut [ProjectedTemporalMotionCell], [v, r, c]: [i32x16<S>; 3]| {
+            let head = v.simd_eq(zero).select(empty, held | PROJECTED_VALID);
+            let (a, b) = ((r & 0xffff) | (c << 16)).interleave(head);
+            let mut partial = [[0; 2]; 16];
+            let row = if dst.len() == 16 { dst.as_flattened_mut() } else { partial.as_flattened_mut() };
+            a.store_slice(&mut row[..16]);
+            b.store_slice(&mut row[16..]);
+            if dst.len() != 16 {
+                let n = dst.len();
+                copy_partial_cells(dst, &partial[..n]);
+            }
+        }};
+        for by in (0..height).step_by(unit) {
+            let rows = (height - by).min(unit);
+            for bx in (0..width).step_by(16) {
+                let cols = (width - bx).min(16);
+                let inside = index.simd_lt(splat(cols as i32));
+                let (mut swept_above, mut held_above) = (zero, zero);
+                let (mut above, mut here) = ([zero; 3], [zero; 3]);
+                for y in 0..rows + 2 * usize::from(holes) {
+                    let swept = if y < rows {
+                        let at = (by + y) * width + bx;
+                        let cells = &mut field.cells[at..at + cols];
+                        let [valid, row, col] = project(cells);
+                        if !holes { write(cells, [valid, row, col]); continue; }
+                        let input = (row << 20) | ((col & 0xfff) << 8) | valid;
+                        if valid.simd_ne(zero).all_true() { (input, input) } else {
+                            let own = pick(input, swept_above);
+                            let mut swept = own;
+                            if (own.simd_eq(zero) & inside).any_true() {
+                                swept = pick(swept, left(swept));
+                                swept = pick(swept, lane.simd_lt(splat(2)).select(zero, zero.slide::<14>(swept)));
+                                swept = pick(swept, lane.simd_lt(splat(4)).select(zero, zero.slide::<12>(swept)));
+                                if unit == 16 { swept = pick(swept, zero.slide::<8>(swept)); }
+                                swept = inside.select(swept, zero);
+                            }
+                            (swept, pick(swept, right(own)))
+                        }
+                    } else { (zero, zero) };
+                    let complete = if y == 0 { zero } else { pick(held_above, swept.0) };
+                    (swept_above, held_above) = swept;
+                    let below = [complete & 1, complete >> 20, (complete << 12) >> 20];
+                    if y >= 2 {
+                        let cross = { #[inline(always)] |i: usize| above[i] + here[i] + below[i] + left(here[i]) + right(here[i]) };
+                        let count = cross(0);
+                        let mut weight = splat(TIP_AVERAGE_WEIGHTS[5]);
+                        for (i, &v) in TIP_AVERAGE_WEIGHTS.iter().enumerate().take(5).skip(1) {
+                            weight = count.simd_eq(splat(i as i32)).select(splat(v), weight);
+                        }
+                        let at = (by + y - 2) * width + bx;
+                        write(&mut field.cells[at..at + cols], [count, round(cross(1) * weight, 16), round(cross(2) * weight, 16)]);
+                    }
+                    (above, here) = (here, below);
+                }
+            }
+        }
+        Ok(())
+    });
 
     #[inline(never)]
     fn prepare_tip_units[S: Simd, const C: usize, const STEP: usize](simd: S, backend: splot_core::simd::SimdBackend, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, unit: usize, fill_holes: bool) -> crate::Result<()> => splot_core::in_scope!(simd, {
@@ -706,10 +814,11 @@ fn kernel_timing_tip_prepare() {
                         )
                     };
                     #[cfg(target_arch = "x86_64")]
-                    let wide_pair = step == 2 && backend.avx512_token().is_some();
+                    let wide_rows = (step == 2 || use_tip_rows(step, unit, width))
+                        && backend.avx512_token().is_some();
                     #[cfg(not(target_arch = "x86_64"))]
-                    let wide_pair = false;
-                    let ran = if holes || wide_pair {
+                    let wide_rows = false;
+                    let ran = if holes || wide_rows {
                         backend
                     } else {
                         backend.without_avx512()
