@@ -321,6 +321,10 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 (17, 9),
                 (28, 2),
                 (29, 3),
+                (32, 8),
+                (59, 5),
+                (60, 3),
+                (61, 4),
             ] {
                 let (cpw, cph, stride) = (width + 2 * R, height + 2 * R, width + 3);
                 let (lpw, lph) = (cpw << sub_x, cph << sub_y);
@@ -343,7 +347,7 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                         cbuf.chunks_exact(cpw).collect(),
                         lbuf.chunks_exact(lpw).collect(),
                     );
-                    let clip = matches!(width, 12 | 15);
+                    let clip = matches!(width, 12 | 15 | 32 | 59);
                     let window = WienerNsChromaLumaWindow {
                         x: 4,
                         y: 4,

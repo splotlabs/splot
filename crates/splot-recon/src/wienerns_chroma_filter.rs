@@ -412,18 +412,33 @@ fn downsample_luma_window(
     };
     #[cfg(target_arch = "x86_64")]
     if let Some(v4) = backend.avx512_v4()
-        && clipped.is_none()
         && mode != MODE_COPY
         && output_stride >= 16
         && let crate::loop_restoration::SampleRows::U8(rows) = source
-        && crate::avx512_v4::wienerns_downsample_u8(
-            v4,
-            mode,
-            output,
-            output_stride,
-            rows,
-            scale_y as usize,
-        )
+        && if output_stride <= 64
+            && let Some(s) = backend.avx512_token()
+        {
+            avx512::downsample_band(
+                s,
+                mode,
+                output,
+                output_stride,
+                rows,
+                scale_y as usize,
+                clipped,
+            )
+        } else if clipped.is_none() {
+            crate::avx512_v4::wienerns_downsample_u8(
+                v4,
+                mode,
+                output,
+                output_stride,
+                rows,
+                scale_y as usize,
+            )
+        } else {
+            false
+        }
     {
         return Ok(());
     }
@@ -511,29 +526,50 @@ fn downsample_luma_mode<S: Simd, T: LumaSimdSource + crate::ReconSample, const M
         }
         return Ok(());
     };
-    let step = mode_step::<MODE>();
-    let aligned = bounds.luma_start_x.abs_diff(bounds.luma_origin_x) == bounds.start * step;
-    let first_y = 0isize.saturating_sub(bounds.luma_origin_y).max(0) as usize;
-    let last_y = usize::try_from(bounds.luma_last_y.saturating_sub(bounds.luma_origin_y))
-        .map_err(|_| ovf("Wiener NS chroma padded luma source y"))?;
+    let (first_y, last_y) = bounds.row_range()?;
     for (row, out) in output.chunks_exact_mut(output_stride).enumerate() {
         let source_y = (row * scale_y as usize).clamp(first_y, last_y);
         let (top_row, bot_row) = rows_at(source_y)?;
         downsample_luma_row::<S, T, MODE>(simd, out, top_row, bot_row)?;
-        let edge = |x: isize| -> Result<u16> {
-            clamped_edge_sample::<S, T, MODE>(simd, top_row, bot_row, x, bounds.luma_origin_x)
+        extend_clipped::<_, _, MODE>(simd, out, top_row, bot_row, bounds)?;
+    }
+    Ok(())
+}
+
+impl ClippedLumaBounds {
+    #[inline]
+    fn row_range(self) -> Result<(usize, usize)> {
+        let first_y = 0isize.saturating_sub(self.luma_origin_y).max(0) as usize;
+        let last_y = usize::try_from(self.luma_last_y.saturating_sub(self.luma_origin_y))
+            .map_err(|_| ovf("Wiener NS chroma padded luma source y"))?;
+
+        Ok((first_y, last_y))
+    }
+}
+
+#[inline(always)]
+fn extend_clipped<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
+    simd: S,
+    out: &mut [u16],
+    top_row: &[T],
+    bot_row: &[T],
+    bounds: ClippedLumaBounds,
+) -> Result<()> {
+    let aligned =
+        bounds.luma_start_x.abs_diff(bounds.luma_origin_x) == bounds.start * mode_step::<MODE>();
+    let edge = |x: isize| -> Result<u16> {
+        clamped_edge_sample::<S, T, MODE>(simd, top_row, bot_row, x, bounds.luma_origin_x)
+    };
+    if bounds.start != 0 {
+        let value = if aligned && bounds.start < bounds.end {
+            out[bounds.start]
+        } else {
+            edge(bounds.luma_start_x)?
         };
-        if bounds.start != 0 {
-            let value = if aligned && bounds.start < bounds.end {
-                out[bounds.start]
-            } else {
-                edge(bounds.luma_start_x)?
-            };
-            out[..bounds.start].fill(value);
-        }
-        if bounds.end < out.len() {
-            out[bounds.end..].fill(edge(bounds.luma_last_x)?);
-        }
+        out[..bounds.start].fill(value);
+    }
+    if bounds.end < out.len() {
+        out[bounds.end..].fill(edge(bounds.luma_last_x)?);
     }
     Ok(())
 }

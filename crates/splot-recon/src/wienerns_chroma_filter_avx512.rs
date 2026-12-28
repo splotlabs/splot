@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `x86-64-v4` AVX-512 8-bit luma downsample kernel for Wiener NS chroma loop restoration.
+//! AVX-512 8-bit luma downsample kernels for Wiener NS chroma loop restoration.
 
 use core::arch::x86_64::*;
 
@@ -165,5 +165,112 @@ pub(crate) fn downsample_window_u8_v4(
             scale_y,
         ),
         _ => downsample_rows_u8_v4::<MODE_BLEND_BOX>(output, output_stride, rows, source, scale_y),
+    }
+}
+
+#[inline(always)]
+fn downsample_byte_band<S: fearless_simd::Simd, const MODE: u8, const CLIP: bool>(
+    simd: S,
+    output: &mut [u16],
+    stride: usize,
+    rows: &[&[u8]],
+    scale: usize,
+    clipped: Option<super::ClippedLumaBounds>,
+) -> Option<()> {
+    use fearless_simd::{prelude::*, u8x32, u8x64, u16x32};
+    let mixed = {
+        #[inline(always)]
+        |a: u8x64<S>, b: u8x64<S>| {
+            let mask = u16x32::splat(simd, 255);
+            let x = a.bitcast::<u16x32<S>>();
+            let y = b.bitcast::<u16x32<S>>();
+            let even = x & mask;
+            if MODE == MODE_PICK_EVEN {
+                return even;
+            }
+            let both = even + (y & mask);
+            if MODE == MODE_BLEND_VERTICAL {
+                both >> 1
+            } else {
+                (both + (x >> 8) + (y >> 8)) >> 2
+            }
+        }
+    };
+    let span = stride * 2;
+    let (low, high) = if CLIP && let Some(bounds) = clipped {
+        bounds.row_range().ok()?
+    } else {
+        (0, usize::MAX)
+    };
+    for (r, out) in output.chunks_exact_mut(stride).enumerate() {
+        let idx = (r * scale).clamp(low, high);
+        let top = rows.get(idx)?.get(..span)?;
+        let bot = if MODE != MODE_PICK_EVEN {
+            rows.get(idx + 1)?.get(..span)?
+        } else {
+            top
+        };
+        if stride <= 32 {
+            let load = {
+                #[inline(always)]
+                |row: &[u8]| {
+                    simd.combine_u8x32(
+                        u8x32::from_slice(simd, &row[..32]),
+                        u8x32::from_slice(simd, &row[span - 32..]),
+                    )
+                }
+            };
+            let (low, high) = mixed(load(top), load(bot)).split();
+            low.store_slice(&mut out[..16]);
+            high.store_slice(&mut out[stride - 16..]);
+        } else {
+            for at in [0, stride - 32] {
+                let read = {
+                    #[inline(always)]
+                    |row: &[u8]| u8x64::from_slice(simd, &row[at * 2..at * 2 + 64])
+                };
+                mixed(read(top), read(bot)).store_slice(&mut out[at..at + 32]);
+            }
+        }
+        if CLIP && let Some(bounds) = clipped {
+            super::extend_clipped::<_, _, MODE>(simd, out, top, bot, bounds).ok()?;
+        }
+    }
+    Some(())
+}
+
+#[inline(never)]
+pub(super) fn downsample_band(
+    simd: fearless_simd::Avx512,
+    mode: u8,
+    out: &mut [u16],
+    stride: usize,
+    rows: &[&[u8]],
+    scale: usize,
+    clipped: Option<super::ClippedLumaBounds>,
+) -> bool {
+    macro_rules! run {
+        ($edge:literal) => {
+            splot_core::in_scope!(
+                simd,
+                match mode {
+                    MODE_PICK_EVEN => downsample_byte_band::<_, MODE_PICK_EVEN, $edge>(
+                        simd, out, stride, rows, scale, clipped
+                    ),
+                    MODE_BLEND_VERTICAL => downsample_byte_band::<_, MODE_BLEND_VERTICAL, $edge>(
+                        simd, out, stride, rows, scale, clipped
+                    ),
+                    _ => downsample_byte_band::<_, MODE_BLEND_BOX, $edge>(
+                        simd, out, stride, rows, scale, clipped
+                    ),
+                }
+            )
+            .is_some()
+        };
+    }
+    if clipped.is_some() {
+        run!(true)
+    } else {
+        run!(false)
     }
 }
