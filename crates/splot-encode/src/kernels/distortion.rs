@@ -1230,7 +1230,7 @@ pub(super) fn register_sad_row<T: ReconSample>(
             super::motion::sad_offsets(backend, (src, stride), (pred, pred_stride), dims, &mut out)
         });
     let implementation = if offsets || dims == BlockDims::SQUARE_8 {
-        Implementation::offset_row(offsets, dims == BlockDims::SQUARE_8 && count >= 18)
+        Implementation::offset_row(offsets)
     } else {
         let id = if admitted && prefer_candidate_lanes::<T>(dims, count) {
             LANES.1
