@@ -13,6 +13,7 @@
 //! for screen content. Each class learns separate values of `k` for flat
 //! and detailed frames. All decisions use integers.
 
+mod blend;
 mod ledger;
 mod opening;
 use opening::Opening;
@@ -447,7 +448,9 @@ impl Vbr {
     }
 
     pub(crate) fn experiment(mut self, config: &crate::Config, kbps: u32) -> Result<Self> {
-        let weights = &config.first_pass;
+        let raw = &config.first_pass;
+        let prepared = blend::experiment(raw)?;
+        let weights = prepared.as_deref().unwrap_or(raw);
         if weights.is_empty() {
             return Ok(self);
         }
@@ -473,7 +476,7 @@ impl Vbr {
                 what: "unrepresentable title budget",
             },
         )?;
-        self.budgets.clone_from(weights);
+        self.budgets = prepared.unwrap_or_else(|| raw.clone());
         self.ledger = Some(Box::new(book));
         Ok(self)
     }

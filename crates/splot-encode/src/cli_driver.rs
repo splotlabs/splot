@@ -678,11 +678,6 @@ pub fn run(
             on_event,
             trace_path.is_some(),
         )?;
-        match std::env::var("SPLOT_RND_WEIGHTS").as_deref() {
-            Ok("uniform") => setup.first_pass.fill(1),
-            Ok("probe") | Err(_) => {}
-            _ => return Err("unknown allocation weights".into()),
-        }
     }
     let mut encoder = ctx(Encoder::new(setup), || {
         "failed to create the encoder".to_owned()
