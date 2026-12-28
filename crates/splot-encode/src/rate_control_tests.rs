@@ -1235,7 +1235,8 @@ fn a_cbr_key_leaves_room_for_the_mini_gop_after_it() {
             let qindex = cbr.frame_qp(info);
             let percent = percent.get(info.frame_index as usize).unwrap_or(&100);
             let bits = cbr.vbr.predict(info, qindex) * percent / 100;
-            cbr.update(&stats(info.frame_index, qindex, bits));
+            cbr.update(&stats(info.frame_index, qindex, bits * 9 / 10));
+            cbr.update_show_existing(bits / 10);
             bits
         };
         window[..4].iter().map(&mut code).collect()

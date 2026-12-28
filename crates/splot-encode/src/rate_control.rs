@@ -1029,6 +1029,14 @@ impl Cbr {
         self.vbr.base.max(self.buffer_base)
     }
 
+    /// Charges `bits` outside a coded frame to the last frame of the plan with a size.
+    fn add_to_last(&mut self, bits: u64) {
+        match self.coded.last_mut() {
+            Some(last) => *last = last.saturating_add(bits),
+            None => self.plan_drift = self.plan_drift.saturating_add_unsigned(bits),
+        }
+    }
+
     /// The lowest base qindex at which the frames of the plan without a size never
     /// overflow the encoder buffer: a natural key and the mini-GOP after it, or the rest
     /// of a mini-GOP and the next one. Without it a key takes the bits of the base frame
@@ -1064,11 +1072,10 @@ impl Cbr {
                 if i > at && drift <= lowest {
                     return true;
                 }
-                drift = drift.max(lowest).saturating_add_unsigned(bits);
+                drift = drift.clamp(lowest, highest).saturating_add_unsigned(bits);
                 if i >= at && drift > highest {
                     return false;
                 }
-                drift = drift.min(highest);
             }
             true
         })
@@ -1215,10 +1222,12 @@ impl RateController for Cbr {
     }
 
     fn update_show_existing(&mut self, bits: u64) {
+        self.add_to_last(bits);
         self.vbr.update_show_existing(bits);
     }
 
     fn update_repeat(&mut self, bits: u64, display_index: u64) {
+        self.add_to_last(bits);
         self.vbr.update_repeat(bits, display_index);
     }
 }
