@@ -271,6 +271,7 @@ pub struct Encoder {
     seq_display_base: u64,
     /// The decision capture in progress.
     trace: Option<Capture>,
+    source_opening: bool,
     pub(crate) observations: Option<Box<crate::observation::Observations>>,
 }
 
@@ -297,6 +298,56 @@ impl Encoder {
         let presets = config.validated_presets(|_, _| {})?;
         let rate_control = rate_controller(&config)?;
         Self::open(config, &presets, rate_control, false)
+    }
+
+    pub(crate) fn analysis_config(source: &Config) -> Result<Config> {
+        let mut probe = source.first_pass_config()?;
+        match std::env::var("SPLOT_RND_PLAN").as_deref() {
+            Ok("legacy") | Err(_) => {}
+            Ok("aligned") if matches!(source.rate_control, RateControlMode::Vbr { .. }) => {
+                probe
+                    .preset_overrides
+                    .truncate(source.preset_overrides.len());
+                probe.rate_control = source.rate_control;
+            }
+            _ => {
+                return Err(Error::Unsupported {
+                    what: "unknown first-pass planner",
+                });
+            }
+        }
+        Ok(probe)
+    }
+    pub(crate) fn analysis(source: &Config) -> Result<Self> {
+        let mut this = Self::analysis_encoder(source)?;
+        this.source_opening = match std::env::var("SPLOT_RND_ROW").as_deref() {
+            Ok("legacy") | Err(_) => false,
+            Ok("source") => true,
+            _ => {
+                return Err(Error::Unsupported {
+                    what: "unknown classification test",
+                });
+            }
+        };
+        Ok(this)
+    }
+    fn analysis_encoder(source: &Config) -> Result<Self> {
+        let probe = Self::analysis_config(source)?;
+        if let RateControlMode::ConstantQp { .. } = probe.rate_control {
+            return Self::new(probe);
+        }
+        struct Fixed(u16);
+        impl RateController for Fixed {
+            fn frame_qp(&mut self, _: &FramePlanInfo) -> u16 {
+                self.0
+            }
+            fn window_base_qindex(&self) -> Option<u16> {
+                Some(self.0)
+            }
+            fn update(&mut self, _: &FrameStats) {}
+        }
+        let rows = probe.validated_presets(|_, _| {})?;
+        Self::open(probe, &rows, Box::new(Fixed(Config::FIRST_PASS_QP)), false)
     }
 
     /// Creates an encoder whose quantizers come from `rate_control` instead
@@ -391,6 +442,7 @@ impl Encoder {
             seq_header_id: 0,
             seq_display_base: 0,
             trace: None,
+            source_opening: false,
             observations: None,
         }
     }
@@ -517,6 +569,9 @@ impl Encoder {
         {
             return Err(Error::SecondSinglePicture);
         }
+        let classify_source = self.source_opening
+            && self.planner.next_display() + self.pending.len() as u64 == self.seq_display_base;
+        let swap = classify_source && self.shows_other_content(core::iter::once(&frame));
         let backend = self.lookahead.backend;
         let frame = match &self.resized {
             Some(coded) => frame.resized_with(backend, coded)?,
@@ -529,8 +584,10 @@ impl Encoder {
             } else {
                 (frame, None)
             };
-        if self.planner.next_display() + self.pending.len() as u64 == self.seq_display_base
-            && self.shows_other_content(core::iter::once(&frame))
+        if swap
+            || (!classify_source
+                && self.planner.next_display() + self.pending.len() as u64 == self.seq_display_base
+                && self.shows_other_content(core::iter::once(&frame)))
         {
             self.swap_rows();
         }

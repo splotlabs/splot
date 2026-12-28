@@ -107,7 +107,7 @@ impl Observations {
     }
 
     pub(crate) fn final_pass(&self, source: &Config) -> Result<Box<Self>> {
-        if self.source != *source || self.probe != source.first_pass_config()? {
+        if self.source != *source || self.probe != Encoder::analysis_config(source)? {
             return Err(BAD);
         }
         let mut next = Self::for_source(source, &self.probe);

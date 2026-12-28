@@ -1285,7 +1285,7 @@ impl FirstPass {
     /// cannot be set up.
     pub fn new(config: &crate::Config) -> Result<Self> {
         Ok(Self {
-            encoder: crate::Encoder::new(config.first_pass_config()?)?,
+            encoder: crate::Encoder::analysis(config)?,
             bits: Vec::new(),
         })
     }
