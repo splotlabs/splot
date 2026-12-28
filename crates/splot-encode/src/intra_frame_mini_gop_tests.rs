@@ -298,23 +298,36 @@ fn dynamic_mini_gop_decodes_to_recon_and_stays_deterministic() {
 }
 
 /// A mini-GOP grows to 32 frames while inter prediction works across it, to 16 under
-/// a bitrate, and stays at 8 when the scene moves too fast.
+/// a bitrate. It has 8 when prediction works no further, and 16 when it does not work
+/// across 8 either. The black bar on top does not count.
 #[test]
 fn mini_gops_are_as_long_as_the_prediction_reaches() {
     let vbr = RateControlMode::Vbr { bitrate_kbps: 200 };
-    for (mode, moves, len) in [(None, false, 32), (Some(vbr), false, 16), (None, true, 8)] {
+    let cases: [(_, u32, &[u64]); 4] = [
+        (None, 65, &[0, 32, 64]),
+        (Some(vbr), 65, &[0, 16, 32, 48, 64]),
+        (None, 9, &[0, 8, 24, 40, 56, 64]),
+        (None, 0, &[0, 16, 32, 48, 64]),
+    ];
+    for (mode, moves_from, expected) in cases {
         let mut config = config(160, 64, BitDepth::Eight, 7, 160);
         config.rate_control = mode.unwrap_or(config.rate_control);
         let make = |config: &Config, index| {
-            if moves {
+            let frame = if index >= moves_from {
                 ramp_frame(config, index)
             } else {
                 pan_frame(config, 0)
-            }
+            };
+            let mut planes = frame.samples();
+            planes[0][..160 * 24].fill(16);
+            SourceFrame::new(config, u64::from(index), planes).unwrap()
         };
         let (.., bases) = pyramid_stream(config, 2, 65, &make);
-        let expected: Vec<u64> = (0..65).step_by(len).collect();
-        assert_eq!(bases.concat(), expected, "{mode:?}, moves {moves}");
+        assert_eq!(
+            bases.concat(),
+            expected,
+            "{mode:?}, moves from {moves_from}"
+        );
     }
 }
 
