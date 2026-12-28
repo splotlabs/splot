@@ -811,7 +811,18 @@ impl RateController for Vbr {
         let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
         let min = if inter && !is_first && !buffer_high {
             let credit = -self.drift.min(0);
-            let extra = credit * i64::from(INTER_QINDEX_DROP) / self.drift_limits.0.max(1);
+            let base_only = self.horizon == 1
+                && frames > 1
+                && self.excess < 0
+                && window
+                    .iter()
+                    .all(|f| f.layer == 0 && f.frame_type == FrameType::Inter);
+            let scale = if base_only {
+                self.drift_limits.0.min(target)
+            } else {
+                self.drift_limits.0
+            };
+            let extra = credit.min(scale) * i64::from(INTER_QINDEX_DROP) / scale.max(1);
             self.base
                 .saturating_sub(INTER_QINDEX_DROP + extra as u16)
                 .clamp(1, max)
