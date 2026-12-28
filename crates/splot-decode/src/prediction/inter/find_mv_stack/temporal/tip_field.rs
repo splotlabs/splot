@@ -278,7 +278,7 @@ fms_fns! {
     /// provides the lower neighbor for the five-point average in § 7.10.4.
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
-    fn prepare_tip_rows[S: Simd](simd: S, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, unit: usize, holes: bool) -> crate::Result<()> => splot_core::in_scope!(simd, {
+    fn prepare_tip_rows[S: Simd](simd: S, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, unit: usize, holes: bool) -> crate::Result<()> => simd.vectorize(#[inline(always)] || {
         use fearless_simd::f32x16;
         let (width, height) = (field.width8, field.height8);
         if width.checked_mul(height) != Some(field.cells.len()) { return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into()); }
