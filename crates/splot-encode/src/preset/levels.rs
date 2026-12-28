@@ -33,9 +33,10 @@ pub enum FrameKind {
     /// A key frame or an intra-only frame.
     #[default]
     Key,
-    /// An inter frame of mini-GOP layer 0.
+    /// An inter frame of mini-GOP layer 0, or one of layer 1 that refreshes a
+    /// reference slot: half of the mini-GOP or more predicts from it.
     Base,
-    /// An inter frame above layer 0 that refreshes a reference slot.
+    /// An inter frame above layer 1 that refreshes a reference slot.
     Mid,
     /// An inter frame above layer 0 that refreshes no reference slot.
     Leaf,
@@ -50,6 +51,7 @@ impl FrameKind {
             (true, ..) => Self::Key,
             (_, 0, _) => Self::Base,
             (_, _, 0) => Self::Leaf,
+            (_, 1, _) => Self::Base,
             _ => Self::Mid,
         }
     }

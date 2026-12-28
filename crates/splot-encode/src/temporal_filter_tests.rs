@@ -235,7 +235,7 @@ fn neighbours_follow_the_frame_kind() {
     }
 }
 
-/// Shown inter frames and upper-layer frames are not filtered, nor is any
+/// Shown inter frames and frames above layer 1 are not filtered, nor is any
 /// frame when the frame count or the strength is zero.
 #[test]
 fn only_key_and_hidden_base_frames_are_filtered() {
@@ -245,12 +245,13 @@ fn only_key_and_hidden_base_frames_are_filtered() {
         show_frame: true,
         ..plan(1, FrameType::Inter)
     };
-    let upper = GopFrame {
-        layer: 1,
+    let upper = |layer| GopFrame {
+        layer,
         ..plan(1, FrameType::Inter)
     };
     assert!(noisy.filter(&shown, NOISE, 1, None).is_none());
-    assert!(noisy.filter(&upper, NOISE, 1, None).is_none());
+    assert!(noisy.filter(&upper(1), NOISE, 1, None).is_some());
+    assert!(noisy.filter(&upper(2), NOISE, 1, None).is_none());
     assert!(
         noisy
             .filter(&plan(1, FrameType::Inter), NOISE, 0, None)

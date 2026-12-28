@@ -552,7 +552,7 @@ preset_table! {
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). It needs xpsnr_aq. Lossless requires 0." [0, 2]
         segmentation:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Number of neighboring frames per side for temporal filtering. Zero disables it." [0, 8]
-        tf_frames:             frames([[8; 11], [2; 11], [0; 11], [0; 11]]),
+        tf_frames:             frames([[8; 11], [4; 11], [0; 11], [0; 11]]),
         "Temporal filter strength, in percent. Zero disables it."
         tf_strength:           frames([[50; 11]; 4]),
         "Amount to reduce the key-frame qindex in CRF and bitrate modes."

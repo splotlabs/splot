@@ -400,7 +400,9 @@ fn contexts_classify_frames() {
     assert_eq!(FrameKind::of(true, 0, 0xff), FrameKind::Key);
     assert_eq!(FrameKind::of(false, 0, 1), FrameKind::Base);
     assert_eq!(FrameKind::of(false, 0, 0), FrameKind::Base);
-    assert_eq!(FrameKind::of(false, 1, 2), FrameKind::Mid);
+    assert_eq!(FrameKind::of(false, 1, 0), FrameKind::Leaf);
+    assert_eq!(FrameKind::of(false, 1, 2), FrameKind::Base);
+    assert_eq!(FrameKind::of(false, 2, 2), FrameKind::Mid);
     assert_eq!(FrameKind::of(false, 2, 0), FrameKind::Leaf);
     assert_eq!(CoeffLevel::of(104), CoeffLevel::High);
     assert_eq!(CoeffLevel::of(105), CoeffLevel::Normal);

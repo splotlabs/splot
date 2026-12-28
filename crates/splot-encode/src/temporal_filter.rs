@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Temporal filtering of key frames and hidden mini-GOP base frames before
-//! they are coded.
+//! Temporal filtering of key frames and hidden [`FrameKind::Base`] frames
+//! before they are coded.
 //!
 //! A key frame takes up to the preset's key-frame `tf_frames` later
 //! neighbours and a base frame up to its base-frame `tf_frames` neighbours
@@ -51,6 +51,7 @@ use crate::kernels::motion::Motion;
 use crate::kernels::temporal_filter::{MAX_WEIGHT, accumulate, initialize, normalize};
 use crate::kernels::{BlockDims, sse_block};
 use crate::lookahead::{Lookahead, Sources};
+use crate::preset::FrameKind;
 
 /// The side of a weight quadrant in luma samples.
 const QUAD: usize = 16;
@@ -107,7 +108,8 @@ pub(crate) fn filter_frame(
 ) -> Option<SourceFrame> {
     let key = plan.is_intra();
     let (frames, strength) = settings[usize::from(!key)];
-    let hidden_base = !plan.show_frame && plan.layer == 0;
+    let kind = FrameKind::of(key, plan.layer, plan.refresh_frame_flags);
+    let hidden_base = !plan.show_frame && kind == FrameKind::Base;
     if frames == 0 || strength == 0 || !(key || hidden_base) {
         return None;
     }
