@@ -1091,7 +1091,14 @@ impl Encoder {
         }
         let ended = self.pending.len() < window && planned >= self.pending.len();
         let layered = self.planner.mini_gop_size() > 1;
-        let goes_on = layered && !ended && !planner.window_ends_at_scene();
+        let low_delay = self.planner.low_delay_hierarchy();
+        let low_delay_ended = (self.state == State::Flushed || self.pending.len() < window)
+            && planned >= self.pending.len();
+        let goes_on = if layered {
+            !ended && !planner.window_ends_at_scene()
+        } else {
+            low_delay && !low_delay_ended && !planner.window_ends_at_scene()
+        };
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
@@ -1102,6 +1109,7 @@ impl Encoder {
             dpb_multi_ref,
             base_q8: Some(base_q8),
             layered,
+            low_delay,
             goes_on,
             noise: tpl::quantization_noise(self.base_qindex_estimate(), self.config.bit_depth),
         };
@@ -1891,6 +1899,13 @@ fn row_setups(
             backend,
         )?;
         setup.lookahead.is_screen = is_screen;
+        let is_bitrate = matches!(
+            config.rate_control,
+            RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. }
+        );
+        if is_screen || is_bitrate {
+            setup.planner = setup.planner.with_low_delay_hierarchy(false);
+        }
         Ok::<_, Error>(setup)
     };
     let first = setup(normal, config.content_class == ContentClass::Screen)?;
@@ -1905,7 +1920,7 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
     gop_planner_with_pyramid(config, params, false, params.tpl_pyramid)
 }
 
-fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
+pub(crate) fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
     if config.embedded_layers > 1 {
         1
     } else {

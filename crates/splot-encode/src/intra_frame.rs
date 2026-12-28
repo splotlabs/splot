@@ -90,6 +90,8 @@ pub(crate) struct IntraFrameCoder {
     pub(crate) bit_depth: BitDepth,
     pub(crate) chroma: PixelFormat,
     preset: PresetParams,
+    /// Whether the stream uses low-delay (`mini_gop_size == 1`) hierarchy.
+    low_delay: bool,
     /// Whether inter frames search the block hashes of the coded sources.
     hashes_sources: bool,
     /// What the next frame in coding order codes against.
@@ -351,6 +353,10 @@ impl IntraFrameCoder {
             bit_depth: config.bit_depth,
             chroma: config.chroma,
             preset: *preset,
+            low_delay: crate::encoder::base_mini_gop_size(config, preset) == 1
+                && !config.bru
+                && config.embedded_layers == 1
+                && preset.max_tlayer_id == 0,
             hashes_sources: preset.palette
                 && preset.fsc
                 && !config.single_picture
@@ -794,9 +800,14 @@ impl IntraFrameCoder {
     /// The context of the [`crate::preset::Levels`] fields for `plan` coded
     /// at `qindex`.
     pub(crate) const fn preset_context(&self, plan: &GopFrame, qindex: u32) -> PresetContext {
+        let frame = if self.low_delay && !plan.is_intra() && plan.show_frame {
+            FrameKind::Base
+        } else {
+            FrameKind::of(plan.is_intra(), plan.layer, plan.refresh_frame_flags)
+        };
         PresetContext {
             resolution: ResolutionClass::of(self.params.width, self.params.height),
-            frame: FrameKind::of(plan.is_intra(), plan.layer, plan.refresh_frame_flags),
+            frame,
             coeff: CoeffLevel::of(qindex),
         }
     }

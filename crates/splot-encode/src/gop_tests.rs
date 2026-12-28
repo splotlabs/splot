@@ -1398,3 +1398,74 @@ fn repeats_inside_mini_gops_preserve_order_hint_window_and_features() {
             .is_ok()
     );
 }
+
+/// Low-delay (`mini_gop_size == 1`) assigns a cyclic 4-frame hierarchy with
+/// dedicated rolling L1/L2 slots so L0 anchors persist across cycles, skips L2
+/// refresh when only 3 slots are available, and stays flat under BRU, <3
+/// slots, reference_layers < 2, or max_tlayer_id > 0.
+#[test]
+fn low_delay_hierarchy_retains_periodic_anchors_and_isolates_leaves() {
+    let keyint = NonZeroU32::new(60).unwrap();
+    let collect = |mut planner: GopPlanner, count: usize| -> Vec<GopFrame> {
+        (0..count)
+            .map(|_| match planner.plan(1).unwrap().as_slice() {
+                [GopStep::Code(frame)] => *frame,
+                other => panic!("expected one coded frame, got {other:?}"),
+            })
+            .collect()
+    };
+    let frames = collect(GopPlanner::new(keyint, 1).with_ref_slots(4), 13);
+    assert!(frames.iter().all(|f| f.show_frame));
+    let layers: Vec<u8> = frames.iter().map(|f| f.layer).collect();
+    assert_eq!(layers, [0, 2, 1, 2, 0, 2, 1, 2, 0, 2, 1, 2, 0]);
+    let l2_slots: Vec<u32> = [1, 3, 5, 7, 9, 11]
+        .map(|i| frames[i].refresh_frame_flags)
+        .to_vec();
+    assert!(
+        l2_slots
+            .iter()
+            .all(|&m| m == l2_slots[0] && m.is_power_of_two())
+    );
+    let l1_slots: Vec<u32> = [2, 6, 10].map(|i| frames[i].refresh_frame_flags).to_vec();
+    assert!(
+        l1_slots
+            .iter()
+            .all(|&m| m == l1_slots[0] && m != l2_slots[0])
+    );
+    let anchor4 = frames[4].refresh_frame_flags;
+    assert_ne!(anchor4, l1_slots[0]);
+    assert_ne!(anchor4, l2_slots[0]);
+    assert!(
+        frames[5..12]
+            .iter()
+            .all(|f| f.refresh_frame_flags & anchor4 == 0)
+    );
+    assert_eq!(frames[12].refresh_frame_flags, anchor4);
+    let three = collect(GopPlanner::new(keyint, 1).with_ref_slots(3), 9);
+    assert_eq!(
+        three
+            .iter()
+            .map(|f| (f.layer, f.refresh_frame_flags != 0))
+            .collect::<Vec<_>>(),
+        [
+            (0, true),
+            (2, false),
+            (1, true),
+            (2, false),
+            (0, true),
+            (2, false),
+            (1, true),
+            (2, false),
+            (0, true),
+        ]
+    );
+    for planner in [
+        GopPlanner::new(keyint, 1).with_bru(true),
+        GopPlanner::new(keyint, 1).with_ref_slots(2),
+        GopPlanner::new(keyint, 1).with_reference_layers(1),
+        GopPlanner::new(keyint, 1).with_max_tlayer_id(1),
+    ] {
+        let flat = collect(planner, 6);
+        assert!(flat.iter().all(|f| f.layer == 0));
+    }
+}

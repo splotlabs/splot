@@ -11,7 +11,7 @@ use core::arch::x86_64::{
     _mm512_cvtepu8_epi16, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
     _mm512_mask_cmple_epi16_mask, _mm512_mask_mov_epi16, _mm512_set1_epi16, _mm512_sub_epi16,
 };
-use fearless_simd::{Bytes as _, Select as _, Simd, SimdBase, i16x16, u64x4};
+use fearless_simd::{Bytes as _, Select as _, Simd, SimdBase, i16x16};
 use splot_core::simd::SimdBackend;
 
 use crate::intra_dc_math::{
@@ -40,11 +40,17 @@ impl<'a, T: ReconSample> IntraPaethEdges<'a, T> {
 
 #[inline]
 pub(crate) fn paeth_kernel(backend: SimdBackend, size: IntraRectBlockSize) -> SimdBackend {
-    if size.width() >= 16 {
+    if size.width() > 16 || (size.width() == 16 && size.height() > 4) {
         backend
     } else {
         backend.without_avx512()
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn byte_paeth_wide(size: IntraRectBlockSize) -> bool {
+    size.width() != 32 || size.height() != 4
 }
 
 #[inline]
@@ -60,6 +66,25 @@ fn run_paeth<O: IntraLaneSample>(
     let backend = paeth_kernel(backend, size);
     #[cfg(target_arch = "x86_64")]
     if let Some(v4) = backend.avx512_v4() {
+        if byte_paeth_wide(size)
+            && let (Some(v), Some(left), Some(above), Some(out)) = (
+                backend.avx512_token(),
+                O::u8_slice(left),
+                O::u8_slice(above),
+                O::u8_slice_mut(output),
+            )
+        {
+            use fearless_simd::u8x64;
+            let edges = (&left[..size.height()], above, top_left);
+            return v.vectorize(
+                #[inline(always)]
+                || match size.width() {
+                    16 => byte_rows::<_, u8x64<_>, 16, 4>(v, edges, out, stride_samples),
+                    32 => byte_rows::<_, u8x64<_>, 32, 2>(v, edges, out, stride_samples),
+                    _ => byte_rows::<_, u8x64<_>, 64, 1>(v, edges, out, stride_samples),
+                },
+            );
+        }
         return O::run_paeth_v4(v4, size, (left, above, top_left), output, stride_samples);
     }
     splot_core::with_simd!(backend, simd => {
@@ -106,7 +131,7 @@ pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
     Err(crate::error::bad_depth::<T>(bit_depth))
 }
 
-#[inline]
+#[inline(always)]
 fn paeth_rows<S: Simd, O: IntraLaneSample>(
     simd: S,
     size: IntraRectBlockSize,
@@ -117,45 +142,131 @@ fn paeth_rows<S: Simd, O: IntraLaneSample>(
     stride_samples: usize,
 ) {
     let (width, height) = (size.width(), size.height());
+    if width >= 16
+        && let (Some(left), Some(above), Some(output)) = (
+            O::u8_slice(left),
+            O::u8_slice(above),
+            O::u8_slice_mut(output),
+        )
+    {
+        use fearless_simd::{u8x32, u8x64};
+        let edges = (&left[..height], above, top_left);
+        return match width {
+            16 => byte_rows::<_, u8x32<_>, 16, 2>(simd, edges, output, stride_samples),
+            32 => byte_rows::<_, u8x32<_>, 32, 1>(simd, edges, output, stride_samples),
+            _ => byte_rows::<_, u8x64<_>, 64, 1>(simd, edges, output, stride_samples),
+        };
+    }
     let top_left = i16x16::splat(simd, top_left as i16);
-    let lane = |value: O| value.to_u16() as i16;
-    if width < 16 {
-        let log2_width = u32::from(size.log2_width());
-        let quads = |words: [u64; 4]| u64x4::load_array(simd, words).bitcast::<i16x16<S>>();
-        let above = quads(core::array::from_fn(|quad| {
-            (0..4).rev().fold(0, |bits, j| {
-                bits << 16 | u64::from(above[(4 * quad + j) & (width - 1)].to_u16())
-            })
-        }));
-        let rows = 16 >> log2_width;
-        for row in (0..height).step_by(rows) {
-            let left = quads(core::array::from_fn(|quad| {
-                u64::from(left[row + ((4 * quad) >> log2_width)].to_u16()) * 0x0001_0001_0001_0001
-            }));
-            let mut values = [O::default(); 16];
-            O::store16(
-                simd,
-                paeth_lanes(above, left, top_left).bitcast(),
-                &mut values,
-            );
-            for (r, samples) in values.chunks_exact(width).enumerate() {
-                let start = (row + r) * stride_samples;
-                output[start..start + width].copy_from_slice(samples); // splot-copy-ok: publish one PAETH row
-            }
+    let left = &left[..height];
+    let edges = (left, above, top_left);
+    match width {
+        4 => narrow::<S, O, 4, 4>(simd, edges, output, stride_samples),
+        8 => narrow::<S, O, 8, 2>(simd, edges, output, stride_samples),
+        16 => broad::<S, O, 1>(simd, edges, output, stride_samples),
+        32 => broad::<S, O, 2>(simd, edges, output, stride_samples),
+        _ => broad::<S, O, 4>(simd, edges, output, stride_samples),
+    }
+}
+
+#[inline(always)]
+fn byte_rows<
+    S: Simd,
+    V: fearless_simd::SimdInt<S, Element = u8>,
+    const W: usize,
+    const R: usize,
+>(
+    simd: S,
+    (left, above, corner): (&[u8], &[u8], u16),
+    output: &mut [u8],
+    stride: usize,
+) {
+    const { assert!(V::LEN == W * R && R <= 4) }
+    let tl = V::splat(simd, corner as u8);
+    let rows = [above.as_chunks::<W>().0[0]; R];
+    let top = V::from_slice(simd, rows.as_flattened());
+    let d_left = top.saturating_sub(tl) | tl.saturating_sub(top);
+    let above_low = top.simd_lt(tl);
+    let predict = {
+        #[inline(always)]
+        |left: V| {
+            let d_top = left.saturating_sub(tl) | tl.saturating_sub(left);
+            let small = d_left.min(d_top);
+            let large = d_left.max(d_top);
+            let opposite = above_low ^ left.simd_lt(tl);
+            let use_corner = small.saturating_add(small).simd_gt(large);
+            let side = d_left.simd_le(d_top).select(left, top);
+            (opposite & use_corner).select(tl, side)
+        }
+    };
+    if R == 1 {
+        for (r, &v) in left.iter().enumerate() {
+            predict(V::splat(simd, v)).store_slice(&mut output[r * stride..][..W]);
         }
         return;
     }
-    for (row, &left) in left.iter().take(height).enumerate() {
-        let left = i16x16::splat(simd, lane(left));
-        let target = &mut output[row * stride_samples..row * stride_samples + width];
-        for (target, above) in target
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .zip(above.as_chunks::<16>().0)
-        {
-            let above = O::load16(simd, above).bitcast::<i16x16<S>>();
-            O::store16(simd, paeth_lanes(above, left, top_left).bitcast(), target);
+    for (group, values) in left.as_chunks::<R>().0.iter().enumerate() {
+        let edge = if V::LEN == 64 {
+            let values = [*values; W];
+            let lanes = [0u8, 1, 2, 3].map(|i| [i; W]);
+            let mask = V::from_slice(simd, &lanes.as_flattened()[..V::LEN]);
+            V::from_slice(simd, values.as_flattened()).swizzle_dyn(mask.to_bytes())
+        } else {
+            let rows = values.map(|v| [v; W]);
+            V::from_slice(simd, rows.as_flattened())
+        };
+        let result = predict(edge);
+        let mut tile = [[0u8; W]; R];
+        result.store_slice(tile.as_flattened_mut());
+        for (i, pixels) in tile.iter().enumerate() {
+            output[(group * R + i) * stride..][..W].copy_from_slice(pixels); // splot-copy-ok: publish one strided PAETH row
+        }
+    }
+}
+
+#[inline(always)]
+fn broad<S: Simd, O: IntraLaneSample, const N: usize>(
+    simd: S,
+    (left, above, top_left): (&[O], &[O], i16x16<S>),
+    output: &mut [O],
+    stride: usize,
+) {
+    let chunks = above.as_chunks::<16>().0;
+    let tops: [i16x16<S>; N] = core::array::from_fn(|c| O::load16(simd, &chunks[c]).bitcast());
+    for (row, &sample) in left.iter().enumerate() {
+        let edge = i16x16::splat(simd, sample.to_u16() as i16);
+        let row = &mut output[row * stride..][..N * 16];
+        for (dst, &top) in row.as_chunks_mut::<16>().0.iter_mut().zip(&tops) {
+            O::store16(simd, paeth_lanes(top, edge, top_left).bitcast(), dst);
+        }
+    }
+}
+
+#[inline(always)]
+fn narrow<S: Simd, O: IntraLaneSample, const W: usize, const R: usize>(
+    simd: S,
+    (left, above, top_left): (&[O], &[O], i16x16<S>),
+    output: &mut [O],
+    stride: usize,
+) {
+    const { assert!(W * R == 16) }
+    let mut tile = [O::default(); 16];
+    tile.as_chunks_mut::<W>()
+        .0
+        .fill(above.as_chunks::<W>().0[0]);
+    let above = O::load16(simd, &tile).bitcast();
+    for (i, rows) in left.as_chunks::<R>().0.iter().enumerate() {
+        let mut values = [O::default(); 16];
+        values[..R].copy_from_slice(rows); // splot-copy-ok: narrow PAETH row group
+        let edge = O::load16(simd, &values).bitcast::<i16x16<S>>();
+        let pair = edge.zip_low(edge);
+        let quads = pair.zip_low(pair);
+        let left = if W == 8 { quads.zip_low(quads) } else { quads };
+        let pixels = paeth_lanes(above, left, top_left).bitcast();
+        O::store16(simd, pixels, &mut values);
+        for (r, samples) in values.as_chunks::<W>().0.iter().enumerate() {
+            let start = (i * R + r) * stride;
+            output[start..start + W].copy_from_slice(samples); // splot-copy-ok: publish one PAETH row
         }
     }
 }
@@ -320,7 +431,7 @@ impl_paeth_v4!(
     crate::avx512_v4::store_u16x32
 );
 
-#[inline]
+#[inline(always)]
 fn paeth_lanes<S: Simd>(above: i16x16<S>, left: i16x16<S>, top_left: i16x16<S>) -> i16x16<S> {
     let p_left = (above - top_left).abs();
     let p_top = (left - top_left).abs();
@@ -358,21 +469,29 @@ mod tests {
         IntraRectBlockSize::new(lw, lh).unwrap()
     }
 
-    fn run<T: ReconSample>(
+    fn run<T: ReconSample + Eq + core::fmt::Debug>(
         bd: BitDepth,
         sz: IntraRectBlockSize,
         (lt, ab, tl): (&[T], &[T], T),
         out: &mut [T],
         st: usize,
     ) -> Result<()> {
-        predict_intra_paeth_rect_into_with(
-            crate::test_backend(),
-            bd,
-            sz,
-            IntraPaethEdges::new(lt, ab, tl),
-            out,
-            st,
-        )
+        use splot_core::simd::{SimdPolicy, resolve_backend};
+
+        let edges = IntraPaethEdges::new(lt, ab, tl);
+        let initial = out.to_vec(); // splot-copy-ok: keep original PAETH output and padding for each policy
+        let host = crate::test_backend();
+        let result = predict_intra_paeth_rect_into_with(host, bd, sz, edges, out, st);
+        for policy in [SimdPolicy::Sse2, SimdPolicy::Avx512] {
+            let Ok(be) = resolve_backend(policy) else {
+                continue;
+            };
+            let mut other = initial.clone(); // splot-copy-ok: isolate each PAETH backend
+            let check = predict_intra_paeth_rect_into_with(be, bd, sz, edges, &mut other, st);
+            assert_eq!(result, check);
+            assert_eq!(&*out, other.as_slice());
+        }
+        result
     }
 
     #[test]
@@ -423,15 +542,18 @@ mod tests {
         let mut state = 0x2545_f491_4f6c_dd1du64;
         for bd in [B8, B10] {
             let max = bd.max_sample();
-            for (lw, lh) in [(2, 2), (2, 4), (3, 3), (4, 4), (5, 4), (6, 6)] {
+            for (lw, lh) in (2..=6).flat_map(|w| (2..=6).map(move |h| (w, h))) {
                 let (sz, st) = (rs(lw, lh), (1usize << lw) + 3);
-                for pat in 0..4u8 {
+                for pat in 0..5u8 {
                     let mut mk = |len: usize, sh: usize| -> Vec<u16> {
                         (0..len)
                             .map(|i| match pat {
                                 0 => 0,
                                 1 => max,
                                 2 => max * u16::from(!(i + sh).is_multiple_of(2)),
+                                3 if bd == B8 => {
+                                    [0, 10, 25, 30, 20, 128, 127, 255][(i + sh * 2 + 4) % 8]
+                                }
                                 _ => (crate::lcg_next(&mut state) % (u64::from(max) + 1)) as u16,
                             })
                             .collect()

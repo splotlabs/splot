@@ -38,7 +38,7 @@ use splot_recon::{BitDepth, PlaneId, PlaneSize, ReconSample};
 
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::gop::GopFrame;
-use crate::kernels::moments8x8;
+use crate::kernels::{moments8x8, moments8x8_pair};
 use crate::lookahead::{BLOCK, BlockMotion, Lookahead};
 use crate::rate_control::FrameType;
 use crate::rd::log2_q8;
@@ -141,6 +141,8 @@ pub(crate) struct TplOptions {
     pub(crate) base_q8: Option<u8>,
     /// Whether the mini-GOPs have layers. Without them all frames count alike.
     pub(crate) layered: bool,
+    /// Whether low-delay (`mini_gop_size == 1`) uses a cyclic 4-frame hierarchy.
+    pub(crate) low_delay: bool,
     /// Whether mini-GOPs with layers follow the plan in the same scene, as far as
     /// the window shows it.
     pub(crate) goes_on: bool,
@@ -305,21 +307,29 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
         .collect();
     passed.reverse();
     let raise = if options.layered { PYRAMID_RAISE } else { 0 };
+    let last_slot = plan.len().saturating_sub(1);
     plan.iter()
+        .enumerate()
         .zip(passed)
         .zip(&received)
-        .map(|((frame, passed), received)| {
+        .map(|(((slot, frame), passed), received)| {
             let costs = lookahead.intra(frame.display_index).unwrap_or(&[]);
             let intra: u64 = costs.iter().map(|&c| u64::from(c)).sum();
             let gained: u64 = received.iter().map(|r| r.cost).sum();
             let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
             let octaves_q8 = u64::from(log2_ratio(importance_q8));
             let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
+            let has_future = slot < last_slot || options.goes_on;
+            let offset = if options.low_delay && !frame.is_intra() && !has_future {
+                6
+            } else {
+                qindex_offset(decrease, frame, raise, options.low_delay, options.base_q8)
+            };
             TplFrame {
                 display_index: frame.display_index,
                 complexity: passed.complexity,
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
-                qindex_offset: qindex_offset(decrease, frame, raise, options.base_q8) as i16,
+                qindex_offset: offset as i16,
                 block_importance: if frame.layer == 0 {
                     passed.importance
                 } else {
@@ -424,9 +434,27 @@ impl Window<'_> {
 /// The qindex offset of a frame with an importance `decrease`; `raise` is
 /// [`PYRAMID_RAISE`] in mini-GOPs with layers. The importance already falls with the
 /// depth of the layer, so no layer scales it again.
-fn qindex_offset(decrease: i32, frame: &GopFrame, raise: i32, base_q8: Option<u8>) -> i32 {
+fn qindex_offset(
+    decrease: i32,
+    frame: &GopFrame,
+    raise: i32,
+    low_delay: bool,
+    base_q8: Option<u8>,
+) -> i32 {
     if frame.is_intra() {
-        return (raise - key_decrease(decrease, base_q8)).min(0);
+        let dec = if low_delay && decrease == 0 {
+            16
+        } else {
+            decrease
+        };
+        return (raise - key_decrease(dec, base_q8)).min(0);
+    }
+    if low_delay {
+        return match frame.layer {
+            0 => -decrease.clamp(12, MAX_BASE_DECREASE),
+            1 => -(decrease * MIDDLE_DECREASE_PERCENT / 200).min(6),
+            _ => 6,
+        };
     }
     raise
         + if frame.layer == 0 {
@@ -611,7 +639,11 @@ pub(crate) fn ssim_lambda_log2(
 ) -> Vec<i32> {
     let (sb_cols, sb_rows, _) = grid;
     let size = source.plane_sizes()[0];
-    if strength == 0 || size.width() < SSIM_BLOCK || size.height() < SSIM_BLOCK {
+    if strength == 0
+        || (qindex.is_some() && sb_cols * sb_rows < 2)
+        || size.width() < SSIM_BLOCK
+        || size.height() < SSIM_BLOCK
+    {
         return vec![0; sb_cols * sb_rows];
     }
     let depth_shift = source.bit_depth().bits() - 8;
@@ -663,7 +695,18 @@ fn ssim_scores<T: ReconSample>(
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
             sb_vals.clear();
             for r in row..(row + per_sb).min(rows) {
-                for c in col..(col + per_sb).min(cols) {
+                let end_c = (col + per_sb).min(cols);
+                let mut c = col;
+                while c + 1 < end_c {
+                    let at = (r * width + c) * SSIM_BLOCK;
+                    let block = luma.get(at..).unwrap_or_default();
+                    for (sum, squares) in moments8x8_pair(simd, block, width) {
+                        let variance = (64 * squares - sum * sum) >> shift;
+                        sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
+                    }
+                    c += 2;
+                }
+                if c < end_c {
                     let at = (r * width + c) * SSIM_BLOCK;
                     let block = luma.get(at..).unwrap_or_default();
                     let (sum, squares) = moments8x8(simd, block, width);
@@ -673,10 +716,21 @@ fn ssim_scores<T: ReconSample>(
             }
             let len = sb_vals.len();
             scores.push((len != 0).then(|| {
-                sb_vals.select_nth_unstable(len / 2);
-                sb_vals[..=len / 2].sort_unstable();
-                let log = |i: usize| i64::from(log2_q8(u32::from(sb_vals[i]) + 936));
-                (log(len / 4) + 2 * log(len * 3 / 8) + log(len / 2)) / 4
+                let log = |v: u16| i64::from(log2_q8(u32::from(v) + 936));
+                let (i2, i3, i4) = (len / 4, len * 3 / 8, len / 2);
+                let (lo, &mut v4, _) = sb_vals.select_nth_unstable(i4);
+                let (lo, v3) = if i3 < lo.len() {
+                    let (prefix, &mut v, _) = lo.select_nth_unstable(i3);
+                    (prefix, v)
+                } else {
+                    (lo, v4)
+                };
+                let v2 = if i2 < lo.len() {
+                    *lo.select_nth_unstable(i2).1
+                } else {
+                    v3
+                };
+                (log(v2) + 2 * log(v3) + log(v4)) / 4
             }));
         }
     });
@@ -838,7 +892,7 @@ mod tests {
                 frame(FrameType::Inter, 3, 1),
                 frame(FrameType::Inter, 4, 0),
             ]
-            .map(|frame| qindex_offset(decrease, &frame, raise, None))
+            .map(|frame| qindex_offset(decrease, &frame, raise, false, None))
         };
         assert_eq!(offsets(0, 0), [0, 4, 1, 3, 3]);
         assert_eq!(offsets(0, 6), [0, 10, 7, 9, 9]);
@@ -848,6 +902,18 @@ mod tests {
         assert_eq!(key_decrease(12, Some(80)), 12);
         assert_eq!(key_decrease(99, Some(80)), 36);
         assert_eq!(key_decrease(99, Some(255)), MAX_KEY_DECREASE);
+        let ld = |decrease: i32| {
+            [
+                frame(FrameType::Key, 0, 255),
+                frame(FrameType::Inter, 0, 1),
+                frame(FrameType::Inter, 1, 1),
+                frame(FrameType::Inter, 2, 1),
+            ]
+            .map(|f| qindex_offset(decrease, &f, 0, true, Some(128)))
+        };
+        assert_eq!(ld(0), [-16, -12, 0, 6]);
+        assert_eq!(ld(20), [-23, -20, -6, 6]);
+        assert_eq!(ld(99), [-56, -38, -6, 6]);
     }
 
     #[test]
@@ -1026,6 +1092,7 @@ mod tests {
             dpb_multi_ref: true,
             base_q8: None,
             layered: true,
+            low_delay: false,
             goes_on: false,
             noise: quantization_noise(128, BitDepth::Eight),
         };

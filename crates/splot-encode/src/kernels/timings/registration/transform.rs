@@ -251,6 +251,7 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
 }
 
 fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
+    let backend = crate::simd_backend();
     let branches = tcq::Branches {
         levels: std::array::from_fn(|i| (i64::from(source[i]) - i64::from(source[8 + i])) << 16),
         rate: std::array::from_fn(|i| std::array::from_fn(|j| u32::from(prediction[8 * i + j]))),
@@ -293,7 +294,7 @@ fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             "encoder-tcq-step",
             || (),
             |()| tcq::step_scalar(black_box(&prev), black_box(branch), 300),
-            |()| tcq::step_simd(black_box(&prev), black_box(branch), 300),
+            |()| tcq::step_simd(backend, black_box(&prev), black_box(branch), 300),
         );
     }
 }

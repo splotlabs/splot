@@ -119,24 +119,19 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
         }
     }
     for (view, (prm, ev)) in vs.iter().zip(ps.iter().zip(&exp)) {
-        let (plan, mut win) = (
-            refinemv_window::plan(view, prm).unwrap(),
-            [P::default(); REFINEMV_SEARCH_AREA],
-        );
+        let plan = refinemv_window::plan(view, prm).unwrap();
+        let guard = P::try_from_u16(GUARD).unwrap();
+        let check = |win: &[P]| {
+            let (active, pad) = win.split_at(ev.len());
+            assert!(active.iter().map(|sv| sv.to_u16()).eq(ev.iter().copied()));
+            assert!(pad.iter().all(|sv| sv.to_u16() == GUARD));
+        };
+        let mut win = [guard; REFINEMV_SEARCH_AREA];
         refinemv_window::predict_window(be, view, prm, &mut win).unwrap();
-        assert!(
-            win[..ev.len()]
-                .iter()
-                .map(|&sv| sv.into())
-                .eq(ev.iter().copied())
-        );
+        check(&win);
+        win.fill(guard);
         baseline_simd!(s => refinemv_window::generic::window(s, view.samples(), &plan, sz, &mut win));
-        assert!(
-            win[..ev.len()]
-                .iter()
-                .map(|&sv| sv.into())
-                .eq(ev.iter().copied())
-        );
+        check(&win);
     }
 }
 
@@ -170,7 +165,8 @@ fn refinemv_windows_match_oracle_extremes_and_rejections() {
         for p0 in &pats {
             for p1 in &pats {
                 for sz in [[16, 16], [16, 24], [24, 16], [24, 24]] {
-                    for at in [[-40, -5], [3, 5], [37 - sz[0] as i32, 29 - sz[1] as i32]] {
+                    let edge = [37 - sz[0] as i32, 29 - sz[1] as i32];
+                    for at in [[-40, -5], [-3, 1], [3, 5], edge, [34, 26]] {
                         let place = (sz, at);
                         check::<u16, u16>([p0, p1], geom, place, bd);
                         if bd == BitDepth::Eight {
