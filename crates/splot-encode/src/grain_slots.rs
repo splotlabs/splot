@@ -69,19 +69,26 @@ pub(crate) struct GrainSlotTable {
     clock: u64,
 }
 
-/// Per-stream film grain estimation and wave-preparation state owned by
-/// [`crate::intra_frame::IntraFrameCoder`].
+/// The film grain of an output frame, and the `OBU_FILM_GRAIN` in front of it, which can be
+/// empty.
+type PlannedGrain = (Option<FrameFilmGrain>, Vec<u8>);
+
+/// The film grain of the planned frames of a stream, which depends only on their sources.
 #[derive(Clone, Debug)]
 pub(crate) struct GrainSession {
     backend: SimdBackend,
     modes: GrainModes,
     xlayer: ExtendedLayerId,
     update: bool,
-    active: bool,
+    /// The model of the last planned key frame; empty when that frame has no noise.
     key_obu: Option<Vec<u8>>,
     slots: GrainSlotTable,
-    wave_frames: Vec<(u64, Option<u8>, Vec<u8>)>,
-    wave_sefs: VecDeque<(Option<u8>, Vec<u8>)>,
+    /// The planned frames that are not committed, with their [`GopFrame::frame_index`].
+    frames: VecDeque<(u64, PlannedGrain)>,
+    /// The planned show-existing frames that are not output.
+    shown: VecDeque<PlannedGrain>,
+    /// The number of show-existing frames with grain so far, which seeds it.
+    shown_count: u64,
 }
 
 impl GrainSession {
@@ -92,11 +99,11 @@ impl GrainSession {
             modes: GrainModes::from_config(config),
             xlayer: ExtendedLayerId::from_bits(config.extended_layer),
             update: config.film_grain_update,
-            active: false,
             key_obu: None,
             slots: GrainSlotTable::default(),
-            wave_frames: Vec::new(),
-            wave_sefs: VecDeque::new(),
+            frames: VecDeque::new(),
+            shown: VecDeque::new(),
+            shown_count: 0,
         }
     }
 
@@ -108,30 +115,34 @@ impl GrainSession {
         estimate_with_original(self.backend, input, chroma, self.modes)
     }
 
-    /// Clears prepared per-wave decisions before preparing the next wave.
-    pub(crate) fn start_wave(&mut self) {
-        self.wave_frames.clear();
-        self.wave_sefs.clear();
+    /// Whether the last planned key frame has a grain model.
+    fn has_model(&self) -> bool {
+        self.key_obu.as_ref().is_some_and(|obu| !obu.is_empty())
     }
 
-    /// Records whether the last committed key frame emitted a grain model
-    /// (used when per-frame slot updates are off).
-    pub(crate) fn commit_key(&mut self) {
-        self.active = self.key_obu.as_ref().is_some_and(|obu| !obu.is_empty());
-    }
-
-    /// Prepares film grain state for coded frame `plan` from `input` before its
-    /// wave runs.
+    /// Plans the grain of the coded frame `plan` from `input`. The frames and the show-existing
+    /// frames of a stream are planned in coding order.
     #[cold]
     #[inline(never)]
-    pub(crate) fn prepare_frame(
+    pub(crate) fn plan_frame(
         &mut self,
         input: GrainInput<'_>,
         plan: &GopFrame,
         chroma: PixelFormat,
         chroma_idc: ChromaFormatIdc,
     ) -> Result<()> {
-        if !self.update {
+        let is_output = plan.show_frame || plan.implicit_output;
+        let (fgm_id, obu) = if self.update {
+            if plan.is_random_access() {
+                self.slots.reset();
+            }
+            if is_output {
+                let layers = (plan.mlayer, plan.tlayer);
+                self.select_slot(input, chroma, chroma_idc, layers, plan.leading)?
+            } else {
+                (None, Vec::new())
+            }
+        } else {
             if plan.frame_type == FrameType::Key {
                 self.key_obu = Some(estimate_obu(
                     self.backend,
@@ -142,30 +153,25 @@ impl GrainSession {
                     self.xlayer,
                 )?);
             }
-            return Ok(());
-        }
-        if plan.is_random_access() {
-            self.slots.reset();
-        }
-        if !(plan.show_frame || plan.implicit_output) {
-            return Ok(());
-        }
-        let (fgm_id, obu) = self.select_slot(
-            input,
-            chroma,
-            chroma_idc,
-            (plan.mlayer, plan.tlayer),
-            plan.leading,
-        )?;
-        self.wave_frames.push((plan.frame_index, fgm_id, obu));
+            let obu = if plan.is_random_access() {
+                self.key_obu.clone().ok_or(Error::Unsupported {
+                    what: "a random access point without a planned grain model",
+                })?
+            } else {
+                Vec::new()
+            };
+            ((is_output && self.has_model()).then_some(0), obu)
+        };
+        let seed = gop::coded_grain_seed(plan.frame_index);
+        let grain = fgm_id.map(|id| FrameFilmGrain::new(id, seed));
+        self.frames.push_back((plan.frame_index, (grain, obu)));
         Ok(())
     }
 
-    /// Prepares film grain state for a show-existing output frame from `input`
-    /// at `(tlayer, leading)`, in bitstream order.
+    /// Plans the grain of a show-existing frame from `input` at `(tlayer, leading)`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn prepare_sef(
+    pub(crate) fn plan_shown(
         &mut self,
         input: GrainInput<'_>,
         chroma: PixelFormat,
@@ -173,75 +179,42 @@ impl GrainSession {
         tlayer: TemporalLayerId,
         leading: bool,
     ) -> Result<()> {
-        if !self.update {
-            return Ok(());
-        }
-        let prepared = self.select_slot(
-            input,
-            chroma,
-            chroma_idc,
-            (EmbeddedLayerId::BASE, tlayer),
-            leading,
-        )?;
-        self.wave_sefs.push_back(prepared);
+        let (fgm_id, obu) = if self.update {
+            let layers = (EmbeddedLayerId::BASE, tlayer);
+            self.select_slot(input, chroma, chroma_idc, layers, leading)?
+        } else {
+            (self.has_model().then_some(0), Vec::new())
+        };
+        let grain = fgm_id.map(|id| {
+            self.shown_count += 1;
+            FrameFilmGrain::new(id, gop::shown_grain_seed(self.shown_count))
+        });
+        self.shown.push_back((grain, obu));
         Ok(())
     }
 
-    /// Returns `(film_grain_config, obu_bytes)` for coded frame `plan`.
+    /// The planned grain of the coded frame `plan`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn frame_grain(&self, plan: &GopFrame) -> Result<(Option<FrameFilmGrain>, &[u8])> {
-        if self.update {
-            if !(plan.show_frame || plan.implicit_output) {
-                return Ok((None, &[]));
-            }
-            let Some((_, fgm_id, obu)) = self
-                .wave_frames
-                .iter()
-                .find(|(index, _, _)| *index == plan.frame_index)
-            else {
-                return Err(Error::Unsupported {
-                    what: "a frame coded without prepared film grain update state",
-                });
-            };
-            let grain =
-                fgm_id.map(|id| FrameFilmGrain::new(id, gop::coded_grain_seed(plan.frame_index)));
-            return Ok((grain, obu));
-        }
-        let (grain_on, obu) = if plan.is_random_access() {
-            let model = self.key_obu.as_deref().ok_or(Error::Unsupported {
-                what: "a random access point without a prepared grain model",
-            })?;
-            (!model.is_empty(), model)
-        } else {
-            (self.active, &[][..])
-        };
-        let grain = (grain_on && (plan.show_frame || plan.implicit_output))
-            .then(|| FrameFilmGrain::new(0, gop::coded_grain_seed(plan.frame_index)));
-        Ok((grain, obu))
+    pub(crate) fn of_frame(&self, plan: &GopFrame) -> Result<(Option<FrameFilmGrain>, &[u8])> {
+        let mut frames = self.frames.iter();
+        let planned = frames.find(|(index, _)| *index == plan.frame_index);
+        let (_, (grain, obu)) = planned.ok_or(Error::Unsupported {
+            what: "a frame coded without planned film grain",
+        })?;
+        Ok((*grain, obu))
     }
 
-    /// Pops `(film_grain_config, obu_bytes)` for the next show-existing frame.
-    pub(crate) fn pop_sef_grain(
-        &mut self,
-        enabled: bool,
-        shown_existing: &mut u64,
-    ) -> Result<(Option<FrameFilmGrain>, Vec<u8>)> {
-        if self.update && enabled {
-            let (fgm_id, obu) = self.wave_sefs.pop_front().ok_or(Error::Unsupported {
-                what: "a show-existing frame without prepared film grain update state",
-            })?;
-            let grain = fgm_id.map(|id| {
-                *shown_existing += 1;
-                FrameFilmGrain::new(id, gop::shown_grain_seed(*shown_existing))
-            });
-            return Ok((grain, obu));
-        }
-        let grain = self.active.then(|| {
-            *shown_existing += 1;
-            FrameFilmGrain::new(0, gop::shown_grain_seed(*shown_existing))
-        });
-        Ok((grain, Vec::new()))
+    /// Drops the first planned frame, which is committed.
+    pub(crate) fn commit(&mut self) {
+        self.frames.pop_front();
+    }
+
+    /// Takes the planned grain of the next show-existing frame.
+    pub(crate) fn take_shown(&mut self) -> Result<PlannedGrain> {
+        self.shown.pop_front().ok_or(Error::Unsupported {
+            what: "a show-existing frame without planned film grain",
+        })
     }
 
     #[cold]

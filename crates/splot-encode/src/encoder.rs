@@ -178,23 +178,9 @@ pub(crate) trait FrameCoder {
     fn start_sequence(&mut self, _first: GrainInput<'_>) -> Result<()> {
         Ok(())
     }
-    /// Clears any per-wave prepared film grain state before preparing the next
-    /// wave's frames and show-existing outputs in bitstream order.
-    fn start_grain_wave(&mut self) {}
-    /// Fits film grain state for an unfiltered coded frame before its wave
-    /// runs, so temporal filtering does not smooth the modelled noise and slot
-    /// updates remain deterministic across thread counts.
-    fn prepare_frame_grain(&mut self, _input: GrainInput<'_>, _plan: &GopFrame) -> Result<()> {
-        Ok(())
-    }
-    /// Fits film grain state for an unfiltered show-existing frame before its
-    /// wave runs, in bitstream order relative to the wave's coded frames.
-    fn prepare_sef_grain(
-        &mut self,
-        _input: GrainInput<'_>,
-        _slot: u32,
-        _leading: bool,
-    ) -> Result<()> {
+    /// Plans the film grain of `step` from its source before a filter, which would smooth the
+    /// noise. The steps come in coding order.
+    fn plan_grain(&mut self, _step: &GopStep, _input: GrainInput<'_>) -> Result<()> {
         Ok(())
     }
     /// Receives the block importances of the next frames to code, which
@@ -247,6 +233,26 @@ struct MiniGop {
 impl MiniGop {
     fn steps_left(&self) -> &[GopStep] {
         self.steps.get(self.position..).unwrap_or(&[])
+    }
+
+    /// The input frame `display_index` and its original. A step can also output the frame
+    /// before the mini-GOP again, which is `last`.
+    fn input<'a>(
+        &'a self,
+        display_index: u64,
+        last: Option<GrainInput<'a>>,
+    ) -> Result<GrainInput<'a>> {
+        if let Some(last) = last.filter(|_| display_index + 1 == self.first) {
+            return Ok(last);
+        }
+        let index = display_index.checked_sub(self.first);
+        let index = index.and_then(|index| usize::try_from(index).ok());
+        let frame = index.and_then(|index| self.frames.get(index));
+        let frame = frame.ok_or(Error::Unsupported {
+            what: "a plan outside its mini-GOP",
+        })?;
+        let original = index.and_then(|index| self.originals.get(index));
+        Ok(GrainInput::new(frame, original))
     }
 
     /// The first frame in display order that is not coded and output.
@@ -920,13 +926,14 @@ impl Encoder {
                         continue;
                     }
                     if ended
-                        && let Some(GopStep::ShowExisting {
+                        && let Some(step) = self.planner.finish()
+                        && let GopStep::ShowExisting {
                             slot,
                             display_index,
                             order_hint,
                             leading,
                             opens_temporal_unit,
-                        }) = self.planner.finish()
+                        } = step
                     {
                         if self.config.film_grain_enabled() {
                             let prev = self.last_coded.as_ref().ok_or(Error::Unsupported {
@@ -950,12 +957,8 @@ impl Encoder {
                             let grain_prev = resized_prev.as_ref().unwrap_or(prev);
                             let grain_orig =
                                 resized_orig.as_ref().or(self.last_coded_original.as_ref());
-                            self.coder.start_grain_wave();
-                            self.coder.prepare_sef_grain(
-                                GrainInput::new(grain_prev, grain_orig),
-                                slot,
-                                leading,
-                            )?;
+                            self.coder
+                                .plan_grain(&step, GrainInput::new(grain_prev, grain_orig))?;
                         }
                         self.emit_show_existing(
                             slot,
@@ -1352,117 +1355,38 @@ impl Encoder {
         if self.launch(&mut mini_gop)? {
             return Ok(self.next_wave_of(mini_gop));
         }
-        let MiniGop {
-            frames,
-            originals,
-            first,
-            steps,
-            position,
-            ..
-        } = &mut mini_gop;
-        let (frames, originals, first) = (frames.as_slice(), originals.as_slice(), *first);
-        let source = |display_index: u64| {
-            display_index
-                .checked_sub(first)
-                .and_then(|delta| usize::try_from(delta).ok())
-                .and_then(|index| frames.get(index).map(Arc::as_ref))
-                .ok_or(Error::Unsupported {
-                    what: "a plan outside its mini-GOP",
-                })
-        };
-        let original = |display_index: u64| -> Option<&SourceFrame> {
-            if originals.is_empty() {
-                return None;
-            }
-            display_index
-                .checked_sub(first)
-                .and_then(|delta| usize::try_from(delta).ok())
-                .and_then(|index| originals.get(index))
-        };
-        let wave = gop::next_wave(steps.get(*position..).unwrap_or(&[]), self.row.overlap);
+        let wave = gop::next_wave(mini_gop.steps_left(), self.row.overlap);
         let mut planned = Vec::new();
         for step in wave {
             if let GopStep::Code(plan) = *step {
                 planned.push((plan, self.frame_qp(&plan)?));
             }
         }
-        let mut filtered = self.temporal_filter(&planned, frames, first);
+        let mut filtered = self.temporal_filter(&planned, &mini_gop.frames, mini_gop.first);
         self.cancel.check()?;
         let wave_resized = if self.config.resize_schedule.is_empty() {
             crate::resize::WaveResized::default()
         } else {
-            let last_coded = self.last_coded.as_deref();
-            let last_coded_original = self.last_coded_original.as_ref();
-            let sef_source = |display_index: u64| {
-                source(display_index).or_else(|err| {
-                    if display_index + 1 == first
-                        && let Some(prev) = last_coded
-                    {
-                        Ok(prev)
-                    } else {
-                        Err(err)
-                    }
-                })
-            };
-            let sef_original = |display_index: u64| {
-                original(display_index).or_else(|| {
-                    (display_index + 1 == first)
-                        .then_some(last_coded_original)
-                        .flatten()
-                })
-            };
+            let last = self.last_coded.as_deref();
+            let last = last.map(|last| GrainInput::new(last, self.last_coded_original.as_ref()));
+            let input = |display_index| mini_gop.input(display_index, last);
             crate::resize::WaveResized::build(
                 self.lookahead.backend,
                 &self.config,
                 wave,
                 &planned,
                 &mut filtered,
-                sef_source,
-                sef_original,
+                |display_index| Ok(input(display_index)?.frame),
+                |display_index| input(display_index).ok()?.original,
             )?
         };
+        self.plan_grain(&mini_gop, wave, &wave_resized)?;
         let raw_source = |display_index: u64| -> Result<&SourceFrame> {
             match wave_resized.raw(display_index) {
                 Some(frame) => Ok(frame),
-                None => source(display_index),
+                None => Ok(mini_gop.input(display_index, None)?.frame),
             }
         };
-        let orig_source = |display_index: u64| -> Option<&SourceFrame> {
-            wave_resized
-                .original(display_index)
-                .or_else(|| original(display_index))
-        };
-        if self.config.film_grain_enabled() {
-            self.coder.start_grain_wave();
-            for step in wave {
-                match *step {
-                    GopStep::Code(plan) => {
-                        let input = GrainInput::new(
-                            raw_source(plan.display_index)?,
-                            orig_source(plan.display_index),
-                        );
-                        self.coder.prepare_frame_grain(input, &plan)?;
-                    }
-                    GopStep::ShowExisting {
-                        slot,
-                        display_index,
-                        leading,
-                        ..
-                    } => {
-                        let input = if let Some(frame) = wave_resized.raw(display_index) {
-                            GrainInput::new(frame, wave_resized.original(display_index))
-                        } else if display_index + 1 == first
-                            && let Some(prev) = self.last_coded.as_ref()
-                        {
-                            GrainInput::new(prev, self.last_coded_original.as_ref())
-                        } else {
-                            GrainInput::new(source(display_index)?, original(display_index))
-                        };
-                        self.coder.prepare_sef_grain(input, slot, leading)?;
-                    }
-                }
-            }
-        }
         let mut jobs = Vec::new();
         for (&(plan, qp), filtered) in planned.iter().zip(&filtered) {
             let raw = raw_source(plan.display_index)?;
@@ -1480,8 +1404,8 @@ impl Encoder {
             Some(self.coder.encode_wave(&jobs)?.into_iter())
         };
         let mut next_job = 0usize;
-        for step in wave {
-            *position += 1;
+        for (done, step) in wave.iter().enumerate() {
+            let left = mini_gop.steps_left().get(done..).unwrap_or(&[]);
             match *step {
                 GopStep::Code(_) => {
                     let (coded_source, mut plan, qp) =
@@ -1500,7 +1424,7 @@ impl Encoder {
                         let size = coded_source.plane_sizes()[0];
                         let protected = crate::bridge::protected_sef_slots(
                             plan.refresh_frame_flags,
-                            steps.get(*position..).unwrap_or(&[]),
+                            left.get(1..).unwrap_or(&[]),
                             self.planner.pending_sef_slot(),
                         );
                         let bridges = self.coder.emit_bridges(
@@ -1521,8 +1445,7 @@ impl Encoder {
                         prepend_bytes(&bridges, &mut coded.temporal_unit);
                         (bridges, coded)
                     };
-                    let (mut later, crosses) =
-                        frames_later_in_unit(steps.get(*position - 1..).unwrap_or(&[]));
+                    let (mut later, crosses) = frames_later_in_unit(left);
                     if crosses {
                         later.0 += self.planner.next_hidden_before_flush(
                             self.pending.len(),
@@ -1581,7 +1504,32 @@ impl Encoder {
             }
         }
         self.progress.set_frames(self.frames_coded);
+        mini_gop.position += wave.len();
         Ok(self.next_wave_of(mini_gop))
+    }
+
+    /// Plans the film grain of `steps`, which are the next ones of `mini_gop`, whose frames of a
+    /// scheduled size are in `resized`.
+    fn plan_grain(
+        &mut self,
+        mini_gop: &MiniGop,
+        steps: &[GopStep],
+        resized: &crate::resize::WaveResized,
+    ) -> Result<()> {
+        if !self.config.film_grain_enabled() {
+            return Ok(());
+        }
+        let last = self.last_coded.as_deref();
+        let last = last.map(|last| GrainInput::new(last, self.last_coded_original.as_ref()));
+        for step in steps {
+            let display_index = step.display_index();
+            let input = match resized.raw(display_index) {
+                Some(frame) => GrainInput::new(frame, resized.original(display_index)),
+                None => mini_gop.input(display_index, last)?,
+            };
+            self.coder.plan_grain(step, input)?;
+        }
+        Ok(())
     }
 
     /// `mini_gop` while it has more waves; else keeps what the next one reads.

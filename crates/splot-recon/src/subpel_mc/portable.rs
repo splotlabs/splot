@@ -9,7 +9,7 @@ use super::{
     SubpelPredictParams, scaled_position,
 };
 use crate::PlaneSlice;
-use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u16x8};
+use fearless_simd::{Simd, i16x8, i16x16, i32x4, i32x8, prelude::*, u8x16, u16x8, u16x16};
 
 #[derive(Clone, Copy)]
 enum Src<'a> {
@@ -38,20 +38,6 @@ impl<'a> Src<'a> {
                 .and_then(<[u16]>::first_chunk::<8>)
                 .map_or_else(z, |v| u16x8::load_array_ref(simd, v).bitcast()),
         }
-    }
-
-    #[inline]
-    fn lanes16<S: Simd>(self, simd: S, at: usize) -> (i16x8<S>, i16x8<S>) {
-        if let Self::U8(s) = self {
-            return match s.get(at..).and_then(<[u8]>::first_chunk::<16>) {
-                Some(b) => {
-                    let (lo, hi) = u8x16::load_array_ref(simd, b).widen();
-                    (lo.bitcast(), hi.bitcast())
-                }
-                None => (i16x8::splat(simd, 0), i16x8::splat(simd, 0)),
-            };
-        }
-        (self.lanes(simd, at), self.lanes(simd, at + 8))
     }
 
     #[inline]
@@ -270,7 +256,7 @@ static SCALED_TAPS: [[[i16; NUM_TAPS]; NUM_PHASES]; SUBPEL_FILTERS.len()] = {
 };
 
 pub(super) const fn scaled_stage(rows: usize, w: usize) -> usize {
-    rows * w + 8 + SCALED_LINE + 8
+    rows * w + 8 + SCALED_LINE + 16
 }
 
 pub(super) fn scaled<T: crate::ReconSample>(
@@ -331,7 +317,7 @@ fn scaled_with<S: Simd>(
         ) else {
             return;
         };
-        if span > SCALED_LINE || line.len() < span + 8 {
+        if span > SCALED_LINE || line.len() < span + 16 {
             return;
         }
         let load = |lanes: &[i16], at: usize| {
@@ -342,17 +328,30 @@ fn scaled_with<S: Simd>(
         };
         let fold =
             |a: i32x4<S>, b: i32x4<S>| simd.unzip_low_i32x4(a, b) + simd.unzip_high_i32x4(a, b);
-        let mut col_plan = [(0u16, 0u8); super::MAX_BLOCK_DIM];
-        for (c, slot) in col_plan.iter_mut().take(w).enumerate() {
-            let p = scaled_position(start_x, step_x, c);
-            *slot = (
-                ((p >> SCALE_SUBPEL_BITS) - origin) as u16,
-                ((p >> 6) & SUBPEL_MASK) as u8,
-            );
+        let mut col_plan = [0u16; super::MAX_BLOCK_DIM];
+        let fraction = start_x & ((1 << SCALE_SUBPEL_BITS) - 1);
+        let mut positions = i32x8::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7]) * step_x + fraction;
+        for group in col_plan
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .take(w.div_ceil(8))
+        {
+            let (lo, hi) = simd.split_i32x8(positions >> 6);
+            lo.narrow(hi).bitcast::<u16x8<S>>().store_array(group);
+            positions += 8 * step_x;
         }
-        let last_col = col_plan[w - 1];
-        for (r, row_out) in stage.chunks_exact_mut(w).enumerate().take(rows) {
+        let width = w.next_multiple_of(4);
+        let plan = col_plan[..width].as_chunks::<4>().0;
+        let mut previous = None;
+        for r in 0..rows {
             let ref_row = ((start_y >> SCALE_SUBPEL_BITS) + r as i32 - 3).clamp(first_y, last_y);
+            if previous == Some(ref_row) {
+                let at = r * w;
+                stage.copy_within(at - w..at, at); // splot-copy-ok: reuse an already filtered edge row
+                continue;
+            }
+            previous = Some(ref_row);
             let Ok(row_base) = usize::try_from(ref_row).map(|row| row * ref_stride) else {
                 return;
             };
@@ -362,37 +361,31 @@ fn scaled_with<S: Simd>(
                     .map_or(0, |col| ref_samples.sample_i16(row_base + col))
             };
             line[..left].fill(edge(first_x));
-            line[right..span].fill(edge(last_x));
-            if !widen_src_to_i16(
-                simd,
-                ref_samples,
-                row_base + inner_col,
-                right - left,
-                &mut line[left..right],
-            ) {
+            if left < right
+                && !widen_src_to_i16(
+                    simd,
+                    ref_samples,
+                    row_base + inner_col,
+                    right - left,
+                    &mut line[left..],
+                )
+            {
                 return;
             }
-            for c in (0..w).step_by(4) {
+            line[right..span].fill(edge(last_x));
+            let out = stage[r * w..r * w + width].as_chunks_mut::<4>().0;
+            for (slot, cols) in out.iter_mut().zip(plan) {
                 let dot = |lane: usize| {
-                    let (at, phase) = col_plan
-                        .get(c + lane)
-                        .filter(|_| c + lane < w)
-                        .copied()
-                        .unwrap_or(last_col);
+                    let p = cols[lane];
                     simd.pairwise_dot_product_i16x8(
-                        load(line, usize::from(at)),
-                        i16x8::load_array_ref(simd, &h_taps[usize::from(phase)]),
+                        load(line, usize::from(p >> 4)),
+                        i16x8::load_array_ref(simd, &h_taps[usize::from(p & SUBPEL_MASK as u16)]),
                     )
                 };
                 let sums = (fold(fold(dot(0), dot(1)), fold(dot(2), dot(3)))
                     + (1 << (INTER_ROUND0 - 1)))
                     >> INTER_ROUND0;
-                for (slot, value) in row_out[c..]
-                    .iter_mut()
-                    .zip(&sums.narrow(sums).to_array()[..4])
-                {
-                    *slot = *value;
-                }
+                *slot = sums.narrow(sums).as_array().as_chunks().0[0];
             }
         }
         let round1 = sink.inter_round1();
@@ -404,51 +397,90 @@ fn scaled_with<S: Simd>(
         for r in 0..h {
             let p = scaled_position(start_y & ((1 << SCALE_SUBPEL_BITS) - 1), step_y, r);
             let taps = &v_taps[((p >> 6) & SUBPEL_MASK) as usize];
-            let weights: [i16x8<S>; 8] = core::array::from_fn(|t| i16x8::splat(simd, taps[t]));
+            let weights = i16x8::load_array_ref(simd, taps)
+                .bitcast::<i32x4<S>>()
+                .to_array()
+                .map(|pair| i32x8::splat(simd, pair).bitcast::<i16x16<S>>());
             let base = (p >> SCALE_SUBPEL_BITS) as usize;
-            for col in (0..w).step_by(8) {
-                let sums = tap_sums(4, &weights, |t| load(stage, (base + t) * w + col));
-                emit(
-                    simd,
-                    sink,
-                    w,
-                    r,
-                    col,
-                    round(sums, 1 << (round1 - 1), round1),
-                    bias,
-                );
+            for col in (0..w).step_by(8).map(|p| p.min(w.saturating_sub(8))) {
+                let pair = |i: usize| {
+                    let at = (base + 2 * i) * w + col;
+                    let (a, b) = (load(stage, at), load(stage, at + w));
+                    let samples = simd.zip_low_i16x8(a, b).combine(simd.zip_high_i16x8(a, b));
+                    simd.pairwise_dot_product_i16x16(samples, weights[i])
+                };
+                let sum = (pair(0) + pair(1)) + (pair(2) + pair(3));
+                let values = (sum + (1 << (round1 - 1))) >> round1;
+                let trim = |m| {
+                    let (lo, hi) = simd.split_i32x8(values.clamp(0, m));
+                    lo.narrow(hi).bitcast::<u16x8<S>>()
+                };
+                match sink {
+                    Sink::Put { output, stride } if w >= 8 => {
+                        let lanes = trim(255);
+                        let bytes = lanes.narrow(lanes);
+                        store(
+                            output,
+                            r * *stride + col,
+                            8,
+                            bytes.as_array().as_chunks().0[0],
+                        );
+                    }
+                    Sink::PutWide {
+                        output,
+                        stride,
+                        max,
+                    } if w >= 8 => {
+                        store_wide(output, r * *stride + col, 8, trim(i32::from(*max)));
+                    }
+                    _ => emit(simd, sink, w, r, col, simd.split_i32x8(values), bias),
+                }
             }
         }
     });
 }
 
+#[inline]
 fn widen_src_to_i16<S: Simd>(
     simd: S,
     src: Src<'_>,
     start: usize,
-    len: usize,
+    n: usize,
     dst: &mut [i16],
 ) -> bool {
-    let available = match src {
-        Src::U8(s) => s.len(),
-        Src::U16(s) => s.len(),
-    };
-    if start.checked_add(len).is_none_or(|end| end > available) {
-        return false;
+    #[inline]
+    fn widen<S: Simd, T: Copy + Default>(
+        src: &[T],
+        start: usize,
+        n: usize,
+        dst: &mut [i16],
+        load: impl Fn(&[T; 16]) -> i16x16<S>,
+    ) -> bool {
+        let Some(src) = src.get(start..).filter(|s| s.len() >= n) else {
+            return false;
+        };
+        let (chunks, tail) = src.as_chunks::<16>();
+        let (out, _) = dst.as_chunks_mut::<16>();
+        let count = n.div_ceil(16);
+        for (v, slot) in chunks.iter().zip(out.iter_mut()).take(count) {
+            load(v).store_array(slot);
+        }
+        if chunks.len() < count {
+            let mut last = [T::default(); 16];
+            last[..tail.len()].copy_from_slice(tail); // splot-copy-ok: pad one short load at the frame edge
+            load(&last).store_array(&mut out[chunks.len()]);
+        }
+        true
     }
-    let n = len.min(dst.len());
-    let dst = &mut dst[..n];
-    let (chunks, tail) = dst.as_chunks_mut::<16>();
-    for (i, out) in chunks.iter_mut().enumerate() {
-        let (lo, hi) = src.lanes16(simd, start + i * 16);
-        lo.store_slice(&mut out[..8]);
-        hi.store_slice(&mut out[8..]);
+    match src {
+        Src::U8(s) => widen(s, start, n, dst, |v| {
+            let (lo, hi) = u8x16::load_array_ref(simd, v).widen();
+            lo.combine(hi).bitcast()
+        }),
+        Src::U16(s) => widen(s, start, n, dst, |v| {
+            u16x16::load_array_ref(simd, v).bitcast()
+        }),
     }
-    let off = start + chunks.len() * 16;
-    for (j, slot) in tail.iter_mut().enumerate() {
-        *slot = src.sample_i16(off + j);
-    }
-    true
 }
 
 fn weights<S: Simd>(simd: S, taps: &Taps) -> [i16x8<S>; 8] {
@@ -695,19 +727,20 @@ fn filter_stage<S: Simd>(
     }
 }
 
-fn load4_pred0<S: Simd, P: Copy + Into<i32>>(simd: S, pred0: &[P], at: usize) -> i32x4<S> {
-    if let Some(lanes) = pred0.get(at..).and_then(<[P]>::first_chunk::<4>) {
-        return i32x4::from_slice(simd, &lanes.map(Into::into));
+#[inline]
+fn pred_lanes<T: Copy + Default>(pred: &[T], at: usize) -> [T; 8] {
+    let tail = pred.get(at..).unwrap_or_default();
+    if let Some(full) = tail.first_chunk() {
+        return *full;
     }
-    let tail = pred0.get(at..).unwrap_or(&[]);
-    let get = |i: usize| tail.get(i).map_or(0, |&value| value.into());
-    i32x4::load_array_ref(simd, &[get(0), get(1), get(2), get(3)])
+    let mut lanes = [T::default(); 8];
+    lanes[..tail.len()].copy_from_slice(tail); // splot-copy-ok: pad a short predictor at the last strip
+    lanes
 }
 
-fn blend_pair<S: Simd, P: Copy + Into<i32>>(
-    simd: S,
-    pred0: &[P],
-    at: usize,
+#[inline]
+fn blend_pair<S: Simd>(
+    (p0, p1): (i32x4<S>, i32x4<S>),
     (low, high): (i32x4<S>, i32x4<S>),
     forward: i32,
     bias: i32,
@@ -720,10 +753,7 @@ fn blend_pair<S: Simd, P: Copy + Into<i32>>(
             (a * forward + b * (16 - forward) + 128) >> 8
         }
     };
-    (
-        blend(load4_pred0(simd, pred0, at), low),
-        blend(load4_pred0(simd, pred0, at + 4), high),
-    )
+    (blend(p0, low), blend(p1, high))
 }
 
 fn emit<S: Simd>(
@@ -740,17 +770,19 @@ fn emit<S: Simd>(
         a.clamp(0, m).narrow(b.clamp(0, m)).bitcast::<u16x8<S>>()
     };
     let put_u8 = |output: &mut [u8], stride: usize, (a, b)| {
+        let lanes = clip(a, b, 255);
+        let bytes = lanes.narrow(lanes);
         store(
             output,
             row * stride + col,
             count,
-            clip(a, b, 255).to_array().map(|v| v as u8),
+            bytes.as_array().as_chunks().0[0],
         );
     };
-    let pair = || {
-        let (lo, hi) = (low.to_array(), high.to_array());
-        core::array::from_fn::<i32, 8, _>(|i| if i < 4 { lo[i] } else { hi[i - 4] })
-    };
+
+    let pair = || low.combine(high).to_array();
+    let narrow = |pred: &[i16]| i16x8::load_array(simd, pred_lanes(pred, at)).widen();
+    let wide = |pred: &[i32]| simd.split_i32x8(i32x8::load_array(simd, pred_lanes(pred, at)));
     match sink {
         Sink::Put { output, stride } => put_u8(output, *stride, (low, high)),
         Sink::PutWide {
@@ -781,7 +813,7 @@ fn emit<S: Simd>(
         } => put_u8(
             output,
             *stride,
-            blend_pair(simd, pred0, at, (low, high), *forward, 0),
+            blend_pair(narrow(pred0), (low, high), *forward, 0),
         ),
         Sink::Average {
             pred0,
@@ -791,7 +823,7 @@ fn emit<S: Simd>(
         } => put_u8(
             output,
             *stride,
-            blend_pair(simd, pred0, at, (low, high), *forward, 0),
+            blend_pair(wide(pred0), (low, high), *forward, 0),
         ),
         Sink::AverageWide {
             pred0,
@@ -800,7 +832,7 @@ fn emit<S: Simd>(
             stride,
             max,
         } => {
-            let (a, b) = blend_pair(simd, pred0, at, (low, high), *forward, 0);
+            let (a, b) = blend_pair(wide(pred0), (low, high), *forward, 0);
             store_wide(
                 output,
                 row * *stride + col,
@@ -816,9 +848,7 @@ fn emit<S: Simd>(
             max,
         } => {
             let (a, b) = blend_pair(
-                simd,
-                pred0,
-                at,
+                narrow(pred0),
                 (low, high),
                 *forward,
                 super::COMPOUND_BIAS_10BIT,
@@ -854,9 +884,9 @@ fn store<T: Copy>(output: &mut [T], at: usize, count: usize, lanes: [T; 8]) {
         8 => put_chunk::<T, 8>(dst, &lanes),
         4 => put_chunk::<T, 4>(dst, &lanes),
         2 => put_chunk::<T, 2>(dst, &lanes),
-        _ => dst
-            .iter_mut()
-            .zip(&lanes[..count.min(8)])
-            .for_each(|(d, &s)| *d = s),
+        _ => {
+            let n = count.min(8).min(dst.len());
+            dst[..n].copy_from_slice(&lanes[..n]); // splot-copy-ok: write the live lanes of a partial strip
+        }
     }
 }

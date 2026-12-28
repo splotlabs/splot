@@ -29,6 +29,7 @@ use crate::intra_frame::IntraFrameCoder;
 use crate::preset::PresetParams;
 use crate::progress::Progress;
 use crate::rate_control::FrameType;
+use crate::resize::WaveResized;
 use crate::stats::FrameStats;
 use crate::warp::{WARP_LAYERS, WarpGate, WarpUse};
 
@@ -46,7 +47,6 @@ pub(super) fn independent(
         )
         && config.embedded_layers <= 1
         && config.resize_schedule.is_empty()
-        && !config.film_grain_enabled()
         && !config.bru
         && !config.bridge_frames
         && params.max_tlayer_id == 0
@@ -634,6 +634,7 @@ impl Encoder {
                 planned.push((plan, self.frame_qp(&plan)?));
             }
         }
+        self.plan_grain(mini_gop, steps, &WaveResized::default())?;
         let filtered = self.temporal_filter(&planned, &mini_gop.frames, mini_gop.first);
         planned
             .into_iter()

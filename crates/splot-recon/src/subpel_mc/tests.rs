@@ -138,12 +138,13 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
     );
     let base = full_pel_params(FILTERS[0], 1, 1, 0, 0, 32, 32);
     let mut negative = false;
-    for pat in 0..4usize {
+    for pat in 0..5usize {
         let s16: Vec<u16> = match pat {
             0 => vec![0; 1024],
             1 => vec![1023; 1024],
             2 => (0..1024).map(|i| ext(i % 32).min(ext(i / 32))).collect(),
-            _ => (0..1024).map(|_| (lcg(&mut state) % 1024) as u16).collect(),
+            3 => (0..1024).map(|_| (lcg(&mut state) % 1024) as u16).collect(),
+            _ => [0, 1023].into_iter().cycle().take(1024).collect(),
         };
         let s8: Vec<u8> = s16.iter().map(|&sv| (sv & 255) as u8).collect();
         let w8: Vec<u16> = s8.iter().map(|&sv| u16::from(sv)).collect();
@@ -151,7 +152,7 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
             PlaneSlice::from_contiguous(&s16, 32, 32).unwrap(),
             PlaneSlice::from_contiguous(&s8, 32, 32).unwrap(),
         );
-        for case in 0..36 {
+        for case in 0..72 {
             let bd = if case % 2 == 0 {
                 BitDepth::Ten
             } else {
@@ -164,7 +165,11 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
             };
             let prm = SubpelPredictParams {
                 interp: FILTERS[case % 4],
-                w: dims[case % 6],
+                w: if case < 36 {
+                    dims[case % 6]
+                } else {
+                    [1, 3, 7, 15, 17, 65, 129][case % 7]
+                },
                 h: dims[(case / 3) % 6],
                 start_x: (((lcg(&mut state) as i32 % 40) - 4) << 10)
                     + (((lcg(&mut state) % 16) as i32) << 6),
@@ -192,6 +197,21 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
                 assert_eq!(
                     pred_comp(be, &v16, &prm).unwrap(),
                     reference_subpel_compound(&s16, 32, 32, &prm)
+                );
+            }
+        }
+        for stride in [65, 96] {
+            for (xy, rows) in [([512, 0], 3), ([0, 512], 4)] {
+                let samples = &s8[..(rows - 1) * stride + 65];
+                let view = PlaneSlice::from_strided(samples, stride, 65, rows).unwrap();
+                let mut prm =
+                    full_pel_params(InterpolationFilter::Bilinear, 64, 3, 0, 0, 65, rows as i32);
+                [prm.start_x, prm.start_y] = xy;
+                let mut out = [0u8; 64 * 3];
+                strided_into(be, &view, &prm, &mut out, 64).unwrap();
+                assert_eq!(
+                    out.map(u16::from).as_slice(),
+                    reference_subpel(&w8, stride, rows, &prm)
                 );
             }
         }

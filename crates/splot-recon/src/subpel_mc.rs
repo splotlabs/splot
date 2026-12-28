@@ -187,19 +187,35 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
             .checked_add((w as i32 - 1) << SCALE_SUBPEL_BITS)
             .is_some()
         && output_stride >= w
-        && reference.stride_samples() >= block::reach(w)
         && (h - 1)
             .checked_mul(output_stride)
             .and_then(|end| end.checked_add(w))
             .is_some_and(|end| end <= out.len())
     {
         let window = block::Window::new(params.interp, w, h, [params.start_x, params.start_y]);
-        if let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
+        let covered = reference.stride_samples() >= block::reach(w);
+        if covered && let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
             let blk = window.block(src, reference.stride_samples(), origin);
             eight_bit::put(backend, &blk, out, output_stride);
             return Ok(());
         }
-        if let Some(view) = reference.as_u8()
+        #[cfg(target_arch = "x86_64")]
+        if w >= 64
+            && (window.horizontal.is_some() || window.vertical.is_some())
+            && let Some(v4) = backend.avx512_v4()
+            && let Some(origin) = window.origin_with(
+                reference.geometry(),
+                usize::from(window.columns),
+                params.bounds(),
+            )
+        {
+            let block = window.block(src, reference.stride_samples(), origin);
+            if crate::avx512_v4::subpel_u8_put(v4, &block, out, output_stride) {
+                return Ok(());
+            }
+        }
+        if covered
+            && let Some(view) = reference.as_u8()
             && block::with_block(backend, &window, view, params.bounds(), 0, |block| {
                 eight_bit::put(backend, block, out, output_stride);
             })
