@@ -249,67 +249,47 @@ fn files_compare_like_their_frames() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
-/// The integer weights of the encoder follow those of the metric in a still
-/// video, where the two use the same activity. The moves of the superblocks are
-/// the mean `log2` of the weights less that of each superblock. A frame without
-/// a past has no moves.
+/// The visibility of an error in each block follows the weights of the metric, and
+/// a larger block has the mean of its samples. Blocks without activity, as in black
+/// bars, have none.
 #[test]
-fn superblock_moves_follow_the_weights_of_the_metric() {
+fn visibility_follows_the_weights_of_the_metric() {
     for case in &CASES {
         let [source, _] = case.planes(0);
         let source = SourceFrame::new(&case.config(), 0, source).unwrap();
-        let activity = |past| Activity::new(crate::simd_backend(), &source, past, (30, 1)).unwrap();
-        let (first, activity) = (activity([None; 2]), activity([Some(&source); 2]));
+        let past = [Some(&source); 2];
+        let mut activity = Activity::new(crate::simd_backend(), &source, past, (30, 1)).unwrap();
         let (block, weights) = activity.weights();
-        let (columns, rows) = (case.size.0 as usize, case.size.1 as usize);
-        let (columns, rows) = (columns.div_ceil(block), rows.div_ceil(block));
-        let grid = (columns, rows, block);
-        assert!(!first.has_weights());
-        let moves = activity.superblock_moves(grid, 100);
+        let (width, height) = (case.size.0 as usize, case.size.1 as usize);
+        let (columns, rows) = (width.div_ceil(block), height.div_ceil(block));
+        let visibility = activity.visibility((columns, rows, block));
         if activity.sums.is_empty() {
-            assert_eq!(moves, [0]);
+            assert_eq!(visibility, [0]);
             continue;
         }
-        let active = activity.sums.iter().map(|sums| *sums != [0; 2]);
-        let logs = weights.iter().map(|w| 256.0 * w.log2()).zip(active);
-        let logs: Vec<_> = logs.map(|(log, active)| active.then_some(log)).collect();
-        let count = logs.iter().flatten().count() as f64;
-        let mean = logs.iter().flatten().sum::<f64>() / count;
-        for (at, (&found, log)) in moves.iter().zip(&logs).enumerate() {
-            let expected = log.map_or(0.0, |log| (mean - log).min(64.0));
-            assert!(
-                (f64::from(found) - expected).abs() < 4.0,
-                "{:?} block {at}: {found} is not {expected}",
-                case.size
-            );
+        let ratios = visibility.iter().zip(&weights).zip(&activity.sums);
+        let ratios: Vec<_> = ratios
+            .filter(|(_, sums)| **sums != [0; 2])
+            .map(|((&visible, weight), _)| f64::from(visible) / weight)
+            .collect();
+        for ratio in &ratios {
+            let near = (ratio / ratios[0] - 1.0).abs() < 0.01;
+            assert!(near, "{:?}: {ratio} {}", case.size, ratios[0]);
         }
-        assert!(moves.iter().any(|&m| m < -32) && moves.iter().any(|&m| m > 32));
-        let outside = (columns * block, 0, block, block);
-        assert_eq!(activity.log2(outside), None);
+        let area = |at: usize| {
+            let (x, y) = (at % columns * block, at / columns * block);
+            ((width - x).min(block) * (height - y).min(block)) as f64
+        };
+        let sum: f64 = (0..columns * rows)
+            .map(|at| f64::from(visibility[at]) * area(at))
+            .sum();
+        let whole = activity.visibility((1, 1, width.max(height)));
+        let mean = sum / (width * height) as f64;
+        assert!((f64::from(whole[0]) / mean - 1.0).abs() < 0.001);
+        activity.sums[..columns].fill([0; 2]);
+        let bars = activity.visibility((columns, rows, block));
+        assert!(bars[..columns].iter().all(|&visible| visible == 0));
     }
-}
-
-/// Blocks without activity, as in black bars, have no error to weigh: they do
-/// not move, and the mean of the others does not count them. The strength of 1%
-/// keeps the others below the limit to coarser steps.
-#[test]
-fn blocks_without_activity_do_not_move() {
-    let case = &CASES[0];
-    let [source, _] = case.planes(0);
-    let source = SourceFrame::new(&case.config(), 0, source).unwrap();
-    let past = [Some(&source); 2];
-    let mut activity = Activity::new(crate::simd_backend(), &source, past, (30, 1)).unwrap();
-    let block = activity.block;
-    let columns = activity.size.0.div_ceil(block);
-    let bars = 2 * columns;
-    activity.sums[..bars].fill([0; 2]);
-    let grid = (columns, activity.size.1.div_ceil(block), block);
-    let moves = activity.superblock_moves(grid, 1);
-    let (still, others) = moves.split_at(bars);
-    assert!(still.iter().all(|&m| m == 0), "{still:?}");
-    let sum = others.iter().sum::<i32>().unsigned_abs() as usize;
-    assert!(sum <= others.len(), "{others:?}");
-    assert!(others.iter().any(|&m| m < -4) && others.iter().any(|&m| m > 4));
 }
 
 /// The activity stays with a frame of the same size, and not with another size.

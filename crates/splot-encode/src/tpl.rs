@@ -26,12 +26,16 @@
 //! The moves average to zero over the blocks weighted by `e / (e + D)`, the
 //! share of a block's coefficients that the quantizer leaves: a flat block
 //! costs no bits, so its move must not push up the blocks that do.
+//!
+//! With `xpsnr_aq` the superblocks of every frame also move by how visible an error
+//! is in them. A later block that copies an error shows it with its own visibility,
+//! so a block takes the mean over the units of noise that it answers for. These
+//! moves average to zero with each block counted once, as in the XPSNR paper, where
+//! the weights of a frame are 1 on average.
 
 mod importance;
 
-pub(crate) use importance::{
-    FrameImportance, SuperblockImportance, source_weights, superblock_quant,
-};
+pub(crate) use importance::{FrameImportance, SuperblockImportance, superblock_quant};
 
 use std::collections::BTreeMap;
 
@@ -92,7 +96,7 @@ pub(crate) struct TplFrame {
     /// The suggested change to the base qindex.
     pub(crate) qindex_offset: i16,
     /// The [`BlockLog`] of each block in raster order; empty for a frame
-    /// below the top layer.
+    /// below the top layer without `xpsnr_aq`.
     pub(crate) block_importance: Vec<BlockLog>,
 }
 
@@ -103,6 +107,9 @@ pub(crate) struct BlockLog {
     pub(crate) log2: u16,
     /// Its weight in a mean, at least one.
     pub(crate) weight: u16,
+    /// `log2` in Q8 of the mean visibility of an error of this block in its frame and
+    /// in the later ones that copy it (`xpsnr::Activity::visibility`); 0 without.
+    pub(crate) visibility: u16,
 }
 
 /// The block importances the encoder hands its frame coder.
@@ -112,18 +119,21 @@ pub(crate) struct BlockImportance {
     pub(crate) grid: (usize, usize, usize),
     /// The `tpl_delta_q` strength in percent.
     pub(crate) strength: u8,
+    /// The `xpsnr_aq` strength in percent.
+    pub(crate) xpsnr_aq: u8,
     /// [`TplFrame::block_importance`] by display index.
     pub(crate) frames: BTreeMap<u64, Vec<BlockLog>>,
 }
 
 impl BlockImportance {
-    /// The importance of the blocks of `display_index`, a key or base frame.
-    pub(crate) fn frame(&self, display_index: u64) -> Option<FrameImportance<'_>> {
+    /// The importance of the blocks of `plan`. Only a key or base frame moves them by
+    /// what later frames predict from them.
+    pub(crate) fn frame(&self, plan: &GopFrame) -> Option<FrameImportance<'_>> {
         Some(FrameImportance {
-            logs: self.frames.get(&display_index)?,
+            logs: self.frames.get(&plan.display_index)?,
             grid: self.grid,
-            strength: self.strength,
-            source: None,
+            strength: if plan.layer == 0 { self.strength } else { 0 },
+            xpsnr_aq: self.xpsnr_aq,
         })
     }
 }
@@ -333,7 +343,9 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                 complexity: passed.complexity,
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
                 qindex_offset: offset as i16,
-                block_importance: if frame.layer == 0 {
+                block_importance: if frame.layer == 0
+                    || !lookahead.visibility(frame.display_index).is_empty()
+                {
                     passed.importance
                 } else {
                     Vec::new()
@@ -387,6 +399,7 @@ impl Window<'_> {
             complexity: 0,
             importance: Vec::with_capacity(intra.len()),
         };
+        let visibility = self.lookahead.visibility(display);
         for (index, &cost) in intra.iter().enumerate() {
             let [first, second] = closest(
                 cost,
@@ -399,9 +412,12 @@ impl Window<'_> {
             let own = received[slot][index];
             let coded_error =
                 first.map_or_else(|| satd_error(u64::from(cost)), |(_, block)| block.error);
+            let visible = u64::from(visibility.get(index).copied().unwrap_or(0));
+            let visible = (ONE * visible + own.visible_noise) / (ONE + own.noise);
             passed.importance.push(BlockLog {
                 log2: log2_ratio((ONE + own.noise) >> 8),
                 weight: coded_weight(coded_error, self.noise),
+                visibility: log2_q8((visible as u32).max(1)) as u16,
             });
             let Some((_, block)) = first else {
                 continue;
@@ -419,7 +435,11 @@ impl Window<'_> {
                     0
                 };
                 if let Some(target) = target {
-                    let amount = Received { cost, noise };
+                    let amount = Received {
+                        cost,
+                        noise,
+                        visible_noise: noise * visible,
+                    };
                     spread(
                         &mut received[target],
                         (cols, rows),
@@ -516,6 +536,8 @@ struct Received {
     cost: u64,
     /// In units of quantization noise, [`ONE`] each.
     noise: u64,
+    /// `noise`, each unit times its visibility in the later block.
+    visible_noise: u64,
 }
 
 /// The share of its intra cost and of `received` that a block takes from its
@@ -980,6 +1002,7 @@ fn spread(
             let block = &mut target[r as usize * cols + c as usize];
             block.cost += amount.cost * area / (side * side);
             block.noise += amount.noise * area / (side * side);
+            block.visible_noise += amount.visible_noise * area / (side * side);
         }
     }
 }
@@ -990,7 +1013,9 @@ mod tests {
     use core::num::NonZeroU32;
 
     use super::*;
+    use crate::preset::PresetParams;
     use crate::test_simd_backend as backend;
+    use crate::xpsnr::Activity;
 
     use crate::config::Config;
     use crate::gop::{GopPlanner, GopStep};
@@ -1241,10 +1266,12 @@ mod tests {
         let amount = Received {
             cost: 64,
             noise: 127,
+            visible_noise: 254,
         };
         spread(&mut received, (2, 2), (0, 0), (-1, 3), amount);
         assert_eq!(received.map(|r| r.cost), [35, 0, 21, 0]);
         assert_eq!(received.map(|r| r.noise), [69, 0, 41, 0]);
+        assert_eq!(received.map(|r| r.visible_noise), [138, 0, 83, 0]);
     }
 
     #[test]
@@ -1267,32 +1294,78 @@ mod tests {
         assert_eq!(slots(400, &[400, 500]), [None; 2]);
     }
 
+    /// The model of three still frames in the coding order 0, 2, 1, with the
+    /// visibility of their errors when `xpsnr_aq` is set.
+    fn still_model(xpsnr_aq: u8, noise: u32, goes_on: bool) -> (Vec<TplFrame>, [Vec<u32>; 3]) {
+        let config = Config::new(64, 64);
+        let params = PresetParams {
+            xpsnr_aq,
+            ..*config.preset.params()
+        };
+        let mut lookahead = Lookahead::new(&config, &params, None);
+        let still = frame(&config, 0, 0, 0);
+        for i in 0..3 {
+            let mut frame = still.clone();
+            let past = (i > 0).then_some(&still);
+            let activity = Activity::new(crate::simd_backend(), &still, [past; 2], (30, 1));
+            frame.activity = Some(activity.unwrap().into());
+            lookahead.push(&frame, i);
+        }
+        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 2);
+        let plan: Vec<GopFrame> = [1, 2]
+            .into_iter()
+            .flat_map(|len| planner.plan(len).unwrap())
+            .filter_map(|step| match step {
+                GopStep::Code(frame) => Some(frame),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let options = TplOptions {
+            goes_on,
+            noise,
+            ..TplOptions::default()
+        };
+        let model = analyze(&mut lookahead, &plan, None, options);
+        (model, [0, 1, 2].map(|i| lookahead.visibility(i).to_vec()))
+    }
+
+    /// The picture of a new page is new in its first frame, which hides errors, and
+    /// stands still in the later frames, which show them. The page takes the mean of
+    /// the frames that copy it, and only its own without copies.
+    #[test]
+    fn blocks_take_the_visibility_of_the_frames_that_copy_them() {
+        let (model, [new, still, last]) = still_model(100, 100, false);
+        assert_eq!(still, last);
+        assert!(new.iter().zip(&still).all(|(new, still)| new < still));
+        let log = |visible: u64| log2_q8(visible as u32) as u16;
+        let logs = |model: &TplFrame| {
+            let blocks = model.block_importance.iter();
+            blocks.map(|block| block.visibility).collect::<Vec<_>>()
+        };
+        let pairs = || new.iter().zip(&still);
+        let page =
+            pairs().map(|(&new, &still)| log((2 * u64::from(new) + 3 * u64::from(still)) / 5));
+        assert_eq!(logs(&model[0]), page.collect::<Vec<_>>());
+        for later in &model[1..] {
+            assert_eq!(
+                logs(later),
+                still.iter().map(|&v| log(v.into())).collect::<Vec<_>>()
+            );
+        }
+        let (alone, _) = still_model(100, 0, false);
+        assert_eq!(
+            logs(&alone[0]),
+            new.iter().map(|&v| log(v.into())).collect::<Vec<_>>()
+        );
+    }
+
     /// On still content every block passes all its units on, a quarter to each
     /// of two references; without quantization noise nothing is passed on. When
     /// the scene goes on, the base frame counts two more mini-GOPs.
     #[test]
     fn still_blocks_pass_their_units_to_their_references() {
         let logs = |noise, goes_on| {
-            let config = Config::new(64, 64);
-            let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
-            for i in 0..3 {
-                lookahead.push(&frame(&config, i, 0, 0), i);
-            }
-            let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 2);
-            let plan: Vec<GopFrame> = [1, 2]
-                .into_iter()
-                .flat_map(|len| planner.plan(len).unwrap())
-                .filter_map(|step| match step {
-                    GopStep::Code(frame) => Some(frame),
-                    GopStep::ShowExisting { .. } => None,
-                })
-                .collect();
-            let options = TplOptions {
-                goes_on,
-                noise,
-                ..TplOptions::default()
-            };
-            let model = analyze(&mut lookahead, &plan, None, options);
+            let (model, _) = still_model(0, noise, goes_on);
             assert!(model[2].block_importance.is_empty());
             [0, 1].map(|i| {
                 let blocks = &model[i].block_importance;

@@ -728,30 +728,14 @@ impl IntraFrameCoder {
         })
     }
 
-    /// The importance of the blocks of `plan`: of the lookahead, unless `src` has
-    /// another size than its frames, and of `src`.
-    fn importance<'a>(
-        &'a self,
-        plan: &GopFrame,
-        src: &'a SourceFrame,
-    ) -> Option<tpl::FrameImportance<'a>> {
+    /// The importance of the blocks of `plan`, unless `src` has another size than the
+    /// frames of the lookahead.
+    fn importance(&self, plan: &GopFrame, src: &SourceFrame) -> Option<tpl::FrameImportance<'_>> {
         let max_size = (self.params.width, self.params.height);
-        let importance = crate::resize::frame_size_override(src, max_size)
+        crate::resize::frame_size_override(src, max_size)
             .is_none()
-            .then(|| self.window.importance.frame(plan.display_index))
-            .flatten();
-        let source = tpl::source_weights(&self.preset, plan, src);
-        let without_lookahead = source.map(|_| tpl::FrameImportance {
-            logs: &[],
-            grid: (0, 0, 1),
-            strength: 0,
-            source,
-        });
-        let importance = importance.or(without_lookahead)?;
-        Some(tpl::FrameImportance {
-            source,
-            ..importance
-        })
+            .then(|| self.window.importance.frame(plan))
+            .flatten()
     }
 
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of `plan`
@@ -911,6 +895,7 @@ impl IntraFrameCoder {
                 &state.references,
                 plan,
                 source,
+                self.importance(plan, source),
                 self.superblock_grid(plan, source),
                 (
                     qindex,
