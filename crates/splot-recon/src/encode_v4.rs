@@ -255,8 +255,8 @@ mod tests {
             let rs = cols * 8 + 7;
             let src: Vec<u8> = samples(&mut seed, rows * 8 * ss, false);
             let refs: Vec<u8> = samples(&mut seed, rows * 8 * rs, true);
-            let sad = |a: usize, b: usize, w: usize| {
-                (0..8 * w)
+            let sad = |a: usize, b: usize, w: usize, h: usize| {
+                (0..h * w)
                     .map(|i| {
                         u32::from(
                             src[a + i / w * ss + i % w].abs_diff(refs[b + i / w * rs + i % w]),
@@ -270,11 +270,36 @@ mod tests {
             if ran {
                 for (i, costs) in out.into_iter().enumerate() {
                     let at = |stride| 8 * ((i / cols) * stride + i % cols);
-                    assert_eq!(costs, core::array::from_fn(|k| sad(at(ss), at(rs) + k, 8)));
+                    assert_eq!(
+                        costs,
+                        core::array::from_fn(|k| sad(at(ss), at(rs) + k, 8, 8))
+                    );
                 }
             }
             #[cfg(target_arch = "x86_64")]
             if let Some(v4) = be.and_then(splot_core::simd::SimdBackend::avx512_v4) {
+                for n in 3..=5 {
+                    let mut costs = [u32::MAX; 7];
+                    let run = |len, dst: &mut [u32]| {
+                        motion::sad_offsets_v4(
+                            v4,
+                            (&src[..3 * ss + 4], ss),
+                            (&refs[..len], rs),
+                            (4, 4),
+                            dst,
+                        )
+                    };
+                    assert!(!run(3 * rs + 7, &mut costs[1..=n]));
+                    assert_eq!(costs, [u32::MAX; 7]);
+                    assert!(run(3 * rs + 8, &mut costs[1..=n]));
+                    assert!(
+                        costs[1..=n]
+                            .iter()
+                            .copied()
+                            .eq((0..n).map(|x| sad(0, x, 4, 4)))
+                    );
+                    assert_eq!((costs[0], costs[n + 1]), (u32::MAX, u32::MAX));
+                }
                 let tail = 8 * cols - usize::from(rows > 1);
                 let end = 7 * rs + tail;
                 for w in [4, 8] {
@@ -288,7 +313,7 @@ mod tests {
                     assert!(!run(end, &mut costs[..16 - w]));
                     assert!(costs.iter().all(|&x| x == u32::MAX));
                     assert!(run(end, &mut costs));
-                    assert!(costs.into_iter().eq((0..n).map(|x| sad(0, x, w))));
+                    assert!(costs.into_iter().eq((0..n).map(|x| sad(0, x, w, 8))));
                 }
             }
         }

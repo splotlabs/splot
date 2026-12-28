@@ -472,6 +472,9 @@ fn sad_row_matches_scalar_at_lane_and_accumulator_boundaries() {
     }
     check_all::<u8>(255);
     check_all::<u16>(1023);
+    for spare in 0..=1 {
+        check_sad_row::<u8>((4, 4), (7, 11), (3, spare), 73);
+    }
 }
 
 #[test]

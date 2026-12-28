@@ -493,7 +493,7 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
         });
         if offset == 0 {
             let counts: &[usize] = if width == 4 {
-                &[16, 5, 6, 7, 8, 9]
+                &[16, 3, 5, 6, 7, 8, 9]
             } else {
                 &[16]
             };

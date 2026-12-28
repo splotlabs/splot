@@ -325,10 +325,44 @@ fn least_offsets(width: usize) -> usize {
     if width == 4 { 13 } else { 9 }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn short_4x4<S: Simd>(
+    simd: S,
+    (src, ss): (&[u8], usize),
+    (refs, rs): (&[u8], usize),
+    out: &mut [u32],
+) -> bool {
+    if ss > 1 << 24 || rs > 1 << 24 || src.len() < 3 * ss + 4 || refs.len() < 3 * rs + 8 {
+        return false;
+    }
+    let src = &src[..3 * ss + 4];
+    let refs = &refs[..3 * rs + 8];
+    let val = |i: usize| u32::from_le_bytes(src[i * ss..].as_chunks().0[0]);
+    let block = u32x4::load_array(simd, [val(0), val(1), val(2), val(3)]);
+    let source = simd.combine_u32x4(block, block).bitcast::<u8x32<_>>();
+    let rows = bytes8x4(simd, refs, rs).bitcast::<u64x4<_>>();
+    let pair = |a: u32, b: u32| {
+        let p = (rows >> a).narrow(rows >> b).bitcast();
+        let (lo, hi) = byte_sad(simd, &[[source, p]]).split();
+        [lo.reduce_sum(), hi.reduce_sum()]
+    };
+    let [a, b] = pair(0, 8);
+    let [c, d] = pair(16, 24);
+    match out.len() {
+        3 => out.as_chunks_mut().0[0] = [a, b, c],
+        4 => out.as_chunks_mut().0[0] = [a, b, c, d],
+        _ => out.as_chunks_mut().0[0] = [a, b, c, d, pair(32, 32)[0]],
+    }
+    true
+}
+
 /// The SADs of a byte block at `out.len()` consecutive horizontal offsets;
 /// `false`, with `out` as it was, for a block, a count or a CPU without a
 /// kernel that compares offsets together.
-#[inline]
+#[expect(clippy::inline_always, reason = "inline the SAD offset dispatch")]
+#[inline(always)]
 pub(super) fn sad_offsets(
     backend: Option<SimdBackend>,
     src: (&[u8], usize),
@@ -338,14 +372,20 @@ pub(super) fn sad_offsets(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        if out.len() < least_offsets(dims.width()) {
+        let size = (dims.width(), dims.height());
+        let is_short = |n: usize| size == (4, 4) && (3..=5).contains(&n);
+        if let Some(v4) = backend.and_then(SimdBackend::avx512_v4) {
+            return (is_short(out.len()) || out.len() >= least_offsets(size.0))
+                && splot_recon::encode_v4::motion::sad_offsets_v4(v4, src, refs, size, out);
+        }
+        let short = is_short(out.len());
+        if !short && out.len() < least_offsets(size.0) {
             return false;
         }
-        let size = (dims.width(), dims.height());
-        if let Some(v4) = backend.and_then(SimdBackend::avx512_v4) {
-            return splot_recon::encode_v4::motion::sad_offsets_v4(v4, src, refs, size, out);
-        }
         super::encode_simd!(backend, simd => {
+            if short {
+                return short_4x4(simd, src, refs, out);
+            }
             let Some(t) = simd.level().as_avx2() else {
                 return false;
             };

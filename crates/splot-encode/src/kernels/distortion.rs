@@ -1135,7 +1135,8 @@ pub(super) fn sad_row_simd<T: ReconSample>(
     );
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "inline the SAD row dispatch")]
+#[inline(always)]
 pub(crate) fn sad_row_with<T: ReconSample>(
     backend: Option<SimdBackend>,
     (src, src_stride): (&[T], usize),
@@ -1229,7 +1230,9 @@ pub(super) fn register_sad_row<T: ReconSample>(
             let (backend, mut out) = (crate::simd_backend(), vec![0; count]);
             super::motion::sad_offsets(backend, (src, stride), (pred, pred_stride), dims, &mut out)
         });
-    let implementation = if offsets || dims == BlockDims::SQUARE_8 {
+    let implementation = if offsets && count <= 5 {
+        Implementation::with_v4("encoder-sad-row-offsets", true)
+    } else if offsets || dims == BlockDims::SQUARE_8 {
         Implementation::offset_row(offsets)
     } else {
         let id = if admitted && prefer_candidate_lanes::<T>(dims, count) {
