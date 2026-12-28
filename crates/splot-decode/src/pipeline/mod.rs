@@ -322,7 +322,7 @@ def_fns! {
         let mut retained = session.take();
         let pool = Arc::clone(retained.ring.planes());
         retained.begin();
-        let mut queue = EmissionQueue::new(session, pool, progress, &mut emit);
+        let mut queue = EmissionQueue::new(session, options, pool, progress, &mut emit);
         let filtered = !matches!(options.extended_layer_selection(), crate::ExtendedLayerSelection::All)
             || matches!(options.operating_point_selection(), crate::OperatingPointSelection::Global { .. });
         let mut xlayers = XLayerTable::new(session.external_atlases.clone(), filtered);

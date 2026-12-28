@@ -120,9 +120,14 @@ fn output_observer_reports_every_output_picture_of_each_output_kind() {
     let annex_b: &[u8] = include_bytes!(
         "../../../tests/conformance/vectors/valid/syn-2seq-compatible-intra-64x64.obu"
     );
+    let grain: &[u8] = include_bytes!(
+        "../../../tests/conformance/vectors/valid/syn-3frame-filmgrain-inter-64x64-10bit.ivf"
+    );
     for (threads, input, units) in [
         (1usize, ivf, (30, 1)),
         (4, ivf, (30, 1)),
+        (1, grain, (30, 1)),
+        (4, grain, (30, 1)),
         (1, annex_b, (1, 1)),
     ] {
         let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -146,7 +151,7 @@ fn output_observer_reports_every_output_picture_of_each_output_kind() {
             assert_eq!(picture.frame_rate, None);
         }
         for (picture, pts) in reported.iter().zip(0..) {
-            let pts = if input == ivf { pts } else { 0 };
+            let pts = if input == annex_b { 0 } else { pts };
             assert_eq!(picture.timestamp, Some((pts, units)));
         }
         assert!(reported.is_sorted_by_key(|picture| picture.input_end));

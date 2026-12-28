@@ -718,6 +718,46 @@ fn frame_metadata_flags_write_metadata_obus() {
     assert!(!run(&flags[1..]) && !run(&["--banding-hints", bad_banding.s()]));
 }
 #[test]
+fn decode_verify_checks_the_frame_hashes_of_a_stream() {
+    let verify = |ivf: &Tmp, flags: &str| {
+        let run = run_flags(&["decode", "--verify", ivf.s()], flags);
+        let [out, err] = [run.stdout, run.stderr].map(|text| String::from_utf8(text).unwrap());
+        (run.status.code(), out, err)
+    };
+    let inp = y4m8(3);
+    let (plain, hashed) = (Tmp::out("ivf"), Tmp::out("ivf"));
+    enc(&inp, &plain, "");
+    enc(&inp, &hashed, "--frame-hash per-plane");
+    for (stream, frames) in [
+        (&plain, "0 of 3 output frames; 3 not checked (no hash)"),
+        (&hashed, "3 of 3 output frames"),
+    ] {
+        let text = format!("verified the hashes of {frames}\n");
+        let expected = (Some(0), String::new(), text);
+        assert_eq!(verify(stream, "--output-format null"), expected);
+    }
+    let mut bytes = hashed.read();
+    let last = bytes.len() - 2;
+    bytes[last] ^= 1;
+    let carried = u128::from_be_bytes(bytes[last - 15..=last].try_into().unwrap());
+    let (wrong, out) = (Tmp::input("ivf", &bytes), Tmp::out("yuv"));
+    val(&wrong);
+    splot_ok(&["decode", wrong.s(), "--output-format", "null"]);
+    let (code, _, text) = verify(&wrong, &format!("--output-format raw -o {}", out.s()));
+    let details = format!(
+        "output_index: 2\nplane: V\nhas_grain: false\ncarried_hash: {carried:032x}\ndecoded_hash: {:032x}\n",
+        carried ^ 1
+    );
+    assert!(
+        text.starts_with("rule_id: decode/frame-hash-mismatch\n") && text.ends_with(&details),
+        "{text}"
+    );
+    assert!(code == Some(1) && !out.0.exists());
+    let json = verify(&wrong, "--output-format null --json").1;
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["carried_hash"], format!("{carried:032x}"));
+}
+#[test]
 fn layer_records_streams_validate_strict_and_select_operating_points() {
     let (frames, inp, fb) = (18, y4m8(18), frame_bytes(WIDTH, HEIGHT));
     for extra in [

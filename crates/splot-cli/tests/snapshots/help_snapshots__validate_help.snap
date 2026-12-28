@@ -2,7 +2,7 @@
 source: crates/splot-cli/tests/help_snapshots.rs
 expression: "help(\"validate\")"
 ---
-Validate an AV2 length-delimited bitstream
+Validate an AV2 length-delimited bitstream without decoding its samples; `splot decode --verify` checks the frame hashes
 
 Usage: splot validate [OPTIONS] <INPUT>
 

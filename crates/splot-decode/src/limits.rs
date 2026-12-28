@@ -60,7 +60,7 @@ pub_structs! {
     pub struct DecodeOptions {
         limits: DecodeLimits, output_frame_limit: Option<NonZeroU64>,
         y4m_frame_rate_override: Option<Y4mFrameRate>, skip_film_grain: bool,
-        independent_input: bool, temporal_layer_selection: TemporalLayerSelection,
+        verify_frame_hashes: bool, independent_input: bool, temporal_layer_selection: TemporalLayerSelection,
         embedded_layer_selection: EmbeddedLayerSelection,
         extended_layer_selection: ExtendedLayerSelection,
         operating_point_selection: OperatingPointSelection,
@@ -129,6 +129,7 @@ impl DecodeOptions {
             output_frame_limit: None,
             y4m_frame_rate_override: None,
             skip_film_grain: false,
+            verify_frame_hashes: false,
             independent_input: false,
             temporal_layer_selection: TemporalLayerSelection::All,
             embedded_layer_selection: EmbeddedLayerSelection::All,
@@ -143,6 +144,7 @@ impl DecodeOptions {
         output_frame_limit, with_output_frame_limit, Option<NonZeroU64>, "Returns the optional output-frame limit.", "Returns a copy with an optional output-frame limit.";
         y4m_frame_rate_override, with_y4m_frame_rate_override, Option<Y4mFrameRate>, "Returns the optional Y4M frame-rate override.", "Returns a copy with an optional Y4M frame-rate override.";
         skip_film_grain, with_skip_film_grain, bool, "Returns whether output leaves out film grain synthesis.", "Returns a copy with film-grain skip toggled (AV2 § 7.21.7).";
+        verify_frame_hashes, with_verify_frame_hashes, bool, "Returns whether an output picture that differs from its decoded frame hash is an error.", "Returns a copy with the check of decoded frame hashes toggled (AV2 § 6.16.13).";
         independent_input, with_independent_input, bool, "Returns whether the reader can advance independently of output.", "Returns a copy allowing read-ahead while display grain finishes.";
         temporal_layer_selection, with_temporal_layer_selection, TemporalLayerSelection, "Returns the temporal-layer selection policy.", "Returns a copy with the temporal-layer selection policy.";
         embedded_layer_selection, with_embedded_layer_selection, EmbeddedLayerSelection, "Returns the embedded-layer selection policy.", "Returns a copy with the embedded-layer selection policy.";

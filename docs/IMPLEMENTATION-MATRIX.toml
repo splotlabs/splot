@@ -18902,6 +18902,41 @@ fixtures = []
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source", "decode/resource-limit"]
 
 [[feature]]
+id = "CLI-FRAME-HASH-VERIFY"
+name = "splot decode check of decoded frame hash metadata"
+category = "cli"
+kind = "cli"
+spec_sections = ["5.17.12", "6.16.3", "6.16.13", "7.21"]
+sources = [
+    "docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-12",
+    "docs/spec/av2/1.0.0/06-syntax-structures-semantics.md#s-6-16-13",
+    "docs/spec/av2/1.0.0/07-decoding-process.md#s-7-21",
+]
+crate = "splot-decode"
+module = "crates/splot-decode/src/output/frame_hash.rs"
+change_id = "cli-frame-hash-verify"
+owner = "cli"
+risk = "low"
+notes = "DecodeOptions::with_verify_frame_hashes compares each output picture with every MD5 frame or plane hash in its metadata, before the picture is written: has_grain 0 with the samples before film grain, has_grain 1 with the samples after it. The first difference is the error decode/frame-hash-mismatch. OutputPictureEvent::frame_hash tells if a picture was verified, had no hash, or was not checked: a reserved hash_type, film grain that the output leaves out, or an is_monochrome that differs from the picture. splot decode --verify prints the totals to standard error. The check is off by default. splot validate does not decode samples and does not check hashes."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "done"
+validate = "not-applicable"
+write = "not-applicable"
+encode = "not-applicable"
+decode_check = "done"
+tests = "done"
+avm_diff = "done"
+perf = "not-applicable"
+
+[feature.proof]
+tests = ["crates/splot-decode/src/output/frame_hash_tests.rs", "crates/splot-encode/src/intra_frame_content_tests.rs", "crates/splot-cli/tests/encode_decode_roundtrip.rs", "scripts/check-encoder-avm.py"]
+fixtures = []
+diagnostics = ["decode/frame-hash-mismatch"]
+
+[[feature]]
 id = "DOC-DECODER-OUTPUT-EQUIVALENCE-CONTRACT"
 name = "Decoder output equivalence contract"
 category = "docs"

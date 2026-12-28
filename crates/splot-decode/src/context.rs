@@ -15,7 +15,7 @@ use crate::error::Result;
 use crate::pipeline::PipelineFrame;
 use crate::pipeline::frame_store::OutputPictureObserver;
 use crate::runtime::DecodeRuntimeConfig;
-use crate::{DecodeFrameReport, EmbeddedLayerId, ExtendedLayerId, PictureFrame};
+use crate::{DecodeFrameReport, EmbeddedLayerId, ExtendedLayerId, FrameHashCheck, PictureFrame};
 
 pub_structs! {
     /// A decode context.
@@ -46,10 +46,16 @@ pub_structs! {
         pub timestamp: Option<(i64, (u32, u32))>,
         /// Input bytes up to the end of the temporal unit that coded or showed the picture.
         pub input_end: u64,
+        /// Result of the check of the decoded frame hash; `None` when the picture has no hash or [`DecodeOptions::verify_frame_hashes`] is off.
+        pub frame_hash: Option<FrameHashCheck>,
     }
 }
 impl OutputPictureEvent {
-    pub(crate) fn new(info: &DecodedFrameInfo, frame: &PipelineFrame) -> Self {
+    pub(crate) fn new(
+        info: &DecodedFrameInfo,
+        frame: &PipelineFrame,
+        frame_hash: Option<FrameHashCheck>,
+    ) -> Self {
         let (visible, rate) = (info.visible_luma_rect(), frame.frame_rate);
         let rate = (rate.numerator, rate.denominator);
         let timed = frame.output_effects.timing_rate().is_some();
@@ -63,6 +69,7 @@ impl OutputPictureEvent {
             frame_rate: timed.then_some(rate),
             timestamp: (!timed).then_some((frame.props.pts, rate)),
             input_end: frame.props.user_data,
+            frame_hash,
         }
     }
 }

@@ -4,8 +4,8 @@
 """Encode natural and screen clips with the CLI and check them with AVM (CONF-AVM-DIFF-HARNESS).
 
 The sources are decoded EwoutH samples, so the check needs no other downloads. Each
-stream carries the hash of every encoder reconstruction. AVM must accept the stream,
-confirm every hash, and write the same samples as `splot decode`.
+stream carries the hash of every encoder reconstruction. AVM and `splot decode` must
+accept the stream, confirm every hash, and write the same samples.
 """
 
 import argparse
@@ -54,6 +54,7 @@ def run(*command):
     result = subprocess.run(command, capture_output=True, text=True, timeout=TIMEOUT_SECONDS)
     if result.returncode != 0:
         raise RuntimeError(f"exit {result.returncode}: {' '.join(command)}\n{result.stdout}{result.stderr}")
+    return result.stderr
 
 
 def decode_source(splot, samples, work, sample):
@@ -75,7 +76,9 @@ def check_case(splot, avmdec, work, sizes, sample, frames, flags):
         encoded = time.monotonic() - start
         run(splot, "validate", "--strict", stream)
         run(avmdec, "--verify=fatal", "--rawvideo", "-o", avm, stream)
-        run(splot, "decode", "--threads", 1, "--output-format", "raw", "-o", ours, stream)
+        verified = run(splot, "decode", "--verify", "--threads", 1, "--output-format", "raw", "-o", ours, stream)
+        if verified != f"verified the hashes of {frames} of {frames} output frames\n":
+            raise RuntimeError(f"`splot decode --verify` did not verify each frame: {verified}")
         size, expected = avm.stat().st_size, frames * sizes[sample]
         if size != expected:
             raise RuntimeError(f"AVM wrote {size} bytes, expected {expected} for {frames} frames")

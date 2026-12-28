@@ -30,7 +30,7 @@ struct Cli {
 /// Top-level subcommands.
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Validate an AV2 length-delimited bitstream.
+    /// Validate an AV2 length-delimited bitstream without decoding its samples; `splot decode --verify` checks the frame hashes.
     #[command(visible_aliases = ["val", "check"])]
     Validate(commands::validate::ValidateArgs),
     /// Print OBUs and headers from a bitstream.

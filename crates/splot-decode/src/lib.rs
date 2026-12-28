@@ -96,11 +96,13 @@ pub use decoder::{
 pub use diagnostic::{
     DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeMalformedSourceDetails,
     DecodeOutputErrorDetails, DecodeResourceLimitDetails, DecodeUnsupportedStructureDetails,
-    MALFORMED_SOURCE_RULE_ID, OUTPUT_ERROR_RULE_ID, RESOURCE_LIMIT_RULE_ID,
+    FRAME_HASH_MISMATCH_RULE_ID, MALFORMED_SOURCE_RULE_ID, OUTPUT_ERROR_RULE_ID,
+    RESOURCE_LIMIT_RULE_ID,
 };
 pub use error::DecoderStateError;
 pub use error::{DecodeError, DecodeHeaderStateError, DecodeReferenceStateError, Result};
 pub use error::{DecodeOutputError, DecodeOutputOperation, DecodeUnsupportedFeature};
+pub use output::frame_hash::{DecodeFrameHashMismatch, FrameHashCheck};
 pub use output::report::{DecodeFrameReport, DecodeFrameSummary};
 pub use pipeline::atlas::{AtlasAssociation, AtlasLayout, ExternalAtlases};
 pub use reference::observation::{
