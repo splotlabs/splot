@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 import unittest
 
-from reconcile import blend, replay
+from ledger_oracle import CAP, allocate
+from reconcile import blend, repay, replay
 
 EXAMPLE = """title frames=3 bits=3000 mass=2 floor=0 excess=0
 admit next=0 count=2 forecast=3 committed=0 active=0 available=3000 minimum=0 missing=0
@@ -16,6 +17,22 @@ settle committed=2984 packets=2984 active=0 remaining=0 overdraw=0
 
 
 class TestReplay(unittest.TestCase):
+    def test_short_horizon(self):
+        w = [1] * 7
+        floor = [0] * 7
+        self.assertEqual(list(repay(775000, w, floor, [125000] * 7, 2))[:2], [75000, 100000])
+        self.assertEqual(list(repay(975000, w, floor, [125000] * 7, 2))[:2], [175000, 150000])
+        for w in ([1, 9, 0, 0], [0] * 4, [1, 1, 1, 1], [9, 0, 1, 1]):
+            for f in ([0] * 4, [40, 200, 40, 40]):
+                nominal = list(allocate(4000, w, f))
+                for cash in (0, 3, 300, 2048, 4096, CAP + 1, 4 * CAP + 1):
+                    for horizon in (1, 2, 4, 8):
+                        grants = list(repay(cash, w, f, nominal, horizon))
+                        self.assertEqual(sum(grants), min(cash, 4 * CAP))
+                        self.assertTrue(all(0 <= g <= CAP for g in grants))
+                        if cash >= sum(f):
+                            self.assertTrue(all(g >= m for g, m in zip(grants, f, strict=True)))
+
     def test_blend(self):
         for i in range(5):
             mode = str(i)

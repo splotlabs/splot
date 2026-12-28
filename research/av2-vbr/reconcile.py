@@ -39,6 +39,24 @@ def blend(weights, mode):
     return [max(1, x // divisor) for x in mass]
 
 
+def repay(funds, weights, minimum, nominal, horizon):
+    """Reconstruct each nominal correction from a static schedule, then re-price the tail."""
+    if horizon <= 0 or len(nominal) != len(weights):
+        raise ValueError("invalid nominal schedule")
+    for i, original in enumerate(nominal):
+        count = len(nominal) - i
+        if count <= horizon or sum(minimum[i:]) > funds:
+            yield from allocate(funds, weights[i:], minimum[i:])
+            return
+        delta = int(Fraction(funds - sum(nominal[i:]), horizon))
+        grant = max(original // 4, min(2 * original, original + delta))
+        high = min(CAP, funds - sum(minimum[i + 1 :]))
+        low = min(CAP, max(minimum[i], funds - CAP * (count - 1)))
+        grant = min(high, max(low, grant))
+        yield grant
+        funds -= grant
+
+
 def replay(metadata, first, last, log):
     fps = Fraction(metadata["fps"])
     rate, period = metadata["target_kbps"], metadata["keyint"]
@@ -55,6 +73,8 @@ def replay(metadata, first, last, log):
     else:
         raise ValueError("unrecognized allocation")
     budget = target(rate, len(first), fps.numerator, fps.denominator)
+    horizon = int(rules.get("SPLOT_RND_REPAY", "0"))
+    schedule = list(allocate(budget, weights, minimum)) if horizon else []
     events = []
     active = {}
     charges = collections.Counter()
@@ -102,9 +122,9 @@ def replay(metadata, first, last, log):
             )
             if not (0 < size <= int(info["forecast"]) <= len(first) - next_start):
                 raise ValueError("invalid span")
-            grants = list(
-                itertools.islice(allocate(funds, weights[next_start:], minimum[next_start:]), size)
-            )
+            tail = funds, weights[next_start:], minimum[next_start:]
+            policy = repay(*tail, schedule[next_start:], horizon) if horizon else allocate(*tail)
+            grants = list(itertools.islice(policy, size))
             for i, grant in enumerate(grants, start=next_start):
                 if last[i]["group"] != next_start or (
                     last[i]["kind"] != "Display" and last[i]["grant"] != grant
