@@ -311,7 +311,17 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     let mut scratch = WienerNsChromaScratch::default();
     for (sub_x, sub_y) in [(1u8, 1u8), (1, 0), (0, 0)] {
         for ds_idx in 0..=3u8 {
-            for (width, height) in [(1, 1), (4, 4), (7, 5), (13, 3), (17, 9), (28, 2), (29, 3)] {
+            for (width, height) in [
+                (1, 1),
+                (4, 4),
+                (7, 5),
+                (12, 4),
+                (13, 3),
+                (15, 5),
+                (17, 9),
+                (28, 2),
+                (29, 3),
+            ] {
                 let (cpw, cph, stride) = (width + 2 * R, height + 2 * R, width + 3);
                 let (lpw, lph) = (cpw << sub_x, cph << sub_y);
                 for kind in 0..4u8 {
@@ -333,6 +343,7 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                         cbuf.chunks_exact(cpw).collect(),
                         lbuf.chunks_exact(lpw).collect(),
                     );
+                    let clip = matches!(width, 12 | 15);
                     let window = WienerNsChromaLumaWindow {
                         x: 4,
                         y: 4,
@@ -341,8 +352,8 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                         bit_depth: depth,
                         subsampling_x: sub_x,
                         subsampling_y: sub_y,
-                        luma_start_x: 0,
-                        luma_end_x: (4 + width + 8) << sub_x,
+                        luma_start_x: if clip { 5 + width % 2 } else { 0 },
+                        luma_end_x: (4 + width + if clip { 0 } else { 8 }) << sub_x,
                         mi_rows: ((4 + height + 8) << sub_y).div_ceil(4),
                         cfl_ds_filter_index: ds_idx,
                     };
@@ -462,4 +473,30 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
         ),
         Err(ReconError::InvalidParameter { .. })
     ));
+}
+
+#[test]
+fn padded_chroma_range_respects_column_and_first_error() {
+    let backend = crate::test_backend();
+    for width in [31, 32, 33, 63, 64, 65, 72, 97] {
+        let mut good = [u16::MAX; 104];
+        good[3..3 + width].fill(1023);
+        let mut bad = good;
+        let check = |rows: &[&[u16]]| validate_padded_samples(backend, (rows, 3), (width, 3), 1023);
+        check(&[good.as_slice(); 3]).unwrap();
+        for x in 0..width {
+            bad[3 + x] = 1024;
+            assert!(matches!(
+                check(&[&good, &bad, &bad]),
+                Err(ReconError::SampleOutOfRange { plane: PlaneId::U, sample_index, value: 1024, .. })
+                    if sample_index == width + x
+            ));
+            bad[3 + x] = 1023;
+        }
+        bad[3] = 1024;
+        assert!(matches!(
+            check(&[&good, &bad, &good[..2 + width]]),
+            Err(ReconError::BufferLengthMismatch { .. })
+        ));
+    }
 }
