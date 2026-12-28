@@ -77,7 +77,7 @@ def ivf(path, frames, fps, size=None, sequential=True, implicit=False):
             bits.append(count * 8)
             timestamps.append(pts)
             stream.seek(count, 1)
-    if declared not in (0, len(bits)):
+    if declared not in (0, len(bits)) and not (implicit and declared == frames):
         raise ValueError(f"declared {declared} records, found {len(bits)}")
     if implicit and (sequential or not 1 <= len(bits) <= frames):
         raise ValueError("invalid implicit output count")

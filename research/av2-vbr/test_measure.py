@@ -117,6 +117,17 @@ class Contracts(unittest.TestCase):
         self.assertEqual(pts, [0, 1])
         row = rate_metrics(bits, fps, 1, displayed=3)
         self.assertEqual((row["packets"], row["frames"], row["actual_kbps"]), (2, 3, 0.8))
+        data = bytearray(self.file.read_bytes())
+        for declared in (0, 3):
+            struct.pack_into("<I", data, 24, declared)
+            self.file.write_bytes(data)
+            self.assertEqual(ivf(self.file, 3, fps, sequential=False, implicit=True), (bits, pts))
+            with self.assertRaises(ValueError):
+                ivf(self.file, 3, fps, sequential=False)
+        struct.pack_into("<I", data, 24, 4)
+        self.file.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "declared"):
+            ivf(self.file, 3, fps, sequential=False, implicit=True)
 
     def test_temporal(self):
         row = temporal([35, 33, 27, 26, 38, 38], Fraction(2))
