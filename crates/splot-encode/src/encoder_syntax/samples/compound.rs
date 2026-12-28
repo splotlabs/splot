@@ -16,7 +16,7 @@ use splot_recon::{InterpolationFilter, ReconSample};
 use super::super::compound::CompoundTypes;
 use super::super::inter::INTRA_FRAME;
 use super::super::{CompoundType, IntraTileSyntax, MotionVector};
-use super::{Lists, NO_SOURCE, TileSamples, dims, kernels, rule, visible_sse};
+use super::{Lists, NO_SOURCE, ReferenceLuma, TileSamples, dims, kernels, visible_sse};
 use crate::kernels::compound::{CELLS, mask_cells};
 use crate::tile_writer::Result;
 
@@ -184,9 +184,9 @@ impl<T: ReconSample> TileSamples<T> {
     /// the scratch.
     fn predict_compound(&mut self, lists: Lists<'_>, query: &CompoundQuery) -> Result<()> {
         let mut predictions = core::mem::take(&mut self.compound.predictions);
+        let luma = ReferenceLuma::new(self, lists);
         for (&(ref_frame, mv), out) in query.lists.iter().zip(&mut predictions) {
-            self.predict_luma_into(lists, ref_frame, query.rect, (mv, query.filter), out)
-                .map_err(rule("luma prediction"))?;
+            luma.predict_into(ref_frame, query.rect, (mv, query.filter), out)?;
         }
         self.compound.predictions = predictions;
         Ok(())

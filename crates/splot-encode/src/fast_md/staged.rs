@@ -74,6 +74,12 @@ impl Slots {
             .min_by_key(|c| c.cost)
     }
 
+    /// Whether an intra candidate of `cost` enters the shortlist.
+    fn admits_intra(&self, cost: u64, margin_pct: u64) -> bool {
+        self.best_inter()
+            .is_none_or(|inter| cost * 16 <= inter.cost * margin_pct)
+    }
+
     /// Prices `pred` and offers it to `slot` and `second`; returns its raw
     /// and its scaled cost. A candidate whose SATD alone is no less than the
     /// last of these slots and than `also`, a cost that the caller compares
@@ -128,9 +134,7 @@ impl Slots {
             primary_len += 1;
         }
         if let Some(intra) = self.best_intra
-            && self
-                .best_inter()
-                .is_none_or(|inter| intra.cost * 16 <= inter.cost * intra_margin_pct)
+            && self.admits_intra(intra.cost, intra_margin_pct)
         {
             primary[primary_len] = Some(intra);
             primary_len += 1;
@@ -746,9 +750,7 @@ fn inter_shortlist(
                 raw_cost.min(comp.satd + (comp.cost - comp.satd) / rate_scale)
             });
             let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, beat), 1)?;
-            if let Some(&(_, wpred)) = warps.first()
-                && let Some(satd) = luma_prediction_satd(syntax, leaf, wpred)?
-            {
+            if let Some(&(_, satd, wpred)) = warps.first() {
                 Slots::push_inter(
                     &mut slots.best_new,
                     Some(&mut slots.second_new),
@@ -782,6 +784,7 @@ fn inter_shortlist(
         }
     }
 
+    let intra_margin_pct = 24 + u64::from(inputs.preset.intra_gate.at(inputs.context).min(16));
     let ibc_thresh = area.saturating_mul(2);
     if syntax.intra_allowed(leaf)
         && slots.best_inter().is_none_or(|b| b.satd > ibc_thresh)
@@ -841,10 +844,13 @@ fn inter_shortlist(
         {
             intra_satd = screen_satd;
         }
-        if leaf.has_chroma() && intra_choice.modes.palette.is_none() {
+        let intra_cost = intra_satd.saturating_add(rate_scale * motion.bits_cost(Bits::whole(6)));
+        if leaf.has_chroma()
+            && intra_choice.modes.palette.is_none()
+            && slots.admits_intra(intra_cost, intra_margin_pct)
+        {
             intra_choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, intra_choice.modes)?;
         }
-        let intra_cost = intra_satd.saturating_add(rate_scale * motion.bits_cost(Bits::whole(6)));
         if let Some(trace) = &mut coder.trace {
             let scale = (lambda, rate_scale * motion.sad_lambda_q8());
             let score = (intra_satd, intra_cost - intra_satd);
@@ -867,7 +873,6 @@ fn inter_shortlist(
     } else {
         4
     };
-    let intra_margin_pct = 24 + u64::from(inputs.preset.intra_gate.at(inputs.context).min(16));
     slots.build_shortlist(
         syntax,
         leaf,

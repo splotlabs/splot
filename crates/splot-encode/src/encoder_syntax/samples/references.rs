@@ -4,6 +4,8 @@
 //! The decoder's inter prediction into the reconstruction of a tile, from its
 //! reference frames or, for intra block copy, from the reconstruction.
 
+use std::cell::OnceCell;
+
 use splot_core::span::ByteOffset;
 use splot_decode::codec_shared::CodecSample;
 use splot_decode::codec_shared::prediction::inter::block::compound_path::FrameRefFacts;
@@ -12,6 +14,7 @@ use splot_decode::codec_shared::prediction::inter::block::tip;
 use splot_decode::codec_shared::prediction::inter::find_mv_stack::{
     TemporalMotionBlock, TemporalMvContext,
 };
+use splot_decode::codec_shared::prediction::inter::reference::ReferencePlanes;
 use splot_decode::codec_shared::prediction::inter::{
     InterReferenceState, InterResidual, InterResidualBlock, MotionVector, PlacedInterBlock,
     ReferenceMetadata, RowReferences, hold_reference_slot, hold_row_references, mc,
@@ -50,55 +53,6 @@ impl<T: ReconSample> TileSamples<T> {
     /// The geometry of the reconstruction.
     pub(in crate::encoder_syntax) fn info(&self) -> DecodedFrameInfo {
         self.workspace.info()
-    }
-
-    /// Calls `read` with the plane view and the § 7.11.3.3 parameters that
-    /// predict the luma `rect` from list reference `ref_frame` with
-    /// `(mv, filter)`.
-    fn with_luma_subpel<R>(
-        &self,
-        (ref_frame_idx, facts): Lists<'_>,
-        ref_frame: usize,
-        (x, y, w, h): LumaRect,
-        (mv, filter): (MotionVector, InterpolationFilter),
-        read: impl FnOnce(&PlaneSlice<'_, T>, &SubpelPredictParams) -> R,
-    ) -> Result<R> {
-        let scalings = i8::try_from(ref_frame)
-            .ok()
-            .and_then(|list| facts.scalings(list));
-        let (Some(&slot), Some(scalings)) = (ref_frame_idx.get(ref_frame), scalings) else {
-            return Err(DecodeHeaderStateError::InvalidInterReferenceMap.into());
-        };
-        let planes = hold_reference_slot(&self.references, slot)?.samples(scalings);
-        let (view, _, params) = mc::plane_prediction(
-            self.info(),
-            &planes,
-            PlaneId::Y,
-            mc::McBlockRect::from_luma_rect(x, y, w, h),
-            mv,
-            filter,
-            0,
-            0,
-            ByteOffset::new(0),
-        )?;
-        Ok(read(view, &params))
-    }
-
-    /// [`ReferenceLuma::predict_into`] from the references of `lists`.
-    pub(super) fn predict_luma_into(
-        &self,
-        lists: Lists<'_>,
-        ref_frame: usize,
-        rect: LumaRect,
-        motion: (MotionVector, InterpolationFilter),
-        predicted: &mut Vec<T>,
-    ) -> Result<usize> {
-        let (width, n) = (rect.2, rect.2 * rect.3);
-        let out = front(predicted, n);
-        self.with_luma_subpel(lists, ref_frame, rect, motion, |view, params| {
-            subpel_predict_block_strided_into_with(self.backend, view, params, out, width)
-        })??;
-        Ok(n)
     }
 }
 
@@ -228,6 +182,8 @@ impl<T: CodecSample> TileSamples<T> {
 pub(crate) struct ReferenceLuma<'a, T: ReconSample> {
     samples: &'a TileSamples<T>,
     lists: Lists<'a>,
+    /// The first list that this read, which most callers read again.
+    first: OnceCell<(usize, ReferencePlanes<'a, T>)>,
 }
 
 impl IntraTileSyntax {
@@ -240,11 +196,19 @@ impl IntraTileSyntax {
         &self,
     ) -> super::Result<ByDepth<ReferenceLuma<'_, u8>, ReferenceLuma<'_, u16>>> {
         let lists = self.inter_ref()?.tile.lists();
-        Ok(by_depth!(map &self.samples, samples => ReferenceLuma { samples, lists }))
+        Ok(by_depth!(map &self.samples, samples => ReferenceLuma::new(samples, lists)))
     }
 }
 
-impl<T: ReconSample> ReferenceLuma<'_, T> {
+impl<'a, T: ReconSample> ReferenceLuma<'a, T> {
+    pub(super) fn new(samples: &'a TileSamples<T>, lists: Lists<'a>) -> Self {
+        Self {
+            samples,
+            lists,
+            first: OnceCell::new(),
+        }
+    }
+
     /// Writes the decoder's row-major luma prediction of `rect` from list
     /// reference `ref_frame` with `motion` to the front of `predicted`, which
     /// only grows, and returns its length.
@@ -258,9 +222,14 @@ impl<T: ReconSample> ReferenceLuma<'_, T> {
         motion: (MotionVector, InterpolationFilter),
         predicted: &mut Vec<T>,
     ) -> super::Result<usize> {
-        self.samples
-            .predict_luma_into(self.lists, ref_frame, rect, motion, predicted)
-            .map_err(rule("luma prediction"))
+        let (width, n) = (rect.2, rect.2 * rect.3);
+        let (out, backend) = (front(predicted, n), self.samples.backend);
+        self.with_subpel(ref_frame, rect, motion, |view, params| {
+            subpel_predict_block_strided_into_with(backend, view, params, out, width)
+        })
+        .and_then(|predicted| Ok(predicted?))
+        .map_err(rule("luma prediction"))?;
+        Ok(n)
     }
 
     /// Calls `read` with the luma of list reference `ref_frame` and the
@@ -275,8 +244,55 @@ impl<T: ReconSample> ReferenceLuma<'_, T> {
         read: impl FnOnce(&PlaneSlice<'_, T>, &SubpelPredictParams) -> R,
     ) -> super::Result<R> {
         let motion = (MotionVector::ZERO, InterpolationFilter::EightTap);
-        self.samples
-            .with_luma_subpel(self.lists, ref_frame, (0, 0, 8, 8), motion, read)
+        self.with_subpel(ref_frame, (0, 0, 8, 8), motion, read)
             .map_err(rule("reference luma"))
+    }
+
+    /// Calls `read` with the plane view and the § 7.11.3.3 parameters that
+    /// predict the luma `rect` from list reference `ref_frame` with
+    /// `(mv, filter)`.
+    fn with_subpel<R>(
+        &self,
+        ref_frame: usize,
+        (x, y, w, h): LumaRect,
+        (mv, filter): (MotionVector, InterpolationFilter),
+        read: impl FnOnce(&PlaneSlice<'_, T>, &SubpelPredictParams) -> R,
+    ) -> Result<R> {
+        let other;
+        let planes = match self.first.get() {
+            Some((list, planes)) if *list == ref_frame => planes,
+            Some(_) => {
+                other = self.planes(ref_frame)?;
+                &other
+            }
+            None => {
+                let planes = self.planes(ref_frame)?;
+                &self.first.get_or_init(|| (ref_frame, planes)).1
+            }
+        };
+        let (view, _, params) = mc::plane_prediction(
+            self.samples.info(),
+            planes,
+            PlaneId::Y,
+            mc::McBlockRect::from_luma_rect(x, y, w, h),
+            mv,
+            filter,
+            0,
+            0,
+            ByteOffset::new(0),
+        )?;
+        Ok(read(view, &params))
+    }
+
+    /// The planes of list reference `ref_frame`.
+    fn planes(&self, ref_frame: usize) -> Result<ReferencePlanes<'a, T>> {
+        let (ref_frame_idx, facts) = self.lists;
+        let scalings = i8::try_from(ref_frame)
+            .ok()
+            .and_then(|list| facts.scalings(list));
+        let (Some(&slot), Some(scalings)) = (ref_frame_idx.get(ref_frame), scalings) else {
+            return Err(DecodeHeaderStateError::InvalidInterReferenceMap.into());
+        };
+        Ok(hold_reference_slot(&self.samples.references, slot)?.samples(scalings))
     }
 }

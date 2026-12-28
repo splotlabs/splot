@@ -736,11 +736,11 @@ impl<'a> TrialCoder<'a, '_> {
             if index > 0 {
                 warps.truncate(1);
             }
-            let candidate = warps.iter().find_map(|&(_, warp)| match warp {
+            let candidate = warps.iter().find_map(|&(.., warp)| match warp {
                 InterPrediction::Warp(modes) if modes.model == WarpModel::Candidate => Some(modes),
                 _ => None,
             });
-            choices.extend(warps.into_iter().map(|(_, warp)| LeafChoice::inter(warp)));
+            choices.extend(warps.into_iter().map(|(.., warp)| LeafChoice::inter(warp)));
             if let (Some(base), true) = (candidate, index == 0 && self.preset.warp_interintra > 0) {
                 let found = self.warp_interintra_choice(leaf, motion, base)?;
                 choices.extend(found.into_iter().flatten().map(LeafChoice::inter));
