@@ -109,8 +109,8 @@ fn effective_rows_match_the_frame_coder() -> Result<()> {
     use crate::{ContentClass, PresetOrigin, ThreadCount, Tune};
 
     for (depth, speed, tune) in [
-        (BitDepth::Eight, 6, Tune::Vq),
-        (BitDepth::Ten, 9, Tune::Ssim),
+        (BitDepth::Eight, 6, Tune::Psnr),
+        (BitDepth::Ten, 9, Tune::Xpsnr),
     ] {
         let mut config = config(1_280, 720, depth, speed, 80);
         config.threads = ThreadCount::from(1_usize);
@@ -118,7 +118,7 @@ fn effective_rows_match_the_frame_coder() -> Result<()> {
         config.tune = tune;
         config.fast_decode = true;
         config.preset_overrides = vec![
-            ("ssim_aq".into(), "30".into()),
+            ("tpl_delta_q".into(), "30".into()),
             ("none_breakout".into(), "1,2,3,4".into()),
         ];
 
@@ -141,7 +141,7 @@ fn effective_rows_match_the_frame_coder() -> Result<()> {
         };
         let screen = resolved.screen.unwrap();
         assert_eq!(
-            origin(&resolved.normal, "ssim_aq", context),
+            origin(&resolved.normal, "tpl_delta_q", context),
             PresetOrigin::Explicit
         );
         assert_eq!(
@@ -162,8 +162,8 @@ fn effective_rows_match_the_frame_coder() -> Result<()> {
             PresetOrigin::Preset
         );
 
-        if tune == Tune::Vq {
-            assert_eq!(origin(&screen, "psy_rd", context), PresetOrigin::Tune);
+        if tune == Tune::Psnr {
+            assert_eq!(origin(&screen, "xpsnr_aq", context), PresetOrigin::Tune);
         }
 
         config.resize_denominator = None;

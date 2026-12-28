@@ -25,7 +25,6 @@ pub(crate) struct EstimateResidualCoder<'a, 'b> {
     pub(crate) coder: &'a mut SourceResidualCoder<'b>,
     pub(crate) lambda: Lambda,
     pub(crate) chroma_lambda: Lambda,
-    pub(crate) psy_rd: u8,
     pub(crate) planes: Range<usize>,
     pub(crate) distortion: u64,
     /// Whether the coded cost of a block is the lower one.
@@ -48,15 +47,12 @@ impl ResidualCoder for EstimateResidualCoder<'_, '_> {
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         if self.planes.contains(&tx.plane) {
             let size = tx_log2(tx.tx_size)?;
-            let mut skipped = syntax.samples.block_sse(tx)?;
+            let skipped = syntax.samples.block_sse(tx)?;
             let satd = syntax.samples.block_satd(tx)?;
             let lambda = [self.lambda, self.chroma_lambda][usize::from(tx.plane != 0)];
             let coded = lambda
                 .residual_estimate(satd, size)
                 .saturating_add((3 * lambda.sse_per_bit_q16()) >> 16);
-            if self.psy_rd > 0 && tx.plane == 0 {
-                skipped += syntax.samples.block_ac_loss(tx, self.psy_rd)?;
-            }
             self.coded |= coded < skipped;
             self.distortion += coded.min(skipped);
         }
@@ -118,7 +114,6 @@ impl TrialCoder<'_, '_> {
             chroma_lambda: self
                 .lambda
                 .for_chroma(self.preset.chroma_lambda_pct, sx, sy),
-            psy_rd: self.preset.psy_rd,
             planes: planes.clone(),
             distortion: 0,
             coded: false,

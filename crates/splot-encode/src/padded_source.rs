@@ -7,7 +7,6 @@
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
 use crate::frame::{ByDepth, SourceFrame, by_depth, depth_methods};
 use crate::hme::Plane;
-use crate::kernels::{BlockDims, sad_with, satd_with};
 use crate::tile_writer::TileWriterError;
 use splot_recon::{PixelFormat, PlaneSize, PlaneSlice, ReconSample};
 use std::sync::Arc;
@@ -157,29 +156,4 @@ fn extended<T: ReconSample>(
         out.resize(out.len() + width - row.len(), row[row.len() - 1]);
     }
     Plane::packed(out, width, height)
-}
-
-/// The AC-energy loss of the strided `recon` against the strided `source`,
-/// blocks of `dims` with sides at most 64, in squared-error units at `psy_rd`
-/// percent: the AC energy is the SATD against zero less the SAD (the Hadamard
-/// DC terms). White noise of deviation `a` over `n` samples has about
-/// `6.4 * n * a` on 8x8 tiles and half that on the 4x4 tiles of a block with a
-/// side under 8, which the loss doubles, so 100% charges a flat recon of noise
-/// its own squared error at every block shape.
-pub(crate) fn ac_energy_loss<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    source: (&[T], usize),
-    recon: (&[T], usize),
-    dims: BlockDims,
-    psy_rd: u8,
-) -> u64 {
-    let w = dims.width();
-    let ac = |samples| {
-        let zero = (T::ZERO_BLOCK.as_slice(), w);
-        let satd = satd_with(Some(backend), samples, zero, dims);
-        satd.saturating_sub(u64::from(sad_with(Some(backend), samples, zero, dims)))
-    };
-    let tile_gain = if w.min(dims.height()) < 8 { 2 } else { 1 };
-    let loss = ac(source).abs_diff(ac(recon)) * tile_gain;
-    u64::from(psy_rd) * loss * loss / (41 * (w * dims.height()) as u64 * 100)
 }

@@ -165,7 +165,6 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             } else {
                 PRESETS[i].bitrate_mini_gop_size
             },
-            ssim_aq: 0,
             xpsnr_aq: natural.xpsnr_aq,
             delta_q_res: 1,
             mds0_budgets: Levels::all(match i {

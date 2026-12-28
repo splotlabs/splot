@@ -432,10 +432,6 @@ val_enum!(
         Xpsnr,
         /// The same weight for each error, for PSNR tests (xpsnr_aq=0).
         Psnr,
-        /// Structural similarity (ssim_aq=30).
-        Ssim,
-        /// Visual quality: as ssim, and keep the texture (psy_rd=50).
-        Vq,
     },
     ContentArg => ContentClass {
         /// Look at the input at each key frame and each scene cut.
