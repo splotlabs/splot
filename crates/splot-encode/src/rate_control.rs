@@ -73,6 +73,10 @@ pub struct FramePlanInfo {
 /// each show-existing frame, in coding order. Then the next step starts with
 /// the next `plan_window` call.
 pub trait RateController {
+    #[doc(hidden)]
+    fn estimate(&self, _frame: &FramePlanInfo, _q: u16) -> (u64, u64) {
+        (0, 0)
+    }
     /// Receives the planned frames of the lookahead window in coding order:
     /// the frames of the next step first, then the frames planned after them,
     /// covering at least `lookahead_frames` input frames (or the full next
@@ -770,6 +774,9 @@ impl Vbr {
 }
 
 impl RateController for Vbr {
+    fn estimate(&self, frame: &FramePlanInfo, q: u16) -> (u64, u64) {
+        (self.budget(frame.display_index), self.predict(frame, q))
+    }
     /// Fit a common base to the predicted window cost after drift repayment.
     /// Short lookahead can starve the first high-depth reference before a rate
     /// observation. Borrow within the debt horizon and repay from actual bits.
@@ -1193,7 +1200,7 @@ impl DecoderBuffer {
 /// order, then [`Self::finish`] gives the bits of each, for
 /// [`crate::Config::first_pass`].
 pub struct FirstPass {
-    encoder: crate::Encoder,
+    pub(crate) encoder: crate::Encoder,
     bits: Vec<u64>,
 }
 
@@ -1233,10 +1240,19 @@ impl FirstPass {
     ///
     /// # Errors
     /// Returns the encoder's error.
-    pub fn finish(mut self) -> Result<Vec<u64>> {
+    pub fn finish(self) -> Result<Vec<u64>> {
+        self.finish_observed().map(|(bits, _)| bits)
+    }
+    pub(crate) fn finish_observed(
+        mut self,
+    ) -> Result<(Vec<u64>, Option<Box<crate::observation::Observations>>)> {
         self.encoder.flush()?;
         self.drain()?;
-        Ok(self.bits)
+        let rows = self.encoder.observed()?;
+        if let Some(rows) = &rows {
+            rows.check_bits(&self.bits)?;
+        }
+        Ok((self.bits, rows))
     }
 
     fn drain(&mut self) -> Result<()> {

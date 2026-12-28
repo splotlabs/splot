@@ -662,18 +662,32 @@ pub fn run(
         .map(|file| reader.frames_in(file.len()).min(limit))
         .or_else(|| (limit != u64::MAX).then_some(limit));
     config.frame_count_hint = frames;
+    let trace_path = std::env::var_os("SPLOT_OBSERVE").map(PathBuf::from);
+    let mut observation = None;
+    let mut setup = config.clone();
     if req.two_pass {
         ctx(config.validate(), || {
             "failed to create the encoder".to_owned()
         })?;
-        config.first_pass = first_pass(req, &config, limit, frames, on_event)?;
+        (setup.first_pass, observation) = first_pass(
+            req,
+            &config,
+            &header,
+            limit,
+            frames,
+            on_event,
+            trace_path.is_some(),
+        )?;
     }
-    let mut encoder = ctx(Encoder::new(config.clone()), || {
+    let mut encoder = ctx(Encoder::new(setup), || {
         "failed to create the encoder".to_owned()
     })?;
+    if let Some(first) = &observation {
+        encoder.observe(first.final_pass(&config).map_err(|e| e.to_string())?);
+    }
     on_event(EncodeEvent::Pass {
         analysis: false,
-        config: &config,
+        config: encoder.config(),
         frames,
         progress: encoder.progress(),
     });
@@ -773,9 +787,19 @@ pub fn run(
             "--sequence-change at frame {frame} was not reached (input ended after {frames_read} frames)"
         ));
     }
+    if req.two_pass && encoder.config().first_pass.len() as u64 != frames_read {
+        return Err("different input length across passes".into());
+    }
     encoder.flush().map_err(|e| e.to_string())?;
     while let Some(packet) = encoder.receive_packet().map_err(|e| e.to_string())? {
         emit_packet(&packet)?;
+    }
+    if let (Some(first), Some(path)) = (observation, trace_path) {
+        let second = encoder
+            .observed()
+            .map_err(|e| e.to_string())?
+            .ok_or("missing trace")?;
+        first.export(&second, &path)?;
     }
     let mut output = match writer {
         Some(Output::Ivf(writer)) => writer.finish(),
@@ -791,10 +815,12 @@ pub fn run(
 fn first_pass(
     req: &CliEncodeRequest,
     config: &Config,
+    header: &Y4mHeader,
     limit: u64,
     frames: Option<u64>,
     on_event: &mut dyn FnMut(EncodeEvent<'_>),
-) -> Result<Vec<u64>, String> {
+    trace: bool,
+) -> Result<(Vec<u64>, Option<Box<crate::observation::Observations>>), String> {
     if req.cbr {
         return Err("--two-pass needs VBR, not --rc cbr".to_owned());
     }
@@ -802,9 +828,20 @@ fn first_pass(
         return Err("--two-pass reads the input twice and needs a file, not stdin".to_owned());
     }
     let mut reader = open_y4m(&req.input)?;
+    if reader.header() != header {
+        return Err("different input header across passes".into());
+    }
     let mut first = ctx(FirstPass::new(config), || {
         "failed to create the first pass".to_owned()
     })?;
+    if trace {
+        first
+            .encoder
+            .observe(crate::observation::Observations::for_source(
+                config,
+                first.encoder.config(),
+            ));
+    }
     on_event(EncodeEvent::Pass {
         analysis: true,
         config,
@@ -822,7 +859,7 @@ fn first_pass(
             .send_frame(frame.map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     }
-    first.finish().map_err(|e| e.to_string())
+    first.finish_observed().map_err(|e| e.to_string())
 }
 
 /// Opens a Y4M file with the reader type of [`run`], so that the binary has the

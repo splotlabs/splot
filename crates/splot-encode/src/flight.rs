@@ -852,6 +852,9 @@ impl Encoder {
                 if plan.mlayer == EmbeddedLayerId::BASE {
                     self.last_qindex = Some(stats.qp);
                 }
+                if let Some(rows) = &mut self.observations {
+                    rows.commit(&plan, &stats, coded.frame_type, coded.tip_output.is_some())?;
+                }
                 self.record(&plan, &stats);
                 if next.later.is_some() {
                     self.trace_frame(&plan, &stats, (room, outcome), coded.trace.take());

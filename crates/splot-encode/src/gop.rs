@@ -683,13 +683,13 @@ impl GopPlanner {
         shown.map(|change| (change, self.scene.start < change.flash.start))
     }
 
-    fn is_in_flash(&self, display_index: u64) -> bool {
+    pub(crate) fn is_in_flash(&self, display_index: u64) -> bool {
         self.scene_changes()
             .any(|(change, is_new)| is_new && change.flash.contains(&display_index))
     }
 
     /// The first scene cut from `display_index` on.
-    fn cut_from(&self, display_index: u64) -> Option<u64> {
+    pub(crate) fn cut_from(&self, display_index: u64) -> Option<u64> {
         self.scene_changes()
             .filter(|&(change, is_new)| match change.kind {
                 ChangeKind::Cut => is_new,

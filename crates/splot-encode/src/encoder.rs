@@ -271,6 +271,7 @@ pub struct Encoder {
     seq_display_base: u64,
     /// The decision capture in progress.
     trace: Option<Capture>,
+    pub(crate) observations: Option<Box<crate::observation::Observations>>,
 }
 
 impl fmt::Debug for Encoder {
@@ -390,6 +391,7 @@ impl Encoder {
             seq_header_id: 0,
             seq_display_base: 0,
             trace: None,
+            observations: None,
         }
     }
 
@@ -1128,7 +1130,19 @@ impl Encoder {
             self.pending_outputs
                 .insert(display_index, (frame.pts(), FrameType::Inter, false));
         }
+        if let Some(rows) = &mut self.observations {
+            rows.begin(
+                &self.planner,
+                &self.pending,
+                len,
+                self.lookahead.is_screen,
+                self.row.lookahead_frames,
+            )?;
+        }
         let steps = self.planner.plan(len)?;
+        if let Some(rows) = &mut self.observations {
+            rows.plan(&steps)?;
+        }
         let run = self.coding.get_or_insert_with(|| MiniGop {
             frames: Vec::new(),
             originals: Vec::new(),
@@ -1180,6 +1194,9 @@ impl Encoder {
         if let Some(buffer) = &mut self.buffer {
             buffer.add(bits);
         }
+        if let Some(rows) = &mut self.observations {
+            rows.display(display_index, bits)?;
+        }
         match order_hint {
             Some(_) => self.rate_control.update_repeat(bits, display_index),
             None => self.rate_control.update_show_existing(bits),
@@ -1216,6 +1233,9 @@ impl Encoder {
                     what: "an output outside its planned frames",
                 })?;
         self.packets += 1;
+        if let Some(rows) = &mut self.observations {
+            rows.packet(self.tu_data.len());
+        }
         self.ready.push_back(Packet {
             data: core::mem::take(&mut self.tu_data),
             display_index,
@@ -1306,10 +1326,19 @@ impl Encoder {
         let plan = plan_info(&self.window, gop_frame).ok_or(Error::Unsupported {
             what: "a frame outside its lookahead window",
         })?;
-        let qindex = self.rate_control.frame_qp(&plan).clamp(
+        let raw = self.rate_control.frame_qp(&plan);
+        let qindex = raw.clamp(
             u16::from(!self.config.is_lossless()),
             max_qindex(self.config.bit_depth),
         );
+        if let Some(rows) = &mut self.observations {
+            rows.grant(
+                plan.display_index,
+                self.rate_control.estimate(&plan, qindex),
+                raw,
+                qindex,
+            )?;
+        }
         self.last_qindex = Some(qindex);
         Ok(qindex)
     }
