@@ -41,7 +41,7 @@ const SOURCE_FRAMES: usize = 65;
 const SCROLL: Clip = ("Scroll", "scroll.y4m", "");
 const SCROLL_FRAMES: usize = 96;
 /// The quality of this clip jumps by 6 to 9 dB between 155 and 192 kb/s. No target lies there.
-const SCROLL_KBPS: [u32; 4] = [48, 96, 224, 384];
+const SCROLL_KBPS: [u32; 4] = [48, 96, 216, 384];
 type Clips = &'static [(Clip, usize)];
 const P5_P6_CLIPS: Clips = &[(SKY, 17), (PEOPLE, 33), (SHORE, 17)];
 const P6_CBR: Clips = &[(DRIVE, 17), (PEOPLE, 33)];
