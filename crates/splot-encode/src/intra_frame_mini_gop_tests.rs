@@ -298,7 +298,7 @@ fn dynamic_mini_gop_decodes_to_recon_and_stays_deterministic() {
 }
 
 /// A mini-GOP of camera content grows to 16 frames in every rate control mode, however
-/// fast the scene moves.
+/// fast the scene moves. The last 16 frames of the input take two of 8.
 #[test]
 fn camera_mini_gops_have_one_length() {
     let vbr = RateControlMode::Vbr { bitrate_kbps: 200 };
@@ -318,8 +318,11 @@ fn camera_mini_gops_have_one_length() {
             }
         };
         let (.., bases) = pyramid_stream(config, 2, 65, &make);
-        let expected: Vec<u64> = (0..65).step_by(16).collect();
-        assert_eq!(bases.concat(), expected, "{mode:?}, moves {moves}");
+        assert_eq!(
+            bases.concat(),
+            [0, 16, 32, 48, 56, 64],
+            "{mode:?}, moves {moves}"
+        );
     }
 }
 

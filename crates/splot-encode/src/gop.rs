@@ -743,6 +743,12 @@ impl GopPlanner {
         self.next_scene(self.next_display) == self.next_display
     }
 
+    /// Whether a scene or a closed-loop key frame starts after the next `len` frames.
+    pub(crate) fn scene_ends_after(&self, len: usize) -> bool {
+        let after = self.next_display + len as u64;
+        self.next_scene(after) == after
+    }
+
     /// Whether the scene of the next frame goes on up to an open-loop key frame.
     fn reaches_open_loop_key(&self) -> bool {
         self.open_loop_next() && self.next_scene(self.next_display + 1) == self.scheduled_key

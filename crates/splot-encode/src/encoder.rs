@@ -1151,8 +1151,11 @@ impl Encoder {
     /// mini-GOP is too far from the last one: the next smaller power of two while
     /// inter prediction loses against intra in too many of its blocks. On camera
     /// content no measure of the lookahead chose better than a fixed length.
+    /// The last mini-GOP of a scene or of the input has the size of the preset: a
+    /// longer one pays with a base frame that no later mini-GOP uses.
     fn choose_mini_gop_len(&mut self, planner: &GopPlanner, max_len: usize) -> usize {
-        let anchor = planner.next_display().saturating_sub(1);
+        let next = planner.next_display();
+        let anchor = next.saturating_sub(1);
         let mut len = max_len;
         while self.lookahead.is_screen
             && len > 4
@@ -1160,6 +1163,11 @@ impl Encoder {
             && percent >= 15
         {
             len = len.div_ceil(2).next_power_of_two();
+        }
+        let left = self.pending.len() - (next - self.planner.next_display()) as usize;
+        let ended = self.pending.len() < self.planner.window();
+        if planner.scene_ends_after(len) || ended && left == len {
+            len = len.min(self.row.mini_gop_size);
         }
         len
     }
@@ -1408,6 +1416,8 @@ struct RowSettings {
     lambda_pct: u8,
     tpl_pyramid: bool,
     dynamic_mini_gop: bool,
+    /// The preset's mini-GOP size, which `dynamic_mini_gop` exceeds.
+    mini_gop_size: usize,
     /// Whether the waves of two mini-GOPs overlap; see [`overlaps`].
     overlap: bool,
     /// The frames that are planned and not output.
@@ -1456,6 +1466,7 @@ impl RowSetup {
             lookahead,
             settings: RowSettings {
                 lookahead_frames,
+                mini_gop_size: usize::from(base_mini_gop_size(config, params)),
                 tpl_delta_q: params.tpl_delta_q,
                 xpsnr_aq: params.xpsnr_aq,
                 lambda_pct: params.lambda_pct,

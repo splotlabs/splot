@@ -22,7 +22,9 @@
 //! sample. At `lambda = 2 * ln(2) * D` one unit of noise in its reference
 //! therefore costs the block `D / (e + D)` units, and a quarter of that for each
 //! of two references with close costs, which compound prediction averages. A
-//! block's importance is one unit for itself plus what later blocks pass on.
+//! block's importance is one unit for itself plus what later blocks pass on. A
+//! block of importance `i` codes with the noise `D / i`, so it passes on
+//! `i * D / (i * e + D)` units: what it codes again it does not copy.
 //! The moves average to zero over the blocks weighted by `e / (e + D)`, the
 //! share of a block's coefficients that the quantizer leaves: a flat block
 //! costs no bits, so its move must not push up the blocks that do.
@@ -564,10 +566,12 @@ fn block_share(intra: u32, best: u32, received: u64) -> u64 {
 }
 
 /// The units that a block predicted at squared `error` pays for one unit of
-/// `noise` in its reference, with its own unit and the `received` ones.
+/// `noise` in its reference, with its own unit and the `received` ones. The more
+/// units it has, the finer it codes its error again.
 fn noise_share(received: u64, noise: u32, error: u32) -> u64 {
-    let noise = u64::from(noise);
-    (ONE + received) * noise / (u64::from(error) + noise).max(1)
+    let (units, noise) = (ONE + received, u64::from(noise));
+    let error = u64::from(error).saturating_mul(units) / ONE;
+    units * noise / error.saturating_add(noise).max(1)
 }
 
 /// The mean squared error, in 1/16, of a residual whose 8x8 Hadamard SATD is
@@ -843,7 +847,10 @@ mod tests {
         assert_eq!(block_share(100, 40, 300), (100 + 300) * 60 / 100);
         assert_eq!(block_share(100, 100, 9), 0);
         assert_eq!(block_share(0, 0, 5), 0);
-        assert_eq!(noise_share(ONE, 100, 300), ONE / 2);
+        assert_eq!(noise_share(0, 100, 300), ONE / 4);
+        assert_eq!(noise_share(ONE, 100, 300), ONE * 2 / 7);
+        assert_eq!(noise_share(ONE * 99, 100, 0), ONE * 100);
+        assert!(noise_share(ONE * 999, 100, 300) <= ONE / 3);
         assert_eq!(noise_share(ONE, 0, 0), 0);
         let mut received = [Received::default(); 4];
         let amount = Received {
