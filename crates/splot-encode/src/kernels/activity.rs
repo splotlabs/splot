@@ -4,13 +4,12 @@
 //! The spatial and temporal activity of the luma of a source frame, summed
 //! over square blocks.
 //!
-//! Samples have at most 10 bits, so four rows of filter outputs fit `u16`.
+//! A sum over 512² pixels, or four rows of 65536, fits `u32` at 12 × 1023 per pixel.
 
-use fearless_simd::{
-    Bytes as _, Simd, SimdBase as _, SimdInt as _, SimdIntWiden as _, u16x16, u32x8,
-};
+use fearless_simd::{Simd, SimdBase as _, SimdInt as _, SimdWiden as _, u16x16, u32x4, u32x8};
 use splot_core::simd::SimdBackend;
 use splot_recon::{PlaneSlice, ReconSample};
+use std::borrow::Cow;
 
 /// What [`activity_sums`] measures.
 #[derive(Clone, Copy)]
@@ -38,7 +37,7 @@ pub(crate) fn activity_sums<T: ReconSample>(
 }
 
 /// Each step reads one row, or two for the coarse filter, whose high-pass output
-/// reaches `before` rows and columns back and `after` ahead, in the `lanes` of
+/// reaches `before` rows and columns back and `after` ahead, in the active lanes of
 /// `lines`. All rows have whole groups of 16 values. The fine filter is 16 times
 /// the sample less the binomial sum around it, folded by columns first.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -56,21 +55,19 @@ fn sums<S: Simd, T: ReconSample>(
     let (width, height) = (frame.width(), frame.height());
     let columns = width.div_ceil(block);
     let mut sums = vec![[0; 2]; columns * height.div_ceil(block)];
-    let (step, before, after, lanes) = if coarse {
-        (2, 2, 3, 0xffff)
+    let flush = if block <= 512 { block } else { 4 };
+    let (step, before, after, odd) = if coarse {
+        (2, 2, 3, 0)
     } else {
         (1, 1, 1, u32::MAX)
     };
+    let mask = u32x4::load_array(simd, [u32::MAX, odd, u32::MAX, odd]);
     let padded = width.next_multiple_of(16);
-    let mut current = [(); 6].map(|()| vec![T::default(); padded]);
-    let mut past = [(); 2].map(|()| [(); 2].map(|()| vec![T::default(); padded]));
+    let zero = vec![T::default(); padded];
+    let mut current = [(); 6].map(|()| Cow::Borrowed(zero.as_slice()));
+    let mut past = [(); 2].map(|()| [(); 2].map(|()| Cow::Borrowed(zero.as_slice())));
     let mut lines = [(); 2].map(|()| vec![0; padded]);
     let mut folded = [(); 3].map(|()| vec![0; padded + 5]);
-    let load = |frame: PlaneSlice<'_, T>, y, row: &mut Vec<T>| {
-        if y < height {
-            row[..width].copy_from_slice(&frame.row(y)[..width]);
-        }
-    };
     for y in 0..=after - step {
         load(frame, y, &mut current[y]);
     }
@@ -141,20 +138,35 @@ fn sums<S: Simd, T: ReconSample>(
             let change = change(0);
             accumulate(simd, temporal, |group| magnitude(change(group)));
         }
-        if coarse || y % 4 == 3 || y + 1 == height {
+        if (y + step).is_multiple_of(flush) || y + 2 * step > height {
             spatial[..before].fill(0);
             spatial[width.saturating_sub(after)..].fill(0);
             temporal[width / step * step..].fill(0);
             let blocks = &mut sums[y / block * columns..][..columns];
             for (kind, line) in lines.iter_mut().enumerate() {
-                for (sums, line) in blocks.iter_mut().zip(line[..width].chunks(block)) {
-                    sums[kind] += line_sum(simd, line, lanes);
+                for (sums, line) in blocks.iter_mut().zip(line.chunks(block)) {
+                    let mut sum = u32x4::splat(simd, 0);
+                    for group in line.as_chunks().0 {
+                        sum += u32x4::load_array_ref(simd, group);
+                    }
+                    sums[kind] += u64::from((sum & mask).reduce_sum());
                 }
                 line.fill(0);
             }
         }
     }
     sums
+}
+
+fn load<'a, T: ReconSample>(frame: PlaneSlice<'a, T>, y: usize, row: &mut Cow<'a, [T]>) {
+    if y < frame.height() {
+        let src = frame.row(y);
+        if src.len() == row.len() {
+            *row = Cow::Borrowed(src);
+        } else {
+            row.to_mut()[..src.len()].copy_from_slice(src);
+        }
+    }
 }
 
 /// The groups of the first `len` values of `line`.
@@ -176,9 +188,12 @@ fn fill<S: Simd>(line: &mut [u16], values: impl Fn(usize) -> u16x16<S>) {
 /// Adds `values` of each group of 16 to `line`.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn accumulate<S: Simd>(simd: S, line: &mut [u16], values: impl Fn(usize) -> u16x16<S>) {
-    for (group, out) in line.as_chunks_mut().0.iter_mut().enumerate() {
-        (u16x16::load_array_ref(simd, out) + values(group)).store_array(out);
+fn accumulate<S: Simd>(simd: S, line: &mut [u32], values: impl Fn(usize) -> u16x16<S>) {
+    for (group, out) in line.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let (lo, hi) = values(group).widen();
+        for (sum, add) in out.as_chunks_mut().0.iter_mut().zip([lo, hi]) {
+            (u32x8::load_array_ref(simd, sum) + add).store_array(sum);
+        }
     }
 }
 
@@ -222,30 +237,12 @@ fn high_pass_pairs<S: Simd>(
     }
 }
 
-/// The sum of the values of `line` in the `lanes` of each pair.
-#[expect(clippy::inline_always, reason = "retain SIMD target features")]
-#[inline(always)]
-fn line_sum<S: Simd>(simd: S, line: &[u16], lanes: u32) -> u64 {
-    let lanes = u32x8::splat(simd, lanes).bitcast::<u16x16<S>>();
-    let mut sum = u32x8::splat(simd, 0);
-    let (groups, rest) = line.as_chunks();
-    for group in groups {
-        sum += (u16x16::load_array_ref(simd, group) & lanes).pairwise_widening_add();
-    }
-    if !rest.is_empty() {
-        let mut last = [0; 16];
-        super::copy_short(&mut last[..rest.len()], rest);
-        sum += (u16x16::load_array(simd, last) & lanes).pairwise_widening_add();
-    }
-    sum.reduce_sum().into()
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// [`activity_sums`] from the weights of the two filters.
-    fn scalar<T: ReconSample>(
+    pub(in crate::kernels) fn scalar<T: ReconSample>(
         size: (usize, usize),
         frames: [Option<&[T]>; 3],
         filter: ActivityFilter,
@@ -315,6 +312,8 @@ mod tests {
             (64, 9),
             (83, 26),
             (90, 31),
+            (96, 129),
+            (527, 7),
         ];
         for (seed, &(width, height)) in sizes.iter().enumerate() {
             let frame = |age: u32| -> Vec<T> {
@@ -329,19 +328,26 @@ mod tests {
                     .collect()
             };
             let frames = [0, 1, 2].map(frame);
+            let stride = width + seed % 5;
+            let padded = frames.each_ref().map(|frame| {
+                let mut data = vec![T::default(); stride * height];
+                for (line, src) in data.chunks_exact_mut(stride).zip(frame.chunks_exact(width)) {
+                    line[..width].copy_from_slice(src);
+                }
+                data
+            });
             for known in 1..=3 {
                 let frames: [Option<&[T]>; 3] =
                     core::array::from_fn(|age| (age < known).then_some(&frames[age][..]));
-                let [current, past @ ..] = frames.map(|samples| {
-                    samples.map(|s| PlaneSlice::from_contiguous(s, width, height).unwrap())
+                let [current, past @ ..] = [0, 1, 2].map(|age| {
+                    frames[age].map(|_| {
+                        PlaneSlice::from_strided(&padded[age], stride, width, height).unwrap()
+                    })
                 });
                 for (coarse, second_order) in
                     [(false, false), (false, true), (true, false), (true, true)]
                 {
-                    if coarse && width < 19 {
-                        continue;
-                    }
-                    for block in [4, 12, 44, 64] {
+                    for block in [4, 12, 44, 64, 512, 516] {
                         let filter = ActivityFilter {
                             block,
                             coarse,
