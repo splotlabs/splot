@@ -465,10 +465,10 @@ struct WholeState {
     mi_sizes: super::TileMiSizeState,
     block_decoded: TileBlockDecodedState,
     intra_facts: super::TileIntraFactsState,
-    ref_mv_bank: Option<splot_decode::codec_shared::prediction::inter::RefMvBank>,
+    ref_mv_bank: Option<splot_decode::codec_shared::prediction::inter::find_mv_stack::RefMvBank>,
     tip_records: Vec<splot_decode::codec_shared::prediction::inter::TemporalMotionBlock>,
     warp: Option<(
-        splot_decode::codec_shared::prediction::inter::WarpParamBank,
+        splot_decode::codec_shared::prediction::inter::find_mv_stack::WarpParamBank,
         Vec<Option<[i32; 6]>>,
     )>,
     intrabc: Option<Vec<Option<splot_decode::codec_shared::prediction::inter::MotionVector>>>,
