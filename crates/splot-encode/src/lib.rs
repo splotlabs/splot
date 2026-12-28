@@ -73,6 +73,7 @@ pub mod encoder;
 pub mod encoder_syntax;
 pub mod error;
 pub mod extraction;
+mod fast_hash;
 mod fast_md;
 #[cfg(test)]
 mod fast_md_tests;

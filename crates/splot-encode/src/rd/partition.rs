@@ -3,12 +3,11 @@
 
 //! Recursive rate-distortion partition search, independent of leaf coding.
 
-use std::collections::HashMap;
-
 use std::sync::Arc;
 
 use super::{Bits, Lambda, RdCost};
 use crate::encoder_syntax::Samples;
+use crate::fast_hash::FastMap;
 use crate::fast_md::FastSplitMask;
 use crate::hme::FrameMotion;
 use crate::intrabc::BvSearch;
@@ -275,7 +274,7 @@ pub(crate) fn search_visits<S: PartitionSearch>(
     lambda: Lambda,
     budgets: &[Option<u128>],
 ) -> Result<Vec<Option<RdCost>>, S::Error> {
-    let mut memo = Memo::new();
+    let mut memo = Memo::default();
     let mut out = Vec::with_capacity(budgets.len());
     for &budget in budgets {
         let found = search(
@@ -478,14 +477,14 @@ enum Seen {
 
 /// What each searched node found, by node key and extended-shape mode. A chroma
 /// tree has its own: its luma tree limits it, so no other visit reuses it.
-type Memo<N> = HashMap<(u64, bool), Vec<(N, Seen)>>;
+type Memo<N> = FastMap<(u64, bool), Vec<(N, Seen)>>;
 
 /// Reusable memo table for [`search_guided_with_memo`].
 pub(crate) struct PartitionMemo<N>(Memo<N>);
 
 impl<N> Default for PartitionMemo<N> {
     fn default() -> Self {
-        Self(HashMap::new())
+        Self(FastMap::default())
     }
 }
 
@@ -602,7 +601,7 @@ fn search<S: PartitionSearch>(
             chroma_root,
             preset,
             lambda,
-            (&mut Memo::new(), levels),
+            (&mut Memo::default(), levels),
             (extended, rest, true),
             None,
         );

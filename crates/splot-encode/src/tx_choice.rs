@@ -8,12 +8,12 @@
 use crate::encoder_syntax::{
     IntraTileSyntax, Ist, TransformBlock, TxType, recon_params_for_segment, tx_log2,
 };
+use crate::fast_hash::{FastHasher, FastMap};
 use crate::headers::KeyFrameTxParams;
 use crate::intra_frame::SourceResidualCoder;
 use splot_core::headers::frame::TxMode;
 use splot_recon::{BitDepth, PlaneId, transform_block_residual_with};
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::preset::{PresetContext, PresetParams};
@@ -152,7 +152,7 @@ type LumaType = (TxType, Ist);
 /// [`SourceResidualCoder::type_key`].
 #[derive(Default)]
 pub(crate) struct TypeMemo {
-    types: Arc<HashMap<u64, LumaType>>,
+    types: Arc<FastMap<u64, LumaType>>,
     /// What a trial on another thread did, in a memo of [`Self::for_trials`].
     trial: Option<TrialTypes>,
 }
@@ -194,7 +194,7 @@ impl TypeMemo {
     }
 
     /// The types, which no trial reads any more.
-    fn own(&mut self) -> Result<&mut HashMap<u64, LumaType>> {
+    fn own(&mut self) -> Result<&mut FastMap<u64, LumaType>> {
         Arc::get_mut(&mut self.types).ok_or(TileWriterError::Shape("type memo in use by a trial"))
     }
 
@@ -233,7 +233,7 @@ impl SourceResidualCoder<'_> {
         if self.types.is_none() {
             return Ok(None);
         }
-        let mut key = DefaultHasher::new();
+        let mut key = FastHasher::default();
         (tx.x, tx.y, tx.tx_size).hash(&mut key);
         (self.qindex, self.lambda.sse_per_bit_q16()).hash(&mut key);
         (syntax.leaf_is_inter(), self.trial).hash(&mut key);
