@@ -1,0 +1,73 @@
+study,source,content,preset,threads,keyint,targets,anchor,test,exact,near,different,invalid_pairs,interpolated,cross_exact,cross_near,exact_complete,near_complete,estimated_complete,exact_signals,near_signals,estimated_signals,recodes_known,exact_windows,exact_finite_windows,exact_loss_windows,near_windows,near_finite_windows,near_loss_windows,estimated_windows,estimated_finite_windows,estimated_loss_windows,common_lo_bits,common_hi_bits,knots,quality_coverage,full_exact_coverage,invalid
+stock-camera,Bayshore,auto,5,1,120,250 500 1000 2000,4,4,0,4,0,0,6,0,0,0,4,6,0,4,6,0,0,0,0,404,404,151,606,606,228,1095856,8716136,6,0.9217801062544799,False,
+stock-camera,Bayshore,auto,8,1,120,250 500 1000 2000,4,4,0,4,0,0,6,0,0,0,4,6,0,4,6,0,0,0,0,404,404,159,606,606,239,1083184,8669560,6,0.9293339111133471,False,
+stock-camera,Bayshore,auto,8,1,240,250 500 1000 2000,4,4,0,4,0,0,6,0,0,0,4,6,0,4,6,0,0,0,0,404,404,156,606,606,235,1081616,8668120,6,0.9340444612680217,False,
+stock-camera,Bayshore,auto,10,1,120,250 500 1000 2000,4,4,0,4,0,0,6,0,0,0,4,6,0,4,6,0,0,0,0,404,404,140,606,606,212,1083336,8673024,6,0.9538368803005064,False,
+stock-camera,BlueSky,auto,5,1,120,250 500 1000 2000,4,4,0,1,3,0,6,0,0,0,1,6,0,1,6,0,0,0,0,106,106,75,636,636,452,1292200,10403080,6,0.9397526504569228,False,
+stock-camera,BlueSky,auto,8,1,120,250 500 1000 2000,4,4,0,4,0,0,6,0,0,0,4,6,0,4,6,0,0,0,0,424,424,287,636,636,430,1298632,10344128,6,0.9648059661232362,False,
+stock-camera,BlueSky,auto,10,1,120,250 500 1000 2000,4,4,0,4,0,0,6,0,0,0,4,6,0,4,6,0,0,0,0,424,424,237,636,636,353,1299240,10382880,6,0.9780167392565815,False,
+stock-camera,FourPeople,auto,5,1,120,250 500 1000 2000,4,4,0,2,2,0,6,0,0,0,2,6,0,1,2,0,0,0,0,142,142,99,426,426,318,546128,4347776,6,0.9466424286075509,False,
+stock-camera,FourPeople,auto,8,1,120,250 500 1000 2000,4,4,0,4,0,0,6,0,0,0,4,6,0,4,6,0,0,0,0,284,284,112,426,426,147,541080,4327008,6,0.8904734486479898,False,
+stock-camera,FourPeople,auto,8,1,240,250 500 1000 2000,4,4,0,4,0,0,6,0,0,0,4,6,0,4,6,0,0,0,0,284,284,25,426,426,25,540192,4326304,6,0.8666960716967478,False,
+stock-camera,FourPeople,auto,10,1,120,250 500 1000 2000,4,4,0,4,0,0,6,0,0,0,4,6,0,4,6,0,0,0,0,284,284,0,426,426,0,541576,4329552,6,0.8321207388145138,False,
+stock-stress,hold,auto,5,1,120,48 96 192 384,4,4,1,0,3,0,5,0,0,0,0,4,1,0,1,0,67,24,0,0,0,0,335,292,142,222744,741264,6,0.9118219724424043,False,
+stock-stress,hold,auto,8,1,120,48 96 192 384,4,4,1,0,3,0,5,0,0,0,0,4,1,0,1,0,67,47,0,0,0,0,335,315,110,323216,972864,6,0.9632476574865572,False,
+stock-stress,hold,auto,10,1,120,48 96 192 384,4,4,0,1,3,0,6,0,0,0,1,6,0,0,2,0,0,0,0,67,67,0,402,402,142,241288,1106424,6,0.8308598543948305,False,
+stock-stress,moving,auto,5,1,120,48 96 192 384,4,4,0,0,4,0,6,0,0,0,0,0,0,0,6,0,0,0,0,0,0,0,402,264,134,235224,1194704,6,0.8798926625281709,False,
+stock-stress,moving,auto,8,1,120,48 96 192 384,4,4,0,2,2,0,6,0,0,0,2,6,0,1,3,0,0,0,0,134,134,88,402,402,226,396608,1246648,6,0.966471142326538,False,
+stock-stress,moving,auto,10,1,120,48 96 192 384,4,4,0,0,4,0,6,0,0,0,0,6,0,0,2,0,0,0,0,0,0,0,402,402,65,202912,1235376,6,0.772893237718063,False,
+stock-stress,moving,natural,5,1,120,48 96 192 384,4,4,0,3,1,0,6,0,0,0,3,6,0,1,3,0,0,0,0,201,201,81,402,402,196,154016,1230512,6,0.9772341793528341,False,
+stock-stress,moving,natural,8,1,120,48 96 192 384,4,4,1,3,0,0,4,0,0,1,3,4,1,1,1,0,67,67,45,201,201,93,268,268,118,153288,1238864,5,0.9934114973697726,False,
+stock-stress,moving,natural,10,1,120,48 96 192 384,4,4,0,4,0,0,6,0,0,0,4,6,0,3,4,0,0,0,0,268,268,122,402,402,200,153472,1236592,6,0.9900255491384411,False,
+stock-stress,moving,screen,8,1,120,48 96 192 384,4,4,0,2,2,0,6,0,0,0,2,6,0,0,2,0,0,0,0,134,134,74,402,402,208,396608,1246704,6,0.9607278815148931,False,
+stock-stress,zoom10,natural,5,1,120,48 96 192 384,4,4,0,4,0,0,6,0,0,0,4,6,0,2,3,0,0,0,0,268,268,62,402,402,88,151568,1226872,6,0.991116440139357,False,
+stock-stress,zoom10,natural,8,1,120,48 96 192 384,4,4,0,4,0,0,6,0,0,0,4,6,0,1,1,0,0,0,0,268,268,89,402,402,142,152680,1227440,6,0.9563042059669812,False,
+stock-stress,zoom10,natural,10,1,120,48 96 192 384,4,4,0,4,0,0,6,0,0,0,4,6,0,2,2,0,0,0,0,268,268,109,402,402,166,153032,1227616,6,0.9165407685535758,False,
+aa-observed,Bayshore,auto,5,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,1,101,101,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+aa-observed,Bayshore,auto,8,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,1,101,101,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+aa-observed,Bayshore,auto,10,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,1,101,101,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+aa-observed,BlueSky,auto,5,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,1,106,106,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+aa-observed,BlueSky,auto,8,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,1,106,106,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+aa-observed,BlueSky,auto,10,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,1,106,106,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+aa-observed,FourPeople,auto,5,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,1,71,71,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+aa-observed,FourPeople,auto,8,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,1,71,71,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+aa-observed,FourPeople,auto,10,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,1,71,71,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+aa-observed,moving,auto,8,1,120,96,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,1,67,67,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+aa-observed,moving,auto,8,4,120,96,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,1,67,67,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+reordered-camera,Bayshore,auto,5,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,0,101,101,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+reordered-camera,Bayshore,auto,8,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,0,101,101,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+reordered-camera,Bayshore,auto,10,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,0,101,101,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+reordered-camera,BlueSky,auto,5,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,0,106,106,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+reordered-camera,BlueSky,auto,8,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,0,106,106,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+reordered-camera,BlueSky,auto,10,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,0,106,106,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+reordered-camera,FourPeople,auto,5,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,0,71,71,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+reordered-camera,FourPeople,auto,8,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,0,71,71,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+reordered-camera,FourPeople,auto,10,1,120,500,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,0,71,71,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+reordered-moving,moving,auto,8vs8,1,120,96,1,1,1,0,0,0,0,0,0,1,0,0,0,0,0,0,67,67,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+old-aq,BlueSky,auto,8vs8,1,120,250 500 1000 2000,4,4,0,4,0,0,6,0,0,0,4,6,0,4,6,0,0,0,0,424,424,97,636,636,140,1295464,10344128,6,0.9345708021296025,False,
+aligned,Bayshore,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,101,101,0,0,0,0,,,,,False,fewer than four paired targets
+aligned,FourPeople,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,71,71,0,0,0,0,,,,,False,fewer than four paired targets
+w0,Bayshore,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,1,0,1,0,0,0,101,101,52,0,0,0,,,,,False,fewer than four paired targets
+w0,FourPeople,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,1,0,1,0,0,0,71,71,4,0,0,0,,,,,False,fewer than four paired targets
+w1,Bayshore,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,1,0,1,0,0,0,101,101,48,0,0,0,,,,,False,fewer than four paired targets
+w1,FourPeople,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,1,0,1,0,0,0,71,71,4,0,0,0,,,,,False,fewer than four paired targets
+w2,Bayshore,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,1,0,1,0,0,0,101,101,43,0,0,0,,,,,False,fewer than four paired targets
+w2,FourPeople,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,1,0,1,0,0,0,71,71,1,0,0,0,,,,,False,fewer than four paired targets
+w3,Bayshore,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,1,0,1,0,0,0,101,101,31,0,0,0,,,,,False,fewer than four paired targets
+w3,FourPeople,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,71,71,0,0,0,0,,,,,False,fewer than four paired targets
+w4,Bayshore,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,1,0,1,0,0,0,101,101,12,0,0,0,,,,,False,fewer than four paired targets
+w4,FourPeople,auto,8vs8,1,120,500,1,1,0,1,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,71,71,0,0,0,0,,,,,False,fewer than four paired targets
+start-guard-p8,hold,auto,8vs8,1,120,48 96 192 384,4,4,0,0,4,0,5,0,0,0,0,4,0,0,4,0,0,0,0,0,0,0,335,315,257,323216,850488,5,0.5732428851132604,False,
+start-guard-p8,moving,auto,8vs8,1,120,48 96 192 384,4,4,0,0,4,0,5,0,0,0,0,5,0,0,2,0,0,0,0,0,0,0,335,335,77,396608,1194512,5,0.8706929055973949,False,
+start-guard-p10,hold,auto,10vs10,1,120,48 96 192 384,4,4,0,1,3,0,6,0,0,0,1,6,0,1,4,0,0,0,0,67,67,45,402,402,266,241288,1107248,6,0.6158946171635805,False,
+start-guard-p10,moving,auto,10vs10,1,120,48 96 192 384,4,4,0,0,4,0,6,0,0,0,0,6,0,0,1,0,0,0,0,0,0,0,402,402,8,202912,1231096,6,0.9069844306582826,False,
+start-step-p8,hold,auto,8vs8,1,120,48 96 192 384,4,4,1,0,3,0,0,0,0,0,0,0,1,0,0,0,67,47,0,0,0,0,0,0,0,,,,,False,duplicate or nonmonotone payload
+start-step-p8,moving,auto,8vs8,1,120,48 96 192 384,4,4,0,0,4,0,5,0,0,0,0,5,0,0,2,0,0,0,0,0,0,0,335,335,68,396608,1120632,5,0.841331016208163,False,
+guard-vs-step,hold,auto,8vs8,1,120,48 96 192 384,4,4,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,,,,False,duplicate or nonmonotone payload
+guard-vs-step,moving,auto,8vs8,1,120,48 96 192 384,4,4,0,1,3,0,6,0,0,0,1,6,0,0,1,1,0,0,0,67,67,0,402,402,14,152600,1120632,6,0.9673030920980045,False,
+guard-screen,moving,screen,8vs8,1,120,48 96 192 384,4,4,0,0,4,0,5,0,0,0,0,5,0,0,2,0,0,0,0,0,0,0,335,335,82,396608,1203392,5,0.8583791297006241,False,
+guard-natural,moving,natural,8vs8,1,120,48 96 192 384,4,4,0,4,0,0,6,0,0,0,4,6,0,2,3,0,0,0,0,268,268,42,402,402,70,153664,1233512,6,0.9820114714942166,False,
+smoke-1p,moving,auto,8vs5,1,120,96,1,1,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+smoke-1p,zoom10,auto,8vs5,1,120,96,1,1,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+smoke-2p,moving,auto,8vs5,1,120,96,1,1,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
+smoke-2p,zoom10,auto,8vs5,1,120,96,1,1,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,,,,False,fewer than four paired targets
