@@ -15,4 +15,4 @@ x86_64-linux-portable = 17400000
 
 [capi_budget]
 x86_64-linux = 8060000
-x86_64-linux-portable = 9450000
+x86_64-linux-portable = 9550000
