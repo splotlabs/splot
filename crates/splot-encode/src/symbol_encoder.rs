@@ -984,6 +984,11 @@ pub trait SymbolSink {
     /// # Errors
     /// Returns [`WriteError`] when the sink cannot take the prefix.
     fn unary(&mut self, value: u32, max_bits: u32) -> WriteResult<()>;
+    /// The rate so far of a sink that prices, in its fractions of a bit; zero
+    /// for one that codes.
+    fn rate(&self) -> u64 {
+        0
+    }
 }
 
 impl SymbolSink for SymbolEncoder {

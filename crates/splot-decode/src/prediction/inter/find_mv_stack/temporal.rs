@@ -4,7 +4,7 @@
 use fearless_simd::{Simd, f32x4, i32x4, prelude::*, u8x16, u32x4};
 use splot_core::headers::frame::{RESTRICTED_ORDER_HINT, ReferenceOrder, ReferenceOrderEntry};
 use splot_core::simd::SimdBackend;
-use splot_recon::math::{round2_signed, round2_signed_i32};
+use splot_recon::math::round2_signed;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use scan::{
     ChunkLanes, ProjectionTarget, TARGETS, project_component, project_temporal_motion_field,
 };
 use selection::projection_queue;
-use tip_field::prepare_tip_field;
+use tip_field::{fill_temporal_sampling_gaps, prepare_tip_field};
 #[cfg(test)]
 use trajectory::TrajectoryMotionField;
 use trajectory::{OwnedTrajectoryBand, SPARE_REFERENCE, TrajectoryBand, TrajectoryState};
@@ -474,6 +474,7 @@ impl<'a> TemporalRecordRow<'a> {
 }
 
 fms_fns! {
+    #[cfg(test)]
     fn pack_projected(mv: MotionVector, ref_offset: i32) -> ProjectedTemporalMotionCell => {
         debug_assert!(i16::try_from(mv.row).is_ok() && i16::try_from(mv.col).is_ok() && i16::try_from(ref_offset).is_ok());
         [(mv.row & 0xffff) | (mv.col << 16), (ref_offset & 0xffff) | PROJECTED_VALID]
@@ -647,7 +648,9 @@ impl TemporalMvContext {
             self.tip = Some(tip_projection(refs));
             Ok(())
         };
-        pub(crate) fn fill_sampling_gaps(&mut self, step: usize, unit: usize) => { fill_temporal_sampling_gaps(&mut self.field, step, unit); };
+        pub(crate) fn fill_sampling_gaps(&mut self, backend: SimdBackend, step: usize, unit: usize) => {
+            fill_temporal_sampling_gaps(backend, &mut self.field, step, unit);
+        };
         pub(crate) fn order_hint_mv_context(&self) -> OrderHintMvContext<'_> => OrderHintMvContext::new(self.current_order_hint, &self.ref_order_hints, self.restricted_refs);
         pub(crate) fn tip_references(&self) -> Option<TipReferencePair> => self.tip.map(|(r, _)| r);
         pub(crate) fn tip_candidate(&self, y8: usize, x8: usize, base_mv: MotionVector) -> Option<[MotionVector; 2]> => self.tip_candidate_row(y8, base_mv)?(x8);
@@ -916,40 +919,6 @@ fms_fns! {
             if let Some(e) = h.and_then(|h| ReferenceOrderEntry::new(i, h)) { out[len] = e; len += 1; }
         }
         ReferenceOrder::new(&mut out[..len], current)
-    };
-
-    fn fill_temporal_sampling_gaps(field: &mut ProjectedTemporalMotionField, step: usize, unit_size8: usize) => {
-        if step != 2 { return; }
-        debug_assert!(unit_size8.max(1).is_power_of_two());
-        let (unit_shift, width8, height8) = (unit_size8.max(1).trailing_zeros(), field.width8, field.height8);
-        let next_in_unit = |a: usize| (a + 2) >> unit_shift == a >> unit_shift;
-        let Some(mut rest) = field.cells.get_mut(..width8 * height8) else { return; };
-        for y8 in (0..height8).step_by(2) {
-            let split = (2 * width8).min(rest.len());
-            let (pair, below) = core::mem::take(&mut rest).split_at_mut(split);
-            let (row, next_row) = pair.split_at_mut(width8.min(pair.len()));
-            let down = if next_in_unit(y8) { below.get(..width8).unwrap_or_default() } else { &[] };
-            for x8 in (0..width8).step_by(2) {
-                let Some((mv, offset)) = unpack_projected(row[x8]) else { continue; };
-                let right = next_in_unit(x8);
-                let proj = |src: Option<&ProjectedTemporalMotionCell>| {
-                    let Some((s, held)) = src.copied().and_then(unpack_projected) else { return (0, 0, 0); };
-                    let f = clamped_tmvp_factor(offset, held);
-                    let sc = |v: i32| project_component(v, f).clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
-                    (sc(s.row), sc(s.col), 1)
-                };
-                let ((rr, rc, rn), (dr, dc, dn), (cr, cc, cn)) = (proj(row.get(x8 + 2).filter(|_| right)), proj(down.get(x8)), proj(down.get(x8 + 2).filter(|_| right)));
-                let filled = |r, c, n| {
-                    let w = [256, 128, 85, 64][n];
-                    let avg = |b: i32, d| round2_signed_i32((b + d) * w, 8);
-                    pack_projected(MotionVector { row: avg(mv.row, r), col: avg(mv.col, c) }, offset)
-                };
-                if let Some(c) = row.get_mut(x8 + 1) { *c = filled(rr, rc, rn); }
-                if let Some(c) = next_row.get_mut(x8) { *c = filled(dr, dc, dn); }
-                if let Some(c) = next_row.get_mut(x8 + 1) { *c = filled(rr + dr + cr, rc + dc + cc, rn + dn + cn); }
-            }
-            rest = below;
-        }
     };
 
     fn projection_band_rows(height8: usize, config: TemporalProjectionConfig) -> usize => {

@@ -166,7 +166,7 @@ fn the_opening_key_borrows_only_when_the_reference_can_live_on() {
         let mut frames = vec![FramePlanInfo {
             bit_depth,
             group_end,
-            complexity: 400_000,
+            complexity: 150_000,
             ..plan(0, FrameType::Key, -20)
         }];
         frames.extend((1..len).map(|i| FramePlanInfo {
@@ -224,21 +224,54 @@ fn cbr_spreads_opening_debt_only_while_the_stream_continues() {
 
 #[test]
 fn a_base_only_plan_leaves_more_for_inter_frames() {
-    let mut frames: Vec<_> = (0..8)
-        .map(|i| FramePlanInfo {
-            bit_depth: BitDepth::Ten,
-            ..plan(i, FrameType::Inter, 0)
-        })
-        .collect();
-    frames[0].frame_type = FrameType::Key;
-    let mut vbr = Vbr::new(60, (30, 1)).unwrap();
-    let allowance = vbr.opening_credit(&frames, 8, 8);
-    frames[1].layer = 1;
-    let layered = vbr.opening_credit(&frames, 8, 8);
-    assert_eq!(allowance.0, layered.0);
-    assert!(allowance.1 < layered.1);
-    frames[7].frame_type = FrameType::Key;
-    assert_eq!(vbr.opening_credit(&frames, 8, 8), (0, 0));
+    let qp = |end, complexity, second, layer| {
+        let mut frames: Vec<_> = (0..8)
+            .map(|i| FramePlanInfo {
+                bit_depth: BitDepth::Ten,
+                group_end: end,
+                ..plan(i, FrameType::Inter, 0)
+            })
+            .collect();
+        frames[0].frame_type = FrameType::Key;
+        frames[0].complexity = complexity;
+        frames[0].qindex_offset = -20;
+        frames[1].layer = layer;
+        frames[7].frame_type = second;
+        let mut vbr = Vbr::new(60, (30, 1)).unwrap();
+        vbr.plan_window(&frames);
+        vbr.frame_qp(&frames[0])
+    };
+    let inter = FrameType::Inter;
+    assert!(qp(64, 150_000, inter, 0) > qp(64, 150_000, inter, 1));
+    for cost in [10_000, 400_000, u64::MAX] {
+        assert_eq!(qp(64, cost, inter, 0), qp(8, cost, inter, 0));
+    }
+    let key = FrameType::Key;
+    assert_eq!(qp(64, 150_000, key, 1), qp(8, 150_000, key, 1));
+}
+
+#[test]
+fn a_closing_plan_adjusts_to_the_actual_size_of_the_anchor() {
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let next = |group_end, bits| {
+            let mut cbr = Cbr::new(60, (1000, 500), (30, 1)).unwrap();
+            let frames: Vec<_> = (17..=32)
+                .map(|i| FramePlanInfo {
+                    bit_depth,
+                    group_end,
+                    layer: u8::from(i != 17),
+                    ..plan(i, FrameType::Inter, 0)
+                })
+                .collect();
+            cbr.plan_window(&frames);
+            let qp = cbr.frame_qp(&frames[0]);
+            cbr.update(&stats(17, qp, bits));
+            cbr.frame_qp(&frames[1])
+        };
+        let open = next(u64::MAX, 1_000);
+        assert_eq!(open, next(u64::MAX, 20_000));
+        assert!(next(33, 1_000) < next(33, 20_000));
+    }
 }
 
 #[test]

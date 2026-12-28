@@ -359,9 +359,9 @@ inter_fns! {
     ) -> Result<()> => {
         let step = tmvp_projection_step(core);
         let unit8 = tmvp_unit_size8(step, sb_h4);
-        let Some(inter) = core.inter.as_ref() else { temporal.fill_sampling_gaps(step, unit8); return Ok(()); };
+        let Some(inter) = core.inter.as_ref() else { temporal.fill_sampling_gaps(backend, step, unit8); return Ok(()); };
         if inter.tip_frame_mode.ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)? == TipFrameMode::Disabled {
-            temporal.fill_sampling_gaps(step, unit8);
+            temporal.fill_sampling_gaps(backend, step, unit8);
             return Ok(());
         }
         let refs = references.ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?;

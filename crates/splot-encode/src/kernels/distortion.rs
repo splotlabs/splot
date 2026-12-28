@@ -542,7 +542,7 @@ pub(crate) fn moments8x8_pair<S: Simd, T: ReconSample>(
     for y in 0..8 {
         let v = T::lanes(simd, &block[y * stride..].as_chunks().0[0]).cast_signed();
         sum += v.pairwise_widening_add();
-        squares += products(v, v);
+        squares += v.pairwise_dot_product(v);
     }
     let (sl, sr) = sum.split();
     let (ql, qr) = squares.split();
@@ -1146,6 +1146,11 @@ pub(crate) fn sad_row_with<T: ReconSample>(
     if out.is_empty() {
         return;
     }
+    if let (Some(src), Some(pred)) = (T::u8_slice(src), T::u8_slice(pred))
+        && super::motion::sad_offsets(backend, (src, src_stride), (pred, pred_stride), dims, out)
+    {
+        return;
+    }
     if dims == BlockDims::SQUARE_8 {
         return super::motion::sad8x8_row(backend, (src, src_stride), (pred, pred_stride), out);
     }
@@ -1218,8 +1223,14 @@ pub(super) fn register_sad_row<T: ReconSample>(
     let scalar = |dst: &mut Vec<u32>| {
         ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
     };
-    let implementation = if dims == BlockDims::SQUARE_8 {
-        Implementation::offset_row(T::u8_slice(src).is_some(), count)
+    let offsets = T::u8_slice(src)
+        .zip(T::u8_slice(pred))
+        .is_some_and(|(src, pred)| {
+            let (backend, mut out) = (crate::simd_backend(), vec![0; count]);
+            super::motion::sad_offsets(backend, (src, stride), (pred, pred_stride), dims, &mut out)
+        });
+    let implementation = if offsets || dims == BlockDims::SQUARE_8 {
+        Implementation::offset_row(offsets, dims == BlockDims::SQUARE_8 && count >= 18)
     } else {
         let id = if admitted && prefer_candidate_lanes::<T>(dims, count) {
             LANES.1

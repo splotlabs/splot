@@ -550,11 +550,18 @@ impl Vbr {
         drift - debt + debt * 2 / (2 + extra)
     }
 
-    /// Extra bits available to a short opening plan and the largest predicted
-    /// key that can borrow them. Reserve half the projection for a hierarchy
-    /// and three quarters where every inter picture is a base picture. A key
-    /// that already fits the original plan can still use that plan in full.
-    fn opening_credit(&mut self, window: &[FramePlanInfo], frames: i64, end: u64) -> (u64, u64) {
+    /// A short plan may borrow for the first 10-bit reference. Estimate its
+    /// share at the unmodified fit, before extending the planning horizon.
+    /// In short plans the allowance grows between 1.5 and 2 frame periods
+    /// and tapers over one period above half a hierarchical plan's budget.
+    fn opening_credit(
+        &self,
+        window: &[FramePlanInfo],
+        end: u64,
+        base: u16,
+        budget: u64,
+    ) -> (u64, u64) {
+        let frames = i64::try_from(window.len()).unwrap_or(i64::MAX);
         let span = if self.horizon == 1 && frames >= OPENING_FRAMES {
             VBR_DEBT_FRAMES
         } else {
@@ -574,13 +581,56 @@ impl Vbr {
         {
             return (0, 0);
         }
-        if frames < OPENING_FRAMES {
+        let layered = rest.iter().any(|f| f.layer > 0);
+        let q = with_offset(base, key.qindex_offset, key.bit_depth);
+        let cost = self.predict(key, q);
+        let frame = self.frame_bits;
+        let half = budget / 2;
+        let projected = if frames >= OPENING_FRAMES {
+            if cost > half || rest.iter().any(is_flat) {
+                return (0, 0);
+            }
+            frame
+        } else {
+            if !layered && cost > half {
+                return (0, 0);
+            }
+            let low = cost.saturating_mul(2).saturating_sub(3 * frame);
+            frame.min(low).min((half + frame).saturating_sub(cost))
+        };
+        let extra = (span - frames) as u64 * projected;
+        let total = frames as u64 * frame + extra;
+        (extra, total / if layered { 2 } else { 4 })
+    }
+
+    /// Keep a key above the borrowing ceiling eligible for the original
+    /// window budget. All other frames pay their full predicted cost.
+    fn fit_window(&mut self, window: &[FramePlanInfo], end: u64, budget: u64, max: u16) -> u16 {
+        let fit = |(loan, limit)| {
+            first_fitting_qindex(1, max, |base| {
+                let debit = |left: u64, info: &FramePlanInfo| {
+                    let q = with_offset(base, info.qindex_offset, info.bit_depth);
+                    let bits = self.predict(info, q);
+                    let left = if info.frame_index == 0 && bits <= limit {
+                        left.saturating_add(loan)
+                    } else {
+                        left
+                    };
+                    left.checked_sub(bits)
+                };
+                window.iter().try_fold(budget, debit).is_some()
+            })
+        };
+        let base = fit((0, 0));
+        let credit = self.opening_credit(window, end, base, budget);
+        if credit.0 == 0 {
+            return base;
+        }
+        let funded = fit(credit);
+        if funded < base && window.len() < OPENING_FRAMES as usize {
             self.debt_end = end;
         }
-        let layered = rest.iter().any(|f| f.layer > 0);
-        let share = if layered { 2 } else { 4 };
-        let extra = (span - frames) as u64 * self.frame_bits;
-        (extra, (span / share) as u64 * self.frame_bits)
+        funded
     }
 
     fn plan_screen_window(
@@ -755,37 +805,20 @@ impl RateController for Vbr {
         let budget = target
             .saturating_sub(repaid as i64)
             .clamp(target / 4, target.saturating_mul(2));
-        let (loan, key_limit) = self.opening_credit(window, frames, end);
         let max = first.map_or(1, |info| max_qindex(info.bit_depth));
+        let desired = self.fit_window(window, end, budget as u64, max);
         let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);
         let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
         let min = if inter && !is_first && !buffer_high {
             let credit = -self.drift.min(0);
-            let limit = if self.horizon == 1 && frames > 1 {
-                self.drift_limits.0.min(target)
-            } else {
-                self.drift_limits.0
-            };
-            let extra = credit.min(limit) * i64::from(INTER_QINDEX_DROP) / limit.max(1);
+            let extra = credit * i64::from(INTER_QINDEX_DROP) / self.drift_limits.0.max(1);
             self.base
                 .saturating_sub(INTER_QINDEX_DROP + extra as u16)
                 .clamp(1, max)
         } else {
             1
         };
-        self.base = first_fitting_qindex(min, max, |base| {
-            let debit = |left: u64, info: &FramePlanInfo| {
-                let qindex = with_offset(base, info.qindex_offset, info.bit_depth);
-                let bits = self.predict(info, qindex);
-                let left = if info.frame_index == 0 && bits <= key_limit {
-                    left.saturating_add(loan)
-                } else {
-                    left
-                };
-                left.checked_sub(bits)
-            };
-            window.iter().try_fold(budget as u64, debit).is_some()
-        });
+        self.base = desired.max(min);
     }
 
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
@@ -843,6 +876,8 @@ pub struct Cbr {
     /// The predicted drift of the frames of this wave that have a qindex.
     pending: i64,
     reserve_key: bool,
+    /// Inter pictures after the anchor in a closing plan, in reverse coding order.
+    tail: Vec<FramePlanInfo>,
 }
 
 impl Cbr {
@@ -872,7 +907,27 @@ impl Cbr {
             buffer_bits,
             pending: 0,
             reserve_key: false,
+            tail: Vec::new(),
         })
+    }
+
+    /// Reprice the remaining pictures after each wave. Count pictures in
+    /// flight at their predicted size, then use actual bits as they arrive.
+    /// A frame period on each side damps tiny remainders. Apply ten of the
+    /// 24 qindex steps per doubling, capped at a third of an octave.
+    fn tail_adjustment(&self) -> i16 {
+        let frame = self.vbr.frame_bits;
+        let spent = self.vbr.drift.saturating_add(self.pending);
+        let budget = (self.tail.len() as i64)
+            .saturating_mul(frame as i64)
+            .saturating_sub(spent)
+            .max(0) as u64;
+        let estimate = self.tail.iter().fold(0u64, |sum, f| {
+            let q = with_offset(self.vbr.base, f.qindex_offset, f.bit_depth);
+            sum.saturating_add(self.vbr.predict(f, q))
+        });
+        let delta = log2_q8(estimate.saturating_add(frame)) - log2_q8(budget.saturating_add(frame));
+        (delta * 10 / 256).clamp(-8, 8) as i16
     }
 }
 
@@ -887,12 +942,36 @@ impl RateController for Cbr {
                     .is_some_and(|f| f.display_index > 1 && !is_flat(f))
         });
         self.vbr.plan_window(window);
+        self.tail.clear();
+        let closing = window.first().is_some_and(|first| {
+            !first.is_screen
+                && first.frame_index > 1
+                && window
+                    .iter()
+                    .any(|f| f.display_index.saturating_add(1) >= first.group_end)
+        });
+        if closing
+            && window.len() > 1
+            && window.iter().all(|f| f.frame_type == FrameType::Inter)
+            && window.iter().any(|f| f.layer > 0)
+        {
+            self.tail.extend(window.iter().skip(1).rev().copied());
+        }
     }
 
-    /// The VBR qindex, raised until the predicted frame fits the buffer and
-    /// the room left after one frame budget drains.
+    /// Adjust the closing plan before enforcing the decoder buffer limit.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
         let mut qindex = self.vbr.frame_qp(info);
+        if self
+            .tail
+            .last()
+            .is_some_and(|f| f.frame_index == info.frame_index)
+        {
+            qindex = qindex
+                .saturating_add_signed(self.tail_adjustment())
+                .clamp(1, max_qindex(info.bit_depth));
+            self.tail.pop();
+        }
         let level = (self.buffer_bits as i64 / 2)
             .saturating_add(self.vbr.drift)
             .saturating_add(self.pending)

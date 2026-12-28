@@ -18,6 +18,7 @@ use crate::encoder_syntax::{
     AMVD_STEPS, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock,
     PartitionNode, TileEnd, TileRecon, TransformBlock, TxPartition, WarpModel, only_type,
 };
+use crate::rd::{Bits, Lambda, RdCost};
 use crate::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig, SymbolSink};
 use crate::write::WriteError;
 use splot_core::headers::frame::FrameHeaderCore;
@@ -72,6 +73,8 @@ pub(crate) enum TileWriterError {
     TileComplete,
     #[error("the encoder was cancelled")]
     Cancelled,
+    #[error("the trial costs no less than its rival")]
+    Beaten,
     #[error("{written} of {total} superblocks written")]
     TileIncomplete { written: usize, total: usize },
     #[error(transparent)]
@@ -264,10 +267,8 @@ impl KeyFrameTileWriter {
             .ok_or(TileWriterError::TileComplete)?;
         self.syntax.begin_superblock(root);
         let mut walk = Walk {
-            syntax: &mut self.syntax,
-            sink: &mut self.symbols,
             filters: Some(&mut self.filters),
-            coded: false,
+            ..Walk::trial(&mut self.syntax, &mut self.symbols)
         };
         let out = fast(&mut walk, root);
         self.written += 1;
@@ -308,10 +309,8 @@ impl KeyFrameTileWriter {
                     .write_lr_units(&mut self.syntax, &mut self.symbols, root)?;
             }
             let mut walk = Walk {
-                syntax: &mut self.syntax,
-                sink: &mut self.symbols,
                 filters: Some(&mut self.filters),
-                coded: false,
+                ..Walk::trial(&mut self.syntax, &mut self.symbols)
             };
             walk.write_node(root, &decision.tree, coder)
         } else {
@@ -564,6 +563,9 @@ thread_local! {
     /// coefficient path.
     pub(crate) static LOSSLESS_FSC_CODED: core::cell::Cell<[usize; 3]> =
         const { core::cell::Cell::new([0; 3]) };
+    /// Whether a trial on this thread ends when a rival beats it, and how many did.
+    pub(crate) static BEATEN: core::cell::Cell<(bool, usize)> =
+        const { core::cell::Cell::new((true, 0)) };
     /// Lossless palette leaves of the final passes on this thread.
     pub(crate) static LOSSLESS_PALETTE_CODED: core::cell::Cell<usize> =
         const { core::cell::Cell::new(0) };
@@ -719,6 +721,35 @@ pub(crate) struct Walk<'a, S> {
     filters: Option<&'a mut filters::TileFilters>,
     /// Whether the walk has written a nonzero coefficient.
     pub(crate) coded: bool,
+    /// What a trial must cost less than.
+    pub(crate) rival: Option<Rival>,
+    /// The distortion of a trial with a rival.
+    pub(crate) distortion: Option<u64>,
+}
+
+/// The cost of the best trial of a leaf. A later one that reaches it ends with
+/// [`TileWriterError::Beaten`], unless its distortion is at most `kept`.
+#[derive(Clone, Copy)]
+pub(crate) struct Rival {
+    pub(crate) cost: u128,
+    pub(crate) lambda: Lambda,
+    pub(crate) psy_rd: u8,
+    pub(crate) kept: u64,
+}
+
+pub(crate) fn leaf_distortion(
+    syntax: &IntraTileSyntax,
+    blocks: &[TransformBlock],
+    psy_rd: u8,
+) -> Result<u64> {
+    let mut distortion = 0u64;
+    for tx in blocks {
+        distortion += syntax.samples.block_sse(tx)?;
+        if psy_rd > 0 && tx.plane == 0 {
+            distortion += syntax.samples.block_ac_loss(tx, psy_rd)?;
+        }
+    }
+    Ok(distortion)
 }
 
 impl<'a, S: SymbolSink> Walk<'a, S> {
@@ -729,7 +760,31 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             sink,
             filters: None,
             coded: false,
+            rival: None,
+            distortion: None,
         }
+    }
+
+    /// Ends the trial of a leaf whose reconstructed `blocks` and syntax so far
+    /// cost no less than its rival.
+    fn challenge(&mut self, blocks: &[TransformBlock]) -> Result<()> {
+        let Some(rival) = self.rival else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        if !BEATEN.get().0 {
+            return Ok(());
+        }
+        let distortion = leaf_distortion(self.syntax, blocks, rival.psy_rd)?;
+        self.distortion = Some(distortion);
+        let rate = Bits(self.sink.rate());
+        let rd = RdCost { distortion, rate };
+        if rd.distortion > rival.kept && rd.cost(rival.lambda) >= rival.cost {
+            #[cfg(test)]
+            BEATEN.set((true, BEATEN.get().1 + 1));
+            return Err(TileWriterError::Beaten);
+        }
+        Ok(())
     }
 
     /// Writes loop-restoration unit syntax for `root` when tile filters are attached.
@@ -1078,6 +1133,11 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                 coeffs::write_symbol(sink, cdf, value)
             })?;
+        if let Err(beaten) = self.challenge(&blocks) {
+            let residual = &mut self.syntax.residual;
+            (residual.eobs, residual.levels) = (block_eobs, levels);
+            return Err(beaten);
+        }
         let mut eob_u = 0;
         let mut coeff_grid = self.syntax.residual.coeff_grid.take();
         for ((tx, lvls), eob) in blocks.iter().zip(&levels).zip(&mut block_eobs) {
@@ -1170,6 +1230,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         }
         self.syntax.write_inter_modes_and_mvds(leaf, self.sink)?;
         self.syntax.write_interp_filter(leaf, self.sink)?;
+        self.challenge(blocks)?;
         if !skip {
             let sink = &mut *self.sink;
             self.syntax
