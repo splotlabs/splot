@@ -182,7 +182,7 @@ impl<T: CodecSample> TileSamples<T> {
 pub(crate) struct ReferenceLuma<'a, T: ReconSample> {
     samples: &'a TileSamples<T>,
     lists: Lists<'a>,
-    /// The first list that this read, which most callers read again.
+    /// The first list that this read, which the search of fractional vectors reads again.
     first: OnceCell<(usize, ReferencePlanes<'a, T>)>,
 }
 

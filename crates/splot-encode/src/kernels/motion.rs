@@ -318,15 +318,15 @@ pub(crate) fn nine_sads<S: Simd>(
     block_sads(simd, source, reference, [0, 1, 2, 3, 4, 5, 6, 7, 8])
 }
 
-/// The fewest offsets that [`sad_offsets`] takes for bytes `width` samples wide.
+/// The fewest offsets that [`byte_offsets`] takes for bytes `width` samples wide.
 #[inline]
-pub(super) fn least_offsets(width: usize) -> usize {
+fn least_offsets(width: usize) -> usize {
     if width == 4 { 13 } else { 9 }
 }
 
-/// The SADs of a byte block at `out.len()` consecutive horizontal offsets, at
-/// least [`least_offsets`]; `false`, with `out` as it was, for a block or a CPU
-/// without a kernel that compares offsets together.
+/// The SADs of a byte block at `out.len()` consecutive horizontal offsets;
+/// `false`, with `out` as it was, for a block, a count or a CPU without a
+/// kernel that compares offsets together.
 #[inline]
 pub(super) fn sad_offsets(
     backend: Option<SimdBackend>,
@@ -337,6 +337,9 @@ pub(super) fn sad_offsets(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
+        if out.len() < least_offsets(dims.width()) {
+            return false;
+        }
         if dims == BlockDims::SQUARE_8
             && out.len() >= 18
             && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
@@ -398,6 +401,7 @@ fearless_simd::kernel!(
         use fearless_simd::SimdInto as _;
         let ((src, ss), (refs, rs)) = (source, reference);
         let src = window(src, ss, H, W);
+        const { assert!(W * H <= 256 && W.div_ceil(8) * H <= 32) };
         let cols = W.div_ceil(8);
         let mut rows = [_mm256_setzero_si256(); 16];
         for (i, pair) in rows[..cols * H / 2].iter_mut().enumerate() {

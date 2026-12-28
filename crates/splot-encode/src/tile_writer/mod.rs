@@ -267,11 +267,8 @@ impl KeyFrameTileWriter {
             .ok_or(TileWriterError::TileComplete)?;
         self.syntax.begin_superblock(root);
         let mut walk = Walk {
-            syntax: &mut self.syntax,
-            sink: &mut self.symbols,
             filters: Some(&mut self.filters),
-            coded: false,
-            rival: None,
+            ..Walk::trial(&mut self.syntax, &mut self.symbols)
         };
         let out = fast(&mut walk, root);
         self.written += 1;
@@ -312,11 +309,8 @@ impl KeyFrameTileWriter {
                     .write_lr_units(&mut self.syntax, &mut self.symbols, root)?;
             }
             let mut walk = Walk {
-                syntax: &mut self.syntax,
-                sink: &mut self.symbols,
                 filters: Some(&mut self.filters),
-                coded: false,
-                rival: None,
+                ..Walk::trial(&mut self.syntax, &mut self.symbols)
             };
             walk.write_node(root, &decision.tree, coder)
         } else {
@@ -569,6 +563,9 @@ thread_local! {
     /// coefficient path.
     pub(crate) static LOSSLESS_FSC_CODED: core::cell::Cell<[usize; 3]> =
         const { core::cell::Cell::new([0; 3]) };
+    /// Whether a trial on this thread ends when a rival beats it, and how many did.
+    pub(crate) static BEATEN: core::cell::Cell<(bool, usize)> =
+        const { core::cell::Cell::new((true, 0)) };
     /// Lossless palette leaves of the final passes on this thread.
     pub(crate) static LOSSLESS_PALETTE_CODED: core::cell::Cell<usize> =
         const { core::cell::Cell::new(0) };
@@ -726,6 +723,8 @@ pub(crate) struct Walk<'a, S> {
     pub(crate) coded: bool,
     /// What a trial must cost less than.
     pub(crate) rival: Option<Rival>,
+    /// The distortion of a trial with a rival.
+    pub(crate) distortion: Option<u64>,
 }
 
 /// The cost of the best trial of a leaf. A later one that reaches it ends with
@@ -762,20 +761,27 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             filters: None,
             coded: false,
             rival: None,
+            distortion: None,
         }
     }
 
     /// Ends the trial of a leaf whose reconstructed `blocks` and syntax so far
     /// cost no less than its rival.
-    fn challenge(&self, blocks: &[TransformBlock]) -> Result<()> {
+    fn challenge(&mut self, blocks: &[TransformBlock]) -> Result<()> {
         let Some(rival) = self.rival else {
             return Ok(());
         };
-        let rd = RdCost {
-            distortion: leaf_distortion(self.syntax, blocks, rival.psy_rd)?,
-            rate: Bits(self.sink.rate()),
-        };
+        #[cfg(test)]
+        if !BEATEN.get().0 {
+            return Ok(());
+        }
+        let distortion = leaf_distortion(self.syntax, blocks, rival.psy_rd)?;
+        self.distortion = Some(distortion);
+        let rate = Bits(self.sink.rate());
+        let rd = RdCost { distortion, rate };
         if rd.distortion > rival.kept && rd.cost(rival.lambda) >= rival.cost {
+            #[cfg(test)]
+            BEATEN.set((true, BEATEN.get().1 + 1));
             return Err(TileWriterError::Beaten);
         }
         Ok(())
@@ -1113,7 +1119,6 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             stats[1] += u64::from(self.syntax.leaf_segment_globalmv());
             CODED_EXT_SEG.set(stats);
         }
-        self.challenge(&blocks)?;
         self.syntax.write_segment_id_pre_skip(leaf, self.sink)?;
         self.syntax.write_is_inter(leaf, false, self.sink)?;
         self.syntax.write_use_intrabc(leaf, None, self.sink)?;
@@ -1128,6 +1133,11 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                 coeffs::write_symbol(sink, cdf, value)
             })?;
+        if let Err(beaten) = self.challenge(&blocks) {
+            let residual = &mut self.syntax.residual;
+            (residual.eobs, residual.levels) = (block_eobs, levels);
+            return Err(beaten);
+        }
         let mut eob_u = 0;
         let mut coeff_grid = self.syntax.residual.coeff_grid.take();
         for ((tx, lvls), eob) in blocks.iter().zip(&levels).zip(&mut block_eobs) {

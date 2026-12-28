@@ -847,7 +847,7 @@ fn inter_shortlist(
         let intra_cost = intra_satd.saturating_add(rate_scale * motion.bits_cost(Bits::whole(6)));
         if leaf.has_chroma()
             && intra_choice.modes.palette.is_none()
-            && slots.admits_intra(intra_cost, intra_margin_pct)
+            && (coder.trace.is_some() || slots.admits_intra(intra_cost, intra_margin_pct))
         {
             intra_choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, intra_choice.modes)?;
         }
