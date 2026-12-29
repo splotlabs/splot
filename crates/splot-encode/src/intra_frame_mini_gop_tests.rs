@@ -336,8 +336,7 @@ fn base_frames_filter_with_the_frames_after_them() {
         };
         let stream = tf_stream_of(config, &[], (2, 101), false, &make);
         assert_eq!(stream.bases[..4], [0, 32, 64, 96], "preset {preset}");
-        let read = [32, 64, 96].map(|base| stream.filtered.contains(&base));
-        assert_eq!(read, [true; 3], "preset {preset}");
+        assert!([32, 64, 96].iter().all(|base| stream.filtered.contains(base)));
     }
 }
 
