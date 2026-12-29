@@ -101,8 +101,8 @@ pub(crate) struct TplFrame {
     pub(crate) min_complexity: u64,
     /// The suggested change to the base qindex.
     pub(crate) qindex_offset: i16,
-    /// The mean of [`BlockLog::visibility`] over the blocks that have one; 0 without,
-    /// and in the first frame of a sequence, whose change between frames is that from black.
+    /// The mean of [`BlockLog::visibility`] over the blocks that have one; 0 without, and
+    /// in the first frames of a video, see [`Lookahead::has_past`].
     pub(crate) visibility: i32,
     /// The [`BlockLog`] of each block in raster order; empty for a frame
     /// below the top layer without `xpsnr_aq`.
@@ -396,7 +396,7 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                 intra_complexity: intra,
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
                 qindex_offset: offset as i16,
-                visibility: if slot > 0 || window.coded_before.is_some() {
+                visibility: if lookahead.has_past(frame.display_index) {
                     importance.visibility()
                 } else {
                     0

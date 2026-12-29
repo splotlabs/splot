@@ -35,6 +35,9 @@ pub(crate) struct Activity {
     block: usize,
     /// The spatial and the temporal sum of each block.
     sums: Vec<[u64; 2]>,
+    /// Whether the video has all the past frames that the temporal sums look at.
+    /// A missing one counts as black, so the sums then say nothing about motion.
+    pub(crate) has_past: bool,
     bit_depth: BitDepth,
 }
 
@@ -57,6 +60,10 @@ impl Activity {
             coarse: samples > MAX_FINE_SAMPLES,
             second_order: numerator / denominator.max(1) >= 32,
         };
+        let mut past = history
+            .into_iter()
+            .take(1 + usize::from(filter.second_order));
+        let has_past = past.all(|past| past.is_some_and(|past| same_format(frame, past)));
         let sums = if block < 4 {
             Vec::new()
         } else {
@@ -71,6 +78,7 @@ impl Activity {
             size,
             block,
             sums,
+            has_past,
             bit_depth: frame.bit_depth(),
         })
     }
