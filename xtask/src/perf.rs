@@ -129,7 +129,12 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
         bail!("perf needs Linux with DYNAMORIO_HOME set");
     };
     let streams = root.join(&options.streams);
-    fetch_streams(root, &streams, STREAMS.map(|(_, file, _)| file))?;
+    fetch_streams(
+        root,
+        "ewouth-av2",
+        &streams,
+        STREAMS.map(|(_, file, _)| file),
+    )?;
     let head = options
         .head_bin
         .clone()
@@ -188,9 +193,10 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
     Ok(())
 }
 
-/// Downloads the pinned EwoutH samples `files` that `dir` does not have.
+/// Downloads the pinned files of `corpus` that `dir` does not have.
 pub(crate) fn fetch_streams(
     root: &Path,
+    corpus: &str,
     dir: &Path,
     files: impl IntoIterator<Item = &'static str>,
 ) -> Result<()> {
@@ -199,14 +205,14 @@ pub(crate) fn fetch_streams(
         &[],
         &[
             root.join("scripts/check-external-vectors.py").as_os_str(),
-            OsStr::new("ewouth-av2"),
+            OsStr::new(corpus),
             dir.as_os_str(),
         ],
     );
     for file in files {
         args.extend([OsString::from("--fetch"), OsString::from(file)]);
     }
-    run_status("python3", &[], &args).context("fetching the sample streams failed")
+    run_status("python3", &[], &args).with_context(|| format!("fetching the {corpus} files failed"))
 }
 
 fn build_base(root: &Path, sha: &str, cached: Option<&Path>) -> Result<PathBuf> {

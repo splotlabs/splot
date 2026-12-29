@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+# Uncompressed clips of the AOM common test conditions for `cargo xtask bd-rate`.
+# CI downloads them. No sample bytes are vendored.
+# `license` is the term in the copyright file beside each clip at the source.
+
+schema_version = 1
+source = "https://media.xiph.org/video/aomctc/test_set"
+
+[[stream]]
+path = "FourPeople_480x270_60.y4m"
+folder = "a5_270p"
+input_sha256 = "c64b6a2e5bf4cb05a606fe2545f4314c46bd925eea8d80c1afb06f40ddc7f5da"
+license = "public domain"
+
+[[stream]]
+path = "Johnny_1280x720_60.y4m"
+folder = "a3_720p"
+input_sha256 = "68d51b725ee982e82e481a235e4266f0c1c85e2ca35e95dd426a93fe83bc05db"
+license = "public domain"
+
+[[stream]]
+path = "ControlledBurn_1280x720p30_420.y4m"
+folder = "a3_720p"
+input_sha256 = "7bed1c1b9d4b3113c102731f4eb58f5295a3cd7ce429c5b0679c86cce42d6427"
+license = "NTIA/ITS, research purposes only"
+
+[[stream]]
+path = "WestWindEasy_1280x720p30_420.y4m"
+folder = "a3_720p"
+input_sha256 = "043720c5d25670d75fac3b180738ff8f4ec8c9106d68cc3849bd1ded47c53021"
+license = "NTIA/ITS, research purposes only"
+
+[[stream]]
+path = "DrivingPOV_1280x720p_5994_10bit_420.y4m"
+folder = "a3_720p"
+input_sha256 = "4ac81b4d36f7e20c2f3796114824b8009d18aa39e16c0dbedcd4b19532905a7e"
+license = "Netflix, CC BY-NC-ND 4.0"
+
+[[stream]]
+path = "PedestrianArea_1920x1080p25.y4m"
+folder = "a2_2k"
+input_sha256 = "4c38d280f536c210bbc856b15a88d77c04f9a5d0f2f4da281a92eb9c9d7bb65d"
+license = "no restrictions"
+
+[[stream]]
+path = "SceneComposition_1.y4m"
+folder = "b2_scc"
+input_sha256 = "efc83d8702488a7d5b8c1cc9262c175becbc9f65e1256a2d0022141f16bb61c3"
+license = "Yu-Chen Sun, CC BY-SA 4.0"

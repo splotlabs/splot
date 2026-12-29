@@ -734,11 +734,29 @@ jobs:
             exit "$status"
           fi
 
+  # Downloads the uncompressed clips once. The BD-rate jobs share them from the cache.
+  bd-rate-clips:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - name: Cache the clips
+        id: clips
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/ctc-clips
+          key: aom-ctc-${{ hashFiles('tests/conformance/aom-ctc.toml') }}
+          lookup-only: true
+      - name: Download the clips
+        if: steps.clips.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p target/ctc-clips
+          python3 scripts/check-external-vectors.py aom-ctc target/ctc-clips
+
   # Fails when a pull request loses compression at any preset in CRF, VBR or CBR.
   # The encoder is deterministic, so each point runs once and an unchanged stream
-  # gives exactly 0. The slow presets have one job for each mode.
+  # gives exactly 0. Each preset has one job for each mode.
   bd-rate:
-    needs: [release-cli, release-cli-base]
+    needs: [release-cli, release-cli-base, bd-rate-clips]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -750,12 +768,22 @@ jobs:
           crf-p2, vbr-p2, cbr-p2,
           crf-p3, vbr-p3, cbr-p3,
           crf-p4, vbr-p4, cbr-p4,
-          p5, p6, p7, p8, p9, p10,
+          crf-p5, vbr-p5, cbr-p5,
+          crf-p6, vbr-p6, cbr-p6,
+          crf-p7, vbr-p7, cbr-p7,
+          crf-p8, vbr-p8, cbr-p8, two-pass-p8,
+          "crf-p9,screen-p9", vbr-p9, cbr-p9,
+          crf-p10, "vbr-p10,screen-two-pass-p10", cbr-p10,
         ]
     steps:
       - *full-checkout
       - uses: $/.github/actions/setup-rust
       - *download-perf-binaries
+      - name: Restore the clips
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/ctc-clips
+          key: aom-ctc-${{ hashFiles('tests/conformance/aom-ctc.toml') }}
       - name: Compare BD-rate and target accuracy with the base commit
         env:
           ROWS: ${{ matrix.rows }}

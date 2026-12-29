@@ -56,7 +56,10 @@ def prepare_sample(root, manifest, stream):
     if path.exists():
         verify_input(path, expected)
         return
-    source = f"releases/download/{stream['release']}" if "release" in stream else f"raw/{manifest['revision']}/samples"
+    if "folder" in stream:
+        source = stream["folder"]
+    else:
+        source = f"releases/download/{stream['release']}" if "release" in stream else f"raw/{manifest['revision']}/samples"
     url = f"{manifest['source']}/{source}/{stream['path']}"
     print(f"{path.name}: starting download.", flush=True)
     deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
@@ -229,12 +232,12 @@ def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False,
             raise SystemExit("The upstream AVM manifest contains duplicate test names.")
         algorithm, threads, extension = "md5", [1], "*.obu"
     else:
-        manifest_path = pathlib.Path(__file__).resolve().parents[1] / "tests/conformance/ewouth-av2.toml"
+        manifest_path = pathlib.Path(__file__).resolve().parents[1] / f"tests/conformance/{corpus}.toml"
         with manifest_path.open("rb") as file:
             manifest = tomllib.load(file)
         if manifest["schema_version"] != 1:
             raise SystemExit("The sample manifest schema is unsupported.")
-        if manifest["threads"] != [1, 7]:
+        if corpus == "ewouth-av2" and manifest["threads"] != [1, 7]:
             raise SystemExit("The sample manifest must specify thread counts 1 and 7.")
         if (root / ".git").exists():
             revision = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
@@ -252,8 +255,8 @@ def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False,
             by_size = sorted(manifest["stream"], key=lambda stream: stream["raw_bytes"], reverse=True)
             manifest["stream"] = by_size[shard[0] - 1::shard[1]]
         prepare_samples(root, manifest)
-        if fetch:
-            print(f"Verified {len(fetch)} fetched streams.")
+        if fetch or corpus == "aom-ctc":
+            print(f"Verified {len(manifest['stream'])} fetched files.")
             return
         streams = [dict(path=stream["path"], digest=stream["avm_raw_sha256"],
                         raw_bytes=stream["raw_bytes"])
@@ -321,7 +324,7 @@ def parse_shard(value):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("corpus", choices=["dav2d", "ewouth-av2"])
+    parser.add_argument("corpus", choices=["dav2d", "ewouth-av2", "aom-ctc"])
     parser.add_argument("root", type=pathlib.Path)
     parser.add_argument("--splot", type=pathlib.Path, default=pathlib.Path("target/release/splot"))
     parser.add_argument("--threads", type=int, default=None)

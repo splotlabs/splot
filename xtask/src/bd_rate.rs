@@ -26,58 +26,67 @@ const NO_BD_RATE: f64 = 100.0;
 
 type Points = [u32; 5];
 const CRF: Points = [20, 28, 36, 44, 52];
-const KBPS: Points = [250, 500, 1000, 2000, 4000];
+const HD_KBPS: Points = [500, 1000, 2000, 4000, 8000];
 
-/// Name, source file, optional resize flags for preparing a matching scoring source, and target
-/// bitrates that the clip can reach. A clip without a file is made by [`scroll_y4m`].
-type Clip = (&'static str, &'static str, &'static str, Points);
-const HALF: &str = "--resize-denominator 16";
-const SKY: Clip = ("BlueSky", "BlueSky_360p25_v2_qp110_130f.ivf", "", KBPS);
-const HALF_SKY: Clip = ("BlueSky-half", SKY.1, HALF, [60, 120, 250, 500, 1000]);
+/// Name, uncompressed source file in `tests/conformance/aom-ctc.toml`, and target bitrates that
+/// the clip can reach. A clip without a file is made by [`scroll_y4m`].
+type Clip = (&'static str, &'static str, Points);
 const PEOPLE: Clip = (
-    "FourPeople",
-    "FourPeople_480x270_60_qp110_130f.ivf",
-    "",
+    "FourPeople-270p",
+    "FourPeople_480x270_60.y4m",
     [125, 250, 500, 1000, 1500],
 );
-const HALF_PEOPLE: Clip = ("FourPeople-half", PEOPLE.1, HALF, [60, 100, 180, 300, 500]);
-const SHORE: Clip = (
-    "Bayshore",
-    "Vertical_Bayshore_270x480_2997_qp110_130f.ivf",
-    "",
-    KBPS,
+const JOHNNY: Clip = (
+    "Johnny-720p",
+    "Johnny_1280x720_60.y4m",
+    [150, 300, 600, 1200, 2400],
+);
+const BURN: Clip = (
+    "ControlledBurn-720p",
+    "ControlledBurn_1280x720p30_420.y4m",
+    HD_KBPS,
+);
+const WIND: Clip = (
+    "WestWindEasy-720p",
+    "WestWindEasy_1280x720p30_420.y4m",
+    [1000, 2000, 4000, 8000, 16000],
 );
 const DRIVE: Clip = (
-    "DrivingPOV-10bit",
-    "Netflix_DrivingPOV_720p_60fps_10bit_420_qp160_209f.ivf",
-    HALF,
-    KBPS,
+    "DrivingPOV-720p-10bit",
+    "DrivingPOV_1280x720p_5994_10bit_420.y4m",
+    HD_KBPS,
 );
-const SCREEN: Clip = (
-    "Screen",
-    "SceneComposition_1_screen_qp135_130f.ivf",
-    "",
-    KBPS,
+const AREA: Clip = (
+    "PedestrianArea-1080p",
+    "PedestrianArea_1920x1080p25.y4m",
+    HD_KBPS,
 );
-const SOURCE_FRAMES: usize = 130;
-const SCROLL: Clip = ("Scroll", "", "", [48, 96, 192, 288, 384]);
+const SCREEN: Clip = ("Screen-1080p", "SceneComposition_1.y4m", HD_KBPS);
+const SCROLL: Clip = ("Scroll", "", [48, 96, 192, 288, 384]);
 const SCROLL_FRAMES: usize = 96;
 
 type Clips = &'static [(Clip, usize)];
 /// Clips with their frame counts for each preset. A slow preset has fewer frames, so that each CI
-/// job of the gate stays well below its limit of ten minutes.
+/// job of the gate stays well below its limit of ten minutes. Preset 0 is too slow for 720p.
 const PRESETS: [Clips; 11] = [
-    &[(HALF_SKY, 17), (HALF_PEOPLE, 33)],
-    &[(SKY, 17), (PEOPLE, 33)],
-    &[(SKY, 33), (PEOPLE, 33), (SHORE, 33)],
-    &[(SKY, 33), (PEOPLE, 33), (SHORE, 33), (DRIVE, 33)],
-    &[(SKY, 49), (PEOPLE, 49), (SHORE, 49), (DRIVE, 49)],
-    &[(SKY, 33), (PEOPLE, 33), (SHORE, 33), (DRIVE, 17)],
-    &[(SKY, 33), (PEOPLE, 33), (SHORE, 33), (DRIVE, 33)],
-    &[(SKY, 65), (PEOPLE, 65), (SHORE, 65), (DRIVE, 65)],
-    &[(SKY, 81), (PEOPLE, 81), (SHORE, 81), (DRIVE, 81)],
-    &[(SKY, 130), (PEOPLE, 130), (SHORE, 130), (DRIVE, 130)],
-    &[(SKY, 130), (PEOPLE, 130), (SHORE, 130), (DRIVE, 130)],
+    &[(PEOPLE, 17)],
+    &[(JOHNNY, 33), (BURN, 9)],
+    &[(JOHNNY, 33), (BURN, 17)],
+    &[(JOHNNY, 33), (BURN, 17), (DRIVE, 17)],
+    &[(JOHNNY, 33), (BURN, 33), (DRIVE, 33)],
+    &[(JOHNNY, 49), (BURN, 49), (DRIVE, 33)],
+    &[(JOHNNY, 49), (BURN, 49), (DRIVE, 49)],
+    &[(JOHNNY, 81), (BURN, 81), (DRIVE, 81)],
+    &[(JOHNNY, 130), (BURN, 130), (DRIVE, 130)],
+    FAST,
+    FAST,
+];
+const FAST: Clips = &[
+    (JOHNNY, 130),
+    (BURN, 130),
+    (WIND, 130),
+    (DRIVE, 130),
+    (AREA, 130),
 ];
 /// Modes that every preset has: name and `splot encode` flags.
 const MODES: [(&str, &str); 3] = [
@@ -92,7 +101,7 @@ const EXTRA: [(&str, &str, Clips); 4] = [
         "--preset 8 --rc vbr --two-pass --bitrate",
         PRESETS[8],
     ),
-    ("screen-p9", "--preset 9 --crf", &[(SCREEN, 5)]),
+    ("screen-p9", "--preset 9 --crf", &[(SCREEN, 33)]),
     (
         "screen-vbr-p10",
         "--preset 10 --content screen --rc vbr --bitrate",
@@ -118,7 +127,7 @@ impl Row {
     }
 
     fn points(&self, clip: &Clip) -> Points {
-        if self.has_target() { clip.3 } else { CRF }
+        if self.has_target() { clip.2 } else { CRF }
     }
 }
 
@@ -322,35 +331,24 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
         .map_or_else(std::thread::available_parallelism, Ok)?;
     let results = run_directory(&root.join("target/bd-rate"))?;
     let (points, csv) = with_streams(&results, |work| {
-        let streams = root.join("target/perf-streams");
-        let used = rows.iter().flat_map(|row| row.clips).map(|(clip, _)| *clip);
-        let clips: BTreeSet<Clip> = used.filter(|clip| *clip != SCROLL).collect();
-        let samples: BTreeSet<_> = clips.iter().map(|clip| clip.1).collect();
-        perf::fetch_streams(root, &streams, samples)?;
-        let source = |clip: &str| work.join(clip).with_extension("y4m");
-        parallel(jobs, &Vec::from_iter(clips), |(clip, sample, resize, _)| {
-            let y4m = source(clip);
-            let run = |flags: &str, output: &Path, input: &Path| {
-                let args = ws_args(flags, &[output.as_os_str(), input.as_os_str()]);
-                run_checked(&base.bin, None, &[], args)
-            };
-            let decode = format!("decode --output-format y4m --limit {SOURCE_FRAMES} -o");
-            run(&decode, &y4m, &streams.join(sample))?;
-            if !resize.is_empty() {
-                let resized = y4m.with_extension("ivf");
-                let encode = format!("encode --qp 1 --preset 10 --progress off {resize} -o");
-                run(&encode, &resized, &y4m)?;
-                run(&decode, &y4m, &resized)?;
-            }
-            Ok(())
-        })?;
-
-        write_bytes(&source(SCROLL.0), scroll_y4m())?;
+        let clips = root.join("target/ctc-clips");
+        let used = rows
+            .iter()
+            .flat_map(|row| row.clips)
+            .map(|(clip, _)| clip.1);
+        let files: BTreeSet<_> = used.filter(|file| !file.is_empty()).collect();
+        perf::fetch_streams(root, "aom-ctc", &clips, files)?;
+        let scroll = work.join("scroll.y4m");
+        write_bytes(&scroll, scroll_y4m())?;
+        let source = |clip: Clip| match clip {
+            SCROLL => scroll.clone(),
+            (_, file, _) => clips.join(file),
+        };
         let mut encodes = Vec::new();
         for row in &rows {
             let (name, flags) = (&row.name, &row.flags);
             for &(clip, frames) in row.clips {
-                let (points, clip) = (row.points(&clip), clip.0);
+                let (points, source, clip) = (row.points(&clip), source(clip), clip.0);
                 for (side, bin) in [("base", &base.bin), ("head", &head)] {
                     encodes.extend(points.map(|point| {
                         let output = work.join(format!("{side}-{name}-{clip}-{point}.ivf"));
@@ -359,7 +357,7 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
                         );
                         let id = format!("{name},{clip},{side},{point}");
                         let target = row.has_target().then_some(point);
-                        (bin, flags, output, source(clip), frames, id, target)
+                        (bin, flags, output, source.clone(), frames, id, target)
                     }));
                 }
             }
@@ -955,7 +953,7 @@ mod tests {
             let accepts = [(accept.to_owned(), pct.parse().unwrap(), String::new())];
             let (lines, detail) = judge(&rows, &curves, &accepts).unwrap();
             assert!(detail.contains("screen-two-pass-p10 | Scroll | head |"));
-            assert!(detail.contains("two-pass-p8 | BlueSky | head |"));
+            assert!(detail.contains("two-pass-p8 | Johnny-720p | head |"));
             lines
                 .iter()
                 .filter(|l| matches!(l.4, Verdict::Accepted | Verdict::Fail))
@@ -968,7 +966,7 @@ mod tests {
             _ => (0.99, 0.0),
         };
         let no_common_range: Head = |row, clip| match (row, clip) {
-            ("crf-p8", "BlueSky") => (1.0, 90.0),
+            ("crf-p8", "Johnny-720p") => (1.0, 90.0),
             ("crf-p8", _) => (1.005, 0.0),
             _ => (1.0, 0.0),
         };
@@ -993,12 +991,12 @@ mod tests {
             (preset_8_loses, "crf-p8", "crf-p8 mean Accepted"),
             (
                 |row, clip| match (row, clip) {
-                    ("crf-p8", "BlueSky") => (1.02, 0.0),
+                    ("crf-p8", "Johnny-720p") => (1.02, 0.0),
                     ("crf-p8", _) => (0.98, 0.0),
                     _ => (1.0, 0.0),
                 },
                 "",
-                "crf-p8 BlueSky Fail",
+                "crf-p8 Johnny-720p Fail",
             ),
             (
                 |row, _| (1.0, if row == "screen-p9" { -0.5 } else { 0.0 }),
@@ -1013,12 +1011,12 @@ mod tests {
             (
                 no_common_range,
                 "crf-p8",
-                "crf-p8 BlueSky Fail, crf-p8 mean Accepted",
+                "crf-p8 Johnny-720p Fail, crf-p8 mean Accepted",
             ),
             (
                 no_common_range,
                 "crf-p8 +100",
-                "crf-p8 BlueSky Accepted, crf-p8 mean Accepted",
+                "crf-p8 Johnny-720p Accepted, crf-p8 mean Accepted",
             ),
         ];
         for (head, accept, expected) in cases {
@@ -1031,6 +1029,7 @@ mod tests {
         let ci = include_str!("../../.github/workflows/ci.yml");
         let (_, jobs) = ci.split_once("        rows: [").unwrap();
         let (jobs, _) = jobs.split_once(']').unwrap();
+        let jobs = jobs.replace('"', "");
         for row in rows() {
             let runs = jobs.split(',').filter(|job| selects(job.trim(), &row.name));
             assert_eq!(runs.count(), 1, "{}", row.name);
