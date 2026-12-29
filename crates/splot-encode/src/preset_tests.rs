@@ -2,10 +2,14 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use proptest::prelude::*;
+use proptest::sample::select;
+use proptest::test_runner::RngSeed;
+use splot_recon::BitDepth;
 
 use super::LeafRefine::Off;
 use super::*;
-use crate::{Config, ContentClass, Encoder, SourceFrame};
+use crate::test_support::{checked_stream, mixed_frames};
+use crate::{Config, ContentClass, PixelFormat, RateControlMode};
 
 /// `fast` is at most `slow` in every context.
 fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
@@ -679,92 +683,49 @@ const PROBE_VALUES: [&str; 16] = [
     "1,1,1",
 ];
 
-fn encode_tiny_frames(config: &Config) -> crate::Result<usize> {
-    let mut encoder = Encoder::new(config.clone())?;
-    let chroma = if config.chroma.is_monochrome() {
-        0
-    } else {
-        12 * 8
-    };
-    for pts in 0..2 {
-        let luma = (0..24 * 16).map(|i| ((i * 37 + i / 24 * 91 + pts * 13) % 97) as u16 + 60);
-        let planes = [luma.collect(), vec![128; chroma], vec![120; chroma]];
-        encoder.send_frame(SourceFrame::new(config, pts as u64, planes)?)?;
-    }
-    encoder.flush()?;
-    let mut bytes = 0;
-    while let Some(packet) = encoder.receive_packet()? {
-        bytes += packet.data.len();
-    }
-    Ok(bytes)
+/// Picture sides below, across and above the 8x8 grid and one superblock.
+const PROBE_SIDES: &[u32] = &[8, 17, 24, 40, 72];
+
+/// The [`PROBE_VALUES`] that parse as a value of `field`.
+fn probe_values(field: &str) -> Vec<&'static str> {
+    let mut row = PRESETS[0];
+    let mut values = PROBE_VALUES.to_vec();
+    values.retain(|value| row.set(field, value).is_ok());
+    values
 }
 
+/// The [`checked_stream`] of 24x16 frames at preset 0 with `overrides`.
+fn p0_stream(chroma: PixelFormat, frames: usize, overrides: &[(&str, &str)]) -> Vec<u8> {
+    let mut config = Config::new(24, 16);
+    config.preset = Preset::new(0).unwrap();
+    config.chroma = chroma;
+    config.preset_overrides = overrides
+        .iter()
+        .map(|&(field, value)| (field.into(), value.into()))
+        .collect();
+    checked_stream(&config, &mixed_frames(&config, frames, 3))
+}
+
+/// Preset 0 decodes to the encoder recon where a tool meets a header that omits
+/// its syntax: restoration unit sizes without luma tools, extended SDP without
+/// chroma, and segments whose `PRIMARY_REF_CHOOSE` would derive
+/// `PRIMARY_REF_NONE`.
 #[test]
-fn restoration_unit_sizes_with_disabled_luma_tools() {
+fn preset_zero_tools_decode_without_their_syntax() {
     for mask in ["1,1,1", "1,1,0"] {
-        let mut config = Config::new(24, 16);
-        config.preset = Preset::new(0).unwrap();
-        config.preset_overrides = vec![
-            ("lr_unit_sizes".into(), "2".into()),
-            ("lr_tools_disable".into(), mask.into()),
-        ];
-        assert!(encode_tiny_frames(&config).unwrap() > 0, "{mask}");
+        let overrides = [("lr_unit_sizes", "2"), ("lr_tools_disable", mask)];
+        p0_stream(PixelFormat::Yuv420, 2, &overrides);
     }
-}
-
-/// Monochrome streams at p0 omit chroma-only SDP and extended SDP flags.
-#[test]
-fn monochrome_p0_encodes_with_extended_sdp_enabled() {
-    let mut config = Config::new(24, 16);
-    config.preset = Preset::new(0).unwrap();
-    config.chroma = crate::PixelFormat::Monochrome;
-    assert!(encode_tiny_frames(&config).unwrap() > 0);
-}
-
-/// `segmentation = 2` with `primary_ref_choose` (default at p0) keeps the
-/// explicit header when `PRIMARY_REF_CHOOSE` would derive `PRIMARY_REF_NONE`,
-/// and encodes and decodes across both key-referenced and inter-referenced
-/// frames.
-#[test]
-fn ext_segmentation_with_primary_ref_choose_encodes_and_decodes() {
-    let mut config = Config::new(24, 16);
-    config.preset = Preset::new(0).unwrap();
-    config.threads = splot_parallel::ThreadCount::from_count_or_auto(1);
-    config.preset_overrides = vec![("segmentation".into(), "2".into())];
-    let mut encoder = Encoder::new(config.clone()).unwrap();
-    for pts in 0..4 {
-        let luma = (0..24 * 16).map(|i| ((i * 37 + i / 24 * 91 + pts * 13) % 97) as u16 + 60);
-        let planes = [luma.collect(), vec![128; 12 * 8], vec![120; 12 * 8]];
-        encoder
-            .send_frame(SourceFrame::new(&config, pts as u64, planes).unwrap())
-            .unwrap();
-    }
-    encoder.flush().unwrap();
-    let mut stream = Vec::new();
-    while let Some(packet) = encoder.receive_packet().unwrap() {
-        stream.extend_from_slice(&packet.data);
-    }
-    assert!(!stream.is_empty());
-    let ctx = splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(
-        splot_parallel::ThreadCount::from(1),
-    ))
-    .unwrap();
-    let mut decoded = Vec::new();
-    ctx.decode_raw_bytes(
-        &stream,
-        splot_decode::DecodeOptions::default(),
-        &mut decoded,
-    )
-    .unwrap();
-    assert_eq!(decoded.len(), 4 * (24 * 16 + 2 * 12 * 8));
+    p0_stream(PixelFormat::Monochrome, 2, &[]);
+    p0_stream(PixelFormat::Yuv420, 4, &[("segmentation", "2")]);
 }
 
 /// Preset 0 enables `df_sub_pu`, `ccso_reuse`, `global_motion_predict`, and
 /// `primary_ref_choose`; `switch_frames = 1` codes `OBU_SWITCH` / `OBU_RAS_FRAME`
 /// frames that omit `allow_df_sub_pu` (§ 5.18.5.2) and CCSO reuse flags
-/// (§ 5.18.7.12), and the stream encodes and decodes cleanly.
+/// (§ 5.18.7.12), and the stream decodes to the encoder recon.
 #[test]
-fn preset_zero_with_switch_frames_encodes_and_decodes() {
+fn preset_zero_with_switch_frames_decodes_to_the_encoder_recon() {
     use splot_core::types::ObuType;
     for (expected_obu, overrides) in [
         (ObuType::Switch, &[("switch_frames", "1")][..]),
@@ -785,26 +746,7 @@ fn preset_zero_with_switch_frames_encodes_and_decodes() {
             ][..],
         ),
     ] {
-        let mut config = Config::new(24, 16);
-        config.preset = Preset::new(0).unwrap();
-        config.threads = splot_parallel::ThreadCount::from_count_or_auto(1);
-        config.preset_overrides = overrides
-            .iter()
-            .map(|&(k, v)| (k.into(), v.into()))
-            .collect();
-        let mut encoder = Encoder::new(config.clone()).unwrap();
-        for pts in 0..4 {
-            let luma = (0..24 * 16).map(|i| ((i * 37 + i / 24 * 91 + pts * 13) % 97) as u16 + 60);
-            let planes = [luma.collect(), vec![128; 12 * 8], vec![120; 12 * 8]];
-            encoder
-                .send_frame(SourceFrame::new(&config, pts as u64, planes).unwrap())
-                .unwrap();
-        }
-        encoder.flush().unwrap();
-        let mut stream = Vec::new();
-        while let Some(packet) = encoder.receive_packet().unwrap() {
-            stream.extend_from_slice(&packet.data);
-        }
+        let stream = p0_stream(PixelFormat::Yuv420, 4, overrides);
         let parsed = splot_core::annexb::parse_annex_b_obus_partial(&stream);
         assert!(
             parsed
@@ -813,49 +755,84 @@ fn preset_zero_with_switch_frames_encodes_and_decodes() {
                 .any(|obu| obu.header.obu_type == expected_obu),
             "{overrides:?}: missing {expected_obu:?}"
         );
-        let ctx = splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(
-            splot_parallel::ThreadCount::from(1),
-        ))
-        .unwrap();
-        let mut decoded = Vec::new();
-        ctx.decode_raw_bytes(
-            &stream,
-            splot_decode::DecodeOptions::default(),
-            &mut decoded,
-        )
-        .unwrap();
-        assert_eq!(decoded.len(), 4 * (24 * 16 + 2 * 12 * 8), "{overrides:?}");
     }
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+/// The unmodified rows of presets 1 and 2 decode to the encoder recon.
+#[test]
+fn slow_rows_decode_to_the_encoder_recon() {
+    use ContentClass::{Natural, Screen};
+    for (preset, class, chroma, bit_depth) in [
+        (1, Natural, PixelFormat::Yuv420, BitDepth::Ten),
+        (1, Screen, PixelFormat::Yuv444, BitDepth::Eight),
+        (2, Natural, PixelFormat::Yuv422, BitDepth::Eight),
+        (2, Screen, PixelFormat::Yuv420, BitDepth::Ten),
+    ] {
+        let mut config = Config::new(40, 24);
+        config.preset = Preset::new(preset).unwrap();
+        (config.chroma, config.bit_depth, config.content_class) = (chroma, bit_depth, class);
+        checked_stream(&config, &mixed_frames(&config, 3, 3));
+    }
+}
 
-    /// A random set of overrides either fails validation or encodes two
-    /// tiny frames.
+/// 64 cases of a fixed seed. `PROPTEST_CASES` and `PROPTEST_RNG_SEED` replace
+/// both for a longer search.
+fn override_search() -> ProptestConfig {
+    let mut config = ProptestConfig::default();
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = 64;
+    }
+    if config.rng_seed == RngSeed::Random {
+        config.rng_seed = RngSeed::Fixed(1);
+    }
+    config
+}
+
+proptest! {
+    #![proptest_config(override_search())]
+
+    /// Every valid set of overrides codes a small picture sequence to the same
+    /// bytes on any thread count and decodes to the encoder recon. An override
+    /// that the overrides before it do not allow is dropped. The slow
+    /// presets take the smaller pictures.
     #[test]
-    fn random_overrides_validate_or_encode(
-        preset in 0..=Preset::MAX,
-        picks in prop::collection::vec(
-            (0..PresetParams::FIELDS.len(), 0..PROBE_VALUES.len()),
-            1..7,
+    fn random_overrides_decode_to_the_encoder_recon(
+        preset in prop_oneof![1 => 0..=1_u8, 19 => 2..=Preset::MAX],
+        overrides in prop::collection::vec(
+            select(PresetParams::FIELDS)
+                .prop_flat_map(|field| (Just(field), select(probe_values(field)))),
+            0..=24,
         ),
+        class in select(vec![ContentClass::Auto, ContentClass::Screen, ContentClass::Natural]),
+        qp in select(vec![0, 40, 110, 200]),
+        chroma in select(vec![
+            PixelFormat::Yuv420,
+            PixelFormat::Yuv422,
+            PixelFormat::Yuv444,
+            PixelFormat::Monochrome,
+        ]),
+        bit_depth in select(vec![BitDepth::Eight, BitDepth::Ten]),
+        (width, height) in (select(PROBE_SIDES), select(PROBE_SIDES)),
+        frames in 2..=5_usize,
+        seed in 0..1024_u64,
     ) {
-        let mut config = Config::new(24, 16);
-        config.preset = Preset::new(preset).unwrap_or_default();
-        config.threads = splot_parallel::ThreadCount::from_count_or_auto(1);
-        let mut scratch = PRESETS[0];
-        for (field, start) in picks {
-            let name = PresetParams::FIELDS[field];
-            let value = (start..start + PROBE_VALUES.len())
-                .map(|i| PROBE_VALUES[i % PROBE_VALUES.len()])
-                .find(|value| scratch.set(name, value).is_ok());
-            config.preset_overrides.extend(value.map(|value| (name.into(), value.into())));
+        let largest = match preset {
+            0..=1 => 17,
+            2..=4 => 40,
+            _ => 72,
+        };
+        let mut config = Config::new(width.min(largest), height.min(largest));
+        config.preset = Preset::new(preset).unwrap();
+        config.rate_control = RateControlMode::ConstantQp { qp };
+        (config.chroma, config.bit_depth, config.content_class) = (chroma, bit_depth, class);
+        prop_assert!(config.validate().is_ok());
+        for (field, value) in overrides {
+            config.preset_overrides.push((field.into(), value.into()));
+            if config.validate().is_err() {
+                config.preset_overrides.pop();
+            }
         }
-        if config.validate().is_ok() {
-            let result = encode_tiny_frames(&config);
-            prop_assert!(result.is_ok(), "{:?}: {:?}", config.preset_overrides, result);
-        }
+        checked_stream(&config, &mixed_frames(&config, frames, seed));
     }
 }
 

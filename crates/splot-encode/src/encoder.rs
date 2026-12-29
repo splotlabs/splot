@@ -1537,11 +1537,25 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
     gop_planner_with_pyramid(config, params, false, params.tpl_pyramid)
 }
 
+/// The most frames of a mini-GOP that CBR can plan: the largest power of two whose
+/// frames the decoder buffer holds. In a longer one the buffer runs full before the
+/// next base frame, and the bits that arrive after that are lost.
+fn buffer_mini_gop_size(config: &Config) -> u8 {
+    let RateControlMode::Cbr { buffer_ms, .. } = config.rate_control else {
+        return u8::MAX;
+    };
+    let (numerator, denominator) = config.frame_rate;
+    let frames = u64::from(buffer_ms) * u64::from(numerator) / (1000 * u64::from(denominator));
+    1 << frames.clamp(1, 128).ilog2()
+}
+
 pub(crate) fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
     if config.embedded_layers > 1 {
         1
     } else if config.rate_control.has_target_bitrate() {
-        params.bitrate_mini_gop_size
+        params
+            .bitrate_mini_gop_size
+            .min(buffer_mini_gop_size(config))
     } else {
         params.mini_gop_size
     }
@@ -1572,7 +1586,8 @@ fn can_adapt_mini_gop(
         && params.ref_slots() >= 6
 }
 
-/// The most frames that a mini-GOP grows to, in every rate control mode.
+/// The most frames that a mini-GOP grows to, in every rate control mode. A small CBR
+/// buffer allows fewer.
 const LONGEST_MINI_GOP: u8 = 16;
 
 /// The most frames that a mini-GOP grows to, `None` when it keeps the size of
@@ -1584,7 +1599,7 @@ fn longest_mini_gop(
     tpl_pyramid: bool,
 ) -> Option<u8> {
     let base = base_mini_gop_size(config, params);
-    let longest = base.max(LONGEST_MINI_GOP);
+    let longest = base.max(LONGEST_MINI_GOP.min(buffer_mini_gop_size(config)));
     (base > 2
         && can_adapt_mini_gop(config, params, custom_rate_control, tpl_pyramid)
         && params.ref_slots() >= params.required_slots(longest))
