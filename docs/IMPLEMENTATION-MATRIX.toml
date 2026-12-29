@@ -20168,7 +20168,7 @@ module = "crates/splot-encode/src/tx_choice.rs"
 change_id = "feat/encode-tx-eob-skip"
 owner = "encoder"
 risk = "low"
-notes = "PresetParams::tx_eob_skip (0..=2, default 0 in every PRESETS row for Pass-1 byte-identity). When enabled and DCT_DCT is in the offered luma candidate set, code_luma probes DCT_DCT before model ranking and the type search loop; level 1 accepts DCT_DCT early when quantized eob == 0 and level 2 accepts when eob <= 1, skipping model_order and remaining transform-type evaluations while caching the DCT_DCT decision for reuse when the block continues to the full search."
+notes = "PresetParams::tx_eob_skip (0..=3; in PRESETS 0 at p0 to p6 and 2 at p7 to p10). When enabled and DCT_DCT is in the offered luma candidate set, code_luma probes DCT_DCT before model ranking and the type search loop; level 1 accepts DCT_DCT early when quantized eob == 0 and level 2 accepts when eob <= 1, skipping model_order and remaining transform-type evaluations while caching the DCT_DCT decision for reuse when the block continues to the full search. Level 3 of the p8 and p9 rows of SCREEN_PRESETS accepts like level 2, but then compares DCT_DCT with the FSC identity where that is offered: a small later change of a still text page can have only DCT coefficients that quantize to 0, and level 2 never showed it."
 
 [feature.status]
 mapped = "done"
