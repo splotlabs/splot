@@ -13,6 +13,9 @@ inputs:
   variant:
     description: Build configuration within a matrix job
     default: ""
+  sccache:
+    description: Wrap rustc with sccache backed by GitHub Actions cache
+    default: "true"
   # Cargo puts each crate's outputs under build/<crate>. Workspace crates are
   # not cached: a checkout changes their timestamps, so Cargo builds them again.
   # Name the crate directories: the cache saves a matched directory with all
@@ -29,6 +32,9 @@ inputs:
 runs:
   using: composite
   steps:
+    - if: inputs.sccache == 'true'
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
     - name: Install Rust and identify the build cache
       id: cache
       shell: bash
@@ -36,6 +42,7 @@ runs:
         CHANNEL: ${{ inputs.channel }}
         VARIANT: ${{ inputs.variant }}
         COMPONENTS: ${{ inputs.components }}
+        USE_SCCACHE: ${{ inputs.sccache }}
       run: |
         channel=${CHANNEL:-$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')}
         args=()
@@ -52,11 +59,25 @@ runs:
         } | sha256sum)
         # Incremental builds use more and smaller codegen units, and a clean build is faster.
         echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-        # On a source edit, restore the last compatible build and let Cargo check its inputs.
-        sources=$(git ls-tree HEAD -- crates xtask tests/downstream fuzz | sha256sum)
-        prefix="cargo-$RUNNER_OS-$RUNNER_ARCH-$GITHUB_JOB-${VARIANT//,/-}-${tools%% *}-"
-        echo "key=$prefix${sources%% *}" >> "$GITHUB_OUTPUT"
-        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        if [[ "$USE_SCCACHE" == true ]]; then
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            echo "SCCACHE_GHA_RW_MODE=READ_WRITE" >> "$GITHUB_ENV"
+          else
+            echo "SCCACHE_GHA_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
+          fi
+        fi
+        prefix="cargo-$RUNNER_OS-$RUNNER_ARCH-$GITHUB_JOB-${VARIANT//,/-}-${tools%% *}"
+        # Nightly fuzz builds cache workspace crates in fuzz/target; stable jobs exclude them.
+        if [[ "$channel" == nightly ]]; then
+          sources=$(git ls-tree HEAD -- crates xtask tests/downstream fuzz | sha256sum)
+          echo "key=$prefix-${sources%% *}" >> "$GITHUB_OUTPUT"
+          echo "prefix=$prefix-" >> "$GITHUB_OUTPUT"
+        else
+          echo "key=$prefix" >> "$GITHUB_OUTPUT"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        fi
 
     - if: github.ref == 'refs/heads/main'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

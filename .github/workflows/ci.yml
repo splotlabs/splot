@@ -34,6 +34,7 @@ jobs:
       - uses: $/.github/actions/setup-rust
         with:
           components: rustfmt,clippy
+          sccache: "false"
 
       - name: Install typos, cargo-machete and cargo-deny
         uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
@@ -125,15 +126,30 @@ jobs:
 
   # Only this job tests the NEON kernels.
   test-arm:
+    name: test-arm (${{ matrix.suite }})
     runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [recon-decode, encode-kernels]
     steps:
       - *checkout
       - uses: $/.github/actions/setup-rust
+        with:
+          variant: ${{ matrix.suite }}
       - *test-profile
       - *unoptimized-decoder
       - *unoptimized-kernels
-      - run: cargo test -p splot-recon -p splot-decode --locked
-      - run: cargo test -p splot-encode --lib --locked kernels
+      - name: Run ARM tests
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          if [ "$SUITE" = recon-decode ]; then
+            cargo test -p splot-recon -p splot-decode --locked
+          else
+            echo 'profile.dev.package.splot-encode.opt-level = 0' >> "$HOME/.cargo/config.toml"
+            cargo test -p splot-encode --lib --locked kernels
+          fi
 
   # The other clippy jobs use x86-64, so they miss code that is unused or wrong on arm64.
   clippy-arm:
@@ -143,6 +159,7 @@ jobs:
       - uses: $/.github/actions/setup-rust
         with:
           components: clippy
+          sccache: "false"
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   block-evidence:
@@ -174,6 +191,7 @@ jobs:
         with:
           components: clippy
           variant: ${{ strategy.job-index }}
+          sccache: ${{ !startsWith(matrix.check, 'clippy') }}
 
       - *test-profile
       - name: Run cargo
@@ -224,7 +242,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [1, 2, 3, 4]
     steps:
       - *checkout
 
@@ -272,34 +290,19 @@ jobs:
         env:
           CARGO_PROFILE_CI_RELEASE_OPT_LEVEL: 2
 
-  # One optimized CLI for the sample decodes and the encoder clips.
-  build-cli:
-    runs-on: ubuntu-latest
-    steps:
-      - *checkout
-      - uses: $/.github/actions/setup-rust
-      - run: cargo build --profile ci-release -p splot-cli --locked
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: splot-cli
-          path: target/ci-release/splot
-          if-no-files-found: error
-          retention-days: 1
-
   ewouth-av2-samples:
-    needs: build-cli
+    needs: release-cli
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         threads: [1, 7]
-        shard: [1/2, 2/2]
     steps:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: splot-cli
-          path: target/ci-release
+          name: perf-head
+          path: target/release
 
       - name: Clone pinned AV2 samples
         env:
@@ -313,10 +316,9 @@ jobs:
         env:
           TEST_DATA_DIR: ${{ runner.temp }}/ewouth-av2
           THREADS: ${{ matrix.threads }}
-          SHARD: ${{ matrix.shard }}
         run: |
-          chmod +x target/ci-release/splot
-          python3 scripts/check-external-vectors.py ewouth-av2 "$TEST_DATA_DIR" --splot target/ci-release/splot --parallel --threads "$THREADS" --shard "$SHARD"
+          chmod +x target/release/splot
+          python3 scripts/check-external-vectors.py ewouth-av2 "$TEST_DATA_DIR" --splot target/release/splot --parallel --threads "$THREADS"
 
   # Build the oracle once, in parallel with the encoder tests.
   build-avmdec:
@@ -363,7 +365,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2]
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -384,13 +386,13 @@ jobs:
 
   # Agreement of our encoder and decoder is not proof, because they share code.
   encoder-avm-clips:
-    needs: [build-cli, build-avmdec]
+    needs: [release-cli, build-avmdec]
     runs-on: ubuntu-latest
     steps:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: splot-cli
+          name: perf-head
           path: ${{ runner.temp }}
 
       - *download-avmdec
@@ -406,13 +408,14 @@ jobs:
     steps:
       - *checkout
 
-      - name: cargo-deny (advisories)
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        continue-on-error: true
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
-          rust-version: "1.96.0"
-          command: check advisories
-          arguments: --all-features
+          tool: cargo-deny
+
+      - name: cargo-deny (advisories)
+        continue-on-error: true
+        run: cargo-deny check advisories --all-features
 
   fuzz-list:
     runs-on: ubuntu-latest
@@ -438,8 +441,8 @@ jobs:
               groups.setdefault(group_of[key], []).append(b["name"])
           print("groups=" + json.dumps([{"features": g, "targets": " ".join(t)} for g, t in groups.items()]))
           print("pairs=" + json.dumps([
-              {"features": g, "targets": " ".join(t[i:i+2])}
-              for g, t in groups.items() for i in range(0, len(t), 2)
+              {"features": g, "targets": " ".join(t[i:i+4])}
+              for g, t in groups.items() for i in range(0, len(t), 4)
           ]))
           PYTHON
 
@@ -483,6 +486,7 @@ jobs:
           channel: nightly
           variant: ${{ matrix.features }}
           paths: fuzz/target
+          sccache: "false"
 
       # Always let Cargo check the inputs. A fresh checkout changes source timestamps.
       # Force GNU: AddressSanitizer cannot link the static musl default.
@@ -515,7 +519,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Keep two targets per runner so each target gets the full smoke budget.
+  # Keep up to four targets per 4-vCPU runner so each target gets the full smoke budget.
   fuzz:
     name: fuzz (${{ matrix.targets }})
     needs: [fuzz-list, fuzz-build, fuzz-seeds]
@@ -543,7 +547,7 @@ jobs:
           tar -xf seeds.tar -C fuzz
           read -r -a fuzz_targets <<< "$TARGETS"
           # shellcheck disable=SC2016
-          printf '%s\n' "${fuzz_targets[@]}" | xargs -r -n 1 -P 2 bash -o pipefail -c '
+          printf '%s\n' "${fuzz_targets[@]}" | xargs -r -n 1 -P 4 bash -o pipefail -c '
             target=$1
             echo "=== fuzz $target ==="
             mkdir -p "fuzz/artifacts/$target" || exit 1
@@ -591,6 +595,7 @@ jobs:
       - uses: $/.github/actions/setup-rust
         with:
           components: llvm-tools-preview
+          sccache: "false"
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
@@ -612,6 +617,8 @@ jobs:
 
   release-cli:
     runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.head-hash.outputs.sha256 }}
     steps:
       - *checkout
       - uses: $/.github/actions/setup-rust
@@ -619,6 +626,10 @@ jobs:
       # The steps and jobs below reuse this release CLI.
       - name: Build the release CLI and check its size
         run: cargo xtask check-binary-size --artifact cli
+
+      - name: Hash the head splot binary
+        id: head-hash
+        run: echo "sha256=$(sha256sum target/release/splot | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
       - name: Verify upstream AVM corpus hashes (dav2d test data)
         env:
@@ -635,7 +646,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # The BD-rate jobs run this build.
+      # The perf and BD-rate jobs run this build.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: perf-xtask
@@ -654,18 +665,24 @@ jobs:
   release-cli-base:
     runs-on: ubuntu-latest
     outputs:
+      sha256: ${{ steps.base-hash.outputs.sha256 }}
       bd-rate-base-cached: ${{ steps.bd-rate-base.outputs.cache-hit }}
+      bd-rate-spec-changed: ${{ steps.spec-diff.outputs.bd-rate }}
+      perf-spec-changed: ${{ steps.spec-diff.outputs.perf }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
 
-      - name: Hash the BD-rate inputs
-        id: bd-rate-spec
+      - name: Hash the head harness inputs
+        id: head-spec
         env:
-          HASH: ${{ hashFiles('tests/conformance/aom-ctc.toml', 'xtask/src/bd_rate.rs', 'crates/splot-encode/src/xpsnr.rs', 'crates/splot-cli/src/commands/xpsnr.rs') }}
-        run: echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+          BD_HASH: ${{ hashFiles('tests/conformance/aom-ctc.toml', 'xtask/src/bd_rate.rs', 'crates/splot-encode/src/xpsnr.rs', 'crates/splot-cli/src/commands/xpsnr.rs') }}
+          PERF_HASH: ${{ hashFiles('xtask/src/perf.rs', 'xtask/src/encode_perf.rs', 'xtask/perf-client/**') }}
+        run: |
+          echo "bd=$BD_HASH" >> "$GITHUB_OUTPUT"
+          echo "perf=$PERF_HASH" >> "$GITHUB_OUTPUT"
 
       - name: Check out the perf base commit
         id: perf-base
@@ -673,12 +690,23 @@ jobs:
           git checkout --quiet --detach HEAD^1
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: Compare harness inputs against base
+        id: spec-diff
+        env:
+          HEAD_BD: ${{ steps.head-spec.outputs.bd }}
+          BASE_BD: ${{ hashFiles('tests/conformance/aom-ctc.toml', 'xtask/src/bd_rate.rs', 'crates/splot-encode/src/xpsnr.rs', 'crates/splot-cli/src/commands/xpsnr.rs') }}
+          HEAD_PERF: ${{ steps.head-spec.outputs.perf }}
+          BASE_PERF: ${{ hashFiles('xtask/src/perf.rs', 'xtask/src/encode_perf.rs', 'xtask/perf-client/**') }}
+        run: |
+          [ "$HEAD_BD" != "$BASE_BD" ] && echo "bd-rate=true" >> "$GITHUB_OUTPUT" || echo "bd-rate=false" >> "$GITHUB_OUTPUT"
+          [ "$HEAD_PERF" != "$BASE_PERF" ] && echo "perf=true" >> "$GITHUB_OUTPUT" || echo "perf=false" >> "$GITHUB_OUTPUT"
+
       - name: Restore the base BD-rate points
         id: bd-rate-base
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/bd-rate/base-points.csv
-          key: bd-rate-base-${{ runner.os }}-${{ runner.arch }}-${{ steps.perf-base.outputs.sha }}-${{ steps.bd-rate-spec.outputs.hash }}
+          key: bd-rate-base-${{ runner.os }}-${{ runner.arch }}-${{ steps.perf-base.outputs.sha }}-${{ steps.head-spec.outputs.bd }}
 
       - name: Upload the cached base BD-rate points
         if: steps.bd-rate-base.outputs.cache-hit == 'true'
@@ -702,6 +730,10 @@ jobs:
         if: steps.base-binary.outputs.cache-hit != 'true'
         run: cargo build --release -p splot-cli --locked
 
+      - name: Hash the base splot binary
+        id: base-hash
+        run: echo "sha256=$(sha256sum target/release/splot | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: perf-base
@@ -711,6 +743,10 @@ jobs:
 
   perf:
     needs: [release-cli, release-cli-base]
+    if: >-
+      github.event_name == 'push'
+      || needs.release-cli.outputs.sha256 != needs.release-cli-base.outputs.sha256
+      || needs.release-cli-base.outputs.perf-spec-changed == 'true'
     runs-on: ubuntu-latest
     env:
       DYNAMORIO_TAG: release_11.3.0-1
@@ -718,7 +754,6 @@ jobs:
       DYNAMORIO_SHA256: ae02049df5c4daeb82d4087aaa0d38bf58cdd26b38fb6042dccf27cbc32ceed9
     steps:
       - *full-checkout
-      - uses: $/.github/actions/setup-rust
 
       - &download-perf-binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -746,19 +781,22 @@ jobs:
 
       # Decode uses the first allowed CPU. The three encoder samples use the last three.
       - name: Check decode and encode instruction counts
+        env:
+          CARGO_MANIFEST_DIR: ${{ github.workspace }}/xtask
         run: |
           head="$RUNNER_TEMP/perf-head/splot"
           base="$RUNNER_TEMP/perf-base/splot"
-          chmod +x "$head" "$base"
+          xtask="$RUNNER_TEMP/perf-xtask/xtask"
+          chmod +x "$head" "$base" "$xtask"
           set -- --base HEAD^1 --base-bin "$base" --head-bin "$head"
           if [ "$GITHUB_EVENT_NAME" = push ]; then set -- "$@" --report-only; fi
-          cargo xtask perf "$@" &
+          "$xtask" perf "$@" &
           decode=$!
           if (( $(nproc) < 4 )); then
             wait "$decode"
-            cargo xtask encode-perf --runs 1 "$@"
+            "$xtask" encode-perf --runs 1 "$@"
           else
-            cargo xtask encode-perf --runs 1 "$@" &
+            "$xtask" encode-perf --runs 1 "$@" &
             encode=$!
             status=0
             wait "$decode" || status=1
@@ -794,12 +832,16 @@ jobs:
           python3 scripts/check-external-vectors.py aom-ctc target/ctc-clips
 
   # Encodes and scores the points of the BD-rate gate at every preset in CRF, VBR and
-  # CBR across balanced HD and 4K pools. Each shard encodes only head when main cached
-  # the base points, and runs independent points concurrently across the runner's cores.
+  # CBR across balanced HD and 4K pools. Skipped when the release binary and BD-rate
+  # inputs are byte-identical to base.
   bd-rate:
     needs: [release-cli, release-cli-base, bd-rate-clips]
+    if: >-
+      needs.release-cli.outputs.sha256 != needs.release-cli-base.outputs.sha256
+      || needs.release-cli-base.outputs.bd-rate-spec-changed == 'true'
+      || (github.event_name == 'push' && needs.release-cli-base.outputs.bd-rate-base-cached != 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -856,19 +898,38 @@ jobs:
   # Fails when a pull request loses compression in one of the rows. The encoder is
   # deterministic, so an unchanged stream gives exactly 0.
   bd-rate-verdict:
-    needs: bd-rate
+    needs: [release-cli, release-cli-base, bd-rate]
+    if: >-
+      always()
+      && needs.release-cli.result == 'success'
+      && needs.release-cli-base.result == 'success'
+      && (needs.bd-rate.result == 'success' || needs.bd-rate.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - *full-checkout
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Report unchanged binary
+        if: needs.bd-rate.result == 'skipped'
+        run: |
+          echo "### XPSNR BD-rate: skipped" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Release \`splot\` binary and BD-rate inputs are byte-identical to base." >> "$GITHUB_STEP_SUMMARY"
+      - if: needs.bd-rate.result == 'skipped' && github.event_name == 'push'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bd-rate-base
+          path: target/bd-rate
+      - if: needs.bd-rate.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: perf-xtask
           path: ${{ runner.temp }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: needs.bd-rate.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bd-rate-*
           path: ${{ runner.temp }}/bd-rate
       - name: Compare BD-rate and target accuracy with the base commit
+        if: needs.bd-rate.result == 'success'
         env:
           CARGO_MANIFEST_DIR: ${{ github.workspace }}/xtask
         run: |
