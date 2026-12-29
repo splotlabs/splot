@@ -24,6 +24,8 @@ const MAX_BUCKET_ENTRIES: usize = 16;
 const MAX_HASH_SUBBLOCKS: usize = 2;
 const MAX_HASH_CANDIDATES: usize = 8;
 const MAX_DOMINANT_MVS: usize = 4;
+/// The vote of a moved block for a frame vector; that of a still one is 1.
+const MOVED_VOTE: usize = 1024;
 const FULL: i32 = 8;
 
 #[derive(Clone, Copy)]
@@ -46,6 +48,12 @@ impl DenseHashes {
             && y < self.rows
             && self.nonuniform[y * self.cols.div_ceil(16) + x / 16] & (1 << (x % 16)) != 0)
             .then(|| self.hashes[y * self.cols + x])
+    }
+
+    /// The rows of the hashes of every 16th block across and down.
+    fn samples(&self) -> impl Iterator<Item = impl Iterator<Item = Option<u32>>> {
+        let rows = (0..self.rows).step_by(16);
+        rows.map(move |y| (0..self.cols).step_by(16).map(move |x| self.get(x, y)))
     }
 
     /// Keep raster order even when a bucket needs thinning.
@@ -93,13 +101,15 @@ struct BlockHashTable {
 /// at every quantizer of the reference.
 pub(crate) struct SourceHashTables {
     hash8: BlockHashTable,
+    /// The [`DenseHashes::samples`] of the 8x8 blocks: a full bucket of `hash8`
+    /// has only some of its blocks.
+    samples8: Vec<Vec<Option<u32>>>,
     hash4: Option<BlockHashTable>,
 }
 
 struct RefHashTables {
     tables: Arc<SourceHashTables>,
-    dominant: [(i32, i32); MAX_DOMINANT_MVS],
-    dominant_len: usize,
+    dominant: Vec<(i32, i32)>,
 }
 
 /// Block hashes of a source frame and the hash tables of its unscaled
@@ -239,8 +249,10 @@ impl SourceHashTables {
             let mut buckets = vec![Bucket::default(); HASH_BUCKETS];
             let mut table =
                 |hashes: &DenseHashes, side| BlockHashTable::build(hashes, side, &mut buckets);
+            let dense8 = hashes_8x8(backend, plane, 1);
             Self {
-                hash8: table(&hashes_8x8(backend, plane, 1), 8),
+                hash8: table(&dense8, 8),
+                samples8: dense8.samples().map(Iterator::collect).collect(),
                 hash4: build_4x4.then(|| table(&hashes_4x4(backend, plane), 4)),
             }
         })
@@ -313,47 +325,65 @@ impl BlockHashTable {
     }
 }
 
-fn dominant_frame_mvs(
-    src8: &DenseHashes,
-    hash8: &BlockHashTable,
-) -> ([(i32, i32); MAX_DOMINANT_MVS], usize) {
-    let mut votes = [(0i32, 0i32, 0u16); 32];
-    let mut nvotes = 0usize;
-    for sy in (0..src8.rows).step_by(16) {
-        for sx in (0..src8.cols).step_by(16) {
-            let Some(hash) = src8.get(sx, sy) else {
+/// The main vectors of the blocks of `src8` in `reference`, the best first:
+/// each has the most votes of the blocks that no vector before it explains,
+/// then the most votes of all. A block that is not the same in its own place
+/// has moved: its vote, which its equal blocks share, outweighs those of still
+/// blocks. The extension of the source past the edges of the reference has no
+/// vote.
+fn dominant_frame_mvs(src8: &DenseHashes, reference: &SourceHashTables) -> Vec<(i32, i32)> {
+    let mut votes = Vec::new();
+    let mut explained = Vec::new();
+    for (row, (hashes, before)) in src8.samples().zip(&reference.samples8).enumerate() {
+        for (col, (hash, &before)) in hashes.zip(before).enumerate() {
+            let Some(hash) = hash else {
                 continue;
             };
-            let matches = || hash8.bucket(hash).iter().filter(|e| e.hash == hash);
-            if matches().count() > 4 {
-                continue;
-            }
-            for entry in matches() {
-                let dx = (entry.packed_xy & 0xFFFF) as i32 - sx as i32;
-                let dy = (entry.packed_xy >> 16) as i32 - sy as i32;
-                if (dx, dy) == (0, 0) {
-                    continue;
-                }
-                if let Some(vote) = votes[..nvotes].iter_mut().find(|v| (v.0, v.1) == (dx, dy)) {
-                    vote.2 = vote.2.saturating_add(1);
-                } else if nvotes < votes.len() {
-                    votes[nvotes] = (dx, dy, 1);
-                    nvotes += 1;
-                }
+            let equal = || {
+                let bucket = reference.hash8.bucket(hash).iter();
+                bucket.filter(|entry| entry.hash == hash)
+            };
+            let count = equal().count();
+            if (1..=4).contains(&count) {
+                let still = before == Some(hash);
+                let weight = if still { 1 } else { MOVED_VOTE / count };
+                let block = explained.len();
+                explained.push(false);
+                votes.extend(equal().map(|entry| {
+                    let (x, y) = (entry.packed_xy & 0xFFFF, entry.packed_xy >> 16);
+                    let mv = (x as i32 - 16 * col as i32, y as i32 - 16 * row as i32);
+                    (mv, block, weight)
+                }));
             }
         }
     }
-    votes[..nvotes].sort_unstable_by_key(|vote| core::cmp::Reverse(vote.2));
-    let mut out = [(0i32, 0i32); MAX_DOMINANT_MVS];
-    let mut len = 0usize;
-    for &(dx, dy, cnt) in &votes[..nvotes] {
-        if cnt < 2 || len >= MAX_DOMINANT_MVS {
+    votes.sort_unstable_by_key(|&(mv, ..)| mv);
+    let mut runs: Vec<_> = votes
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter(|run| run.len() >= 2 && run[0].0 != (0, 0))
+        .collect();
+    let mut mvs = Vec::with_capacity(MAX_DOMINANT_MVS);
+    while mvs.len() < MAX_DOMINANT_MVS {
+        let main = (0..runs.len()).min_by_key(|&i| {
+            let (mut new, mut all) = (0, 0);
+            for &(_, block, weight) in runs[i] {
+                new += if explained[block] { 0 } else { weight };
+                all += weight;
+            }
+            let (dx, dy) = runs[i][0].0;
+            let order = (dx.abs() + dy.abs(), dx, dy);
+            (core::cmp::Reverse((new, all)), order)
+        });
+        let Some(main) = main else {
             break;
+        };
+        let main = runs.swap_remove(main);
+        mvs.push(main[0].0);
+        for &(_, block, _) in main {
+            explained[block] = true;
         }
-        out[len] = (dx, dy);
-        len += 1;
     }
-    (out, len)
+    mvs
 }
 
 impl InterHashIndex {
@@ -377,12 +407,8 @@ impl InterHashIndex {
             .enumerate()
             .map(|(idx, tables)| {
                 let tables = tables.filter(|_| !(fast && idx > 0))?;
-                let (dominant, dominant_len) = dominant_frame_mvs(&source8, &tables.hash8);
-                Some(RefHashTables {
-                    tables,
-                    dominant,
-                    dominant_len,
-                })
+                let dominant = dominant_frame_mvs(&source8, &tables);
+                Some(RefHashTables { tables, dominant })
             })
             .collect();
         Some(Self {
@@ -395,7 +421,7 @@ impl InterHashIndex {
 
     pub(crate) fn dominant(&self, ref_frame: usize) -> &[(i32, i32)] {
         match self.refs.get(ref_frame).and_then(Option::as_ref) {
-            Some(rt) => &rt.dominant[..rt.dominant_len],
+            Some(rt) => &rt.dominant,
             None => &[],
         }
     }
@@ -423,7 +449,7 @@ impl InterHashIndex {
             Some((u64::from(sad) + rate(dx * FULL, dy * FULL), sad))
         };
         let mut best: Option<((i32, i32), u64, u32)> = None;
-        for &(dx, dy) in &rt.dominant[..rt.dominant_len] {
+        for &(dx, dy) in &rt.dominant {
             if let Some((cost, sad)) = score(dx, dy)
                 && best.is_none_or(|(_, bc, _)| cost < bc)
             {
@@ -673,6 +699,64 @@ mod tests {
         }
         check::<u8>();
         check::<u16>();
+    }
+
+    /// A drawn sample that depends on all bits of its place.
+    fn ink(x: usize, y: usize) -> u8 {
+        let mut ink = (((y << 16) | x) as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ink = (ink ^ (ink >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        if ink >> 63 == 0 { 20 } else { 230 }
+    }
+
+    /// The main vectors from one frame to the next. Past its edges, the source
+    /// of a search has copies of them.
+    fn mains(
+        before: impl Fn(usize, usize) -> u8,
+        now: impl Fn(usize, usize) -> u8,
+    ) -> Vec<(i32, i32)> {
+        let plane = |sample: &dyn Fn(usize, usize) -> u8, (width, height)| {
+            Plane::build(width, height, 0, |y, row| {
+                for (x, out) in row.iter_mut().enumerate() {
+                    *out = sample(x.min(639), y.min(359));
+                }
+            })
+        };
+        let backend = crate::simd_backend();
+        let reference = plane(&before, (640, 360));
+        let tables = SourceHashTables::of_luma(backend, reference.visible().unwrap(), false);
+        let source = plane(&now, (704, 424));
+        let index = InterHashIndex::build(backend, &source, [tables.map(Arc::new)], false, false);
+        index.unwrap().dominant(0).to_vec()
+    }
+
+    /// Each glyph of the header is there twice, at its own distance.
+    #[test]
+    fn a_page_moves_by_its_scroll_under_a_still_header() {
+        let page = |scroll| {
+            move |x: usize, y: usize| match y {
+                0..48 => ink(x / 16 * (x / 16) % 41 * 16 + x % 16, 1000 + y),
+                _ => ink(x, y + scroll),
+            }
+        };
+        for (before, now) in [(40, 3), (40, 41), (40, 77), (40, 340), (340, 40)] {
+            let first = mains(page(before), page(now)).first().copied();
+            assert_eq!(first, Some((0, now as i32 - before as i32)));
+        }
+    }
+
+    /// The page repeats every 100 rows, so many blocks agree on the distances to
+    /// the copies, which show nothing that the scroll does not.
+    #[test]
+    fn a_picture_has_a_main_vector_beside_a_page_that_repeats() {
+        let page = |scroll: usize, left: usize| {
+            move |x: usize, y: usize| match (x.wrapping_sub(left), y) {
+                (0..160, 200..264) => ink(x - left, 2000 + y),
+                _ => ink(x, (y + scroll) % 100),
+            }
+        };
+        let mvs = mains(page(0, 400), page(7, 410));
+        assert_eq!(mvs[0], (0, 7));
+        assert!(mvs.contains(&(-10, 0)), "{mvs:?}");
     }
 
     fn frame(bit_depth: BitDepth, luma: impl Fn(usize, usize) -> u16) -> SourceFrame {
