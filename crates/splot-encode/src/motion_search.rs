@@ -296,7 +296,7 @@ impl MotionSearch {
         pred: MotionVector,
         vertical_axis: bool,
     ) -> Result<MotionVector> {
-        self.fast_subpel(syntax, ref_frame, block, mv, pred, vertical_axis)
+        self.subpel_refine(syntax, ref_frame, block, mv, pred, (true, vertical_axis))
     }
 
     /// Whether `block` skips the predictions from two references: one with
@@ -489,7 +489,7 @@ impl MotionSearch {
             if exact {
                 return Ok(mv);
             }
-            return self.fast_subpel(syntax, ref_frame, block, mv, pred, vertical_axis);
+            return self.subpel_refine(syntax, ref_frame, block, mv, pred, (true, vertical_axis));
         }
         let (_, _, width, height) = block;
         let coarse = (width.min(height).ilog2().saturating_sub(2) as usize).min(self.max_level());
@@ -845,18 +845,6 @@ impl MotionSearch {
         }
     }
 
-    fn fast_subpel(
-        &self,
-        syntax: &IntraTileSyntax,
-        ref_frame: usize,
-        block: (usize, usize, usize, usize),
-        mv: MotionVector,
-        pred: MotionVector,
-        vertical_axis: bool,
-    ) -> Result<MotionVector> {
-        self.subpel_refine(syntax, ref_frame, block, mv, pred, (true, vertical_axis))
-    }
-
     /// The signs `(row, col)` from the whole-sample vector `mv` to its cheaper
     /// vertical and horizontal neighbours.
     fn cheaper_sides(
@@ -873,17 +861,11 @@ impl MotionSearch {
                 col: mv.col + dc * FULL,
             };
             let at = (mv.col / FULL, mv.row / FULL);
-            let sad = by_depth!(matched.as_ref()?, matched => matched.sad(at))?;
-            Some(u64::from(sad) + self.rate(mv, pred))
+            let matched = matched.as_ref();
+            let sad = matched.and_then(|matched| by_depth!(matched, matched => matched.sad(at)));
+            sad.map_or(u64::MAX, |sad| u64::from(sad) + self.rate(mv, pred))
         });
-        let sign = |before: Option<u64>, after: Option<u64>| {
-            let max = u64::MAX;
-            if before.unwrap_or(max) <= after.unwrap_or(max) {
-                -1
-            } else {
-                1
-            }
-        };
+        let sign = |before, after| if before <= after { -1 } else { 1 };
         (sign(up, down), sign(left, right))
     }
 
