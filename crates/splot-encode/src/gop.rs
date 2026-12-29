@@ -121,6 +121,9 @@ pub(crate) struct GopFrame {
     /// The display indices of its scene: from a scene cut or a closed-loop key
     /// frame up to the next one that is known when the frame is planned.
     pub(crate) scene: Range<u64>,
+    /// The slots of stored leaves that it does not reference but waits for:
+    /// `OrderHint` counts from the newest shown frame in any slot (§ 5.18.2).
+    pub(crate) hint_slots: u32,
 }
 
 impl GopFrame {
@@ -455,9 +458,10 @@ impl GopPlanner {
 
     /// The planner whose frames reference only the lower layers of their
     /// mini-GOP and the mini-GOPs before it, and whose base frames reference
-    /// only base frames and frames that are stored although they were shown. So
-    /// the frames of a layer do not wait for each other, and a mini-GOP starts
-    /// after the base frame of the one before it.
+    /// only base frames. So the frames of a layer do not wait for each other, and
+    /// a mini-GOP starts after the base frame of the one before it. Once no slot
+    /// holds the key frame, the last two base frames stay in the slots longer
+    /// than the upper layers.
     pub(crate) fn with_free_siblings(self, free_siblings: bool) -> Self {
         Self {
             free_siblings,
@@ -1186,10 +1190,10 @@ impl GopPlanner {
             (Some(slot), 1 << slot)
         };
         let held_slots = self.held_slots(0..pool_end, |_| true);
-        let mut ref_slots = if self.free_siblings {
-            self.free_sibling_slots(layer)
+        let (mut ref_slots, hint_slots) = if self.free_siblings {
+            self.free_sibling_slots(layer, held_slots)
         } else {
-            held_slots
+            (held_slots, 0)
         };
         if display_index != self.scene.start {
             ref_slots &= self.held_slots(0..pool_end, |held| self.in_scene(held));
@@ -1243,6 +1247,7 @@ impl GopPlanner {
             leading: self.leading(display_index),
             switch,
             scene: self.scene,
+            hint_slots,
         };
         self.next_frame += 1;
         self.after_output = closes_temporal_unit;
@@ -1259,14 +1264,23 @@ impl GopPlanner {
     }
 
     /// The slots that a frame of `layer` references under
-    /// [`Self::with_free_siblings`]. A frame that is stored although it was
-    /// shown is above all later frames, because their order hints count from it
-    /// (§ 5.18.2).
-    fn free_sibling_slots(&self, layer: u8) -> u32 {
-        self.held_slots(0..self.ref_slots, |held| {
+    /// [`Self::with_free_siblings`], and its [`GopFrame::hint_slots`]. A leaf that
+    /// is stored for the order hints is above all later frames. A base frame does
+    /// not reference it, nor does a frame that codes its map once the leaf is
+    /// older than the longest mini-GOP.
+    fn free_sibling_slots(&self, layer: u8, held_slots: u32) -> (u32, u32) {
+        let slots = self.held_slots(0..self.ref_slots, |held| {
             let earlier = held.display_index < self.next_display;
             held.shown || held.layer < layer.max(1) || layer > 0 && earlier
-        })
+        });
+        if layer > 0 && slots == held_slots {
+            return (slots, 0);
+        }
+        let leaves = self.held_slots(0..self.ref_slots, |held| {
+            let old = held.display_index + self.mini_gop_size < self.next_display;
+            held.shown && held.layer > 0 && (layer == 0 || old)
+        });
+        (slots & !leaves, leaves)
     }
 
     /// Codes the embedded quality refinement layer (`obu_mlayer_id = 1`) for
@@ -1321,6 +1335,7 @@ impl GopPlanner {
             leading: false,
             switch: None,
             scene: self.scene,
+            hint_slots: 0,
         };
         self.next_frame += 1;
         self.after_output = true;
@@ -1373,6 +1388,7 @@ impl GopPlanner {
             leading: false,
             switch: Some(SwitchKind::Ras),
             scene: self.scene,
+            hint_slots: 0,
             tlayer: TemporalLayerId::BASE,
             mlayer: EmbeddedLayerId::BASE,
         };
@@ -1417,7 +1433,8 @@ impl GopPlanner {
 
     /// An empty slot, else the slot of the oldest frame no show-existing
     /// frame waits for, other than the newest frame shown when coded; a shown
-    /// frame, which becomes the newest shown frame, may take that one last.
+    /// frame, which becomes the newest shown frame, may take that one last. The
+    /// base frames that [`Self::with_free_siblings`] keeps go after the others.
     /// A slot of a lower temporal layer than `tlayer` is never taken.
     fn refresh_slot_in(
         &self,
@@ -1437,7 +1454,13 @@ impl GopPlanner {
         let pinned = (self.switch_kind == SwitchKind::Ras && self.switch_frames > 0)
             .then(|| self.key_slot())
             .flatten();
+        let keeps_bases = self.free_siblings && self.key_slot().is_none();
+        let is_last_base = |base: &Slot| {
+            let newer = |held: &Slot| held.layer == 0 && held.display_index > base.display_index;
+            base.layer == 0 && self.held_slots(range.clone(), newer).count_ones() < 2
+        };
         range
+            .clone()
             .filter(|&slot| Some(slot) != pinned)
             .filter_map(|slot| {
                 self.slots[slot]
@@ -1449,6 +1472,7 @@ impl GopPlanner {
                     .map(|held| {
                         (
                             Some(held.display_index) == newest_shown,
+                            keeps_bases && is_last_base(&held),
                             held.display_index,
                             slot,
                         )
@@ -1515,12 +1539,13 @@ pub(crate) fn next_wave(steps: &[GopStep], overlap: bool) -> &[GopStep] {
 }
 
 /// The positions in `earlier`, the frames that code before `frame`, of the last
-/// ones to refresh each slot that `frame` references, in coding order.
+/// ones to refresh each slot that `frame` references or takes its order hint
+/// from, in coding order.
 pub(crate) fn frames_before<'a>(
     earlier: impl DoubleEndedIterator<Item = &'a GopFrame> + ExactSizeIterator,
     frame: &GopFrame,
 ) -> Vec<usize> {
-    let mut slots = frame.ref_slots;
+    let mut slots = frame.ref_slots | frame.hint_slots;
     let mut before = Vec::new();
     for (index, other) in earlier.enumerate().rev() {
         if other.refresh_frame_flags & slots != 0 {
