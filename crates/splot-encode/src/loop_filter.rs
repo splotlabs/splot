@@ -32,7 +32,9 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::{CdefOnSkipTxfm, SequenceHeader, SuperblockSize};
 use splot_core::symbol::Symbol;
 use splot_parallel::WorkerPool;
-use splot_recon::{DecodedFrameInfo, PixelFormat, PlaneSize};
+use splot_recon::{
+    CDEF_UV_DIR, CdefErrorSearch, CdefStrengths, DecodedFrameInfo, PixelFormat, PlaneSize,
+};
 
 use crate::error::{Error, Result};
 use crate::frame::by_depth;
@@ -48,7 +50,7 @@ use crate::tile_writer::{
 };
 
 pub(crate) use samples::frame_sse;
-use samples::{FilterFrames, PLANES, Region, Stage};
+use samples::{CdefMeasure, FilterFrames, PLANES, Region, Stage};
 
 /// `(pri, sec)` CDEF strengths in the order the search tries them.
 pub(crate) const CDEF_LADDER: [(u8, u8); 16] = [
@@ -1238,10 +1240,76 @@ impl Search<'_> {
 
     /// Evaluates each CDEF `(pri, sec)` candidate on the deblocked frame and
     /// returns per-unit `(luma, chroma)` SSE over the [`Self::cdef_regions`]
-    /// `regions`. `(0, 0)` measures the deblocked frame without a CDEF run. The
-    /// candidates share one parsed header, which differs only in the strength set.
+    /// `regions`. More than two candidates share one pass over the blocks,
+    /// which writes no frame.
     #[inline(never)]
     fn cdef_candidate_sse(
+        &self,
+        candidates: Vec<(u8, u8)>,
+        cdef_indices: &[Option<usize>],
+        (regions, planes): (&[Region], usize),
+        (on_skip, damping, has_chroma, keep_frame): (bool, u8, bool, bool),
+    ) -> Result<CdefCandidateSse> {
+        let core = self.first_pass;
+        let special = core.lossless_info.as_ref();
+        let special = special.is_some_and(|info| info.has_lossless_segment)
+            || core
+                .inter
+                .as_ref()
+                .is_some_and(|inter| inter.use_bru == Some(true));
+        let args = (on_skip, damping, has_chroma, keep_frame);
+        if candidates.len() <= 2 || planes != PLANES.len() || special {
+            return self.cdef_filtered_sse(candidates, cdef_indices, (regions, planes), args);
+        }
+        let format = self.info.pixel_format();
+        let strengths: Vec<CdefStrengths> = candidates
+            .iter()
+            .map(|&(pri, sec)| CdefStrengths {
+                y_pri: pri.into(),
+                y_sec: sec.into(),
+                uv_pri: pri.into(),
+                uv_sec: sec.into(),
+                damping: damping.into(),
+                coeff_shift: u32::from(self.info.bit_depth().bits()) - 8,
+                uv_dir: CDEF_UV_DIR[usize::from(format.subsampling_x())]
+                    [usize::from(format.subsampling_y())],
+            })
+            .collect();
+        let (rows, cols) = self.cdef_grid();
+        let luma = self.info.storage_luma_size();
+        let mi_size = (luma.height().div_ceil(4), luma.width().div_ceil(4));
+        let measure = CdefMeasure {
+            search: CdefErrorSearch::new(&strengths),
+            strengths: strengths.len(),
+            blocks: self.recorder.cdef_blocks(on_skip, mi_size),
+            regions,
+            cols,
+        };
+        let rows = map_tiles(self.pool, (0..rows).collect(), |row| {
+            self.frames.cdef_errors(core, &measure, row)
+        })?;
+        let sse = (0..strengths.len())
+            .map(|at| {
+                let units = rows
+                    .iter()
+                    .flat_map(|row| row.iter().skip(at * cols).take(cols));
+                units.copied().collect()
+            })
+            .collect();
+        #[cfg(debug_assertions)]
+        {
+            let filtered =
+                self.cdef_filtered_sse(candidates, cdef_indices, (regions, planes), args)?;
+            assert_eq!(sse, filtered.0, "CDEF errors without a filtered frame");
+        }
+        Ok((sse, None))
+    }
+
+    /// [`Self::cdef_candidate_sse`] from a filtered frame of each candidate.
+    /// `(0, 0)` measures the deblocked frame without a CDEF run. The
+    /// candidates share one parsed header, which differs only in the strength
+    /// set.
+    fn cdef_filtered_sse(
         &self,
         candidates: Vec<(u8, u8)>,
         cdef_indices: &[Option<usize>],

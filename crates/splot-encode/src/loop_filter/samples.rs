@@ -28,9 +28,11 @@ use crate::kernels::wiener::{LumaAccumulator, WienerStats};
 use crate::padded_source::{PaddedSource, Source};
 
 mod ccso;
+mod cdef;
 mod gdf;
 mod wiener;
 
+pub(super) use cdef::CdefMeasure;
 use gdf::GdfErrors;
 
 /// A plane and the `(left, top, width, height)` to measure in it.
@@ -174,6 +176,12 @@ impl<'a> FilterFrames<'a> {
             planes: (usize, bool),
             ladder: &[(u8, u8, u8)]
         ) -> Result<UnitRow>;
+        pub(crate) fn cdef_errors(
+            &self,
+            core: &FrameHeaderCore,
+            measure: &CdefMeasure<'_>,
+            row: usize
+        ) -> Result<Vec<(u64, u64)>>;
         pub(crate) fn gdf_sums(
             &self,
             core: &FrameHeaderCore,

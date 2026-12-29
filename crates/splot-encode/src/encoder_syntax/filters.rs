@@ -365,6 +365,24 @@ impl FilterRecorder {
             .collect()
     }
 
+    /// Whether CDEF filters each 8x8 block of a frame of `rows` by `cols` 4x4
+    /// units, in raster order: every block `on_skip`, else each one that a
+    /// block without `skip` covers (§ 7.18).
+    pub(crate) fn cdef_blocks(&self, on_skip: bool, (rows, cols): (usize, usize)) -> Vec<bool> {
+        let (rows, cols) = (rows.div_ceil(2), cols.div_ceil(2));
+        let mut blocks = vec![on_skip; rows * cols];
+        for tx in self.tx_skip.iter().filter(|tx| !tx.skip_flag && !on_skip) {
+            let (row, col) = (usize::from(tx.row), usize::from(tx.col));
+            let right = (col + usize::from(tx.cols)).div_ceil(2).min(cols);
+            for row in row / 2..(row + usize::from(tx.rows)).div_ceil(2).min(rows) {
+                if let Some(blocks) = blocks.get_mut(row * cols + col / 2..row * cols + right) {
+                    blocks.fill(true);
+                }
+            }
+        }
+        blocks
+    }
+
     /// Whether a block has `skip` equal to `skipped`.
     pub(crate) fn has_blocks(&self, skipped: bool) -> bool {
         self.tx_skip.iter().any(|tx| tx.skip_flag == skipped)
