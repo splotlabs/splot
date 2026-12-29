@@ -925,7 +925,7 @@ impl Encoder {
             }
             tries.push((stats.qp, stats.bits));
             let depth = self.config.bit_depth;
-            let has_buffer = self.buffer.is_some();
+            let has_buffer = self.reservoir.is_some();
             let sizes = |room| if has_buffer { room / 2 } else { 0 }..=room;
             let Some(qp) = room.and_then(|room| recode_qindex(&tries, sizes(room), depth)) else {
                 break;
@@ -952,8 +952,12 @@ impl Encoder {
                 None => code(),
             }?;
         }
-        if let Some(buffer) = &mut self.buffer {
-            buffer.add(coded.1.bits);
+        if let Some(reservoir) = &mut self.reservoir {
+            reservoir
+                .add(coded.1.bits, false)
+                .map_err(|_| Error::Unsupported {
+                    what: "reservoir rejected coded frame",
+                })?;
         }
         Ok(coded)
     }
