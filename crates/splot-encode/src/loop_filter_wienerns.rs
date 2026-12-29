@@ -31,7 +31,7 @@ use splot_parallel::WorkerPool;
 use splot_recon::{DecodedFrameInfo, PC_WIENER_LUT_CLASSES};
 
 use super::ccso::rd;
-use super::samples::{FilterFrames, Region, Stage};
+use super::samples::{FilterFrames, Region, RestoredPart, Stage};
 use super::{Search, coding};
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
@@ -737,7 +737,11 @@ impl Search<'_> {
             let on = units
                 .filter(|((_, unit), _)| unit.plane == *plane && lr_on.get(unit) == Some(kind));
             let blocks = on.flat_map(|(_, blocks)| blocks.iter().map(|block| block.rect));
-            (frame, *plane, blocks.collect())
+            RestoredPart {
+                frame,
+                plane: *plane,
+                rects: blocks.collect(),
+            }
         });
         self.frames.assemble(parts.collect())
     }
