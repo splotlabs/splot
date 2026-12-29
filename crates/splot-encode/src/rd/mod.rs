@@ -20,6 +20,14 @@ use splot_recon::{BitDepth, PlaneId};
 
 use crate::tile_writer::Result;
 
+/// The 8-bit qindex whose quantizer step is that of `qindex` relative to the
+/// sample range: the step doubles every 24 qindex (§ 7.14.2) and the range every
+/// bit. Limits on a qindex compare this value.
+#[must_use]
+pub(crate) const fn qindex_8bit(qindex: u32, bit_depth: BitDepth) -> u32 {
+    qindex.saturating_sub(24 * (bit_depth.bits() as u32 - 8))
+}
+
 /// A rate in units of `1 / 256` bit. Sums saturate, so [`Bits::IMPOSSIBLE`] stays impossible.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Bits(pub(crate) u64);
