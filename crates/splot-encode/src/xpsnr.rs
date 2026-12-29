@@ -86,65 +86,66 @@ impl Activity {
         let ratio = (samples as f64 / UHD).max(1e-5);
         let mean_activity = (16.0 * f64::from(2 * depth - 9).exp2() / ratio.sqrt()).sqrt();
         let least = f64::from(depth - 6).exp2();
-        let mut weights: Vec<f64> = self
-            .blocks()
-            .map(|([spatial, temporal], samples, filtered)| {
-                let activity = if filtered > 0 {
-                    let spatial = spatial as f64 / f64::from(filtered);
-                    (spatial + 2.0 * temporal as f64 / f64::from(samples)).max(least)
-                } else {
-                    1.0
-                };
-                mean_activity / activity
-            })
-            .collect();
-        self.limit(&mut weights);
+        let weights = self.block_weights(|[spatial, temporal], samples, filtered| {
+            let activity = if filtered > 0 {
+                let spatial = spatial as f64 / f64::from(filtered);
+                (spatial + 2.0 * temporal as f64 / f64::from(samples)).max(least)
+            } else {
+                1.0
+            };
+            mean_activity / activity
+        });
         (self.block, weights)
     }
 
-    /// The spatial and the temporal sum of each block, its samples, and those of
-    /// them that the spatial filter reaches.
-    fn blocks(&self) -> impl Iterator<Item = ([u64; 2], u32, u32)> {
+    /// The `weight` of each block from its spatial and temporal sum, its samples, and
+    /// those of them that the spatial filter reaches. In a small frame, the largest
+    /// weight of its neighbours limits it. All weights are above zero.
+    fn block_weights<W: Copy + Default + PartialOrd>(
+        &self,
+        weight: impl Fn([u64; 2], u32, u32) -> W,
+    ) -> Vec<W> {
         let (width, height) = self.size;
         let coarse = width * height > MAX_FINE_SAMPLES;
         let reach = if coarse { 2 } else { 1 };
-        let extent = move |start: usize, end: usize| {
+        let extent = |start: usize, end: usize| {
             let length = self.block.min(end - start);
             let first = if start == 0 { reach } else { 0 };
             let last = if start + length == end { reach } else { 0 };
             (length as u32, length.saturating_sub(first + last) as u32)
         };
         let columns = width.div_ceil(self.block.max(1));
-        self.sums.iter().enumerate().map(move |(at, &sums)| {
-            let (across, inner_across) = extent(at % columns * self.block, width);
-            let (down, inner_down) = extent(at / columns * self.block, height);
-            (sums, across * down, inner_across * inner_down)
-        })
-    }
-
-    /// Limits each weight of a small frame to the largest of its neighbours.
-    fn limit<W: Copy + PartialOrd>(&self, weights: &mut [W]) {
-        let (width, height) = self.size;
+        let across: Vec<_> = (0..columns)
+            .map(|column| extent(column * self.block, width))
+            .collect();
+        let mut weights = Vec::with_capacity(self.sums.len());
+        for (row, sums) in self.sums.chunks(columns).enumerate() {
+            let (down, inner_down) = extent(row * self.block, height);
+            weights.extend(
+                sums.iter().zip(&across).map(|(&sums, &(across, inner))| {
+                    weight(sums, across * down, inner * inner_down)
+                }),
+            );
+        }
         if width * height > MAX_LIMITED_SAMPLES {
-            return;
+            return weights;
         }
-        let columns = width.div_ceil(self.block.max(1));
-        for at in 0..weights.len() {
-            let column = at % columns;
-            let neighbours = [
-                (column > 0).then(|| weights[at - 1]),
-                (column + 1 < columns)
-                    .then(|| weights.get(at + 1).copied())
-                    .flatten(),
-                at.checked_sub(columns).map(|above| weights[above]),
-            ];
-            let neighbours = neighbours.into_iter().flatten();
-            if let Some(limit) = neighbours.reduce(|a, b| if b > a { b } else { a })
-                && limit < weights[at]
-            {
-                weights[at] = limit;
+        let larger = |a: W, b: W| if b > a { b } else { a };
+        let mut above: &[W] = &[];
+        for row in weights.chunks_mut(columns) {
+            let mut left = W::default();
+            for column in 0..row.len() {
+                let right = row.get(column + 1).copied().unwrap_or_default();
+                let up = above.get(column).copied().unwrap_or_default();
+                let limit = larger(larger(left, right), up);
+                if limit > W::default() && limit < row[column] {
+                    row[column] = limit;
+                }
+                left = row[column];
             }
+            above = row;
         }
+        weights
     }
 
     /// How visible an error is in each block of a `(columns, rows)` grid of `side`
@@ -153,39 +154,40 @@ impl Activity {
     /// background, has no error to weigh and the visibility 0.
     pub(crate) fn visibility(&self, (columns, rows, side): (usize, usize, usize)) -> Vec<u32> {
         let least = 256 << (self.bit_depth.bits() - 6);
-        let mut weights: Vec<_> = self
-            .blocks()
-            .map(|([spatial, temporal], samples, filtered)| {
-                let spatial = spatial * 256 / u64::from(filtered.max(1));
-                let temporal = 2 * temporal * 256 / u64::from(samples.max(1));
-                (1 << 32) / (spatial + temporal).max(least)
-            })
-            .collect();
-        self.limit(&mut weights);
+        let mut weights = self.block_weights(|[spatial, temporal], samples, filtered| {
+            let spatial = spatial * 256 / u64::from(filtered.max(1));
+            let temporal = 2 * temporal * 256 / u64::from(samples.max(1));
+            (1 << 32) / (spatial + temporal).max(least)
+        });
         for (weight, sums) in weights.iter_mut().zip(&self.sums) {
             *weight *= u64::from(*sums != [0; 2]);
         }
-        let across = self.size.0.div_ceil(self.block.max(1));
-        let parts = |at: usize, size: usize| {
-            let (start, end) = (at * side, ((at + 1) * side).min(size));
-            let block = self.block.max(1);
-            (start / block..end.div_ceil(block)).map(move |part| {
-                let length = ((part + 1) * block).min(end) - (part * block).max(start);
-                (part, length as u64)
+        let block = self.block.max(1);
+        let overlaps = |count: usize, size: usize| {
+            (0..count).flat_map(move |at| {
+                let (start, end) = (at * side, ((at + 1) * side).min(size));
+                (start / block..end.div_ceil(block)).map(move |part| {
+                    let length = ((part + 1) * block).min(end) - (part * block).max(start);
+                    (at, part, length as u64)
+                })
             })
         };
-        let mean = |at: usize| {
-            let (mut sum, mut samples) = (0, 0);
-            for (row, height) in parts(at / columns, self.size.1) {
-                for (column, width) in parts(at % columns, self.size.0) {
-                    let weight = weights.get(row * across + column).copied();
-                    sum += weight.unwrap_or(0) * width * height;
-                    samples += width * height;
-                }
+        let across: Vec<_> = overlaps(columns, self.size.0).collect();
+        let mut means = vec![(0, 0); columns * rows];
+        for (row, part, height) in overlaps(rows, self.size.1) {
+            let weights = weights.chunks(self.size.0.div_ceil(block)).nth(part);
+            let weights = weights.unwrap_or_default();
+            let means = &mut means[row * columns..][..columns];
+            for &(column, part, width) in &across {
+                let (sum, samples) = &mut means[column];
+                *sum += weights.get(part).copied().unwrap_or(0) * width * height;
+                *samples += width * height;
             }
-            (sum / samples.max(1)) as u32
-        };
-        (0..columns * rows).map(mean).collect()
+        }
+        let means = means.into_iter();
+        means
+            .map(|(sum, samples)| (sum / samples.max(1)) as u32)
+            .collect()
     }
 }
 
