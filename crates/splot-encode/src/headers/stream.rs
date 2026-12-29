@@ -277,6 +277,9 @@ pub struct EncoderToolFlags {
     /// `seq_max_bvp_drl_bits_minus_1` (§ 5.4.6), `0..=2`: IntraBC leaves code
     /// `RefMvIdx` below `seq_max_bvp_drl_bits_minus_1 + 2` (§ 5.20.5.4).
     pub max_bvp_drl_bits_minus_1: u32,
+    /// `num_same_ref_compound` of 2 (§ 5.4.6): each of the first two ranked
+    /// references may pair with itself in a compound block (§ 5.20.7.11).
+    pub same_ref_compound: bool,
     /// `enable_adaptive_mvd`, `enable_mvd_sign_derive` and
     /// `enable_flex_mvres` (§ 5.4.6).
     pub mvd_tools: [bool; 3],
@@ -1078,10 +1081,6 @@ const fn profile_allows_mlayer(profile: ProfileIdc, max_mlayer_id: EmbeddedLayer
     }
 }
 
-/// `num_same_ref_compound`: the first two ranked references may pair with
-/// themselves in a compound block (§ 5.20.7.11).
-const NUM_SAME_REF_COMPOUND: u32 = 2;
-
 /// § 5.4.6 for a non-single-picture header with the motion vector prediction,
 /// difference and compound tools of `tools` and every other inter tool off.
 /// The § 5.4.6 elements that a `single_picture_header_flag = 1` header codes;
@@ -1146,7 +1145,7 @@ fn write_inter_config(w: &mut BitWriter, tools: EncoderToolFlags) -> Result<(), 
     w.write_flag(false)?; // allow_frame_max_drl_bits
     w.write_ns(tools.max_bvp_drl_bits_minus_1, 3)?; // ns(MAX_REF_BV_STACK_SIZE - 1)
     w.write_flag(false)?; // allow_frame_max_bvp_drl_bits
-    w.write_bits(NUM_SAME_REF_COMPOUND, 2)?;
+    w.write_bits(if tools.same_ref_compound { 2 } else { 0 }, 2)?; // num_same_ref_compound
     w.write_flag(tools.tip)?; // enable_tip
     if tools.tip {
         w.write_flag(!tools.tip_output)?; // disable_tip_output

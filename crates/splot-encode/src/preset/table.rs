@@ -349,7 +349,7 @@ preset_table! {
         "Allow motion trajectory projection. Requires mv_prediction."
         mv_traj:               [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Flags for adaptive motion-vector differences, derived motion-vector sign, and flexible motion-vector precision, in that order."
-        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true], [false, true, true],
+        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true], [false; 3],
                                [false; 3], [false; 3], [false; 3], [false; 3]],
         "Interpolation filter search depth. Zero uses the EIGHTTAP filter." [0, 2]
         interp_filter_search:  [    0,     0,     0,     0,     0,     0,     0,     0,     1,     1,     1],
