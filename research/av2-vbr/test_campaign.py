@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from campaign import (
     check_passes,
     commands,
     encode,
+    inspect,
     read_pass_logs,
     tool,
     verify_nyav2,
@@ -33,6 +35,52 @@ class Protocol(unittest.TestCase):
             "binary": "true",
             "threads": 1,
         }
+
+    def test_hidden_key_and_overlay_are_one_access_point(self):
+        key = {
+            "ivf_frame": {"index": 0, "pts": 0},
+            "frame_header_prefix": {"is_key_frame": True},
+            "frame_header_core": {
+                "frame_type": "key",
+                "order_hint_lsb": 0,
+                "refresh_frame_flags": 255,
+                "immediate_output_frame": False,
+                "quantization": {"base_q_idx": 100},
+            },
+        }
+        overlay = {
+            "ivf_frame": key["ivf_frame"],
+            "frame_header_core": {
+                "frame_type": "inter",
+                "order_hint_lsb": 0,
+                "immediate_output_frame": True,
+            },
+        }
+
+        def verify(*pictures):
+            self.path.write_text(json.dumps(pictures, indent=2))
+            return inspect(self.path)
+
+        result = verify(key, overlay)
+        self.assertEqual(result["hidden_keys"], [0])
+        self.assertEqual(result["keys"], [0])
+        self.assertEqual((result["coded"], result["immediate"]), (2, 1))
+        with self.assertRaises(ValueError):
+            verify(key)
+        with self.assertRaises(ValueError):
+            verify(key, dict(overlay, ivf_frame={"index": 1, "pts": 0}))
+        for field, value in (
+            ("order_hint_lsb", 1),
+            ("immediate_output_frame", False),
+            ("implicit_output_frame", True),
+            ("show_existing_frame", True),
+        ):
+            other = dict(overlay, frame_header_core={**overlay["frame_header_core"], field: value})
+            with self.assertRaises(ValueError):
+                verify(key, other)
+        key["frame_header_core"]["refresh_frame_flags"] = 1
+        with self.assertRaises(ValueError):
+            verify(key, overlay)
 
     def test_bad_passes(self):
         logs = ["Pass 1/2 Encoding", "Pass 2/2 Encoding"]

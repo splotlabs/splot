@@ -374,6 +374,8 @@ def encode(root, source, params, data):
 def inspect(path):
     keys, hidden, display, qs, coded = [], 0, 0, [], 0
     immediate, implicit = 0, 0
+    hidden_keys = []
+    pending = None
     with path.open() as file:
         if file.readline().strip() != "[":
             raise ValueError("invalid inspection")
@@ -387,12 +389,33 @@ def inspect(path):
             obu = json.loads("".join(block).rstrip().rstrip(","))
             block.clear()
             core = obu.get("frame_header_core", {})
+            if pending is not None and core:
+                packet, hint = pending
+                if (
+                    obu.get("ivf_frame") != packet
+                    or core.get("frame_type") != "inter"
+                    or not core.get("immediate_output_frame")
+                    or core.get("implicit_output_frame")
+                    or core.get("show_existing_frame")
+                    or core.get("order_hint_lsb") != hint
+                ):
+                    raise ValueError("unresolved hidden key overlay")
+                pending = None
             if obu.get("frame_header_prefix", {}).get("is_key_frame"):
-                if not core.get("immediate_output_frame"):
-                    raise ValueError("unresolved key frame display position")
                 index = obu["ivf_frame"]["pts"]
                 if index != immediate + implicit:
                     raise ValueError("key PTS mismatch with counted pictures")
+                if not core.get("immediate_output_frame"):
+                    hint = core.get("order_hint_lsb")
+                    if (
+                        core.get("frame_type") != "key"
+                        or core.get("implicit_output_frame")
+                        or core.get("refresh_frame_flags") != 255
+                        or hint is None
+                    ):
+                        raise ValueError("unresolved key frame display position")
+                    pending = obu["ivf_frame"], hint
+                    hidden_keys.append(index)
                 if not keys or keys[-1] != index:
                     keys.append(index)
             immediate += int(bool(core.get("immediate_output_frame")))
@@ -405,10 +428,11 @@ def inspect(path):
             q = core.get("quantization", {}).get("base_q_idx")
             if q is not None:
                 qs.append(q)
-    if block or not qs or keys[:1] != [0]:
+    if pending is not None or block or not qs or keys[:1] != [0]:
         raise ValueError("incomplete frame inspection")
     return {
         "keys": keys,
+        "hidden_keys": hidden_keys,
         "non_immediate": hidden,
         "immediate": immediate,
         "implicit": implicit,
