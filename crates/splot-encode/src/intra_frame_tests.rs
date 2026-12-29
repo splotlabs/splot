@@ -401,9 +401,10 @@ fn parity_hiding_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     });
 }
 
-/// Parity hiding with the preset's TCQ frames: mid and leaf frames of a
+/// Parity hiding with TCQ in key and base frames: mid and leaf frames of a
 /// mini-GOP hide parity (`allow_parity_hiding`), TCQ frames do not, and the
-/// transform-type model of p6 prices levels that hide it; the streams decode
+/// transform-type model of p6 prices levels that hide it. No frame has the
+/// step of TCQ, because some frames code without it; the streams decode
 /// to the encoder recon with the same bytes on 1, 2 and 8 threads.
 #[test]
 fn parity_hiding_codes_the_frames_without_tcq() {
@@ -412,6 +413,7 @@ fn parity_hiding_codes_the_frames_without_tcq() {
     {
         let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
             parity_hiding: true,
+            tcq: Levels::by_frame([true, true, false, false]),
             ..*crate::test_support::tool_row(6)
         }));
         assert!(
@@ -438,6 +440,8 @@ fn parity_hiding_codes_the_frames_without_tcq() {
             "{hidden:?}"
         );
         assert!(!hidden.contains(&(true, true)));
+        let mut quantizers = cores.iter().filter_map(|core| core.quantization_params);
+        assert!(quantizers.all(|q| q.base_q_idx == u32::from(qp)));
         assert_same_samples(&decode(&units), &expected, &format!("{bit_depth:?}"));
         {
             let threads = 2;
@@ -446,7 +450,7 @@ fn parity_hiding_codes_the_frames_without_tcq() {
     }
 }
 
-/// TCQ on every frame: key and inter frames at a full-trial and a
+/// TCQ on every frame, with its own quantizer step: key and inter frames at a full-trial and a
 /// candidate-trial preset, at both bit depths and in every chroma format,
 /// decode to the encoder recon, with the same bytes on 1, 2 and 8 threads.
 #[test]
@@ -486,6 +490,12 @@ fn tcq_streams_decode_to_the_encoder_recon_on_any_thread_count() {
                 .flat_map(|frame| recon_bytes(frame, bit_depth))
                 .collect();
             let name = format!("preset {preset} {bit_depth:?} {chroma:?}");
+            let headers = crate::test_support::coded_frame_headers(&units);
+            let mut quantizers = headers
+                .iter()
+                .filter_map(|(_, core)| core.quantization_params);
+            assert!(quantizers.all(|q| q.base_q_idx == 60 + u32::from(TCQ_QINDEX_OFFSET)));
+            assert_eq!(headers.len(), coded.len(), "{name}");
             assert_same_samples(&decode(&units), &expected, &name);
             each_case([2], |threads| {
                 let other: Vec<u8> = stream(threads)
@@ -862,8 +872,9 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 /// multiplier and for `explicit_ref_frame_map`.
 const DIP_ONE_TRIAL_GOLDEN: u64 = 12_495_291_130_525_317_373;
 
-/// TCQ off codes no TCQ syntax. Each preset turns TCQ on in key and base frames
-/// only. The three fastest screen rows never use it.
+/// TCQ off codes no TCQ syntax. Presets 5 to 7 turn TCQ on in all frames, the
+/// others and the screen rows in key and base frames. The three fastest screen
+/// rows never use it.
 #[test]
 fn tcq_frames_follow_the_preset() {
     let config = config(16, 16, BitDepth::Eight, 6, 60);
@@ -877,7 +888,11 @@ fn tcq_frames_follow_the_preset() {
         .transform_quant_entropy;
     assert!(!tq.enable_tcq && !tq.choose_tcq_per_frame);
     let base = Levels::by_frame([true, true, false, false]);
-    assert!(PRESETS.iter().all(|params| params.tcq == base));
+    let all = Levels::all(true);
+    assert!(PRESETS[5..8].iter().all(|params| params.tcq == all));
+    let natural = PRESETS[..5].iter().chain(&PRESETS[8..]);
+    let mut base_rows = natural.chain(&SCREEN_PRESETS[..8]);
+    assert!(base_rows.all(|params| params.tcq == base));
     assert!(
         SCREEN_PRESETS[8..]
             .iter()

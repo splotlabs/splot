@@ -170,10 +170,11 @@ impl FilmGrainBlockSize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RateControlMode {
-    /// Every frame uses the same `base_q_idx`.
+    /// Every frame uses the same quantizer index.
     ConstantQp {
         /// The frame-header `base_q_idx`, `1..=255` at 8 bits and `1..=303` at
         /// 10 bits (`MaxQ`, § 6.4.1 Table 6.3); `0` codes every frame lossless.
+        /// A frame with trellis-coded quantization codes up to 2 steps more.
         qp: u16,
     },
     /// Constant quality with lookahead offsets; see [`crate::Crf`].
@@ -540,7 +541,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// Default `base_q_idx` for [`RateControlMode::ConstantQp`].
+    /// Default quantizer index for [`RateControlMode::ConstantQp`].
     pub const DEFAULT_QP: u16 = 80;
 
     /// Default rate factor for [`RateControlMode::Crf`], the mode of
