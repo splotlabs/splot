@@ -1299,6 +1299,7 @@ impl IntraFrameCoder {
             &self.cancel,
             FirstPass {
                 core,
+                context,
                 start: initial.clone(),
                 tiles,
                 bru_tile_active: bru_tile_active.clone(),

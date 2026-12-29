@@ -611,7 +611,7 @@ fn encode_stream_with_counts(
 }
 
 /// Unit tests for `fast_filter_search` helpers: qindex-derived CDEF strength,
-/// `needs_tile_replay`, and `frame_preset_context` parity with `IntraFrameCoder::preset_context`.
+/// `needs_tile_replay`, and the filter search in the context that codes the tiles.
 /// A TIP output frame with the quality of its references gets no normal frame,
 /// so it derives no context.
 #[test]
@@ -708,11 +708,11 @@ fn single_pass_mid_frames_try_no_ccso_and_no_gdf() {
     );
     let trials = |fast_md, level| {
         let overrides = [
-            ("mini_gop_size", "4"),
+            ("mini_gop_size", "8"),
             ("fast_md", fast_md),
             ("fast_filter_search", level),
         ];
-        let (_, counts) = encode_stream_with_counts(case, 5, 1, &overrides);
+        let (_, counts) = encode_stream_with_counts(case, 9, 1, &overrides);
         [counts.ccso_variants, counts.gdf_candidates]
     };
     let single = trials("1,1,2,2", "1,2,2,3");

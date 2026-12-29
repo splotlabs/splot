@@ -131,8 +131,8 @@ fn tf_stream_of(
 
 const ON: [(&str, &str); 1] = [("tf_frames", "2,2,0,0")];
 
-/// With the filter on, the key frame and the hidden base frames code a
-/// filtered source; the frames between them predict from those frames, every
+/// With the filter on, the key frame, the hidden base frames and the middle frame
+/// of a mini-GOP of 8 code a filtered source; the frames between them predict from those frames, every
 /// loop filter codes in some frame, and the stream decodes to the encoder
 /// recon with the same bytes on 1, 2 and 8 threads, in mini-GOPs of 8 and 2
 /// and in 4:2:0 8-bit and 4:2:2 10-bit.
@@ -146,7 +146,7 @@ fn filtered_streams_decode_to_the_encoder_recon_on_any_thread_count() {
                 PixelFormat::Yuv420,
                 160,
                 "8",
-                vec![0, 8],
+                vec![0, 4, 8],
             ),
             (
                 9,

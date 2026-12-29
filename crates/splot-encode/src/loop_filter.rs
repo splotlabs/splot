@@ -26,17 +26,16 @@ use crate::encoder_syntax::{
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
     CdefStrengthSet, CdefStrengthSets, FrameHeaderCore, FrameType, MAX_CDEF_STRENGTH_SETS,
-    RESTRICTED_ORDER_HINT,
 };
 use splot_core::headers::sequence::{CdefOnSkipTxfm, SequenceHeader, SuperblockSize};
 use splot_parallel::WorkerPool;
-use splot_recon::{DecodedFrameInfo, PixelFormat, PlaneSize};
+use splot_recon::{DecodedFrameInfo, PixelFormat};
 
 use crate::error::{Error, Result};
 use crate::frame::by_depth;
 use crate::intra_frame::map_tiles;
 use crate::padded_source::Source;
-use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, ResolutionClass};
+use crate::preset::{FrameKind, PresetContext, PresetParams};
 use crate::rd::{Bits, Lambda, RdCost, log2_q8};
 use crate::tile_writer::filters::FilterSyntax;
 use crate::tile_writer::{
@@ -639,6 +638,8 @@ impl MergedTiles {
 /// The first pass of a frame: its header and its tiles in tile order.
 pub(crate) struct FirstPass {
     pub(crate) core: FrameHeaderCore,
+    /// The context of the preset levels that coded the tiles.
+    pub(crate) context: PresetContext,
     /// The state the frame starts from, which the filter pass starts from too.
     pub(crate) start: FrameStart,
     pub(crate) tiles: Vec<CodedTile>,
@@ -703,7 +704,7 @@ pub(crate) fn finish_frame(
     let luma = info.coded_luma_size();
     let (cdef_rows, cdef_cols) =
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)));
-    let context = frame_preset_context(&pass.core, refs, luma, qindex);
+    let context = pass.context;
     let fast_level = preset.fast_filter_search.at(context);
     #[cfg(test)]
     let trial_counts = ACTIVE_TRIAL_COUNTS.with(|slot| slot.borrow().clone());
@@ -1627,37 +1628,6 @@ fn choose_deblock_planes_rd(
         (on_planes, on_sse)
     } else {
         ([None; 4], *off)
-    }
-}
-
-/// Derives the [`PresetContext`] of a frame from its first-pass header,
-/// reference buffer, luma size, and base quantizer index.
-#[inline(never)]
-pub(super) fn frame_preset_context(
-    core: &FrameHeaderCore,
-    refs: &EncoderReferences,
-    size: PlaneSize,
-    qindex: u32,
-) -> PresetContext {
-    let frame = if core.is_key_frame {
-        FrameKind::Key
-    } else if core.refresh_frame_flags == Some(0) {
-        FrameKind::Leaf
-    } else if core.order_hint.is_some_and(|oh| {
-        let view = refs.header_view();
-        (0..16).any(|slot| {
-            view.valid_facts(slot)
-                .is_some_and(|f| f.order_hint != RESTRICTED_ORDER_HINT && f.order_hint > oh)
-        })
-    }) {
-        FrameKind::Mid
-    } else {
-        FrameKind::Base
-    };
-    PresetContext {
-        resolution: ResolutionClass::of(size.width() as u32, size.height() as u32),
-        frame,
-        coeff: CoeffLevel::of(qindex),
     }
 }
 
