@@ -21,37 +21,47 @@ const CRF_LIMIT: f64 = 0.3;
 const TARGET_LIMIT: f64 = 1.0;
 const CLIP_LIMIT_FACTOR: f64 = 3.0;
 const RATE_ERROR_LIMIT: f64 = 2.0;
+/// The rise that curves without a BD-rate count as. Only a trailer with this rise accepts it.
+const NO_BD_RATE: f64 = 100.0;
 
-/// Name, source file, and optional resize flags for preparing a matching scoring source. A clip
-/// without a file is made by [`scroll_y4m`].
-type Clip = (&'static str, &'static str, &'static str);
+type Points = [u32; 5];
+const CRF: Points = [20, 28, 36, 44, 52];
+const KBPS: Points = [250, 500, 1000, 2000, 4000];
+
+/// Name, source file, optional resize flags for preparing a matching scoring source, and target
+/// bitrates that the clip can reach. A clip without a file is made by [`scroll_y4m`].
+type Clip = (&'static str, &'static str, &'static str, Points);
 const HALF: &str = "--resize-denominator 16";
-const SKY: Clip = ("BlueSky", "BlueSky_360p25_v2_qp110_130f.ivf", "");
-const HALF_SKY: Clip = ("BlueSky-half", SKY.1, HALF);
-const PEOPLE: Clip = ("FourPeople", "FourPeople_480x270_60_qp110_130f.ivf", "");
-const HALF_PEOPLE: Clip = ("FourPeople-half", PEOPLE.1, HALF);
+const SKY: Clip = ("BlueSky", "BlueSky_360p25_v2_qp110_130f.ivf", "", KBPS);
+const HALF_SKY: Clip = ("BlueSky-half", SKY.1, HALF, [60, 120, 250, 500, 1000]);
+const PEOPLE: Clip = (
+    "FourPeople",
+    "FourPeople_480x270_60_qp110_130f.ivf",
+    "",
+    [125, 250, 500, 1000, 1500],
+);
+const HALF_PEOPLE: Clip = ("FourPeople-half", PEOPLE.1, HALF, [60, 100, 180, 300, 500]);
 const SHORE: Clip = (
     "Bayshore",
     "Vertical_Bayshore_270x480_2997_qp110_130f.ivf",
     "",
+    KBPS,
 );
 const DRIVE: Clip = (
     "DrivingPOV-10bit",
     "Netflix_DrivingPOV_720p_60fps_10bit_420_qp160_209f.ivf",
     HALF,
+    KBPS,
 );
-const SCREEN: Clip = ("Screen", "SceneComposition_1_screen_qp135_130f.ivf", "");
-const CLIPS: [Clip; 7] = [SKY, HALF_SKY, PEOPLE, HALF_PEOPLE, SHORE, DRIVE, SCREEN];
+const SCREEN: Clip = (
+    "Screen",
+    "SceneComposition_1_screen_qp135_130f.ivf",
+    "",
+    KBPS,
+);
 const SOURCE_FRAMES: usize = 130;
-const SCROLL: Clip = ("Scroll", "", "");
+const SCROLL: Clip = ("Scroll", "", "", [48, 96, 192, 288, 384]);
 const SCROLL_FRAMES: usize = 96;
-const SCROLL_KBPS: Points = [48, 96, 192, 288, 384];
-
-type Points = [u32; 5];
-const CRF: Points = [20, 28, 36, 44, 52];
-const KBPS: Points = [250, 500, 1000, 2000, 4000];
-/// Bitrates for the half-size clips of preset 0, which are almost lossless above them.
-const HALF_KBPS: Points = [60, 120, 250, 500, 1000];
 
 type Clips = &'static [(Clip, usize)];
 /// Clips with their frame counts for each preset. A slow preset has fewer frames, so that each CI
@@ -59,12 +69,12 @@ type Clips = &'static [(Clip, usize)];
 const PRESETS: [Clips; 11] = [
     &[(HALF_SKY, 17), (HALF_PEOPLE, 33)],
     &[(SKY, 17), (PEOPLE, 33)],
-    &[(SKY, 33), (PEOPLE, 33), (SHORE, 17)],
+    &[(SKY, 33), (PEOPLE, 33), (SHORE, 33)],
     &[(SKY, 33), (PEOPLE, 33), (SHORE, 33), (DRIVE, 33)],
     &[(SKY, 49), (PEOPLE, 49), (SHORE, 49), (DRIVE, 49)],
     &[(SKY, 33), (PEOPLE, 33), (SHORE, 33), (DRIVE, 17)],
     &[(SKY, 33), (PEOPLE, 33), (SHORE, 33), (DRIVE, 33)],
-    &[(SKY, 49), (PEOPLE, 49), (SHORE, 49), (DRIVE, 49)],
+    &[(SKY, 65), (PEOPLE, 65), (SHORE, 65), (DRIVE, 65)],
     &[(SKY, 81), (PEOPLE, 81), (SHORE, 81), (DRIVE, 81)],
     &[(SKY, 130), (PEOPLE, 130), (SHORE, 130), (DRIVE, 130)],
     &[(SKY, 130), (PEOPLE, 130), (SHORE, 130), (DRIVE, 130)],
@@ -75,36 +85,41 @@ const MODES: [(&str, &str); 3] = [
     ("vbr", "--rc vbr --bitrate"),
     ("cbr", "--rc cbr --bitrate"),
 ];
-/// Rows of one preset: name, `splot encode` flags, operating points and clips.
-const EXTRA: [(&str, &str, Points, Clips); 4] = [
+/// Rows of one preset: name, `splot encode` flags and clips.
+const EXTRA: [(&str, &str, Clips); 4] = [
     (
         "two-pass-p8",
         "--preset 8 --rc vbr --two-pass --bitrate",
-        KBPS,
         PRESETS[8],
     ),
-    ("screen-p9", "--preset 9 --crf", CRF, &[(SCREEN, 5)]),
+    ("screen-p9", "--preset 9 --crf", &[(SCREEN, 5)]),
     (
         "screen-vbr-p10",
         "--preset 10 --content screen --rc vbr --bitrate",
-        SCROLL_KBPS,
         &[(SCROLL, SCROLL_FRAMES)],
     ),
     (
         "screen-two-pass-p10",
         "--preset 10 --content screen --rc vbr --two-pass --bitrate",
-        SCROLL_KBPS,
         &[(SCROLL, SCROLL_FRAMES)],
     ),
 ];
 
-/// Name, `splot encode` flags before the operating point, operating points, and clips with
-/// their frame counts.
+/// Name, `splot encode` flags before the operating point, and clips with their frame counts.
 struct Row {
     name: String,
     flags: String,
-    points: Points,
     clips: Clips,
+}
+
+impl Row {
+    fn has_target(&self) -> bool {
+        self.flags.ends_with("--bitrate")
+    }
+
+    fn points(&self, clip: &Clip) -> Points {
+        if self.has_target() { clip.3 } else { CRF }
+    }
 }
 
 /// Every preset in every mode, then the rows of one preset.
@@ -115,19 +130,13 @@ fn rows() -> Vec<Row> {
             rows.push(Row {
                 name: format!("{mode}-p{preset}"),
                 flags: format!("--preset {preset} {flags}"),
-                points: match (mode, preset) {
-                    ("crf", _) => CRF,
-                    (_, 0) => HALF_KBPS,
-                    _ => KBPS,
-                },
                 clips,
             });
         }
     }
-    rows.extend(EXTRA.map(|(name, flags, points, clips)| Row {
+    rows.extend(EXTRA.map(|(name, flags, clips)| Row {
         name: name.to_owned(),
         flags: flags.to_owned(),
-        points,
         clips,
     }));
     rows
@@ -314,10 +323,12 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
     let results = run_directory(&root.join("target/bd-rate"))?;
     let (points, csv) = with_streams(&results, |work| {
         let streams = root.join("target/perf-streams");
-        let samples = BTreeSet::from(CLIPS.map(|(_, sample, _)| sample));
+        let used = rows.iter().flat_map(|row| row.clips).map(|(clip, _)| *clip);
+        let clips: BTreeSet<Clip> = used.filter(|clip| *clip != SCROLL).collect();
+        let samples: BTreeSet<_> = clips.iter().map(|clip| clip.1).collect();
         perf::fetch_streams(root, &streams, samples)?;
         let source = |clip: &str| work.join(clip).with_extension("y4m");
-        parallel(jobs, &CLIPS, |(clip, sample, resize)| {
+        parallel(jobs, &Vec::from_iter(clips), |(clip, sample, resize, _)| {
             let y4m = source(clip);
             let run = |flags: &str, output: &Path, input: &Path| {
                 let args = ws_args(flags, &[output.as_os_str(), input.as_os_str()]);
@@ -337,8 +348,9 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
         write_bytes(&source(SCROLL.0), scroll_y4m())?;
         let mut encodes = Vec::new();
         for row in &rows {
-            let (name, flags, points) = (&row.name, &row.flags, &row.points);
-            for &((clip, ..), frames) in row.clips {
+            let (name, flags) = (&row.name, &row.flags);
+            for &(clip, frames) in row.clips {
+                let (points, clip) = (row.points(&clip), clip.0);
                 for (side, bin) in [("base", &base.bin), ("head", &head)] {
                     encodes.extend(points.map(|point| {
                         let output = work.join(format!("{side}-{name}-{clip}-{point}.ivf"));
@@ -346,7 +358,7 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
                             "encode --threads 1 --stats --progress off --limit {frames} {flags} {point} -o"
                         );
                         let id = format!("{name},{clip},{side},{point}");
-                        let target = (*points != CRF).then_some(point);
+                        let target = row.has_target().then_some(point);
                         (bin, flags, output, source(clip), frames, id, target)
                     }));
                 }
@@ -596,35 +608,20 @@ fn error_row(row: &str) -> String {
     format!("{row}-error")
 }
 
-/// BD-rates and common XPSNR ranges. Without strictly monotone finite points and a common range of
-/// at least 50%, the rise is infinite: the row fails, and a trailer can accept it.
-fn compare(base: &[Point], head: &[Point]) -> (Quality, String) {
-    let mut rates = [f64::INFINITY; 4];
+/// BD-rates and common XPSNR ranges. A BD-rate needs strictly monotone finite points and a common
+/// range of at least 50%, or equal points.
+fn compare(base: &[Point], head: &[Point]) -> ([Option<f64>; 4], String) {
     let mut ranges = Vec::new();
-    for (quality, rate) in rates.iter_mut().enumerate() {
-        ranges.push(match plane_bd_rate(base, head, quality) {
-            Some((pct, lo, hi)) => {
-                *rate = pct;
-                format!("{lo:.3}–{hi:.3}")
-            }
-            None if base == head => {
-                *rate = 0.0;
-                "equal points".to_owned()
-            }
+    let rates = [0, 1, 2, 3].map(|quality| {
+        let measured = plane_bd_rate(base, head, quality);
+        ranges.push(match measured {
+            Some((_, lo, hi)) => format!("{lo:.3}–{hi:.3}"),
+            None if base == head => "equal points".to_owned(),
             None => "none".to_owned(),
         });
-    }
+        measured.map_or((base == head).then_some(0.0), |(pct, ..)| Some(pct))
+    });
     (rates, ranges[..2].join(" / "))
-}
-
-/// The limit of a row and its verdict. Any trailer for the row accepts an infinite rise.
-fn judge_row(row: &str, delta: f64, limit: f64, accepts: &[Accept]) -> (f64, Verdict) {
-    let accepted = match accepted_pct(accepts, row) {
-        pct if pct > 0.0 && delta.is_infinite() => f64::INFINITY,
-        pct => pct,
-    };
-    let effective = limit.max(accepted);
-    (effective, verdict(delta, limit, effective))
 }
 
 /// Judges each row against its base. The difference between one and two passes is diagnostic.
@@ -638,40 +635,36 @@ fn judge(rows: &[Row], all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>,
         "\n### Two passes vs one, diagnostic\n\n| Row | Clip | Binary | XPSNR-Y | XPSNR 6:1:1 | Common dB, Y / 6:1:1 |\n|---|---|---|---|---|---|\n",
     );
     for (case, curves) in rows.iter().zip(all) {
-        let (row, points, clips) = (&case.name, &case.points, case.clips);
+        let (row, clips) = (&case.name, case.clips);
         ensure!(curves.len() == clips.len(), "{row} is missing a clip pair");
-        let has_target = *points != CRF;
-        let single = if let Some((before, after)) = case.flags.split_once("--two-pass ") {
-            let one = format!("{before}{after}");
-            let idx = rows
-                .iter()
-                .position(|r| r.flags == one && r.points == *points && r.clips == clips)
-                .with_context(|| format!("{row} has no matching one-pass row"))?;
-            Some(&all[idx])
-        } else {
-            None
-        };
+        let has_target = case.has_target();
+        let one_pass = case.flags.replace("--two-pass ", "");
+        let mut others = rows.iter().zip(all);
+        let single =
+            others.find(|(r, _)| one_pass != case.flags && r.flags == one_pass && r.clips == clips);
         let limit = if has_target { TARGET_LIMIT } else { CRF_LIMIT };
         let mut push = |row: String, clip: &'static str, result, delta, limit: f64, psnr| {
-            let (limit, verdict) = judge_row(&row, delta, limit, accepts);
-            lines.push((row, clip, result, limit, verdict, psnr));
+            let effective = limit.max(accepted_pct(accepts, &row));
+            let verdict = verdict(delta, limit, effective);
+            lines.push((row, clip, result, effective, verdict, psnr));
         };
-        let mut push_rates = |clip: &'static str, rates: Quality, limit| {
-            let [y, yuv, psnr_y, psnr_yuv] = rates;
+        let mut push_rates = |clip: &'static str, rates: [Option<f64>; 4], limit| {
+            let [y, yuv, psnr_y, psnr_yuv] = rates.map(|rate| rate.unwrap_or(NO_BD_RATE));
             let [result, psnr] = [(y, yuv), (psnr_y, psnr_yuv)]
                 .map(|(y, yuv)| format!("{y:+.3}% Y, {yuv:+.3}% 6:1:1"));
             push(row.clone(), clip, result, y.max(yuv), limit, psnr);
         };
-        let mut mean = [0.0; 4];
+        let mut measured = [const { Vec::new() }; 4];
         let mut errors = [0.0; 2];
-        for (i, (((clip, ..), _), pair)) in clips.iter().zip(curves).enumerate() {
+        for (i, ((clip, _), pair)) in clips.iter().zip(curves).enumerate() {
+            let (points, clip) = (case.points(clip), clip.0);
             ensure!(
                 pair.iter().all(|side| side.len() == points.len()),
                 "{row} {clip} is missing a point"
             );
             let (rates, ranges) = compare(&pair[0], &pair[1]);
-            for (avg, rate) in mean.iter_mut().zip(rates) {
-                *avg += rate / clips.len() as f64;
+            for (all, rate) in measured.iter_mut().zip(rates) {
+                all.extend(rate);
             }
             if clips.len() > 1 {
                 push_rates(clip, rates, limit * CLIP_LIMIT_FACTOR);
@@ -679,15 +672,16 @@ fn judge(rows: &[Row], all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>,
             let mut peak = [0.0f64; 2];
             for (side, name) in ["base", "head"].into_iter().enumerate() {
                 if has_target {
-                    for (p, &target) in pair[side].iter().zip(points) {
+                    for (p, target) in pair[side].iter().zip(points) {
                         let error = error_pct(p.0, target).abs();
                         peak[side] = peak[side].max(error);
                         errors[side] += error;
                     }
                 }
-                if let Some(single) = single {
+                if let Some((_, single)) = single {
                     let one = single.get(i).context("missing one-pass clip")?;
-                    let ([y, yuv, ..], common) = compare(&one[side], &pair[side]);
+                    let (rates, common) = compare(&one[side], &pair[side]);
+                    let [y, yuv, ..] = rates.map(|rate| rate.unwrap_or(f64::NAN));
                     let _ = writeln!(
                         modes,
                         "| {row} | {clip} | {name} | {y:+.3}% | {yuv:+.3}% | {common} |"
@@ -701,9 +695,11 @@ fn judge(rows: &[Row], all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>,
             };
             let _ = writeln!(detail, "| {row} | {clip} | {ranges} | {worst} |");
         }
+        let mean = measured
+            .map(|all| (!all.is_empty()).then(|| all.iter().sum::<f64>() / all.len() as f64));
         push_rates("mean", mean, limit);
         if has_target {
-            let [base, head] = errors.map(|sum| sum / (curves.len() * points.len()) as f64);
+            let [base, head] = errors.map(|sum| sum / (curves.len() * CRF.len()) as f64);
             let result = format!("{base:.3}% → {head:.3}% from the target");
             push(
                 error_row(row),
@@ -834,7 +830,7 @@ fn cubic_fit(points: &[(f64, f64)], center: f64, scale: f64) -> Option<[f64; 4]>
 #[cfg(test)]
 mod tests {
     use super::{
-        CRF, Curves, Point, Points, Verdict, bd_rate, bitrate, coded_bits, ivf_bytes, judge,
+        CRF, Clip, Curves, Point, Points, Verdict, bd_rate, bitrate, coded_bits, ivf_bytes, judge,
         parse_score, rows, run_directory, selects, with_streams,
     };
 
@@ -936,29 +932,27 @@ mod tests {
     fn an_xpsnr_loss_fails_in_its_own_row_and_a_trailer_accepts_it() {
         type Head = fn(&str, &str) -> (f64, f64);
         let run = |head: Head, accept: &str| {
-            let curve = |points: &Points, (rate, chroma): (f64, f64)| -> Vec<Point> {
-                let point = |&p: &u32| {
-                    let kbps = f64::from(if *points == CRF { 2000 / p } else { p });
+            let curve = |points: Points, (rate, chroma): (f64, f64)| -> Vec<Point> {
+                let point = |p: u32| {
+                    let kbps = f64::from(if points == CRF { 2000 / p } else { p });
                     let xpsnr = 10.0 * kbps.log10();
                     let psnr = if rate < 1.0 { xpsnr - 1.0 } else { xpsnr };
                     (kbps * rate, [xpsnr, xpsnr + chroma, psnr, 30.0])
                 };
-                points.iter().map(point).collect()
+                points.map(point).to_vec()
             };
             let rows = rows();
             let curves: Vec<Curves> = rows
                 .iter()
                 .map(|row| {
-                    let sides = |clip: &str| {
-                        [(1.0, 0.0), head(&row.name, clip)].map(|h| curve(&row.points, h))
+                    let sides = |clip: &Clip| {
+                        [(1.0, 0.0), head(&row.name, clip.0)].map(|h| curve(row.points(clip), h))
                     };
-                    row.clips
-                        .iter()
-                        .map(|((clip, ..), _)| sides(clip))
-                        .collect()
+                    row.clips.iter().map(|(clip, _)| sides(clip)).collect()
                 })
                 .collect();
-            let accepts = [(accept.to_owned(), 0.6, String::new())];
+            let (accept, pct) = accept.split_once(" +").unwrap_or((accept, "0.6"));
+            let accepts = [(accept.to_owned(), pct.parse().unwrap(), String::new())];
             let (lines, detail) = judge(&rows, &curves, &accepts).unwrap();
             assert!(detail.contains("screen-two-pass-p10 | Scroll | head |"));
             assert!(detail.contains("two-pass-p8 | BlueSky | head |"));
@@ -973,8 +967,9 @@ mod tests {
             "crf-p8" => (1.005, 0.0),
             _ => (0.99, 0.0),
         };
-        let no_common_range: Head = |row, _| match row {
-            "screen-p9" => (1.0, 90.0),
+        let no_common_range: Head = |row, clip| match (row, clip) {
+            ("crf-p8", "BlueSky") => (1.0, 90.0),
+            ("crf-p8", _) => (1.005, 0.0),
             _ => (1.0, 0.0),
         };
         let cases: [(Head, &str, &str); 12] = [
@@ -1015,8 +1010,16 @@ mod tests {
                 "",
                 "cbr-p6-error mean Fail",
             ),
-            (no_common_range, "", "screen-p9 mean Fail"),
-            (no_common_range, "screen-p9", "screen-p9 mean Accepted"),
+            (
+                no_common_range,
+                "crf-p8",
+                "crf-p8 BlueSky Fail, crf-p8 mean Accepted",
+            ),
+            (
+                no_common_range,
+                "crf-p8 +100",
+                "crf-p8 BlueSky Accepted, crf-p8 mean Accepted",
+            ),
         ];
         for (head, accept, expected) in cases {
             assert_eq!(run(head, accept), expected);
