@@ -45,21 +45,10 @@ const WHOLE: (usize, usize, usize, usize) = (0, 0, usize::MAX, usize::MAX);
 pub(super) const PLANES: [Region; 3] = [(0, WHOLE), (1, WHOLE), (2, WHOLE)];
 
 /// The rectangles of a plane that a restored frame takes from `frame`.
-pub(super) struct RestoredPart<F> {
-    pub(super) frame: F,
+pub(super) struct RestoredPart<'a> {
+    pub(super) frame: &'a ReconFrame,
     pub(super) plane: usize,
     pub(super) rects: Vec<PlaneRect>,
-}
-
-impl<F> RestoredPart<F> {
-    /// The part with the frame that `typed` gives, or `None` without one.
-    fn typed<T>(self, typed: impl FnOnce(F) -> Option<T>) -> Option<RestoredPart<T>> {
-        Some(RestoredPart {
-            frame: typed(self.frame)?,
-            plane: self.plane,
-            rects: self.rects,
-        })
-    }
 }
 
 /// The steps of the filter chain (§ 7.2) that leave a frame.
@@ -150,17 +139,10 @@ impl<'a> FilterFrames<'a> {
     ///
     /// # Errors
     /// Returns an error when a frame has another sample type or size.
-    pub(super) fn assemble(&mut self, parts: Vec<RestoredPart<&ReconFrame>>) -> Result<()> {
-        let parts = parts.into_iter();
+    pub(super) fn assemble(&mut self, parts: &[RestoredPart<'_>]) -> Result<()> {
         match self {
-            Self::Eight(frames) => {
-                let parts = parts.map(|part| part.typed(|frame| frame.as_ref().eight()));
-                frames.assemble(parts.collect())
-            }
-            Self::Ten(frames) => {
-                let parts = parts.map(|part| part.typed(|frame| frame.as_ref().ten()));
-                frames.assemble(parts.collect())
-            }
+            Self::Eight(frames) => frames.assemble(parts, |frame| frame.as_ref().eight()),
+            Self::Ten(frames) => frames.assemble(parts, |frame| frame.as_ref().ten()),
         }
     }
 
@@ -359,19 +341,24 @@ impl<T: CodecSample> Frames<'_, T> {
         Ok(())
     }
 
-    /// [`FilterFrames::assemble`] for `parts`, which are `None` where a frame has another
-    /// sample type.
-    fn assemble(&mut self, parts: Option<Vec<RestoredPart<&DecodedFrame<T>>>>) -> Result<()> {
-        let parts = parts.ok_or(MixedDepths).map_err(coding("restored frame"))?;
+    /// [`FilterFrames::assemble`]; `typed` gives the frame of a part, or `None` if it
+    /// has another sample type.
+    fn assemble(
+        &mut self,
+        parts: &[RestoredPart<'_>],
+        typed: fn(&ReconFrame) -> Option<&DecodedFrame<T>>,
+    ) -> Result<()> {
         let filtered = self.frame(Stage::Filtered);
         let (backend, mut workspace) = frame_workspace(self.backend, filtered, &self.recorder.pool)
             .map_err(coding("restored frame"))?;
         for part in parts {
+            let frame = typed(part.frame).ok_or(MixedDepths);
+            let frame = frame.map_err(coding("restored frame"))?;
             let id = PLANE_IDS[part.plane];
-            let Some(plane) = part.frame.plane(id) else {
+            let Some(plane) = frame.plane(id) else {
                 continue;
             };
-            for rect in part.rects {
+            for &rect in &part.rects {
                 let stride = plane.stride_samples();
                 let samples = plane.samples().get(rect.y() * stride + rect.x()..);
                 workspace

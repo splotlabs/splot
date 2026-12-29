@@ -78,7 +78,6 @@ fn force_large_chroma() -> bool {
 
 /// One frame-level choice: its cost and distortion change relative to
 /// restoration off, its filter parameters and the type of each restoring unit.
-#[derive(Clone)]
 pub(super) struct Choice {
     pub(super) cost: i128,
     pub(super) distortion: i64,
@@ -99,18 +98,12 @@ struct Units {
 impl Units {
     /// The units every plane of the frame `core` codes in a frame `info`.
     fn new(seq: &SequenceHeader, core: &FrameHeaderCore, info: DecodedFrameInfo) -> Result<Self> {
-        let layouts = LrLayout::tiles(seq, core).map_err(coding("restoration layout"))?;
-        let (mut coded, mut blocks) = (Vec::new(), Vec::new());
-        for (index, layout) in layouts.iter().enumerate() {
-            for unit in layout.all_units().map_err(coding("restoration layout"))? {
-                blocks.push(
-                    layout
-                        .unit_sources(unit, info)
-                        .map_err(coding("restoration unit"))?,
-                );
-                coded.push((index, unit));
-            }
-        }
+        let (layouts, coded) = coded_units(seq, core)?;
+        let blocks = coded.iter().map(|&(index, unit)| {
+            let blocks = layouts[index].unit_sources(unit, info);
+            blocks.map_err(coding("restoration unit"))
+        });
+        let blocks = blocks.collect::<Result<_>>()?;
         Ok(Self { coded, blocks })
     }
 
@@ -154,18 +147,19 @@ impl Units {
     }
 }
 
-/// The units every plane of the frame `core` codes, in coding order.
-fn coded_units(seq: &SequenceHeader, core: &FrameHeaderCore) -> Result<Vec<CodedUnit>> {
+/// The tile layouts of the frame `core`, and the units that every plane of it codes, in
+/// coding order.
+fn coded_units(
+    seq: &SequenceHeader,
+    core: &FrameHeaderCore,
+) -> Result<(Vec<LrLayout>, Vec<CodedUnit>)> {
     let layouts = LrLayout::tiles(seq, core).map_err(coding("restoration layout"))?;
-    let units = layouts.iter().enumerate().map(|(index, layout)| {
+    let mut coded = Vec::new();
+    for (index, layout) in layouts.iter().enumerate() {
         let units = layout.all_units().map_err(coding("restoration layout"))?;
-        Ok(units.into_iter().map(move |unit| (index, unit)))
-    });
-    Ok(units
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect())
+        coded.extend(units.into_iter().map(|unit| (index, unit)));
+    }
+    Ok((layouts, coded))
 }
 
 /// The type candidates of each unit, in [`Units`] order, with their squared
@@ -198,36 +192,33 @@ fn chroma_options(
 
 /// The options of the units `large` of the same planes with units `ratio(plane)` times
 /// as large: the sums of those of the `coded` units that each covers. The last unit of a
-/// row or a column of a tile takes a rest below half a unit (§ 5.20.10.4), so no unit
-/// of `coded` is in two of `large`.
+/// row or a column takes a rest below half a unit (§ 5.20.10.4), so no unit of `coded` is
+/// in two of `large`.
 fn merged_options(
     (coded, options): (&[CodedUnit], &Options),
     large: &[CodedUnit],
     ratio: impl Fn(usize) -> usize,
-) -> Result<Options> {
-    let mut at = BTreeMap::new();
-    let mut last = BTreeMap::new();
+) -> Options {
+    let mut last = [(0, 0); 3];
+    for (_, unit) in large {
+        let last = &mut last[unit.plane];
+        *last = (last.0.max(unit.row), last.1.max(unit.col));
+    }
+    let cols = last.iter().map(|last| last.1 + 1).max().unwrap_or(0);
+    let rows = last.iter().map(|last| last.0 + 1).max().unwrap_or(0);
+    let place = |plane: usize, row: usize, col: usize| (plane * rows + row) * cols + col;
+    let mut at = vec![0; 3 * rows * cols];
     for (index, (_, unit)) in large.iter().enumerate() {
-        at.insert(*unit, index);
-        let last = last.entry((unit.tile, unit.plane)).or_insert((0, 0));
-        *last = (unit.row, unit.col).max(*last);
+        at[place(unit.plane, unit.row, unit.col)] = index;
     }
     let mut merged = vec![Vec::new(); large.len()];
     for ((_, unit), options) in coded.iter().zip(options) {
-        let ratio = ratio(unit.plane);
-        let parent = last.get(&(unit.tile, unit.plane)).and_then(|last| {
-            at.get(&LrUnit {
-                row: (unit.row / ratio).min(last.0),
-                col: (unit.col / ratio).min(last.1),
-                ..*unit
-            })
-        });
-        let parent: &mut Vec<_> =
-            parent
-                .and_then(|&index| merged.get_mut(index))
-                .ok_or(Error::Unsupported {
-                    what: "restoration units of different planes",
-                })?;
+        let (ratio, last) = (ratio(unit.plane), last[unit.plane]);
+        let (row, col) = (
+            (unit.row / ratio).min(last.0),
+            (unit.col / ratio).min(last.1),
+        );
+        let parent: &mut Vec<_> = &mut merged[at[place(unit.plane, row, col)]];
         if parent.is_empty() {
             parent.clone_from(options);
         } else {
@@ -236,7 +227,7 @@ fn merged_options(
             }
         }
     }
-    Ok(merged)
+    merged
 }
 
 /// A frame with every unit of a plane restored with one type, and both of these.
@@ -534,7 +525,7 @@ impl Search<'_> {
             current.params.lr_luma_wiener_ns = None;
         }
         current.params.lr_chroma_unit_size = Some(chroma_unit);
-        let start = current.clone();
+        let (start, luma_distortion) = (current.params, current.distortion);
         let mut cdf_cache = LrCdfCache::default();
         let mut stats_cache: Option<[Vec<WienerStats>; 2]> = None;
         let mut chosen = [Vec::new(), Vec::new()];
@@ -601,7 +592,7 @@ impl Search<'_> {
                 let zero = one_class_bank(0, false, &[0; CHROMA_COEFFS])?;
                 let probe = self.header(&FrameFilterParams {
                     lr_chroma_wiener_ns: [Some(choice(None, &zero)); 2],
-                    ..start.params
+                    ..start
                 })?;
                 let units = Units::new(self.seq, &probe, self.info)?;
                 let input = (&self.frames, self.pool);
@@ -624,13 +615,13 @@ impl Search<'_> {
             current.params = original;
             return Ok(current);
         }
-        let coded = coded_units(self.seq, &self.header(&current.params)?)?;
-        let options = chroma_options(&coded, &start.lr_on, chosen.each_ref().map(Vec::as_slice));
+        let (_, coded) = coded_units(self.seq, &self.header(&current.params)?)?;
+        let options = chroma_options(&coded, &current.lr_on, chosen.each_ref().map(Vec::as_slice));
         self.widen(
             current,
             (&coded, &options),
             (1, preset.lr_chroma_unit_sizes),
-            (off_bits, start.distortion),
+            (off_bits, luma_distortion),
             &mut cdf_cache,
         )
     }
@@ -668,10 +659,10 @@ impl Search<'_> {
                 break;
             }
             let core = self.header(&params)?;
-            let large = coded_units(self.seq, &core)?;
+            let (_, large) = coded_units(self.seq, &core)?;
             let options = merged_options((coded, options), &large, |of| {
                 if of.min(1) == plane { 1 << step } else { 1 }
-            })?;
+            });
             let trial = self.decide(
                 (&core, &params),
                 &large,
@@ -743,7 +734,7 @@ impl Search<'_> {
                 rects: blocks.collect(),
             }
         });
-        self.frames.assemble(parts.collect())
+        self.frames.assemble(&parts.collect::<Vec<_>>())
     }
 
     /// Candidate `rst_ref_pic_idx` values (§ 5.18.7.11) whose reference holds

@@ -741,7 +741,7 @@ fn larger_units_take_the_sums_of_the_units_they_cover() {
                 continue;
             };
             let input = (&small.coded[..], &small_options);
-            let merged = merged_options(input, &large.coded, |_| scale as usize).unwrap();
+            let merged = merged_options(input, &large.coded, |_| scale as usize);
             assert!(merged == options(&large), "{width}x{height} scale {scale}");
             sizes += 1;
         }
