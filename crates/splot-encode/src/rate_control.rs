@@ -13,7 +13,6 @@
 //! still pages use the square root of the step. Each class learns separate
 //! values of `k` for flat and detailed frames. All decisions use integers.
 
-use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 
@@ -25,6 +24,7 @@ use crate::stats::FrameStats;
 pub(crate) mod allocator;
 pub(crate) mod contract;
 pub(crate) mod ledger;
+pub(crate) mod qsearch;
 pub(crate) mod reservoir;
 use allocator::{AllocatorError, clock_total_u128};
 #[cfg(test)]
@@ -304,18 +304,6 @@ fn divisor(qindex: u16, info: &FramePlanInfo, screen: bool) -> u64 {
     let floor = u128::from(info.min_complexity);
     let s = u128::from(step);
     ((s * (3 * activity + s * floor) + 2 * activity) / (4 * activity)) as u64
-}
-
-fn first_fitting_qindex(mut lo: u16, mut hi: u16, fits: impl Fn(u16) -> bool) -> u16 {
-    while lo < hi {
-        let q = lo.midpoint(hi);
-        if fits(q) {
-            hi = q;
-        } else {
-            lo = q + 1;
-        }
-    }
-    lo
 }
 
 /// Checks the settings of a bitrate mode; `buffer_ms` only for CBR.
@@ -809,11 +797,22 @@ impl Vbr {
 
     /// The lowest base at which the budget pays every [`Self::charge`].
     fn fit_window(&self, window: &[FramePlanInfo], budget: u64, max: u16) -> u16 {
-        first_fitting_qindex(1, max, |base| {
+        qsearch::first_feasible(1..=max, |base| {
             let mut sizes = window.iter().zip(self.plan_sizes(base, window));
             let debit = |left: u64, (info, bits)| left.checked_sub(self.charge(window, info, bits));
             sizes.try_fold(budget, debit).is_some()
         })
+    }
+
+    fn fit_window_nearest(&self, window: &[FramePlanInfo], target: u64, max: u16) -> u16 {
+        qsearch::nearest_feasible(1..=max, target, |base| {
+            let mut sum = 0u64;
+            for (info, bits) in window.iter().zip(self.plan_sizes(base, window)) {
+                sum = sum.saturating_add(self.charge(window, info, bits));
+            }
+            Some(sum)
+        })
+        .unwrap_or(max)
     }
 
     /// The position of the frame in the open plan, if all frames before it are coded
@@ -946,7 +945,7 @@ impl Vbr {
         };
         if is_first {
             let first_budget = (target as u64).min(conserved_cap);
-            self.base = first_fitting_qindex(1, max, |b| {
+            self.base = qsearch::first_feasible(1..=max, |b| {
                 win_bits(b).is_some_and(|bits| bits <= first_budget)
             });
             self.ending_limit = self.base;
@@ -1000,7 +999,7 @@ impl Vbr {
         } else {
             0
         };
-        let base = first_fitting_qindex(1, max, |b| {
+        let base = qsearch::first_feasible(1..=max, |b| {
             let Some(wb_key) = win_bits(b).filter(|&bits| all_flat || bits <= win_budget) else {
                 return false;
             };
@@ -1139,7 +1138,13 @@ impl RateController for Vbr {
             )
         };
         let max = highest_base(window, first.bit_depth);
-        let desired = self.fit_window(window, budget as u64, max);
+        let finite_small_tail =
+            conserved.is_some_and(|(total, _)| end >= total) && window.len() <= 8 && budget > 0;
+        let desired = if finite_small_tail {
+            self.fit_window_nearest(window, budget as u64, max)
+        } else {
+            self.fit_window(window, budget as u64, max)
+        };
         let inter = first.frame_type == FrameType::Inter;
         let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
         let is_last_frame = ending && frames == 1;
@@ -1411,33 +1416,25 @@ impl Cbr {
         let half = self.buffer_bits as i64 / 2;
         let initial_credit = (half - self.plan_drift).clamp(0, self.buffer_bits as i64) as u64;
         let max = highest_base(&frames[at..end], anchor.bit_depth);
-        let first_limit = |base| {
-            let Ok(mut sim) =
-                Reservoir::new(self.buffer_bits, initial_credit, self.bps, self.frame_rate)
-            else {
-                return Ordering::Equal;
-            };
-            let mut before = shown[0];
+        qsearch::buffer_range(self.floor..=max, |base| {
             let planned = self.vbr.plan_sizes(base, &frames[at..end]);
-            let sizes = self.coded.iter().copied().chain(planned).chain([0]);
-            for (i, (bits, &tu_disp)) in sizes.zip(&shown).enumerate() {
-                let ticks = tu_disp - before;
-                before = tu_disp;
-                if ticks > 0 {
-                    let full = sim.finish_ticks(ticks);
-                    if i > at && full {
-                        return Ordering::Less;
-                    }
-                }
-                if sim.add(bits, i >= at).is_err() {
-                    return Ordering::Greater;
-                }
-            }
-            Ordering::Equal
-        };
-        let finest = first_fitting_qindex(self.floor, max, |base| first_limit(base).is_le());
-        let coarsest = first_fitting_qindex(finest, max, |base| first_limit(base + 1).is_lt());
-        (finest, coarsest)
+            let units = self
+                .coded
+                .iter()
+                .copied()
+                .map(|bits| (bits, false))
+                .chain(planned.map(|bits| (bits, true)))
+                .enumerate()
+                .map(|(i, (bits, strict))| (bits, strict, shown[i + 1] - shown[i]));
+            qsearch::check_reservoir_prefixes(
+                self.buffer_bits,
+                initial_credit,
+                self.bps,
+                self.frame_rate,
+                units,
+                |idx, full| idx >= at && full,
+            )
+        })
     }
 
     /// Coarse inter pictures with almost no residual can make a finer
@@ -1537,7 +1534,7 @@ impl RateController for Cbr {
         {
             qindex = qindex
                 .saturating_add_signed(self.tail_adjustment())
-                .clamp(limit(self.floor), max_qindex(info.bit_depth));
+                .clamp(limit(finest), limit(coarsest).max(limit(finest)));
             self.tail.pop();
         }
         let level = (self.buffer_bits as i64 / 2)
@@ -1552,7 +1549,8 @@ impl RateController for Cbr {
         let [detail, flat] = self.vbr.model_q8[usize::from(info.is_screen)][class(info)];
         let modeled = !info.is_screen || flat.filter(|_| is_flat(info)).or(detail).is_some();
         if modeled && bits > room && qindex < max {
-            qindex = first_fitting_qindex(qindex + 1, max, |q| self.vbr.predict(info, q) <= room);
+            qindex =
+                qsearch::first_feasible(qindex + 1..=max, |q| self.vbr.predict(info, q) <= room);
             bits = self.vbr.predict(info, qindex);
         }
         let predicted =
@@ -1670,7 +1668,7 @@ fn coarser(tries: &[(u16, u64)], room: u64, bit_depth: BitDepth) -> Option<u16> 
         u16::try_from(i64::from(qindex) + rise).unwrap_or(max)
     } else {
         let target = u128::from(step(qindex, bit_depth)) * u128::from(bits) / u128::from(room);
-        first_fitting_qindex(qindex + 1, max, |q| {
+        qsearch::first_feasible(qindex + 1..=max, |q| {
             u128::from(step(q, bit_depth)) >= target
         })
     };

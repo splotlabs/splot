@@ -1528,11 +1528,16 @@ impl Encoder {
     fn record(&mut self, plan: &GopFrame, stats: &FrameStats) -> Result<()> {
         self.frames_coded += 1;
         let is_base = plan.mlayer == EmbeddedLayerId::BASE;
-        self.ledger
-            .attempt(plan.frame_index, stats.bits as i128, true, false, 0)
-            .map_err(|_| Error::Unsupported {
-                what: "inconsistent rate-control commit accounting",
-            })?;
+        if self.rc_request.is_unconstrained_quality() {
+            self.ledger
+                .record_unreserved(plan.frame_index, stats.bits as i128);
+        } else {
+            self.ledger
+                .attempt(plan.frame_index, stats.bits as i128, true, false, 0)
+                .map_err(|_| Error::Unsupported {
+                    what: "inconsistent rate-control commit accounting",
+                })?;
+        }
         self.clock.record_coded(is_base, stats.bits);
         if !self.clock.matches_ledger(&self.ledger) {
             return Err(Error::Unsupported {
