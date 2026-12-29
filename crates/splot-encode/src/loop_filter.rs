@@ -1062,23 +1062,22 @@ impl Search<'_> {
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)))
     }
 
-    /// The squared error of the regions after each trial on the frame `from`
-    /// left, in trial order, and with `keep` its frame. The trials run in
+    /// The squared error of the regions after each trial header on the frame
+    /// `from` left, in trial order, and with `keep` its frame. The trials run in
     /// parallel when a worker pool is present.
     fn trial_sse(
         &self,
         (from, cdef_indices): (Stage, &[Option<usize>]),
-        trials: Vec<FrameFilterParams>,
+        trials: Vec<FrameHeaderCore>,
         measure: (&[Region], bool),
     ) -> Result<Vec<(Vec<u64>, Option<ReconFrame>)>> {
-        map_tiles(self.pool, trials, |params| {
+        map_tiles(self.pool, trials, |core| {
             #[cfg(test)]
             if from == Stage::Recon {
                 record_worker_trial(self.trial_counts.as_ref(), |c| &c.deblock);
                 record_trial(self.trial_counts.as_ref(), |c| &c.deblock_total);
             }
             self.cancel.check()?;
-            let core = self.header(&params)?;
             let choices = (cdef_indices, &[][..], None);
             self.frames.trial(from, &core, choices, &[], measure)
         })
@@ -1114,13 +1113,13 @@ impl Search<'_> {
         let ladder: Vec<i32> = deblock_ladder(bits).take(levels).collect();
         let off_vec = self.frames.sse(Stage::Recon, &PLANES);
         let off: [u64; 3] = core::array::from_fn(|plane| off_vec[plane]);
-        let trials: Vec<FrameFilterParams> = ladder
-            .iter()
-            .map(|&delta| FrameFilterParams {
+        let trials = ladder.iter().map(|&delta| {
+            self.header(&FrameFilterParams {
                 deblocking_delta_q: on.deblocking.map(|on| if on { delta } else { 0 }),
                 ..on
             })
-            .collect();
+        });
+        let trials = trials.collect::<Result<_>>()?;
         let recon = (Stage::Recon, &self.cdef_zeros[..]);
         let ladder_sse = self.trial_sse(recon, trials, (&PLANES, false))?;
         let ladder_sse: Vec<_> = ladder_sse.into_iter().map(|(sse, _)| sse).collect();
@@ -1172,8 +1171,9 @@ impl Search<'_> {
                         (trial != planes && trial[..2] != [None, None]).then_some(trial)
                     })
                     .collect();
-                let trials: Vec<FrameFilterParams> =
-                    candidates.iter().map(|&trial| params_of(trial)).collect();
+                let trials = candidates.iter();
+                let trials = trials.map(|&trial| self.header(&params_of(trial)));
+                let trials = trials.collect::<Result<_>>()?;
                 let recon = (Stage::Recon, &self.cdef_zeros[..]);
                 let errors = self.trial_sse(recon, trials, (&PLANES[..1], false))?;
                 for (trial, (sse, _)) in candidates.into_iter().zip(errors) {
@@ -1230,8 +1230,9 @@ impl Search<'_> {
 
     /// Evaluates each CDEF `(pri, sec)` candidate on the deblocked frame and
     /// returns per-unit `(luma, chroma)` SSE over the [`Self::cdef_regions`]
-    /// `regions`. More than two candidates share one pass over the blocks,
-    /// which writes no frame.
+    /// `regions`. More candidates than [`CDEF_COARSE`] has share one pass over
+    /// the blocks, which writes no frame. It costs as much as three or four
+    /// runs of the filter, so fewer candidates filter the frame.
     #[inline(never)]
     fn cdef_candidate_sse(
         &self,
@@ -1252,7 +1253,7 @@ impl Search<'_> {
         for _ in candidates.iter().filter(|&&pair| pair != (0, 0)) {
             record_trial(self.trial_counts.as_ref(), |c| &c.cdef_total);
         }
-        if candidates.len() <= 2 || planes != PLANES.len() || special {
+        if candidates.len() <= CDEF_COARSE.len() || planes != PLANES.len() || special {
             return self.cdef_filtered_sse(candidates, cdef_indices, (regions, planes), args);
         }
         let format = self.info.pixel_format();
@@ -1302,7 +1303,8 @@ impl Search<'_> {
     }
 
     /// [`Self::cdef_candidate_sse`] from a filtered frame of each candidate.
-    /// `(0, 0)` measures the deblocked frame without a CDEF run.
+    /// `(0, 0)` measures the deblocked frame without a CDEF run. The others
+    /// share one parsed header, which differs only in the strength set.
     fn cdef_filtered_sse(
         &self,
         candidates: &[(u8, u8)],
@@ -1328,14 +1330,30 @@ impl Search<'_> {
         let measure = (regions, keep_frame && candidates.len() <= 2);
         let sets = candidates.iter().filter(|&&pair| pair != (0, 0));
         let sets: Vec<_> = sets.map(|&pair| set(pair)).collect();
-        let mut trials = Vec::with_capacity(sets.len());
-        for &set in &sets {
-            trials.push(FrameFilterParams {
+        let header = |set| {
+            self.header(&FrameFilterParams {
                 cdef_damping: damping,
                 cdef_strengths: cdef_sets(&[set])?,
                 cdef_on_skip: on_skip,
                 ..FrameFilterParams::default()
-            });
+            })
+        };
+        let mut trials: Vec<FrameHeaderCore> = Vec::with_capacity(sets.len());
+        for &set in &sets {
+            let mut core = match trials.first() {
+                Some(first) => first.clone(),
+                None => header(set)?,
+            };
+            if let Some(cdef) = core.cdef_params.as_mut().filter(|c| c.cdef_frame_enable) {
+                cdef.strengths = cdef_sets(&[set])?;
+            }
+            #[cfg(debug_assertions)]
+            {
+                let mut coded = header(set)?;
+                coded.consumed_bits = core.consumed_bits;
+                assert_eq!(core, coded);
+            }
+            trials.push(core);
         }
         let trials = self.trial_sse((Stage::Deblocked, cdef_indices), trials, measure)?;
         let mut trials = sets.into_iter().zip(trials);
