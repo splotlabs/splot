@@ -49,12 +49,12 @@ def modified(source):
     return source.replace(finish, probe.END)
 
 
-def install(repo, folder, revision):
+def install_patch(repo, folder, revision, transform, record):
     branch = probe.verify_repo(repo, revision, False)
     driver = repo / probe.DRIVER
-    verify_input(driver, DRIVER_SHA)
+    original = digest(driver)
     source = driver.read_text()
-    result = modified(source)
+    result = transform(source)
     if folder.is_relative_to(repo):
         raise ValueError("keep probe provenance outside the source checkout")
     folder.mkdir()
@@ -75,17 +75,23 @@ def install(repo, folder, revision):
     campaign.write_json(
         folder / "source.json",
         {
+            **record,
             "checkout": str(repo),
             "branch": branch,
             "revision": revision,
-            "original_sha256": DRIVER_SHA,
+            "original_sha256": original,
             "patched_sha256": digest(driver),
             "patch_sha256": digest(patch),
             "script_sha256": digest(probe.__file__),
-            "lab_script_sha256": digest(__file__),
-            "role": "development only",
+            "installer_sha256": digest(__file__),
         },
     )
+
+
+def install(repo, folder, revision):
+    verify_input(repo / probe.DRIVER, DRIVER_SHA)
+    metadata = {"lab_script_sha256": digest(__file__), "role": "development only"}
+    install_patch(repo, folder, revision, modified, metadata)
 
 
 if __name__ == "__main__":

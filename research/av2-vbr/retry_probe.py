@@ -3,14 +3,9 @@
 """Capture final-pass attempts with the encoder's bounded public tracer, outside timing."""
 
 import argparse
-import difflib
-import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str((ROOT if (ROOT / "timing").is_dir() else ROOT.parent) / "timing"))
-import instrument
-from native import campaign, digest
+from lab_probe import digest, install_patch
 
 START = """    encoder.start_decision_trace(crate::DecisionTraceRequest::new(0..32_768, 131_072, 64 << 20));
 """
@@ -57,42 +52,8 @@ def modified(source):
 
 
 def install(repo, folder, revision):
-    branch = instrument.verify_repo(repo, revision, False)
-    driver = repo / instrument.DRIVER
-    original = digest(driver)
-    source = driver.read_text()
-    result = modified(source)
-    if folder.is_relative_to(repo):
-        raise ValueError("use a separate records directory")
-    folder.mkdir()
-    patch = folder / "driver.patch"
-    patch.write_text(
-        "".join(
-            difflib.unified_diff(
-                source.splitlines(True),
-                result.splitlines(True),
-                "a/" + instrument.DRIVER,
-                "b/" + instrument.DRIVER,
-            )
-        )
-    )
-    instrument.git(repo, "apply", "--check", str(patch))
-    instrument.git(repo, "apply", str(patch))
-    instrument.verify_repo(repo, revision, True)
-    campaign.write_json(
-        folder / "source.json",
-        {
-            "checkout": str(repo),
-            "branch": branch,
-            "revision": revision,
-            "original_sha256": original,
-            "patched_sha256": digest(driver),
-            "patch_sha256": digest(patch),
-            "script_sha256": digest(instrument.__file__),
-            "attempt_probe_sha256": digest(__file__),
-            "role": "retry observations only",
-        },
-    )
+    metadata = {"attempt_probe_sha256": digest(__file__), "role": "retry observations only"}
+    install_patch(repo, folder, revision, modified, metadata)
 
 
 if __name__ == "__main__":
