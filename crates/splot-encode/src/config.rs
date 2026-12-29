@@ -182,8 +182,10 @@ pub enum RateControlMode {
         crf: u8,
     },
     /// [`Self::Crf`] under a maximum bitrate: a decoder buffer that fills at
-    /// `max_bitrate_kbps`, and a frame that would underflow it is coded
-    /// again at a coarser quantizer before it is committed.
+    /// `max_bitrate_kbps`. Where the CRF frames need more than that, the
+    /// quantizers are planned as in [`Self::Cbr`], never finer than in CRF.
+    /// A frame that would still underflow the buffer is coded again at a
+    /// coarser quantizer before it is committed.
     CappedCrf {
         /// The rate factor, `1..=63`; higher means fewer bits.
         crf: u8,
