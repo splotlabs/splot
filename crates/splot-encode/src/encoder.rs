@@ -745,6 +745,7 @@ impl Encoder {
         self.last_coded_original = None;
         self.window.clear();
         self.block_importance.clear();
+        self.visibility_level = tpl::VisibilityLevel::default();
         self.global_models.clear();
         self.global_pairs.clear();
         self.seq_header_id = seq_header_id;

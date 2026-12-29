@@ -100,14 +100,14 @@ pub(crate) struct TplFrame {
     /// The suggested change to the base qindex.
     pub(crate) qindex_offset: i16,
     /// The mean of [`BlockLog::visibility`] over the blocks that have one; 0 without,
-    /// and in the first frame, whose change between frames is that from black.
+    /// and in the first frame of a sequence, whose change between frames is that from black.
     pub(crate) visibility: i32,
     /// The [`BlockLog`] of each block in raster order; empty for a frame
     /// below the top layer without `xpsnr_aq`.
     pub(crate) block_importance: Vec<BlockLog>,
 }
 
-/// The mean of [`TplFrame::visibility`] over the frames planned so far.
+/// The mean of [`TplFrame::visibility`] over the frames of the sequence planned so far.
 #[derive(Debug, Default)]
 pub(crate) struct VisibilityLevel {
     sum: i64,
@@ -394,7 +394,7 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                 intra_complexity: intra,
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
                 qindex_offset: offset as i16,
-                visibility: if frame.display_index > 0 {
+                visibility: if slot > 0 || window.coded_before.is_some() {
                     importance.visibility()
                 } else {
                     0
