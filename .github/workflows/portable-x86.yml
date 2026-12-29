@@ -7,6 +7,21 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/portable-x86.yml'
+      - '.github/actions/setup-rust/**'
+      - 'crates/splot-tables/**'
+      - 'crates/splot-parallel/**'
+      - 'crates/splot-core/**'
+      - 'crates/splot-recon/**'
+      - 'crates/splot-decode/**'
+      - 'tests/downstream/**'
+      - 'tests/conformance/decoder-oracle.toml'
+      - 'tests/conformance/vectors/valid/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

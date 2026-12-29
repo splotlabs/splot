@@ -4,10 +4,9 @@
 name: Release PR
 
 on:
-  workflow_call:
-    secrets:
-      RELEASE_PLZ_APP_PRIVATE_KEY:
-        required: true
+  schedule:
+    # Refresh the release PR once daily instead of force-pushing on every merge to main.
+    - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
       bootstrap:
@@ -24,8 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: studio-release-automation
     concurrency:
-      # The caller already holds splot-release on a push.
-      group: ${{ github.event_name == 'workflow_dispatch' && 'splot-release' || 'splot-release-pr' }}
+      group: splot-release
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

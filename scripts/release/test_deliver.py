@@ -31,15 +31,11 @@ NOTES = "## [0.1.1](https://example.test/releases/v0.1.1) - 2026-12-03\n\n- Rele
 
 
 class ReleaseWorkflowTest(unittest.TestCase):
-    def test_release_app_key_comes_from_the_called_jobs_environment(self):
+    def test_release_app_key_comes_from_the_release_pr_environment(self):
         workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows"
         proposal = (workflows / "release-pr.yml").read_text()
         delivery = (workflows / "release-delivery.yml").read_text()
-        self.assertIn(
-            "  workflow_call:\n    secrets:\n"
-            "      RELEASE_PLZ_APP_PRIVATE_KEY:\n        required: true\n",
-            proposal,
-        )
+        self.assertIn("  schedule:\n", proposal)
         self.assertIn("  workflow_dispatch:", proposal)
         self.assertIn(
             "if: github.repository == 'splotlabs/splot' && github.ref == 'refs/heads/main'",
@@ -47,11 +43,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         )
         self.assertIn("\n    environment: studio-release-automation\n", proposal)
         self.assertIn("private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}", proposal)
-        self.assertIn(
-            "    uses: $/.github/workflows/release-pr.yml\n    secrets:\n"
-            "      RELEASE_PLZ_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}",
-            delivery,
-        )
+        self.assertNotIn("uses: $/.github/workflows/release-pr.yml", delivery)
 
 
 class ReleaseConfigTest(unittest.TestCase):
