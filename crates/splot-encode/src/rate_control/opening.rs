@@ -5,6 +5,14 @@ use super::{first_fitting_qindex, max_qindex, step};
 use crate::{Config, Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Carry {
+    #[default]
+    Bounded,
+    Credit,
+    Whole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Entry {
     #[default]
     Off,

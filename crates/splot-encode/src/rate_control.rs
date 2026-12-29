@@ -18,7 +18,7 @@ mod ledger;
 mod opening;
 pub(crate) mod probe;
 mod tail;
-use opening::{Entry, Opening, Page};
+use opening::{Carry, Entry, Opening, Page};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -446,7 +446,7 @@ pub struct Vbr {
     opening: Opening,
     screen_clock: bool,
     entry: Entry,
-    carry_credit: bool,
+    carry: Carry,
     after_page: bool,
     duration_left: u64,
     page: Page,
@@ -500,7 +500,7 @@ impl Vbr {
             opening: Opening::Legacy,
             screen_clock: false,
             entry: Entry::Off,
-            carry_credit: false,
+            carry: Carry::Bounded,
             after_page: false,
             duration_left: 0,
             page: Page::None,
@@ -548,9 +548,10 @@ impl Vbr {
             }
         };
         self.entry = Entry::trial(self.screen_clock)?;
-        self.carry_credit = match std::env::var("SPLOT_RND_CARRY").as_deref() {
-            Ok("bounded") | Err(_) => false,
-            Ok("credit") if self.screen_clock => true,
+        self.carry = match std::env::var("SPLOT_RND_CARRY").as_deref() {
+            Ok("bounded") | Err(_) => Carry::Bounded,
+            Ok("credit") if self.screen_clock => Carry::Credit,
+            Ok("whole") if self.screen_clock => Carry::Whole,
             _ => {
                 return Err(Error::Unsupported {
                     what: "credit trial requires screen duration weights",
@@ -623,13 +624,16 @@ impl Vbr {
         self.screen_clock && self.is_screen
     }
 
-    fn repayment(&self, frames: i64, drift: i128, horizon: i64) -> i128 {
-        if self.carry_credit
+    fn saved_credit(&self) -> bool {
+        self.carry != Carry::Bounded
             && self.after_page
             && self.clock_row()
             && self.screen_motion
             && self.excess < 0
-        {
+    }
+
+    fn repayment(&self, frames: i64, drift: i128, horizon: i64) -> i128 {
+        if self.saved_credit() {
             i128::from(self.excess) * i128::from(frames)
                 / i128::from(self.duration_left)
                     .max(i128::from(frames))
@@ -638,6 +642,19 @@ impl Vbr {
             drift * i128::from(frames) / i128::from(horizon.max(1))
         }
     }
+
+    fn settle(&self, target: i64, repaid: i128, ending: bool) -> i64 {
+        let cap = if self.carry == Carry::Whole && self.saved_credit() {
+            target.saturating_sub(self.excess)
+        } else {
+            target.saturating_mul(2)
+        };
+        (i128::from(target) - repaid).clamp(
+            i128::from(least_budget(target as u64, ending)),
+            i128::from(cap),
+        ) as i64
+    }
+
     fn single_pass_vbr(&self) -> bool {
         self.horizon != 1
             && (self.budgets.is_empty() || self.clock_row() || self.opening == Opening::Shared)
@@ -1196,10 +1213,7 @@ impl RateController for Vbr {
                 first.display_index, self.duration_left, self.excess
             );
         }
-        let budget = target.saturating_sub(repaid as i64).clamp(
-            least_budget(target as u64, ending) as i64,
-            target.saturating_mul(2),
-        );
+        let budget = self.settle(target, repaid, ending);
         let max = highest_base(window, first.bit_depth);
         let mut desired = self.fit_window(window, budget as u64, max);
         if self.screen_motion && (key || self.open.frames.is_empty()) {
