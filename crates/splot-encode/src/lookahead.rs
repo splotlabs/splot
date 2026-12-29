@@ -442,6 +442,10 @@ impl Lookahead {
         frame.map_or(&[], |frame| frame.visibility.as_slice())
     }
 
+    pub(crate) fn cached_motion(&self, current: u64, reference: u64) -> Option<&[BlockMotion]> {
+        self.motion.get(&(current, reference)).map(Vec::as_slice)
+    }
+
     /// The best inter prediction of each block of frame `current` from frame
     /// `reference`; `None` when either frame is not held. The open-loop
     /// motion of the pair is searched once using the cached full-resolution

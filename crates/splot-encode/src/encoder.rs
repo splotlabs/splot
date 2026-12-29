@@ -634,11 +634,23 @@ impl Encoder {
         let swap = classify_source
             && self.pending.is_empty()
             && self.opening_class == Some(!self.lookahead.is_screen);
+        let detail = self
+            .observations
+            .as_deref()
+            .and_then(|o| o.report)
+            .map(|p| (p, crate::observation::evidence::Detail::of(&frame)));
         let backend = self.lookahead.backend;
         let frame = match &self.resized {
             Some(coded) => frame.resized_with(backend, coded)?,
             None => frame,
         };
+        if let Some((pass, raw)) = detail {
+            raw.report(
+                pass,
+                self.planner.next_display() + self.pending.len() as u64,
+                &frame,
+            );
+        }
         let (mut frame, original) =
             if let Some(level) = core::num::NonZeroU8::new(self.config.denoise_noise_level) {
                 let denoised = crate::grain::denoise(backend, &frame, level, &self.cancel)?;
@@ -1341,6 +1353,7 @@ impl Encoder {
         let steps = self.planner.plan(len)?;
         if let Some(rows) = &mut self.observations {
             rows.plan(&steps)?;
+            rows.signals(first, &self.lookahead);
         }
         let run = self.coding.get_or_insert_with(|| MiniGop {
             frames: Vec::new(),

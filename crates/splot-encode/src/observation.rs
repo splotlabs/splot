@@ -14,6 +14,8 @@ use crate::trace::{
 };
 use crate::{Config, Encoder, Error, FrameStats, Result, SourceFrame};
 
+pub(crate) mod evidence;
+
 const BAD: Error = Error::Unsupported {
     what: "incomplete two-pass observation",
 };
@@ -74,6 +76,7 @@ struct Decision {
 }
 
 pub(crate) struct Observations {
+    pub(crate) report: Option<u8>,
     generation: u64,
     source: Config,
     probe: Config,
@@ -94,6 +97,7 @@ impl Observations {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let count = config.frame_count_hint.unwrap_or(0).min(LIMIT as u64) as usize;
         Box::new(Self {
+            report: std::env::var_os("SPLOT_RND_EVIDENCE").map(|_| 1),
             generation: NEXT.fetch_add(1, Ordering::Relaxed),
             source: config.clone(),
             probe: probe.clone(),
@@ -112,6 +116,7 @@ impl Observations {
         }
         let mut next = Self::for_source(source, &self.probe);
         next.generation = self.generation;
+        next.report = self.report.map(|_| 2);
         Ok(next)
     }
 
@@ -208,6 +213,14 @@ impl Observations {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn signals(&self, first: u64, look: &crate::lookahead::Lookahead) {
+        if let Some(pass) = self.report {
+            for (index, r) in (first..).zip(&self.rows[first as usize..]) {
+                evidence::report(pass, index, r.primary, look);
+            }
+        }
     }
 
     pub(crate) fn grant(

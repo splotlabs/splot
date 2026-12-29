@@ -83,6 +83,7 @@ pub(crate) fn endpoint(config: &Config) -> Result<Option<Fixed>> {
     Ok(match std::env::var("SPLOT_RND_BOUND").as_deref() {
         Err(_) => None,
         Ok("best") => Some(Fixed(1)),
+        Ok("probe") => Some(Fixed(qp(config)?)),
         Ok("worst") => Some(Fixed(max_qindex(config.bit_depth))),
         _ => {
             return Err(Error::Unsupported {
