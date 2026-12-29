@@ -115,6 +115,7 @@ pub(crate) fn frame_tools(
         (
             !preset.integer_mv
                 && preset.subpel_depth == 3
+                && preset.eighth_pel_max_qindex > 0
                 && qindex <= u32::from(preset.eighth_pel_max_qindex),
             preset.mv_prediction,
             preset.interp_filter_search > 0,

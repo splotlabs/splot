@@ -2181,6 +2181,15 @@ fn eighth_pel_vectors_decode_to_the_encoder_recon_on_any_thread_count() {
             "10 bits at {qp}"
         );
     }
+    let never: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        eighth_pel_max_qindex: 0,
+        ..*EIGHTH_PEL
+    }));
+    let fine = (72, 8, BitDepth::Ten, 9, 40, (1, 0));
+    assert!(
+        tiled_stream(fine, 1, Some(never)).0 == tiled_stream(fine, 1, Some(&*QUARTER_PEL)).0,
+        "a limit of zero never codes eighth-pel vectors"
+    );
     let config = config(72, 8, BitDepth::Eight, 9, 90);
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     coder.preset = *EIGHTH_PEL;
