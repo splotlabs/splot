@@ -1319,7 +1319,7 @@ impl Search<'_> {
     /// The CDEF strength sets and per-unit indices at `damping` that minimize
     /// SSE plus rate on the deblocked frame, with CDEF on skipped transform
     /// blocks when `on_skip`, and their RD cost. The sets grow greedily while
-    /// the exact cost of [`Self::cdef_indices`] falls, and CDEF off codes one
+    /// the exact cost of [`cdef_indices`] falls, and CDEF off codes one
     /// header bit. Without `on_skip` no strength changes a frame that codes no
     /// block.
     #[inline(never)]
@@ -1419,18 +1419,14 @@ impl Search<'_> {
                 break;
             };
             sets.push(set);
-            let mut votes = vec![(0usize, 0); sets.len()];
+            let mut votes: Vec<_> = sets.iter().map(|&set| (0usize, set)).collect();
             for (&unit, kept) in units.iter().zip(&mut unit_best) {
                 *kept = (*kept).min(unit_sse(unit, set));
                 let nearest = (0..sets.len()).min_by_key(|&at| unit_sse(unit, sets[at]));
                 votes[nearest.unwrap_or(0)].0 += 1;
             }
-            votes
-                .iter_mut()
-                .enumerate()
-                .for_each(|(at, vote)| vote.1 = at);
             votes.sort_by_key(|&(count, _)| core::cmp::Reverse(count));
-            let mut ordered: Vec<_> = votes.iter().map(|&(_, at)| sets[at]).collect();
+            let mut ordered: Vec<_> = votes.into_iter().map(|(_, set)| set).collect();
             let mut trial = price(&ordered)?;
             for _ in 0..if preset.cdef_refine { 4 } else { 0 } {
                 let mut moved = Vec::with_capacity(ordered.len());
