@@ -26,13 +26,29 @@ def load(root):
     log = (root / "encode1.stderr").read_text()
     rejections = collections.Counter()
     rejected_bits = collections.Counter()
+    brackets = {}
+    lower_retries = {}
+    trial = (meta.get("experiment") or {}).get("SPLOT_RND_FILL")
+    fraction = {"half": 8, "tight": 15}.get(trial, 0)
     for match in re.finditer(
         r"rejected pass=(\d+) display=(\d+) attempt=(\d+) q=(\d+) bits=(\d+) room=(\d+)", log
     ):
-        pass_id, index, attempt, _, bits, room = map(int, match.groups())
+        pass_id, index, attempt, q, bits, room = map(int, match.groups())
         key = pass_id, index
-        if attempt != rejections[key] or bits <= room:
+        if attempt != rejections[key] or not bits:
             raise ValueError(f"{root} invalid rejection {key}")
+        if bits > room:
+            brackets[key, room] = min(q, brackets.get((key, room), q))
+        else:
+            if (
+                pass_id != 2
+                or not 1 <= meta["frames"] <= 8
+                or bits >= room * fraction // 16
+                or brackets.get((key, room), q) >= q
+                or lower_retries.get(key, room) != room
+            ):
+                raise ValueError(f"{root} invalid rejection {key}")
+            lower_retries[key] = room
         rejections[key] += 1
         rejected_bits[key] += bits
     rows = list(map(numbers, read_csv(root / "trace.csv")))
@@ -51,6 +67,10 @@ def load(root):
                 raise ValueError(f"{root} incomplete observation")
             else:
                 key = n, i
+                if key in lower_retries and (
+                    row["kind"] != "Key" or row.get("room") != lower_retries.pop(key)
+                ):
+                    raise ValueError(f"{root} invalid short key retry")
                 if row["attempts"] != 1 + rejections.pop(key, 0) or row[
                     "rejected_bits"
                 ] != rejected_bits.pop(key, 0):
@@ -65,7 +85,7 @@ def load(root):
         )
         if not match or int(match[1]) != len(payload) or int(match[5]) != sum(times.values()):
             raise ValueError(f"{root} missing reconciliation")
-    if rejections or rejected_bits:
+    if rejections or rejected_bits or lower_retries:
         raise ValueError("unmatched rejected attempts")
     return first, last
 
