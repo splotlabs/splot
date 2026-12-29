@@ -31,11 +31,13 @@ use crate::lookahead::Lookahead;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
 use crate::rate_control::{
-    Crf, DecoderBuffer, FramePlanInfo, FrameType, RateController, RateGoal, RateRequest,
-    StreamExtent, max_qindex, recode_qindex,
+    ClockReconciliation, Crf, DecoderBuffer, FramePlanInfo, FrameType, Ledger, RateController,
+    RateGoal, RateRequest, StreamExtent, max_qindex, recode_qindex,
 };
 use crate::stats::FrameStats;
 use crate::tpl;
+#[cfg(test)]
+use crate::trace::TraceReconciliation;
 use crate::trace::{Capture, DecisionTrace, DecisionTraceRequest, DecisionTraceStop, FrameTrace};
 use crate::xpsnr::{Activity, Quality};
 
@@ -249,6 +251,8 @@ pub struct Encoder {
     last_qindex: Option<u16>,
     /// The decoder buffer of [`RateControlMode::CappedCrf`] and [`RateControlMode::Cbr`].
     buffer: Option<DecoderBuffer>,
+    pub(crate) ledger: Ledger,
+    pub(crate) clock: ClockReconciliation,
     #[cfg(test)]
     tap: Option<crate::test_support::Tap>,
     /// The mini-GOP whose next wave [`Self::receive_packet`] codes.
@@ -381,6 +385,8 @@ impl Encoder {
             steady_frames: Vec::new(),
             last_qindex: None,
             buffer,
+            ledger: Ledger::new(0),
+            clock: ClockReconciliation::default(),
             #[cfg(test)]
             tap: None,
             resized,
@@ -479,7 +485,12 @@ impl Encoder {
     /// Ends the capture and returns its trace; `None` without a capture. The
     /// encoder continues, and codes the next frames without a capture.
     pub fn take_decision_trace(&mut self) -> Option<DecisionTrace> {
+        #[cfg(test)]
+        let mut capture = self.trace.take()?;
+        #[cfg(not(test))]
         let capture = self.trace.take()?;
+        #[cfg(test)]
+        capture.set_reconciliation(TraceReconciliation::from_state(&self.ledger, &self.clock));
         let first_left = self.coding.as_ref().and_then(MiniGop::first_left);
         let coded = first_left.unwrap_or(self.planner.next_display()) >= capture.end()
             || self.coding.is_none() && self.state == State::Flushed && self.pending.is_empty();
@@ -671,6 +682,15 @@ impl Encoder {
         while let Some(packet) = self.receive_packet()? {
             flushed.push(packet);
         }
+        if self.ledger.reserved_count() != 0
+            || !self.clock.is_balanced()
+            || !self.clock.matches_ledger(&self.ledger)
+        {
+            return Err(Error::Unsupported {
+                what: "unresolved rate-control accounting across sequence change",
+            });
+        }
+        self.ledger.reset_budget(self.ledger.budget());
         self.state = State::Accepting;
         if self.next_seq_header_id() != seq_header_id {
             seq_header_id = self.next_seq_header_id();
@@ -879,6 +899,16 @@ impl Encoder {
                     if change_row {
                         self.change_row()?;
                         continue;
+                    }
+                    if ended
+                        && self.ready.is_empty()
+                        && (self.ledger.reserved_count() != 0
+                            || !self.clock.is_balanced()
+                            || !self.clock.matches_ledger(&self.ledger))
+                    {
+                        return Err(Error::Unsupported {
+                            what: "unresolved rate-control accounting at stream drain",
+                        });
                     }
                     break;
                 };
@@ -1219,6 +1249,7 @@ impl Encoder {
             Some(_) => self.rate_control.update_repeat(bits, display_index),
             None => self.rate_control.update_show_existing(bits),
         }
+        self.clock.record_show_existing(order_hint.is_some(), bits);
         self.tu_data.extend(unit);
         self.finish_temporal_unit(display_index)
     }
@@ -1240,9 +1271,16 @@ impl Encoder {
                 let bits = padding.len() as u64 * 8;
                 buffer.add(bits);
                 self.rate_control.update_padding(bits);
+                self.clock.record_padding(bits);
                 self.tu_data.extend(padding);
             }
             buffer.drain();
+        }
+        let packet_bits = self.tu_data.len() as u64 * 8;
+        if !self.clock.close_temporal_unit(packet_bits) {
+            return Err(Error::Unsupported {
+                what: "temporal unit payload diverged from accounting clock",
+            });
         }
         let (pts, frame_type, random_access) =
             self.pending_outputs
@@ -1374,9 +1412,21 @@ impl Encoder {
 
     /// Counts a coded frame and reports its statistics to the rate controller
     /// and the stats sink.
-    fn record(&mut self, plan: &GopFrame, stats: &FrameStats) {
+    fn record(&mut self, plan: &GopFrame, stats: &FrameStats) -> Result<()> {
         self.frames_coded += 1;
-        if plan.mlayer == EmbeddedLayerId::BASE {
+        let is_base = plan.mlayer == EmbeddedLayerId::BASE;
+        self.ledger
+            .attempt(plan.frame_index, stats.bits as i128, true, false, 0)
+            .map_err(|_| Error::Unsupported {
+                what: "inconsistent rate-control commit accounting",
+            })?;
+        self.clock.record_coded(is_base, stats.bits);
+        if !self.clock.matches_ledger(&self.ledger) {
+            return Err(Error::Unsupported {
+                what: "coded bits diverged from ledger commits",
+            });
+        }
+        if is_base {
             self.rate_control.update(stats);
         } else {
             self.rate_control.update_show_existing(stats.bits);
@@ -1384,6 +1434,7 @@ impl Encoder {
         if let Some(sink) = &mut self.stats_sink {
             sink(stats);
         }
+        Ok(())
     }
 
     /// Adds the OBUs `unit` of the frame that `step` coded to the packet, and
