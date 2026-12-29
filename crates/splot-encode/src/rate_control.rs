@@ -16,10 +16,8 @@
 mod blend;
 mod ledger;
 mod opening;
-mod pricing;
 pub(crate) mod probe;
 use opening::{Opening, Page};
-use pricing::Pricing;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -441,7 +439,7 @@ pub struct Vbr {
     opening: Opening,
     page: Page,
     key_room: bool,
-    pricing: Pricing,
+    reserve_next_key: bool,
     log_window: bool,
     screen_ref_qp: u16,
     screen_key_weight: u128,
@@ -490,7 +488,7 @@ impl Vbr {
             opening: Opening::Legacy,
             page: Page::None,
             key_room: false,
-            pricing: Pricing::Full,
+            reserve_next_key: false,
             log_window: false,
             screen_ref_qp: u16::MAX,
             screen_key_weight: 0,
@@ -525,7 +523,15 @@ impl Vbr {
         self.opening = Opening::from_source(config, self.frame_bits)?;
         self.page = Page::trial()?;
         self.key_room = std::env::var_os("SPLOT_RND_KEY_ROOM").is_some();
-        self.pricing = Pricing::trial()?;
+        self.reserve_next_key = match std::env::var("SPLOT_RND_NEXT_KEY").as_deref() {
+            Ok("stock") | Err(_) => false,
+            Ok("reserve") => true,
+            _ => {
+                return Err(Error::Unsupported {
+                    what: "unknown future-key price",
+                });
+            }
+        };
         self.log_window = std::env::var_os("SPLOT_OBSERVE").is_some();
         let mean = match std::env::var("SPLOT_RND_ALLOC").as_deref() {
             Ok("book") => 0,
@@ -732,13 +738,12 @@ impl Vbr {
         if info.frame_type != FrameType::Key || is_first {
             return bits;
         }
-        let pricing = if self.budgets.is_empty() {
-            Pricing::Spread
-        } else {
-            self.pricing
-        };
-        if matches!(pricing, Pricing::Full | Pricing::Split) {
-            return bits;
+        if !self.budgets.is_empty() {
+            return if self.reserve_next_key {
+                self.budget(info.display_index)
+            } else {
+                bits
+            };
         }
         let group = info.display_index..info.group_end;
         let seen = window.iter().filter(|f| group.contains(&f.display_index));
@@ -746,8 +751,7 @@ impl Vbr {
         let carried = self.drift_limits.1 as u64 / self.frame_bits.max(1);
         let frames = info.group_end.saturating_sub(info.display_index);
         let frames = frames.min(carried).max(seen);
-        let grant = || self.budget(info.display_index);
-        pricing.quote(bits, grant, seen, frames)
+        (u128::from(bits) * u128::from(seen) / u128::from(frames)) as u64
     }
 
     /// The lowest base at which the budget pays every [`Self::charge`].
@@ -1022,7 +1026,6 @@ impl RateController for Vbr {
     /// a clip has none.
     /// A screen group with sustained motion uses the residual fit for inter frames.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
-        let window = self.pricing.before_boundary(window);
         let Some((first, rest)) = window.split_first() else {
             return;
         };

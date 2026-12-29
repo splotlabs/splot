@@ -87,34 +87,23 @@ fn weighted_page_caps_use_the_remaining_group_and_never_raise_a_limit() {
 }
 
 #[test]
-fn weighted_boundary_preserves_a_key_at_the_front_and_ignores_later_keys() {
+fn weighted_reserve_only_prices_a_later_key_at_its_grant() {
     let rows = [
         plan(0, FrameType::Key, 0),
         plan(1, FrameType::Inter, 0),
         plan(2, FrameType::Key, 0),
         plan(3, FrameType::Inter, 0),
     ];
-    for (start, n) in [(0, 2), (1, 1), (2, 2), (3, 1), (4, 0)] {
-        for price in [
-            Pricing::Full,
-            Pricing::Spread,
-            Pricing::Reserve,
-            Pricing::Excess,
-            Pricing::Split,
-        ] {
-            let win = price.before_boundary(&rows[start..]);
-            assert_eq!(
-                win.len(),
-                if price == Pricing::Split {
-                    n
-                } else {
-                    rows.len() - start
-                }
-            );
-            if !win.is_empty() {
-                assert_eq!(win[0].display_index, start as u64);
-            }
-        }
+    let mut vbr = Vbr::new(120, (30, 1))
+        .unwrap()
+        .with_first_pass(&[1, 2, 4, 1]);
+    assert_eq!(vbr.charge(&rows, &rows[2], 2000), 2000);
+    vbr.reserve_next_key = true;
+    for bits in [0, 1, 2000, u64::MAX] {
+        assert_eq!(vbr.charge(&rows, &rows[0], bits), bits);
+        assert_eq!(vbr.charge(&rows, &rows[1], bits), bits);
+        assert_eq!(vbr.charge(&rows, &rows[2], bits), 8000);
+        assert_eq!(vbr.charge(&rows[2..], &rows[2], bits), bits);
     }
 }
 
