@@ -104,6 +104,7 @@ impl Samples {
         pub(crate) fn backend(&self) -> SimdBackend;
 
         pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64>;
+        pub(crate) fn whole_sse(&self, tx: &TransformBlock) -> Result<Option<u64>>;
         pub(crate) fn residual_sse(&self, tx: &TransformBlock, residual: &[i32]) -> Result<u64>;
         pub(crate) fn block_residual(&mut self, tx: &TransformBlock, out: &mut Vec<i32>)
             -> Result<()>;
@@ -328,6 +329,12 @@ impl<T: ReconSample> TileSamples<T> {
             size,
             shown,
         )
+    }
+
+    /// [`Self::block_sse`] of a `tx` whose samples are all visible.
+    pub(crate) fn whole_sse(&self, tx: &TransformBlock) -> Result<Option<u64>> {
+        let (_, size, shown) = shown(self.source.as_deref(), tx)?;
+        (size == shown).then(|| self.block_sse(tx)).transpose()
     }
 
     /// [`Self::block_sse`] of `tx` with the row-major `residual` added, which

@@ -38,7 +38,7 @@ use crate::rd::{
 use splot_core::simd::{SimdBackend, lanes_from_fn};
 use splot_recon::{TransformClass, dequant_coefficient, tx_class};
 
-use super::rdoq::{BIT, BR_SYMBOLS, CoeffRates as _, RdoqBlock, base_levels, golomb_bits};
+use super::rdoq::{BIT, BR_SYMBOLS, Coded, CoeffRates as _, RdoqBlock, base_levels, golomb_bits};
 use super::{KernelBuffer, KernelError};
 
 /// The candidate slots of a coefficient in one state: zero, the even nonzero
@@ -467,8 +467,7 @@ pub(crate) struct TcqScratch {
 
 /// TCQ-quantizes `coeffs` (adjusted, row-major) into the coded `levels` of a
 /// luma block of class 2D, whose `dq_denom` is the TCQ `dqDenom`; returns `eob` and
-/// the rate of `eob` and the levels, `None` when `lambda_q8` is 0 or no
-/// coefficient can have a level.
+/// [`Coded`], `None` when `lambda_q8` is 0 or no coefficient can have a level.
 ///
 /// # Errors
 /// Returns [`KernelError::InvalidTransformShape`] for an adjusted side outside
@@ -481,7 +480,7 @@ pub(crate) fn tcq(
     (rates, scratch): (&mut CdfCoeffRates<'_>, &mut TcqScratch),
     lambda_q8: u64,
     levels: &mut [i32],
-) -> Result<(usize, Option<Bits>), KernelError> {
+) -> Result<(usize, Option<Coded>), KernelError> {
     let shape = || KernelError::InvalidTransformShape {
         log2_width: block.log2_width,
         log2_height: block.log2_height,
@@ -512,7 +511,7 @@ pub(crate) fn tcq(
     let scan = &scan[..end];
     let weigh = |rate: u32| i64::from(lambda) * i64::from(rate);
     let zero_rate = rates.eob(block, 0);
-    let zero = (0, Some(Bits(u64::from(zero_rate))));
+    let zero = (0, Some((Bits(u64::from(zero_rate)), 0)));
     let zero_cost = weigh(zero_rate);
     let mut min_eob = rates.eob(block, 1);
     if end >= 2 {
@@ -567,7 +566,7 @@ pub(crate) fn tcq(
         state = from;
     }
     let rate = (best - (distortion << 16)).checked_div(i64::from(lambda));
-    Ok((eob, rate.map(|rate| Bits(rate as u64))))
+    Ok((eob, rate.map(|rate| (Bits(rate as u64), distortion))))
 }
 
 /// The lanes of a vector over the paths: the eight states, then paths without levels.
