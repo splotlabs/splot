@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
-"""Prepare or serially screen stock versus SVT-AV2. No releases or holdouts."""
+"""Serial speed screening against stock, on development titles only."""
 
 import argparse
 import fcntl
@@ -23,6 +23,7 @@ from report import extra_points
 from smoke import SAMPLES
 
 import match
+import separate
 
 # These identify the original cloud builds. Rebuilds require distinct, reviewed receipts.
 TOOLS = {
@@ -42,7 +43,7 @@ INPUTS = {
 
 
 def builds(args):
-    return {
+    registry = {
         "splot-stock": {
             "revision": native.frozen.BASE,
             "checkout": str(args.stock_repo.resolve()),
@@ -64,6 +65,12 @@ def builds(args):
             "toolchain": "GCC 14.2.0",
         },
     }
+    if args.rival != "svt" and not args.all_builds:
+        del registry["svtav2"]
+    for engine, name in separate.BINARIES.items():
+        if args.all_builds or engine == args.rival:
+            registry[name] = separate.build(engine, args.upstream)
+    return registry
 
 
 def matrix(args):
@@ -71,30 +78,35 @@ def matrix(args):
     sha, rates, width, height, depth, chroma, frames, fps = INPUTS[title]
     root = args.camera if title == "BlueSky" else args.inputs
     source = str((root / (title + ".y4m")).resolve())
+    settings = separate.SETTINGS.get(args.rival, (5, 4, 3))
     if args.tier == "smoke":
         if args.pair:
-            raise ValueError("the smoke ladder requires all nine operating points")
-        configs = list(itertools.product(range(5, 2, -1), range(10, 4, -1)))
+            raise ValueError("the smoke ladder requires all registered operating points")
+        configs = list(itertools.product(settings, range(10, 4, -1)))
         rates = [rates[1]]
     else:
         if not args.pair or len(args.pair) > 3 or len(set(args.pair)) != len(args.pair):
-            raise ValueError("choose one to three distinct --pair SVT:Splot settings")
-        if not all(re.fullmatch(r"[3-5]:(?:[5-9]|10)", pair) for pair in args.pair):
+            raise ValueError("choose one to three distinct --pair rival:Splot settings")
+        if not all(re.fullmatch(r"[1-9][0-9]?:(?:[5-9]|10)", pair) for pair in args.pair):
             raise ValueError("outside the registered preset sweep")
         configs = [tuple(map(int, pair.split(":"))) for pair in args.pair]
+        if any(preset not in settings for preset, _ in configs):
+            raise ValueError("outside the registered preset sweep")
         if args.tier == "dense":
             rates = sorted(rates + extra_points(rates))
     points, pairs = {}, []
     passes = (2, 1) if args.passes == "both" else (int(args.passes),)
-    for count, rate, (svt, splot) in itertools.product(passes, rates, configs):
+    for count, rate, (rival, splot) in itertools.product(passes, rates, configs):
         names = []
-        for engine, preset in (("svt", svt), ("splot", splot)):
+        for engine, preset in ((args.rival, rival), ("splot", splot)):
             setting = f"{engine}-p{preset}-{count}p"
             name = f"{title}-{setting}-r{rate}"
             names.append(name)
             points[name] = {
                 "engine": engine,
-                "binary": "svtav2" if engine == "svt" else "splot-stock",
+                "binary": separate.BINARIES.get(
+                    engine, "svtav2" if engine == "svt" else "splot-stock"
+                ),
                 "preset": preset,
                 "title_id": title,
                 "class": "camera" if title == "BlueSky" else "synthetic",
@@ -115,8 +127,9 @@ def matrix(args):
                 "threads": 1,
                 "cpus": [args.cpu],
                 "audit": True,
-                "timeout": 1800 if title == "BlueSky" else 300,
-                **({"lp": 1, "tune": 1} if engine == "svt" else {"content": "auto"}),
+                "timeout": 1800 if title == "BlueSky" or engine == "avm" else 300,
+                **({"lp": 1, "tune": 1} if engine == "svt" else {}),
+                **({"content": "auto"} if engine == "splot" else {}),
             }
         pairs.append(names)
     plan = {
@@ -142,11 +155,15 @@ def prepare(args):
     dest = args.out / name
     dest.mkdir(parents=True, exist_ok=True)
     jobs = manifest["points"]
+
+    def command(job, audit):
+        steps = campaign.commands(job["binary"], dict(job, audit=audit), job["source"], job)
+        calls = [["taskset", "-c", str(args.cpu)] + cmd for cmd in steps]
+        return calls[0] if len(calls) == 1 else calls
+
     commands = {
         name: {
-            stage: ["taskset", "-c", str(args.cpu)]
-            + campaign.commands(job["binary"], dict(job, audit=audit), job["source"], job)[0]
-            for stage, audit in (("quality", True), ("direct", False))
+            stage: command(job, audit) for stage, audit in (("quality", True), ("direct", False))
         }
         for name, job in jobs.items()
     }
@@ -189,7 +206,7 @@ def costs(folder, job, score, direct, machine):
             )
         )
     processes = receipt["processes"]
-    (log,) = campaign.read_pass_logs(folder, job["engine"], len(processes))
+    logs = campaign.read_pass_logs(folder, job["engine"], len(processes))
     stats = folder / "pass.log"
     size = stats.stat().st_size if stats.exists() else 0
     if stats.exists() != bool(size) or bool(receipt["stats_sha256"]) != bool(size):
@@ -197,22 +214,34 @@ def costs(folder, job, score, direct, machine):
     if stats.exists():
         verify_input(stats, receipt["stats_sha256"])
     if size != receipt["analysis_bytes"] or bool(size) != (
-        job["engine"] == "svt" and job["passes"] == 2
+        job["engine"] != "splot" and job["passes"] == 2
     ):
         raise ValueError("stale or absent pass statistics")
-    campaign.check_passes(job["engine"], job["passes"], [log], size, audit=not direct)
-    # Both supported CLIs execute both passes inside one process.
+    campaign.check_passes(job["engine"], job["passes"], logs, size, audit=not direct)
+    if size and job["engine"] == "nyav2":
+        campaign.verify_nyav2(stats, job["frames"], logs[0])
     for field in ("wall_s", "cpu_s", "peak_kib"):
-        if receipt[field] != processes[0][field] or not native.positive(receipt[field]):
+        combine = max if field == "peak_kib" else sum
+        if receipt[field] != combine(p[field] for p in processes) or not native.positive(
+            receipt[field]
+        ):
             raise ValueError("process cost mismatch")
         score[field] = receipt[field]
+    if len(processes) == 2:
+        score["passes_cost"] = [
+            {field: p[field] for field in ("wall_s", "cpu_s", "peak_kib")} for p in processes
+        ]
     if not direct:
         for k in ("qmin", "qmax", "q1_count", "implicit", "show_existing", "quantized"):
             score[k] = receipt.get(k)
     score["analysis_bytes"] = size
     score["timing"] = "direct-single" if direct else "audited-single"
-    if not direct or job["engine"] == "svt":
-        effective = match.effective(job, log, score["payload_bits"])
+    if not direct or job["engine"] != "splot":
+        if job["engine"] in separate.BINARIES:
+            effective = separate.effective(job, logs, score["payload_bits"])
+        else:
+            (log,) = logs
+            effective = match.effective(job, log, score["payload_bits"])
         if direct and effective != score["effective"]:
             raise ValueError("effective settings differ between quality and timing")
         score["effective"] = effective
@@ -243,7 +272,11 @@ def execute(args, dest, plan, manifest):
         "tool_hashes": TOOLS,
         "oracle": native.frozen.ORACLE,
         "harness": native.frozen.sources()
-        | {"bracket": digest(__file__), "match": digest(match.__file__)},
+        | {
+            "bracket": digest(__file__),
+            "match": digest(match.__file__),
+            "separate": digest(separate.__file__),
+        },
     }
     identity = root / "context.json"
     if identity.exists():
@@ -291,7 +324,11 @@ def options(argv=None):
     cli.add_argument("--mode", choices=("plan", "check", "run", "report"), default="plan")
     cli.add_argument("--tier", choices=("smoke", "grid", "dense"), default="smoke")
     cli.add_argument("--title", choices=INPUTS, default="moving")
-    cli.add_argument("--pair", action="append", help="SVT:Splot, up to three explicit pairs")
+    cli.add_argument("--rival", choices=("svt", "avm", "nyav2"), default="svt")
+    cli.add_argument(
+        "--all-builds", action="store_true", help="pin all rivals so one root shares Splot points"
+    )
+    cli.add_argument("--pair", action="append", help="rival:Splot, up to three explicit pairs")
     cli.add_argument("--passes", choices=("1", "2", "both"), default="2")
     cli.add_argument("--quality-only", action="store_true", help="omit separate direct trials")
     cli.add_argument("--cpu", type=int, default=1)
@@ -299,6 +336,7 @@ def options(argv=None):
     cli.add_argument("--camera", type=Path, default=Path("/workspace/runs/stock/camera"))
     cli.add_argument("--stock-repo", type=Path, default=Path("/workspace/task-3213/splot"))
     cli.add_argument("--svt-repo", type=Path, default=Path("/workspace/upstream/svtav2"))
+    cli.add_argument("--upstream", type=Path, default=Path("/workspace/upstream"))
     args = cli.parse_args(argv)
     if args.cpu < 0:
         cli.error("negative CPU")

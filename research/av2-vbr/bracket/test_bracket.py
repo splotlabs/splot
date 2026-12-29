@@ -100,6 +100,103 @@ class Bracket(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             b.prepare(self.options("--cpu", "0"))
 
+    def test_separate_cli_passes_and_shared_builds(self):
+        controls = {}
+        for engine, presets in (("nyav2", 6), ("avm", 2), ("svt", 3)):
+            args = self.options("--rival", engine, "--all-builds")
+            folder, plan, manifest = b.prepare(args)
+            self.assertEqual(len(plan["builds"]), 4)
+            self.assertEqual(len(plan["pairs"]), presets * 6)
+            jobs = manifest["points"]
+            names = [name for name, job in jobs.items() if job["engine"] == "splot"]
+            for name in names:
+                self.assertEqual(controls.setdefault(name, jobs[name]), jobs[name])
+            if engine == "svt":
+                continue
+            left = plan["pairs"][0][0]
+            self.assertIn(b.separate.BINARIES[engine], plan["builds"])
+            calls = b.native.load(folder / "commands.json")[left]["direct"]
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(all(call[:3] == ["taskset", "-c", "1"] for call in calls))
+            if engine == "nyav2":
+                self.assertIn("--stats", calls[0])
+                self.assertIn("--stats-in", calls[1])
+            else:
+                self.assertIn("--pass=1", calls[0])
+                self.assertIn("--pass=2", calls[1])
+            with self.assertRaisesRegex(ValueError, "registered"):
+                b.matrix(self.options("--rival", engine, "--tier", "grid", "--pair", "4:7"))
+        self.assertEqual(len(controls), 6)
+
+    def test_nyav2_requires_both_passes_and_exact_final_bytes(self):
+        job = {"engine": "nyav2", "frames": 96, "passes": 2, "threads": 1}
+        first = "96 pictures, 45 bytes in 1 s (96 fps), 1 threads, stream digest a, reproducible"
+        last = first.replace("45", "71")
+        verify = b.separate.effective
+        logs = [first, last]
+        self.assertEqual(verify(job, logs, 568)["payload_bytes_by_pass"], [45, 71])
+        for bad in ([first], [last, first], [first, last.replace("1 threads", "2 threads")]):
+            with self.assertRaises(ValueError):
+                verify(job, bad, 568)
+
+    def test_avm_binds_summary_and_both_depths(self):
+        for depth, tag in ((8, "I420"), (10, "I42016")):
+            job = {
+                "engine": "avm",
+                "frames": 96,
+                "passes": 2,
+                "threads": 1,
+                "depth": depth,
+                "keyint": 120,
+                "preset": 8,
+                "width": 192,
+                "height": 128,
+                "fps": "30",
+            }
+            log = f"""Codec : AOMedia Project AV2 Encoder v1.0.0
+Input format : Y4M, {tag}, 192x128, 30.0 FPS, {depth} bit
+Operating bit depth : {depth}
+Number of threads : 1
+Num of coding passes : 2
+Key frame distance : 120
+Encoder speed setting : 8 (cpu-used)
+Lag in frames : 19
+"""
+            final = log + "Summary: 96.000000 | 0.0s"
+            self.assertEqual(
+                b.separate.effective(job, [log, final], 307200)["lag_by_pass"], [19, 19]
+            )
+            for bad in (log, final.replace("96.0", "97.0"), final.replace("120", "121")):
+                with self.assertRaises(ValueError):
+                    b.separate.effective(job, [log, bad], 307200)
+
+    def test_two_process_timings_sum_and_take_max_rss(self):
+        job = dict(self.jobs[self.plan["pairs"][0][0]], engine="avm")
+        stats = self.tmp / "pass.log"
+        stats.write_text("test")
+        for n in (1, 2):
+            (self.tmp / f"encode{n}.stdout").write_text(f"pass {n}/2")
+            (self.tmp / f"encode{n}.stderr").write_text("")
+        costs = [{"cpu_s": 1, "wall_s": 2, "peak_kib": 3}, {"cpu_s": 4, "wall_s": 5, "peak_kib": 2}]
+        row = {"payload_bits": 808, "exe_sha256": "a", "ivf_sha256": "b"}
+        receipt = dict(
+            row,
+            cpu_s=5,
+            wall_s=7,
+            peak_kib=3,
+            processes=costs,
+            stats_sha256=b.digest(stats),
+            analysis_bytes=4,
+        )
+        with patch.object(b.separate, "effective", return_value={}):
+            b.campaign.write_json(self.tmp / "scored.json", receipt)
+            b.costs(self.tmp, job, row, False, {})
+            self.assertEqual(row["passes_cost"], costs)
+            for bad in (dict(receipt, cpu_s=4), dict(receipt, wall_s=5), dict(receipt, peak_kib=5)):
+                b.campaign.write_json(self.tmp / "scored.json", bad)
+                with self.assertRaisesRegex(ValueError, "cost"):
+                    b.costs(self.tmp, job, row, False, {})
+
     def test_matrices_and_signed_settings(self):
         for title, tier in itertools.product(b.INPUTS, ("grid", "dense")):
             plan, m = b.matrix(

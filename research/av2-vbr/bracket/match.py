@@ -112,7 +112,7 @@ def compare(a, b):
 
 
 def neighbors(rows):
-    """Nearest real Splot CPU samples on either side of one observed SVT cost."""
+    """Nearest measured Splot CPU samples on either side of one rival cost."""
     result = {}
     for key, group in sorted(rows.items()):
         below = [(1 - ratio, name) for name, ratio in group if ratio <= 1]
@@ -187,18 +187,28 @@ def report(plan, jobs, rows, failures):
         )
         for cell, group in groups.items()
     }
+    rival = jobs[plan["pairs"][0][0]]["engine"]
+    caveats = {
+        "svt": [
+            "SVT v0.1 lacks explicit color signalling. Inputs use studio range.",
+            "One CPU each. SVT lp=1 selects a configuration with multiple workers.",
+        ],
+        "nyav2": [
+            "nyav2 does not report effective GOP or lookahead. Check requested settings separately."
+        ],
+        "avm": ["AVM --good uses its own lag policy. Examine the runtime settings per pass."],
+    }
     return {
         "schema": 1,
         "suite_sha256": plan["suite_sha256"],
-        "anchor": "SVT-AV2",
+        "anchor": {"svt": "SVT-AV2", "avm": "AVM", "nyav2": "nyav2"}[rival],
         "test": "Splot stock",
         "matched_time": False,
         "decision": "diagnostic only",
         "gaps": [
             "Single trials. No A/A, balanced repetitions, paired intervals or leadership result.",
             "Different lookahead and mini-GOP policies. Effective Splot structure unverified.",
-            "SVT v0.1 lacks explicit color signalling. Inputs use studio range.",
-            "One CPU each. SVT lp=1 selects a configuration with multiple workers.",
+            *caveats[rival],
             "Latency, pass boundaries, drain and packet intervals require separate evidence.",
         ],
         "rows": rows,
