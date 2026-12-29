@@ -202,9 +202,7 @@ impl TemporalMotionField {
             Self::new_with_metadata_in(mi_rows, mi_cols, is_inter, frame_size, hints, None)
         };
         pub(crate) fn new_with_metadata_in(mi_rows: usize, mi_cols: usize, is_inter: bool, frame_size: (usize, usize), hints: &[Option<u32>], cell_pool: Option<Arc<TemporalCellPool>>) -> Option<Self> => {
-            let (width8, height8, cells) = allocate_temporal_grid(mi_rows, mi_cols, STORED_EMPTY, |cells| {
-                cell_pool.as_deref().and_then(|p| p.lock().pop()).unwrap_or_else(|| crate::support::reusable_scratch::take_pooled_vec(cells))
-            })?;
+            let (width8, height8, cells) = allocate_temporal_grid(mi_rows, mi_cols, STORED_EMPTY, cell_pool.as_deref().and_then(|p| p.lock().pop()).unwrap_or_default())?;
             let mut f = Self::empty();
             (f.width8, f.height8, f.storage, f.is_inter, f.frame_size, f.cell_pool) = (width8, height8, TemporalMotionStorage::Contiguous(cells), is_inter, Some(frame_size), cell_pool);
             f.ref_order_hints.extend_within(hints.iter().copied());
@@ -275,7 +273,7 @@ impl TemporalMotionField {
     #[cfg(test)]
     pub fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
         let (width8, height8, cells) =
-            allocate_temporal_grid(mi_rows, mi_cols, STORED_EMPTY, |_| Vec::new())?;
+            allocate_temporal_grid(mi_rows, mi_cols, STORED_EMPTY, Vec::new())?;
         let mut f = Self::empty();
         f.width8 = width8;
         f.height8 = height8;
@@ -484,12 +482,6 @@ fms_fns! {
     };
 }
 
-impl Drop for ProjectedTemporalMotionField {
-    fn drop(&mut self) {
-        crate::support::reusable_scratch::recycle_pooled_vec(core::mem::take(&mut self.cells));
-    }
-}
-
 impl ProjectedTemporalMotionField {
     #[cfg(test)]
     pub fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
@@ -497,7 +489,7 @@ impl ProjectedTemporalMotionField {
             mi_rows,
             mi_cols,
             ProjectedTemporalMotionCell::default(),
-            |_| Vec::new(),
+            Vec::new(),
         )?;
         Some(Self {
             width8,
@@ -520,7 +512,6 @@ impl ProjectedTemporalMotionField {
         fn reset(&mut self, mi_rows: usize, mi_cols: usize) -> crate::Result<()> => {
             (self.width8, self.height8) = (mi_cols.div_ceil(2), mi_rows.div_ceil(2));
             let cells = self.width8.checked_mul(self.height8).ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-            if self.cells.capacity() == 0 { self.cells = crate::support::reusable_scratch::take_pooled_vec(cells); }
             self.cells.try_reserve_exact(cells.saturating_sub(self.cells.len())).map_err(|_| crate::DecodeError::from(splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter projected temporal motion field" }))?;
             self.cells.clear();
             self.cells.resize(cells, ProjectedTemporalMotionCell::default());
@@ -844,20 +835,16 @@ impl TemporalMotionRows for TemporalMotionField {
 }
 
 fms_fns! {
-    fn allocate_temporal_grid[T: Clone](mi_rows: usize, mi_cols: usize, fill: T, take: impl FnOnce(usize) -> Vec<T>) -> Option<(usize, usize, Vec<T>)> => {
+    fn allocate_temporal_grid[T: Clone](mi_rows: usize, mi_cols: usize, fill: T, mut grid: Vec<T>) -> Option<(usize, usize, Vec<T>)> => {
         let (w8, h8) = (mi_cols.div_ceil(2), mi_rows.div_ceil(2));
         let cells = w8.checked_mul(h8)?;
-        let mut grid = take(cells);
         grid.try_reserve_exact(cells).ok()?;
         grid.resize(cells, fill);
         Some((w8, h8, grid))
     };
 
     fn recycle_temporal_motion_cells(pool: Option<&TemporalCellPool>, mut cells: Vec<StoredTemporalCell>) => {
-        match pool {
-            Some(p) => { cells.clear(); if cells.capacity() != 0 { p.lock().push(cells); } }
-            None => crate::support::reusable_scratch::recycle_pooled_vec(cells),
-        }
+        if let Some(pool) = pool && cells.capacity() != 0 { cells.clear(); pool.lock().push(cells); }
     };
 
     fn temporal_grid_index(w8: usize, h8: usize, y8: usize, x8: usize) -> Option<usize> => (y8 < h8 && x8 < w8).then(|| y8 * w8 + x8);

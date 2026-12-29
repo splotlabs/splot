@@ -18,6 +18,7 @@ fn attempt(display_index: u64) -> FrameAttempt {
             layer: 0,
             complexity: 0,
             min_complexity: 0,
+            intra_complexity: 0,
             qindex_offset: 0,
             bit_depth: BitDepth::Eight,
             is_screen: false,

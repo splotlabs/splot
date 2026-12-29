@@ -55,7 +55,7 @@ fn c0() -> ChromaCtx {
     ChromaCtx::shared_or_non_sdp(0)
 }
 fn empty_edges() -> TileMiSizeState {
-    TileMiSizeState::new_for_tile(0..2 * SB, 0..2 * SB, bs(B64)).unwrap()
+    TileMiSizeState::new_for_tile(0..2 * SB, 0..2 * SB, bs(B64), None).unwrap()
 }
 fn dc_facts(fsc: u8, mrl: MrlSelection) -> IntraFacts {
     IntraFacts::luma(IntraJointMode::DC, IntraYMode::Dc, 0, fsc, mrl)

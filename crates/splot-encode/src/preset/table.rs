@@ -535,10 +535,10 @@ preset_table! {
         lossless_intrabc:      [false, false, false, false, false, false, false, false, false, false, false],
     }
     Gop {
-        "Number of frames per mini-GOP. One shows every frame directly." [1, 32]
+        "Number of frames per mini-GOP. One shows every frame directly. With tpl_pyramid, a value above 2 usually gives an adaptive size, up to 32." [1, 32]
         mini_gop_size:         [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
-        "Number of frames per mini-GOP in bitrate modes. The mini_gop_size field limits this value." [1, 32]
-        bitrate_mini_gop_size: [    8,     8,     8,     8,     8,     4,     4,     4,     2,     2,     1],
+        "Number of frames per mini-GOP in bitrate modes. The mini_gop_size field limits this value. With tpl_pyramid, 3 to 16 usually give an adaptive size, up to 16." [1, 32]
+        bitrate_mini_gop_size: [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Number of frames to analyze before encoding. Use at least mini_gop_size." [1, u8::MAX as i32]
         lookahead_frames:      [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Pyramid layers below the base that later frames may reference. Use 255 for every layer."

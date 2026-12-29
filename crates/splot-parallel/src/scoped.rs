@@ -12,6 +12,7 @@ use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -139,7 +140,7 @@ impl ScopedTask {
         self.panicked.store(true, Ordering::Release);
         self.leave();
         self.done
-            .wait_while(|| self.runners.load(Ordering::Acquire) != 0);
+            .wait_while(Duration::MAX, || self.runners.load(Ordering::Acquire) != 0);
         core::mem::forget(abort);
     }
 }

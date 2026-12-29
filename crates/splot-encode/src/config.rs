@@ -214,6 +214,13 @@ pub enum RateControlMode {
     },
 }
 
+impl RateControlMode {
+    /// Whether the mode fits a base qindex per lookahead window to a bitrate.
+    pub(crate) const fn has_target_bitrate(self) -> bool {
+        matches!(self, Self::Vbr { .. } | Self::Cbr { .. })
+    }
+}
+
 impl core::fmt::Display for RateControlMode {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
@@ -1244,7 +1251,7 @@ impl Config {
         if screen_row && !row.intrabc_local && !explicit_intrabc_inter {
             row.intrabc_inter = false;
         }
-        if screen_row && !explicit_bitrate_mini_gop {
+        if !explicit_bitrate_mini_gop {
             row.bitrate_mini_gop_size = row.bitrate_mini_gop_size.min(row.mini_gop_size);
         }
         if self.is_lossless() {

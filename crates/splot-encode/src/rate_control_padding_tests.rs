@@ -77,9 +77,27 @@ fn overflow(units: &[Vec<u8>]) -> u64 {
 /// stream runs at the target; no unit underflows or overflows the decoder
 /// buffer. Without padding the buffer overflows. The decoded frames are the
 /// encoder recon, and the stream without its padding OBUs decodes to the
-/// same frames. The bytes do not depend on the thread count.
+/// same frames. The bytes do not depend on the thread count. In the mini-GOPs
+/// of the preset a unit with several coded frames can take more than a period,
+/// and the units still average one.
 #[test]
 fn still_cbr_streams_pad_to_the_target() {
+    let layered = encode_config(&cbr(true, 1), still);
+    let first = (0..layered.units.len()).find(|&i| strip(&layered.units[i]).1 > 0);
+    let tail = &layered.units[first.unwrap() + 1..];
+    let mean = tail.iter().map(|unit| unit.len() as u64 * 8).sum::<u64>() / tail.len() as u64;
+    assert!(mean.abs_diff(PERIOD) * 100 <= PERIOD, "{mean} bits a unit");
+    assert!(underflows(&layered.units, KBPS, BUFFER).is_empty());
+    assert!(overflow(&layered.units) <= 8);
+    let decoded = decode(&layered.units.concat());
+    assert_same_samples(&decoded, &layered.expected, "layered");
+
+    let cbr = |padding, threads| {
+        let mut config = cbr(padding, threads);
+        let pairs = ("bitrate_mini_gop_size".to_owned(), "2".to_owned());
+        config.preset_overrides.push(pairs);
+        config
+    };
     let stream = encode_config(&cbr(true, 1), still);
     let padded: Vec<usize> = (0..stream.units.len())
         .filter(|&index| strip(&stream.units[index]).1 > 0)

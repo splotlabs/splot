@@ -79,7 +79,7 @@ fn sym_at(p: &[u8], off: ByteOffset, m: CdfUpdateMode) -> SymbolDecoder<'_> {
     SymbolDecoder::with_base_and_config(p, off, cfg).unwrap()
 }
 fn context_of(sz: usize, sb: usize) -> TileMiSizeState {
-    let mut s = TileMiSizeState::new_for_tile(0..sz, 0..sz, bs(sb)).unwrap();
+    let mut s = TileMiSizeState::new_for_tile(0..sz, 0..sz, bs(sb), None).unwrap();
     s.visit_region(0..sz, &(0..sz), |l| l.fill(63), |_| {});
     s
 }

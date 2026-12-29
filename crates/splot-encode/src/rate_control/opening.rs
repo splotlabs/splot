@@ -9,7 +9,6 @@ pub(super) enum Opening {
     #[default]
     Legacy,
     Shared,
-    Credit,
     Charge,
     Step(u16),
     Guard(u16),
@@ -56,7 +55,6 @@ impl Opening {
         Ok(match std::env::var("SPLOT_RND_OPEN").as_deref() {
             Ok("legacy") | Err(_) => Self::Legacy,
             Ok("single") => Self::Shared,
-            Ok("credit") => Self::Credit,
             Ok("charge") => Self::Charge,
             Ok("step") => Self::Step(q(false)),
             Ok("guard") => Self::Guard(q(false)),
