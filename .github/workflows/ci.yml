@@ -635,6 +635,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # The BD-rate jobs run this build.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-xtask
+          path: target/debug/xtask
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Save the head binary as the next base
         if: github.event_name == 'push'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -743,18 +751,27 @@ jobs:
         id: clips
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: target/ctc-clips
-          key: aom-ctc-${{ hashFiles('tests/conformance/aom-ctc.toml') }}
+          path: &clips |
+            target/ctc-clips/*
+            !target/ctc-clips/*_3840x2160_*
+          key: aom-ctc-hd-${{ hashFiles('tests/conformance/aom-ctc.toml') }}
+          lookup-only: true
+      - name: Cache the 4K clip
+        id: clips-4k
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/ctc-clips/*_3840x2160_*
+          key: aom-ctc-4k-${{ hashFiles('tests/conformance/aom-ctc.toml') }}
           lookup-only: true
       - name: Download the clips
-        if: steps.clips.outputs.cache-hit != 'true'
+        if: steps.clips.outputs.cache-hit != 'true' || steps.clips-4k.outputs.cache-hit != 'true'
         run: |
           mkdir -p target/ctc-clips
           python3 scripts/check-external-vectors.py aom-ctc target/ctc-clips
 
   # Encodes and scores the points of the BD-rate gate at every preset in CRF, VBR and
-  # CBR. Slow rows are in parts. The build takes about five minutes, and the whole CI
-  # should stay below twenty.
+  # CBR. The slow rows are in parts. GitHub runs about 48 jobs at once, so the first
+  # ones are the longest, and the whole CI stays below twenty minutes.
   bd-rate:
     needs: [release-cli, release-cli-base, bd-rate-clips]
     runs-on: ubuntu-latest
@@ -763,37 +780,44 @@ jobs:
       fail-fast: false
       matrix:
         part: [
-          crf-p0 1/5, crf-p0 2/5, crf-p0 3/5, crf-p0 4/5, crf-p0 5/5,
-          vbr-p0 1/6, vbr-p0 2/6, vbr-p0 3/6, vbr-p0 4/6, vbr-p0 5/6, vbr-p0 6/6,
+          crf-p10 1/1, vbr-p10 1/1, cbr-p10 1/1, vbr-p7 1/1, crf-p7 1/1, two-pass-p8 1/1,
           cbr-p0 1/6, cbr-p0 2/6, cbr-p0 3/6, cbr-p0 4/6, cbr-p0 5/6, cbr-p0 6/6,
-          crf-p1 1/2, crf-p1 2/2, vbr-p1 1/2, vbr-p1 2/2, cbr-p1 1/2, cbr-p1 2/2,
-          crf-p2 1/2, crf-p2 2/2, vbr-p2 1/2, vbr-p2 2/2, cbr-p2 1/2, cbr-p2 2/2,
-          crf-p3 1/3, crf-p3 2/3, crf-p3 3/3, vbr-p3 1/3, vbr-p3 2/3, vbr-p3 3/3, cbr-p3 1/3, cbr-p3 2/3, cbr-p3 3/3,
-          crf-p4 1/2, crf-p4 2/2, vbr-p4 1/2, vbr-p4 2/2, cbr-p4 1/2, cbr-p4 2/2,
-          crf-p5 1/2, crf-p5 2/2, vbr-p5 1/2, vbr-p5 2/2, cbr-p5 1/2, cbr-p5 2/2,
-          crf-p6 1/2, crf-p6 2/2, vbr-p6 1/2, vbr-p6 2/2, cbr-p6 1/2, cbr-p6 2/2,
-          crf-p7 1/2, crf-p7 2/2, vbr-p7 1/2, vbr-p7 2/2, cbr-p7 1/2, cbr-p7 2/2,
-          crf-p8 1/2, crf-p8 2/2, vbr-p8 1/2, vbr-p8 2/2, cbr-p8 1/2, cbr-p8 2/2, two-pass-p8 1/2, two-pass-p8 2/2,
-          crf-p9 1/2, crf-p9 2/2, vbr-p9 1/2, vbr-p9 2/2, cbr-p9 1/2, cbr-p9 2/2, screen-p9 1/1,
-          crf-p10 1/1, vbr-p10 1/1, cbr-p10 1/1, screen-two-pass-p10 1/1,
+          vbr-p0 1/5, vbr-p0 2/5, vbr-p0 3/5, vbr-p0 4/5, vbr-p0 5/5,
+          crf-p0 1/4, crf-p0 2/4, crf-p0 3/4, crf-p0 4/4, cbr-p1 1/2, cbr-p1 2/2, vbr-p1 1/2, vbr-p1 2/2,
+          crf-p1 1/2, crf-p1 2/2, cbr-p9 1/2, cbr-p9 2/2, vbr-p9 1/2, vbr-p9 2/2, crf-p9 1/2, crf-p9 2/2,
+          cbr-p5 1/3, cbr-p5 2/3, cbr-p5 3/3, vbr-p5 1/3, vbr-p5 2/3, vbr-p5 3/3,
+          crf-p5 1/3, crf-p5 2/3, crf-p5 3/3, cbr-p4 1/3, cbr-p4 2/3, cbr-p4 3/3,
+          vbr-p4 1/3, vbr-p4 2/3, vbr-p4 3/3, crf-p4 1/3, crf-p4 2/3, crf-p4 3/3,
+          cbr-p3 1/5, cbr-p3 2/5, cbr-p3 3/5, cbr-p3 4/5, cbr-p3 5/5,
+          vbr-p3 1/4, vbr-p3 2/4, vbr-p3 3/4, vbr-p3 4/4, crf-p3 1/3, crf-p3 2/3, crf-p3 3/3,
+          cbr-p6 1/3, cbr-p6 2/3, cbr-p6 3/3, vbr-p6 1/2, vbr-p6 2/2, crf-p6 1/2, crf-p6 2/2,
+          cbr-p2 1/2, cbr-p2 2/2, vbr-p2 1/2, vbr-p2 2/2, crf-p2 1/2, crf-p2 2/2, cbr-p8 1/1, vbr-p8 1/1,
+          crf-p8 1/1, cbr-p7 1/1, screen-p9 1/1, screen-two-pass-p10 1/1,
         ]
     steps:
       - *full-checkout
-      - uses: $/.github/actions/setup-rust
       - *download-perf-binaries
       - name: Restore the clips
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: target/ctc-clips
-          key: aom-ctc-${{ hashFiles('tests/conformance/aom-ctc.toml') }}
+          path: *clips
+          key: aom-ctc-hd-${{ hashFiles('tests/conformance/aom-ctc.toml') }}
+      - name: Restore the 4K clip
+        if: contains(matrix.part, 'p9 ') || contains(matrix.part, 'p10 ')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/ctc-clips/*_3840x2160_*
+          key: aom-ctc-4k-${{ hashFiles('tests/conformance/aom-ctc.toml') }}
       - name: Encode and score the points
         env:
           PART: ${{ matrix.part }}
+          CARGO_MANIFEST_DIR: ${{ github.workspace }}/xtask
         run: |
           head="$RUNNER_TEMP/perf-head/splot"
           base="$RUNNER_TEMP/perf-base/splot"
-          chmod +x "$head" "$base"
-          cargo xtask bd-rate --base HEAD^1 --base-bin "$base" --head-bin "$head" --rows "${PART% *}" --shard "${PART#* }"
+          xtask="$RUNNER_TEMP/perf-xtask/xtask"
+          chmod +x "$head" "$base" "$xtask"
+          "$xtask" bd-rate --base HEAD^1 --base-bin "$base" --head-bin "$head" --rows "${PART% *}" --shard "${PART#* }"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bd-rate-${{ strategy.job-index }}
@@ -808,13 +832,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - *full-checkout
-      - uses: $/.github/actions/setup-rust
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: perf-xtask
+          path: ${{ runner.temp }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bd-rate-*
           path: ${{ runner.temp }}/bd-rate
       - name: Compare BD-rate and target accuracy with the base commit
+        env:
+          CARGO_MANIFEST_DIR: ${{ github.workspace }}/xtask
         run: |
+          chmod +x "$RUNNER_TEMP/xtask"
           set -- --base HEAD^1 --points "$RUNNER_TEMP/bd-rate"
           if [ "$GITHUB_EVENT_NAME" = push ]; then set -- "$@" --report-only; fi
-          cargo xtask bd-rate "$@"
+          "$RUNNER_TEMP/xtask" bd-rate "$@"

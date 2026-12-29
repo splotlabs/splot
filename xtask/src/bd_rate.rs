@@ -26,7 +26,7 @@ const NO_BD_RATE: f64 = 100.0;
 type Points = [u32; 5];
 const CRF: Points = [28, 34, 40, 46, 52];
 const SLOW_CRF: Points = [36, 40, 44, 48, 52];
-const HD_KBPS: Points = [500, 1000, 2000, 4000, 8000];
+const HD_KBPS: Points = [300, 600, 1200, 2400, 4800];
 
 /// Name, uncompressed source file in `tests/conformance/aom-ctc.toml`, CRF values, and target
 /// bitrates that the clip can reach. A clip without a file is made by [`scroll_y4m`].
@@ -38,7 +38,7 @@ const JOHNNY: Clip = (
     "Johnny-720p",
     "Johnny_1280x720_60.y4m",
     CRF,
-    [150, 300, 600, 1200, 2400],
+    [100, 200, 400, 800, 1600],
 );
 const BURN: Clip = (
     "ControlledBurn-720p",
