@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AVX-512 8-bit luma downsample kernels for Wiener NS chroma loop restoration.
+//! AVX-512 luma downsampling and tap pairs for Wiener NS chroma loop restoration.
 
 use core::arch::x86_64::*;
 
 use crate::avx512_v4::{load_u8x32, load_u8x64, store_u16x16, store_u16x32};
 
-use super::{MODE_BLEND_BOX, MODE_BLEND_VERTICAL, MODE_COPY, MODE_PICK_EVEN};
+use super::{
+    ChromaOutputSample, MODE_BLEND_BOX, MODE_BLEND_VERTICAL, MODE_COPY, MODE_PICK_EVEN,
+    WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_UV_PAIRS,
+    WIENER_NS_PREC_BITS, WienerNsChromaFilter, avx2, five_rows,
+};
+use crate::ReconSample;
+use fearless_simd::{Simd, i16x32, i32x16, prelude::*, u16x16};
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -273,4 +279,181 @@ pub(super) fn downsample_band(
     } else {
         run!(false)
     }
+}
+
+/// Keep the same four groups of eight samples in every dot product.
+/// Each accumulator holds the low or high four outputs of each group.
+#[inline(always)]
+fn interleave<S: Simd>(simd: S, a: i16x32<S>, b: i16x32<S>) -> [i16x32<S>; 2] {
+    let split = |v| {
+        let (lo, hi) = simd.split_i16x32(v);
+        let (q0, q1) = simd.split_i16x16(lo);
+        let (q2, q3) = simd.split_i16x16(hi);
+        [q0, q1, q2, q3]
+    };
+    let join = |[q0, q1, q2, q3]: [_; 4]| {
+        simd.combine_i16x16(simd.combine_i16x8(q0, q1), simd.combine_i16x8(q2, q3))
+    };
+    let a = split(a);
+    let b = split(b);
+    [
+        join(core::array::from_fn(|i| simd.zip_low_i16x8(a[i], b[i]))),
+        join(core::array::from_fn(|i| simd.zip_high_i16x8(a[i], b[i]))),
+    ]
+}
+
+#[inline(always)]
+fn pack<S: Simd>(simd: S, [a, b]: [i32x16<S>; 2], max_sample: u16) -> [u16x16<S>; 2] {
+    let (a0, a1) = simd.split_i32x16(a >> WIENER_NS_PREC_BITS);
+    let (b0, b1) = simd.split_i32x16(b >> WIENER_NS_PREC_BITS);
+    let part = {
+        #[inline(always)]
+        |x, y| {
+            let (x0, x1) = simd.split_i32x8(x);
+            let (y0, y1) = simd.split_i32x8(y);
+            simd.combine_i16x8(
+                simd.saturating_narrow_i32x4(x0, y0),
+                simd.saturating_narrow_i32x4(x1, y1),
+            )
+            .clamp(0, max_sample as i16)
+            .bitcast()
+        }
+    };
+    [part(a0, b0), part(a1, b1)]
+}
+
+/// Use 32 outputs when both group sizes cover the same padded width.
+/// Otherwise pack two rows of 16, overlapping the final pair on odd heights.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(super) fn wide<S: Simd, T: ReconSample, O: ChromaOutputSample>(
+    simd: S,
+    output: &mut [O],
+    params: &WienerNsChromaFilter<'_>,
+    chroma: &[&[T]],
+    luma: &[&[u16]],
+    max_sample: u16,
+) -> bool {
+    let width = params.width;
+    if width >= 32 && width.next_multiple_of(32) == width.next_multiple_of(16) {
+        filter::<_, _, _, 36>(simd, output, params, chroma, luma, max_sample)
+    } else {
+        filter::<_, _, _, 20>(simd, output, params, chroma, luma, max_sample)
+    }
+    .is_some()
+}
+
+#[inline(always)]
+fn group<'a, T, const N: usize>(rows: &[&'a [T]], x: usize) -> Option<[&'a [T; N]; 6]> {
+    let [row0, row1, row2, row3, row4] = five_rows(rows, x)?;
+    let row5 = if N == 20 {
+        rows.get(5)?.get(x..)?.first_chunk()?
+    } else {
+        row4
+    };
+    Some([row0, row1, row2, row3, row4, row5])
+}
+
+#[inline(always)]
+fn tap<S: Simd, T: ReconSample, const REACH: usize>(
+    simd: S,
+    src: &[&[T; REACH]; 6],
+    dy: isize,
+    dx: isize,
+) -> Option<i16x32<S>> {
+    const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
+    let (row, col) = (R.wrapping_add_signed(dy), R.wrapping_add_signed(dx));
+    let lo = T::lanes(simd, src[row][col..].first_chunk()?);
+    let hi = if REACH == 20 {
+        &src[row + 1][col..]
+    } else {
+        &src[row][col + 16..]
+    };
+    Some(lo.combine(T::lanes(simd, hi.first_chunk()?)).cast_signed())
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn filter<S: Simd, T: ReconSample, O: ChromaOutputSample, const REACH: usize>(
+    simd: S,
+    output: &mut [O],
+    params: &WienerNsChromaFilter<'_>,
+    chroma: &[&[T]],
+    luma: &[&[u16]],
+    max_sample: u16,
+) -> Option<()> {
+    let step = REACH - 2 * WIENER_NS_CHROMA_TAP_RADIUS;
+    let pairs = avx2::broadcast_pairs(simd, params.coeffs, |word| {
+        i32x16::splat(simd, word).bitcast::<i16x32<S>>()
+    })?;
+    let width = params.width;
+    let down = usize::from(step == 16);
+    let pitch = if step == 16 { params.output_stride } else { 16 };
+    for y in (0..params.height).step_by(1 + down) {
+        let r = y.min(params.height - 1 - down);
+        let row = output
+            .get_mut(r * params.output_stride..)?
+            .get_mut(..down * params.output_stride + width)?;
+        let mut x = 0;
+        while x < width {
+            x = x.min(width.checked_sub(step)?);
+            let src = group::<_, REACH>(&chroma[r..], x)?;
+            let ys = if pairs.luma_pairs == 0 {
+                [&[0; REACH]; 6]
+            } else {
+                group::<_, REACH>(&luma[r..], x)?
+            };
+            let mut sum = [i32x16::splat(simd, 1 << (WIENER_NS_PREC_BITS - 1)); 2];
+            let mut add = {
+                #[inline(always)]
+                |a: i16x32<S>, b, weight| {
+                    let [lo, hi] = interleave(simd, a, b);
+                    sum[0] += simd.pairwise_dot_product_i16x32(lo, weight);
+                    sum[1] += simd.pairwise_dot_product_i16x32(hi, weight);
+                }
+            };
+            add(tap(simd, &src, 0, 0)?, tap(simd, &ys, 0, 0)?, pairs.center);
+            let both = {
+                #[inline(always)]
+                |(dy, dx, _): (isize, isize, usize)| {
+                    Some(tap(simd, &src, dy, dx)? + tap(simd, &src, -dy, -dx)?)
+                }
+            };
+            for (&[a, b], &weight) in WIENER_NS_CONFIG_UV_PAIRS
+                .as_chunks()
+                .0
+                .iter()
+                .zip(&pairs.weights)
+            {
+                add(both(a)?, both(b)?, weight);
+            }
+            let mut add_luma = {
+                #[inline(always)]
+                |j: usize| {
+                    let [(ay, ax, _), (by, bx, _)] = WIENER_NS_CONFIG_UV.as_chunks().0[j];
+                    add(
+                        tap(simd, &ys, ay, ax)?,
+                        tap(simd, &ys, by, bx)?,
+                        pairs.weights[3 + j],
+                    );
+                    Some(())
+                }
+            };
+            if pairs.luma_pairs != 0 {
+                for j in 0..2 {
+                    add_luma(j)?;
+                }
+            }
+            if pairs.luma_pairs == 6 {
+                for j in 2..6 {
+                    add_luma(j)?;
+                }
+            }
+            for (k, value) in pack(simd, sum, max_sample).into_iter().enumerate() {
+                O::write_lanes16(simd, row[x + k * pitch..].first_chunk_mut()?, value.into());
+            }
+            x += step;
+        }
+    }
+    Some(())
 }
