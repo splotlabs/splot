@@ -1438,18 +1438,27 @@ fn cbr_keeps_the_decoder_buffer_from_any_initial_level() {
     assert!(first_second.is_sorted_by(|a, b| a < b), "{first_second:?}");
 }
 
-/// Sixty frames of a 96x64 texture that holds still for 30 frames and then
-/// pans 6 samples a frame, through VBR at preset 9 with `first_pass`, and
-/// the bits of each output packet.
+/// The frames of [`still_then_pan`] that hold still: more than the lookahead of one
+/// pass, which then does not know the pan when it starts.
+const STILL_FRAMES: u64 = 90;
+const STILL_THEN_PAN_FRAMES: u64 = 120;
+
+/// The samples that frame `index` of [`still_then_pan`] has moved.
+fn pan_shift(index: u64) -> usize {
+    6 * index.saturating_sub(STILL_FRAMES) as usize
+}
+
+/// A 96x64 texture that holds still and then pans 6 samples a frame, through VBR
+/// at preset 9 with `first_pass`, and the bits of each output packet.
 fn still_then_pan(config: &Config) -> Vec<u64> {
     let mut encoder = Encoder::new(config.clone()).unwrap();
     let mut bits = Vec::new();
-    for index in 0..=60u64 {
-        if index == 60 {
+    for index in 0..=STILL_THEN_PAN_FRAMES {
+        if index == STILL_THEN_PAN_FRAMES {
             encoder.flush().unwrap();
         } else {
-            let shift = 6 * index.saturating_sub(30) as usize;
-            encoder.send_frame(frame(config, index, shift, 0)).unwrap();
+            let source = frame(config, index, pan_shift(index), 0);
+            encoder.send_frame(source).unwrap();
         }
         while let Some(packet) = encoder.receive_packet().unwrap() {
             bits.push(packet.data.len() as u64 * 8);
@@ -1474,7 +1483,7 @@ fn first_pass_stops_on_statistics_without_an_input_slot() {
 
 /// The first pass codes the frames at half size in the second pass's
 /// mini-GOPs, gives the same bits on 1 and 8 threads, and costs the panning
-/// half more than the still half; two-pass VBR then spends a larger share of
+/// part more than the still part; two-pass VBR then spends a larger share of
 /// the same budget on the pan than one pass does.
 #[test]
 fn two_pass_vbr_follows_the_first_pass() {
@@ -1491,15 +1500,18 @@ fn two_pass_vbr_follows_the_first_pass() {
         let mut config = config.clone();
         config.threads = splot_parallel::ThreadCount::from(threads);
         let mut pass = FirstPass::new(&config).unwrap();
-        for index in 0..60u64 {
-            let shift = 6 * index.saturating_sub(30) as usize;
-            pass.send_frame(frame(&config, index, shift, 0)).unwrap();
+        for index in 0..STILL_THEN_PAN_FRAMES {
+            let source = frame(&config, index, pan_shift(index), 0);
+            pass.send_frame(source).unwrap();
         }
         pass.finish().unwrap()
     };
     let bits = pass(1);
     assert_eq!(bits, pass(8));
-    let half = |bits: &[u64]| -> (u64, u64) { (bits[..30].iter().sum(), bits[30..].iter().sum()) };
+    let half = |bits: &[u64]| -> (u64, u64) {
+        let (still, pan) = bits.split_at(STILL_FRAMES as usize);
+        (still.iter().sum(), pan.iter().sum())
+    };
     let (still, pan) = half(&bits);
     assert!(pan > 2 * still, "{still} {pan}");
     let one = still_then_pan(&config);
