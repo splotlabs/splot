@@ -12,7 +12,8 @@ from pathlib import Path
 from tables import save
 
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str((ROOT if (ROOT / "bracket").is_dir() else ROOT.parent) / "bracket"))
+LAB = ROOT if (ROOT / "bracket").is_dir() else ROOT.parent
+sys.path[:0] = [str(LAB / "bracket"), str(LAB / "timing")]
 import match
 from native import campaign, digest, load, suite_digest, verify_input, verify_score
 

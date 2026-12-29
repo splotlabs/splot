@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 import json
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +12,14 @@ import sweep_export as sweep
 
 
 class Review(unittest.TestCase):
+    def test_direct_entry_from_a_clean_process(self):
+        subprocess.run(
+            [sys.executable, sweep.__file__, "--help"],
+            cwd=Path(sweep.__file__).parent,
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+
     def test_exclusion_does_not_make_an_operating_point(self):
         with TemporaryDirectory() as work:
             folder = Path(work)
