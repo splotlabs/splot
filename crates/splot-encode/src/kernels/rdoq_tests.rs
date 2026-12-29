@@ -232,7 +232,7 @@ fn run(
 ) -> (Vec<i32>, Vec<i32>, usize) {
     let mut levels = vec![0; coeffs.len()];
     let mut dequant = vec![0; coeffs.len()];
-    let (eob, rate) = rdoq(
+    let (eob, coded) = rdoq(
         (k, crate::test_simd_backend()),
         b,
         coeffs,
@@ -242,8 +242,12 @@ fn run(
         &mut dequant,
     )
     .unwrap();
-    if let Some(rate) = rate {
+    if let Some((rate, error)) = coded {
         assert_eq!(rate.0, block_rate(b, &levels, &mut ApproxCoeffRates));
+        let square = |v: i64| v * v;
+        let moved =
+            |(&c, &dq): (&i32, &i32)| square(i64::from(c) - i64::from(dq)) - square(c.into());
+        assert_eq!(error, coeffs.iter().zip(&dequant).map(moved).sum::<i64>());
     }
     (levels, dequant, eob)
 }

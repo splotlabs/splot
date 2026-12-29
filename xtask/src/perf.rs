@@ -104,14 +104,7 @@ impl Base {
         key: &str,
         names: &[String],
     ) -> Result<Self> {
-        let rev = format!("{rev}^{{commit}}");
-        let sha = run_git(root, &["rev-parse", "--verify", &rev])?
-            .trim()
-            .to_owned();
-        let accepts = trailer_values(root, &format!("{sha}..HEAD"), key)?
-            .iter()
-            .map(|v| parse_accept(v, key, names))
-            .collect::<Result<_>>()?;
+        let (sha, accepts) = accepted_since(root, rev, key, names)?;
         let bin = build_base(root, &sha, bin)?;
         if bin.canonicalize()? == head.canonicalize()? {
             bail!(
@@ -123,13 +116,36 @@ impl Base {
     }
 }
 
+/// The commit of `rev`, and the rises that the `key` trailers of the commits after it accept for `names`.
+pub(crate) fn accepted_since(
+    root: &Path,
+    rev: &str,
+    key: &str,
+    names: &[String],
+) -> Result<(String, Vec<Accept>)> {
+    let rev = format!("{rev}^{{commit}}");
+    let sha = run_git(root, &["rev-parse", "--verify", &rev])?
+        .trim()
+        .to_owned();
+    let accepts = trailer_values(root, &format!("{sha}..HEAD"), key)?
+        .iter()
+        .map(|v| parse_accept(v, key, names))
+        .collect::<Result<_>>()?;
+    Ok((sha, accepts))
+}
+
 /// Runs the decode instruction-count gate comparing head against `options.base`.
 pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
     let Some((home, drrun)) = dynamorio() else {
         bail!("perf needs Linux with DYNAMORIO_HOME set");
     };
     let streams = root.join(&options.streams);
-    fetch_streams(root, &streams, STREAMS.map(|(_, file, _)| file))?;
+    fetch_streams(
+        root,
+        "ewouth-av2",
+        &streams,
+        STREAMS.map(|(_, file, _)| file),
+    )?;
     let head = options
         .head_bin
         .clone()
@@ -188,9 +204,10 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
     Ok(())
 }
 
-/// Downloads the pinned EwoutH samples `files` that `dir` does not have.
+/// Downloads the pinned files of `corpus` that `dir` does not have.
 pub(crate) fn fetch_streams(
     root: &Path,
+    corpus: &str,
     dir: &Path,
     files: impl IntoIterator<Item = &'static str>,
 ) -> Result<()> {
@@ -199,14 +216,14 @@ pub(crate) fn fetch_streams(
         &[],
         &[
             root.join("scripts/check-external-vectors.py").as_os_str(),
-            OsStr::new("ewouth-av2"),
+            OsStr::new(corpus),
             dir.as_os_str(),
         ],
     );
     for file in files {
         args.extend([OsString::from("--fetch"), OsString::from(file)]);
     }
-    run_status("python3", &[], &args).context("fetching the sample streams failed")
+    run_status("python3", &[], &args).with_context(|| format!("fetching the {corpus} files failed"))
 }
 
 fn build_base(root: &Path, sha: &str, cached: Option<&Path>) -> Result<PathBuf> {
