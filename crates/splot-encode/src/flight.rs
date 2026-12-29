@@ -784,6 +784,11 @@ impl Encoder {
         let mut past = coder.past.clone();
         for frame in &frames {
             past.plan(&frame.plan);
+            self.ledger
+                .admit(frame.plan.frame_index, 0, 0, false)
+                .map_err(|_| Error::Unsupported {
+                    what: "duplicate rate-control frame reservation",
+                })?;
         }
         flight.past = Some(past);
         flight.steps.extend(steps);
@@ -844,7 +849,7 @@ impl Encoder {
                 if plan.mlayer == EmbeddedLayerId::BASE {
                     self.last_qindex = Some(stats.qp);
                 }
-                self.record(&plan, &stats);
+                self.record(&plan, &stats)?;
                 if next.later.is_some() {
                     self.trace_frame(&plan, &stats, (room, outcome), coded.trace.take());
                 }
@@ -925,6 +930,19 @@ impl Encoder {
             let Some(qp) = room.and_then(|room| recode_qindex(&tries, sizes(room), depth)) else {
                 break;
             };
+            #[cfg(test)]
+            self.clock.record_retry();
+            self.ledger
+                .attempt(
+                    planned.plan.frame_index,
+                    stats.bits as i128,
+                    false,
+                    false,
+                    0,
+                )
+                .map_err(|_| Error::Unsupported {
+                    what: "inconsistent rate-control retry accounting",
+                })?;
             self.trace_frame(&planned.plan, stats, (room, FrameOutcome::Recoded), None);
             self.progress.rewind_frame(self.frames_coded);
             let urgent = planned.plan.refresh_frame_flags != 0;

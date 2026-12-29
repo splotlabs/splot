@@ -23,7 +23,9 @@ use crate::error::{Error, Result};
 use crate::stats::FrameStats;
 
 pub(crate) mod contract;
+pub(crate) mod ledger;
 pub(crate) use contract::{BufferConstraint, RateGoal, RateRequest, StreamExtent};
+pub(crate) use ledger::{ClockReconciliation, Ledger};
 
 /// The kind of frame the encoder will code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
