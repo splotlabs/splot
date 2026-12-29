@@ -89,7 +89,7 @@ fn pinned_stream(preset: &'static PresetParams, qp: u16, golden: (usize, u64)) -
 }
 
 /// Preset 5 at QP 200 with open MDS0 budgets.
-const P5_GOLDEN: (usize, u64) = (2509, 0xb8ec_c56c_1088_5be0);
+const P5_GOLDEN: (usize, u64) = (2513, 0x1a6c_a8b0_e2f2_62da);
 
 /// The p5 row, whose MDS0 budgets are open and whose inter-frame intra
 /// shortlist is `intra_modes`, codes the stream of the unstaged search
@@ -167,7 +167,7 @@ fn mds1_streams_decode_on_any_thread_count() {
 }
 
 /// Preset 6 at QP 200 with a full trial for every candidate.
-const FULL_GOLDEN: (usize, u64) = (2539, 0xdfc5_066b_fb61_0a6b);
+const FULL_GOLDEN: (usize, u64) = (2540, 0x4525_893c_0a97_4925);
 
 /// With `full_trials` 255 and the `NONE` breakout off, MDS1 drops nothing.
 #[test]

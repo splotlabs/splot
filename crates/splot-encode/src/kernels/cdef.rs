@@ -202,8 +202,8 @@ mod tests {
 
     use super::*;
 
-    /// Each change is that of the filter of the decoder, for random and
-    /// extreme samples, in both layouts and every direction, at both bit
+    /// Each change is that of the filter of the decoder, for random, extreme
+    /// and alternating samples, in both layouts and every direction, at both bit
     /// depths, with taps and samples outside the region.
     #[test]
     fn changes_are_those_of_the_decoder_filter() {
@@ -233,10 +233,12 @@ mod tests {
                 .collect();
             let max = (256usize << coeff_shift) - 1;
             let (base, reach) = (random(max + 1), [2, 12, 60, max][case / 6 % 4]);
-            let mut sample = |_| {
-                let extreme = [0, max][random(2)];
-                let near = (base + random(reach + 1)).min(max);
-                (if case % 11 < 2 { extreme } else { near }) as u16
+            let mut sample = |at: usize| {
+                (match case % 11 {
+                    0 | 1 => [0, max][random(2)],
+                    2 => [0, max][at % 2],
+                    _ => (base + random(reach + 1)).min(max),
+                }) as u16
             };
             let mut block = CdefBlock {
                 pad: core::array::from_fn(&mut sample),

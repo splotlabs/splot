@@ -1436,10 +1436,14 @@ impl Search<'_> {
             units.len() as u64,
             coded.iter().flatten().count().max(1) as u64,
         );
+        // The enable flag, the damping, the number of sets and, if the
+        // sequence lets each frame choose, the flag for skipped blocks.
+        let adaptive = self.seq.filter.cdef_on_skip_txfm == CdefOnSkipTxfm::Adaptive;
+        let fixed = Bits::whole(1 + 2 + 3 + u32::from(adaptive));
         let price = |sets: &[(usize, usize)]| -> Result<(u128, Vec<Option<usize>>)> {
             let header = match sets {
                 [(0, 0)] => Bits::whole(1),
-                _ => sets.iter().fold(Bits::whole(6), |bits, &set| {
+                _ => sets.iter().fold(fixed, |bits, &set| {
                     bits + cdef_set_header_bits(&candidates, set, has_chroma)
                 }),
             };
