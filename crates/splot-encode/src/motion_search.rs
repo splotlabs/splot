@@ -847,8 +847,41 @@ impl MotionSearch {
         self.subpel_refine(syntax, ref_frame, block, mv, pred, (true, vertical_axis))
     }
 
-    /// Sub-pixel refinement: full 8-neighbour steps when `!fast`, or the
-    /// `fast_me` cardinal/diagonal/axis patterns when `fast`.
+    /// The signs `(row, col)` from the whole-sample vector `mv` to its cheaper
+    /// vertical and horizontal neighbours.
+    fn cheaper_sides(
+        &self,
+        ref_frame: usize,
+        block: (usize, usize, usize, usize),
+        mv: MotionVector,
+        pred: MotionVector,
+    ) -> (i32, i32) {
+        let matched = self.block_match(ref_frame, 0, block, 1);
+        let [up, down, left, right] = CARDINAL.map(|(dr, dc)| {
+            let mv = MotionVector {
+                row: mv.row + dr * FULL,
+                col: mv.col + dc * FULL,
+            };
+            let at = (mv.col / FULL, mv.row / FULL);
+            let sad = by_depth!(matched.as_ref()?, matched => matched.sad(at))?;
+            Some(u64::from(sad) + self.rate(mv, pred))
+        });
+        let sign = |before: Option<u64>, after: Option<u64>| {
+            let max = u64::MAX;
+            if before.unwrap_or(max) <= after.unwrap_or(max) {
+                -1
+            } else {
+                1
+            }
+        };
+        (sign(up, down), sign(left, right))
+    }
+
+    /// Sub-pixel refinement. When `!fast`, full 8-neighbour steps. When `fast`
+    /// at `fast_me` 0 and 1, each step probes one side per axis, and the
+    /// diagonal between them after a gain: the minimum of an axis lies between
+    /// the best vector and its cheaper side, so a move turns that side around.
+    /// Else the cardinal or axis pattern of `fast_me`.
     #[inline(never)]
     fn subpel_refine(
         &self,
@@ -884,31 +917,37 @@ impl MotionSearch {
         } else {
             &CARDINAL
         };
-        let diag_all = fast && self.fast_me <= 1 && self.fast_md == 0;
-        let diag_half = fast && self.fast_me <= 1 && self.fast_md > 0;
+        let mut sides =
+            (fast && self.fast_me <= 1).then(|| self.cheaper_sides(ref_frame, block, mv, pred));
         let mut best = (u64::MAX, mv);
         let decoded = self.with_decoded(syntax)?;
         self.subpel_probe(&decoded, (ref_frame, block, filter, mv), pred, &mut best)?;
         for &step in &steps[..depth] {
             let center = best.1;
-            let mut card = [u64::MAX; 4];
-            for (i, &(dr, dc)) in offsets.iter().enumerate() {
+            let mut probe = |&(dr, dc): &(i32, i32)| {
                 let cand = MotionVector {
                     row: center.row + dr * step,
                     col: center.col + dc * step,
                 };
-                let cost =
-                    self.subpel_probe(&decoded, (ref_frame, block, filter, cand), pred, &mut best)?;
-                if i < card.len() {
-                    card[i] = cost;
+                self.subpel_probe(&decoded, (ref_frame, block, filter, cand), pred, &mut best)?;
+                Ok::<_, TileWriterError>(best.1)
+            };
+            let Some((row, col)) = &mut sides else {
+                for offset in offsets {
+                    probe(offset)?;
                 }
+                continue;
+            };
+            probe(&(*row, 0))?;
+            let mut moved = probe(&(0, *col))?;
+            if moved != center {
+                moved = probe(&(*row, *col))?;
             }
-            if diag_all || (diag_half && step == FULL / 2) {
-                let diag = MotionVector {
-                    row: center.row + if card[0] <= card[1] { -step } else { step },
-                    col: center.col + if card[2] <= card[3] { -step } else { step },
-                };
-                self.subpel_probe(&decoded, (ref_frame, block, filter, diag), pred, &mut best)?;
+            if moved.row != center.row {
+                *row = -*row;
+            }
+            if moved.col != center.col {
+                *col = -*col;
             }
         }
         planes::commit_probe();
@@ -927,7 +966,7 @@ impl MotionSearch {
         ),
         pred: MotionVector,
         best: &mut (u64, MotionVector),
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let (satd, uncached) = if let Some(s) = self.integer_satd(ref_frame, block, cand) {
             (s, false)
         } else {
@@ -940,7 +979,7 @@ impl MotionSearch {
             *best = (cost, cand);
             planes::promote_probe(uncached);
         }
-        Ok(cost)
+        Ok(())
     }
 
     /// Fast motion search for `fast_md >= 2`: integer diamond followed by
@@ -2023,11 +2062,12 @@ mod tests {
 
     /// A texture that moves in both directions and changes its brightness. By
     /// half a sample, one step along an axis finds the first half and the
-    /// position beside it the second. In a fade the search reads the reference
+    /// position beside it the second. The staged search finds every eighth of a
+    /// sample from either side. In a fade the search reads the reference
     /// with the brightness of the source, inside and past the padding, and the
     /// SATD reads the decoded samples.
     #[test]
-    fn single_pass_search_finds_the_motion_of_a_texture() {
+    fn fast_searches_find_the_motion_of_a_texture() {
         use crate::gop::{frame_tools, plan};
         use crate::headers::FrameFilterParams;
         use crate::intra_frame::IntraFrameCoder;
@@ -2052,13 +2092,15 @@ mod tests {
         let context = PresetContext::default();
         let lambda = Lambda::from_qindex(20, config.bit_depth).unwrap();
         let (zero, block) = (MotionVector::default(), (16, 16, 16, 16));
-        for (eighths, brightness, tolerance) in [(FULL / 2, 1.0, 0), (FULL, 0.5, 2)] {
-            let mut coder = IntraFrameCoder::with_preset(&config, &PRESETS[8]).unwrap();
+        let staged = [1, 2, 3, 5, 6, 7].map(|eighths| (5, eighths, 1.0, 0));
+        let single_pass = [(8, FULL / 2, 1.0, 0), (8, FULL, 0.5, 2)];
+        for (preset, eighths, brightness, tolerance) in staged.into_iter().chain(single_pass) {
+            let mut coder = IntraFrameCoder::with_preset(&config, &PRESETS[preset]).unwrap();
             coder
                 .encode_frame(&frame(0.0, 1.0), &plan(0, config.keyint), 20)
                 .unwrap();
             let references = &coder.state.references;
-            let tools = frame_tools((&PRESETS[8], context), &coder.tiles, 20);
+            let tools = frame_tools((&PRESETS[preset], context), &coder.tiles, 20);
             let filters = FrameFilterParams::default();
             let core = plan(1, config.keyint)
                 .header(&coder.sequence, references, 20, &filters, tools)
@@ -2067,15 +2109,21 @@ mod tests {
             let syntax = writer.syntax();
             let moved = frame(f64::from(eighths) / f64::from(FULL), brightness);
             let source = Source::for_tile(&moved, config.chroma, syntax);
-            let preset = (&PRESETS[8], context);
-            let search = MotionSearch::new(syntax, &source, preset, lambda, Vec::new())
+            let limits = (&PRESETS[preset], context);
+            let search = MotionSearch::new(syntax, &source, limits, lambda, Vec::new())
                 .unwrap()
                 .unwrap();
-            let (found, _) = search
-                .search_fast_sad_cost(syntax, 0, block, &[zero], zero, u64::MAX)
-                .unwrap();
+            let found = if preset == 5 {
+                search.search(syntax, 0, block, &[zero], zero).unwrap()
+            } else {
+                let cost = search.search_fast_sad_cost(syntax, 0, block, &[zero], zero, u64::MAX);
+                cost.unwrap().0
+            };
             let off = [found.row, found.col].map(|axis| axis.abs_diff(eighths));
-            assert!(off.iter().all(|&off| off <= tolerance), "{found:?}");
+            assert!(
+                off.iter().all(|&off| off <= tolerance),
+                "{eighths}: {found:?}"
+            );
             assert_eq!(search.matched(0), brightness < 1.0);
             if search.matched(0) {
                 let sad = |mv| search.mv_sad(syntax, 0, block, mv).unwrap();
