@@ -105,6 +105,24 @@ impl FrameStart {
 }
 
 impl FrameStart {
+    /// Copies of the `cdef_index0` CDF rows by context, then of the
+    /// `cdef_index_minus_1` CDF rows of `3..=8` strength sets, that every tile
+    /// of the frame starts from (§ 5.20.10.1).
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError::Rule`] for an invalid row.
+    pub fn cdef_index_cdfs(&self) -> Result<Vec<Vec<u16>>> {
+        let mut cdfs = self.cdfs.tile_copy();
+        let index0 = (0..4).map(|ctx| TileCdfSelector::CdefIndex0 { ctx });
+        let minus1 = (3..=8).map(|strengths| TileCdfSelector::CdefIndexMinus1 { strengths });
+        index0
+            .chain(minus1)
+            .map(|row| Ok(cdfs.row_mut(row).map_err(rule("CDF row"))?.to_vec()))
+            .collect()
+    }
+}
+
+impl FrameStart {
     /// A copy of the CDF row of `symbol` that every tile of the frame starts
     /// from (§ 5.20.10.5).
     ///
