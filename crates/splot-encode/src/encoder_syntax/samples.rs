@@ -190,6 +190,12 @@ impl Samples {
             block_decoded: &TileBlockDecodedState,
             pair: [CoeffBlock<'_>; 2]
         ) -> core::result::Result<(), GeneralIntraResidualError>;
+        pub(super) fn add_residual(
+            &mut self,
+            plan: &ResidualPlanePlan,
+            context: (FrameTileCtx, LeafContext),
+            blocks: &[CoeffBlock<'_>]
+        ) -> core::result::Result<(), GeneralIntraResidualError>;
 
         pub(super) fn predict_inter_blend(
             &mut self,

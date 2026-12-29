@@ -90,6 +90,8 @@ struct Analysis {
     /// The [`Activity::visibility`] of the blocks of a row with `xpsnr_aq`; empty
     /// without.
     visibility: Vec<u32>,
+    /// [`Activity::has_past`].
+    has_past: bool,
 }
 
 /// The last scene cut that is no flash so far.
@@ -224,6 +226,7 @@ impl Lookahead {
                 .map_or_else(Vec::new, |activity| {
                     activity.visibility((self.cols, self.rows, self.block_luma()))
                 }),
+            has_past: (frame.activity.as_ref()).is_some_and(|activity| activity.has_past),
         });
         let previous = display_index.checked_sub(1)?;
         let blocks = (self.cols * self.rows) as u64;
@@ -440,6 +443,12 @@ impl Lookahead {
     pub(crate) fn visibility(&self, display_index: u64) -> &[u32] {
         let frame = self.frame(display_index);
         frame.map_or(&[], |frame| frame.visibility.as_slice())
+    }
+
+    /// Whether [`Self::visibility`] compares the frame with real past frames only.
+    pub(crate) fn has_past(&self, display_index: u64) -> bool {
+        self.frame(display_index)
+            .is_some_and(|frame| frame.has_past)
     }
 
     /// The best inter prediction of each block of frame `current` from frame

@@ -32,8 +32,8 @@
 //! With `xpsnr_aq` the superblocks of every frame also move by how visible an error
 //! is in them. A later block that copies an error shows it with its own visibility,
 //! so a block takes the mean over the units of noise that it answers for. These
-//! moves average to zero with each block counted once, as in the XPSNR paper, where
-//! the weights of a frame are 1 on average.
+//! moves average to zero with each block counted once. With a constant quality, the
+//! frames move by their mean visibility in the same way, see [`VisibilityLevel`].
 
 mod importance;
 
@@ -80,6 +80,8 @@ pub(crate) const QINDEX_PER_IMPORTANCE_OCTAVE: u64 = 12;
 const COMPOUND_COST_PERCENT: u64 = 125;
 /// The largest qindex move of a superblock around its frame.
 const MAX_SUPERBLOCK_MOVE: i32 = 16;
+/// The largest qindex move of a frame with the visibility of its errors.
+const MAX_FRAME_MOVE: i32 = 12;
 /// One unit of importance.
 const ONE: u64 = 1 << 16;
 
@@ -99,9 +101,40 @@ pub(crate) struct TplFrame {
     pub(crate) min_complexity: u64,
     /// The suggested change to the base qindex.
     pub(crate) qindex_offset: i16,
+    /// The mean of [`BlockLog::visibility`] over the blocks that have one; 0 without, and
+    /// in the first frames of a video, see [`Lookahead::has_past`].
+    pub(crate) visibility: i32,
     /// The [`BlockLog`] of each block in raster order; empty for a frame
     /// below the top layer without `xpsnr_aq`.
     pub(crate) block_importance: Vec<BlockLog>,
+}
+
+/// The mean of [`TplFrame::visibility`] over the frames of the sequence planned so far.
+#[derive(Debug, Default)]
+pub(crate) struct VisibilityLevel {
+    sum: i64,
+    frames: i64,
+    /// The display index after the last of those frames.
+    next: u64,
+}
+
+impl VisibilityLevel {
+    /// Adds the new frames of `model`. Then moves the qindex of each of its frames at
+    /// `strength` percent: finer where an error is more visible than in the mean.
+    pub(crate) fn move_frames(&mut self, model: &mut [TplFrame], strength: u8) {
+        let next = self.next;
+        for frame in model.iter().filter(|frame| frame.display_index >= next) {
+            self.next = self.next.max(frame.display_index + 1);
+            self.sum += i64::from(frame.visibility);
+            self.frames += i64::from(frame.visibility > 0);
+        }
+        let mean = (self.sum / self.frames.max(1)) as i32;
+        for frame in model.iter_mut().filter(|frame| frame.visibility > 0) {
+            let above = (frame.visibility - mean) * i32::from(strength) / 100;
+            let decrease = above * QINDEX_PER_IMPORTANCE_OCTAVE as i32 / 256;
+            frame.qindex_offset -= decrease.clamp(-MAX_FRAME_MOVE, MAX_FRAME_MOVE) as i16;
+        }
+    }
 }
 
 /// The importance of a block to later frames.
@@ -366,6 +399,11 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                 intra_complexity: intra,
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
                 qindex_offset: offset as i16,
+                visibility: if lookahead.has_past(frame.display_index) {
+                    importance.visibility()
+                } else {
+                    0
+                },
                 block_importance: if frame.layer == 0
                     || !lookahead.visibility(frame.display_index).is_empty()
                 {
@@ -480,7 +518,7 @@ impl Window<'_> {
 /// The qindex offset of a frame with an importance `decrease`; `raise` is
 /// [`PYRAMID_RAISE`] in mini-GOPs with layers. The importance already falls with the
 /// depth of the layer, so no layer scales it again.
-fn qindex_offset(
+pub(crate) fn qindex_offset(
     decrease: i32,
     frame: &GopFrame,
     raise: i32,
@@ -930,11 +968,40 @@ mod tests {
                 still.iter().map(|&v| log(v.into())).collect::<Vec<_>>()
             );
         }
+        let means = [0, 1, 2].map(|i| model[i].visibility);
+        assert_eq!((means[0], means[1]), (0, means[2]));
+        assert!(means[1] > 0);
         let (alone, _) = still_model(100, 0, false);
         assert_eq!(
             logs(&alone[0]),
             new.iter().map(|&v| log(v.into())).collect::<Vec<_>>()
         );
+    }
+
+    /// A frame gets a finer step than the mean of the frames so far if its errors are
+    /// more visible, and keeps its step without a visibility. A frame that is planned
+    /// again counts once.
+    #[test]
+    fn frames_move_by_their_visibility_around_the_mean() {
+        let (model, _) = still_model(100, 100, false);
+        let mut level = VisibilityLevel::default();
+        let mut moves = |frames: &[(u64, i32)], strength| {
+            let frames = frames.iter().map(|&(display_index, visibility)| TplFrame {
+                display_index,
+                visibility,
+                qindex_offset: 3,
+                ..model[0].clone()
+            });
+            let mut frames: Vec<_> = frames.collect();
+            level.move_frames(&mut frames, strength);
+            let offsets = frames.iter().map(|frame| frame.qindex_offset - 3);
+            offsets.collect::<Vec<_>>()
+        };
+        assert_eq!(moves(&[(0, 0)], 100), [0]);
+        assert_eq!(moves(&[(0, 0), (2, 2304), (1, 1792)], 50), [0, -6, 6]);
+        assert_eq!(moves(&[(2, 2304), (1, 1792)], 100), [-12, 12]);
+        assert_eq!(moves(&[(2, 2304), (3, 2048), (4, 8192)], 0), [0; 3]);
+        assert_eq!(moves(&[(4, 8192), (3, 2048), (5, 0)], 100), [-12, 12, 0]);
     }
 
     /// On still content every block passes all its units on, a quarter to each

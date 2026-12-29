@@ -84,6 +84,15 @@ codec_sample! {
             step.scratch.residual.quantizer.refresh_from_tls();
             chroma_pair::reconstruct_chroma_pair(step, block_decoded, plan, pair)
         };
+        /// Adds the residual of `blocks` to samples that hold the prediction: the one intra transform block of `plan`, or its U and V blocks that share a cross-chroma transform.
+        fn add_intra_residual(plan: &ResidualPlanePlan, step: &mut ReconStep<'_, Self>, blocks: &[tile_payload::CoeffBlock<'_>]) -> core::result::Result<(), tile_payload::GeneralIntraResidualError> => {
+            step.scratch.residual.quantizer.refresh_from_tls();
+            match *blocks {
+                [block] => plan.add_residual(step, block),
+                [u, v] => chroma_pair::add_cctx_residual(step, plan, [u, v]),
+                _ => Err(tile_payload::GeneralIntraResidualError::InvalidReconstructionState { context: "intra residual block count" }),
+            }
+        };
         /// Predicts `placed`, a block without inter-intra or BAWP, from the reference planes `lists` (§ 7.13.3).
         fn predict_inter_block(backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, Self>, placed: &inter::PlacedInterBlock, lists: inter::BlockLists<'_, Self>, reference: &InterReferenceState<Self>) -> Result<()> =>
             mc::with_mc_scratch(|mc| block::prediction::reconstruct_pure_inter_block(backend, sink, placed.as_ref(), lists, reference, ByteOffset::new(0), mc));

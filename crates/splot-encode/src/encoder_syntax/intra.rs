@@ -792,7 +792,7 @@ impl IntraTileSyntax {
         let tx = self.unit(index)?;
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let zeros = &ZERO_LEVELS[..1 << (log2_w.min(5) + log2_h.min(5))];
-        self.reconstruct_with(index, zeros, 0, &tx)
+        self.reconstruct_with(index, (zeros, 0), &tx, false)
     }
 
     /// Reconstructs planned transform block `index` from its row-major adjusted
@@ -806,14 +806,9 @@ impl IntraTileSyntax {
         self.reconstruct_as(index, &tx, levels)
     }
 
-    /// [`Self::reconstruct`] with the transform type and secondary transform
-    /// of `coded`, planned block `index` as the decoder reads or infers them
-    /// for these levels.
-    ///
-    /// # Errors
-    /// Returns [`EncoderSyntaxError`] for a level count that does not match the
-    /// block, a `coded` block elsewhere, or without a planned block `index`.
-    pub(crate) fn publish_unit_only(&mut self, index: usize) -> Result<()> {
+    /// Marks planned transform block `index` decoded. A chroma block is marked
+    /// only in a lossless frame; elsewhere the leaf publishes its chroma.
+    fn publish_unit(&mut self, index: usize) -> Result<()> {
         if let Some(leaf) = &self.recon.leaf {
             let plan_index = leaf.plan_index(index)?;
             let tx = leaf.units.get(index).copied().ok_or(NO_LEAF)?;
@@ -826,23 +821,37 @@ impl IntraTileSyntax {
         Ok(())
     }
 
+    /// [`Self::reconstruct`] with the transform type and secondary transform
+    /// of `coded`, planned block `index` as the decoder reads or infers them
+    /// for these levels.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for a level count that does not match the
+    /// block, a `coded` block elsewhere, or without a planned block `index`.
     pub fn reconstruct_as(
         &mut self,
         index: usize,
         coded: &TransformBlock,
         levels: &[i32],
     ) -> Result<()> {
-        self.reconstruct_as_inner(index, coded, levels, None)
+        self.reconstruct_as_inner(index, coded, levels, None, false)
     }
 
-    pub(crate) fn reconstruct_as_with_eob(
+    /// [`Self::reconstruct_as`] for the known `eob` of `levels`. `predicted`
+    /// tells that the samples of the block hold what [`Self::predict`] left
+    /// there, so only the residual is added. A facade that replays coded
+    /// blocks without samples only marks the block.
+    pub(crate) fn reconstruct_coded(
         &mut self,
         index: usize,
         coded: &TransformBlock,
-        levels: &[i32],
-        eob: usize,
+        (levels, eob): (&[i32], usize),
+        predicted: bool,
     ) -> Result<()> {
-        self.reconstruct_as_inner(index, coded, levels, Some(eob))
+        if self.skip_pixel_recon || (predicted && eob == 0) {
+            return self.publish_unit(index);
+        }
+        self.reconstruct_as_inner(index, coded, levels, Some(eob), predicted)
     }
 
     fn reconstruct_as_inner(
@@ -851,6 +860,7 @@ impl IntraTileSyntax {
         coded: &TransformBlock,
         levels: &[i32],
         known_eob: Option<usize>,
+        predicted: bool,
     ) -> Result<()> {
         let tx = self.unit(index)?;
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
@@ -866,7 +876,8 @@ impl IntraTileSyntax {
             ..tx
         };
         if levels.is_empty() {
-            self.reconstruct_with(index, &ZERO_LEVELS[..width * height], 0, &coded)?;
+            let zeros = &ZERO_LEVELS[..width * height];
+            self.reconstruct_with(index, (zeros, 0), &coded, predicted)?;
         } else {
             let eob = match known_eob {
                 Some(eob) => eob,
@@ -875,34 +886,43 @@ impl IntraTileSyntax {
             let mut quant_buf = core::mem::take(&mut self.residual.quant);
             let res = self
                 .decoder_quant_into(&coded, levels, Some(eob), &mut quant_buf)
-                .and_then(|quant| self.reconstruct_with(index, quant, eob, &coded));
+                .and_then(|quant| self.reconstruct_with(index, (quant, eob), &coded, predicted));
             self.residual.quant = quant_buf;
             res?;
         }
-        if let Some(leaf) = &self.recon.leaf {
-            let (plan_index, decoded) = (leaf.plan_index(index)?, &mut self.recon.block_decoded);
-            if self.tools.lossless || tx.plane == 0 {
-                leaf.plan
-                    .publish_unit(plan_index, decoded)
-                    .map_err(rule("BlockDecoded update"))?;
-            }
-        }
-        Ok(())
+        self.publish_unit(index)
     }
 
-    /// Reconstructs planned chroma blocks `u_index` and `v_index` of one
-    /// position from their row-major adjusted `levels` with the `cctx` of
-    /// `u_coded` (nonzero) and the transform type of both.
+    /// Reconstructs the planned U and V blocks `indices` of one position from
+    /// their row-major adjusted `levels` with the `cctx` of `u_coded`
+    /// (nonzero) and the transform type of both.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for blocks the decoder cannot pair or
     /// without planned blocks.
     pub fn reconstruct_cctx_pair(
         &mut self,
+        indices: [usize; 2],
+        u_coded: &TransformBlock,
+        levels: [&[i32]; 2],
+    ) -> Result<()> {
+        self.reconstruct_coded_cctx_pair(indices, u_coded, levels, false)
+    }
+
+    /// [`Self::reconstruct_cctx_pair`], where `predicted` tells that the
+    /// samples of both blocks hold what [`Self::predict`] left there. A facade
+    /// that replays coded blocks without samples only marks the blocks.
+    pub(crate) fn reconstruct_coded_cctx_pair(
+        &mut self,
         [u_index, v_index]: [usize; 2],
         u_coded: &TransformBlock,
         [u_levels, v_levels]: [&[i32]; 2],
+        predicted: bool,
     ) -> Result<()> {
+        if self.skip_pixel_recon {
+            self.publish_unit(u_index)?;
+            return self.publish_unit(v_index);
+        }
         let u = TransformBlock {
             tx_type: u_coded.tx_type,
             cctx: u_coded.cctx,
@@ -933,6 +953,7 @@ impl IntraTileSyntax {
                 (u.tx_type as usize, usize::from(u.cctx)),
                 block_decoded,
                 (self.tools.qindex, leaf.intra_edge, leaf.luma_context),
+                predicted,
             )
             .map_err(rule("CCTX reconstruction"))
     }
@@ -1003,9 +1024,9 @@ impl IntraTileSyntax {
     fn reconstruct_with(
         &mut self,
         index: usize,
-        quant: &[i32],
-        eob: usize,
+        (quant, eob): (&[i32], usize),
         coded: &TransformBlock,
+        predicted: bool,
     ) -> Result<()> {
         let use_tcq = self.uses_tcq(coded);
         let (tx_type, ist) = (coded.tx_type, coded.ist.syntax(false));
@@ -1018,7 +1039,7 @@ impl IntraTileSyntax {
         } = &mut self.recon;
         let leaf = leaf.as_ref().ok_or(NO_LEAF)?;
         let palette_map = match coded.plane {
-            0 => unit_map(
+            0 if !predicted => unit_map(
                 (&self.palette_map, &mut self.palette_unit),
                 leaf.palette.as_ref(),
                 (coded.x, coded.y, 1 << log2_w, 1 << log2_h),
@@ -1032,7 +1053,7 @@ impl IntraTileSyntax {
                 &mut self.samples,
                 (unit_index, quant, eob),
                 (tx_type as usize, self.tools.lossless, use_tcq, ist),
-                palette_map,
+                (palette_map, predicted),
                 block_decoded,
                 (self.tools.qindex, leaf.intra_edge, leaf.luma_context),
             )

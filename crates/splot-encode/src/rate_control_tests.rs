@@ -31,6 +31,8 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
         is_screen: false,
         repeated_rows: false,
         group_end: u64::MAX,
+        window_extent: StreamExtent::Unknown,
+        conserved_budget: None,
     }
 }
 
@@ -1527,7 +1529,7 @@ fn capped(crf: u8, max_bitrate_kbps: u32, (buffer_ms, initial_ms): (u32, u32)) -
 /// `kbps` that holds `initial_ms` first: each unit leaves, then one frame
 /// period at 30 fps arrives, up to the buffer size.
 fn underflows(units: &[Vec<u8>], kbps: u64, (buffer_ms, initial_ms): (u64, u64)) -> Vec<usize> {
-    use crate::rate_control::reservoir::clock_total;
+    use crate::rate_control::allocator::clock_total;
     let (size, bps) = (kbps * buffer_ms, kbps * 1000);
     let mut level = kbps * initial_ms;
     let mut late = Vec::new();
@@ -1622,6 +1624,40 @@ fn cbr_codes_a_frame_again_instead_of_underflowing_a_small_buffer() {
     assert_eq!(underflows(&stream.units, 60, (250, 125)), [] as [usize; 0]);
     assert!(stream.recodes > 0);
     assert_same_samples(&decode(&stream.units.concat()), &stream.expected, "cbr");
+}
+
+/// Low-delay streams with a bitrate give the first frame of each cycle of four the finest
+/// step, keep the buffer and decode to the encoder recon. Two-pass VBR has no cycles.
+#[test]
+fn low_delay_bitrate_modes_plan_whole_cycles() {
+    let low_delay = ["lookahead_frames", "mini_gop_size", "bitrate_mini_gop_size"];
+    let mut config = Config::new(SIZE.0, SIZE.1);
+    config.preset = Preset::new(9).unwrap();
+    config.preset_overrides = tool_overrides(9);
+    let overrides = low_delay.map(|name| (name.to_owned(), "1".to_owned()));
+    config.preset_overrides.extend(overrides);
+    let vbr = RateControlMode::Vbr { bitrate_kbps: 60 };
+    let cbr = RateControlMode::Cbr {
+        bitrate_kbps: 60,
+        buffer_ms: 500,
+        initial_ms: 250,
+    };
+    let source = |config: &Config, index| frame(config, index, 2 * index as usize, 0);
+    for (mode, first_pass) in [(vbr, vec![]), (cbr, vec![]), (vbr, vec![2000; 30])] {
+        config.rate_control = mode;
+        let has_cycles = first_pass.is_empty();
+        config.first_pass = first_pass;
+        let stream = encode_config(&config, source);
+        let qps: Vec<u16> = stream.stats.iter().map(|stats| stats.qp).collect();
+        let mut cycles = qps[8..28].chunks(4);
+        let has_base = cycles.all(|cycle| cycle[1..].iter().all(|&qp| qp > cycle[0]));
+        assert_eq!(has_base, has_cycles, "{mode:?} {qps:?}");
+        if mode == cbr {
+            assert_eq!(underflows(&stream.units, 60, (500, 250)), [] as [usize; 0]);
+        }
+        let decoded = decode(&stream.units.concat());
+        assert_same_samples(&decoded, &stream.expected, "low delay");
+    }
 }
 
 /// The tries of a frame first coded at `first` and coded again while
@@ -2402,6 +2438,8 @@ fn coding_and_output_clocks_reconcile_to_ivf_payload() {
     assert_eq!(enc.clock.emitted_payload, total_packet_bits);
 }
 
+#[path = "rate_control_allocator_tests.rs"]
+mod allocator_tests;
 #[path = "rate_control_padding_tests.rs"]
 mod padding;
 #[path = "rate_control_reservoir_tests.rs"]

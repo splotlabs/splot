@@ -110,6 +110,11 @@ impl FrameImportance<'_> {
         blocks.fold(Sums::default(), Sums::with).means()
     }
 
+    /// The mean visibility of all blocks, 0 without.
+    pub(super) fn visibility(&self) -> i32 {
+        self.means().1
+    }
+
     /// The lambda move in Q8 octaves of `blocks` inside blocks with the [`Sums::means`]
     /// `outer`, scaled by the strengths: to finer steps with more importance and with more visible errors.
     /// The part of the importance is bounded at [`MAX_SUPERBLOCK_MOVE`].

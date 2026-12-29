@@ -112,7 +112,10 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
                 (32, 32, "_reuse_luma", 1, 1, 0, ds, true, "reuse"),
             ]
         }))
-        .chain([(13, 7), (32, 32)].map(|(w, h)| (w, h, "_bound", 1, 1, 4, 0, true, "bound")));
+        .chain(
+            [(13, 7), (16, 16), (17, 9), (32, 32)]
+                .map(|(w, h)| (w, h, "_bound", 1, 1, 4, 0, true, "bound")),
+        );
     for (w, h, name, sx, sy, origin, ds, reads_luma, work) in cases {
         let suffix = if work == "filter" {
             String::new()
@@ -124,7 +127,7 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
             depth.bits()
         );
         let selected = if work == "bound" {
-            ["generic", "native"]
+            ["generic", "native", "wide"]
                 .iter()
                 .any(|route| selected_case(&format!("{label}/{route}")))
         } else {
@@ -254,6 +257,18 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
                 filter_chroma_lanes8(simd, out, &params, &crows, &luma_rows, max);
                 true
             }));
+            #[cfg(target_arch = "x86_64")]
+            if w >= 16
+                && h >= 2
+                && let Some(t) = backend.avx512_token()
+            {
+                register!("wide", "avx512", KernelSource::generic("avx512"), |out| {
+                    t.vectorize(
+                        #[inline(always)]
+                        || avx512::wide(t, out, &params, &crows, &luma_rows, max),
+                    )
+                });
+            }
             #[cfg(target_arch = "aarch64")]
             if w >= 16
                 && let Some(token) = backend.neon_token()
@@ -313,19 +328,29 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
         for ds_idx in 0..=3u8 {
             for (width, height) in [
                 (1, 1),
+                (3, 5),
                 (4, 4),
+                (4, 65),
                 (7, 5),
+                (8, 1),
+                (8, 7),
                 (9, 65),
                 (12, 4),
                 (13, 3),
                 (15, 5),
+                (16, 3),
                 (17, 9),
                 (28, 2),
                 (29, 3),
+                (31, 4),
                 (32, 8),
+                (33, 3),
+                (48, 7),
+                (49, 5),
                 (59, 5),
                 (60, 3),
                 (61, 4),
+                (65, 2),
             ] {
                 let (cpw, cph, stride) = (width + 2 * R, height + 2 * R, width + 3);
                 let (lpw, lph) = (cpw << sub_x, cph << sub_y);
@@ -474,7 +499,9 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
 #[test]
 fn padded_chroma_range_respects_column_and_first_error() {
     let backend = crate::test_backend();
-    for width in [15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 65, 72, 97] {
+    for width in [
+        3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 65, 72, 97,
+    ] {
         let mut good = [u16::MAX; 104];
         good[3..3 + width].fill(1023);
         let mut bad = good;

@@ -291,7 +291,7 @@ fn validate_padded_samples<T: ReconSample>(
     max_sample: u16,
 ) -> Result<()> {
     if max_sample < T::MAX_VALUE
-        && width >= 16
+        && width >= 4
         && let Some(words) = T::rows_u16(rows).and_then(|rows| rows.get(..height))
         && let Some(end) = col.checked_add(width)
         && window_fits(backend, words, col, end, max_sample)
@@ -313,18 +313,25 @@ fn validate_padded_samples<T: ReconSample>(
 
 fn window_fits(backend: SimdBackend, rows: &[&[u16]], col: usize, end: usize, max: u16) -> bool {
     splot_core::with_simd!(backend, simd => {
-        use fearless_simd::u16x32;
-        if end - col < 32 {
-            let mut peak = u16x16::splat(simd, 0);
-            for row in rows {
-                let Some(samples) = row.get(col..end) else { return false; };
-                let (Some(first), Some(last)) = (samples.first_chunk(), samples.last_chunk()) else {
-                    return false;
-                };
-                peak = peak.max(u16x16::load_array_ref(simd, first))
-                    .max(u16x16::load_array_ref(simd, last));
-            }
-            return peak.simd_gt(u16x16::splat(simd, max)).to_bitmask() == 0;
+        use fearless_simd::{u16x8, u16x32};
+        macro_rules! short {
+            ($n:literal, $words:ident) => {{
+                let mut peak = $words::splat(simd, 0);
+                for row in rows {
+                    let Some(samples) = row.get(col..end) else { return false; };
+                    let (Some(first), Some(last)) = (samples.first_chunk::<$n>(), samples.last_chunk::<$n>()) else {
+                        return false;
+                    };
+                    peak = peak.max($words::from_slice(simd, [*first, *last].as_flattened()));
+                }
+                return peak.simd_gt($words::splat(simd, max)).to_bitmask() == 0;
+            }};
+        }
+        match end - col {
+            0..8 => short!(4, u16x8),
+            8..16 => short!(8, u16x16),
+            16..32 => short!(16, u16x32),
+            _ => {}
         }
         let mut left = u16x32::splat(simd, 0);
         let mut right = left;
@@ -819,6 +826,7 @@ fn filter_chroma_padded_simd<O: ChromaOutputSample, T: ReconSample + LumaSimdSou
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token()
         && (8..16).contains(&params.width)
+        && params.height > 1
         && filter_chroma_avx2::<_, _, true>(token, output, params, chroma, luma_ds, max_sample)
     {
         return;
@@ -845,6 +853,15 @@ fn filter_chroma_block<O: ChromaOutputSample, T: ReconSample + LumaSimdSource>(
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
         return filter_chroma_block_neon(t, output, params, chroma, luma, max_sample);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if params.height >= 2
+        && let Some(t) = backend.avx512_token()
+    {
+        return t.vectorize(
+            #[inline(always)]
+            || avx512::wide(t, output, params, chroma, luma, max_sample),
+        );
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
@@ -953,16 +970,15 @@ fn filter_chroma_narrow<O: ChromaOutputSample, S: avx2::Sample>(
                 Some((chroma, luma))
             }
         };
-        let columns = [0, params.width - 8];
         let rows = params.height;
-        let all_present = (0..rows).all(|r| columns.iter().all(|&c| window(r, c).is_some()));
-        let output_fits = output.len() >= (rows - 1) * params.output_stride + params.width;
-        if !all_present || !output_fits {
+        if output.len() < (rows - 1) * params.output_stride + params.width {
             return false;
         }
-        for first in (0..rows).step_by(2) {
-            let second = (first + 1).min(rows - 1);
-            for c in columns {
+        let columns = [0, params.width - 8];
+        let columns = &columns[..=usize::from(params.width > 8)];
+        for &c in columns {
+            for first in (0..rows).step_by(2) {
+                let second = (first + 1).min(rows - 1);
                 let (Some(a), Some(b)) = (window(first, c), window(second, c)) else {
                     return false;
                 };
@@ -1001,18 +1017,19 @@ fn filter_chroma_lanes8<S: Simd, O: ChromaOutputSample, T: ReconSample + LumaSim
         let (mut chroma_copy, mut luma_copy) = ([[0; lanes8::REACH]; 5], [[0; lanes8::REACH]; 5]);
         for r in 0..params.height {
             let output = &mut output[r * params.output_stride..][..params.width];
+            let slide = params.width <= 8 && r != 0;
             let chroma_rows = &chroma[r..][..5];
             let luma_rows = &luma_ds[r..][..5];
             for col in (0..params.width).step_by(8) {
                 let c = col.min(last);
                 let chroma = match T::u16_table(chroma_rows).and_then(|rows| five_rows(rows, c)) {
                     Some(window) => window,
-                    None => lanes8::padded_window(simd, chroma_rows, c, &mut chroma_copy),
+                    None => lanes8::padded_window(simd, chroma_rows, c, slide, &mut chroma_copy),
                 };
                 let luma = if reads_luma {
                     match five_rows(luma_rows, c) {
                         Some(window) => window,
-                        None => lanes8::padded_window(simd, luma_rows, c, &mut luma_copy),
+                        None => lanes8::padded_window(simd, luma_rows, c, slide, &mut luma_copy),
                     }
                 } else {
                     chroma
@@ -1142,28 +1159,40 @@ mod lanes8 {
         simd: S,
         rows: &[&[T]],
         c: usize,
+        slide: bool,
         copy: &'c mut [[u16; REACH]; 2 * R + 1],
     ) -> Window<'c> {
-        for (dy, row) in copy.iter_mut().enumerate() {
-            let source = rows
-                .get(dy)
-                .and_then(|row| row.get(c..))
-                .unwrap_or_default();
-            if let Some(words) = T::u16_slice(source) {
-                *row = [0; REACH];
-                let len = words.len().min(REACH);
-                row[..len].copy_from_slice(&words[..len]); // splot-copy-ok: zero-padded window
-            } else {
-                let mut pad = [T::ZERO_BLOCK[0]; 16];
-                let pixels = source.first_chunk().unwrap_or_else(|| {
-                    if let Some(full) = source.first_chunk::<REACH>() {
-                        pad[..REACH].copy_from_slice(full); // splot-copy-ok: widen one filter window
-                    } else {
-                        pad[..source.len()].copy_from_slice(source); // splot-copy-ok: widen an incomplete window
-                    }
-                    &pad
-                });
-                row.copy_from_slice(&T::lanes(simd, pixels).as_array()[..REACH]); // splot-copy-ok: retain active samples
+        let fill = {
+            #[inline(always)]
+            |dy: usize, row: &mut [u16; REACH]| {
+                let source = rows
+                    .get(dy)
+                    .and_then(|row| row.get(c..))
+                    .unwrap_or_default();
+                if let Some(words) = T::u16_slice(source) {
+                    *row = [0; REACH];
+                    let len = words.len().min(REACH);
+                    row[..len].copy_from_slice(&words[..len]); // splot-copy-ok: zero-padded window
+                } else {
+                    let mut pad = [T::ZERO_BLOCK[0]; 16];
+                    let pixels = source.first_chunk().unwrap_or_else(|| {
+                        if let Some(full) = source.first_chunk::<REACH>() {
+                            pad[..REACH].copy_from_slice(full); // splot-copy-ok: widen one filter window
+                        } else {
+                            pad[..source.len()].copy_from_slice(source); // splot-copy-ok: widen an incomplete window
+                        }
+                        &pad
+                    });
+                    row.copy_from_slice(&T::lanes(simd, pixels).as_array()[..REACH]); // splot-copy-ok: retain active samples
+                }
+            }
+        };
+        if slide {
+            copy.copy_within(1.., 0); // splot-copy-ok: advance the five-row filter window
+            fill(2 * R, &mut copy[2 * R]);
+        } else {
+            for (dy, row) in copy.iter_mut().enumerate() {
+                fill(dy, row);
             }
         }
         copy.each_ref()
