@@ -24,8 +24,8 @@ use splot_core::types::EmbeddedLayerId;
 use splot_parallel::{AbortOnUnwind, Background, WorkerPool};
 
 use super::{
-    CodedFrame, Encoder, MiniGop, State, coarser, frame_stats, frames_later_in_unit, plan_info,
-    prepend_bytes,
+    CodedFrame, Encoder, MiniGop, State, frame_stats, frames_later_in_unit, plan_info,
+    prepend_bytes, recode_qindex,
 };
 use crate::cancel::CancelToken;
 use crate::coded_state::{PastFrames, SlotFrame};
@@ -917,7 +917,8 @@ impl Encoder {
     }
 
     /// `coded`, the coding of `frame`, with the `bridges` in front of it. While it takes more
-    /// than `room` bits below `MaxQ`, the frame coded again at a [`coarser`] qindex. A new
+    /// than `room` bits below `MaxQ`, the frame coded again at a coarser qindex. In CBR a
+    /// retry should also use half of `room`, as a full decoder buffer loses the rest. A new
     /// coding reruns the frame coder only (mode decision, loop filters and entropy coding)
     /// with the lookahead motion, TPL and filtered source of the first.
     fn fit_room(
@@ -927,6 +928,7 @@ impl Encoder {
         room: Option<u64>,
         bridges: &[u8],
     ) -> Result<Coded> {
+        let is_cbr = matches!(self.config.rate_control, RateControlMode::Cbr { .. });
         let mut tries = Vec::new();
         loop {
             let planned = frame.get();
@@ -940,7 +942,8 @@ impl Encoder {
             }
             tries.push((stats.qp, stats.bits));
             let depth = self.config.bit_depth;
-            let Some(qp) = room.and_then(|room| coarser(&tries, room, depth)) else {
+            let sizes = |room| if is_cbr { room / 2 } else { 0 }..=room;
+            let Some(qp) = room.and_then(|room| recode_qindex(&tries, sizes(room), depth)) else {
                 break;
             };
             self.trace_frame(&planned.plan, stats, (room, FrameOutcome::Recoded), None);

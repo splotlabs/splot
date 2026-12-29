@@ -4,8 +4,10 @@
 //! Decoder oracles and helpers shared by the encoder tests.
 
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::encoder::CodedFrame;
@@ -15,7 +17,8 @@ use crate::gop::{GopFrame, GopPlanner, GopStep};
 use crate::intra_frame::IntraFrameCoder;
 use crate::preset::{PRESETS, PresetParams};
 use crate::{
-    Config, Encoder, Packet, PixelFormat, Preset, RateControlMode, SourceFrame, SourcePlanes,
+    Config, Encoder, FrameHash, Packet, PixelFormat, Preset, RateControlMode, SourceFrame,
+    SourcePlanes,
 };
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
@@ -26,7 +29,9 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::parse_sequence_header;
 use splot_core::obu::ObuHeader;
 use splot_core::types::{ExtendedLayerId, ObuType};
-use splot_decode::{DecodeContext, DecodeOptions, DecodeRuntimeConfig, OperatingPointSelection};
+use splot_decode::{
+    DecodeContext, DecodeOptions, DecodeRuntimeConfig, FrameHashCheck, OperatingPointSelection,
+};
 use splot_parallel::ThreadCount;
 use splot_recon::{
     BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, Plane, PlaneRect,
@@ -523,6 +528,50 @@ pub(crate) fn moving_frames(config: &Config, count: usize) -> Vec<SourceFrame> {
         .collect()
 }
 
+/// `count` frames of square cells of a ramp, of text in two colours or of
+/// noise, in which the content stands still or pans. `seed` picks the side of
+/// the cells, 8 to 64 luma samples, and their content; three of eight seeds
+/// give every cell the same kind of content.
+pub(crate) fn mixed_frames(config: &Config, count: usize, seed: u64) -> Vec<SourceFrame> {
+    let hash = |of: [usize; 3]| {
+        BuildHasherDefault::<DefaultHasher>::default().hash_one((seed, of)) as usize
+    };
+    let side = 8 << (seed / 8 % 4);
+    let sizes = config.plane_sizes().unwrap();
+    let max = usize::from(config.bit_depth.max_sample());
+    let plane_of = |plane: usize, index: usize| {
+        let Some(size) = sizes.get(plane) else {
+            return Vec::new();
+        };
+        let (width, height) = (size.width(), size.height());
+        let step_x = sizes[0].width().div_ceil(width);
+        let step_y = sizes[0].height().div_ceil(height);
+        let sample = |at: usize| {
+            let (x, y) = (at % width * step_x, at / width * step_y);
+            let cell = hash([x / side, y / side, 0]);
+            let pan = index * (cell / 3 % 4);
+            let (x, y) = (x + pan, y + pan / 2);
+            let level = match (seed % 8, cell % 3) {
+                (0, _) | (3.., 0) => (x * 3 + y * 5 + plane * 60) % 256,
+                (1, _) | (3.., 1) => {
+                    let glyph = hash([hash([x / 8, y / 8, 1]) % 3, 0, 2]);
+                    let ink = glyph >> (y % 8 * 8 + x % 8) & 1;
+                    hash([plane, ink, 3]) % 256
+                }
+                _ => 96 + hash([x, y, plane + 4]) % 64,
+            };
+            (level * max / 255) as u16
+        };
+        (0..width * height).map(sample).collect()
+    };
+    (0..count)
+        .map(|index| {
+            let planes = core::array::from_fn(|plane| plane_of(plane, index));
+            SourceFrame::new(config, index as u64, planes).unwrap()
+        })
+        .collect()
+}
+
 pub(crate) struct EncodedRun {
     pub(crate) units: Vec<Vec<u8>>,
     pub(crate) recons: Vec<Vec<u8>>,
@@ -632,6 +681,33 @@ pub(crate) fn check_resize_threads(base: &Config) -> Vec<u8> {
             "1 vs {threads} threads must be byte-identical"
         );
     }
+    stream
+}
+
+/// The stream of `frames`, after a check that 3 threads write the same bytes as
+/// one and that every decoded picture has the hash of the encoder recon.
+pub(crate) fn checked_stream(config: &Config, frames: &[SourceFrame]) -> Vec<u8> {
+    let encode = |threads: usize| {
+        let mut config = config.clone();
+        config.threads = ThreadCount::from(threads);
+        config.frame_metadata.decoded_frame_hash = Some(FrameHash::PerPlane);
+        encode_units(&config, frames.iter().cloned()).concat()
+    };
+    let stream = encode(1);
+    assert!(encode(3) == stream, "3 threads write other bytes than 1");
+    let verified = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&verified);
+    let decoder = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1)))
+        .unwrap()
+        .with_output_observer(move |picture| {
+            assert_eq!(picture.frame_hash, Some(FrameHashCheck::Verified));
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+    let options = DecodeOptions::default().with_verify_frame_hashes(true);
+    decoder
+        .decode_discard_reader(stream.as_slice(), options)
+        .unwrap();
+    assert_eq!(verified.load(Ordering::Relaxed), frames.len(), "pictures");
     stream
 }
 

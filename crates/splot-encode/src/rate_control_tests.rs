@@ -1672,11 +1672,12 @@ fn cbr_codes_a_frame_again_instead_of_underflowing_a_small_buffer() {
 }
 
 /// The tries of a frame first coded at `first` and coded again while
-/// [`coarser`] asks, where qindex `q` costs `bits(q)`.
-fn fit(buffer: &DecoderBuffer, first: u16, bits: impl Fn(u16) -> u64) -> Vec<(u16, u64)> {
+/// [`recode_qindex`] asks for one of `sizes`, where qindex `q` costs `bits(q)`.
+fn fit(sizes: RangeInclusive<u64>, first: u16, bits: impl Fn(u16) -> u64) -> Vec<(u16, u64)> {
     let mut tries = vec![(first, bits(first))];
-    while let Some(next) = coarser(&tries, buffer.room((0, 0)), BitDepth::Eight) {
-        assert!(next > tries.last().unwrap().0, "{tries:?} then {next}");
+    while let Some(next) = recode_qindex(&tries, sizes.clone(), BitDepth::Eight) {
+        let rises = next > tries.last().unwrap().0;
+        assert!(rises || *sizes.start() > 0, "{tries:?} then {next}");
         tries.push((next, bits(next)));
     }
     tries
@@ -1685,8 +1686,31 @@ fn fit(buffer: &DecoderBuffer, first: u16, bits: impl Fn(u16) -> u64) -> Vec<(u1
 /// A custom controller can leave a frame no room: it goes to `MaxQ`.
 #[test]
 fn a_frame_without_room_goes_to_the_maximum_qindex() {
-    let next = coarser(&[(235, 90)], 0, BitDepth::Eight);
+    let next = recode_qindex(&[(235, 90)], 0..=0, BitDepth::Eight);
     assert_eq!(next, Some(max_qindex(BitDepth::Eight)));
+}
+
+/// At a low rate the size falls much faster than `1 / step`. A retry that is too small
+/// for `sizes` is followed by finer ones, and the last coding always fits. A first coding
+/// that is small stays: the plan chose it.
+#[test]
+fn a_retry_that_wastes_the_room_is_followed_by_a_finer_one() {
+    let sizes = 6_000..=12_000;
+    for power in [2, 3] {
+        for first in [112, 140, 165] {
+            let to_step = |q| step(q, BitDepth::Eight).pow(power);
+            let steep = |q| 130_000 * to_step(first) / to_step(q);
+            let capped = fit(0..=12_000, first, steep);
+            assert!(capped[1].1 < 6_000, "{capped:?}");
+            let tries = fit(sizes.clone(), first, steep);
+            assert_eq!(tries[..2], capped[..2]);
+            assert!(sizes.contains(&tries.last().unwrap().1), "{tries:?}");
+            assert!(tries.len() <= MAX_RECODES + 2, "{tries:?}");
+        }
+    }
+    let cliff = |q| if q < 150 { 40_000 } else { 100 };
+    assert_eq!(fit(sizes.clone(), 120, cliff).last().unwrap().1, 100);
+    assert_eq!(fit(sizes, 160, cliff), [(160, 100)]);
 }
 
 /// Bits that fall slower than `1 / step`, that rise between two tries, that
@@ -1699,7 +1723,7 @@ fn the_buffer_re_code_ends_fitting_or_at_the_maximum_qindex() {
         drain: 1_000,
         level: 25_320,
     };
-    let room = 4_680;
+    let room = buffer.room((0, 0));
     let max = max_qindex(BitDepth::Eight);
     let flat = |q: u16| 60_000 / step(q, BitDepth::Eight).isqrt();
     let curves: [(&str, &dyn Fn(u16) -> u64); 4] = [
@@ -1712,10 +1736,12 @@ fn the_buffer_re_code_ends_fitting_or_at_the_maximum_qindex() {
     ];
     for (name, bits) in curves {
         for first in [20, 69, 120, 200] {
-            let tries = fit(&buffer, first, bits);
-            let &(qindex, last) = tries.last().unwrap();
-            assert!(last <= room || qindex == max, "{name}: {tries:?}");
-            assert!(tries.len() <= MAX_RECODES + 9, "{name}: {tries:?}");
+            for least in [0, room / 2] {
+                let tries = fit(least..=room, first, bits);
+                let &(qindex, last) = tries.last().unwrap();
+                assert!(last <= room || qindex == max, "{name}: {tries:?}");
+                assert!(tries.len() <= MAX_RECODES + 9, "{name}: {tries:?}");
+            }
         }
     }
 }

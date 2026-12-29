@@ -20,6 +20,7 @@ pub(crate) mod probe;
 use opening::Opening;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 
 use splot_recon::{BitDepth, max_quantizer_index, quantizer_value};
 
@@ -1444,21 +1445,47 @@ fn log2_q8(x: u64) -> i64 {
     i64::from(k) * 256 + (mantissa & 0xff) as i64
 }
 
-/// Retries of one frame that [`coarser`] aims freely; each later retry rises
+/// Retries of one frame that [`recode_qindex`] aims freely; each later retry rises
 /// at least `2^k` qindex (`k` counting them), so a frame reaches `MaxQ` (255 or
 /// 303) within eight more.
 pub(crate) const MAX_RECODES: usize = 3;
 
 /// The qindex to code a frame again at after `tries`, its `(qindex, bits)` so
-/// far in rising qindex, or `None` when the last fits `room` or is at `MaxQ`.
+/// far, or `None` when the last stays. While all tries are too large for `sizes`, the
+/// retry is a [`coarser`] one. When a retry is too small, the next search between it
+/// and the coarsest that is too large, with `log2(bits)` linear in qindex. After
+/// [`MAX_RECODES`] the finest that fits stays.
+pub(crate) fn recode_qindex(
+    tries: &[(u16, u64)],
+    sizes: RangeInclusive<u64>,
+    bit_depth: BitDepth,
+) -> Option<u16> {
+    let &(_, last) = tries.last()?;
+    if sizes.contains(&last) {
+        return None;
+    }
+    let (least, room) = sizes.into_inner();
+    let Some(&(high, small)) = tries.iter().filter(|t| t.1 <= room).min() else {
+        return coarser(tries, room.max(1), bit_depth);
+    };
+    let &(low, large) = tries.iter().filter(|t| t.1 > room && t.0 < high).max()?;
+    if tries.len() > MAX_RECODES || high - low < 2 {
+        return (last > room).then_some(high);
+    }
+    let fall = log2_q8(large) - log2_q8(small);
+    let need = log2_q8(large) - log2_q8(least.midpoint(room));
+    let rise = i64::from(high - low) * need / fall.max(1);
+    Some((low + rise as u16).clamp(low + 1, high - 1))
+}
+
 /// The first retry takes the step that fits when bits scale as `1 / step`;
 /// later ones move `log2(bits)` linearly in qindex along the flattest falling
 /// secant from an earlier try to the last, and past [`MAX_RECODES`] rise at
 /// least `2^k`.
-pub(crate) fn coarser(tries: &[(u16, u64)], room: u64, bit_depth: BitDepth) -> Option<u16> {
+fn coarser(tries: &[(u16, u64)], room: u64, bit_depth: BitDepth) -> Option<u16> {
     let &(qindex, bits) = tries.last()?;
-    let (room, max) = (room.max(1), max_qindex(bit_depth));
-    if bits <= room || qindex >= max {
+    let max = max_qindex(bit_depth);
+    if qindex >= max {
         return None;
     }
     let flattest = tries[..tries.len() - 1]
