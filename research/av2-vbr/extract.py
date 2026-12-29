@@ -9,6 +9,7 @@ import math
 import statistics
 from pathlib import Path
 
+from group_prices import grants
 from measure import digest, read_csv
 from reconcile import reconcile, terminal
 from tables import POINTS, save
@@ -224,7 +225,9 @@ def export(dest, arms):
                 segments.extend(s)
                 meta["stats_bits"] = sum(r["bits"] for r in last)
                 meta["missing_bits"] = meta["payload_bits"] - meta["stats_bits"]
-                if meta["experiment"].get("SPLOT_RND_ALLOC") in ("book", "floor"):
+                if "SPLOT_RND_GROUP" in meta["experiment"]:
+                    grants(first, last, meta, (root / "encode1.stderr").read_text())
+                elif meta["experiment"].get("SPLOT_RND_ALLOC") in ("book", "floor"):
                     settle = reconcile(root)
                     meta["overdraw"] = -settle["residual"]
                     admissions.extend(
