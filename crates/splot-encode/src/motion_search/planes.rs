@@ -136,6 +136,9 @@ type List = (usize, MotionVector);
 /// What a prediction holds: a list and its filter, or no filter for
 /// [`SearchPlanes::fill_bilinear`].
 type Key = (List, Option<InterpolationFilter>);
+/// The samples of a reference with its padding, and the padding; `None` for a
+/// scaled reference.
+pub(super) type Padded<'a, T> = Option<(PlaneSlice<'a, T>, usize)>;
 /// The samples of one block, in the vector of the sample type of the video.
 type Samples = (Vec<u8>, Vec<u16>);
 
@@ -541,7 +544,8 @@ impl<T: ReconSample> SearchPlanes<T> {
         let motion = (mv, InterpolationFilter::Bilinear);
         with_predictions(|Predictions { other, .. }| {
             let predicted = T::depth_vec(&mut other.0, &mut other.1);
-            let n = self.predict_into(decoded, ref_frame, block, motion, predicted)?;
+            let from = (ref_frame, &self.padded(ref_frame)?);
+            let n = Self::predict_into(decoded, from, block, motion, predicted)?;
             let predicted = &mut predicted[..n];
             let reference = self.references.get(ref_frame);
             if let Some(&(_, gain)) = reference.and_then(|r| r.matched.as_ref()) {
@@ -625,21 +629,26 @@ impl<T: ReconSample> SearchPlanes<T> {
         ))
     }
 
+    /// What [`Self::predict_into`] reads of `ref_frame`.
+    pub(super) fn padded(&self, ref_frame: usize) -> Result<Padded<'_, T>> {
+        let reference = self.references.get(ref_frame).filter(|r| !r.scaled);
+        Ok(reference.map(|r| r.full.padded()).transpose()?)
+    }
+
     /// [`ReferenceLuma::predict_into`]. The copies of the edge samples around an unscaled reference
     /// are what the decoder reads there.
     pub(super) fn predict_into(
-        &self,
         decoded: &ReferenceLuma<'_, T>,
-        ref_frame: usize,
+        (ref_frame, padded): (usize, &Padded<'_, T>),
         block: Rect,
         motion: (MotionVector, InterpolationFilter),
         predicted: &mut Vec<T>,
     ) -> Result<usize> {
-        let Some(reference) = self.references.get(ref_frame).filter(|r| !r.scaled) else {
+        let Some((view, pad)) = padded else {
             return Ok(decoded.predict_into(ref_frame, block, motion, predicted)?);
         };
         let ((x, y, w, h), (mv, interp)) = (block, motion);
-        let ((backend, bit_depth), (view, pad)) = (decoded.kernel(), reference.full.padded()?);
+        let (backend, bit_depth) = decoded.kernel();
         let start =
             |at: usize, mv: i32| (at + pad) as i32 * SCALE_ONE + mv * (SCALE_ONE / FULL) + 32;
         let params = SubpelPredictParams {
@@ -657,28 +666,46 @@ impl<T: ReconSample> SearchPlanes<T> {
             bit_depth,
         };
         let out = front(predicted, w * h);
-        subpel_predict_block_strided_into_with(backend, &view, &params, out, w)?;
+        subpel_predict_block_strided_into_with(backend, view, &params, out, w)?;
         Ok(w * h)
     }
 
     /// The SATD of `block` against the decoder's prediction with `filter` from
     /// the one or two `(reference, vector)` of `lists`; two lists take the
-    /// rounded average. When `cache` is `false`, a single-list miss predicts
-    /// into `other` without evicting `kept` and returns `true` in the second
-    /// tuple field.
+    /// rounded average.
     pub(super) fn decoded_satd(
         &self,
         decoded: &ReferenceLuma<'_, T>,
         lists: &[List],
         filter: InterpolationFilter,
         block: Rect,
-        cache: bool,
-    ) -> Result<(u64, bool)> {
+    ) -> Result<u64> {
         let predict = |(ref_frame, mv), out: &mut _| {
-            self.predict_into(decoded, ref_frame, block, (mv, filter), out)?;
+            let from = (ref_frame, &self.padded(ref_frame)?);
+            Self::predict_into(decoded, from, block, (mv, filter), out)?;
             Ok(true)
         };
-        let satd = self.predicted_satd(lists, Some(filter), block, cache, predict)?;
+        let satd = self.predicted_satd(lists, Some(filter), block, true, predict)?;
+        Ok(satd
+            .ok_or(TileWriterError::Unsupported("one or two prediction lists"))?
+            .0)
+    }
+
+    /// [`Self::decoded_satd`] of one list that reads `padded`. A miss predicts
+    /// into `other` without evicting `kept` and returns `true` in the second
+    /// tuple field.
+    pub(super) fn probe_satd(
+        &self,
+        (decoded, padded): (&ReferenceLuma<'_, T>, &Padded<'_, T>),
+        list: List,
+        filter: InterpolationFilter,
+        block: Rect,
+    ) -> Result<(u64, bool)> {
+        let predict = |(ref_frame, mv), out: &mut _| {
+            Self::predict_into(decoded, (ref_frame, padded), block, (mv, filter), out)?;
+            Ok(true)
+        };
+        let satd = self.predicted_satd(&[list], Some(filter), block, false, predict)?;
         satd.ok_or(TileWriterError::Unsupported("one or two prediction lists"))
     }
 
