@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 HISTORY = Path(__file__).with_name("history.json")
-HISTORY_SHA256 = "bb0419761668d8b4a8d13646ca60c5c2127e915eb67600e20cf5e96574e5e938"
+HISTORY_SHA256 = "b20f616dff9e409f5a0e69dc33ea1035944ac55095e60594c50abcae1b92f3bb"
 CLASSES = ("camera", "grain", "animation", "screen", "mixed")
 SIZES = {720: (1280, 500), 1080: (1920, 1000), 2160: (3840, 4000)}
 CHROMA = {8: ("420", "420jpeg", "420mpeg2"), 10: ("420p10",)}

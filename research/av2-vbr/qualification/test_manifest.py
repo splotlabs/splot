@@ -144,6 +144,8 @@ class Metadata(unittest.TestCase):
             {"title_id": "still-scroll"},
             {"title_id": "zoom10"},
             {"title_id": "Johnny"},
+            {"title_id": "Neon1224-1080p"},
+            {"aliases": ["costly-grain-proxy"]},
         ):
             self.rejected(**edit)
         for path in (
@@ -185,6 +187,9 @@ class Metadata(unittest.TestCase):
             "highway_qcif",
             "onset-57",
             "hold-tail-095",
+            "Neon1224_3840x2160_2997fps.y4m",
+            "Johnny_1280x720_60.y4m",
+            "costly-grain.y4m",
         ):
             self.rejected(input_sha256=data["development"][name])
             self.rejected(input_sha256=data["raw_planes"][name])
