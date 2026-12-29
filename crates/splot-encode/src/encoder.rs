@@ -992,6 +992,12 @@ impl Encoder {
                 self.coding = self.next_wave_of(mini_gop);
             } else {
                 self.planner.set_window(self.row.lookahead_frames);
+                let is_limited = self.rate_control.is_buffer_limited();
+                self.planner.set_mini_gop_limit(if is_limited {
+                    buffer_mini_gop_size(&self.config)
+                } else {
+                    u8::MAX
+                });
                 let key = self.planner.next_key() == self.planner.next_display();
                 let scene = self.planner.starts_scene();
                 let any_scene = self.config.scene_cut && self.config.min_keyint.is_none();
@@ -1138,7 +1144,9 @@ impl Encoder {
         let mut plan = Vec::new();
         let (mut planned, mut steps_count) = (0, 0usize);
         let dynamic = self.row.dynamic_mini_gop;
-        let two_steps = dynamic && !self.config.rate_control.has_target_bitrate();
+        let plans_bits =
+            self.config.rate_control.has_target_bitrate() || self.rate_control.is_buffer_limited();
+        let two_steps = dynamic && !plans_bits;
         let few = usize::from(two_steps && self.pending.len() >= window) * FRAMES_AFTER_BASE;
         while (steps_count < 2 || !two_steps)
             && let Some(mut len) = planner.next_span(remaining, planned == 0 || remaining > few)
@@ -1558,7 +1566,7 @@ impl Encoder {
         match (self.config.rate_control, previous) {
             (_, Some(base)) if self.custom_rate_control => base,
             (RateControlMode::ConstantQp { qp }, _) => qp,
-            (RateControlMode::Crf { crf } | RateControlMode::CappedCrf { crf, .. }, _) => {
+            (RateControlMode::Crf { crf }, _) | (RateControlMode::CappedCrf { crf, .. }, None) => {
                 Crf { crf }.base_qindex(depth)
             }
             (_, Some(base)) => base.min(max),
@@ -1773,7 +1781,9 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
 /// frames the decoder buffer holds. In a longer one the buffer runs full before the
 /// next base frame, and the bits that arrive after that are lost.
 fn buffer_mini_gop_size(config: &Config) -> u8 {
-    let RateControlMode::Cbr { buffer_ms, .. } = config.rate_control else {
+    let (RateControlMode::Cbr { buffer_ms, .. } | RateControlMode::CappedCrf { buffer_ms, .. }) =
+        config.rate_control
+    else {
         return u8::MAX;
     };
     let (numerator, denominator) = config.frame_rate;
@@ -1962,8 +1972,16 @@ fn lookahead_frames(
 fn rate_controller(config: &Config) -> Result<Box<dyn RateController + Send>> {
     Ok(match config.rate_control {
         RateControlMode::ConstantQp { qp } => Box::new(ConstantQp { qp }),
-        RateControlMode::Crf { crf } | RateControlMode::CappedCrf { crf, .. } => {
-            Box::new(Crf { crf })
+        RateControlMode::Crf { crf } => Box::new(Crf { crf }),
+        RateControlMode::CappedCrf {
+            crf,
+            max_bitrate_kbps,
+            buffer_ms,
+            initial_ms,
+        } => {
+            let buffer = (buffer_ms, initial_ms);
+            let cbr = Cbr::new(max_bitrate_kbps, buffer, config.frame_rate)?;
+            Box::new(cbr.capped(Crf { crf }.base_qindex(config.bit_depth)))
         }
         RateControlMode::Vbr { bitrate_kbps } => {
             if let Some(q) = crate::rate_control::probe::endpoint(config)? {

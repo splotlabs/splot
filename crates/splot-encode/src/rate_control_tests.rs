@@ -1770,15 +1770,17 @@ fn underflows(units: &[Vec<u8>], kbps: u64, (buffer_ms, initial_ms): (u64, u64))
     late
 }
 
-/// A cap above every unit codes the CRF stream of the same pyramid byte for
-/// byte, with no frame coded twice.
+/// A cap that the CRF stream never reaches codes that stream byte for byte, with no
+/// frame coded twice.
 #[test]
 fn capped_crf_with_a_loose_cap_is_the_crf_stream() {
     let pyramid = [("reference_layers", "255")];
     let plain = encode_overriding(RateControlMode::Crf { crf: 20 }, false, &pyramid);
-    let loose = encode(capped(20, MAX_BITRATE_KBPS, (1000, 500)), false);
-    assert_eq!(loose.units, plain.units);
-    assert_eq!((plain.recodes, loose.recodes), (0, 0));
+    for cap in [2 * plain.kbps() as u32, MAX_BITRATE_KBPS] {
+        let loose = encode(capped(20, cap, (1000, 500)), false);
+        assert!(loose.units == plain.units, "{cap} kbit/s");
+        assert_eq!((plain.recodes, loose.recodes), (0, 0));
+    }
 }
 
 /// A cap at 60% of the CRF rate underflows the CRF stream; capped CRF codes
@@ -1796,6 +1798,41 @@ fn capped_crf_keeps_the_decoder_buffer_and_decodes_to_the_recon() {
     assert!(stream.recodes > 0);
     assert!(stream.kbps() < plain.kbps());
     assert_same_samples(&decode(&stream.units.concat()), &stream.expected, "capped");
+}
+
+/// Half of the CRF rate through a buffer of three frames: the stream uses most of it.
+#[test]
+fn capped_crf_uses_the_maximum_bitrate_of_a_small_buffer() {
+    let plain = encode(RateControlMode::Crf { crf: 20 }, false);
+    let cap = plain.kbps() / 2;
+    let stream = encode(capped(20, cap as u32, (100, 50)), false);
+    assert_eq!(underflows(&stream.units, cap, (100, 50)), [] as [usize; 0]);
+    let used = 100 * stream.kbps() / cap;
+    assert!((80..=105).contains(&used), "{used}% of {cap} kbit/s");
+}
+
+/// The plan of capped CRF is at the qindex of its rate factor while the maximum bitrate
+/// pays for that, else coarser, and only then limited by the buffer. With more input than
+/// the frame count hint, a group ends before its key.
+#[test]
+fn capped_crf_plans_no_finer_than_its_rate_factor() {
+    const FLOOR: u16 = 100;
+    for (kbps, limited) in [(20, true), (20_000, false)] {
+        for group_end in [50, u64::MAX] {
+            let mut frames = [plan(64, FrameType::Inter, 0); 16];
+            for (index, info) in (64..).zip(&mut frames) {
+                (info.frame_index, info.display_index) = (index, index);
+                info.group_end = group_end;
+            }
+            frames[0].frame_type = FrameType::Key;
+            let mut cbr = Cbr::new(kbps, (1000, 500), (30, 1)).unwrap().capped(FLOOR);
+            cbr.plan_window(&frames);
+            let base = cbr.window_base_qindex().unwrap();
+            let case = format!("{kbps} kbit/s, group end {group_end}: base {base}");
+            assert_eq!(cbr.is_buffer_limited(), limited, "{case}");
+            assert!(if limited { base > FLOOR } else { base == FLOOR }, "{case}");
+        }
+    }
 }
 
 /// A 250 ms CBR buffer that starts half full: the planned qindex of a frame
