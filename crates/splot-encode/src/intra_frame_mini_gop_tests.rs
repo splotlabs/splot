@@ -177,9 +177,10 @@ fn wave_stream_of(
 /// `warp = 3` ends a wave after each reference.
 #[test]
 fn mini_gops_overlap_and_keep_the_plan_of_waiting_frames() {
-    let expected: [&[u64]; 7] = [
+    let expected: [&[u64]; 8] = [
         &[0],
-        &[8, 4, 1, 2, 3, 5, 6, 7, 16],
+        &[8],
+        &[4, 1, 2, 3, 5, 6, 7, 16],
         &[12, 9, 10, 11, 13, 14, 15, 24],
         &[20, 17, 18, 19, 21, 22, 23],
         &[25],
