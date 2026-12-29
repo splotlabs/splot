@@ -5,6 +5,7 @@
 //! shortlist.
 
 use super::*;
+use crate::encoder_syntax::IntraModes;
 use crate::mode_decision::{
     CHAINED_REFERENCES, HME_REF_PRUNED, INTRA_SKIPPED, MDS0_PRUNED, MDS1_PRUNED, NEWMV_PRUNED,
     PD0_PASSES, SKIP_EARLY_BREAKOUTS,
@@ -435,6 +436,48 @@ fn leaf_coded_follows_the_last_coded_leaf() {
         })
         .unwrap();
     assert_eq!(flags, [false, true, false]);
+}
+
+/// The quantizer reads the use of TCQ and the forward transform does not: a block
+/// that changes from plain levels to TCQ keeps its coefficients.
+#[test]
+fn a_change_to_tcq_keeps_the_coefficients() {
+    let mut config = Config::new(64, 64);
+    config.preset = Preset::new(10).unwrap();
+    let frame = IntraFrameCoder::new(&config).unwrap();
+    let mut tx =
+        tx_choice::key_frame_tx_params(&frame.preset, crate::preset::PresetContext::default());
+    tx.allow_tcq = true;
+    let header = FrameFilterParams::default();
+    let core = build_key_frame_header(&frame.sequence, 90, 0, &header, tx, &FrameTiles::default())
+        .unwrap();
+    let refs = refs_for(&frame.sequence);
+    let mut syntax = IntraTileSyntax::new(&frame.sequence, &core, &refs, 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let leaf = syntax.leaf(root).unwrap();
+    let mut tx = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap()[0];
+    tx.tx_size = 1;
+    let lambda = Lambda::from_qindex(90, config.bit_depth).unwrap();
+    let coder = SourceResidualCoder::new((1, 1), 90, config.bit_depth, &frame.preset, lambda);
+    let mut block = PrimaryBlock {
+        residual: (0..64).map(|i| i * 37 % 101 - 50).collect(),
+        ..PrimaryBlock::default()
+    };
+    syntax.set_scalar_trial(true);
+    let (params, _, coeffs) = coder.primary(&syntax, &tx, &mut block).unwrap();
+    let (denominator, plain) = (params.dq_denom, coeffs.to_vec());
+    assert!(plain.iter().any(|&c| c != 0));
+    block.residual.fill(0);
+    syntax.set_scalar_trial(false);
+    let (params, _, coeffs) = coder.primary(&syntax, &tx, &mut block).unwrap();
+    assert_eq!((params.dq_denom, coeffs), (2 * denominator, &*plain));
+    tx.tx_type = TxType::AdstAdst;
+    let (_, _, coeffs) = coder.primary(&syntax, &tx, &mut block).unwrap();
+    assert!(
+        coeffs.iter().all(|&c| c == 0),
+        "another type transforms again"
+    );
 }
 
 /// Some frame of `cores` codes each of deblocking, CDEF, LR, CCSO and GDF.
