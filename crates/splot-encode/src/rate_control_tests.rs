@@ -1527,7 +1527,8 @@ fn capped(crf: u8, max_bitrate_kbps: u32, (buffer_ms, initial_ms): (u32, u32)) -
 /// `kbps` that holds `initial_ms` first: each unit leaves, then one frame
 /// period at 30 fps arrives, up to the buffer size.
 fn underflows(units: &[Vec<u8>], kbps: u64, (buffer_ms, initial_ms): (u64, u64)) -> Vec<usize> {
-    let (size, period) = (kbps * buffer_ms, kbps * 1000 / 30);
+    use crate::rate_control::reservoir::clock_total;
+    let (size, bps) = (kbps * buffer_ms, kbps * 1000);
     let mut level = kbps * initial_ms;
     let mut late = Vec::new();
     for (index, unit) in units.iter().enumerate() {
@@ -1535,6 +1536,8 @@ fn underflows(units: &[Vec<u8>], kbps: u64, (buffer_ms, initial_ms): (u64, u64))
         if bits > level {
             late.push(index);
         }
+        let tick = index as u64;
+        let period = clock_total(tick + 1, bps, (30, 1)) - clock_total(tick, bps, (30, 1));
         level = (level.saturating_sub(bits) + period).min(size);
     }
     late
@@ -1668,11 +1671,7 @@ fn a_retry_that_wastes_the_room_is_followed_by_a_finer_one() {
 /// room or is at `MaxQ`, within `MAX_RECODES + 8` retries.
 #[test]
 fn the_buffer_re_code_ends_fitting_or_at_the_maximum_qindex() {
-    let buffer = DecoderBuffer {
-        size: 30_000,
-        drain: 1_000,
-        level: 25_320,
-    };
+    let buffer = Reservoir::new(30_000, 4_680, 30_000, (30, 1)).unwrap();
     let room = buffer.room((0, 0));
     let max = max_qindex(BitDepth::Eight);
     let flat = |q: u16| 60_000 / step(q, BitDepth::Eight).isqrt();
@@ -2405,3 +2404,5 @@ fn coding_and_output_clocks_reconcile_to_ivf_payload() {
 
 #[path = "rate_control_padding_tests.rs"]
 mod padding;
+#[path = "rate_control_reservoir_tests.rs"]
+mod reservoir_tests;
