@@ -799,6 +799,24 @@ fn slow_rows_decode_to_the_encoder_recon() {
     }
 }
 
+/// Replaying TCQ levels as plain levels can corrupt the tile or let it decode with the wrong luma.
+#[test]
+fn refined_leaves_keep_tcq_with_screen_tools() {
+    let mut config = Config::new(24, 24);
+    config.preset = Preset::new(8).unwrap();
+    config.content_class = ContentClass::Natural;
+    config.rate_control = RateControlMode::ConstantQp { qp: 110 };
+    for (tool, seeds) in [("palette", [1021, 44]), ("fsc", [34, 36])] {
+        config.preset_overrides = vec![
+            ("leaf_refine".into(), "1".into()),
+            (tool.into(), "1".into()),
+        ];
+        for seed in seeds {
+            checked_stream(&config, &mixed_frames(&config, 2, seed));
+        }
+    }
+}
+
 /// 64 cases of a fixed seed. `PROPTEST_CASES` and `PROPTEST_RNG_SEED` replace
 /// both for a longer search.
 fn override_search() -> ProptestConfig {
