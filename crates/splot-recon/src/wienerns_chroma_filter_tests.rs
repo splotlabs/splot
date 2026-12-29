@@ -328,8 +328,12 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
         for ds_idx in 0..=3u8 {
             for (width, height) in [
                 (1, 1),
+                (3, 5),
                 (4, 4),
+                (4, 65),
                 (7, 5),
+                (8, 1),
+                (8, 7),
                 (9, 65),
                 (12, 4),
                 (13, 3),
@@ -495,7 +499,9 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
 #[test]
 fn padded_chroma_range_respects_column_and_first_error() {
     let backend = crate::test_backend();
-    for width in [15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 65, 72, 97] {
+    for width in [
+        3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 65, 72, 97,
+    ] {
         let mut good = [u16::MAX; 104];
         good[3..3 + width].fill(1023);
         let mut bad = good;
