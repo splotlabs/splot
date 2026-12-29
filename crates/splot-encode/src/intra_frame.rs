@@ -2305,13 +2305,10 @@ impl SourceResidualCoder<'_> {
         let use_tcq = syntax.uses_tcq(tx);
         let kind = Some((tx.tx_type, use_tcq));
         if block.kind != kind {
-            let transformed = block.kind.take().is_some_and(|(t, _)| t == tx.tx_type);
-            if transformed {
-                block.transform = Some(self.block_transform(tx, syntax, use_tcq)?);
-            } else {
-                let (coeffs, made) = (&mut block.coeffs, &mut block.transform);
-                self.forward_residual(tx, syntax, use_tcq, &block.residual, coeffs, made)?;
-            }
+            let kept = block.kind.take().is_some_and(|(t, _)| t == tx.tx_type);
+            let residual = (!kept).then_some(&*block.residual);
+            let (coeffs, made) = (&mut block.coeffs, &mut block.transform);
+            self.forward_residual(tx, syntax, use_tcq, residual, coeffs, made)?;
             block.kind = kind;
         }
         let (params, forward) = (block.transform)
@@ -2321,13 +2318,31 @@ impl SourceResidualCoder<'_> {
         Ok((params, forward, &block.coeffs[..len]))
     }
 
-    /// The quantizer and the transform of `tx`. Only the quantizer reads `use_tcq`.
-    fn block_transform(
+    /// The coefficients of `tx` over its prediction in the samples of `syntax`.
+    pub(crate) fn forward<'t>(
+        &self,
+        tx: &TransformBlock,
+        syntax: &mut IntraTileSyntax,
+        use_tcq: bool,
+        [residual, coeffs]: [&mut Vec<i32>; 2],
+        made: &'t mut BlockTransform,
+    ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
+        syntax.samples.block_residual(tx, residual)?;
+        self.forward_residual(tx, syntax, use_tcq, Some(residual), coeffs, made)
+    }
+
+    /// The coefficients of `residual` in the type of `tx`, with their quantizer and
+    /// transform in `made`. Without `residual` the `coeffs` of that type stay: only the
+    /// quantizer reads `use_tcq`.
+    pub(crate) fn forward_residual<'t>(
         &self,
         tx: &TransformBlock,
         syntax: &IntraTileSyntax,
         use_tcq: bool,
-    ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
+        residual: Option<&[i32]>,
+        coeffs: &mut Vec<i32>,
+        made: &'t mut BlockTransform,
+    ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let (params, transform) = recon_params_for_segment(
             self.qindex,
@@ -2350,36 +2365,10 @@ impl SourceResidualCoder<'_> {
             self.bit_depth,
         )
         .map_err(kernel)?;
-        Ok((params, forward))
-    }
-
-    /// The coefficients of `tx` over its prediction in the samples of `syntax`.
-    pub(crate) fn forward<'t>(
-        &self,
-        tx: &TransformBlock,
-        syntax: &mut IntraTileSyntax,
-        use_tcq: bool,
-        [residual, coeffs]: [&mut Vec<i32>; 2],
-        made: &'t mut BlockTransform,
-    ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
-        syntax.samples.block_residual(tx, residual)?;
-        self.forward_residual(tx, syntax, use_tcq, residual, coeffs, made)
-    }
-
-    /// The coefficients of `residual` in the type of `tx`, with their quantizer and
-    /// transform in `made`.
-    pub(crate) fn forward_residual<'t>(
-        &self,
-        tx: &TransformBlock,
-        syntax: &IntraTileSyntax,
-        use_tcq: bool,
-        residual: &[i32],
-        coeffs: &mut Vec<i32>,
-        made: &'t mut BlockTransform,
-    ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let made = &*made.insert(self.block_transform(tx, syntax, use_tcq)?);
-        let forward = &made.1;
+        let made = &*made.insert((params, forward));
+        let Some(residual) = residual else {
+            return Ok(made);
+        };
         let len = forward.coeff_width() * forward.coeff_height();
         let res_in = &residual[..(1usize << log2_w) * (1usize << log2_h)];
         if coeffs.len() < len {
@@ -2401,7 +2390,7 @@ impl SourceResidualCoder<'_> {
             return Ok(made);
         }
         kernels()
-            .forward_transform_2d(syntax.samples.backend(), forward, res_in, coeffs_out)
+            .forward_transform_2d(syntax.samples.backend(), &made.1, res_in, coeffs_out)
             .map_err(kernel)?;
         Ok(made)
     }

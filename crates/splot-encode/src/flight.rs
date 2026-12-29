@@ -904,9 +904,9 @@ impl Encoder {
     }
 
     /// `coded`, the coding of `frame`, with the `bridges` in front of it. While it takes more
-    /// than `room` bits below `MaxQ`, the frame coded again at a coarser qindex. In CBR a
-    /// retry should also use half of `room`, as a full decoder buffer loses the rest. A new
-    /// coding reruns the frame coder only (mode decision, loop filters and entropy coding)
+    /// than `room` bits below `MaxQ`, the frame coded again at a coarser qindex. With a
+    /// decoder buffer a retry should also use half of `room`, as a full buffer loses the
+    /// rest. A new coding reruns the frame coder only (mode decision, loop filters and entropy coding)
     /// with the lookahead motion, TPL and filtered source of the first.
     fn fit_room(
         &mut self,
@@ -915,7 +915,6 @@ impl Encoder {
         room: Option<u64>,
         bridges: &[u8],
     ) -> Result<Coded> {
-        let is_cbr = matches!(self.config.rate_control, RateControlMode::Cbr { .. });
         let mut tries = Vec::new();
         loop {
             let planned = frame.get();
@@ -929,7 +928,8 @@ impl Encoder {
             }
             tries.push((stats.qp, stats.bits));
             let depth = self.config.bit_depth;
-            let sizes = |room| if is_cbr { room / 2 } else { 0 }..=room;
+            let has_buffer = self.buffer.is_some();
+            let sizes = |room| if has_buffer { room / 2 } else { 0 }..=room;
             let Some(qp) = room.and_then(|room| recode_qindex(&tries, sizes(room), depth)) else {
                 break;
             };

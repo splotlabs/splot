@@ -63,8 +63,14 @@ impl SourceResidualCoder<'_> {
             tx_choice::record_tx_evals(1);
             let tx = TransformBlock { tx_type, ..*tx };
             let mut made = None;
-            let (_, forward) =
-                self.forward_residual(&tx, syntax, false, &block.residual, coeffs, &mut made)?;
+            let (_, forward) = self.forward_residual(
+                &tx,
+                syntax,
+                false,
+                Some(&block.residual),
+                coeffs,
+                &mut made,
+            )?;
             let len = forward.coeff_width() * forward.coeff_height();
             let mut cost = coefficient_cost(backend, &coeffs[..len], self.lambda, size)[0];
             if tx_type != TxType::DctDct {
