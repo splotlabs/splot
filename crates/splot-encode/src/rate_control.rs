@@ -18,7 +18,7 @@ mod ledger;
 mod opening;
 pub(crate) mod probe;
 mod tail;
-use opening::{Opening, Page};
+use opening::{Carry, Opening, Page};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -445,6 +445,9 @@ pub struct Vbr {
     ledger: Option<Box<ledger::Ledger>>,
     opening: Opening,
     screen_clock: bool,
+    carry: Carry,
+    after_page: bool,
+    duration_left: u64,
     page: Page,
     key_room: bool,
     reserve_next_key: bool,
@@ -495,6 +498,9 @@ impl Vbr {
             ledger: None,
             opening: Opening::Legacy,
             screen_clock: false,
+            carry: Carry::Bounded,
+            after_page: false,
+            duration_left: 0,
             page: Page::None,
             key_room: false,
             reserve_next_key: false,
@@ -539,6 +545,7 @@ impl Vbr {
                 });
             }
         };
+        self.carry = Carry::trial(self.screen_clock)?;
         self.page = Page::trial()?;
         self.key_room = std::env::var_os("SPLOT_RND_KEY_ROOM").is_some();
         self.reserve_next_key = match std::env::var("SPLOT_RND_NEXT_KEY").as_deref() {
@@ -603,6 +610,21 @@ impl Vbr {
 
     fn clock_row(&self) -> bool {
         self.screen_clock && self.is_screen
+    }
+
+    fn repayment(&self, frames: i64, drift: i128, horizon: i64) -> i128 {
+        let carry = self.after_page
+            && self.clock_row()
+            && self.screen_motion
+            && (self.carry == Carry::Signed || (self.carry == Carry::Credit && self.excess < 0));
+        if carry {
+            i128::from(self.excess) * i128::from(frames)
+                / i128::from(self.duration_left)
+                    .max(i128::from(frames))
+                    .max(1)
+        } else {
+            drift * i128::from(frames) / i128::from(horizon.max(1))
+        }
     }
     fn single_pass_vbr(&self) -> bool {
         self.horizon != 1
@@ -1023,6 +1045,7 @@ impl Vbr {
 
 impl RateController for Vbr {
     fn admit(&mut self, start: u64, len: usize, end: u64) -> bool {
+        self.duration_left = (self.budgets.len() as u64).saturating_sub(start);
         let Some(book) = &mut self.ledger else {
             return true;
         };
@@ -1062,6 +1085,7 @@ impl RateController for Vbr {
         if self.is_screen != first.is_screen {
             self.is_screen = first.is_screen;
             self.planned_end = 0;
+            self.after_page = false;
         }
         let key = first.frame_type == FrameType::Key;
         if key || (first.is_screen && self.sample_screen_rows() && detailed_inter(first)) {
@@ -1091,6 +1115,7 @@ impl RateController for Vbr {
                     || self.opening.sampling())
                 && group.peek().is_some()
                 && group.all(detailed_inter);
+            self.after_page = self.screen_motion && !key && self.planned_end != 0;
             if self.screen_motion && key {
                 self.screen_key_limit = self.frame_bits * SCREEN_KEY_HORIZON_FRAMES;
             }
@@ -1138,7 +1163,13 @@ impl RateController for Vbr {
             frames.max(self.horizon)
         };
         let drift = self.window_drift(window, ending);
-        let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));
+        let repaid = self.repayment(frames, drift, horizon);
+        if self.log_window && self.clock_row() && self.after_page {
+            eprintln!(
+                "carry index={} frames={frames} left={} drift={drift} excess={} target={target} repaid={repaid}",
+                first.display_index, self.duration_left, self.excess
+            );
+        }
         let budget = target.saturating_sub(repaid as i64).clamp(
             least_budget(target as u64, ending) as i64,
             target.saturating_mul(2),

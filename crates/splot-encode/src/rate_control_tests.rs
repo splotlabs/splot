@@ -156,6 +156,60 @@ fn weighted_forward_screen_test_excludes_older_displays() {
 }
 
 #[test]
+fn weighted_page_carry_replaces_clipped_drift_only_after_a_late_switch() {
+    let mut vbr = Vbr::new(96, (30, 1)).unwrap().with_first_pass(&[1; 96]);
+    vbr.screen_clock = true;
+    vbr.opening = Opening::Forward;
+    vbr.carry = Carry::Signed;
+    let still = FramePlanInfo {
+        complexity: 1_000,
+        is_screen: true,
+        ..plan(0, FrameType::Key, 0)
+    };
+    let inter = |i| FramePlanInfo {
+        is_screen: true,
+        ..plan(i, FrameType::Inter, 0)
+    };
+    let key = FramePlanInfo {
+        frame_type: FrameType::Key,
+        ..inter(77)
+    };
+    vbr.plan_window(&[
+        still,
+        FramePlanInfo {
+            frame_type: FrameType::Inter,
+            display_index: 1,
+            ..still
+        },
+    ]);
+    assert!(!vbr.screen_motion);
+    assert!(!vbr.after_page);
+    vbr.spend(46_064, 131_200);
+    assert_eq!((vbr.excess, vbr.drift), (-85_136, -25_600));
+    assert_eq!(vbr.repayment(55, -25_600, 55), -25_600);
+    assert!(vbr.admit(41, 8, 96));
+    vbr.plan_window(&[inter(48), inter(49)]);
+    assert!(vbr.after_page);
+    assert_eq!(vbr.repayment(55, -25_600, 55), -85_136);
+    assert_eq!(vbr.repayment(11, -25_600, 55), -17_027);
+    assert!(vbr.admit(49, 8, 96));
+    assert_eq!(vbr.repayment(47, -25_600, 47), -85_136);
+    vbr.carry = Carry::Credit;
+    assert_eq!(vbr.repayment(47, -25_600, 47), -85_136);
+    vbr.spend(90_136, 0);
+    assert_eq!(vbr.repayment(47, 400, 47), 400);
+    vbr.carry = Carry::Signed;
+    assert_eq!(vbr.repayment(47, 400, 47), 5000);
+    vbr.excess = i64::MIN;
+    assert_eq!(vbr.repayment(i64::MAX, 0, 1), i128::from(i64::MIN));
+    vbr.excess = 0;
+    vbr.plan_window(&[key, inter(78)]);
+    assert!(vbr.screen_motion);
+    assert!(!vbr.after_page);
+    assert_eq!(vbr.repayment(8, 400, 16), 200);
+}
+
+#[test]
 fn weighted_duration_rows_recover_one_pass_and_restore_natural_weights() {
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let frame = |i, is_screen, frame_type| FramePlanInfo {
