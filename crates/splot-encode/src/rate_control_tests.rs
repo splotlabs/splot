@@ -87,22 +87,21 @@ fn weighted_page_caps_use_the_remaining_group_and_never_raise_a_limit() {
 }
 
 #[test]
-fn weighted_reserve_only_prices_a_later_key_at_its_grant() {
+fn weighted_charge_keeps_the_forecast_even_for_later_keys() {
     let rows = [
         plan(0, FrameType::Key, 0),
         plan(1, FrameType::Inter, 0),
         plan(2, FrameType::Key, 0),
         plan(3, FrameType::Inter, 0),
     ];
-    let mut vbr = Vbr::new(120, (30, 1))
+    let vbr = Vbr::new(120, (30, 1))
         .unwrap()
         .with_first_pass(&[1, 2, 4, 1]);
-    assert_eq!(vbr.charge(&rows, &rows[2], 2000), 2000);
-    vbr.reserve_next_key = true;
+    assert_eq!(vbr.budget(2), 8000);
     for bits in [0, 1, 2000, u64::MAX] {
         assert_eq!(vbr.charge(&rows, &rows[0], bits), bits);
         assert_eq!(vbr.charge(&rows, &rows[1], bits), bits);
-        assert_eq!(vbr.charge(&rows, &rows[2], bits), 8000);
+        assert_eq!(vbr.charge(&rows, &rows[2], bits), bits);
         assert_eq!(vbr.charge(&rows[2..], &rows[2], bits), bits);
     }
 }

@@ -451,7 +451,6 @@ pub struct Vbr {
     duration_left: u64,
     page: Page,
     key_room: bool,
-    reserve_next_key: bool,
     log_window: bool,
     screen_ref_qp: u16,
     screen_key_weight: u128,
@@ -505,7 +504,6 @@ impl Vbr {
             duration_left: 0,
             page: Page::None,
             key_room: false,
-            reserve_next_key: false,
             log_window: false,
             screen_ref_qp: u16::MAX,
             screen_key_weight: 0,
@@ -560,15 +558,6 @@ impl Vbr {
         };
         self.page = Page::trial()?;
         self.key_room = std::env::var_os("SPLOT_RND_KEY_ROOM").is_some();
-        self.reserve_next_key = match std::env::var("SPLOT_RND_NEXT_KEY").as_deref() {
-            Ok("stock") | Err(_) => false,
-            Ok("reserve") => true,
-            _ => {
-                return Err(Error::Unsupported {
-                    what: "unknown future-key price",
-                });
-            }
-        };
         self.log_window = std::env::var_os("SPLOT_OBSERVE").is_some();
         let mean = match std::env::var("SPLOT_RND_ALLOC").as_deref() {
             Ok("book") => 0,
@@ -816,15 +805,11 @@ impl Vbr {
     /// those before the key do not pay it all.
     fn charge(&self, window: &[FramePlanInfo], info: &FramePlanInfo, bits: u64) -> u64 {
         let is_first = window.first().map(|f| f.frame_index) == Some(info.frame_index);
-        if info.frame_type != FrameType::Key || is_first {
+        if info.frame_type != FrameType::Key
+            || is_first
+            || !(self.budgets.is_empty() || self.clock_row())
+        {
             return bits;
-        }
-        if !self.budgets.is_empty() && !self.clock_row() {
-            return if self.reserve_next_key {
-                self.budget(info.display_index)
-            } else {
-                bits
-            };
         }
         let group = info.display_index..info.group_end;
         let seen = window.iter().filter(|f| group.contains(&f.display_index));
