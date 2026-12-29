@@ -667,10 +667,12 @@ impl Vbr {
     }
 
     /// The position of the frame in the open plan, if all frames before it are coded
-    /// and there is one. The frames from there on can be fitted to actual sizes.
-    fn next_layer(&self, info: &FramePlanInfo) -> Option<usize> {
+    /// and there is one. The frames from there on can be fitted to actual sizes. `info`
+    /// replaces what the plan holds of the frame, an estimate in a low-delay cycle.
+    fn next_layer(&mut self, info: &FramePlanInfo) -> Option<usize> {
         let is_next = |frame: &FramePlanInfo| frame.frame_index == info.frame_index;
         let at = self.open.frames.iter().position(is_next)?;
+        self.open.frames[at] = *info;
         (at > 0 && self.planned.is_empty()).then_some(at)
     }
 

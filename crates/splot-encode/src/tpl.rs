@@ -475,7 +475,7 @@ impl Window<'_> {
 /// The qindex offset of a frame with an importance `decrease`; `raise` is
 /// [`PYRAMID_RAISE`] in mini-GOPs with layers. The importance already falls with the
 /// depth of the layer, so no layer scales it again.
-fn qindex_offset(
+pub(crate) fn qindex_offset(
     decrease: i32,
     frame: &GopFrame,
     raise: i32,

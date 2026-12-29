@@ -1621,6 +1621,40 @@ fn cbr_codes_a_frame_again_instead_of_underflowing_a_small_buffer() {
     assert_same_samples(&decode(&stream.units.concat()), &stream.expected, "cbr");
 }
 
+/// Low-delay streams with a bitrate give the first frame of each cycle of four the finest
+/// step, keep the buffer and decode to the encoder recon. Two-pass VBR has no cycles.
+#[test]
+fn low_delay_bitrate_modes_plan_whole_cycles() {
+    let low_delay = ["lookahead_frames", "mini_gop_size", "bitrate_mini_gop_size"];
+    let mut config = Config::new(SIZE.0, SIZE.1);
+    config.preset = Preset::new(9).unwrap();
+    config.preset_overrides = tool_overrides(9);
+    let overrides = low_delay.map(|name| (name.to_owned(), "1".to_owned()));
+    config.preset_overrides.extend(overrides);
+    let vbr = RateControlMode::Vbr { bitrate_kbps: 60 };
+    let cbr = RateControlMode::Cbr {
+        bitrate_kbps: 60,
+        buffer_ms: 500,
+        initial_ms: 250,
+    };
+    let source = |config: &Config, index| frame(config, index, 2 * index as usize, 0);
+    for (mode, first_pass) in [(vbr, vec![]), (cbr, vec![]), (vbr, vec![2000; 30])] {
+        config.rate_control = mode;
+        let has_cycles = first_pass.is_empty();
+        config.first_pass = first_pass;
+        let stream = encode_config(&config, source);
+        let qps: Vec<u16> = stream.stats.iter().map(|stats| stats.qp).collect();
+        let mut cycles = qps[8..28].chunks(4);
+        let has_base = cycles.all(|cycle| cycle[1..].iter().all(|&qp| qp > cycle[0]));
+        assert_eq!(has_base, has_cycles, "{mode:?} {qps:?}");
+        if mode == cbr {
+            assert_eq!(underflows(&stream.units, 60, (500, 250)), [] as [usize; 0]);
+        }
+        let decoded = decode(&stream.units.concat());
+        assert_same_samples(&decoded, &stream.expected, "low delay");
+    }
+}
+
 /// The tries of a frame first coded at `first` and coded again while
 /// [`recode_qindex`] asks for one of `sizes`, where qindex `q` costs `bits(q)`.
 fn fit(sizes: RangeInclusive<u64>, first: u16, bits: impl Fn(u16) -> u64) -> Vec<(u16, u64)> {
