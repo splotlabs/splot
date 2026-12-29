@@ -105,7 +105,7 @@ def log_rows(log, count):
     return [indexed["edge", 1, i] | indexed["cached", 1, i] for i in range(count)]
 
 
-def collect(root, split):
+def collect(root, split, expected_settings=EXPECT):
     result = []
     inputs = set()
     sources = (
@@ -132,7 +132,7 @@ def collect(root, split):
             m["id"] != folder.name
             or m["split"] != split
             or name not in (CAL if split == "cal" else DEV)
-            or m["experiment"] != EXPECT
+            or m["experiment"] != expected_settings
             or m["threads"] != 1
             or m["content"] != "auto"
             or m["extra"]
