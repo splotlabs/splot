@@ -14,6 +14,52 @@ pub(super) enum Carry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Exit {
+    #[default]
+    Off,
+    Local,
+    Ahead,
+    Cash,
+    Limit,
+}
+
+impl Exit {
+    pub(super) fn trial(clock: bool) -> Result<Self> {
+        Ok(match std::env::var("SPLOT_RND_EXIT").as_deref() {
+            Ok("off") | Err(_) => Self::Off,
+            Ok("local") if clock => Self::Local,
+            Ok("ahead") if clock => Self::Ahead,
+            Ok("cash") if clock => Self::Cash,
+            Ok("limit") if clock => Self::Limit,
+            _ => {
+                return Err(Error::Unsupported {
+                    what: "unknown exit trial or missing duration control",
+                });
+            }
+        })
+    }
+
+    pub(super) fn active(self, left: u64, window: &[super::FramePlanInfo]) -> bool {
+        if self == Self::Off || left != window.len() as u64 {
+            return false;
+        }
+        let terminal = |info: &super::FramePlanInfo| {
+            info.display_index != 0 && info.frame_type == super::FrameType::Key
+        };
+        if self == Self::Local {
+            window.first().is_some_and(terminal)
+        } else {
+            window.iter().any(terminal)
+        }
+    }
+
+    pub(super) fn balance(self, target: i64, excess: i64) -> Option<u64> {
+        matches!(self, Self::Cash | Self::Limit)
+            .then(|| target.saturating_sub(excess).max(target / 2) as u64)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Entry {
     #[default]
     Off,

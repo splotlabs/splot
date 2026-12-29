@@ -18,7 +18,7 @@ mod ledger;
 mod opening;
 pub(crate) mod probe;
 mod tail;
-use opening::{Carry, Entry, Opening, Page};
+use opening::{Carry, Entry, Exit, Opening, Page};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -446,6 +446,7 @@ pub struct Vbr {
     opening: Opening,
     screen_clock: bool,
     entry: Entry,
+    exit: Exit,
     carry: Carry,
     after_page: bool,
     duration_left: u64,
@@ -499,6 +500,7 @@ impl Vbr {
             opening: Opening::Legacy,
             screen_clock: false,
             entry: Entry::Off,
+            exit: Exit::Off,
             carry: Carry::Bounded,
             after_page: false,
             duration_left: 0,
@@ -546,6 +548,7 @@ impl Vbr {
             }
         };
         self.entry = Entry::trial(self.screen_clock)?;
+        self.exit = Exit::trial(self.screen_clock)?;
         self.carry = match std::env::var("SPLOT_RND_CARRY").as_deref() {
             Ok("bounded") | Err(_) => Carry::Bounded,
             Ok("credit") if self.screen_clock => Carry::Credit,
@@ -944,6 +947,13 @@ impl Vbr {
             (u64::MAX, u64::MAX)
         };
         let price = price.min(entry_price);
+        let terminal =
+            !is_first && self.clock_row() && self.exit.active(self.duration_left, window);
+        let balance = if terminal {
+            self.exit.balance(target, self.excess)
+        } else {
+            None
+        };
         let win_bits = |base: u16| -> Option<u64> {
             window.iter().try_fold(0u64, |sum, info| {
                 let q = with_offset(base, info.qindex_offset, info.bit_depth);
@@ -952,7 +962,7 @@ impl Vbr {
                     return None;
                 }
                 let charge = if info.frame_type == FrameType::Key {
-                    let span = if price_key {
+                    let span = if price_key || (terminal && info.display_index != 0) {
                         frames as u64
                     } else if single_pass {
                         info.group_end
@@ -1027,9 +1037,10 @@ impl Vbr {
             proj
         };
         let repaid = eff_excess * i128::from(frames) / i128::from(repay_h.max(1));
-        let win_budget = target
+        let local = target
             .saturating_sub(repaid as i64)
             .clamp(target / 2, target.saturating_mul(2)) as u64;
+        let win_budget = balance.unwrap_or(local);
         let future = (proj - frames).max(0) as u128;
         let avg_inter = self.screen_inter_weight / u128::from(self.screen_inter_count.max(1));
         let key_reserve_w = if !has_key && eff_excess <= 0 {
@@ -1041,12 +1052,20 @@ impl Vbr {
             let Some(wb_key) = win_bits(b).filter(|&bits| all_flat || bits <= win_budget) else {
                 return false;
             };
+            if balance.is_some() {
+                return true;
+            }
             let d = u128::from(divisor(b, first, true)).max(1);
             let future_bits = future.saturating_mul(avg_inter / d + key_reserve_w / d);
             u128::from(wb_key).saturating_add(future_bits) <= proj_budget
         });
         let projection = win_bits(base);
         self.screen_key_limit = key_limit(win_budget).min(room);
+        if self.exit == Exit::Limit
+            && let Some(funds) = balance
+        {
+            self.screen_key_limit = self.screen_key_limit.min(funds);
+        }
         let (mut fall, mut rise) = SCREEN_QINDEX_STEPS;
         if all_flat {
             fall = 24;

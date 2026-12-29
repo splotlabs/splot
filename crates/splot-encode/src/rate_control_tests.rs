@@ -328,6 +328,56 @@ fn weighted_page_entry_does_not_change_the_recode_ceiling() {
 }
 
 #[test]
+fn weighted_page_exit_charges_a_later_key_in_a_complete_title_window() {
+    let mut group: Vec<_> = (120..130)
+        .map(|i| FramePlanInfo {
+            is_screen: true,
+            complexity: 1_001,
+            group_end: 130,
+            ..plan(i, FrameType::Inter, 0)
+        })
+        .collect();
+    group[0] = FramePlanInfo {
+        is_screen: true,
+        complexity: 1_000_000,
+        group_end: 130,
+        ..plan(120, FrameType::Key, -30)
+    };
+    let measure = |exit, excess| {
+        let mut vbr = Vbr::new(120, (30, 1)).unwrap().with_first_pass(&[1; 130]);
+        vbr.screen_clock = true;
+        vbr.exit = exit;
+        vbr.is_screen = true;
+        vbr.planned_end = 130;
+        vbr.ending_limit = 255;
+        vbr.excess = excess;
+        assert!(vbr.admit(120, 1, 130));
+        vbr.plan_window(&group);
+        assert!(!vbr.screen_motion);
+        (vbr.base, vbr.frame_limit(&group[0]))
+    };
+    let off = measure(Exit::Off, 0);
+    let local = measure(Exit::Local, 0);
+    assert!(local.0 > off.0);
+    assert_eq!(local.1, off.1);
+    assert_eq!(local, measure(Exit::Ahead, 0));
+    assert_eq!(measure(Exit::Limit, -30_000).1, Some(70_000));
+    assert_eq!(measure(Exit::Limit, 80_000).1, Some(20_000));
+    assert_eq!(Exit::Cash.balance(40_000, i64::MIN), Some(i64::MAX as u64));
+    for mode in [Exit::Local, Exit::Ahead, Exit::Cash, Exit::Limit] {
+        assert!(mode.active(10, &group));
+        assert!(!mode.active(11, &group));
+        assert!(!mode.active(9, &group[1..]));
+        assert!(!mode.active(0, &[]));
+    }
+    group.swap(0, 3);
+    assert!(!Exit::Local.active(10, &group));
+    assert!(Exit::Ahead.active(10, &group));
+    group[3].display_index = 0;
+    assert!(!Exit::Ahead.active(10, &group));
+}
+
+#[test]
 fn weighted_duration_rows_recover_one_pass_and_restore_natural_weights() {
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let frame = |i, is_screen, frame_type| FramePlanInfo {
