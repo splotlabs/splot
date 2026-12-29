@@ -563,7 +563,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("chroma_lambda_pct", "201")], "chroma_lambda_pct"),
         (&[("lambda_pct", "24")], "lambda_pct"),
         (&[("lambda_pct", "201")], "lambda_pct"),
-        (&[("tx_eob_skip", "3")], "tx_eob_skip"),
+        (&[("tx_eob_skip", "4")], "tx_eob_skip"),
         (&[("fast_filter_search", "5")], "fast_filter_search"),
         (&[("fast_filter_search", "0,1,2,5")], "fast_filter_search"),
         (&[("fast_me", "4")], "fast_me"),
