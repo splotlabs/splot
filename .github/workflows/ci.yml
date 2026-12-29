@@ -653,17 +653,41 @@ jobs:
   # The first parent, from the cache of its own run or built beside the head.
   release-cli-base:
     runs-on: ubuntu-latest
+    outputs:
+      bd-rate-base-cached: ${{ steps.bd-rate-base.outputs.cache-hit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
 
+      - name: Hash the BD-rate inputs
+        id: bd-rate-spec
+        env:
+          HASH: ${{ hashFiles('tests/conformance/aom-ctc.toml', 'xtask/src/bd_rate.rs', 'crates/splot-encode/src/xpsnr.rs', 'crates/splot-cli/src/commands/xpsnr.rs') }}
+        run: echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+
       - name: Check out the perf base commit
         id: perf-base
         run: |
           git checkout --quiet --detach HEAD^1
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the base BD-rate points
+        id: bd-rate-base
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/bd-rate/base-points.csv
+          key: bd-rate-base-${{ runner.os }}-${{ runner.arch }}-${{ steps.perf-base.outputs.sha }}-${{ steps.bd-rate-spec.outputs.hash }}
+
+      - name: Upload the cached base BD-rate points
+        if: steps.bd-rate-base.outputs.cache-hit == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bd-rate-base
+          path: target/bd-rate/base-points.csv
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Restore the base splot binary
         id: base-binary
@@ -770,29 +794,21 @@ jobs:
           python3 scripts/check-external-vectors.py aom-ctc target/ctc-clips
 
   # Encodes and scores the points of the BD-rate gate at every preset in CRF, VBR and
-  # CBR. GitHub runs about 48 jobs at once, so the rows are in parts of about six minutes
-  # and the longest are first. The whole CI stays below twenty minutes.
+  # CBR across balanced HD and 4K pools. Each shard encodes only head when main cached
+  # the base points, and runs independent points concurrently across the runner's cores.
   bd-rate:
     needs: [release-cli, release-cli-base, bd-rate-clips]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         part: [
-          crf-p6 1/2, crf-p6 2/2, two-pass-p8 1/2, two-pass-p8 2/2, cbr-p2 1/2, cbr-p2 2/2, crf-p2 1/1,
-          cbr-p9 1/2, cbr-p9 2/2, crf-p4 1/2, crf-p4 2/2, cbr-p3 1/6, cbr-p3 2/6, cbr-p3 3/6, cbr-p3 4/6,
-          cbr-p3 5/6, cbr-p3 6/6, crf-p5 1/2, crf-p5 2/2, vbr-p4 1/3, vbr-p4 2/3, vbr-p4 3/3, vbr-p1 1/3,
-          vbr-p1 2/3, vbr-p1 3/3, vbr-p7 1/2, vbr-p7 2/2, vbr-p9 1/2, vbr-p9 2/2, crf-p1 1/3, crf-p1 2/3,
-          crf-p1 3/3, vbr-p8 1/1, crf-p3 1/4, crf-p3 2/4, crf-p3 3/4, crf-p3 4/4, vbr-p3 1/4, vbr-p3 2/4,
-          vbr-p3 3/4, vbr-p3 4/4, cbr-p4 1/4, cbr-p4 2/4, cbr-p4 3/4, cbr-p4 4/4, cbr-p6 1/4, cbr-p6 2/4,
-          cbr-p6 3/4, cbr-p6 4/4, vbr-p0 1/5, vbr-p0 2/5, vbr-p0 3/5, vbr-p0 4/5, vbr-p0 5/5, vbr-p6 1/3,
-          vbr-p6 2/3, vbr-p6 3/3, cbr-p5 1/4, cbr-p5 2/4, cbr-p5 3/4, cbr-p5 4/4, cbr-p1 1/3, cbr-p1 2/3,
-          cbr-p1 3/3, cbr-p0 1/6, cbr-p0 2/6, cbr-p0 3/6, cbr-p0 4/6, cbr-p0 5/6, cbr-p0 6/6, crf-p7 1/2,
-          crf-p7 2/2, crf-p10 1/2, crf-p10 2/2, vbr-p5 1/3, vbr-p5 2/3, vbr-p5 3/3, crf-p8 1/1, crf-p0 1/3,
-          crf-p0 2/3, crf-p0 3/3, vbr-p2 1/2, vbr-p2 2/2, cbr-p7 1/3, cbr-p7 2/3, cbr-p7 3/3, vbr-p10 1/2,
-          vbr-p10 2/2, cbr-p10 1/2, cbr-p10 2/2, cbr-p8 1/2, cbr-p8 2/2, crf-p9 1/2, crf-p9 2/2,
-          screen-p9 1/1, screen-two-pass-p10 1/1,
+          hd 1/29, hd 2/29, hd 3/29, hd 4/29, hd 5/29, hd 6/29, hd 7/29, hd 8/29,
+          hd 9/29, hd 10/29, hd 11/29, hd 12/29, hd 13/29, hd 14/29, hd 15/29, hd 16/29,
+          hd 17/29, hd 18/29, hd 19/29, hd 20/29, hd 21/29, hd 22/29, hd 23/29, hd 24/29,
+          hd 25/29, hd 26/29, hd 27/29, hd 28/29, hd 29/29,
+          4k 1/3, 4k 2/3, 4k 3/3,
         ]
     steps:
       # The merge commit and its parents. A full fetch in each of so many jobs is slow.
@@ -802,12 +818,13 @@ jobs:
           fetch-depth: 2
       - *download-perf-binaries
       - name: Restore the clips
+        if: startsWith(matrix.part, 'hd ')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *clips
           key: aom-ctc-hd-${{ hashFiles('tests/conformance/aom-ctc.toml') }}
       - name: Restore the 4K clip
-        if: contains(matrix.part, 'p9 ') || contains(matrix.part, 'p10 ')
+        if: startsWith(matrix.part, '4k ')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/ctc-clips/*_3840x2160_*
@@ -815,13 +832,20 @@ jobs:
       - name: Encode and score the points
         env:
           PART: ${{ matrix.part }}
+          BASE_CACHED: ${{ needs.release-cli-base.outputs.bd-rate-base-cached }}
           CARGO_MANIFEST_DIR: ${{ github.workspace }}/xtask
         run: |
           head="$RUNNER_TEMP/perf-head/splot"
           base="$RUNNER_TEMP/perf-base/splot"
           xtask="$RUNNER_TEMP/perf-xtask/xtask"
           chmod +x "$head" "$base" "$xtask"
-          "$xtask" bd-rate --base HEAD^1 --base-bin "$base" --head-bin "$head" --rows "${PART% *}" --shard "${PART#* }"
+          set -- bd-rate --base HEAD^1 --head-bin "$head" --pool "${PART% *}" --shard "${PART#* }"
+          if [ "$BASE_CACHED" = true ]; then
+            set -- "$@" --head-only
+          else
+            set -- "$@" --base-bin "$base"
+          fi
+          "$xtask" "$@"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bd-rate-${{ strategy.job-index }}
@@ -850,5 +874,13 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/xtask"
           set -- --base HEAD^1 --points "$RUNNER_TEMP/bd-rate"
-          if [ "$GITHUB_EVENT_NAME" = push ]; then set -- "$@" --report-only; fi
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            set -- "$@" --report-only --write-base-points target/bd-rate/base-points.csv
+          fi
           "$RUNNER_TEMP/xtask" bd-rate "$@"
+      - name: Save the head points as the next base
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/bd-rate/base-points.csv
+          key: bd-rate-base-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}-${{ hashFiles('tests/conformance/aom-ctc.toml', 'xtask/src/bd_rate.rs', 'crates/splot-encode/src/xpsnr.rs', 'crates/splot-cli/src/commands/xpsnr.rs') }}

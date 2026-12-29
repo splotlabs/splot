@@ -53,6 +53,8 @@ pub use crate::encoder_syntax::{
 use crate::encoder_syntax::{IntraTileSyntax, LeafBlock, PartitionNode};
 use splot_recon::PlaneRect;
 
+#[cfg(test)]
+use crate::rate_control::{ClockReconciliation, Ledger};
 use crate::rate_control::{FramePlanInfo, FrameType};
 use crate::rd::{Lambda, RdCost};
 use crate::tile_writer::{LeafChoice, PartitionTree, TileWriterError};
@@ -172,6 +174,28 @@ pub enum DecisionTraceStatus {
     Dropped(DecisionTraceStop),
 }
 
+/// Snapshot of rate-control ledger and output-clock reconciliation.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TraceReconciliation {
+    pub(crate) ledger_committed: i128,
+    pub(crate) ledger_attempts: u64,
+    pub(crate) emitted_payload_bits: u64,
+    pub(crate) retries: u64,
+}
+
+#[cfg(test)]
+impl TraceReconciliation {
+    pub(crate) const fn from_state(ledger: &Ledger, clock: &ClockReconciliation) -> Self {
+        Self {
+            ledger_committed: ledger.committed(),
+            ledger_attempts: ledger.attempts(),
+            emitted_payload_bits: clock.emitted_payload,
+            retries: clock.retries,
+        }
+    }
+}
+
 /// The events of one capture.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -183,6 +207,8 @@ pub struct DecisionTrace {
     /// The events of traced frame codings that were not recorded. Frames
     /// after the stop are not traced and not counted.
     pub dropped_events: u64,
+    #[cfg(test)]
+    pub(crate) reconciliation: Option<TraceReconciliation>,
 }
 
 /// One recorded decision.
@@ -822,6 +848,8 @@ pub(crate) struct Capture {
     stop: Option<DecisionTraceStop>,
     /// The codings recorded of the frame in coding.
     attempts: u32,
+    #[cfg(test)]
+    reconciliation: Option<TraceReconciliation>,
 }
 
 impl Capture {
@@ -832,7 +860,14 @@ impl Capture {
             dropped: 0,
             stop: None,
             attempts: 0,
+            #[cfg(test)]
+            reconciliation: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn set_reconciliation(&mut self, snapshot: TraceReconciliation) {
+        self.reconciliation = Some(snapshot);
     }
 
     /// The first input index after the selected frames.
@@ -905,6 +940,8 @@ impl Capture {
             },
             events: self.events,
             dropped_events: self.dropped,
+            #[cfg(test)]
+            reconciliation: self.reconciliation,
         }
     }
 }
