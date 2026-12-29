@@ -1025,7 +1025,7 @@ impl Encoder {
             xpsnr_aq: self.row.xpsnr_aq,
         };
         let mut model = tpl::analyze(&mut self.lookahead, &plan, coded_before, tpl_opts);
-        if !self.config.rate_control.has_target_bitrate() && !self.lookahead.is_screen {
+        if !self.rc_request.has_target_bitrate() && !self.lookahead.is_screen {
             self.visibility_level
                 .move_frames(&mut model, self.row.xpsnr_aq);
         }
