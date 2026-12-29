@@ -1139,13 +1139,8 @@ impl RateController for Vbr {
                 && group.peek().is_some()
                 && group.all(detailed_inter)
                 && (key
-                    || match self.opening {
-                        Opening::Through => {
-                            rest.iter().filter(in_group).count() == VBR_HORIZON_FRAMES as usize
-                        }
-                        Opening::Saved => self.excess < -self.drift_limits.0,
-                        _ => true,
-                    });
+                    || self.opening != Opening::Through
+                    || rest.iter().filter(in_group).count() == VBR_HORIZON_FRAMES as usize);
             self.after_page = self.screen_motion && !key && self.planned_end != 0;
             if self.screen_motion && key {
                 self.screen_key_limit = self.frame_bits * SCREEN_KEY_HORIZON_FRAMES;
