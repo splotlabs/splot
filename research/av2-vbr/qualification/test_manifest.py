@@ -160,7 +160,7 @@ class Metadata(unittest.TestCase):
         names, hashes = self.deny
         history = json.loads(m.HISTORY.read_text())
         self.assertEqual(len(history["issue3136"]), 46)
-        for group in ("issue3136", "development", "patterns"):
+        for group in ("issue3136", "development", "patterns", "raw_planes"):
             for name, digest in history[group].items():
                 self.assertIn(digest, hashes)
                 self.rejected(aliases=[name])
@@ -176,6 +176,25 @@ class Metadata(unittest.TestCase):
             changed.write_text("{}")
             with self.assertRaisesRegex(ValueError, "history"):
                 m.exclusions(self.repo, changed)
+
+    def test_long_and_boundary_inputs_stay_in_development(self):
+        data = json.loads(m.HISTORY.read_text())
+        for name in (
+            "bridge_close_qcif",
+            "bridge_far_qcif",
+            "highway_qcif",
+            "onset-57",
+            "hold-tail-095",
+        ):
+            self.rejected(input_sha256=data["development"][name])
+            self.rejected(input_sha256=data["raw_planes"][name])
+        for alias in (
+            "Bridge",
+            "Xiph_bridge_far_4cif.y4m",
+            "HIGHWAY_720p_crop",
+            "Scroll3094",
+        ):
+            self.rejected(aliases=[alias])
 
     def test_cli_and_frozen_manifest(self):
         with tempfile.TemporaryDirectory(dir=HERE) as temp:

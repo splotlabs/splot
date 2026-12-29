@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 HISTORY = Path(__file__).with_name("history.json")
-HISTORY_SHA256 = "983ec9e2206ea2dfd86550280df124f3a9e7194b17df640c0f028160410f6e2d"
+HISTORY_SHA256 = "bb0419761668d8b4a8d13646ca60c5c2127e915eb67600e20cf5e96574e5e938"
 CLASSES = ("camera", "grain", "animation", "screen", "mixed")
 SIZES = {720: (1280, 500), 1080: (1920, 1000), 2160: (3840, 4000)}
 CHROMA = {8: ("420", "420jpeg", "420mpeg2"), 10: ("420p10",)}
@@ -90,12 +90,14 @@ def identity(value):
     )
     label = re.split(
         r"[ _.-]+(?:\d{2,5}x\d+(?:p\d*)?|\d{3,5}p\d*|1920|360|2398|2997|5994|\d+(?:fps|bit|f|b|k)|qp\d+|sdr|hdr10|"
-        r"screen|\d?cif|sif|mono|4[24][024]|crop(?:ped)?|resiz(?:e|ed)|scale[d]?|"
+        r"screen|(?:\d+|q)?cif|sif|mono|4[24][024]|crop(?:ped)?|resiz(?:e|ed)|scale[d]?|"
         r"version\d+|v\d+|remaster(?:ed)?|excerpt|uhd|hd|proxy|trim(?:med)?|variant)(?:[ _.-]|$)",
         label,
         maxsplit=1,
     )[0]
     name = compact(label)
+    if name in {"bridgeclose", "bridgefar"}:
+        return "bridge"
     for prefix in ("netflix", "vertical", "noise", "mixedcoding", "shaky"):
         if name.startswith(prefix) and len(name) > len(prefix):
             name = name[len(prefix) :]
@@ -121,7 +123,7 @@ def exclusions(repo, history_path=HISTORY):
     history = json.loads(data, object_pairs_hook=unique)
     names = set()
     hashes = set()
-    for key in ("issue3136", "development", "patterns"):
+    for key in ("issue3136", "development", "patterns", "raw_planes"):
         names.update(identity(name) for name in history[key])
         hashes.update(history[key].values())
     for name, digest in history["catalogues"].items():
