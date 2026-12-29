@@ -1,0 +1,11 @@
+arm,id,frames,probe_key,key,order_diff,group_diff,role_diff,ref_diff,anchor_diff,layer_diff,tlayer_diff,refresh_diff,row_diff,probe_screen,screen,probe_bits,probe_display,committed_bits,display_bits,retries,max_retries,first_q,last_q,p95_dq,predicted_bits,median_abs_residual,archived_order,archived_q,archived_bits,archived_l1,fresh_order,fresh_q,fresh_bits,fresh_l1
+labels,ParkJoy-auto-p8-r500-2p-k120-t1,130,0 120,0 120,0,0,0,0,0,0,0,0,0,0,0,869208,2520,5222104,2520,0,0,128,128,0,0,26272.0,,,,,,,,
+labels,SparksElevator-auto-p8-r500-2p-k120-t1,130,0 120,0 120,9,8,15,18,23,15,0,1,0,0,0,2062720,2520,11512576,2520,0,0,128,128,0,0,82984.0,,,,,,,,
+labels,dark-grain-10b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,0,0,0,0,0,0,0,0,0,0,0,272944,1880,4916336,1880,0,0,128,128,0,0,50596.0,,,,,,,,
+labels,dark-grain-8b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,9,8,15,18,18,15,0,1,0,0,0,12904,1880,31040,1880,0,0,128,128,0,0,320.0,,,,,,,,
+labels,fade-10b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,5,4,5,7,5,4,0,2,0,0,0,82304,1880,175064,1880,0,0,128,128,0,0,444.0,,,,,,,,
+labels,fade-8b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,5,4,5,7,5,4,0,2,0,0,0,27440,1880,66800,1880,0,0,128,128,0,0,280.0,,,,,,,,
+labels,pan-10b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,0,0,0,0,0,0,0,0,0,0,0,141112,1880,262472,1880,0,0,128,128,0,0,1060.0,,,,,,,,
+labels,pan-8b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,0,0,0,0,0,0,0,0,0,0,0,40696,1880,94024,1880,0,0,128,128,0,0,444.0,,,,,,,,
+labels,still-scroll-10b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,0,0,0,0,0,0,0,0,0,96,96,271432,1880,48256,1880,0,0,128,128,0,0,420.0,,,,,,,,
+labels,still-scroll-8b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,0,0,0,0,0,0,0,0,0,96,96,117040,1880,42696,1880,0,0,128,128,0,0,340.0,,,,,,,,
