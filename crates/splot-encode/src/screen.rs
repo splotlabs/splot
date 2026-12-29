@@ -325,12 +325,15 @@ impl BlockHashTable {
     }
 }
 
-/// The main vectors of the blocks of `src8` in `reference`, the best first. A
-/// block that is not the same in its own place has moved: its vote, which its
-/// equal blocks share, outweighs those of still blocks. The extension of the
-/// source past the edges of the reference has no vote.
+/// The main vectors of the blocks of `src8` in `reference`, the best first:
+/// each has the most votes of the blocks that no vector before it explains,
+/// then the most votes of all. A block that is not the same in its own place
+/// has moved: its vote, which its equal blocks share, outweighs those of still
+/// blocks. The extension of the source past the edges of the reference has no
+/// vote.
 fn dominant_frame_mvs(src8: &DenseHashes, reference: &SourceHashTables) -> Vec<(i32, i32)> {
     let mut votes = Vec::new();
+    let mut explained = Vec::new();
     for (row, (hashes, before)) in src8.samples().zip(&reference.samples8).enumerate() {
         for (col, (hash, &before)) in hashes.zip(before).enumerate() {
             let Some(hash) = hash else {
@@ -344,25 +347,43 @@ fn dominant_frame_mvs(src8: &DenseHashes, reference: &SourceHashTables) -> Vec<(
             if (1..=4).contains(&count) {
                 let still = before == Some(hash);
                 let weight = if still { 1 } else { MOVED_VOTE / count };
+                let block = explained.len();
+                explained.push(false);
                 votes.extend(equal().map(|entry| {
                     let (x, y) = (entry.packed_xy & 0xFFFF, entry.packed_xy >> 16);
                     let mv = (x as i32 - 16 * col as i32, y as i32 - 16 * row as i32);
-                    (mv, weight)
+                    (mv, block, weight)
                 }));
             }
         }
     }
-    votes.sort_unstable();
-    let mut tally: Vec<_> = votes
+    votes.sort_unstable_by_key(|&(mv, ..)| mv);
+    let mut runs: Vec<_> = votes
         .chunk_by(|a, b| a.0 == b.0)
         .filter(|run| run.len() >= 2 && run[0].0 != (0, 0))
-        .map(|run| (run.iter().map(|vote| vote.1).sum::<usize>(), run[0].0))
         .collect();
-    tally.sort_unstable_by_key(|&(weight, (dx, dy))| {
-        (core::cmp::Reverse(weight), dx.abs() + dy.abs(), dx, dy)
-    });
-    tally.truncate(MAX_DOMINANT_MVS);
-    tally.into_iter().map(|(_, mv)| mv).collect()
+    let mut mvs = Vec::with_capacity(MAX_DOMINANT_MVS);
+    while mvs.len() < MAX_DOMINANT_MVS {
+        let main = (0..runs.len()).min_by_key(|&i| {
+            let (mut new, mut all) = (0, 0);
+            for &(_, block, weight) in runs[i] {
+                new += if explained[block] { 0 } else { weight };
+                all += weight;
+            }
+            let (dx, dy) = runs[i][0].0;
+            let order = (dx.abs() + dy.abs(), dx, dy);
+            (core::cmp::Reverse((new, all)), order)
+        });
+        let Some(main) = main else {
+            break;
+        };
+        let main = runs.swap_remove(main);
+        mvs.push(main[0].0);
+        for &(_, block, _) in main {
+            explained[block] = true;
+        }
+    }
+    mvs
 }
 
 impl InterHashIndex {
@@ -680,36 +701,62 @@ mod tests {
         check::<u16>();
     }
 
-    /// Each glyph of the header is there twice, at its own distance. The source
-    /// of a search is larger than the frame.
-    #[test]
-    fn a_page_moves_by_its_scroll_under_a_still_header() {
-        let backend = crate::simd_backend();
-        let page = |scroll: usize, extension: usize| {
-            Plane::<u8>::build(640 + extension, 360 + extension, 0, |y, row| {
+    /// A drawn sample that depends on all bits of its place.
+    fn ink(x: usize, y: usize) -> u8 {
+        let mut ink = (((y << 16) | x) as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ink = (ink ^ (ink >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        if ink >> 63 == 0 { 20 } else { 230 }
+    }
+
+    /// The main vectors from one frame to the next. Past its edges, the source
+    /// of a search has copies of them.
+    fn mains(
+        before: impl Fn(usize, usize) -> u8,
+        now: impl Fn(usize, usize) -> u8,
+    ) -> Vec<(i32, i32)> {
+        let plane = |sample: &dyn Fn(usize, usize) -> u8, (width, height)| {
+            Plane::build(width, height, 0, |y, row| {
                 for (x, out) in row.iter_mut().enumerate() {
-                    let (x, y) = (x.min(639), y.min(359));
-                    let cell = x / 16;
-                    let at = match y {
-                        0..48 => (cell * cell % 41 * 16 + x % 16, 1000 + y),
-                        _ => (x, y + scroll),
-                    };
-                    let mut ink =
-                        (((at.1 << 16) | at.0) as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                    ink = (ink ^ (ink >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                    *out = if ink >> 63 == 0 { 20 } else { 230 };
+                    *out = sample(x.min(639), y.min(359));
                 }
             })
         };
+        let backend = crate::simd_backend();
+        let reference = plane(&before, (640, 360));
+        let tables = SourceHashTables::of_luma(backend, reference.visible().unwrap(), false);
+        let source = plane(&now, (704, 424));
+        let index = InterHashIndex::build(backend, &source, [tables.map(Arc::new)], false, false);
+        index.unwrap().dominant(0).to_vec()
+    }
+
+    /// Each glyph of the header is there twice, at its own distance.
+    #[test]
+    fn a_page_moves_by_its_scroll_under_a_still_header() {
+        let page = |scroll| {
+            move |x: usize, y: usize| match y {
+                0..48 => ink(x / 16 * (x / 16) % 41 * 16 + x % 16, 1000 + y),
+                _ => ink(x, y + scroll),
+            }
+        };
         for (before, now) in [(40, 3), (40, 41), (40, 77), (40, 340), (340, 40)] {
-            let tables =
-                SourceHashTables::of_luma(backend, page(before, 0).visible().unwrap(), false);
-            let source = page(now, 64);
-            let index =
-                InterHashIndex::build(backend, &source, [tables.map(Arc::new)], false, false);
-            let first = index.unwrap().dominant(0).first().copied();
+            let first = mains(page(before), page(now)).first().copied();
             assert_eq!(first, Some((0, now as i32 - before as i32)));
         }
+    }
+
+    /// The page repeats every 100 rows, so many blocks agree on the distances to
+    /// the copies, which show nothing that the scroll does not.
+    #[test]
+    fn a_picture_has_a_main_vector_beside_a_page_that_repeats() {
+        let page = |scroll: usize, left: usize| {
+            move |x: usize, y: usize| match (x.wrapping_sub(left), y) {
+                (0..160, 200..264) => ink(x - left, 2000 + y),
+                _ => ink(x, (y + scroll) % 100),
+            }
+        };
+        let mvs = mains(page(0, 400), page(7, 410));
+        assert_eq!(mvs[0], (0, 7));
+        assert!(mvs.contains(&(-10, 0)), "{mvs:?}");
     }
 
     fn frame(bit_depth: BitDepth, luma: impl Fn(usize, usize) -> u16) -> SourceFrame {
