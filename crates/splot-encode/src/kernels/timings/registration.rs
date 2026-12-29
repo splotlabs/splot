@@ -591,6 +591,24 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
             |()| distortion::sse_rows(backend, core::iter::once((black_box(src), black_box(pred)))),
         );
     }
+    for (width, height) in [
+        (4, 8),
+        (4, 16),
+        (4, 32),
+        (8, 4),
+        (8, 16),
+        (16, 4),
+        (16, 8),
+        (32, 4),
+    ] {
+        sad_row(
+            depth,
+            (source, width + 5),
+            (prediction, width + 21),
+            BlockDims::new(width, height).unwrap(),
+            16,
+        );
+    }
     let dims = BlockDims::new(8, 8).unwrap();
     let full_resolution = (5, 1280, 1440);
     let quarter_resolution = (17, 368, 368);
@@ -622,7 +640,11 @@ fn sad_row<T: ReconSample>(
     let (width, height) = (dims.width(), dims.height());
     let src = &src[..(height - 1) * stride + width];
     let pred = &pred[..(height - 1) * pred_stride + width + count.next_multiple_of(8) - 1];
-    let mut name = format!("sad_row/{width}");
+    let mut name = if width == height {
+        format!("sad_row/{width}")
+    } else {
+        format!("sad_row/{width}x{height}")
+    };
     if count != 16 {
         use std::fmt::Write as _;
         write!(&mut name, "/{count}-candidates").unwrap();
