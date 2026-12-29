@@ -100,11 +100,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             } else {
                 natural.tx_eob_skip
             },
-            tcq: if fast {
-                Levels::all(false)
-            } else {
-                natural.tcq
-            },
+            tcq: Levels::by_frame([!fast, !fast, false, false]),
             cctx: true,
             cfl_zero_alpha: i == 0,
             df_sub_pu: i == 0,
