@@ -225,7 +225,7 @@ pub(crate) fn rdoq<K: EncoderKernels, R: CoeffRates + ?Sized>(
     lambda_q8: u64,
     levels: &mut [i32],
     dequant: &mut [i32],
-) -> Result<(usize, Option<Bits>), KernelError> {
+) -> Result<(usize, Option<Coded>), KernelError> {
     let mut scratch = RDOQ_SCRATCH.take();
     let end = rdoq_in(
         &mut scratch,
@@ -239,6 +239,10 @@ pub(crate) fn rdoq<K: EncoderKernels, R: CoeffRates + ?Sized>(
     RDOQ_SCRATCH.set(scratch);
     end
 }
+
+/// The rate of the end position and the levels of a block, and its squared
+/// coefficient error less the energy of its coefficients.
+pub(crate) type Coded = (Bits, i64);
 
 /// The grids of [`rdoq`], kept between blocks: the levels chosen so far, and a
 /// grid without levels.
@@ -288,7 +292,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     (rates, lambda_q8): (&mut R, u64),
     levels: &mut [i32],
     dequant: &mut [i32],
-) -> Result<(usize, Option<Bits>), KernelError> {
+) -> Result<(usize, Option<Coded>), KernelError> {
     if !(2..=5).contains(&block.log2_width) || !(2..=5).contains(&block.log2_height) {
         return Err(shape_error(block));
     }
@@ -384,6 +388,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     let skip = rates.eob(block, 0);
     let cutoff = if rate_cost(skip) < best_cost {
         (coded, writes) = (u64::from(skip), true);
+        best_cost = rate_cost(skip);
         0
     } else {
         best_eob
@@ -391,7 +396,8 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     if cutoff < eob {
         eob::clear(backend, block, scan, cutoff..eob, levels, dequant)?;
     }
-    Ok((cutoff, writes.then_some(Bits(coded))))
+    let distortion = (best_cost - i128::from(lambda_q8) * i128::from(coded)) >> 16;
+    Ok((cutoff, writes.then_some((Bits(coded), distortion as i64))))
 }
 
 /// Moving one level of a block by one: the `J` delta, the row-major
