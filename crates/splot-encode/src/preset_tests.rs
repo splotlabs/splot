@@ -18,7 +18,8 @@ fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
 
 /// Fields without an assertion here have measured rows that are not monotone:
 /// `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`, `inter_ddt`,
-/// `mvd_tools`, `mv_traj`, `drl_reorder_always` and `interp_filter_search`. A
+/// `mvd_tools`, `mv_traj`, `drl_reorder_always`, `interp_filter_search` and
+/// `tcq` in mid and leaf frames. A
 /// slower row may omit `leaf_refine` where `fast_md` is `0`: after a full leaf
 /// search the refinement gains nothing. Where only the slower row has `fast_md`
 /// `0`, its `intra_modes` and `fast_partition` may search less: the full
@@ -69,7 +70,10 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.chroma_lambda_pct >= slow.chroma_lambda_pct);
         assert!(fast.lambda_pct >= slow.lambda_pct);
         assert!(fast.parity_hiding <= slow.parity_hiding);
-        assert!(at_most(&fast.tcq, &slow.tcq));
+        assert!(PresetContext::ALL.iter().all(|&at| {
+            matches!(at.frame, FrameKind::Mid | FrameKind::Leaf)
+                || fast.tcq.at(at) <= slow.tcq.at(at)
+        }));
         assert!(fast.tcq_search_trellis <= slow.tcq_search_trellis);
         assert!(fast.tcq_type_trellis <= slow.tcq_type_trellis);
         assert!(fast.tcq_search_trellis || !fast.tcq_type_trellis);

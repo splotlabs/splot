@@ -643,6 +643,7 @@ impl MergedTiles {
 /// The first pass of a frame: its header and its tiles in tile order.
 pub(crate) struct FirstPass {
     pub(crate) core: FrameHeaderCore,
+    pub(crate) lambda: Lambda,
     /// The state the frame starts from, which the filter pass starts from too.
     pub(crate) start: FrameStart,
     pub(crate) tiles: Vec<CodedTile>,
@@ -727,9 +728,7 @@ pub(crate) fn finish_frame(
         frames,
         info,
         cdef_zeros: vec![Some(0); cdef_rows * cdef_cols],
-        lambda: Lambda::from_qindex(qindex, info.bit_depth())
-            .map_err(coding("lambda"))?
-            .with_scale_pct(u16::from(preset.lambda_pct)),
+        lambda: pass.lambda,
         first_pass: &pass.core,
         start: &pass.start,
         refs,
