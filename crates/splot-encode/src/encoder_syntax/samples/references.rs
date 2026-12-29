@@ -4,8 +4,7 @@
 //! The decoder's inter prediction into the reconstruction of a tile, from its
 //! reference frames or, for intra block copy, from the reconstruction.
 
-use std::cell::OnceCell;
-
+use splot_core::simd::SimdBackend;
 use splot_core::span::ByteOffset;
 use splot_decode::codec_shared::CodecSample;
 use splot_decode::codec_shared::prediction::inter::block::compound_path::FrameRefFacts;
@@ -22,8 +21,8 @@ use splot_decode::codec_shared::prediction::inter::{
 use splot_decode::codec_shared::tile_payload::TileBlockDecodedState;
 use splot_decode::error::{DecodeHeaderStateError, Result};
 use splot_recon::{
-    CurrentFrameSurface, DecodedFrameInfo, InterpolationFilter, PlaneId, PlaneSlice, ReconSample,
-    SubpelPredictParams, subpel_predict_block_strided_into_with,
+    BitDepth, CurrentFrameSurface, DecodedFrameInfo, InterpolationFilter, PlaneId, PlaneSlice,
+    ReconSample, SubpelPredictParams, subpel_predict_block_strided_into_with,
 };
 
 use super::{LumaRect, TileSamples, front, rule};
@@ -182,8 +181,6 @@ impl<T: CodecSample> TileSamples<T> {
 pub(crate) struct ReferenceLuma<'a, T: ReconSample> {
     samples: &'a TileSamples<T>,
     lists: Lists<'a>,
-    /// The first list that this read, which the search of fractional vectors reads again.
-    first: OnceCell<(usize, ReferencePlanes<'a, T>)>,
 }
 
 impl IntraTileSyntax {
@@ -201,12 +198,8 @@ impl IntraTileSyntax {
 }
 
 impl<'a, T: ReconSample> ReferenceLuma<'a, T> {
-    pub(super) fn new(samples: &'a TileSamples<T>, lists: Lists<'a>) -> Self {
-        Self {
-            samples,
-            lists,
-            first: OnceCell::new(),
-        }
+    pub(super) const fn new(samples: &'a TileSamples<T>, lists: Lists<'a>) -> Self {
+        Self { samples, lists }
     }
 
     /// Writes the decoder's row-major luma prediction of `rect` from list
@@ -232,35 +225,9 @@ impl<'a, T: ReconSample> ReferenceLuma<'a, T> {
         Ok(n)
     }
 
-    /// [`Self::predict_into`] from an unscaled `reference` with `pad` copies of its edge samples on
-    /// each side, which are what the decoder reads there.
-    pub(crate) fn predict_padded(
-        &self,
-        (reference, pad): (PlaneSlice<'_, T>, usize),
-        (x, y, w, h): LumaRect,
-        (mv, interp): (MotionVector, InterpolationFilter),
-        predicted: &mut Vec<T>,
-    ) -> super::Result<usize> {
-        const STEP: i32 = 1 << 10;
-        let start = |at: usize, mv: i32| (at + pad) as i32 * STEP + mv * (STEP / 8) + 32;
-        let params = SubpelPredictParams {
-            interp,
-            w,
-            h,
-            start_x: start(x, mv.col),
-            start_y: start(y, mv.row),
-            step_x: STEP,
-            step_y: STEP,
-            first_x: 0,
-            first_y: 0,
-            last_x: reference.width() as i32 - 1,
-            last_y: reference.height() as i32 - 1,
-            bit_depth: self.samples.info().bit_depth(),
-        };
-        let (out, backend) = (front(predicted, w * h), self.samples.backend);
-        subpel_predict_block_strided_into_with(backend, &reference, &params, out, w)
-            .map_err(rule("luma prediction"))?;
-        Ok(w * h)
+    /// The backend and the bit depth of the predictions.
+    pub(crate) fn kernel(&self) -> (SimdBackend, BitDepth) {
+        (self.samples.backend, self.samples.info().bit_depth())
     }
 
     /// Calls `read` with the luma of list reference `ref_frame` and the
@@ -289,21 +256,10 @@ impl<'a, T: ReconSample> ReferenceLuma<'a, T> {
         (mv, filter): (MotionVector, InterpolationFilter),
         read: impl FnOnce(&PlaneSlice<'_, T>, &SubpelPredictParams) -> R,
     ) -> Result<R> {
-        let other;
-        let planes = match self.first.get() {
-            Some((list, planes)) if *list == ref_frame => planes,
-            Some(_) => {
-                other = self.planes(ref_frame)?;
-                &other
-            }
-            None => {
-                let planes = self.planes(ref_frame)?;
-                &self.first.get_or_init(|| (ref_frame, planes)).1
-            }
-        };
+        let planes = self.planes(ref_frame)?;
         let (view, _, params) = mc::plane_prediction(
             self.samples.info(),
-            planes,
+            &planes,
             PlaneId::Y,
             mc::McBlockRect::from_luma_rect(x, y, w, h),
             mv,

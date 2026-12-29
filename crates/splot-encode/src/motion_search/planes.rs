@@ -625,7 +625,8 @@ impl<T: ReconSample> SearchPlanes<T> {
         ))
     }
 
-    /// [`ReferenceLuma::predict_into`], from the padded plane of an unscaled reference.
+    /// [`ReferenceLuma::predict_into`]. The copies of the edge samples around an unscaled reference
+    /// are what the decoder reads there.
     pub(super) fn predict_into(
         &self,
         decoded: &ReferenceLuma<'_, T>,
@@ -634,13 +635,30 @@ impl<T: ReconSample> SearchPlanes<T> {
         motion: (MotionVector, InterpolationFilter),
         predicted: &mut Vec<T>,
     ) -> Result<usize> {
-        match self.references.get(ref_frame) {
-            Some(reference) if !reference.scaled => {
-                let plane = reference.full.padded()?;
-                Ok(decoded.predict_padded(plane, block, motion, predicted)?)
-            }
-            _ => Ok(decoded.predict_into(ref_frame, block, motion, predicted)?),
-        }
+        let Some(reference) = self.references.get(ref_frame).filter(|r| !r.scaled) else {
+            return Ok(decoded.predict_into(ref_frame, block, motion, predicted)?);
+        };
+        let ((x, y, w, h), (mv, interp)) = (block, motion);
+        let ((backend, bit_depth), (view, pad)) = (decoded.kernel(), reference.full.padded()?);
+        let start =
+            |at: usize, mv: i32| (at + pad) as i32 * SCALE_ONE + mv * (SCALE_ONE / FULL) + 32;
+        let params = SubpelPredictParams {
+            interp,
+            w,
+            h,
+            start_x: start(x, mv.col),
+            start_y: start(y, mv.row),
+            step_x: SCALE_ONE,
+            step_y: SCALE_ONE,
+            first_x: 0,
+            first_y: 0,
+            last_x: view.width() as i32 - 1,
+            last_y: view.height() as i32 - 1,
+            bit_depth,
+        };
+        let out = front(predicted, w * h);
+        subpel_predict_block_strided_into_with(backend, &view, &params, out, w)?;
+        Ok(w * h)
     }
 
     /// The SATD of `block` against the decoder's prediction with `filter` from
