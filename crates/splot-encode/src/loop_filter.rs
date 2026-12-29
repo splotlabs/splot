@@ -703,7 +703,8 @@ pub(crate) fn finish_frame(
     let luma = info.coded_luma_size();
     let (cdef_rows, cdef_cols) =
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)));
-    let context = frame_preset_context(&pass.core, refs, luma, qindex);
+    let qindex_8bit = crate::rd::qindex_8bit(qindex, info.bit_depth());
+    let context = frame_preset_context(&pass.core, refs, luma, qindex_8bit);
     let fast_level = preset.fast_filter_search.at(context);
     #[cfg(test)]
     let trial_counts = ACTIVE_TRIAL_COUNTS.with(|slot| slot.borrow().clone());
@@ -1709,7 +1710,7 @@ fn skipped_tools(level: u8, fast_md: u8, kind: FrameKind) -> (bool, bool) {
 
 /// Qindex-derived CDEF `(pri, sec)` candidate for `fast_filter_search` level 3.
 fn cdef_strength_for_qindex(qindex: u32, bit_depth: splot_recon::BitDepth) -> (u8, u8) {
-    let q8 = qindex.saturating_sub(24 * u32::from(bit_depth.bits().saturating_sub(8)));
+    let q8 = crate::rd::qindex_8bit(qindex, bit_depth);
     match q8 {
         ..80 => (1, 0),
         80..128 => (2, 0),

@@ -776,7 +776,7 @@ impl IntraFrameCoder {
         PresetContext {
             resolution: ResolutionClass::of(self.params.width, self.params.height),
             frame,
-            coeff: CoeffLevel::of(qindex),
+            coeff: CoeffLevel::of(crate::rd::qindex_8bit(qindex, self.bit_depth)),
         }
     }
 
@@ -795,7 +795,8 @@ impl IntraFrameCoder {
         };
         let qindex = u32::from(qp);
         let context = self.preset_context(plan, qindex);
-        let mut tools = gop::frame_tools((&self.preset, context), &self.tiles, qindex);
+        let qindex_8bit = crate::rd::qindex_8bit(qindex, self.bit_depth);
+        let mut tools = gop::frame_tools((&self.preset, context), &self.tiles, qindex_8bit);
         if plan.switch.is_some() {
             (tools.2.1, tools.2.3, tools.2.9) = (false, None, None);
         }
@@ -1043,7 +1044,7 @@ impl IntraFrameCoder {
             .is_some_and(|i| i.allow_intrabc == Some(true));
         let want_bv = core.allow_intrabc == Some(true)
             || (inter_ibc
-                && (fast_md_level < 2 || (context.frame != FrameKind::Leaf && qindex < 160)));
+                && (fast_md_level < 2 || (context.frame != FrameKind::Leaf && qindex_8bit < 160)));
         let bv_search =
             want_bv.then(|| BvSearch::with_backend(state.references.backend, &padded, sb));
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
@@ -2184,9 +2185,10 @@ impl SourceResidualCoder<'_> {
             && !fsc
             && (!self.fast_zero_cache.is_enabled()
                 || (!self.trial && !syntax.leaf_is_inter() && self.fast_zero_cache.is_screen()));
-        let rounding_q8 = self
-            .fast_zero_cache
-            .rounding_q8(syntax.leaf_is_inter(), self.qindex);
+        let rounding_q8 = self.fast_zero_cache.rounding_q8(
+            syntax.leaf_is_inter(),
+            crate::rd::qindex_8bit(self.qindex, self.bit_depth),
+        );
         let lambda_q8 = if use_rdoq || parity.is_some() {
             self.coeff_lambda_q8(tx)?
         } else {

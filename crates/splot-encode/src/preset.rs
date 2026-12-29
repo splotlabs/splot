@@ -199,8 +199,8 @@ pub struct PresetParams {
     /// `3` runs a 1-step full-pel cross around the best seed and at most 2
     /// half-pel probes along the winning gradient axis.
     pub fast_me: Levels<u8>,
-    /// The largest frame `base_q_idx` that codes eighth-pel vectors when
-    /// `subpel_depth` is `3`; other inter frames code quarter-pel vectors and
+    /// The largest frame `base_q_idx`, on the 8-bit scale of [`CoeffLevel`],
+    /// that codes eighth-pel vectors when `subpel_depth` is `3`; other inter frames code quarter-pel vectors and
     /// refine to quarter samples. `0` never codes eighth-pel.
     pub eighth_pel_max_qindex: u16,
     /// Loop-filter search depth. Deblocking: `0` derives the level from the

@@ -98,8 +98,8 @@ pub(crate) fn frame_tiles(
     Ok(tiles)
 }
 
-/// The frame-level tool choices of `preset` in `context` for a frame at `qindex`: the
-/// transform parameters, whether inter frames code compound and skip-mode
+/// The frame-level tool choices of `preset` in `context` for a frame at
+/// `qindex`, on the 8-bit scale: the transform parameters, whether inter frames code compound and skip-mode
 /// blocks, whether their motion vectors are eighth-pel, whether they take
 /// temporal motion vectors, whether they code switchable interpolation
 /// filters, their TIP weight, whether they force integer vectors, their
