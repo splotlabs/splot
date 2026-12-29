@@ -26,6 +26,7 @@ fn forward(depth: BitDepth, residual: &[i32]) {
     for (name, w, h, row, kind) in [
         ("forward_transform_2d", 4, 4, dct, "dct"),
         ("forward_transform_2d/4x4", 2, 2, dct, "dct"),
+        ("forward_transform_2d/8x8", 3, 3, dct, "dct"),
         ("forward_transform_2d/8x16/adst-dct", 3, 4, adst, "adst"),
         ("forward_transform_2d/32x32", 5, 5, dct, "dct"),
         ("forward_transform_2d/64x64/paired", 6, 6, dct, "dct"),
