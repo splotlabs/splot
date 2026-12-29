@@ -11,7 +11,8 @@ use splot_core::headers::sequence::SequenceHeader;
 use splot_decode::codec_shared::CodecSample;
 use splot_parallel::WorkerPool;
 use splot_recon::{
-    CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneSlice, ReconSample,
+    CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneRect, PlaneSlice,
+    ReconSample,
 };
 
 use super::ccso::UnitRow;
@@ -19,7 +20,7 @@ use super::coding;
 use crate::encoder_syntax::{
     CcsoGrid, FilterRecorder, GdfFlags, GdfGrid, LrSourceBlock, LrUnit, LrUnitType,
     PcWienerClassMap, ReconFrame, RestorationSources, TileRecon, apply_loop_filters,
-    apply_loop_restoration, merge_tiles_with, recycle,
+    apply_loop_restoration, frame_workspace, merge_tiles_with, recycle,
 };
 use crate::error::{Error, Result};
 use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods};
@@ -124,6 +125,29 @@ impl<'a> FilterFrames<'a> {
             frames.keep(stage, frame);
         });
         Ok(())
+    }
+
+    /// Keeps the frame CDEF and CCSO left, with the rectangles of each `(frame, plane,
+    /// rectangles)` in `parts` from its frame, as the one loop restoration left.
+    ///
+    /// # Errors
+    /// Returns an error when a frame has another sample type or size.
+    pub(super) fn assemble(
+        &mut self,
+        parts: Vec<(&ReconFrame, usize, Vec<PlaneRect>)>,
+    ) -> Result<()> {
+        let parts = parts.into_iter();
+        match self {
+            Self::Eight(frames) => {
+                let parts =
+                    parts.map(|(frame, plane, r)| Some((frame.as_ref().eight()?, plane, r)));
+                frames.assemble(parts.collect())
+            }
+            Self::Ten(frames) => {
+                let parts = parts.map(|(frame, plane, r)| Some((frame.as_ref().ten()?, plane, r)));
+                frames.assemble(parts.collect())
+            }
+        }
     }
 
     /// The frame `stage` left, without the others.
@@ -318,6 +342,36 @@ impl<T: CodecSample> Frames<'_, T> {
     ) -> Result<()> {
         let frame = self.run(from, core, choices, lr_on)?;
         self.keep(to, frame);
+        Ok(())
+    }
+
+    /// [`FilterFrames::assemble`] for `parts`, which are `None` where a frame has another
+    /// sample type.
+    fn assemble(
+        &mut self,
+        parts: Option<Vec<(&DecodedFrame<T>, usize, Vec<PlaneRect>)>>,
+    ) -> Result<()> {
+        let parts = parts.ok_or(MixedDepths).map_err(coding("restored frame"))?;
+        let filtered = self.frame(Stage::Filtered);
+        let (backend, mut workspace) = frame_workspace(self.backend, filtered, &self.recorder.pool)
+            .map_err(coding("restored frame"))?;
+        for (frame, plane, rects) in parts {
+            let id = PLANE_IDS[plane];
+            let Some(plane) = frame.plane(id) else {
+                continue;
+            };
+            for rect in rects {
+                let stride = plane.stride_samples();
+                let samples = plane.samples().get(rect.y() * stride + rect.x()..);
+                workspace
+                    .write_rect_with(backend, id, rect, samples.unwrap_or(&[]), stride)
+                    .map_err(coding("restored frame"))?;
+            }
+        }
+        let frame = workspace
+            .freeze(backend)
+            .map_err(coding("restored frame"))?;
+        self.keep(Stage::Restored, frame);
         Ok(())
     }
 

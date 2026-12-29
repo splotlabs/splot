@@ -16,9 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::encoder_syntax::{
-    LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, PcWienerClassMap,
-};
+use crate::encoder_syntax::{LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, ReconFrame};
 use crate::headers::{FrameFilterParams, FrameWienerNs};
 use crate::symbol_encoder::adapt_cdf_u16;
 use splot_core::headers::frame::DECODE_NUM_FILTER_CLASSES;
@@ -88,10 +86,12 @@ pub(super) struct Choice {
     pub(super) lr_on: BTreeMap<LrUnit, LrUnitType>,
 }
 
-/// The restoration units of a frame in coding order, with the layout of
-/// their tile and the blocks each filters.
+/// A restoration unit and the layout of its tile.
+type CodedUnit = (usize, LrUnit);
+
+/// The restoration units of a frame in coding order and the blocks each filters.
 struct Units {
-    coded: Vec<(usize, LrUnit)>,
+    coded: Vec<CodedUnit>,
     /// The [`LrSourceBlock`]s of each unit in `coded`.
     blocks: Vec<Vec<LrSourceBlock>>,
 }
@@ -154,9 +154,93 @@ impl Units {
     }
 }
 
+/// The units every plane of the frame `core` codes, in coding order.
+fn coded_units(seq: &SequenceHeader, core: &FrameHeaderCore) -> Result<Vec<CodedUnit>> {
+    let layouts = LrLayout::tiles(seq, core).map_err(coding("restoration layout"))?;
+    let units = layouts.iter().enumerate().map(|(index, layout)| {
+        let units = layout.all_units().map_err(coding("restoration layout"))?;
+        Ok(units.into_iter().map(move |unit| (index, unit)))
+    });
+    Ok(units
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
 /// The type candidates of each unit, in [`Units`] order, with their squared
 /// error change from restoration off.
 type Options = Vec<Vec<(Option<LrUnitType>, i64)>>;
+
+/// The options of the units `coded` of a chroma search: those of a chroma plane with
+/// `deltas` turn on for them, in the order of its units, and the others keep their
+/// type in `lr_on`.
+fn chroma_options(
+    coded: &[CodedUnit],
+    lr_on: &BTreeMap<LrUnit, LrUnitType>,
+    deltas: [&[i64]; 2],
+) -> Options {
+    let mut deltas = deltas.map(|deltas| deltas.iter());
+    coded
+        .iter()
+        .map(|(_, unit)| {
+            let delta = match unit.plane {
+                0 => None,
+                plane => deltas[plane - 1].next(),
+            };
+            delta.map_or_else(
+                || vec![(lr_on.get(unit).copied(), 0)],
+                |&delta| vec![(None, 0), (Some(LrUnitType::WienerNs), delta)],
+            )
+        })
+        .collect()
+}
+
+/// The options of the units `large` of the same planes with units `ratio(plane)` times
+/// as large: the sums of those of the `coded` units that each covers. The last unit of a
+/// row or a column of a tile takes a rest below half a unit (§ 5.20.10.4), so no unit
+/// of `coded` is in two of `large`.
+fn merged_options(
+    (coded, options): (&[CodedUnit], &Options),
+    large: &[CodedUnit],
+    ratio: impl Fn(usize) -> usize,
+) -> Result<Options> {
+    let mut at = BTreeMap::new();
+    let mut last = BTreeMap::new();
+    for (index, (_, unit)) in large.iter().enumerate() {
+        at.insert(*unit, index);
+        let last = last.entry((unit.tile, unit.plane)).or_insert((0, 0));
+        *last = (unit.row, unit.col).max(*last);
+    }
+    let mut merged = vec![Vec::new(); large.len()];
+    for ((_, unit), options) in coded.iter().zip(options) {
+        let ratio = ratio(unit.plane);
+        let parent = last.get(&(unit.tile, unit.plane)).and_then(|last| {
+            at.get(&LrUnit {
+                row: (unit.row / ratio).min(last.0),
+                col: (unit.col / ratio).min(last.1),
+                ..*unit
+            })
+        });
+        let parent: &mut Vec<_> =
+            parent
+                .and_then(|&index| merged.get_mut(index))
+                .ok_or(Error::Unsupported {
+                    what: "restoration units of different planes",
+                })?;
+        if parent.is_empty() {
+            parent.clone_from(options);
+        } else {
+            for (sum, option) in parent.iter_mut().zip(options) {
+                sum.1 += option.1;
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// A frame with every unit of a plane restored with one type, and both of these.
+pub(super) type Restored = ((usize, LrUnitType), ReconFrame);
 
 /// The frames whose restoration the normal equations of the units fit, and the
 /// worker pool.
@@ -173,11 +257,13 @@ impl Search<'_> {
     }
 
     /// The luma PC-Wiener units that lower the SSE of the CDEF and CCSO output
-    /// with the loop restoration of `params`.
+    /// with the loop restoration of `params`. Adds the frame with all of them to
+    /// `restored`.
     #[inline(never)]
     pub(super) fn restoration(
         &self,
         params: &FrameFilterParams,
+        restored: &mut Vec<Restored>,
     ) -> Result<BTreeMap<LrUnit, LrUnitType>> {
         let core = self.header(params)?;
         let units = Units::new(self.seq, &core, self.info)?;
@@ -189,28 +275,25 @@ impl Search<'_> {
         let off = units.sse(None, |regions| {
             Ok(self.frames.sse(Stage::Filtered, regions))
         })?;
-        let on = units.sse(None, |regions| {
-            let choices = (&[][..], &[][..], None);
-            let trial =
-                self.frames
-                    .trial(Stage::Filtered, &core, choices, &all, (regions, false))?;
-            Ok(trial.0)
-        })?;
+        let kind = (0, LrUnitType::PcWiener);
+        let (on, frame) = self.restore(&core, &units, kind)?;
+        restored.push((kind, frame));
         let sse = on.into_iter().zip(off);
         let better = all.into_iter().zip(sse).filter(|(_, (on, off))| on < off);
         Ok(better.map(|(unit, _)| unit).collect())
     }
 
     /// Luma loop restoration of `pc` (PC-Wiener or Wiener-NS at `pc`'s luma
-    /// unit size), whichever costs least, over the precomputed CDEF/CCSO
-    /// output; restoration off returns no units. Each candidate runs the
-    /// decoder's restoration alone on that output.
+    /// unit size or a larger one of `preset.lr_unit_sizes`), whichever costs
+    /// least, over the precomputed CDEF/CCSO output; restoration off returns no
+    /// units. Each candidate runs the decoder's restoration alone on that
+    /// output; the frames of the chosen types go to `restored`.
     #[inline(never)]
     pub(super) fn restoration_luma_rd(
         &self,
         pc: &FrameFilterParams,
         preset: &PresetParams,
-        pc_classes: &mut Option<PcWienerClassMap>,
+        restored: &mut Vec<Restored>,
     ) -> Result<Choice> {
         let filter = self.seq.filter;
         let luma_off = &FrameFilterParams {
@@ -234,19 +317,18 @@ impl Search<'_> {
         let off_sse = units.sse(None, |regions| {
             Ok(self.frames.sse(Stage::Filtered, regions))
         })?;
-        let deltas = |params: &FrameFilterParams, units: &Units, plane, kind| -> Result<Vec<i64>> {
-            let sse = self.restored_sse(&self.header(params)?, units, (plane, kind))?;
-            Ok(sse
-                .iter()
-                .zip(&off_sse)
-                .map(|(&a, &b)| a as i64 - b as i64)
-                .collect())
+        let deltas = |core: &FrameHeaderCore, kind| -> Result<(Vec<i64>, ReconFrame)> {
+            let (sse, frame) = self.restore(core, &units, (0, kind))?;
+            let change = sse.iter().zip(&off_sse);
+            Ok((change.map(|(&a, &b)| a as i64 - b as i64).collect(), frame))
         };
         let pc_off = filter.lr_pc_wiener_disabled;
         let pc_delta = if pc_off {
             Vec::new()
         } else {
-            deltas(pc, &units, 0, LrUnitType::PcWiener)?
+            let (delta, frame) = deltas(&core, LrUnitType::PcWiener)?;
+            restored.push(((0, LrUnitType::PcWiener), frame));
+            delta
         };
         let luma_options = |kinds: &[(LrUnitType, &[i64])]| -> Options {
             (0..units.coded.len())
@@ -267,20 +349,25 @@ impl Search<'_> {
             params: *pc,
             lr_on: BTreeMap::new(),
         };
-        let mut consider = |choice: Choice| {
-            if choice.cost < best.cost {
-                best = choice;
+        let mut best_options = Options::new();
+        let mut consider = |choice: Choice, options: Options| {
+            let better = choice.cost < best.cost;
+            if better {
+                (best, best_options) = (choice, options);
             }
+            better
         };
         let mut cdf_cache = LrCdfCache::default();
         if !pc_off {
-            consider(self.decide(
+            let options = luma_options(&[(LrUnitType::PcWiener, &pc_delta)]);
+            let trial = self.decide(
                 (&core, pc),
-                &units,
-                &luma_options(&[(LrUnitType::PcWiener, &pc_delta)]),
+                &units.coded,
+                &options,
                 (off_bits, 0),
                 &mut cdf_cache,
-            )?);
+            )?;
+            consider(trial, options);
         }
         let wiener = |rst_ref_pic_idx, bank, switchable| FrameFilterParams {
             lr_luma_wiener_ns: Some(FrameWienerNs {
@@ -291,30 +378,30 @@ impl Search<'_> {
             ..*pc
         };
         let mut try_bank = |rst_ref_pic_idx, bank: WienerNsFrameFilterBank| -> Result<Vec<bool>> {
-            let wns_delta = deltas(
-                &wiener(rst_ref_pic_idx, bank, !pc_off),
-                &units,
-                0,
-                LrUnitType::WienerNs,
-            )?;
-            let mut taken = None;
+            let mut wns = None;
+            let (mut taken, mut better) = (None, false);
             for switchable in [true, false] {
                 if switchable && pc_off {
                     continue;
                 }
                 let params = wiener(rst_ref_pic_idx, bank, switchable);
+                let core = self.header(&params)?;
+                let (wns_delta, _) = match &mut wns {
+                    Some(wns) => wns,
+                    none => none.insert(deltas(&core, LrUnitType::WienerNs)?),
+                };
                 let kinds: &[(LrUnitType, &[i64])] = if switchable {
                     &[
                         (LrUnitType::PcWiener, &pc_delta),
-                        (LrUnitType::WienerNs, &wns_delta),
+                        (LrUnitType::WienerNs, wns_delta),
                     ]
                 } else {
-                    &[(LrUnitType::WienerNs, &wns_delta)]
+                    &[(LrUnitType::WienerNs, wns_delta)]
                 };
                 let options = luma_options(kinds);
                 let trial = self.decide(
-                    (&self.header(&params)?, &params),
-                    &units,
+                    (&core, &params),
+                    &units.coded,
                     &options,
                     (off_bits, 0),
                     &mut cdf_cache,
@@ -328,7 +415,10 @@ impl Search<'_> {
                             .collect(),
                     );
                 }
-                consider(trial);
+                better |= consider(trial, options);
+            }
+            if let Some((_, frame)) = wns {
+                self.keep_better(restored, ((0, LrUnitType::WienerNs), frame), better);
             }
             Ok(taken.unwrap_or_default())
         };
@@ -347,12 +437,9 @@ impl Search<'_> {
                 let map = if counts.is_empty() || preset.wiener_ns == 0 {
                     None
                 } else {
-                    if pc_classes.is_none() {
-                        *pc_classes = Some(self.frames.pc_wiener_classes(&core)?);
-                    }
-                    pc_classes.as_ref()
+                    Some(self.frames.pc_wiener_classes(&core)?)
                 };
-                let (stats, mut classes, unit_classes) = match map {
+                let (stats, mut classes, unit_classes) = match &map {
                     Some(map) => {
                         let (singles, classes, unit_classes) = luma_class_stats_cached(
                             input,
@@ -387,17 +474,31 @@ impl Search<'_> {
                 }
             }
         }
-        Ok(best)
+        if best.lr_on.is_empty() {
+            return Ok(best);
+        }
+        self.widen(
+            best,
+            (&units.coded, &best_options),
+            (0, preset.lr_unit_sizes),
+            (off_bits, 0),
+            &mut cdf_cache,
+        )
     }
 
-    /// Chroma Wiener-NS restoration search over `preset.lr_chroma_unit_sizes`
-    /// starting from the winning luma restoration `best`.
+    /// `best` with the cheapest Wiener-NS filter of U and then of V, each
+    /// against keeping the plane off; every other unit keeps its type. The
+    /// chroma units have the size of `luma_unit` at chroma scale, but at least
+    /// the stripe height (§ 6.17.7.7), or a larger one of
+    /// `preset.lr_chroma_unit_sizes`. The frames of the chosen filters go to
+    /// `restored`.
     #[inline(never)]
     pub(super) fn restoration_chroma_rd(
         &self,
-        mut best: Choice,
+        best: Choice,
         preset: &PresetParams,
-        base_luma_unit: u32,
+        luma_unit: u32,
+        restored: &mut Vec<Restored>,
     ) -> Result<Choice> {
         let filter = self.seq.filter;
         if preset.wiener_ns_chroma == 0 || filter.lr_uv_wiener_nonsep_disabled || !self.has_chroma()
@@ -407,12 +508,16 @@ impl Search<'_> {
         if self.few_coded_units() || (self.fast_level == 1 && self.kind == FrameKind::Leaf) {
             return Ok(best);
         }
-        let temporal =
-            self.temporal_banks(&self.header(&best.params)?, 1, preset.wiener_ns_all_refs);
+        let temporal = self.temporal_banks(self.first_pass, 1, preset.wiener_ns_all_refs);
         if self.fast_level >= 2 && temporal.is_empty() {
             return Ok(best);
         }
-        let input = (&self.frames, self.pool);
+        let format = self.info.pixel_format();
+        let shift = format.subsampling_x().max(format.subsampling_y());
+        let chroma_unit = (luma_unit >> shift).max(64 >> format.subsampling_y());
+        if !units_fit_tiles(self.first_pass, chroma_unit << shift) {
+            return Ok(best);
+        }
         let off_bits = self
             .header(&FrameFilterParams {
                 lr_luma_unit_size: None,
@@ -422,98 +527,47 @@ impl Search<'_> {
                 ..best.params
             })?
             .consumed_bits;
-        let format = self.info.pixel_format();
-        let shift = format.subsampling_x().max(format.subsampling_y());
-        let luma_size = best.params.lr_luma_unit_size.unwrap_or(base_luma_unit);
-        let size = (luma_size >> shift).max(64 >> format.subsampling_y());
-        let base = best;
-        best = self.chroma(base.clone(), input, (preset, off_bits), size, &temporal)?;
-        let chroma_sizes = if self.fast_level >= 2 {
-            1
-        } else {
-            preset.lr_chroma_unit_sizes
-        };
-        for size in (1..chroma_sizes)
-            .map(|k| size << k)
-            .filter(|&size| size <= 512 >> shift)
-        {
-            let trial = self.chroma(base.clone(), input, (preset, off_bits), size, &temporal)?;
-            let restores = trial.params.lr_chroma_wiener_ns != [None; 2];
-            if trial.cost < best.cost || force_large_chroma() && restores {
-                best = trial;
-            }
-        }
-        Ok(best)
-    }
-
-    /// `best` with the cheapest Wiener-NS filter of U and then of V, each
-    /// against keeping the plane off; every other unit keeps its type. The
-    /// chroma units are `chroma_size` (by default the luma units at chroma
-    /// scale, but at least the stripe height) and must not cross a tile edge
-    /// (§ 6.17.7.7).
-    #[inline(never)]
-    fn chroma(
-        &self,
-        mut best: Choice,
-        input: StatsInput<'_>,
-        (preset, off_bits): (&PresetParams, u64),
-        chroma_size: u32,
-        temporal: &[u8],
-    ) -> Result<Choice> {
-        let format = self.info.pixel_format();
-        let shift = format.subsampling_x().max(format.subsampling_y());
         let original = best.params;
-        if !units_fit_tiles(self.first_pass, chroma_size << shift) {
-            return Ok(best);
-        }
-        if best.lr_on.is_empty() {
-            best.params.lr_luma_unit_size = None;
-            best.params.lr_luma_wiener_ns = None;
-        }
-        best.params.lr_chroma_unit_size = Some(chroma_size);
-        let probe = FrameFilterParams {
-            lr_chroma_wiener_ns: [Some(choice(
-                None,
-                &one_class_bank(0, false, &[0; CHROMA_COEFFS])?,
-            )); 2],
-            ..best.params
-        };
-        let probe_units = Units::new(self.seq, &self.header(&probe)?, self.info)?;
-        let mut cdf_cache = LrCdfCache::default();
         let mut current = best;
+        if current.lr_on.is_empty() {
+            current.params.lr_luma_unit_size = None;
+            current.params.lr_luma_wiener_ns = None;
+        }
+        current.params.lr_chroma_unit_size = Some(chroma_unit);
+        let start = current.clone();
+        let mut cdf_cache = LrCdfCache::default();
         let mut stats_cache: Option<[Vec<WienerStats>; 2]> = None;
+        let mut chosen = [Vec::new(), Vec::new()];
         for plane in 1..3 {
             let fixed_distortion = current.distortion;
-            let mut before: Option<Vec<u64>> = None;
+            let mut before: Option<(Units, Vec<u64>)> = None;
             let mut try_bank = |rst_ref_pic_idx, bank| -> Result<Vec<bool>> {
                 let mut params = current.params;
                 params.lr_chroma_wiener_ns[plane - 1] = Some(choice(rst_ref_pic_idx, &bank));
                 let core = self.header(&params)?;
-                let units = Units::new(self.seq, &core, self.info)?;
-                let on = self.restored_sse(&core, &units, (plane, LrUnitType::WienerNs))?;
-                let before = match &mut before {
+                let (units, before) = match &mut before {
                     Some(before) => before,
-                    none => none.insert(units.sse(Some(plane), |regions| {
-                        Ok(self.frames.sse(Stage::Filtered, regions))
-                    })?),
+                    none => {
+                        let units = Units::new(self.seq, &core, self.info)?;
+                        let sse = units.sse(Some(plane), |regions| {
+                            Ok(self.frames.sse(Stage::Filtered, regions))
+                        })?;
+                        none.insert((units, sse))
+                    }
                 };
-                let options = units
-                    .coded
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (_, unit))| {
-                        if unit.plane == plane {
-                            let delta = on[index] as i64 - before[index] as i64;
-                            vec![(None, 0), (Some(LrUnitType::WienerNs), delta)]
-                        } else {
-                            vec![(current.lr_on.get(unit).copied(), 0)]
-                        }
-                    })
+                let kind = (plane, LrUnitType::WienerNs);
+                let (on, frame) = self.restore(&core, units, kind)?;
+                let deltas: Vec<i64> = units
+                    .of_plane(plane)
+                    .into_iter()
+                    .map(|index| on[index] as i64 - before[index] as i64)
                     .collect();
+                let mut all = [&[][..]; 2];
+                all[plane - 1] = &deltas;
                 let trial = self.decide(
                     (&core, &params),
-                    &units,
-                    &options,
+                    &units.coded,
+                    &chroma_options(&units.coded, &current.lr_on, all),
                     (off_bits, fixed_distortion),
                     &mut cdf_cache,
                 )?;
@@ -524,12 +578,16 @@ impl Search<'_> {
                     .map(|(_, unit)| trial.lr_on.contains_key(unit))
                     .collect();
                 let plane_gain = fixed_distortion.saturating_sub(trial.distortion).max(0) as u64;
-                if trial.cost < current.cost && chroma_sse_enough(plane_gain, before.iter().sum()) {
+                let better =
+                    trial.cost < current.cost && chroma_sse_enough(plane_gain, before.iter().sum());
+                if better {
                     current = trial;
+                    chosen[plane - 1] = deltas;
                 }
+                self.keep_better(restored, (kind, frame), better);
                 Ok(taken)
             };
-            for &index in temporal {
+            for &index in &*temporal {
                 try_bank(Some(index), empty_bank())?;
             }
             if self.fast_level >= 2 {
@@ -540,7 +598,14 @@ impl Search<'_> {
             } else {
                 #[cfg(test)]
                 super::record_trial(self.trial_counts.as_ref(), |c| &c.wiener_fits);
-                stats_cache.insert(chroma_stats(input, &probe_units, [plane == 1, true])?)
+                let zero = one_class_bank(0, false, &[0; CHROMA_COEFFS])?;
+                let probe = self.header(&FrameFilterParams {
+                    lr_chroma_wiener_ns: [Some(choice(None, &zero)); 2],
+                    ..start.params
+                })?;
+                let units = Units::new(self.seq, &probe, self.info)?;
+                let input = (&self.frames, self.pool);
+                stats_cache.insert(chroma_stats(input, &units, [plane == 1, true])?)
             };
             let stats = &all_stats[plane - 1];
             let mut taken = vec![true; stats.len()];
@@ -557,25 +622,124 @@ impl Search<'_> {
         }
         if current.params.lr_chroma_wiener_ns == [None; 2] {
             current.params = original;
+            return Ok(current);
         }
-        Ok(current)
+        let coded = coded_units(self.seq, &self.header(&current.params)?)?;
+        let options = chroma_options(&coded, &start.lr_on, chosen.each_ref().map(Vec::as_slice));
+        self.widen(
+            current,
+            (&coded, &options),
+            (1, preset.lr_chroma_unit_sizes),
+            (off_bits, start.distortion),
+            &mut cdf_cache,
+        )
     }
 
-    /// The squared error of the `units` of `plane`, all restored with `kind`
-    /// in the frame `core`, whose restoration alone the decoder runs.
-    fn restored_sse(
+    /// `best`, whose units `coded` chose from `options`, or its filters with units
+    /// of the `plane` type (0 luma, 1 chroma) of up to `sizes` sizes, each twice as
+    /// large as the one before, whichever costs least. With frame filters, the
+    /// restored samples do not depend on the unit size (§ 7.20), so the error
+    /// changes of a larger unit are the sums over the units that it covers.
+    fn widen(
+        &self,
+        mut best: Choice,
+        (coded, options): (&[CodedUnit], &Options),
+        (plane, sizes): (usize, u8),
+        (off_bits, distortion): (u64, i64),
+        cdfs: &mut LrCdfCache,
+    ) -> Result<Choice> {
+        let base = best.params;
+        let format = self.info.pixel_format();
+        let shift = match plane {
+            0 => 0,
+            _ => format.subsampling_x().max(format.subsampling_y()),
+        };
+        for step in 1..sizes {
+            let mut params = base;
+            let size = match plane {
+                0 => &mut params.lr_luma_unit_size,
+                _ => &mut params.lr_chroma_unit_size,
+            };
+            let Some(size) = size.as_mut() else {
+                break;
+            };
+            *size <<= step;
+            if *size << shift > 512 || !units_fit_tiles(self.first_pass, *size << shift) {
+                break;
+            }
+            let core = self.header(&params)?;
+            let large = coded_units(self.seq, &core)?;
+            let options = merged_options((coded, options), &large, |of| {
+                if of.min(1) == plane { 1 << step } else { 1 }
+            })?;
+            let trial = self.decide(
+                (&core, &params),
+                &large,
+                &options,
+                (off_bits, distortion),
+                cdfs,
+            )?;
+            if trial.cost < best.cost || plane > 0 && force_large_chroma() {
+                best = trial;
+            }
+        }
+        Ok(best)
+    }
+
+    /// The frame with the `units` of `plane` all restored with `kind` in the
+    /// frame `core`, whose restoration alone the decoder runs, and the squared
+    /// error of these units.
+    fn restore(
         &self,
         core: &FrameHeaderCore,
         units: &Units,
         (plane, kind): (usize, LrUnitType),
-    ) -> Result<Vec<u64>> {
-        units.sse(Some(plane), |regions| {
+    ) -> Result<(Vec<u64>, ReconFrame)> {
+        let mut restored = None;
+        let sse = units.sse(Some(plane), |regions| {
             let (lr_on, choices) = (units.all(plane, kind), (&[][..], &[][..], None));
-            let trial =
+            let (sse, frame) =
                 self.frames
-                    .trial(Stage::Filtered, core, choices, &lr_on, (regions, false))?;
-            Ok(trial.0)
-        })
+                    .trial(Stage::Filtered, core, choices, &lr_on, (regions, true))?;
+            restored = frame;
+            Ok(sse)
+        })?;
+        let frame = restored.ok_or(Error::Unsupported {
+            what: "a filter trial without its frame",
+        })?;
+        Ok((sse, frame))
+    }
+
+    /// Puts `new` in the place of the frame of its plane and type in `restored` if it is
+    /// `better`, and gives the storage of the other one back.
+    fn keep_better(&self, restored: &mut Vec<Restored>, new: Restored, better: bool) {
+        let old = restored.iter_mut().find(|(kind, _)| *kind == new.0);
+        let spare = match old {
+            _ if !better => new.1,
+            Some((_, old)) => core::mem::replace(old, new.1),
+            None => return restored.push(new),
+        };
+        self.recycle(spare);
+    }
+
+    /// Keeps the frame that loop restoration leaves with the units `lr_on` of `params`,
+    /// from the frames in `restored`: restoration never reads a restored sample
+    /// (§ 7.20.2), so a unit has the same samples whatever the others do.
+    pub(super) fn keep_restored(
+        &mut self,
+        params: &FrameFilterParams,
+        lr_on: &BTreeMap<LrUnit, LrUnitType>,
+        restored: &[Restored],
+    ) -> Result<()> {
+        let units = Units::new(self.seq, &self.header(params)?, self.info)?;
+        let parts = restored.iter().map(|((plane, kind), frame)| {
+            let units = units.coded.iter().zip(&units.blocks);
+            let on = units
+                .filter(|((_, unit), _)| unit.plane == *plane && lr_on.get(unit) == Some(kind));
+            let blocks = on.flat_map(|(_, blocks)| blocks.iter().map(|block| block.rect));
+            (frame, *plane, blocks.collect())
+        });
+        self.frames.assemble(parts.collect())
     }
 
     /// Candidate `rst_ref_pic_idx` values (§ 5.18.7.11) whose reference holds
@@ -646,7 +810,7 @@ impl Search<'_> {
     fn decide(
         &self,
         (core, params): (&FrameHeaderCore, &FrameFilterParams),
-        units: &Units,
+        coded: &[CodedUnit],
         options: &Options,
         (off_bits, mut distortion): (u64, i64),
         cdfs: &mut LrCdfCache,
@@ -661,7 +825,7 @@ impl Search<'_> {
         let mut cost = rd(distortion, Bits::whole(header as u32), self.lambda);
         let mut lr_on = BTreeMap::new();
         cdfs.reset();
-        for (&(layout, unit), candidates) in units.coded.iter().zip(options) {
+        for (&(layout, unit), candidates) in coded.iter().zip(options) {
             let tool = tools[unit.plane];
             let mut pick: Option<(i128, Option<LrUnitType>, i64)> = None;
             for &(kind, delta) in candidates {
@@ -913,7 +1077,7 @@ fn luma_class_stats_inner(
 
 /// Whether units of `size` luma samples end on every internal tile edge of
 /// the frame `core` (§ 6.17.7.7 `check_ru_size`).
-pub(super) fn units_fit_tiles(core: &FrameHeaderCore, size: u32) -> bool {
+fn units_fit_tiles(core: &FrameHeaderCore, size: u32) -> bool {
     core.tile_info.as_ref().is_some_and(|tiles| {
         [&tiles.mi_col_starts[..], &tiles.mi_row_starts[..]]
             .iter()

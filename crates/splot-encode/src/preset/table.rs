@@ -462,9 +462,9 @@ preset_table! {
         "Search depth for the nonseparable luma Wiener filter."
         wiener_ns:             [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Number of luma loop restoration unit sizes to test." [1, 4]
-        lr_unit_sizes:         [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        lr_unit_sizes:         [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Number of chroma loop restoration unit sizes to test." [1, 4]
-        lr_chroma_unit_sizes:  [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        lr_chroma_unit_sizes:  [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Search depth for the nonseparable chroma Wiener filter."
         wiener_ns_chroma:      [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Code lr_tools_disable for luma PC-Wiener, luma Wiener-NS and chroma Wiener-NS, such as 1,0,0."

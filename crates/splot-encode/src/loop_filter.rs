@@ -964,39 +964,24 @@ impl Search<'_> {
                 lr_luma_wiener_ns: luma_probe.or(params.lr_luma_wiener_ns),
                 ..params
             };
-            let unit_sizes = if self.fast_level >= 2 {
-                1
-            } else {
-                preset.lr_unit_sizes
-            };
+            let mut restored = Vec::new();
             let (chosen, lr_on) = if preset.wiener_ns > 0 {
-                let mut pc_classes = None;
-                let mut best =
-                    self.restoration_luma_rd(&candidate(unit), preset, &mut pc_classes)?;
-                for size in (1..unit_sizes).map(|k| unit << k).filter(|&s| s <= 512) {
-                    if wienerns::units_fit_tiles(self.first_pass, size) {
-                        let trial =
-                            self.restoration_luma_rd(&candidate(size), preset, &mut pc_classes)?;
-                        if trial.cost < best.cost {
-                            best = trial;
-                        }
-                    }
-                }
-                let best = self.restoration_chroma_rd(best, preset, unit)?;
+                let best = self.restoration_luma_rd(&candidate(unit), preset, &mut restored)?;
+                let best = self.restoration_chroma_rd(best, preset, unit, &mut restored)?;
                 (best.params, best.lr_on)
             } else if filter.lr_pc_wiener_disabled {
                 (candidate(unit), BTreeMap::new())
             } else {
-                (candidate(unit), self.restoration(&candidate(unit))?)
+                let lr_on = self.restoration(&candidate(unit), &mut restored)?;
+                (candidate(unit), lr_on)
             };
             if !lr_on.is_empty() {
                 params = chosen;
-                let core = self.header(&params)?;
-                let steps = (Stage::Filtered, Stage::Restored);
-                let units: Vec<_> = lr_on.iter().map(|(&unit, &kind)| (unit, kind)).collect();
-                self.frames
-                    .advance(steps, &core, (&[], &[], None), &units)?;
+                self.keep_restored(&params, &lr_on, &restored)?;
                 syntax.lr_on = lr_on;
+            }
+            for (_, frame) in restored {
+                self.recycle(frame);
             }
         }
         if filter.enable_gdf
@@ -1034,6 +1019,11 @@ impl Search<'_> {
 
     fn header(&self, params: &FrameFilterParams) -> Result<FrameHeaderCore> {
         (self.header)(params)
+    }
+
+    /// Gives the storage of `frame` back.
+    fn recycle(&self, frame: ReconFrame) {
+        by_depth!(frame, frame => recycle(frame, &self.recorder.pool));
     }
 
     fn has_chroma(&self) -> bool {
@@ -1459,7 +1449,7 @@ impl Search<'_> {
         };
         if sets.iter().all(|&(y, uv)| y == 0 && uv == 0) {
             if let Some((_, frame)) = kept_frame {
-                by_depth!(frame, frame => recycle(frame, &self.recorder.pool));
+                self.recycle(frame);
             }
             return Ok((best_total, FrameFilterParams::default(), Vec::new(), None));
         }
