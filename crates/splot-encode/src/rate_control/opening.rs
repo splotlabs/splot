@@ -9,8 +9,8 @@ pub(super) enum Carry {
     #[default]
     Bounded,
     Credit,
-    Guarded,
-    Reserve,
+    Excess,
+    Unlock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

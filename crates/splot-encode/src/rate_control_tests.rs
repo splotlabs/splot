@@ -272,29 +272,34 @@ fn weighted_page_carry_replaces_clipped_drift_only_after_a_late_switch() {
     assert_eq!(vbr.repayment(47, -25_600, 47), -25_600);
     vbr.carry = Carry::Credit;
     assert_eq!(vbr.settle(32_000, -85_136, true), 64_000);
-    vbr.carry = Carry::Guarded;
-    assert_eq!(vbr.repayment(47, -25_600, 47), -85_136);
-    vbr.carry = Carry::Reserve;
-    assert_eq!(vbr.repayment(47, -25_600, 47), -83_362);
-    assert_eq!(vbr.repayment(11, -25_600, 47), -19_510);
-    assert!(vbr.admit(93, 2, 96));
-    for mode in [Carry::Guarded, Carry::Reserve] {
+    for mode in [Carry::Excess, Carry::Unlock] {
         vbr.carry = mode;
-        assert_eq!(vbr.repayment(3, -25_600, 3), -63_852);
+        assert_eq!(vbr.repayment(47, -25_600, 47), -85_136);
+        assert_eq!(vbr.settle(32_000, -64_000, true), 64_000);
+        assert_eq!(vbr.settle(32_000, -36_000, true), 64_000);
+        assert_eq!(vbr.settle(32_000, -17_027, false), 49_027);
     }
+    assert!(vbr.admit(93, 2, 96));
+    assert_eq!(vbr.settle(32_000, -85_136, true), 95_852);
+    vbr.carry = Carry::Excess;
+    assert_eq!(vbr.settle(32_000, -85_136, true), 85_136);
+    assert_eq!(vbr.settle(32_000, -64_001, true), 64_001);
+    vbr.carry = Carry::Unlock;
     assert!(vbr.admit(95, 1, 96));
     assert_eq!(vbr.repayment(1, -25_600, 1), -85_136);
     assert_eq!(vbr.settle(32_000, -85_136, true), 117_136);
     assert_eq!(vbr.settle(32_000, -85_137, true), 117_136);
-    assert_eq!(vbr.settle(32_000, -17_027, false), 49_027);
     vbr.spend(90_136, 0);
     assert_eq!(vbr.repayment(47, 400, 47), 400);
     assert_eq!(vbr.settle(32_000, 400, true), 31_600);
     assert_eq!(vbr.settle(32_000, 80_000, false), 8_000);
     assert_eq!(vbr.settle(32_000, 80_000, true), 0);
     vbr.excess = i64::MIN;
-    assert_eq!(vbr.repayment(i64::MAX, 0, 1), i128::from(i64::MIN) + 1);
-    vbr.carry = Carry::Guarded;
+    assert_eq!(vbr.settle(32_000, i128::from(i64::MIN), true), i64::MAX);
+    vbr.duration_left = u64::MAX;
+    assert_eq!(vbr.settle(32_000, i128::from(i64::MIN), true), i64::MAX);
+    vbr.duration_left = 1;
+    vbr.carry = Carry::Excess;
     assert_eq!(vbr.repayment(i64::MAX, 0, 1), i128::from(i64::MIN));
     assert_eq!(vbr.settle(32_000, i128::from(i64::MIN), true), i64::MAX);
     vbr.excess = 0;

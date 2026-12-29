@@ -554,8 +554,8 @@ impl Vbr {
         self.carry = match std::env::var("SPLOT_RND_CARRY").as_deref() {
             Ok("bounded") | Err(_) => Carry::Bounded,
             Ok("credit") if self.screen_clock => Carry::Credit,
-            Ok("guarded") if self.screen_clock => Carry::Guarded,
-            Ok("reserve") if self.screen_clock => Carry::Reserve,
+            Ok("excess") if self.screen_clock => Carry::Excess,
+            Ok("unlock") if self.screen_clock => Carry::Unlock,
             _ => {
                 return Err(Error::Unsupported {
                     what: "credit trial requires screen duration weights",
@@ -634,27 +634,22 @@ impl Vbr {
         let n = i128::from(self.duration_left)
             .max(i128::from(frames))
             .max(1);
-        let weighted = i128::from(self.excess) * i128::from(frames);
-        let slice = weighted / n;
-        if n == 1 {
-            return slice;
-        }
-        match self.carry {
-            Carry::Guarded => {
-                let nominal = i128::from(self.frame_bits) * i128::from(frames);
-                slice.max((weighted / (n + 1)).min(-nominal))
-            }
-            Carry::Reserve => weighted / (n + 1),
-            Carry::Credit | Carry::Bounded => slice,
-        }
+        i128::from(self.excess) * i128::from(frames) / n
     }
 
     fn settle(&self, target: i64, repaid: i128, ending: bool) -> i64 {
-        let cap = if matches!(self.carry, Carry::Guarded | Carry::Reserve) && self.saved_credit() {
-            target.saturating_sub(self.excess)
-        } else {
-            target.saturating_mul(2)
-        };
+        let mut cap = target.saturating_mul(2);
+        if self.saved_credit() && repaid < -i128::from(cap) {
+            let credit = repaid.max(i128::from(self.excess)).saturating_neg();
+            let n = i128::from(self.duration_left);
+            let limit = match self.carry {
+                Carry::Excess => credit,
+                Carry::Unlock if n > 1 => i128::from(target) + credit * n / (n + 1),
+                Carry::Unlock => i128::from(target) + credit,
+                Carry::Credit | Carry::Bounded => i128::from(cap),
+            };
+            cap = cap.max(i64::try_from(limit).unwrap_or(i64::MAX));
+        }
         (i128::from(target) - repaid).clamp(
             i128::from(least_budget(target as u64, ending)),
             i128::from(cap),
