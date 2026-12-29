@@ -824,7 +824,7 @@ struct PlannedInter {
 }
 
 /// The saved inter state of one region.
-pub(super) type InterSnapshot = Option<EncoderInterCheckpoint>;
+pub(super) type InterSnapshot = Option<Box<EncoderInterCheckpoint>>;
 
 impl InterLeafState {
     /// The motion of the planned inter leaf.
@@ -1999,16 +1999,18 @@ impl IntraTileSyntax {
         }
     }
 
-    /// Saves the inter state of the luma rectangle `(x, y, width, height)`.
+    /// Saves the inter state of the luma rectangle `(x, y, width, height)` in place of `unused`.
     pub(super) fn inter_snapshot(
         &self,
         (x, y, w, h): (usize, usize, usize, usize),
         since: Option<&InterSnapshot>,
+        unused: InterSnapshot,
     ) -> InterSnapshot {
         self.inter.as_ref().map(|inter| {
             inter.tile.checkpoint(
                 (y / 4, x / 4, w.div_ceil(4), h.div_ceil(4)),
-                since.and_then(Option::as_ref),
+                since.and_then(Option::as_deref),
+                unused,
             )
         })
     }

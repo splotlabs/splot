@@ -1933,7 +1933,8 @@ impl PartitionSearch for TrialCoder<'_, '_> {
     }
 
     /// The allowed partitions of `node`, without those with a leaf that can
-    /// code neither an intra nor an inter block.
+    /// code neither an intra nor an inter block. Without `sdp_chroma_search` a
+    /// chroma node only merges its luma node, where § 5.20.3.2 allows that.
     fn partitions(&self, node: PartitionNode) -> Result<Candidates<PartitionNode>> {
         let options = self.syntax.partition_options(node)?;
         if let Some(implied) = options.implied().filter(|&p| options.allows(p)) {
@@ -1952,11 +1953,8 @@ impl PartitionSearch for TrialCoder<'_, '_> {
         if node.is_chroma_part() && !self.luma.is_empty() && self.preset.sdp_chroma_search == 0 {
             let luma = self.luma.get(&node_hash(node)).copied();
             let merges = |&(p, _): &(Partition, _)| p == Partition::None || Some(p) == luma;
-            allowed.retain(merges);
-            if allowed.is_empty() {
-                return Err(TileWriterError::Shape(
-                    "a chroma node that cannot merge luma",
-                ));
+            if allowed.iter().any(merges) {
+                allowed.retain(merges);
             }
         }
         if let Some(tree) = self.tree.as_ref().filter(|_| !node.is_chroma_part()) {
@@ -2326,7 +2324,6 @@ impl TrialCoder<'_, '_> {
             let gate = self.intra_gate(&leaf, &inter_choices)?;
             let cross_gate = if gate.is_none()
                 && staged
-                && self.preset.ref_intra_margin != u8::MAX
                 && !self.syntax.dpcm_allowed()
                 && self.preset.intra_gate.at(self.coder.context) == u8::MAX
                 && let Some(motion) = self.motion

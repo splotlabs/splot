@@ -1318,6 +1318,7 @@ fn select_hme_refs(sads: &[Option<u32>], backward_mask: u16, margin: u8) -> u16 
 mod tests {
     use super::planes::{Pyramid, matched, next_id};
     use super::*;
+    use crate::encoder_syntax::INTERP_FILTERS;
     use crate::hme::Plane;
     use crate::padded_source::PaddedSource;
     use crate::screen::SourceHashTables;
@@ -1949,6 +1950,29 @@ mod tests {
         decoded.read(0, check).unwrap();
     }
 
+    /// The padded planes give the predictions of the decoder, also across and past the frame edges.
+    fn check_predictions(search: &MotionSearch, syntax: &IntraTileSyntax, (w, h): (u32, u32)) {
+        let (right, bottom) = ((w as usize - 1) & !15, (h as usize - 1) & !15);
+        let corners = [(0, 0), (right, 0), (0, bottom), (right, bottom)];
+        let vectors = [(3, -5), (-20, 41), (8, 6), (-1300, 700), (900, -2000)];
+        let filters = [&INTERP_FILTERS[..], &[InterpolationFilter::Bilinear]].concat();
+        let blocks = [(16, 16), (8, 4), (4, 32), (64, 16)];
+        let blocks = blocks
+            .iter()
+            .flat_map(|&(w, h)| corners.map(|(x, y)| (x, y, w, h)));
+        for (block, &filter) in blocks.flat_map(|block| filters.iter().map(move |f| (block, f))) {
+            for (row, col) in vectors {
+                let motion = (MotionVector { row, col }, filter);
+                by_depth!(search.with_decoded(syntax).unwrap(), (planes, decoded) => {
+                    let [mut padded, mut direct] = [Vec::new(), Vec::new()];
+                    planes.predict_into(&decoded, 0, block, motion, &mut padded).unwrap();
+                    decoded.predict_into(0, block, motion, &mut direct).unwrap();
+                    assert!(padded == direct, "{block:?} {motion:?}");
+                });
+            }
+        }
+    }
+
     /// The SATD of a block does not depend on the predictions that the thread
     /// kept from the measures before it.
     fn check_kept(search: &MotionSearch, syntax: &IntraTileSyntax) {
@@ -2083,7 +2107,7 @@ mod tests {
         use crate::preset::{PRESETS, SCREEN_PRESETS};
         use crate::tile_writer::KeyFrameTileWriter;
 
-        const SIZE: (u32, u32) = (136, 72);
+        const SIZE: (u32, u32) = (134, 70);
         let mut config = crate::Config::new(SIZE.0, SIZE.1);
         config.rate_control = crate::RateControlMode::ConstantQp { qp: 60 };
         let frames = crate::test_support::moving_frames(&config, 3);
@@ -2144,6 +2168,8 @@ mod tests {
                 check_kept(&bytes, syntax);
                 check_kept(&words, word_syntax);
                 if size == SIZE {
+                    check_predictions(&bytes, syntax, size);
+                    check_predictions(&words, word_syntax, size);
                     let pair = source.as_ref().zip(syntax.reference_luma().unwrap());
                     by_depth!(pair.unwrap(), (source, decoded) => {
                         check_edges((&bytes, syntax), source, &decoded);

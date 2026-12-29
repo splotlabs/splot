@@ -120,6 +120,7 @@ type PublishedLeaf = (
 );
 
 /// A saved [`NeighbourMvGrid`] region.
+#[derive(Default)]
 struct GridCheckpoint {
     leaves: usize,
     models: usize,
@@ -133,33 +134,28 @@ fn grid_checkpoint(
     grid: &NeighbourMvGrid,
     (r, c, n4w, n4h): (usize, usize, usize, usize),
     since: Option<&GridCheckpoint>,
-) -> GridCheckpoint {
-    let mut cells = Vec::new();
-    let footprint = grid.raw_footprint(r, c, n4w, n4h);
+    to: &mut GridCheckpoint,
+) {
+    to.cells.clear();
+    to.footprint = grid.raw_footprint(r, c, n4w, n4h);
     let planes = grid.planes();
-    if let Some((rows, cols)) = &footprint {
+    if let Some((rows, cols)) = &to.footprint {
         for row in rows.clone() {
             if let Some(saved) = grid
                 .raw_row_span(row, cols)
                 .and_then(|span| planes.cells.get(span))
             {
-                cells.extend_from_slice(saved);
+                to.cells.extend_from_slice(saved);
             }
         }
     }
-    let (leaves, models) = since.map_or((planes.leaves.len(), planes.models.len()), |since| {
+    (to.leaves, to.models) = since.map_or((planes.leaves.len(), planes.models.len()), |since| {
         (since.leaves, since.models)
     });
-    GridCheckpoint {
-        leaves,
-        models,
-        appended: (
-            planes.leaves.get(leaves..).unwrap_or_default().to_vec(),
-            planes.models.get(models..).unwrap_or_default().to_vec(),
-        ),
-        footprint,
-        cells,
-    }
+    let leaves = planes.leaves.get(to.leaves..).unwrap_or_default();
+    leaves.clone_into(&mut to.appended.0);
+    let models = planes.models.get(to.models..).unwrap_or_default();
+    models.clone_into(&mut to.appended.1);
 }
 
 #[inline]
@@ -391,6 +387,7 @@ pub(crate) struct EncoderInterContexts {
 }
 
 /// A saved [`EncoderInterTile`] region.
+#[derive(Default)]
 pub(crate) struct EncoderInterCheckpoint {
     grid: GridCheckpoint,
     warp_bank: WarpParamBank,
@@ -856,22 +853,24 @@ impl EncoderInterTile {
     }
 
     /// Saves the state a leaf inside `footprint` can change; with `since`, an
-    /// older live checkpoint, it stays valid after a rollback to `since`.
+    /// older live checkpoint, it stays valid after a rollback to `since`. It
+    /// takes the place of `unused`.
     pub(crate) fn checkpoint(
         &self,
         footprint: (usize, usize, usize, usize),
         since: Option<&EncoderInterCheckpoint>,
-    ) -> EncoderInterCheckpoint {
+        unused: Option<Box<EncoderInterCheckpoint>>,
+    ) -> Box<EncoderInterCheckpoint> {
+        let mut to = unused.unwrap_or_default();
+        let grid = since.map(|since| &since.grid);
+        grid_checkpoint(&self.grid, footprint, grid, &mut to.grid);
+        to.warp_bank.clone_from(&self.warp_bank);
+        to.ref_mv_bank.clone_from(&self.ref_mv_bank);
         let kept = since.map_or(self.tip_records.len(), |since| since.tip_records.0);
-        EncoderInterCheckpoint {
-            grid: grid_checkpoint(&self.grid, footprint, since.map(|since| &since.grid)),
-            warp_bank: self.warp_bank.clone(),
-            ref_mv_bank: self.ref_mv_bank.clone(),
-            tip_records: (
-                kept,
-                self.tip_records.get(kept..).unwrap_or_default().to_vec(),
-            ),
-        }
+        to.tip_records.0 = kept;
+        let appended = self.tip_records.get(kept..).unwrap_or_default();
+        appended.clone_into(&mut to.tip_records.1);
+        to
     }
 
     /// The state that the leaves of a superblock change, borrowed for
@@ -953,6 +952,13 @@ impl EncoderInterTile {
     #[cfg(debug_assertions)]
     pub(crate) const fn ref_mv_bank(&self) -> Option<&RefMvBank> {
         self.ref_mv_bank.as_ref()
+    }
+
+    /// The leaf that each grid cell names and the number of leaves, for the debug rollback check.
+    #[cfg(debug_assertions)]
+    pub(crate) fn grid_debug_state(&self) -> (Vec<u32>, usize) {
+        let planes = self.grid.planes();
+        (planes.cells.clone(), planes.leaves.len())
     }
 
     /// The published TIP unit records, for the debug rollback check.

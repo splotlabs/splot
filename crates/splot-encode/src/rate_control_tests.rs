@@ -25,6 +25,7 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
         layer: 0,
         complexity: 50_000,
         min_complexity: 1_000,
+        intra_complexity: 50_000,
         qindex_offset: offset,
         bit_depth: BitDepth::Eight,
         is_screen: false,
@@ -258,6 +259,8 @@ fn a_base_only_plan_leaves_more_for_inter_frames() {
     assert_eq!(qp(64, 150_000, key, 1), qp(8, 150_000, key, 1));
 }
 
+/// A closing plan always adjusts, another one only to an anchor that takes the room
+/// of the frames after it.
 #[test]
 fn a_closing_plan_adjusts_to_the_actual_size_of_the_anchor() {
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
@@ -277,8 +280,10 @@ fn a_closing_plan_adjusts_to_the_actual_size_of_the_anchor() {
             cbr.frame_qp(&frames[1])
         };
         let open = next(u64::MAX, 1_000);
-        assert_eq!(open, next(u64::MAX, 20_000));
-        assert!(next(33, 1_000) < next(33, 20_000));
+        assert_eq!(open, next(u64::MAX, 4_000));
+        assert!(open < next(u64::MAX, 20_000));
+        assert!(next(33, 1_000) < next(33, 4_000));
+        assert!(next(33, 4_000) < next(33, 20_000));
     }
 }
 
@@ -908,8 +913,8 @@ fn static_content_banks_no_unbounded_credit() {
 }
 
 /// A page of drawn text stands still for 60 frames. Then each frame has new
-/// text in seven of its eleven rows, which no motion search finds. VBR stays
-/// under its target. The still page gets a fine qindex, the new text brings it
+/// text in seven of its eleven rows, which no motion search finds. VBR ends
+/// within 1% of its target. The still page gets a fine qindex, the new text brings it
 /// back in four windows, and then it does not swing.
 #[test]
 fn new_text_after_a_still_page_does_not_swing() {
@@ -952,7 +957,7 @@ fn new_text_after_a_still_page(tune: crate::Tune, coarse: u16) {
             qps.extend(packet.stats.iter().map(|stats| stats.qp));
         }
     }
-    assert!(bits <= 50 * 4000, "{bits} bits");
+    assert!(bits.abs_diff(50 * 4000) <= 50 * 40, "{bits} bits");
     assert!(qps[20] <= 8 && qps[63] >= coarse, "{tune:?}: {qps:?}");
     let falls = qps[60..]
         .windows(2)
@@ -1219,19 +1224,166 @@ fn a_cbr_key_leaves_room_for_the_mini_gop_after_it() {
             }
         })
         .collect();
-    let mut cbr = Cbr::new(200, (1000, 500), (30, 1)).unwrap();
-    cbr.plan_window(&window);
-    let sizes: Vec<_> = window[..4]
-        .iter()
-        .map(|info| {
-            let qindex = cbr.frame_qp(info);
-            cbr.vbr.predict(info, qindex)
-        })
-        .collect();
     let room = 200 * 500 + 200_000 / 30;
-    let used = sizes.iter().sum::<u64>();
-    assert!(used <= room, "{sizes:?} in {room} bits");
-    assert!(used > room * 9 / 10, "{sizes:?} in {room} bits");
+    let sizes = |percent: [u64; 2]| -> Vec<u64> {
+        let mut cbr = Cbr::new(200, (1000, 500), (30, 1)).unwrap();
+        cbr.plan_window(&window);
+        let mut code = |info: &FramePlanInfo| {
+            if info.frame_index == 1 {
+                cbr.plan_window(&window[1..]);
+            }
+            let qindex = cbr.frame_qp(info);
+            let percent = percent.get(info.frame_index as usize).unwrap_or(&100);
+            let bits = cbr.vbr.predict(info, qindex) * percent / 100;
+            cbr.update(&stats(info.frame_index, qindex, bits * 9 / 10));
+            cbr.update_show_existing(bits / 10);
+            bits
+        };
+        window[..4].iter().map(&mut code).collect()
+    };
+    for percent in [[100, 100], [70, 100], [100, 70]] {
+        let sizes = sizes(percent);
+        let used = sizes.iter().sum::<u64>();
+        let case = format!("{percent:?}: {sizes:?} in {room} bits");
+        assert!(used <= room, "{case}");
+        assert!(used > room * 9 / 10, "{case}");
+    }
+}
+
+/// The room that a cheap base frame leaves is not only for the frames that it hides:
+/// they share it with the next base frame.
+#[test]
+fn the_frames_after_a_base_frame_leave_room_for_the_next_one() {
+    let buffer_base = |next_base: u64| {
+        let order = [
+            (4, 0),
+            (2, 1),
+            (1, 2),
+            (3, 2),
+            (8, 0),
+            (6, 1),
+            (5, 2),
+            (7, 2),
+        ];
+        let window: Vec<_> = (1..)
+            .zip(order)
+            .map(|(index, (display_index, layer))| FramePlanInfo {
+                display_index,
+                layer,
+                complexity: if display_index == 8 {
+                    next_base
+                } else {
+                    50_000
+                },
+                ..plan(index, FrameType::Inter, 0)
+            })
+            .collect();
+        let mut cbr = Cbr::new(200, (1000, 500), (30, 1)).unwrap();
+        cbr.plan_window(&window);
+        let qindex = cbr.frame_qp(&window[0]);
+        let bits = cbr.vbr.predict(&window[0], qindex);
+        cbr.update(&stats(1, qindex, bits));
+        cbr.frame_qp(&window[1]);
+        cbr.buffer_base
+    };
+    let bases = [50_000, 200_000, 800_000].map(buffer_base);
+    assert!(bases.is_sorted_by(|a, b| a < b), "{bases:?}");
+}
+
+/// Frames that cost almost nothing leave an empty buffer empty, however many of them
+/// are hidden. A key that the buffer reaches empty does not make them coarser.
+#[test]
+fn cheap_frames_in_a_small_buffer_have_no_buffer_limit() {
+    let order = [
+        (16, 0),
+        (8, 1),
+        (4, 2),
+        (2, 3),
+        (1, 4),
+        (3, 4),
+        (6, 3),
+        (5, 4),
+    ];
+    for key in [50_000, 5_000_000] {
+        let mini_gop = order.map(|(display, layer)| (display, layer, FrameType::Inter, 1_000));
+        let next = [
+            (17, 0, FrameType::Key, key),
+            (25, 0, FrameType::Inter, 50_000),
+        ];
+        let window: Vec<_> = (1..)
+            .zip(mini_gop.into_iter().chain(next))
+            .map(
+                |(index, (display_index, layer, kind, complexity))| FramePlanInfo {
+                    display_index,
+                    layer,
+                    complexity,
+                    ..plan(index, kind, 0)
+                },
+            )
+            .collect();
+        let mut cbr = Cbr::new(1000, (133, 133), (30, 1)).unwrap();
+        cbr.plan_window(&window);
+        for info in &window[..5] {
+            let qindex = cbr.frame_qp(info);
+            assert_eq!(
+                cbr.buffer_base, 1,
+                "frame {} before {key}",
+                info.frame_index
+            );
+            cbr.update(&stats(info.frame_index, qindex, 100));
+        }
+    }
+}
+
+/// A base frame with a finer step than its reference also codes the error of the
+/// reference, up to its cost without one. The size of the frame teaches the model the
+/// rest.
+#[test]
+fn a_refined_base_frame_codes_the_error_of_its_reference() {
+    let key = plan(0, FrameType::Key, 0);
+    let base = plan(1, FrameType::Inter, 0);
+    let between = FramePlanInfo {
+        layer: 1,
+        ..plan(2, FrameType::Inter, 0)
+    };
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let [key, base, between] = [key, base, between].map(|info| FramePlanInfo {
+            min_complexity: 25_600,
+            intra_complexity: 1_000_000,
+            bit_depth,
+            ..info
+        });
+        let after = |reference: u16| {
+            let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+            vbr.plan_window(&[key, base, between]);
+            vbr.frame_qp(&key);
+            vbr.update(&stats(0, reference, 20_000));
+            vbr
+        };
+        let sizes = |vbr: &Vbr| [&base, &between].map(|info| vbr.predict(info, 120));
+        let (equal, coarser) = (after(120), after(168));
+        assert_eq!(sizes(&after(100)), sizes(&equal));
+        assert_eq!(sizes(&coarser)[1], sizes(&equal)[1]);
+        let own = step(120, bit_depth) >> (bit_depth.bits() - 8);
+        let error = (own * 3 * 200 * 7 / 10) as f64 / 50_000.0;
+        let growth = sizes(&coarser)[0] as f64 / sizes(&equal)[0] as f64 - 1.0;
+        assert!((growth / error - 1.0).abs() < 0.05, "{growth} for {error}");
+        let growth = sizes(&after(max_qindex(bit_depth)))[0] / sizes(&equal)[0];
+        assert!((19..=20).contains(&growth), "{growth}");
+        let fine = FramePlanInfo {
+            qindex_offset: -48,
+            ..base
+        };
+        let planned: Vec<u64> = equal.plan_sizes(168, [&base, &fine]).collect();
+        assert_eq!(planned[1], sizes(&coarser)[0]);
+
+        let mut vbr = coarser;
+        vbr.frame_qp(&base);
+        let bits = vbr.predict(&base, 120);
+        let model = vbr.predict(&base, 168);
+        vbr.update(&stats(1, 120, bits));
+        assert!(vbr.predict(&base, 168).abs_diff(model) * 100 <= model);
+    }
 }
 
 #[test]

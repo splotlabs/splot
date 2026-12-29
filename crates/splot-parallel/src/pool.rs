@@ -20,6 +20,10 @@ use crate::wake::{IdleWake, Line, WaitOutcome, WaitSignal, on_worker_stack};
 
 /// How long an idle thread spins before it parks: about the time to park and wake again.
 const SPIN_TIME: Duration = Duration::from_micros(20);
+/// How long a thread that expects work soon parks at a time. Where no timer is due, the kernel can
+/// put its core into a deep sleep that takes about as long to leave and empties the caches. Tests
+/// have no limit, so a lost wake stalls them.
+const NAP: Duration = Duration::from_micros(if cfg!(test) { u64::MAX } else { 200 });
 
 thread_local! {
     static CURRENT_POOL: RefCell<Option<Weak<PoolCore>>> = const { RefCell::new(None) };
@@ -228,7 +232,7 @@ impl PoolJob {
     }
 
     fn wait_done(&self) {
-        self.finished.wait_while(|| !self.is_done());
+        self.finished.wait_while(Duration::MAX, || !self.is_done());
     }
 }
 
@@ -299,6 +303,12 @@ impl PoolCore {
             }
         }
         false
+    }
+
+    /// Changes after each new job and item.
+    fn epochs(&self) -> (u64, u64) {
+        let jobs = self.jobs_epoch.0.load(Ordering::Acquire);
+        (self.wake.epoch(), jobs)
     }
 
     fn worker_loop(self: &Arc<Self>, index: usize) {
@@ -420,7 +430,7 @@ impl WorkerPool {
         background: Option<Background>,
     ) -> Result<Self, ParallelError> {
         let threads = thread_count.resolve();
-        let wake = Arc::new(IdleWake::new(threads.get(), SPIN_TIME));
+        let wake = Arc::new(IdleWake::new(threads.get(), SPIN_TIME, NAP));
         let core = Arc::new(PoolCore {
             wake: Arc::clone(&wake),
             background,
@@ -529,9 +539,7 @@ impl WorkerPool {
         core.helpers.wake();
         if in_pool && job.own_items {
             while job.drain(core, None) {}
-            if !core.wake.spin_until(|| job.is_done()) {
-                job.wait_done();
-            }
+            core.wake.wait_until(&job.finished, || job.is_done());
         } else if in_pool {
             Self::help_until_done(job, core, Some(job));
         } else if let Some(own_core) = foreign_core {
@@ -562,30 +570,11 @@ impl WorkerPool {
                 }
         };
         while !job.is_done() {
-            if (!job.urgent && help_core.drain_urgent()) || help() {
-                continue;
+            let seen = help_core.epochs();
+            if (job.urgent || !help_core.drain_urgent()) && !help() {
+                let changed = || job.is_done() || help_core.epochs() != seen;
+                help_core.wake.wait_until(&help_core.helpers, changed);
             }
-            let seen = help_core.wake.epoch();
-            let seen_jobs = help_core.jobs_epoch.0.load(Ordering::Acquire);
-            let mut woke = false;
-            for _ in 0..32 {
-                std::hint::spin_loop();
-                if job.is_done()
-                    || help_core.wake.epoch() != seen
-                    || help_core.jobs_epoch.0.load(Ordering::Acquire) != seen_jobs
-                {
-                    woke = true;
-                    break;
-                }
-            }
-            if woke || help() {
-                continue;
-            }
-            help_core.helpers.wait_once_if(|| {
-                !job.is_done()
-                    && help_core.wake.epoch() == seen
-                    && help_core.jobs_epoch.0.load(Ordering::Acquire) == seen_jobs
-            });
         }
     }
 
@@ -615,15 +604,13 @@ impl WorkerPool {
     pub fn help_urgent_until(&self, done: impl Fn() -> bool) {
         let core = &self.inner.core;
         while !done() {
-            let seen = core.jobs_epoch.0.load(Ordering::Acquire);
+            let seen = core.epochs();
             if core.drain_urgent() {
                 continue;
             }
-            let changed = || done() || core.jobs_epoch.0.load(Ordering::Acquire) != seen;
             core.waiting.0.fetch_add(1, Ordering::Relaxed);
-            if !core.wake.spin_until(changed) {
-                core.helpers.wait_once_if(|| !changed());
-            }
+            let changed = || done() || core.epochs() != seen;
+            core.wake.wait_until(&core.helpers, changed);
             core.waiting.0.fetch_sub(1, Ordering::Relaxed);
         }
     }

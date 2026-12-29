@@ -1079,6 +1079,7 @@ impl Encoder {
                     layer: frame.layer,
                     complexity,
                     min_complexity,
+                    intra_complexity: model.intra_complexity,
                     qindex_offset: offset - boost,
                     bit_depth: self.config.bit_depth,
                     is_screen,
