@@ -29,9 +29,11 @@ use crate::kernels::wiener::{LumaAccumulator, WienerStats};
 use crate::padded_source::{PaddedSource, Source};
 
 mod ccso;
+mod cdef;
 mod gdf;
 mod wiener;
 
+pub(super) use cdef::CdefMeasure;
 use gdf::GdfErrors;
 
 /// A plane and the `(left, top, width, height)` to measure in it.
