@@ -227,7 +227,8 @@ pub struct PresetParams {
     /// frames between hierarchically. A key frame or the end of the input
     /// splits the last frames into powers of two. `8` in every row.
     pub mini_gop_size: u8,
-    /// The mini-GOP of VBR and CBR, at most `mini_gop_size`. `8` in every row of
+    /// The mini-GOP of VBR and CBR, at most `mini_gop_size`. CBR also keeps it, and
+    /// the longer ones, within the frames that the decoder buffer holds. `8` in every row of
     /// natural content. Screen content has `2` at preset 9 and `1` at preset 10,
     /// where a scroll frame far from its reference cannot copy the text.
     pub bitrate_mini_gop_size: u8,
@@ -253,7 +254,7 @@ pub struct PresetParams {
     /// Adaptive mini-GOP sizing, and a temporal model that searches every reference
     /// of the decoded picture buffer. A mini-GOP of more than 2 frames can grow to 32, so the encoder
     /// queues 48 frames, or 64 when `reference_layers` overlaps two mini-GOPs. VBR and
-    /// CBR stop at 16, with half of these queues. It gets shorter, down to 8 frames, while
+    /// CBR stop at 16 and queue 58 frames. It gets shorter, down to 8 frames, while
     /// inter prediction fails in a third of its base frame. Screen content goes down
     /// to 4 frames and allows half of that: pages that scroll gain from it.
     pub tpl_pyramid: bool,
@@ -523,7 +524,8 @@ pub struct PresetParams {
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated
-    /// area grown by this many 8x8 cells; `255` is off. It serves the
+    /// area grown by this many 8x8 cells; `255` is off, as in every screen row: new
+    /// text on a still page has no intra leaf in its reference. It serves the
     /// searches that try intra in each leaf: those with an `intra_gate` of
     /// `255`, and the single pass of `fast_partition` 4.
     pub ref_intra_margin: u8,
