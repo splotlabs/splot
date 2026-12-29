@@ -848,9 +848,9 @@ impl MotionSearch {
     /// Sub-pixel refinement: full 8-neighbour steps when `!fast`, or the
     /// `fast_me` patterns when `fast`. At `fast_me` 0 and 1 the first step probes
     /// both sides of each axis and the diagonal between the cheaper ones. A
-    /// later step probes one side per axis, and their diagonal after a gain: the
-    /// minimum of an axis lies between the best vector and its cheaper side, so
-    /// a move turns that side around.
+    /// later step at `fast_me` 1 probes one side per axis, and their diagonal
+    /// after a gain: the minimum of an axis lies between the best vector and its
+    /// cheaper side, so a move turns that side around.
     #[inline(never)]
     fn subpel_refine(
         &self,
@@ -886,7 +886,8 @@ impl MotionSearch {
         } else {
             &CARDINAL
         };
-        let one_side = fast && self.fast_me <= 1;
+        let diagonal = fast && self.fast_me <= 1;
+        let one_side = fast && self.fast_me == 1;
         let mut side = (0, 0);
         let mut best = (u64::MAX, mv);
         let decoded = by_depth!(map self.with_decoded(syntax)?, (planes, decoded) => {
@@ -913,7 +914,7 @@ impl MotionSearch {
                 let cheaper = |at: usize| if costs[at] <= costs[at + 1] { -1 } else { 1 };
                 side = (cheaper(0), cheaper(2));
             }
-            if one_side && (index == 0 || best.1 != center) {
+            if diagonal && (index == 0 || one_side && best.1 != center) {
                 probe(&mut best, side)?;
             }
             if best.1.row != center.row {
