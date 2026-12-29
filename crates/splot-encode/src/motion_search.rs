@@ -1318,6 +1318,7 @@ fn select_hme_refs(sads: &[Option<u32>], backward_mask: u16, margin: u8) -> u16 
 mod tests {
     use super::planes::{Pyramid, matched, next_id};
     use super::*;
+    use crate::encoder_syntax::INTERP_FILTERS;
     use crate::hme::Plane;
     use crate::padded_source::PaddedSource;
     use crate::screen::SourceHashTables;
@@ -1949,6 +1950,24 @@ mod tests {
         decoded.read(0, check).unwrap();
     }
 
+    /// The padded planes give the predictions of the decoder, also past each frame edge.
+    fn check_predictions(search: &MotionSearch, syntax: &IntraTileSyntax, (w, h): (u32, u32)) {
+        let (right, bottom) = (w as usize - 16, h as usize - 16);
+        let vectors = [(3, -5), (-20, 41), (8, 6), (-1300, 700), (900, -2000)];
+        for (x, y) in [(0, 0), (right, 0), (0, bottom), (right, bottom)] {
+            for (filter, (row, col)) in INTERP_FILTERS.iter().flat_map(|f| vectors.map(|v| (*f, v)))
+            {
+                let motion = (MotionVector { row, col }, filter);
+                by_depth!(search.with_decoded(syntax).unwrap(), (planes, decoded) => {
+                    let (block, mut found) = ((x, y, 16, 16), [Vec::new(), Vec::new()]);
+                    planes.predict_into(&decoded, 0, block, motion, &mut found[0]).unwrap();
+                    decoded.predict_into(0, block, motion, &mut found[1]).unwrap();
+                    assert!(found[0] == found[1], "{block:?} {motion:?}");
+                });
+            }
+        }
+    }
+
     /// The SATD of a block does not depend on the predictions that the thread
     /// kept from the measures before it.
     fn check_kept(search: &MotionSearch, syntax: &IntraTileSyntax) {
@@ -2143,6 +2162,8 @@ mod tests {
                 }
                 check_kept(&bytes, syntax);
                 check_kept(&words, word_syntax);
+                check_predictions(&bytes, syntax, size);
+                check_predictions(&words, word_syntax, size);
                 if size == SIZE {
                     let pair = source.as_ref().zip(syntax.reference_luma().unwrap());
                     by_depth!(pair.unwrap(), (source, decoded) => {

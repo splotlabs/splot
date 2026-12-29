@@ -232,6 +232,37 @@ impl<'a, T: ReconSample> ReferenceLuma<'a, T> {
         Ok(n)
     }
 
+    /// [`Self::predict_into`] from an unscaled `reference` with `pad` copies of its edge samples on
+    /// each side, which are what the decoder reads there.
+    pub(crate) fn predict_padded(
+        &self,
+        (reference, pad): (PlaneSlice<'_, T>, usize),
+        (x, y, w, h): LumaRect,
+        (mv, interp): (MotionVector, InterpolationFilter),
+        predicted: &mut Vec<T>,
+    ) -> super::Result<usize> {
+        const STEP: i32 = 1 << 10;
+        let start = |at: usize, mv: i32| (at + pad) as i32 * STEP + mv * (STEP / 8) + 32;
+        let params = SubpelPredictParams {
+            interp,
+            w,
+            h,
+            start_x: start(x, mv.col),
+            start_y: start(y, mv.row),
+            step_x: STEP,
+            step_y: STEP,
+            first_x: 0,
+            first_y: 0,
+            last_x: reference.width() as i32 - 1,
+            last_y: reference.height() as i32 - 1,
+            bit_depth: self.samples.info().bit_depth(),
+        };
+        let (out, backend) = (front(predicted, w * h), self.samples.backend);
+        subpel_predict_block_strided_into_with(backend, &reference, &params, out, w)
+            .map_err(rule("luma prediction"))?;
+        Ok(w * h)
+    }
+
     /// Calls `read` with the luma of list reference `ref_frame` and the
     /// § 7.11.3.3 parameters of the zero vector at the origin, whose steps
     /// tell the scale of a reference of another size.
