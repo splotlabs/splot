@@ -1072,27 +1072,25 @@ impl Search<'_> {
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)))
     }
 
-    /// The squared error of `planes` after each deblocking trial on the
-    /// reconstruction, in trial order. The trials run in parallel when a
-    /// worker pool is present.
+    /// The squared error of the regions after each trial on the frame `from`
+    /// left, in trial order, and with `keep` its frame. The trials run in
+    /// parallel when a worker pool is present.
     fn trial_sse(
         &self,
+        (from, cdef_indices): (Stage, &[Option<usize>]),
         trials: Vec<FrameFilterParams>,
-        planes: &[Region],
-    ) -> Result<Vec<Vec<u64>>> {
+        measure: (&[Region], bool),
+    ) -> Result<Vec<(Vec<u64>, Option<ReconFrame>)>> {
         map_tiles(self.pool, trials, |params| {
             #[cfg(test)]
-            {
+            if from == Stage::Recon {
                 record_worker_trial(self.trial_counts.as_ref(), |c| &c.deblock);
                 record_trial(self.trial_counts.as_ref(), |c| &c.deblock_total);
             }
             self.cancel.check()?;
             let core = self.header(&params)?;
-            let choices = (&self.cdef_zeros[..], &[][..], None);
-            let trial = self
-                .frames
-                .trial(Stage::Recon, &core, choices, &[], (planes, false))?;
-            Ok(trial.0)
+            let choices = (cdef_indices, &[][..], None);
+            self.frames.trial(from, &core, choices, &[], measure)
         })
     }
 
@@ -1133,7 +1131,9 @@ impl Search<'_> {
                 ..on
             })
             .collect();
-        let ladder_sse = self.trial_sse(trials, &PLANES)?;
+        let recon = (Stage::Recon, &self.cdef_zeros[..]);
+        let ladder_sse = self.trial_sse(recon, trials, (&PLANES, false))?;
+        let ladder_sse: Vec<_> = ladder_sse.into_iter().map(|(sse, _)| sse).collect();
         let (mut planes, mut plane_sse) = if preset.deblock_rd {
             choose_deblock_planes_rd(&off, &ladder, &ladder_sse, (chroma, bits), self.lambda)
         } else {
@@ -1184,8 +1184,9 @@ impl Search<'_> {
                     .collect();
                 let trials: Vec<FrameFilterParams> =
                     candidates.iter().map(|&trial| params_of(trial)).collect();
-                let errors = self.trial_sse(trials, &PLANES[..1])?;
-                for (trial, sse) in candidates.into_iter().zip(errors) {
+                let recon = (Stage::Recon, &self.cdef_zeros[..]);
+                let errors = self.trial_sse(recon, trials, (&PLANES[..1], false))?;
+                for (trial, (sse, _)) in candidates.into_iter().zip(errors) {
                     if split_score(sse[0], trial) < split_score(luma_sse, planes) {
                         (luma_sse, planes) = (sse[0], trial);
                     }
@@ -1244,7 +1245,7 @@ impl Search<'_> {
     #[inline(never)]
     fn cdef_candidate_sse(
         &self,
-        candidates: Vec<(u8, u8)>,
+        candidates: &[(u8, u8)],
         cdef_indices: &[Option<usize>],
         (regions, planes): (&[Region], usize),
         (on_skip, damping, has_chroma, keep_frame): (bool, u8, bool, bool),
@@ -1314,7 +1315,7 @@ impl Search<'_> {
     /// `(0, 0)` measures the deblocked frame without a CDEF run.
     fn cdef_filtered_sse(
         &self,
-        candidates: Vec<(u8, u8)>,
+        candidates: &[(u8, u8)],
         cdef_indices: &[Option<usize>],
         (regions, planes): (&[Region], usize),
         (on_skip, damping, has_chroma, keep_frame): (bool, u8, bool, bool),
@@ -1325,37 +1326,37 @@ impl Search<'_> {
                 .map(|unit| (unit[0], unit[1..].iter().sum()))
                 .collect()
         };
-        let header = |set: CdefStrengthSet| {
-            self.header(&FrameFilterParams {
-                cdef_damping: damping,
-                cdef_strengths: cdef_sets(&[set])?,
-                cdef_on_skip: on_skip,
-                ..FrameFilterParams::default()
-            })
-        };
-        let keep_single = keep_frame && candidates.len() <= 2;
-        let (mut kept, mut sse) = (None, Vec::with_capacity(candidates.len()));
-        for (pri, sec) in candidates {
-            if (pri, sec) == (0, 0) {
-                sse.push(per_unit(self.frames.sse(Stage::Deblocked, regions)));
-                continue;
-            }
+        let set = |(pri, sec): (u8, u8)| {
             let (uv_pri, uv_sec) = if has_chroma { (pri, sec) } else { (0, 0) };
-            let set = CdefStrengthSet {
+            CdefStrengthSet {
                 y_pri_strength: pri,
                 y_sec_strength: sec,
                 uv_pri_strength: uv_pri,
                 uv_sec_strength: uv_sec,
-            };
-            let (unit_sse, frame) = self.frames.trial(
-                Stage::Deblocked,
-                &header(set)?,
-                (cdef_indices, &[][..], None),
-                &[],
-                (regions, keep_single),
-            )?;
-            sse.push(per_unit(unit_sse));
-            kept = frame.map(|frame| (set, frame)).or(kept);
+            }
+        };
+        let measure = (regions, keep_frame && candidates.len() <= 2);
+        let sets = candidates.iter().filter(|&&pair| pair != (0, 0));
+        let sets: Vec<_> = sets.map(|&pair| set(pair)).collect();
+        let mut trials = Vec::with_capacity(sets.len());
+        for &set in &sets {
+            trials.push(FrameFilterParams {
+                cdef_damping: damping,
+                cdef_strengths: cdef_sets(&[set])?,
+                cdef_on_skip: on_skip,
+                ..FrameFilterParams::default()
+            });
+        }
+        let trials = self.trial_sse((Stage::Deblocked, cdef_indices), trials, measure)?;
+        let mut trials = sets.into_iter().zip(trials);
+        let (mut kept, mut sse) = (None, Vec::with_capacity(candidates.len()));
+        for &pair in candidates {
+            if pair == (0, 0) {
+                sse.push(per_unit(self.frames.sse(Stage::Deblocked, regions)));
+            } else if let Some((set, (errors, frame))) = trials.next() {
+                sse.push(per_unit(errors));
+                kept = frame.map(|frame| (set, frame)).or(kept);
+            }
         }
         Ok((sse, kept))
     }
@@ -1396,15 +1397,15 @@ impl Search<'_> {
             return Ok((0, FrameFilterParams::default(), Vec::new(), None));
         }
         let (sse, kept_frame) = self.cdef_candidate_sse(
-            candidates.clone(),
+            &candidates,
             &coded,
             (&regions, planes),
             (on_skip, damping, has_chroma, max_sets == 1),
         )?;
         self.cancel.check()?;
         let chroma = if has_chroma { candidates.len() } else { 1 };
-        let pairs: Vec<(usize, usize)> = (0..candidates.len())
-            .flat_map(|y| (0..chroma).map(move |uv| (y, uv)))
+        let pairs: Vec<(usize, usize)> = (0..candidates.len() * chroma)
+            .map(|at| (at / chroma, at % chroma))
             .filter(|&(y, uv)| !tie_chroma || uv == y.min(chroma - 1))
             .collect();
         let measured = sse.first().map_or(0, Vec::len);
