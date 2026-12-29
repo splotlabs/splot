@@ -224,6 +224,19 @@ fn flash(flash: core::ops::Range<u64>) -> [SceneChange; 2] {
     [cut(flash.start), change(flash, ChangeKind::Return, 0)]
 }
 
+#[test]
+fn a_limit_shortens_the_next_plans_but_not_the_mini_gop_size() {
+    let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 8);
+    let mut plan = |limit| {
+        planner.set_mini_gop_limit(limit);
+        let len = planner.next_len(50, false).unwrap();
+        planner.plan(len).unwrap();
+        assert_eq!(planner.mini_gop_size(), 8);
+        len
+    };
+    assert_eq!([255, 255, 2, 2, 255].map(&mut plan), [1, 8, 2, 2, 8]);
+}
+
 /// No mini-GOP ends in a flash, except one that a flash fills. One with repeats
 /// or up to an open-loop key frame keeps its length.
 #[test]

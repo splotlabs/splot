@@ -163,7 +163,7 @@ impl GopPlanner {
                 }
                 coded += 1;
                 last_coded = display;
-                if coded == self.mini_gop_size {
+                if coded == self.longest_plan() {
                     return usize::try_from(last_coded - first + 1).ok();
                 }
             }
