@@ -15,6 +15,8 @@ use super::{LeafRefine, Levels, PRESETS, PresetParams};
 /// search saves 1% of the work and costs 0.26% of the bits. The key frame of p8
 /// has the partition search of p7, because the other frames predict from it:
 /// this saves 17% to 37% of the bits and doubles the work.
+/// Every row searches intra where the reference has none (`ref_intra_margin`): text that
+/// appears on a still page needs palettes and copies.
 /// Secondary transforms are off: they save 0.2% of the bits for 1.7% of the work.
 pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
     let mut rows = PRESETS;
@@ -76,6 +78,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 natural.pd0_leaf_bits
             },
             intra_gate: Levels::all(255),
+            ref_intra_margin: 255,
             ext_partitions: if i < 4 { 1 } else { 0 },
             ext_three_way_margin: if i < 4 { 4 } else { 0 },
             intra_modes: match i {

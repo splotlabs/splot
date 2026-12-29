@@ -523,7 +523,8 @@ pub struct PresetParams {
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated
-    /// area grown by this many 8x8 cells; `255` is off. It serves the
+    /// area grown by this many 8x8 cells; `255` is off, as in every screen row: new
+    /// text on a still page has no intra leaf in its reference. It serves the
     /// searches that try intra in each leaf: those with an `intra_gate` of
     /// `255`, and the single pass of `fast_partition` 4.
     pub ref_intra_margin: u8,
