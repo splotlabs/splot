@@ -1950,5 +1950,162 @@ fn screen_still_and_scroll_vbr_and_cbr_match_crf() {
     assert!(underflows(&cbr_units, u64::from(target), (4000, 2000)).is_empty());
 }
 
+/// Mapping from public [`Config`] and [`RateControlMode`] variants to the
+/// internal `(RateGoal, BufferConstraint, StreamExtent, RateEvidence)` contract.
+#[test]
+fn rate_request_maps_all_modes_and_constraints() {
+    let base = Config::new(64, 64);
+
+    let mut lossless = base.clone();
+    lossless.rate_control = RateControlMode::ConstantQp { qp: 0 };
+    let req = RateRequest::from_config(&lossless);
+    assert_eq!(req.goal, RateGoal::FixedQp { qp: 0 });
+    assert_eq!(req.buffer, None);
+    assert_eq!(req.extent, StreamExtent::Unknown);
+    assert!(!req.has_target_bitrate());
+    assert!(req.is_unconstrained_quality());
+    assert_eq!(req.max_bitrate_kbps(), None);
+
+    let mut cqp = base.clone();
+    cqp.rate_control = RateControlMode::ConstantQp { qp: 80 };
+    let req = RateRequest::from_config(&cqp);
+    assert_eq!(req.goal, RateGoal::FixedQp { qp: 80 });
+    assert_eq!(req.buffer, None);
+    assert!(req.is_unconstrained_quality());
+    assert_eq!(req.buffer_mini_gop_size(), u8::MAX);
+
+    let mut crf = base.clone();
+    crf.rate_control = RateControlMode::Crf { crf: 28 };
+    let req = RateRequest::from_config(&crf);
+    assert_eq!(req.goal, RateGoal::Quality { crf: 28 });
+    assert_eq!(req.buffer, None);
+    assert!(!req.has_target_bitrate());
+    assert!(req.is_unconstrained_quality());
+    assert_eq!(req.max_bitrate_kbps(), None);
+
+    let mut capped = base.clone();
+    capped.rate_control = RateControlMode::CappedCrf {
+        crf: 28,
+        max_bitrate_kbps: 500,
+        buffer_ms: 1000,
+        initial_ms: 250,
+    };
+    capped.cbr_padding = true;
+    let req = RateRequest::from_config(&capped);
+    assert_eq!(req.goal, RateGoal::Quality { crf: 28 });
+    assert_eq!(
+        req.buffer,
+        Some(BufferConstraint {
+            bitrate_kbps: 500,
+            buffer_ms: 1000,
+            initial_ms: 250,
+            capacity_bits: 500_000,
+            initial_bits: 125_000,
+            padding: false,
+        })
+    );
+    assert!(!req.has_target_bitrate());
+    assert!(!req.is_unconstrained_quality());
+    assert_eq!(req.max_bitrate_kbps(), Some(500));
+
+    let mut vbr_1p = base.clone();
+    vbr_1p.rate_control = RateControlMode::Vbr { bitrate_kbps: 412 };
+    vbr_1p.frame_count_hint = Some(130);
+    let req = RateRequest::from_config(&vbr_1p);
+    assert_eq!(req.goal, RateGoal::Average { bitrate_kbps: 412 });
+    assert_eq!(req.buffer, None);
+    assert_eq!(req.extent, StreamExtent::Hint(130));
+    assert!(!req.evidence.has_first_pass_energy);
+    assert!(req.has_target_bitrate());
+    assert!(!req.is_unconstrained_quality());
+    assert_eq!(req.max_bitrate_kbps(), Some(412));
+
+    let mut vbr_2p = vbr_1p.clone();
+    vbr_2p.first_pass = vec![0, 1_200, 800];
+    let req = RateRequest::from_config(&vbr_2p);
+    assert!(req.evidence.has_first_pass_energy);
+
+    let mut vbr_zero = vbr_1p;
+    vbr_zero.first_pass = vec![0, 0];
+    let req = RateRequest::from_config(&vbr_zero);
+    assert!(!req.evidence.has_first_pass_energy);
+
+    for (padding, low_delay, expected_delay) in [(false, false, 57), (true, true, 0)] {
+        let mut cbr = base.clone();
+        cbr.rate_control = RateControlMode::Cbr {
+            bitrate_kbps: 300,
+            buffer_ms: 500,
+            initial_ms: 100,
+        };
+        cbr.cbr_padding = padding;
+        if low_delay {
+            cbr.preset_overrides = vec![
+                ("mini_gop_size".to_owned(), "1".to_owned()),
+                ("bitrate_mini_gop_size".to_owned(), "1".to_owned()),
+                ("lookahead_frames".to_owned(), "1".to_owned()),
+            ];
+        }
+        let req = RateRequest::from_config(&cbr);
+        assert_eq!(req.goal, RateGoal::Track { bitrate_kbps: 300 });
+        assert_eq!(
+            req.buffer,
+            Some(BufferConstraint {
+                bitrate_kbps: 300,
+                buffer_ms: 500,
+                initial_ms: 100,
+                capacity_bits: 150_000,
+                initial_bits: 30_000,
+                padding,
+            })
+        );
+        assert!(req.has_target_bitrate());
+        assert!(!req.is_unconstrained_quality());
+        assert_eq!(req.max_bitrate_kbps(), Some(300));
+        let enc = Encoder::new(cbr).unwrap();
+        assert_eq!(enc.packet_delay().frames, expected_delay);
+    }
+
+    let custom = req.with_custom_controller(true);
+    assert!(!custom.is_unconstrained_quality());
+    assert!(!crf_custom_is_unconstrained(&crf));
+}
+
+fn crf_custom_is_unconstrained(config: &Config) -> bool {
+    RateRequest::from_config(config)
+        .with_custom_controller(true)
+        .is_unconstrained_quality()
+}
+
+/// [`StreamExtent`] distinguishes open streams, non-verified `--limit` hints,
+/// verified regular-file lengths, and drained end-of-stream states.
+#[test]
+fn stream_extent_separates_hint_from_verified_length() {
+    use crate::cli_driver::input_stream_extent;
+
+    assert_eq!(input_stream_extent(None, u64::MAX), StreamExtent::Unknown);
+    assert_eq!(input_stream_extent(None, 25), StreamExtent::Hint(25));
+    assert_eq!(
+        input_stream_extent(Some(100), u64::MAX),
+        StreamExtent::Verified(100)
+    );
+    assert_eq!(
+        input_stream_extent(Some(100), 25),
+        StreamExtent::Verified(25)
+    );
+    assert_eq!(
+        input_stream_extent(Some(10), 25),
+        StreamExtent::Verified(10)
+    );
+
+    for (extent, expected) in [
+        (StreamExtent::Unknown, None),
+        (StreamExtent::Hint(12), Some(12)),
+        (StreamExtent::Verified(34), Some(34)),
+        (StreamExtent::Drained(56), Some(56)),
+    ] {
+        assert_eq!(extent.legacy_hint(), expected);
+    }
+}
+
 #[path = "rate_control_padding_tests.rs"]
 mod padding;
