@@ -156,6 +156,36 @@ fn weighted_forward_screen_test_excludes_older_displays() {
 }
 
 #[test]
+fn weighted_late_switch_distinguishes_complete_runs_and_surplus() {
+    let active = |opening, debt: i64, frames: &[FramePlanInfo]| {
+        let mut vbr = Vbr::new(120, (30, 1)).unwrap().with_first_pass(&[1; 30]);
+        vbr.opening = opening;
+        vbr.screen_clock = true;
+        vbr.excess = debt;
+        vbr.plan_window(frames);
+        vbr.screen_motion
+    };
+    let mut group: Vec<_> = (8..=16)
+        .map(|i| FramePlanInfo {
+            is_screen: true,
+            ..plan(i, FrameType::Inter, 0)
+        })
+        .collect();
+    group[1..].reverse();
+    assert!(active(Opening::Through, 0, &group));
+    assert!(!active(Opening::Through, 0, &group[..8]));
+    assert!(!active(Opening::Saved, -32_000, &group));
+    assert!(active(Opening::Saved, -32_001, &group[..2]));
+    assert!(!active(Opening::Saved, -32_001, &group[..1]));
+    group[0].group_end = 16;
+    assert!(!active(Opening::Through, 0, &group));
+    group[0].frame_type = FrameType::Key;
+    for mode in [Opening::Saved, Opening::Through] {
+        assert!(active(mode, 0, &group));
+    }
+}
+
+#[test]
 fn weighted_page_carry_replaces_clipped_drift_only_after_a_late_switch() {
     let mut vbr = Vbr::new(96, (30, 1)).unwrap().with_first_pass(&[1; 96]);
     vbr.screen_clock = true;

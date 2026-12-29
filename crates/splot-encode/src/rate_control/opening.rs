@@ -98,6 +98,8 @@ pub(super) enum Opening {
     Run(u64),
     Warm(u16),
     Forward,
+    Through,
+    Saved,
 }
 
 fn equivalent(probe: u64, trial: u64, elastic: bool) -> u64 {
@@ -152,6 +154,8 @@ impl Opening {
             Ok("pair") => Self::Run(2),
             Ok("warm") => Self::Warm(q(false)),
             Ok("forward") => Self::Forward,
+            Ok("through") => Self::Through,
+            Ok("saved") => Self::Saved,
             _ => {
                 return Err(Error::Unsupported {
                     what: "unknown opening experiment",
@@ -161,10 +165,11 @@ impl Opening {
     }
 
     pub(super) fn sampling(self) -> bool {
-        matches!(
-            self,
-            Self::Forward | Self::Transition | Self::Run(_) | Self::Warm(_)
-        )
+        self.forward() || matches!(self, Self::Transition | Self::Run(_) | Self::Warm(_))
+    }
+
+    pub(super) fn forward(self) -> bool {
+        matches!(self, Self::Forward | Self::Through | Self::Saved)
     }
 
     pub(super) fn span(self) -> u64 {

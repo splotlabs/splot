@@ -1089,7 +1089,7 @@ impl RateController for Vbr {
         }
         let key = first.frame_type == FrameType::Key;
         if key || (first.is_screen && self.sample_screen_rows() && detailed_inter(first)) {
-            let (start, end) = if !key && self.opening == Opening::Forward {
+            let (start, end) = if !key && self.opening.forward() {
                 let start = first.display_index.saturating_add(1);
                 (start, start.saturating_add(VBR_HORIZON_FRAMES as u64))
             } else {
@@ -1114,7 +1114,15 @@ impl RateController for Vbr {
                     || self.opening == Opening::Residual
                     || self.opening.sampling())
                 && group.peek().is_some()
-                && group.all(detailed_inter);
+                && group.all(detailed_inter)
+                && (key
+                    || match self.opening {
+                        Opening::Through => {
+                            rest.iter().filter(in_group).count() == VBR_HORIZON_FRAMES as usize
+                        }
+                        Opening::Saved => self.excess < -self.drift_limits.0,
+                        _ => true,
+                    });
             self.after_page = self.screen_motion && !key && self.planned_end != 0;
             if self.screen_motion && key {
                 self.screen_key_limit = self.frame_bits * SCREEN_KEY_HORIZON_FRAMES;
