@@ -284,6 +284,8 @@ pub(crate) struct SceneChange {
 pub(crate) struct GopPlanner {
     keyint: u64,
     mini_gop_size: u64,
+    /// See [`Self::set_mini_gop_limit`].
+    mini_gop_limit: u64,
     /// [`crate::preset::PresetParams::reference_layers`].
     reference_layers: u8,
     slots: [Option<Slot>; MAX_REF_SLOTS],
@@ -392,6 +394,7 @@ impl GopPlanner {
         Self {
             keyint: u64::from(keyint.get()),
             mini_gop_size: u64::from(mini_gop_size.max(1)),
+            mini_gop_limit: u64::MAX,
             reference_layers: u8::MAX,
             slots: [None; MAX_REF_SLOTS],
             ref_slots: DEFAULT_REF_SLOTS,
@@ -672,6 +675,17 @@ impl GopPlanner {
         self.window_end = (next + frames as u64).saturating_sub(1);
     }
 
+    /// Keeps the mini-GOPs of the next plans to `frames` frames, for a decoder buffer
+    /// that holds no more.
+    pub(crate) fn set_mini_gop_limit(&mut self, frames: u8) {
+        self.mini_gop_limit = u64::from(frames.max(1));
+    }
+
+    /// The coded frames of the longest mini-GOP that the next plan can have.
+    fn longest_plan(&self) -> u64 {
+        self.mini_gop_size.min(self.mini_gop_limit)
+    }
+
     /// The input frames that the next plan reads, see [`Self::set_window`].
     pub(crate) fn window(&self) -> usize {
         let frames = (self.window_end + 1).saturating_sub(self.next_display);
@@ -834,7 +848,7 @@ impl GopPlanner {
     pub(crate) fn next_len(&self, queued: usize, ended: bool) -> Option<usize> {
         let span = self.next_span(queued, ended)?;
         let whole =
-            span as u64 >= self.mini_gop_size || self.sef_repeat || self.reaches_open_loop_key();
+            span as u64 >= self.longest_plan() || self.sef_repeat || self.reaches_open_loop_key();
         Some(self.len_off_flash(if whole { span } else { 1 << span.ilog2() }))
     }
 
@@ -856,7 +870,7 @@ impl GopPlanner {
         if self.sef_repeat {
             return self.next_len_with_repeats(queued, ended, to_end);
         }
-        let wanted = usize::try_from(to_end.min(self.mini_gop_size)).unwrap_or(usize::MAX);
+        let wanted = usize::try_from(to_end.min(self.longest_plan())).unwrap_or(usize::MAX);
         (queued >= wanted || ended).then_some(queued.min(wanted))
     }
 

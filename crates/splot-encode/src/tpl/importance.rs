@@ -35,41 +35,61 @@ struct Sums {
     visibility: (i64, i64),
 }
 
-impl FrameImportance<'_> {
-    /// The sums of the blocks in the `(x, y, width, height)` luma rectangle. Each block
-    /// counts once in the visibility, and not at all if it has none.
-    fn sums(&self, (x, y, w, h): Rectangle) -> Sums {
-        let (cols, rows, side) = self.grid;
-        (y / side..(y + h).div_ceil(side).min(rows))
-            .flat_map(|r| (x / side..(x + w).div_ceil(side).min(cols)).map(move |c| r * cols + c))
-            .filter_map(|i| self.logs.get(i))
-            .fold(Sums::default(), |sums, block| {
-                let add = |(sum, weights): (i64, i64), log2: u16, weight: i64| {
-                    (sum + i64::from(log2) * weight, weights + weight)
-                };
-                let weight = i64::from(block.weight);
-                let visible = i64::from(block.visibility > 0);
-                Sums {
-                    importance: add(sums.importance, block.log2, weight),
-                    visibility: add(sums.visibility, block.visibility, visible),
-                }
-            })
+impl Sums {
+    /// The sums with `block`. It counts once in the visibility, and not at all if it
+    /// has none.
+    fn with(self, block: BlockLog) -> Self {
+        let add = |(sum, weights): (i64, i64), log2: u16, weight: i64| {
+            (sum + i64::from(log2) * weight, weights + weight)
+        };
+        let visible = i64::from(block.visibility > 0);
+        Self {
+            importance: add(self.importance, block.log2, i64::from(block.weight)),
+            visibility: add(self.visibility, block.visibility, visible),
+        }
     }
 
-    /// The lambda move in Q8 octaves of `blocks` inside `outer` blocks, scaled by the
-    /// strengths: to finer steps with more importance and with more visible errors.
+    /// The mean importance and the mean visibility, 0 without weights.
+    fn means(self) -> (i32, i32) {
+        let mean = |(sum, weights): (i64, i64)| (sum / weights.max(1)) as i32;
+        (mean(self.importance), mean(self.visibility))
+    }
+}
+
+impl FrameImportance<'_> {
+    /// The sums of the blocks in the `(x, y, width, height)` luma rectangle.
+    fn sums(&self, (x, y, w, h): Rectangle) -> Sums {
+        let (cols, rows, side) = self.grid;
+        let (first, end) = (x / side, (x + w).div_ceil(side).min(cols));
+        let mut sums = Sums::default();
+        for row in y / side..(y + h).div_ceil(side).min(rows) {
+            let blocks = self.logs.get(row * cols + first..row * cols + end);
+            for &block in blocks.unwrap_or_default() {
+                sums = sums.with(block);
+            }
+        }
+        sums
+    }
+
+    /// The [`Sums::means`] of all blocks.
+    fn means(&self) -> (i32, i32) {
+        let blocks = self.logs.iter().copied();
+        blocks.fold(Sums::default(), Sums::with).means()
+    }
+
+    /// The lambda move in Q8 octaves of `blocks` inside blocks with the [`Sums::means`]
+    /// `outer`, scaled by the strengths: to finer steps with more importance and with more visible errors.
     /// The part of the importance is bounded at [`MAX_SUPERBLOCK_MOVE`].
-    fn lambda_log2(&self, blocks: Sums, outer: Sums) -> i32 {
+    fn lambda_log2(&self, blocks: Sums, outer: (i32, i32)) -> i32 {
         const MAX_LOG2: i32 = MAX_SUPERBLOCK_MOVE * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i32;
-        let above = |blocks: (i64, i64), outer: (i64, i64), strength: u8| {
-            let mean = |(sum, weights): (i64, i64)| (sum / weights.max(1)) as i32;
-            if blocks.1 == 0 {
+        let above = |(sum, weights): (i64, i64), outer: i32, strength: u8| {
+            if weights == 0 {
                 return 0;
             }
-            (mean(blocks) - mean(outer)) * i32::from(strength) / 100
+            ((sum / weights) as i32 - outer) * i32::from(strength) / 100
         };
-        let importance = above(blocks.importance, outer.importance, self.strength);
-        let visibility = above(blocks.visibility, outer.visibility, self.xpsnr_aq);
+        let importance = above(blocks.importance, outer.0, self.strength);
+        let visibility = above(blocks.visibility, outer.1, self.xpsnr_aq);
         -importance.clamp(-MAX_LOG2, MAX_LOG2) - visibility
     }
 
@@ -81,8 +101,7 @@ impl FrameImportance<'_> {
         &self,
         (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
     ) -> Vec<(i16, i16)> {
-        let (width, height) = (self.grid.0 * self.grid.2, self.grid.1 * self.grid.2);
-        let frame = self.sums((0, 0, width, height));
+        let frame = self.means();
         (0..sb_rows * sb_cols)
             .map(|i| (i % sb_cols * sb_luma, i / sb_cols * sb_luma))
             .map(|(x, y)| self.sums((x, y, sb_luma, sb_luma)))
@@ -96,9 +115,12 @@ impl FrameImportance<'_> {
     /// content, like the rate model of the frame; those of its modes do not move.
     pub(crate) fn moved_complexity(&self, costs: &[u32], is_screen: bool) -> u64 {
         let halvings = if is_screen { 4 } else { 2 };
-        let blocks = costs.iter().zip(self.superblock_quant(self.grid));
+        let frame = self.means();
+        let blocks = costs.iter().zip(self.logs);
         blocks
-            .map(|(&cost, (_, lambda_log2))| {
+            .map(|(&cost, &block)| {
+                let block = Sums::default().with(block);
+                let (_, lambda_log2) = quant_of(self.lambda_log2(block, frame));
                 let residual = u64::from(cost.saturating_sub(MIN_BLOCK_COMPLEXITY));
                 u64::from(cost) - residual
                     + times_exp2(residual, -i32::from(lambda_log2) / halvings)
@@ -111,7 +133,8 @@ impl FrameImportance<'_> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SuperblockImportance<'a> {
     frame: FrameImportance<'a>,
-    superblock: Sums,
+    /// The [`Sums::means`] of the superblock.
+    superblock: (i32, i32),
     lambda: Lambda,
 }
 
@@ -119,14 +142,14 @@ impl<'a> SuperblockImportance<'a> {
     pub(crate) fn new(frame: FrameImportance<'a>, lambda: Lambda) -> Self {
         Self {
             frame,
-            superblock: Sums::default(),
+            superblock: (0, 0),
             lambda,
         }
     }
 
     /// Moves to the `superblock` luma rectangle, which codes at `lambda`.
     pub(crate) fn start(&mut self, superblock: Rectangle, lambda: Lambda) {
-        (self.superblock, self.lambda) = (self.frame.sums(superblock), lambda);
+        (self.superblock, self.lambda) = (self.frame.sums(superblock).means(), lambda);
     }
 
     /// The lambda of the leaf at the luma rectangle `leaf`: it moves with its
