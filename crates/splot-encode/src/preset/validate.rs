@@ -71,6 +71,13 @@ impl PresetParams {
         }
     }
 
+    /// Whether frames with TCQ code their own quantizer step. It needs TCQ in
+    /// every frame: with TCQ in the reference frames only, the larger step
+    /// lowers the luma quality that all other frames predict from.
+    pub(crate) fn tcq_own_step(&self) -> bool {
+        self.tcq.values().iter().all(|&on| on)
+    }
+
     /// `[y_dc_delta_q, u_delta_q, v_delta_q]`, the plane quantizer deltas of every frame.
     pub(crate) const fn plane_delta_q(&self) -> [i8; 3] {
         [self.y_dc_delta_q, self.u_delta_q, self.v_delta_q]
