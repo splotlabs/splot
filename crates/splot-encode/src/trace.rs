@@ -228,7 +228,7 @@ pub struct FrameAttempt {
 #[non_exhaustive]
 pub enum FrameOutcome {
     /// The coding took more than [`FrameAttempt::buffer_room_bits`], or less than half
-    /// of it after a larger one in CBR. The encoder coded the frame again.
+    /// of it after a larger one in CBR or capped CRF. The encoder coded the frame again.
     Recoded,
     /// The coding is in the output.
     Committed(CommittedFrame),
