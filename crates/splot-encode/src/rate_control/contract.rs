@@ -111,8 +111,15 @@ impl StreamExtent {
         }
     }
 
-    /// Frame count passed to legacy key-group clamping until duration
-    /// conservation decouples `Hint` from `Verified`.
+    /// Verified total frame count when the extent is exact (`Verified` or `Drained`).
+    pub(crate) const fn verified_total(self) -> Option<u64> {
+        match self {
+            Self::Verified(frames) | Self::Drained(frames) => Some(frames),
+            Self::Unknown | Self::Hint(_) => None,
+        }
+    }
+
+    /// Advisory or verified frame count for progress display and key-group clamping.
     pub(crate) const fn legacy_hint(self) -> Option<u64> {
         match self {
             Self::Unknown => None,

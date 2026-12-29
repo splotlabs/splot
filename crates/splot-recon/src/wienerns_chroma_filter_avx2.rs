@@ -147,9 +147,9 @@ fn at<'a, S>(window: &Window<'a, S>, dy: isize, dx: isize) -> Option<&'a [S; 16]
 
 /// The tap weights by pair, with every center subtraction folded into `center`.
 /// Each chroma pair subtracts its center twice and each luma tap once.
-pub(super) struct PairVectors {
-    weights: [__m256i; 9],
-    center: __m256i,
+pub(super) struct PairVectors<V = __m256i> {
+    pub(super) weights: [V; 9],
+    pub(super) center: V,
     pub(super) luma_pairs: usize,
 }
 
@@ -159,25 +159,66 @@ fearless_simd::kernel!(
         t: Avx2,
         coeffs: &[i16; WIENER_NS_CHROMA_COEFFS],
     ) -> Option<PairVectors> {
-        let _ = t;
-        let (uv, y) = coeffs.split_at(WIENER_NS_CHROMA_COEFF_SLOTS);
-        let sum = |taps: &[i16]| taps.iter().copied().map(i32::from).sum::<i32>();
-        let uv_center = i16::try_from((1 << WIENER_NS_PREC_BITS) - 2 * sum(uv)).ok()?;
-        let y_center = i16::try_from(-sum(y)).ok()?;
-        let word = |low: i16, high: i16| i32::from(low as u16) | (i32::from(high) << 16);
-        let words: [i32; 9] =
-            core::array::from_fn(|pair| word(coeffs[2 * pair], coeffs[2 * pair + 1]));
-        Some(PairVectors {
-            weights: words.map(|word| _mm256_set1_epi32(word)),
-            center: _mm256_set1_epi32(word(uv_center, y_center)),
-            luma_pairs: match y.iter().rposition(|&coeff| coeff != 0) {
-                None => 0,
-                Some(0..4) => 2,
-                Some(_) => 6,
-            },
-        })
+        broadcast_pairs(t, coeffs, |word| _mm256_set1_epi32(word))
     }
 );
+
+#[inline(always)]
+pub(super) fn broadcast_pairs<S: Simd, V>(
+    simd: S,
+    coeffs: &[i16; WIENER_NS_CHROMA_COEFFS],
+    broadcast: impl Fn(i32) -> V,
+) -> Option<PairVectors<V>> {
+    use fearless_simd::{Bytes as _, i16x8, i32x4};
+    let y = &coeffs[WIENER_NS_CHROMA_COEFF_SLOTS..];
+    let dot = {
+        #[inline(always)]
+        |taps: &[i16; 8], weights: [i16; 8]| {
+            simd.pairwise_dot_product_i16x8(
+                i16x8::load_array_ref(simd, taps),
+                i16x8::load_array(simd, weights),
+            )
+        }
+    };
+    let uv_total = dot(coeffs.first_chunk()?, [2, 2, 2, 2, 2, 2, 0, 0]).reduce_sum();
+    let y_total = (dot(y.first_chunk()?, [1, 1, 1, 1, 0, 0, 0, 0]) + dot(y.last_chunk()?, [1; 8]))
+        .reduce_sum();
+    let uv_center = i16::try_from((1 << WIENER_NS_PREC_BITS) - uv_total).ok()?;
+    let y_center = i16::try_from(-y_total).ok()?;
+    let center = i32::from(uv_center as u16) | (i32::from(y_center) << 16);
+    let packed = {
+        #[inline(always)]
+        |words: &[i16; 8]| -> [i32; 4] {
+            i16x8::load_array_ref(simd, words)
+                .bitcast::<i32x4<S>>()
+                .into()
+        }
+    };
+    let [p0, p1, p2, p3] = packed(coeffs.first_chunk()?);
+    let [p4, p5, p6, p7] = packed(coeffs[8..].first_chunk()?);
+    let words = [
+        p0,
+        p1,
+        p2,
+        p3,
+        p4,
+        p5,
+        p6,
+        p7,
+        packed(coeffs.last_chunk()?)[3],
+    ];
+    Some(PairVectors {
+        weights: words.map(&broadcast),
+        center: broadcast(center),
+        luma_pairs: if y[4..] != [0; 8] {
+            6
+        } else if y[..4] != [0; 4] {
+            2
+        } else {
+            0
+        },
+    })
+}
 
 macro_rules! chroma_lanes {
     ($chroma:expr, $luma:expr, $pairs:expr, $max_sample:expr) => {{

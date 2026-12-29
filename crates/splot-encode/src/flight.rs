@@ -782,10 +782,25 @@ impl Encoder {
             coder.past = past;
         }
         let mut past = coder.past.clone();
+        let frame_bps = self
+            .rc_request
+            .goal
+            .bitrate_kbps()
+            .map(|k| u64::from(k) * 1000);
         for frame in &frames {
             past.plan(&frame.plan);
+            let reserve = frame_bps.map_or(0, |bps| {
+                i128::from(crate::rate_control::allocator::clock_interval(
+                    frame
+                        .plan
+                        .display_index
+                        .saturating_sub(self.seq_display_base),
+                    bps,
+                    self.rc_request.frame_rate,
+                ))
+            });
             self.ledger
-                .admit(frame.plan.frame_index, 0, 0, false)
+                .admit(frame.plan.frame_index, reserve, 0, false)
                 .map_err(|_| Error::Unsupported {
                     what: "duplicate rate-control frame reservation",
                 })?;

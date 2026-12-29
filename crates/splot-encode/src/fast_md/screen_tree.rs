@@ -76,6 +76,8 @@ struct Palettes {
 struct Node {
     cost: f32,
     partition: Partition,
+    /// The reference whose moved samples give the block its cost as one leaf.
+    moved: Option<usize>,
 }
 
 /// The cheapest luma tree of halves of a 64x64 superblock.
@@ -98,6 +100,16 @@ impl ScreenTree {
         let slot = self.slot((node.col4() * 4, node.row4() * 4, w, h));
         let found = self.nodes.get(slot).copied().flatten();
         found.map_or(Partition::None, |found| found.partition)
+    }
+
+    /// The mask with the reference whose moved samples let the tree keep `rect`
+    /// whole. The leaf has to search it: another reference can have a lower SAD
+    /// where only a line of text is wrong.
+    pub(crate) fn moved_reference(&self, rect: LumaRect) -> u16 {
+        let node = self.nodes.get(self.slot(rect)).copied().flatten();
+        node.filter(|node| node.partition == Partition::None)
+            .and_then(|node| 1u16.checked_shl(node.moved? as u32))
+            .unwrap_or(0)
     }
 
     /// The tree of the superblock at `root` in a lossy frame with screen tools
@@ -182,13 +194,15 @@ impl Search<'_> {
         let mut best = Node {
             cost: f32::MAX,
             partition: Partition::None,
+            moved: None,
         };
         let mut exact = false;
         if fits && w.max(h) <= self.pass.max_side {
-            (best.cost, exact) = match self.motion {
-                Some(motion) => self.inter_leaf(rect, motion)?,
-                None => (self.leaf(rect)?, false),
-            };
+            if let Some(motion) = self.motion {
+                (best, exact) = self.inter_leaf(rect, motion)?;
+            } else {
+                best.cost = self.leaf(rect)?;
+            }
             best.cost += PARTITION_COST;
         }
         let divisible = !exact && best.cost > WHOLE_COST;
@@ -241,38 +255,52 @@ impl Search<'_> {
                 self.tree.nodes[slot] = Some(Node {
                     cost: cost / 2.0,
                     partition: second,
+                    moved: None,
                 });
             }
         }
         Ok(())
     }
 
-    /// The cost of `rect` as one leaf of an inter frame, and whether a vector
-    /// predicts it so well that no partition can win. The vectors are those that
-    /// the leaf search tries: zero, the best of the lookahead, and an exact match.
-    fn inter_leaf(&mut self, rect: LumaRect, motion: &MotionSearch) -> Costed<(f32, bool)> {
-        let mut best = f32::MAX;
+    /// `rect` as one leaf of an inter frame, and whether a vector predicts it so
+    /// well that no partition can win. The vectors are those that the leaf search
+    /// tries: zero, the best of the lookahead, and an exact match.
+    fn inter_leaf(&mut self, rect: LumaRect, motion: &MotionSearch) -> Costed<(Node, bool)> {
+        let mut best = Node {
+            cost: f32::MAX,
+            partition: Partition::None,
+            moved: None,
+        };
         if let Some(zero) = motion.readable(STILL, rect) {
             let (cost, exact) = self.residual(rect, Some((motion, zero)))?;
-            best = cost + ZERO_COST;
+            best.cost = cost + ZERO_COST;
             if exact {
                 return Ok((best, true));
             }
         }
-        if let Some(moved) = motion.open_loop_vector(rect) {
-            best = best.min(MOVED_COST + self.residual(rect, Some((motion, moved)))?.0);
+        if let Some((moved, _)) = motion.open_loop_vectors(rect, 0) {
+            let cost = MOVED_COST + self.residual(rect, Some((motion, moved)))?.0;
+            if cost < best.cost {
+                (best.cost, best.moved) = (cost, Some(moved.0));
+            }
         }
-        if best > MOVED_COST + PARTITION_COST
+        if best.cost > MOVED_COST + PARTITION_COST
             && let Some((vector, ..)) = motion.hash_search_cost(0, rect, MotionVector::default())
             && let Some(moved) = motion.readable((0, vector), rect)
         {
             let (cost, exact) = self.residual(rect, Some((motion, moved)))?;
-            best = best.min(MOVED_COST + cost);
+            if MOVED_COST + cost < best.cost {
+                (best.cost, best.moved) = (MOVED_COST + cost, Some(0));
+            }
             if exact {
                 return Ok((best, true));
             }
         }
-        Ok((best.min(INTER_FRAME_COST + self.leaf(rect)?), false))
+        let intra = INTER_FRAME_COST + self.leaf(rect)?;
+        if intra < best.cost {
+            (best.cost, best.moved) = (intra, None);
+        }
+        Ok((best, false))
     }
 
     /// The cost of `rect` as one luma leaf. A 64x64 leaf codes no copy
@@ -349,7 +377,8 @@ impl Search<'_> {
     ) -> Costed<(f32, bool)> {
         let (lambda, levels) = (self.pass.lambda, self.levels);
         let price = |coeffs: &[i32], size| levels.sums(coeffs, coefficient_unit(lambda, size));
-        let cost = self.pass.residual_cost(rect, vector, price)?;
+        let single = vector.map(|(motion, vector)| (motion, (vector, None)));
+        let cost = self.pass.residual_cost(rect, single, price)?;
         let superblock = rect.2.max(rect.3) == MAX_SIDE;
         if cost == 0.0 || (superblock && vector.is_none()) {
             return Ok((cost, vector.is_some()));
@@ -532,6 +561,53 @@ mod tests {
                     .map(|(_, (source, &coded))| u64::from(source.abs_diff(coded.into())).pow(2))
                     .sum();
                 assert!(error / 256 < 7, "preset {preset} frame {frame}: {error}");
+            }
+        }
+    }
+
+    /// A page that scrolls by steps that vary keeps its text. No neighbour has the
+    /// vector of a frame then, so a leaf only finds it in the reference that its
+    /// partition was chosen for. Without it whole blocks of text are lost.
+    #[test]
+    fn a_page_that_scrolls_by_varying_steps_keeps_its_text() {
+        const STEPS: [usize; 16] = [7, 33, 12, 38, 3, 26, 19, 31, 5, 22, 37, 14, 28, 9, 35, 17];
+        let hash = |x: usize, y: usize| {
+            let seed = (x as u32 * 37 + y as u32 * 1013 + 1).wrapping_mul(2_654_435_761);
+            (seed ^ seed >> 15).wrapping_mul(2_654_435_761) >> 8
+        };
+        let page = |scroll: usize| -> Vec<u16> {
+            let sample = |i: usize| {
+                let (x, y) = (i % WIDTH, i / WIDTH + scroll);
+                let dot = hash(x / 8, y / 14) >> (y % 14 / 2 * 3 + x % 8 / 2) & 1;
+                if y % 14 < 8 && x % 8 < 6 && dot == 1 {
+                    20
+                } else {
+                    235
+                }
+            };
+            (0..WIDTH * WIDTH).map(sample).collect()
+        };
+        let pages = (0..=STEPS.len()).map(|frame| page(STEPS[..frame].iter().sum()));
+        let pages: Vec<_> = pages.collect();
+        for preset in [8, 9] {
+            let mut config = Config::new(WIDTH as u32, WIDTH as u32);
+            config.preset = crate::Preset::new(preset).unwrap();
+            config.rate_control = crate::RateControlMode::ConstantQp { qp: 100 };
+            let chroma = vec![128; WIDTH * WIDTH / 4];
+            let frames = pages.iter().enumerate().map(|(frame, luma)| {
+                let planes = [luma.clone(), chroma.clone(), chroma.clone()];
+                SourceFrame::new(&config, frame as u64, planes).unwrap()
+            });
+            let (_, recons) = crate::test_support::encode_layers(&config, frames);
+            assert_eq!(recons.len(), pages.len());
+            for (&(frame, _), recon) in &recons {
+                let mut errors = [0u64; 64];
+                for (i, (&source, &coded)) in pages[frame as usize].iter().zip(recon).enumerate() {
+                    let block = i / WIDTH / 16 * 8 + i % WIDTH / 16;
+                    errors[block] += u64::from(source.abs_diff(coded.into())).pow(2);
+                }
+                let worst = errors.iter().max().unwrap() / 256;
+                assert!(worst < 100, "preset {preset} frame {frame}: {worst}");
             }
         }
     }
