@@ -172,7 +172,7 @@ fn add_group<S: Simd>(
             for tap in [4, 5, 8, 9] {
                 *sum += constrain(diffs[tap], near);
             }
-            *sum = *sum << 1;
+            *sum <<= 1;
             for tap in [6, 7, 10, 11] {
                 *sum += constrain(diffs[tap], near);
             }
