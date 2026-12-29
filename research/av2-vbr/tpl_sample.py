@@ -7,6 +7,7 @@ import argparse
 import csv
 import json
 import os
+import subprocess
 from collections import Counter
 from fractions import Fraction
 from pathlib import Path
@@ -39,12 +40,15 @@ FIELDS = [
     "display_bits",
     "sampled",
     "offsets",
+    "intra_only",
+    "tip",
 ]
 RECORD = [
     "id",
     "display",
     "order",
-    "key",
+    "priced_intra",
+    "signaled",
     "layer",
     "attempt",
     "committed",
@@ -62,7 +66,19 @@ def numeric(path):
         return [{key: int(v) if v else None for key, v in row.items()} for row in csv.DictReader(f)]
 
 
-def inspect(row, decisions, packets):
+def headers(path, row):
+    parser = campaign.tool(pilot.TOOLS["splot"])
+    if digest(parser) != row["scorer_sha256"] or row["frames"] > 512:
+        raise ValueError("unexpected inspector or sample size")
+    output = subprocess.run(
+        [parser, "inspect", "--json", str(path)], check=True, capture_output=True, timeout=60
+    )
+    return [
+        h for h in json.loads(output.stdout) if h.get("frame_header_core", {}).get("frame_type")
+    ]
+
+
+def inspect(row, decisions, packets, coded_headers):
     committed = {}
     seen = Counter()
     coded = Counter()
@@ -95,10 +111,34 @@ def inspect(row, decisions, packets):
             if d["packet"] is not None:
                 raise ValueError("rejected attempt billed")
             rejected += d["bits"]
-    keys = sorted(i for i, d in committed.items() if d["key"])
+    keys, intra_only, tips = [], [], []
+    for (i, d), h in zip(committed.items(), coded_headers, strict=True):
+        c = h["frame_header_core"]
+        kind = c["frame_type"]
+        if (
+            d["packet"] != h["ivf_frame"]["index"]
+            or kind not in ("key", "intra_only", "inter")
+            or bool(d["key"]) != (kind != "inter")
+        ):
+            raise ValueError("coded type or packet mismatch")
+        if kind == "key":
+            keys.append(i)
+        if kind == "intra_only":
+            intra_only.append(i)
+        tip = c.get("inter", {}).get("tip_frame_mode") == "as_output"
+        q = c.get("quantization", {}).get("base_q_idx")
+        if tip:
+            if q is not None or kind != "inter":
+                raise ValueError("invalid TIP signaling")
+            tips.append(i)
+        elif q != d["q"]:
+            raise ValueError("signaled qindex differs from decision")
+        d["signaled"] = "tip" if tip else kind
+    if any(d["key"] != committed[d["display"]]["key"] for d in decisions):
+        raise ValueError("attempt changed intra class")
     if (
         len(committed) != row["coded"]
-        or keys != row["keys"]
+        or sorted(keys) != row["keys"]
         or row["force"] not in keys
         or len(packets) != row["frames"]
         or sum(packets) != row["payload_bits"]
@@ -115,6 +155,8 @@ def inspect(row, decisions, packets):
         "display_bits": sum(difference),
         "sampled": sum(d["sb_q"] is not None for d in committed.values()),
         "offsets": sorted({d["offset"] for d in committed.values() if not d["key"]}),
+        "intra_only": sorted(intra_only),
+        "tip": sorted(tips),
     }
 
 
@@ -185,7 +227,10 @@ def measure(root, driver, folder, pattern, policy, structure, aq, threads, trace
     if row["force"] not in row["keys"]:
         raise ValueError("missing forced key")
     if trace == "on":
-        row.update(inspect(row, decisions, packets))
+        ordered = headers(dest / "out.ivf", row)
+        row.update(inspect(row, decisions, packets, ordered))
+        for d in decisions:
+            d["priced_intra"] = d.pop("key")
     return row, [dict(d, id=point) for d in decisions]
 
 
