@@ -24,7 +24,8 @@
 //! of two references with close costs, which compound prediction averages. A
 //! block's importance is one unit for itself plus what later blocks pass on. A
 //! block of importance `i` codes with the noise `D / i`, so it passes on
-//! `i * D / (i * e + D)` units: what it codes again it does not copy.
+//! `i * D / (i * e + D)` units: what it codes again it does not copy. The `i` in
+//! the divisor stops at [`MAX_NOISE_DIVISOR`].
 //! The moves average to zero over the blocks weighted by `e / (e + D)`, the
 //! share of a block's coefficients that the quantizer leaves: a flat block
 //! costs no bits, so its move must not push up the blocks that do.
@@ -52,6 +53,9 @@ use crate::rd::log2_q8;
 /// The largest qindex decrease the model gives a frame between the base frames, and a
 /// superblock.
 pub(crate) const MAX_TPL_QINDEX_DECREASE: i32 = 32;
+/// The importance that [`MAX_TPL_QINDEX_DECREASE`] gives in full, `2^(32 / 12)` units:
+/// no block gets a finer quantizer for more.
+const MAX_NOISE_DIVISOR: u64 = ONE * 635 / 100;
 /// The largest qindex decrease of a base frame.
 const MAX_BASE_DECREASE: i32 = 38;
 /// The largest qindex decrease of a key frame.
@@ -573,8 +577,8 @@ fn block_share(intra: u32, best: u32, received: u64) -> u64 {
 /// units it has, the finer it codes its error again.
 fn noise_share(received: u64, noise: u32, error: u32) -> u64 {
     let (units, noise) = (ONE + received, u64::from(noise));
-    let error = u64::from(error).saturating_mul(units) / ONE;
-    units * noise / error.saturating_add(noise).max(1)
+    let error = u64::from(error) * units.min(MAX_NOISE_DIVISOR) / ONE;
+    units * noise / (error + noise).max(1)
 }
 
 /// The mean squared error, in 1/16, of a residual whose 8x8 Hadamard SATD is
@@ -853,7 +857,7 @@ mod tests {
         assert_eq!(noise_share(0, 100, 300), ONE / 4);
         assert_eq!(noise_share(ONE, 100, 300), ONE * 2 / 7);
         assert_eq!(noise_share(ONE * 99, 100, 0), ONE * 100);
-        assert!(noise_share(ONE * 999, 100, 300) <= ONE / 3);
+        assert_eq!(noise_share(ONE * 999, 100, 300), ONE * 1000 * 100 / 2004);
         assert_eq!(noise_share(ONE, 0, 0), 0);
         let mut received = [Received::default(); 4];
         let amount = Received {

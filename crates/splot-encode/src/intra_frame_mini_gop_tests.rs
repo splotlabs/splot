@@ -326,6 +326,15 @@ fn camera_mini_gops_have_one_length() {
     }
 }
 
+/// The mini-GOP before a key frame has the size of the preset too.
+#[test]
+fn a_key_frame_ends_the_long_mini_gops() {
+    let mut config = config(160, 64, BitDepth::Eight, 7, 160);
+    config.keyint = core::num::NonZeroU32::new(33).unwrap();
+    let (.., bases) = pyramid_stream(config, 2, 50, &|config, _| pan_frame(config, 0));
+    assert_eq!(bases.concat(), [0, 16, 24, 32, 33, 41, 49]);
+}
+
 /// AVM decodes [`wave_stream`] to the encoder recon.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]

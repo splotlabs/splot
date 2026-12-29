@@ -251,10 +251,11 @@ pub struct PresetParams {
     /// moves only cost bitrate.
     pub tpl_delta_q: u8,
     /// Adaptive mini-GOP sizing, and a temporal model that searches every reference
-    /// of the decoded picture buffer. A mini-GOP of more than 2 frames grows to 16, so the encoder
-    /// queues 58 frames in every rate control mode. On screen
-    /// content it gets shorter, down to 4 frames, while inter prediction fails in 15 %
-    /// of its base frame: pages that scroll gain from it.
+    /// of the decoded picture buffer. A mini-GOP of more than 2 frames grows to 16, so
+    /// the encoder queues 58 frames in every rate control mode. The last one of a scene
+    /// or of the input keeps the size of the preset. On screen content it gets shorter,
+    /// down to 4 frames, while inter prediction fails in 15 % of its base frame: pages
+    /// that scroll gain from it.
     pub tpl_pyramid: bool,
     /// XPSNR adaptive quantization in percent: each superblock moves its lambda and
     /// qindex, and each leaf its lambda, by this share of the XPSNR weight of its
