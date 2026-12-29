@@ -34,8 +34,7 @@ impl<T: CodecSample> TileSamples<T> {
     }
 
     /// Predicts the transform unit of `plan`, a palette one from
-    /// `palette_map`, and adds the residual of `block`. With `predicted` the
-    /// samples already hold the prediction.
+    /// `palette_map`, and adds the residual of `block`.
     pub(in crate::encoder_syntax) fn reconstruct_unit(
         &mut self,
         plan: &ResidualPlanePlan,
@@ -43,30 +42,31 @@ impl<T: CodecSample> TileSamples<T> {
         block_decoded: &TileBlockDecodedState,
         block: CoeffBlock<'_>,
         palette_map: Option<&[u8]>,
-        predicted: bool,
     ) -> Result<()> {
         let step = &mut self.step(context);
-        if predicted {
-            return T::add_intra_residual(plan, step, block);
-        }
         T::reconstruct_intra_block(plan, step, block_decoded, block, palette_map)
     }
 
+    /// Adds the residual of `blocks` to samples that hold the prediction: the
+    /// one block of `plan`, or its U and V blocks with a CCTX.
+    pub(in crate::encoder_syntax) fn add_residual(
+        &mut self,
+        plan: &ResidualPlanePlan,
+        context: (FrameTileCtx, LeafContext),
+        blocks: &[CoeffBlock<'_>],
+    ) -> Result<()> {
+        T::add_intra_residual(plan, &mut self.step(context), blocks)
+    }
+
     /// Predicts both chroma transform units of `plan` and adds the residual
-    /// of `pair`, whose U block names the CCTX rotation. With `predicted` the
-    /// samples already hold both predictions.
+    /// of `pair`, whose U block names the CCTX rotation.
     pub(in crate::encoder_syntax) fn reconstruct_chroma_pair(
         &mut self,
         plan: &ResidualPlanePlan,
         context: (FrameTileCtx, LeafContext),
         block_decoded: &TileBlockDecodedState,
         pair: [CoeffBlock<'_>; 2],
-        predicted: bool,
     ) -> Result<()> {
-        let step = &mut self.step(context);
-        if predicted {
-            return T::add_cctx_residual(plan, step, pair);
-        }
-        T::reconstruct_intra_chroma_pair(plan, step, block_decoded, pair)
+        T::reconstruct_intra_chroma_pair(plan, &mut self.step(context), block_decoded, pair)
     }
 }

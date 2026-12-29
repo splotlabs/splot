@@ -102,9 +102,9 @@ helpers! {
                     *step.workspace = textured::<T>(format, 1);
                     reconstruct(&mut step, [CoeffBlock::EMPTY; 2]);
                     match (plan.plane_id, tool) {
-                        (PlaneId::Y, _) => T::add_intra_residual(&plan, &mut step, pair[0]).unwrap(),
-                        (_, TransformTool::Cctx(_)) => T::add_cctx_residual(&plan, &mut step, pair).unwrap(),
-                        _ => for (plane_id, block) in [PlaneId::U, PlaneId::V].into_iter().zip(pair) { let mut plan = plan; plan.plane_id = plane_id; T::add_intra_residual(&plan, &mut step, block).unwrap(); },
+                        (PlaneId::Y, _) => T::add_intra_residual(&plan, &mut step, &pair[..1]).unwrap(),
+                        (_, TransformTool::Cctx(_)) => T::add_intra_residual(&plan, &mut step, &pair).unwrap(),
+                        _ => for (plane_id, block) in [PlaneId::U, PlaneId::V].into_iter().zip(pair) { let mut plan = plan; plan.plane_id = plane_id; T::add_intra_residual(&plan, &mut step, &[block]).unwrap(); },
                     }
                     assert!(samples(format, step.workspace) == whole, "the residual over the prediction differs from the reconstruction");
                 });

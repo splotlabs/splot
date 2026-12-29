@@ -110,14 +110,11 @@ impl GeneralIntraResidualPlan {
             ),
         )?;
         let block = CoeffBlock::new(&coeffs, quant)?;
-        samples.reconstruct_unit(
-            &plane,
-            (self.frame, leaf),
-            block_decoded,
-            block,
-            palette_map,
-            predicted,
-        )
+        let context = (self.frame, leaf);
+        if predicted {
+            return samples.add_residual(&plane, context, &[block]);
+        }
+        samples.reconstruct_unit(&plane, context, block_decoded, block, palette_map)
     }
 
     /// Reconstructs the chroma units `u` and `v` with a CCTX in `samples`,
@@ -147,13 +144,11 @@ impl GeneralIntraResidualPlan {
             CoeffBlock::new(&u_coeffs, u.1)?,
             CoeffBlock::new(&v_coeffs, v.1)?,
         ];
-        samples.reconstruct_chroma_pair(
-            &u_plane,
-            (self.frame, leaf),
-            block_decoded,
-            pair,
-            predicted,
-        )
+        let context = (self.frame, leaf);
+        if predicted {
+            return samples.add_residual(&u_plane, context, &pair);
+        }
+        samples.reconstruct_chroma_pair(&u_plane, context, block_decoded, pair)
     }
 
     pub(super) fn partition_luma(
