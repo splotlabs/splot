@@ -10,7 +10,7 @@ import statistics
 from pathlib import Path
 
 from measure import digest, read_csv
-from reconcile import reconcile
+from reconcile import reconcile, terminal
 from tables import POINTS, save
 from traces import load
 
@@ -230,6 +230,8 @@ def export(dest, arms):
                     admissions.extend(
                         {"arm": arm, "id": meta["id"], **item} for item in settle["admissions"]
                     )
+                elif "SPLOT_RND_END_KEY" in meta["experiment"]:
+                    terminal(first, meta["experiment"], (root / "encode1.stderr").read_text())
             points.append(meta)
     for name, rows, cols in (
         ("points", points, [*POINTS, *EXTRA]),

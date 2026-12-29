@@ -6,6 +6,7 @@ import argparse
 import collections
 import itertools
 import json
+import math
 import re
 from fractions import Fraction
 from pathlib import Path
@@ -39,6 +40,41 @@ def blend(weights, mode):
     return [max(1, x // divisor) for x in mass]
 
 
+def terminal(first, rules, log):
+    """Reconstruct the only permitted change from raw, display-ordered observations."""
+    weights = [r["bits"] for r in first]
+    audit = [line for line in log.splitlines() if line.startswith("terminal-key ")]
+    rule = rules.get("SPLOT_RND_END_KEY", "stock")
+    if rule == "stock":
+        if audit:
+            raise ValueError("unexpected terminal adjustment")
+        return weights
+    if rule not in {"linear", "root"} or rules.get("SPLOT_RND_ANALYSIS", "encode") != "encode":
+        raise ValueError("invalid coded terminal hypothesis")
+    if any(i != r["display"] for i, r in enumerate(first)):
+        raise ValueError("terminal input order")
+    keys = [row for row in first if row["kind"] == "Key"]
+    expected = "terminal-key unchanged"
+    if len(keys) >= 2 and not keys[0]["display"] and all(r["flags"] & 512 for r in keys):
+        start = keys[-1]["display"]
+        length = len(weights) - start
+        scale = Fraction(length, start - keys[-2]["display"])
+        if scale < 1:
+            mean = Fraction(sum(weights[:start]), start)
+            room = weights[start] - math.ceil(mean)
+            excess = sum(weights[start:]) - math.floor(mean * length)
+            allowed = max(0, min(room, excess))
+            base = 1 << 32
+            kept = int(scale * base) if rule == "linear" else math.isqrt(int(scale * base**2))
+            change = math.floor(allowed * (1 - Fraction(kept, base)))
+            if change:
+                weights[start] -= change
+                expected = f"terminal-key at={start} weight={weights[start]}"
+    if audit != [expected]:
+        raise ValueError(f"terminal adjustment disagrees, expected {expected}")
+    return weights
+
+
 def repay(funds, weights, minimum, nominal, horizon):
     """Reconstruct each nominal correction from a static schedule, then re-price the tail."""
     if horizon <= 0 or len(nominal) != len(weights):
@@ -62,7 +98,7 @@ def replay(metadata, first, last, log):
     rate, period = metadata["target_kbps"], metadata["keyint"]
     rules = metadata["experiment"]
     mean = min(CAP, max(1, rate * 1000 * fps.denominator // fps.numerator))
-    weights = blend([r["bits"] for r in first], rules.get("SPLOT_RND_WEIGHTS", "probe"))
+    weights = blend(terminal(first, rules, log), rules.get("SPLOT_RND_WEIGHTS", "probe"))
     if rules["SPLOT_RND_ALLOC"] == "floor":
         minimum = [
             40 if not w else max(40, mean if i % period == 0 else mean // 8)

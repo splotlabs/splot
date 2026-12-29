@@ -3,7 +3,7 @@
 import unittest
 
 from ledger_oracle import CAP, allocate
-from reconcile import blend, repay, replay
+from reconcile import blend, repay, replay, terminal
 
 EXAMPLE = """title frames=3 bits=3000 mass=2 floor=0 excess=0
 admit next=0 count=2 forecast=3 committed=0 active=0 available=3000 minimum=0 missing=0
@@ -17,6 +17,51 @@ settle committed=2984 packets=2984 active=0 remaining=0 overdraw=0
 
 
 class TestReplay(unittest.TestCase):
+    def test_terminal_closed_key(self):
+        weights = [40, 0, 0, 0, 90]
+        rows = [
+            {
+                "display": i,
+                "kind": "Key" if i % 4 == 0 else "Inter",
+                "flags": 512 if i % 4 == 0 else 0,
+                "bits": w,
+                "pts": 100,
+            }
+            for i, w in enumerate(weights)
+        ]
+        for rule, answer in (("linear", 30), ("root", 50)):
+            trial = {"SPLOT_RND_END_KEY": rule}
+            receipt = f"terminal-key at=4 weight={answer}"
+            self.assertEqual(terminal(rows, trial, receipt), weights[:-1] + [answer])
+            self.assertEqual(weights, [r["bits"] for r in rows])
+            for corrupt in ("", "terminal-key unchanged", receipt + "0", receipt + "\n" + receipt):
+                with self.assertRaises(ValueError):
+                    terminal(rows, trial, corrupt)
+            with self.assertRaises(ValueError):
+                terminal(rows[::-1], trial, receipt)
+            with self.assertRaises(ValueError):
+                terminal(rows, {}, receipt)
+            for at in (0, -1):
+                changed = rows.copy()
+                changed[at] = dict(rows[at], flags=0)
+                self.assertEqual(terminal(changed, trial, "terminal-key unchanged"), weights)
+
+    def test_terminal_excess(self):
+        rule = {"SPLOT_RND_END_KEY": "linear"}
+        for weight, change in [(0, 0), (10, 0), (20, 0), (22, 1)]:
+            bits = [10, 10, 10, 10, weight, 0]
+            rows = [
+                {
+                    "display": i,
+                    "kind": "Key" if i % 4 == 0 else "Inter",
+                    "flags": 512 if i % 4 == 0 else 0,
+                    "bits": w,
+                }
+                for i, w in enumerate(bits)
+            ]
+            expected = "terminal-key at=4 weight=21" if change else "terminal-key unchanged"
+            self.assertEqual(terminal(rows, rule, expected), bits[:4] + [weight - change, 0])
+
     def test_short_horizon(self):
         w = [1] * 7
         floor = [0] * 7
