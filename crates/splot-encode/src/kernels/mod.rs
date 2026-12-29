@@ -54,6 +54,7 @@ pub(crate) mod activity;
 pub(crate) mod bilinear;
 pub(crate) mod ccso;
 mod cctx;
+pub(crate) mod cdef;
 mod cfl;
 mod colours;
 pub(crate) mod compound;
