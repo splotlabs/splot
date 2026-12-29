@@ -5,27 +5,6 @@ use super::{first_fitting_qindex, max_qindex, step};
 use crate::{Config, Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum Carry {
-    #[default]
-    Bounded,
-    Credit,
-    Signed,
-}
-
-impl Carry {
-    pub(super) fn trial(clock: bool) -> Result<Self> {
-        match std::env::var("SPLOT_RND_CARRY").as_deref() {
-            Ok("bounded") | Err(_) => Ok(Self::Bounded),
-            Ok("credit") if clock => Ok(Self::Credit),
-            Ok("signed") if clock => Ok(Self::Signed),
-            _ => Err(Error::Unsupported {
-                what: "balance trial requires screen duration weights",
-            }),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Page {
     #[default]
     None,

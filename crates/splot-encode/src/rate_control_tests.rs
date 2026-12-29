@@ -190,7 +190,7 @@ fn weighted_page_carry_replaces_clipped_drift_only_after_a_late_switch() {
     let mut vbr = Vbr::new(96, (30, 1)).unwrap().with_first_pass(&[1; 96]);
     vbr.screen_clock = true;
     vbr.opening = Opening::Forward;
-    vbr.carry = Carry::Signed;
+    vbr.carry_credit = true;
     let still = FramePlanInfo {
         complexity: 1_000,
         is_screen: true,
@@ -224,12 +224,11 @@ fn weighted_page_carry_replaces_clipped_drift_only_after_a_late_switch() {
     assert_eq!(vbr.repayment(11, -25_600, 55), -17_027);
     assert!(vbr.admit(49, 8, 96));
     assert_eq!(vbr.repayment(47, -25_600, 47), -85_136);
-    vbr.carry = Carry::Credit;
-    assert_eq!(vbr.repayment(47, -25_600, 47), -85_136);
+    vbr.carry_credit = false;
+    assert_eq!(vbr.repayment(47, -25_600, 47), -25_600);
+    vbr.carry_credit = true;
     vbr.spend(90_136, 0);
     assert_eq!(vbr.repayment(47, 400, 47), 400);
-    vbr.carry = Carry::Signed;
-    assert_eq!(vbr.repayment(47, 400, 47), 5000);
     vbr.excess = i64::MIN;
     assert_eq!(vbr.repayment(i64::MAX, 0, 1), i128::from(i64::MIN));
     vbr.excess = 0;
