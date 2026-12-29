@@ -26,14 +26,23 @@ pub(crate) fn reconstruct_chroma_pair<T: ReconSample>(
     plan: &ResidualPlanePlan,
     [u, v]: [CoeffBlock<'_>; 2],
 ) -> core::result::Result<(), GeneralIntraResidualError> {
-    let cctx_type = u.cctx_type().unwrap_or(0);
-    let cctx = cctx_type != 0;
+    let cctx = u.cctx_type().unwrap_or(0) != 0;
     let own = if cctx { [CoeffBlock::EMPTY; 2] } else { [u, v] };
     let own = [(PlaneId::U, own[0]), (PlaneId::V, own[1])];
     plan.reconstruct(ctx, block_decoded, &own, None)?;
-    if !cctx {
-        return Ok(());
+    if cctx {
+        add_cctx_residual(ctx, plan, [u, v])?;
     }
+    Ok(())
+}
+
+/// Adds the residuals of the cross-chroma pair `[u, v]` to the U and V samples of `plan`, which
+/// hold their predictions.
+pub(crate) fn add_cctx_residual<T: ReconSample>(
+    ctx: &mut ReconStep<'_, T>,
+    plan: &ResidualPlanePlan,
+    [u, v]: [CoeffBlock<'_>; 2],
+) -> core::result::Result<(), GeneralIntraResidualError> {
     let size = plan.tx.rect_size()?;
     let (scratch, quantizer) = ctx.scratch.residual.split_mut();
     add_cctx_pair_residual_in_place_with(
@@ -44,7 +53,7 @@ pub(crate) fn reconstruct_chroma_pair<T: ReconSample>(
         [u, v],
         (plan.x as usize, plan.y as usize, size),
         ctx.qindex,
-        cctx_type,
+        u.cctx_type().unwrap_or(0),
         false,
         ctx.frame.bit_depth(),
     )
