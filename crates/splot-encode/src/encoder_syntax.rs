@@ -1172,11 +1172,6 @@ impl IntraTileSyntax {
         })
     }
 
-    /// Whether pixel reconstruction is skipped during second-pass filter replay.
-    pub(crate) const fn skips_pixel_recon(&self) -> bool {
-        self.skip_pixel_recon
-    }
-
     /// The luma 4x4 rows and columns of this tile.
     #[must_use]
     pub fn tile_ranges(&self) -> (Range<usize>, Range<usize>) {

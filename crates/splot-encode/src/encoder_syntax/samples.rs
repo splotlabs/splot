@@ -181,14 +181,16 @@ impl Samples {
             context: (FrameTileCtx, LeafContext),
             block_decoded: &TileBlockDecodedState,
             block: CoeffBlock<'_>,
-            palette_map: Option<&[u8]>
+            palette_map: Option<&[u8]>,
+            predicted: bool
         ) -> core::result::Result<(), GeneralIntraResidualError>;
         pub(super) fn reconstruct_chroma_pair(
             &mut self,
             plan: &ResidualPlanePlan,
             context: (FrameTileCtx, LeafContext),
             block_decoded: &TileBlockDecodedState,
-            pair: [CoeffBlock<'_>; 2]
+            pair: [CoeffBlock<'_>; 2],
+            predicted: bool
         ) -> core::result::Result<(), GeneralIntraResidualError>;
 
         pub(super) fn predict_inter_blend(

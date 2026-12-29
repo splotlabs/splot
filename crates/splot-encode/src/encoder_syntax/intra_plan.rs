@@ -87,13 +87,14 @@ impl GeneralIntraResidualPlan {
         })
     }
 
-    /// Reconstructs unit `index` of the `eob` levels `quant` in `samples`.
+    /// Reconstructs unit `index` of the `eob` levels `quant` in `samples`,
+    /// which hold its prediction already with `predicted`.
     pub(super) fn reconstruct_unit(
         &self,
         samples: &mut Samples,
         (index, quant, eob): (usize, &[i32], usize),
         (plane_tx_type, lossless, use_tcq, intra_ist): (usize, bool, bool, Option<IntraIstSyntax>),
-        palette_map: Option<&[u8]>,
+        (palette_map, predicted): (Option<&[u8]>, bool),
         block_decoded: &TileBlockDecodedState,
         leaf: LeafContext,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
@@ -115,10 +116,12 @@ impl GeneralIntraResidualPlan {
             block_decoded,
             block,
             palette_map,
+            predicted,
         )
     }
 
-    /// Reconstructs the chroma units `u` and `v` with a CCTX in `samples`.
+    /// Reconstructs the chroma units `u` and `v` with a CCTX in `samples`,
+    /// which hold their predictions already with `predicted`.
     pub(super) fn reconstruct_cctx_pair(
         &self,
         samples: &mut Samples,
@@ -126,6 +129,7 @@ impl GeneralIntraResidualPlan {
         (plane_tx_type, cctx_type): (usize, usize),
         block_decoded: &TileBlockDecodedState,
         leaf: LeafContext,
+        predicted: bool,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let block = |unit, tool| {
             self.unit_coeffs(
@@ -143,7 +147,13 @@ impl GeneralIntraResidualPlan {
             CoeffBlock::new(&u_coeffs, u.1)?,
             CoeffBlock::new(&v_coeffs, v.1)?,
         ];
-        samples.reconstruct_chroma_pair(&u_plane, (self.frame, leaf), block_decoded, pair)
+        samples.reconstruct_chroma_pair(
+            &u_plane,
+            (self.frame, leaf),
+            block_decoded,
+            pair,
+            predicted,
+        )
     }
 
     pub(super) fn partition_luma(
