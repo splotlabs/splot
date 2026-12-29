@@ -222,19 +222,21 @@ fn ist_and_ddt_placement() {
     }
 }
 
-/// The measured placement of the MVD tools: `[false, true, true]` at p0, p3
-/// and p4, off in the other rows (see `ENC-MV-CODING`).
+/// The measured placement of the MVD tools: `[false, true, true]` at p0 and
+/// p3-p5, off in the other rows (see `ENC-MV-CODING`).
 #[test]
 fn mvd_tools_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
-        let on = matches!(p, 0 | 3 | 4);
+        let on = matches!(p, 0 | 3..=5);
         assert_eq!(params.mvd_tools, [false, on, on]);
     }
 }
 
 /// A tool that adds a symbol to each block of its kind is on only in the rows
 /// that search it on some inter frame: only the full decision tries a coarser
-/// vector precision, and the fast rows try no pair of equal references.
+/// vector precision, and the fast rows try no pair of equal references. p5 is
+/// the exception: with both symbols off its rate grew by 0.37% on three short
+/// clips.
 #[test]
 fn tools_with_a_symbol_per_block_are_searched() {
     for (p, (natural, screen)) in PRESETS.iter().zip(&SCREEN_PRESETS).enumerate() {
@@ -247,7 +249,7 @@ fn tools_with_a_symbol_per_block_are_searched() {
                         || (params.leaf_refine.at(at) == LeafRefine::All
                             && params.intra_gate.at(at) == u8::MAX))
             });
-            assert!(full_decision || params.mvd_tools == [false; 3]);
+            assert!(full_decision || params.mvd_tools == [false; 3] || p == 5);
         }
     }
 }
