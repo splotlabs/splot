@@ -856,7 +856,8 @@ impl IntraFrameCoder {
             2 => true,
             _ => state.warp_gate.allows(plan.layer),
         };
-        tools.0.delta_q_res = (!sb_quant.is_empty()).then_some(self.preset.delta_q_res);
+        let codes_delta_q = sb_quant.iter().any(|&(offset, _)| offset != 0);
+        tools.0.delta_q_res = codes_delta_q.then_some(self.preset.delta_q_res);
         let segments = if self.preset.segmentation > 0 {
             crate::segmentation::configure_frame(
                 &self.preset,

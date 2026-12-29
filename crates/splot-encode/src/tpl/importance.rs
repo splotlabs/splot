@@ -11,7 +11,7 @@ use super::{
 use crate::encoder_syntax::PartitionNode;
 use crate::intra_frame::SourceResidualCoder;
 use crate::preset::PresetParams;
-use crate::rd::{Lambda, times_exp2};
+use crate::rd::{Lambda, log2_q8, times_exp2};
 
 /// `(x, y, width, height)` in luma samples.
 type Rectangle = (usize, usize, usize, usize);
@@ -57,16 +57,43 @@ impl Sums {
 }
 
 impl FrameImportance<'_> {
-    /// The sums of the blocks in the `(x, y, width, height)` luma rectangle.
-    fn sums(&self, (x, y, w, h): Rectangle) -> Sums {
+    /// The blocks in the `(x, y, width, height)` luma rectangle.
+    fn blocks(&self, (x, y, w, h): Rectangle) -> impl Iterator<Item = BlockLog> {
         let (cols, rows, side) = self.grid;
         let (first, end) = (x / side, (x + w).div_ceil(side).min(cols));
-        let mut sums = Sums::default();
-        for row in y / side..(y + h).div_ceil(side).min(rows) {
+        (y / side..(y + h).div_ceil(side).min(rows)).flat_map(move |row| {
             let blocks = self.logs.get(row * cols + first..row * cols + end);
-            for &block in blocks.unwrap_or_default() {
-                sums = sums.with(block);
+            blocks.unwrap_or_default().iter().copied()
+        })
+    }
+
+    /// The sums of the blocks in the luma rectangle.
+    fn sums(&self, blocks: Rectangle) -> Sums {
+        self.blocks(blocks).fold(Sums::default(), Sums::with)
+    }
+
+    /// The [`Sums`] of `superblock` for the step that its blocks share. The best one goes
+    /// with their mean visibility by coded share, and not by area: a smooth part costs no
+    /// bits, so it must not refine the step of a busy one.
+    fn superblock_sums(&self, superblock: Rectangle) -> Sums {
+        const ONE_LOG2: i32 = 16 << 8;
+        const MIDDLE: i32 = 8 << 8;
+        let strength = i32::from(self.xpsnr_aq);
+        let mut sums = Sums::default();
+        let (mut weighted, mut shares) = (0, 0);
+        for block in self.blocks(superblock) {
+            sums = sums.with(block);
+            if block.visibility > 0 {
+                let log2 = i32::from(block.visibility) * strength / 100 - MIDDLE;
+                let share = u64::from(block.weight);
+                weighted += share * times_exp2(1 << 16, log2.min(ONE_LOG2));
+                shares += share;
             }
+        }
+        if let Some(mean) = weighted.checked_div(shares).filter(|_| strength > 0) {
+            let log2 = log2_q8(u32::try_from(mean).unwrap_or(u32::MAX).max(1)) as i32;
+            let visibility = (log2 - ONE_LOG2 + MIDDLE) * 100 / strength;
+            sums.visibility = (i64::from(visibility), 1);
         }
         sums
     }
@@ -104,7 +131,7 @@ impl FrameImportance<'_> {
         let frame = self.means();
         (0..sb_rows * sb_cols)
             .map(|i| (i % sb_cols * sb_luma, i / sb_cols * sb_luma))
-            .map(|(x, y)| self.sums((x, y, sb_luma, sb_luma)))
+            .map(|(x, y)| self.superblock_sums((x, y, sb_luma, sb_luma)))
             .map(|superblock| quant_of(self.lambda_log2(superblock, frame)))
             .collect()
     }
@@ -149,7 +176,8 @@ impl<'a> SuperblockImportance<'a> {
 
     /// Moves to the `superblock` luma rectangle, which codes at `lambda`.
     pub(crate) fn start(&mut self, superblock: Rectangle, lambda: Lambda) {
-        (self.superblock, self.lambda) = (self.frame.sums(superblock).means(), lambda);
+        self.superblock = self.frame.superblock_sums(superblock).means();
+        self.lambda = lambda;
     }
 
     /// The lambda of the leaf at the luma rectangle `leaf`: it moves with its
@@ -178,8 +206,7 @@ impl SourceResidualCoder<'_> {
 
 /// The `(qindex offset, lambda log2 Q8)` of each superblock on the `grid` of
 /// [`FrameImportance::superblock_quant`], aligned to the coded steps. In a frame with
-/// segments, these take over the moves by visibility. Empty when no superblock moves
-/// its qindex.
+/// segments, these take over the moves by visibility. Empty when no superblock moves.
 pub(crate) fn superblock_quant(
     importance: Option<FrameImportance<'_>>,
     grid: (usize, usize, usize),
@@ -192,11 +219,11 @@ pub(crate) fn superblock_quant(
         importance.xpsnr_aq = 0;
     }
     let mut quant = importance.superblock_quant(grid);
-    if snap_delta_q_grid(&mut quant, preset.delta_q_res) {
-        quant
-    } else {
-        Vec::new()
+    snap_delta_q_grid(&mut quant, preset.delta_q_res, importance.xpsnr_aq > 0);
+    if quant.iter().all(|&moves| moves == (0, 0)) {
+        quant.clear();
     }
+    quant
 }
 
 #[cfg(test)]
@@ -247,6 +274,39 @@ mod tests {
             xpsnr_aq: 0,
         };
         assert_eq!(empty.superblock_quant((1, 1, 64)), [(0, 0)]);
+    }
+
+    /// A smooth block, which costs no bits, does not move the step of the busy blocks in
+    /// its superblock, and each leaf keeps the lambda of its own blocks.
+    #[test]
+    fn the_step_of_a_superblock_follows_the_blocks_that_cost_bits() {
+        let block = |visibility, weight| BlockLog {
+            log2: 0,
+            weight,
+            visibility,
+        };
+        let (busy, smooth) = (block(1024, 256), block(2048, 1));
+        let logs = [busy, busy, busy, smooth];
+        let frame = FrameImportance {
+            logs: &logs,
+            grid: (4, 1, 16),
+            strength: 0,
+            xpsnr_aq: 50,
+        };
+        let mean = frame.means();
+        assert_eq!(mean, (0, 1280));
+        let quant = frame.superblock_quant((2, 1, 32));
+        assert_eq!(quant[0], quant_of(128));
+        assert!((quant[1].1 - 128).abs() <= 6, "{quant:?}");
+        let lambda = Lambda::from_qindex(120, BitDepth::Eight).unwrap();
+        let mut superblock = SuperblockImportance::new(frame, lambda);
+        superblock.start((32, 0, 32, 32), lambda.scaled(i32::from(quant[1].1)));
+        for (x, log2) in [(32, 128), (48, -384)] {
+            let leaf = superblock.leaf_lambda((x, 0, 16, 16));
+            let ratio =
+                leaf.sse_per_bit_q16() as f64 / lambda.scaled(log2).sse_per_bit_q16() as f64;
+            assert!((ratio - 1.0).abs() < 0.02, "{x}: {ratio}");
+        }
     }
 
     /// Visibilities 4 octaves apart move the steps of a busy and a smooth block one
