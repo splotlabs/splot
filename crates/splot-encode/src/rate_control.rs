@@ -19,9 +19,13 @@ use std::ops::RangeInclusive;
 
 use splot_recon::{BitDepth, max_quantizer_index, quantizer_value};
 
-use crate::config::RateControlMode;
 use crate::error::{Error, Result};
 use crate::stats::FrameStats;
+
+pub(crate) mod contract;
+pub(crate) mod ledger;
+pub(crate) use contract::{BufferConstraint, RateGoal, RateRequest, StreamExtent};
+pub(crate) use ledger::{ClockReconciliation, Ledger};
 
 /// The kind of frame the encoder will code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1385,8 +1389,8 @@ fn coarser(tries: &[(u16, u64)], room: u64, bit_depth: BitDepth) -> Option<u16> 
     Some(next.max(qindex.saturating_add(1 << extra)).min(max))
 }
 
-/// The decoder buffer of [`RateControlMode::CappedCrf`] and
-/// [`RateControlMode::Cbr`], kept as the encoder level (the buffer size less
+/// The decoder buffer of [`crate::config::RateControlMode::CappedCrf`] and
+/// [`crate::config::RateControlMode::Cbr`], kept as the encoder level (the buffer size less
 /// the decoder level): each temporal unit adds its bits, then one frame
 /// period at the bitrate drains, and a full decoder buffer takes no more. A
 /// unit that would take the level past the size underflows the decoder.
@@ -1398,27 +1402,16 @@ pub(crate) struct DecoderBuffer {
 }
 
 impl DecoderBuffer {
-    /// The buffer of `config`, or `None` for a mode without one.
-    pub(crate) fn new(config: &crate::Config) -> Option<Self> {
-        let (kbps, (buffer_ms, initial_ms)) = match config.rate_control {
-            RateControlMode::CappedCrf {
-                max_bitrate_kbps,
-                buffer_ms,
-                initial_ms,
-                ..
-            } => (max_bitrate_kbps, (buffer_ms, initial_ms)),
-            RateControlMode::Cbr {
-                bitrate_kbps,
-                buffer_ms,
-                initial_ms,
-            } => (bitrate_kbps, (buffer_ms, initial_ms)),
-            _ => return None,
-        };
-        let size = u64::from(kbps) * u64::from(buffer_ms);
+    /// The buffer of `constraint`, or `None` for a mode without one.
+    pub(crate) fn from_constraint(
+        constraint: Option<BufferConstraint>,
+        frame_rate: (u32, u32),
+    ) -> Option<Self> {
+        let buffer = constraint?;
         Some(Self {
-            size,
-            drain: frame_bits(kbps, config.frame_rate),
-            level: size.saturating_sub(u64::from(kbps) * u64::from(initial_ms)),
+            size: buffer.capacity_bits,
+            drain: frame_bits(buffer.bitrate_kbps, frame_rate),
+            level: buffer.capacity_bits.saturating_sub(buffer.initial_bits),
         })
     }
 

@@ -264,7 +264,7 @@ preset_table! {
                                [    0,     0,     0,     0,     0,     0,     2,     0,     0,     1,     1],
                                [    0,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1],
                                [    0,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1]]),
-        "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2). Zero disables early exit." [0, 2]
+        "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2), or test only the identity then (3). Zero disables early exit." [0, 3]
         tx_eob_skip:           [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
         "Code enable_chroma_dctonly: every chroma block uses DCT_DCT."
         chroma_dct_only:       [false, false, false, false, false, false, false, false, false, false, false],
@@ -320,7 +320,7 @@ preset_table! {
                                [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     2],
                                [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     1],
                                [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     1]]),
-        "Largest qindex that allows eighth-pel vectors. Requires subpel_depth of 3. Zero disables eighth-pel vectors."
+        "Largest qindex, on the 8-bit scale, that allows eighth-pel vectors. Requires subpel_depth of 3. Zero disables eighth-pel vectors."
         eighth_pel_max_qindex: [  255,   128,   128,   128,   128,   128,   128,     0,     0,     0,     0],
         "Number of compound candidates to test with full rate-distortion trials. Zero also disables skip-mode blocks."
         compound_candidates:   [    5,     6,     6,     4,     4,     4,     4,     2,     2,     2,     2],
@@ -349,7 +349,7 @@ preset_table! {
         "Allow motion trajectory projection. Requires mv_prediction."
         mv_traj:               [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Flags for adaptive motion-vector differences, derived motion-vector sign, and flexible motion-vector precision, in that order."
-        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true], [false, true, true],
+        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true], [false; 3],
                                [false; 3], [false; 3], [false; 3], [false; 3]],
         "Interpolation filter search depth. Zero uses the EIGHTTAP filter." [0, 2]
         interp_filter_search:  [    0,     0,     0,     0,     0,     0,     0,     0,     1,     1,     1],
@@ -462,9 +462,9 @@ preset_table! {
         "Search depth for the nonseparable luma Wiener filter."
         wiener_ns:             [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Number of luma loop restoration unit sizes to test." [1, 4]
-        lr_unit_sizes:         [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        lr_unit_sizes:         [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Number of chroma loop restoration unit sizes to test." [1, 4]
-        lr_chroma_unit_sizes:  [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        lr_chroma_unit_sizes:  [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Search depth for the nonseparable chroma Wiener filter."
         wiener_ns_chroma:      [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Code lr_tools_disable for luma PC-Wiener, luma Wiener-NS and chroma Wiener-NS, such as 1,0,0."
@@ -481,7 +481,7 @@ preset_table! {
         cdef_pairs:            [   16,    16,    16,    16,    16,    16,    16,     0,     0,     0,     0],
         "Search all allowed CDEF damping values."
         cdef_damping_search:   [false, false, false, false, false, false, false, false, false, false, false],
-        "Refine CDEF strength sets with coordinate descent and cdef_index0-aware set ordering."
+        "Move each CDEF strength set to the best strengths of the units that use it."
         cdef_refine:           [false, false, false, false, false, false, false, false, false, false, false],
         "Code CdefOnSkipTxfm: 0 adaptive (cdef_on_skip chooses), 1 always on, 2 disabled." [0, 2]
         cdef_on_skip_mode:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],

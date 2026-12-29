@@ -34,7 +34,7 @@ fn tiled_filter_stream(
     flag: fn(&FrameHeaderCore) -> bool,
     cols_log2: u8,
 ) -> (Vec<Vec<u8>>, Vec<u8>, Vec<bool>) {
-    let mut config = config(200, 136, BitDepth::Eight, 9, 200);
+    let mut config = config(200, 136, BitDepth::Eight, 9, 160);
     config.tiles = TileLayout::Uniform {
         cols_log2,
         rows_log2: 0,
@@ -45,7 +45,7 @@ fn tiled_filter_stream(
     for index in 0..4 {
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         let mut coded = coder
-            .code_frame(&panning_frame(&config, index), &plan, 200, &[])
+            .code_frame(&panning_frame(&config, index), &plan, 160, &[])
             .unwrap();
         let core = &coded.reference.as_ref().unwrap().0;
         flags.push(flag(core));
@@ -301,10 +301,10 @@ fn avm_decodes_full_cdef_search_frames_like_splot() {
     assert_avm_filter_stream(with_full_cdef(), new_cdef_choice, "full-cdef");
 }
 
-/// Preset 6 with every luma restoration unit size.
-fn with_lr_sizes() -> &'static PresetParams {
+/// Preset 6 with `lr_unit_sizes` luma restoration unit sizes.
+fn with_lr_sizes(lr_unit_sizes: u8) -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
-        lr_unit_sizes: 4,
+        lr_unit_sizes,
         ..*crate::test_support::tool_row(6)
     }))
 }
@@ -319,20 +319,20 @@ fn large_lr_units(core: &FrameHeaderCore) -> bool {
 
 /// With `lr_unit_sizes` 4 some frame of a one-tile pan codes luma
 /// restoration units larger than its superblock; the stream decodes to the encoder recon and 1, 2 and 8
-/// threads write the same bytes. Off, no frame does.
+/// threads write the same bytes. With 1, no frame does.
 #[test]
 fn lr_unit_size_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    let (one, recon, flags) = tiled_filter_stream(1, with_lr_sizes(), large_lr_units, 0);
+    let (one, recon, flags) = tiled_filter_stream(1, with_lr_sizes(4), large_lr_units, 0);
     assert!(flags.contains(&true), "{flags:?}");
     assert_same_samples(&decode(&one.concat()), &recon, "lr unit sizes");
     {
         let threads = 2;
         assert!(
-            tiled_filter_stream(threads, with_lr_sizes(), large_lr_units, 0).0 == one,
+            tiled_filter_stream(threads, with_lr_sizes(4), large_lr_units, 0).0 == one,
             "{threads} threads"
         );
     }
-    let (_, _, off) = tiled_filter_stream(1, crate::test_support::tool_row(6), large_lr_units, 0);
+    let (_, _, off) = tiled_filter_stream(1, with_lr_sizes(1), large_lr_units, 0);
     assert!(!off.contains(&true), "{off:?}");
 }
 
@@ -341,7 +341,7 @@ fn lr_unit_size_frames_decode_to_the_encoder_recon_on_any_thread_count() {
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_lr_unit_size_frames_like_splot() {
     let avmdec = required_avm_decoder();
-    let (units, recon, flags) = tiled_filter_stream(2, with_lr_sizes(), large_lr_units, 0);
+    let (units, recon, flags) = tiled_filter_stream(2, with_lr_sizes(4), large_lr_units, 0);
     assert!(flags.contains(&true), "{flags:?}");
     let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "lr-sizes");
     assert!(avm == recon, "AVM output differs");

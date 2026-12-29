@@ -29,7 +29,7 @@ use super::{
 };
 use crate::cancel::CancelToken;
 use crate::coded_state::{PastFrames, SlotFrame};
-use crate::config::{Config, RateControlMode};
+use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
 use crate::gop::{self, GopFrame, GopStep, ShowExistingFlags};
@@ -37,7 +37,7 @@ use crate::grain::GrainInput;
 use crate::intra_frame::IntraFrameCoder;
 use crate::preset::PresetParams;
 use crate::progress::Progress;
-use crate::rate_control::FrameType;
+use crate::rate_control::{FrameType, RateRequest};
 use crate::resize::WaveResized;
 use crate::stats::FrameStats;
 use crate::trace::{Capture, CommittedFrame, FrameAttempt, FrameOutcome, FrameTrace};
@@ -45,16 +45,8 @@ use crate::warp::{WARP_LAYERS, WarpGate, WarpUse};
 
 /// Whether a frame of `config` needs only its plan, its source, its references
 /// and the [`WarpGate`]: no coded size and no frame before the last key frame.
-pub(super) fn independent(
-    config: &Config,
-    params: &PresetParams,
-    custom_rate_control: bool,
-) -> bool {
-    !custom_rate_control
-        && matches!(
-            config.rate_control,
-            RateControlMode::ConstantQp { .. } | RateControlMode::Crf { .. }
-        )
+pub(super) fn independent(config: &Config, params: &PresetParams, rc: &RateRequest) -> bool {
+    rc.is_unconstrained_quality()
         && config.embedded_layers <= 1
         && config.resize_schedule.is_empty()
         && !config.bru
@@ -75,11 +67,11 @@ const HELD_BYTES: usize = 1 << 30;
 pub(super) fn held_frames(
     config: &Config,
     params: &PresetParams,
-    custom_rate_control: bool,
+    rc: &RateRequest,
 ) -> Result<usize> {
     if params.mini_gop_size < 2
-        || !independent(config, params, custom_rate_control)
-        || super::overlaps(config, params, custom_rate_control)
+        || !independent(config, params, rc)
+        || super::overlaps(config, params, rc)
     {
         return Ok(0);
     }
@@ -792,6 +784,11 @@ impl Encoder {
         let mut past = coder.past.clone();
         for frame in &frames {
             past.plan(&frame.plan);
+            self.ledger
+                .admit(frame.plan.frame_index, 0, 0, false)
+                .map_err(|_| Error::Unsupported {
+                    what: "duplicate rate-control frame reservation",
+                })?;
         }
         flight.past = Some(past);
         flight.steps.extend(steps);
@@ -852,7 +849,7 @@ impl Encoder {
                 if plan.mlayer == EmbeddedLayerId::BASE {
                     self.last_qindex = Some(stats.qp);
                 }
-                self.record(&plan, &stats);
+                self.record(&plan, &stats)?;
                 if next.later.is_some() {
                     self.trace_frame(&plan, &stats, (room, outcome), coded.trace.take());
                 }
@@ -933,6 +930,19 @@ impl Encoder {
             let Some(qp) = room.and_then(|room| recode_qindex(&tries, sizes(room), depth)) else {
                 break;
             };
+            #[cfg(test)]
+            self.clock.record_retry();
+            self.ledger
+                .attempt(
+                    planned.plan.frame_index,
+                    stats.bits as i128,
+                    false,
+                    false,
+                    0,
+                )
+                .map_err(|_| Error::Unsupported {
+                    what: "inconsistent rate-control retry accounting",
+                })?;
             self.trace_frame(&planned.plan, stats, (room, FrameOutcome::Recoded), None);
             self.progress.rewind_frame(self.frames_coded);
             let urgent = planned.plan.refresh_frame_flags != 0;

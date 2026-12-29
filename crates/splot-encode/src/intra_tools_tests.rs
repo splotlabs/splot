@@ -2054,12 +2054,59 @@ fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
     );
 }
 
+const PAGE_SIDE: usize = 128;
+
+/// Whether sample `i` of the text page gets darker at frame 5.
+fn page_changes(i: usize) -> bool {
+    (i % PAGE_SIDE) % 16 == 3 && (i / PAGE_SIDE) % 16 == 5
+}
+
+/// The units and the recon of nine frames of a still text page with small changes.
+fn changed_page_stream(preset: u8) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let side = PAGE_SIDE as u32;
+    let mut cfg = config(side, side, BitDepth::Eight, preset, 120);
+    cfg.preset_overrides.clear();
+    cfg.content_class = crate::ContentClass::Screen;
+    let page = |i: usize| {
+        let (row, col) = (i / PAGE_SIDE, i % PAGE_SIDE);
+        let stroke = row % 8 < 6 && col % 2 == 0 && (row / 8 * 56 + col * 13) % 5 < 2;
+        if stroke { 40 } else { 200 }
+    };
+    let frames = (0..9).map(|frame| {
+        let luma = (0..PAGE_SIDE * PAGE_SIDE)
+            .map(|i| page(i) - if frame >= 5 && page_changes(i) { 50 } else { 0 });
+        let chroma = vec![128; PAGE_SIDE * PAGE_SIDE / 4];
+        SourceFrame::new(&cfg, frame, [luma.collect(), chroma.clone(), chroma]).unwrap()
+    });
+    crate::test_support::encode_base_layer(&cfg, frames)
+}
+
+/// `tx_eob_skip` 3 of the screen rows shows changes whose DCT levels are all 0.
+#[test]
+fn small_changes_of_a_still_text_page_are_shown() {
+    for preset in [8, 9] {
+        let (units, recons) = changed_page_stream(preset);
+        assert_same_samples(&decode(&units.concat()), &recons.concat(), "text page");
+        let luma = &recons.last().unwrap()[..PAGE_SIDE * PAGE_SIDE];
+        let changed = luma.iter().enumerate().filter(|&(i, _)| page_changes(i));
+        let lost = changed.filter(|&(_, &sample)| sample > 175).count();
+        assert_eq!(
+            lost, 0,
+            "preset {preset}: changes from 200 to 150 not shown"
+        );
+    }
+}
+
 /// AVM decodes `tx_eob_skip` 1 and 2 key and inter frames like splot on 4:2:0
-/// (8-bit and 10-bit) and 4:4:4.
+/// (8-bit and 10-bit) and 4:4:4, and the text page of `tx_eob_skip` 3.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_tx_eob_skip_frames_like_splot() {
     let avmdec = required_avm_decoder();
+    let (units, recons) = changed_page_stream(9);
+    let size = (PAGE_SIDE as u32, PAGE_SIDE as u32);
+    let avm = avm_decode(&avmdec, &units, size, BitDepth::Eight, "tx_eob_skip_3");
+    assert!(avm == recons.concat(), "tx_eob_skip_3: AVM output differs");
     for level in [1u8, 2] {
         let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
             tx_type_depth: Levels::all(3),

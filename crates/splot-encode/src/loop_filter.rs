@@ -20,8 +20,9 @@
 use std::collections::BTreeMap;
 
 use crate::encoder_syntax::{
-    EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, Palette,
-    ReconFrame, Samples, TileEnd, TileRecon, TransformBlock, cdef_unit_grid, recycle,
+    CdefLayout, EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax,
+    LeafBlock, Palette, ReconFrame, Samples, TileEnd, TileRecon, TransformBlock, cdef_unit_grid,
+    recycle, tile_count, tile_ranges,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -29,15 +30,18 @@ use splot_core::headers::frame::{
     RESTRICTED_ORDER_HINT,
 };
 use splot_core::headers::sequence::{CdefOnSkipTxfm, SequenceHeader, SuperblockSize};
+use splot_core::symbol::Symbol;
 use splot_parallel::WorkerPool;
-use splot_recon::{DecodedFrameInfo, PixelFormat, PlaneSize};
+use splot_recon::{CDEF_UV_DIR, CdefStrengths, DecodedFrameInfo, PixelFormat, PlaneSize};
 
 use crate::error::{Error, Result};
 use crate::frame::by_depth;
 use crate::intra_frame::map_tiles;
+use crate::kernels::cdef::CdefSearch;
 use crate::padded_source::Source;
 use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, ResolutionClass};
-use crate::rd::{Bits, Lambda, RdCost, log2_q8};
+use crate::rd::{Bits, Lambda, RdCost, symbol_cost};
+use crate::symbol_encoder::adapt_cdf_u16;
 use crate::tile_writer::filters::FilterSyntax;
 use crate::tile_writer::{
     InterPrediction, KeyFrameTileWriter, LeafChoice, ResidualCoder, SuperblockDecision,
@@ -45,7 +49,7 @@ use crate::tile_writer::{
 };
 
 pub(crate) use samples::frame_sse;
-use samples::{FilterFrames, PLANES, Region, Stage};
+use samples::{CdefMeasure, FilterFrames, PLANES, Region, Stage};
 
 /// `(pri, sec)` CDEF strengths in the order the search tries them.
 pub(crate) const CDEF_LADDER: [(u8, u8); 16] = [
@@ -69,8 +73,6 @@ pub(crate) const CDEF_LADDER: [(u8, u8); 16] = [
 /// The CDEF `(pri, sec)` subset of `fast_filter_search` level 2; every entry
 /// appears in [`CDEF_LADDER`].
 const CDEF_COARSE: [(u8, u8); 4] = [(0, 0), (2, 0), (4, 1), (8, 2)];
-/// Approximate frame-header bits of one CDEF strength set.
-const CDEF_SET_HEADER_BITS: u32 = 12;
 
 #[cfg(test)]
 #[derive(Default)]
@@ -79,6 +81,8 @@ pub(super) struct TrialCounts {
     pub(super) cdef: core::sync::atomic::AtomicUsize,
     pub(super) deblock_total: core::sync::atomic::AtomicUsize,
     pub(super) cdef_total: core::sync::atomic::AtomicUsize,
+    pub(super) cdef_shared: core::sync::atomic::AtomicUsize,
+    pub(super) cdef_changed: core::sync::atomic::AtomicUsize,
     pub(super) ccso_variants: core::sync::atomic::AtomicUsize,
     pub(super) wiener_fits: core::sync::atomic::AtomicUsize,
     pub(super) gdf_candidates: core::sync::atomic::AtomicUsize,
@@ -703,7 +707,8 @@ pub(crate) fn finish_frame(
     let luma = info.coded_luma_size();
     let (cdef_rows, cdef_cols) =
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)));
-    let context = frame_preset_context(&pass.core, refs, luma, qindex);
+    let qindex_8bit = crate::rd::qindex_8bit(qindex, info.bit_depth());
+    let context = frame_preset_context(&pass.core, refs, luma, qindex_8bit);
     let fast_level = preset.fast_filter_search.at(context);
     #[cfg(test)]
     let trial_counts = ACTIVE_TRIAL_COUNTS.with(|slot| slot.borrow().clone());
@@ -803,8 +808,19 @@ pub(crate) fn finish_frame(
         (r_bytes, r_cdfs, coded)
     };
     let mut units = coded.cdef_indices.iter().zip(&syntax.cdef_indices);
-    let searched =
-        units.all(|(coded, unit)| coded == unit || (coded.is_none() && !params.cdef_on_skip));
+    let searched = units.all(|(coded, unit)| coded == unit);
+    #[cfg(test)]
+    {
+        let sets = core.cdef_params.and_then(|cdef| cdef.cdef_strengths);
+        let units = &search.recorder.cdef_layout(params.cdef_on_skip).units;
+        let mut units = units.iter().enumerate();
+        if sets > Some(1) && units.any(|(at, first)| first.is_some_and(|first| first != at)) {
+            record_trial(search.trial_counts.as_ref(), |c| &c.cdef_shared);
+        }
+        if !searched {
+            record_trial(search.trial_counts.as_ref(), |c| &c.cdef_changed);
+        }
+    }
     #[cfg(test)]
     let chain = search.whole_chain(&core, &coded)?;
     let recon = if searched {
@@ -888,12 +904,7 @@ impl Search<'_> {
             params.cdef_damping = cdef_damping(self.qindex, self.info.bit_depth());
             params.cdef_strengths = cdef_sets(&[set])?;
             params.cdef_on_skip = matches!(filter.cdef_on_skip_txfm, CdefOnSkipTxfm::AlwaysOn);
-            syntax.cdef_indices = if params.cdef_on_skip {
-                let (rows, cols) = self.cdef_grid();
-                vec![Some(0); rows * cols]
-            } else {
-                self.recorder.single_set_cdef_indices(false)
-            };
+            syntax.cdef_indices = self.recorder.single_set_cdef_indices(params.cdef_on_skip);
             self.filter(&params, &syntax)?;
             return Ok((params, syntax));
         }
@@ -964,39 +975,24 @@ impl Search<'_> {
                 lr_luma_wiener_ns: luma_probe.or(params.lr_luma_wiener_ns),
                 ..params
             };
-            let unit_sizes = if self.fast_level >= 2 {
-                1
-            } else {
-                preset.lr_unit_sizes
-            };
+            let mut restored = Vec::new();
             let (chosen, lr_on) = if preset.wiener_ns > 0 {
-                let mut pc_classes = None;
-                let mut best =
-                    self.restoration_luma_rd(&candidate(unit), preset, &mut pc_classes)?;
-                for size in (1..unit_sizes).map(|k| unit << k).filter(|&s| s <= 512) {
-                    if wienerns::units_fit_tiles(self.first_pass, size) {
-                        let trial =
-                            self.restoration_luma_rd(&candidate(size), preset, &mut pc_classes)?;
-                        if trial.cost < best.cost {
-                            best = trial;
-                        }
-                    }
-                }
-                let best = self.restoration_chroma_rd(best, preset, unit)?;
+                let best = self.restoration_luma_rd(&candidate(unit), preset, &mut restored)?;
+                let best = self.restoration_chroma_rd(best, preset, unit, &mut restored)?;
                 (best.params, best.lr_on)
             } else if filter.lr_pc_wiener_disabled {
                 (candidate(unit), BTreeMap::new())
             } else {
-                (candidate(unit), self.restoration(&candidate(unit))?)
+                let lr_on = self.restoration(&candidate(unit), &mut restored)?;
+                (candidate(unit), lr_on)
             };
             if !lr_on.is_empty() {
                 params = chosen;
-                let core = self.header(&params)?;
-                let steps = (Stage::Filtered, Stage::Restored);
-                let units: Vec<_> = lr_on.iter().map(|(&unit, &kind)| (unit, kind)).collect();
-                self.frames
-                    .advance(steps, &core, (&[], &[], None), &units)?;
+                self.keep_restored(&params, &lr_on, &restored)?;
                 syntax.lr_on = lr_on;
+            }
+            for (_, frame) in restored {
+                self.recycle(frame);
             }
         }
         if filter.enable_gdf
@@ -1036,6 +1032,11 @@ impl Search<'_> {
         (self.header)(params)
     }
 
+    /// Gives the storage of `frame` back.
+    fn recycle(&self, frame: ReconFrame) {
+        by_depth!(frame, frame => recycle(frame, &self.recorder.pool));
+    }
+
     fn has_chroma(&self) -> bool {
         self.info.pixel_format() != PixelFormat::Monochrome
     }
@@ -1071,27 +1072,24 @@ impl Search<'_> {
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)))
     }
 
-    /// The squared error of `planes` after each deblocking trial on the
-    /// reconstruction, in trial order. The trials run in parallel when a
-    /// worker pool is present.
+    /// The squared error of the regions after each trial header on the frame
+    /// `from` left, in trial order, and with `keep` its frame. The trials run in
+    /// parallel when a worker pool is present.
     fn trial_sse(
         &self,
-        trials: Vec<FrameFilterParams>,
-        planes: &[Region],
-    ) -> Result<Vec<Vec<u64>>> {
-        map_tiles(self.pool, trials, |params| {
+        (from, cdef_indices): (Stage, &[Option<usize>]),
+        trials: Vec<FrameHeaderCore>,
+        measure: (&[Region], bool),
+    ) -> Result<Vec<(Vec<u64>, Option<ReconFrame>)>> {
+        map_tiles(self.pool, trials, |core| {
             #[cfg(test)]
-            {
+            if from == Stage::Recon {
                 record_worker_trial(self.trial_counts.as_ref(), |c| &c.deblock);
                 record_trial(self.trial_counts.as_ref(), |c| &c.deblock_total);
             }
             self.cancel.check()?;
-            let core = self.header(&params)?;
-            let choices = (&self.cdef_zeros[..], &[][..], None);
-            let trial = self
-                .frames
-                .trial(Stage::Recon, &core, choices, &[], (planes, false))?;
-            Ok(trial.0)
+            let choices = (cdef_indices, &[][..], None);
+            self.frames.trial(from, &core, choices, &[], measure)
         })
     }
 
@@ -1125,14 +1123,16 @@ impl Search<'_> {
         let ladder: Vec<i32> = deblock_ladder(bits).take(levels).collect();
         let off_vec = self.frames.sse(Stage::Recon, &PLANES);
         let off: [u64; 3] = core::array::from_fn(|plane| off_vec[plane]);
-        let trials: Vec<FrameFilterParams> = ladder
-            .iter()
-            .map(|&delta| FrameFilterParams {
+        let trials = ladder.iter().map(|&delta| {
+            self.header(&FrameFilterParams {
                 deblocking_delta_q: on.deblocking.map(|on| if on { delta } else { 0 }),
                 ..on
             })
-            .collect();
-        let ladder_sse = self.trial_sse(trials, &PLANES)?;
+        });
+        let trials = trials.collect::<Result<_>>()?;
+        let recon = (Stage::Recon, &self.cdef_zeros[..]);
+        let ladder_sse = self.trial_sse(recon, trials, (&PLANES, false))?;
+        let ladder_sse: Vec<_> = ladder_sse.into_iter().map(|(sse, _)| sse).collect();
         let (mut planes, mut plane_sse) = if preset.deblock_rd {
             choose_deblock_planes_rd(&off, &ladder, &ladder_sse, (chroma, bits), self.lambda)
         } else {
@@ -1181,10 +1181,12 @@ impl Search<'_> {
                         (trial != planes && trial[..2] != [None, None]).then_some(trial)
                     })
                     .collect();
-                let trials: Vec<FrameFilterParams> =
-                    candidates.iter().map(|&trial| params_of(trial)).collect();
-                let errors = self.trial_sse(trials, &PLANES[..1])?;
-                for (trial, sse) in candidates.into_iter().zip(errors) {
+                let trials = candidates.iter();
+                let trials = trials.map(|&trial| self.header(&params_of(trial)));
+                let trials = trials.collect::<Result<_>>()?;
+                let recon = (Stage::Recon, &self.cdef_zeros[..]);
+                let errors = self.trial_sse(recon, trials, (&PLANES[..1], false))?;
+                for (trial, (sse, _)) in candidates.into_iter().zip(errors) {
                     if split_score(sse[0], trial) < split_score(luma_sse, planes) {
                         (luma_sse, planes) = (sse[0], trial);
                     }
@@ -1215,9 +1217,10 @@ impl Search<'_> {
     /// odd so that it does not follow a column.
     fn cdef_regions(&self, every_unit: bool) -> (Vec<Region>, usize) {
         let (rows, cols) = self.cdef_grid();
-        let units = self.recorder.single_set_cdef_indices(every_unit);
+        let units = self.recorder.single_set_cdef_indices(false);
+        let measured = |at: usize| every_unit || units[at].is_some();
         if self.fast_md > 0 && self.fast_level >= 3 {
-            let coded: Vec<usize> = (0..rows * cols).filter(|&at| units[at].is_some()).collect();
+            let coded: Vec<usize> = (0..rows * cols).filter(|&at| measured(at)).collect();
             let region = |&at: &usize| (0, (at % cols * 64, at / cols * 64, 64, 64));
             let step = ((coded.len() / 8).clamp(1, 9) - 1) | 1;
             return (coded.iter().step_by(step).map(region).collect(), 1);
@@ -1225,7 +1228,7 @@ impl Search<'_> {
         let format = self.info.pixel_format();
         let chroma = (64 >> format.subsampling_x(), 64 >> format.subsampling_y());
         let regions = (0..rows * cols)
-            .map(|unit| (unit / cols, unit % cols, units[unit].is_some()))
+            .map(|unit| (unit / cols, unit % cols, measured(unit)))
             .flat_map(|(row, col, measured)| {
                 (0..3).map(move |plane| {
                     let (w, h) = if plane == 0 { (64, 64) } else { chroma };
@@ -1238,12 +1241,84 @@ impl Search<'_> {
 
     /// Evaluates each CDEF `(pri, sec)` candidate on the deblocked frame and
     /// returns per-unit `(luma, chroma)` SSE over the [`Self::cdef_regions`]
-    /// `regions`. `(0, 0)` measures the deblocked frame without a CDEF run. The
-    /// candidates share one parsed header, which differs only in the strength set.
+    /// `regions`. More candidates than [`CDEF_COARSE`] has share one pass over
+    /// the blocks, which writes no frame. It costs as much as three or four
+    /// runs of the filter, so fewer candidates filter the frame.
     #[inline(never)]
     fn cdef_candidate_sse(
         &self,
-        candidates: Vec<(u8, u8)>,
+        candidates: &[(u8, u8)],
+        cdef_indices: &[Option<usize>],
+        (regions, planes): (&[Region], usize),
+        (on_skip, damping, has_chroma, keep_frame): (bool, u8, bool, bool),
+    ) -> Result<CdefCandidateSse> {
+        let core = self.first_pass;
+        let special = core.lossless_info.as_ref();
+        let special = special.is_some_and(|info| info.has_lossless_segment)
+            || core
+                .inter
+                .as_ref()
+                .is_some_and(|inter| inter.use_bru == Some(true));
+        let args = (on_skip, damping, has_chroma, keep_frame);
+        #[cfg(test)]
+        for _ in candidates.iter().filter(|&&pair| pair != (0, 0)) {
+            record_trial(self.trial_counts.as_ref(), |c| &c.cdef_total);
+        }
+        if candidates.len() <= CDEF_COARSE.len() || planes != PLANES.len() || special {
+            return self.cdef_filtered_sse(candidates, cdef_indices, (regions, planes), args);
+        }
+        let format = self.info.pixel_format();
+        let strengths: Vec<CdefStrengths> = candidates
+            .iter()
+            .map(|&(pri, sec)| CdefStrengths {
+                y_pri: pri.into(),
+                y_sec: sec.into(),
+                uv_pri: pri.into(),
+                uv_sec: sec.into(),
+                damping: damping.into(),
+                coeff_shift: u32::from(self.info.bit_depth().bits()) - 8,
+                uv_dir: CDEF_UV_DIR[usize::from(format.subsampling_x())]
+                    [usize::from(format.subsampling_y())],
+            })
+            .collect();
+        let (rows, cols) = self.cdef_grid();
+        let luma = self.info.storage_luma_size();
+        let mi_size = (luma.height().div_ceil(4), luma.width().div_ceil(4));
+        let measure = CdefMeasure {
+            search: CdefSearch::new(&strengths),
+            strengths: strengths.len(),
+            blocks: self.recorder.cdef_blocks(on_skip, mi_size),
+            regions,
+            cols,
+        };
+        let rows = map_tiles(self.pool, (0..rows).collect(), |row| {
+            #[cfg(test)]
+            for _ in &strengths {
+                record_worker_trial(self.trial_counts.as_ref(), |c| &c.cdef);
+            }
+            self.frames.cdef_errors(core, &measure, row)
+        })?;
+        let mut sse = vec![Vec::with_capacity(rows.len() * cols); strengths.len()];
+        for row in &rows {
+            for (sse, units) in sse.iter_mut().zip(row.chunks_exact(cols)) {
+                sse.extend_from_slice(units);
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let filtered =
+                self.cdef_filtered_sse(candidates, cdef_indices, (regions, planes), args)?;
+            assert_eq!(sse, filtered.0, "CDEF errors without a filtered frame");
+        }
+        Ok((sse, None))
+    }
+
+    /// [`Self::cdef_candidate_sse`] from a filtered frame of each candidate.
+    /// `(0, 0)` measures the deblocked frame without a CDEF run. The others
+    /// share one parsed header, which differs only in the strength set.
+    fn cdef_filtered_sse(
+        &self,
+        candidates: &[(u8, u8)],
         cdef_indices: &[Option<usize>],
         (regions, planes): (&[Region], usize),
         (on_skip, damping, has_chroma, keep_frame): (bool, u8, bool, bool),
@@ -1254,7 +1329,19 @@ impl Search<'_> {
                 .map(|unit| (unit[0], unit[1..].iter().sum()))
                 .collect()
         };
-        let header = |set: CdefStrengthSet| {
+        let set = |(pri, sec): (u8, u8)| {
+            let (uv_pri, uv_sec) = if has_chroma { (pri, sec) } else { (0, 0) };
+            CdefStrengthSet {
+                y_pri_strength: pri,
+                y_sec_strength: sec,
+                uv_pri_strength: uv_pri,
+                uv_sec_strength: uv_sec,
+            }
+        };
+        let measure = (regions, keep_frame && candidates.len() <= 2);
+        let sets = candidates.iter().filter(|&&pair| pair != (0, 0));
+        let sets: Vec<_> = sets.map(|&pair| set(pair)).collect();
+        let header = |set| {
             self.header(&FrameFilterParams {
                 cdef_damping: damping,
                 cdef_strengths: cdef_sets(&[set])?,
@@ -1262,30 +1349,12 @@ impl Search<'_> {
                 ..FrameFilterParams::default()
             })
         };
-        let any = CdefStrengthSet {
-            y_pri_strength: 1,
-            ..CdefStrengthSet::default()
-        };
-        let base = header(any)?;
-        let keep_single = keep_frame && candidates.len() <= 2;
-        let mut results = map_tiles(self.pool, candidates, |(pri, sec)| {
-            if (pri, sec) == (0, 0) {
-                let sse = self.frames.sse(Stage::Deblocked, regions);
-                return Ok((per_unit(sse), None));
-            }
-            #[cfg(test)]
-            {
-                record_worker_trial(self.trial_counts.as_ref(), |c| &c.cdef);
-                record_trial(self.trial_counts.as_ref(), |c| &c.cdef_total);
-            }
-            let (uv_pri, uv_sec) = if has_chroma { (pri, sec) } else { (0, 0) };
-            let set = CdefStrengthSet {
-                y_pri_strength: pri,
-                y_sec_strength: sec,
-                uv_pri_strength: uv_pri,
-                uv_sec_strength: uv_sec,
+        let mut trials: Vec<FrameHeaderCore> = Vec::with_capacity(sets.len());
+        for &set in &sets {
+            let mut core = match trials.first() {
+                Some(first) => first.clone(),
+                None => header(set)?,
             };
-            let mut core = base.clone();
             if let Some(cdef) = core.cdef_params.as_mut().filter(|c| c.cdef_frame_enable) {
                 cdef.strengths = cdef_sets(&[set])?;
             }
@@ -1295,41 +1364,35 @@ impl Search<'_> {
                 coded.consumed_bits = core.consumed_bits;
                 assert_eq!(core, coded);
             }
-            let choices = (cdef_indices, &[][..], None);
-            let (sse, frame) = self.frames.trial(
-                Stage::Deblocked,
-                &core,
-                choices,
-                &[],
-                (regions, keep_single),
-            )?;
-            Ok((per_unit(sse), frame.map(|frame| (set, frame))))
-        })?;
-        let mut kept = None;
-        let mut sse = Vec::with_capacity(results.len());
-        for (unit_sse, frame) in results.drain(..) {
-            sse.push(unit_sse);
-            if frame.is_some() {
-                kept = frame;
+            trials.push(core);
+        }
+        let trials = self.trial_sse((Stage::Deblocked, cdef_indices), trials, measure)?;
+        let mut trials = sets.into_iter().zip(trials);
+        let (mut kept, mut sse) = (None, Vec::with_capacity(candidates.len()));
+        for &pair in candidates {
+            if pair == (0, 0) {
+                sse.push(per_unit(self.frames.sse(Stage::Deblocked, regions)));
+            } else if let Some((set, (errors, frame))) = trials.next() {
+                sse.push(per_unit(errors));
+                kept = frame.map(|frame| (set, frame)).or(kept);
             }
         }
         Ok((sse, kept))
     }
 
     /// The CDEF strength sets and per-unit indices at `damping` that minimize
-    /// SSE plus the approximate index rate on the deblocked frame, with CDEF
-    /// on skipped transform blocks when `on_skip`, and their RD cost. Without
-    /// `on_skip` no strength changes a frame that codes no block.
+    /// SSE plus rate on the deblocked frame, with CDEF on skipped transform
+    /// blocks when `on_skip`, and their RD cost. The sets grow greedily while
+    /// the exact cost of [`cdef_indices`] falls, and CDEF off codes one
+    /// header bit. Without `on_skip` no strength changes a frame that codes no
+    /// block.
     #[inline(never)]
     fn cdef(&self, preset: &PresetParams, on_skip: bool, damping: u8) -> Result<CdefResult> {
         let count = match preset.cdef_pairs {
             0 => [8, 12, 16][usize::from(preset.loop_filter_search).min(2)],
             pairs => usize::from(pairs),
         };
-        let (rows, cols) = self.cdef_grid();
-        let units = rows * cols;
         let has_chroma = self.has_chroma();
-        let uv_strengths = |(pri, sec)| if has_chroma { (pri, sec) } else { (0, 0) };
         let preset_max = MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths));
         let (mut candidates, tie_chroma, max_sets) = match self.fast_level {
             0 | 1 => (cdef_pairs(count), false, preset_max),
@@ -1347,144 +1410,141 @@ impl Search<'_> {
         if !on_skip && !self.recorder.has_blocks(false) {
             candidates.truncate(1);
         }
-        let single_indices = (self.fast_md > 0 && max_sets == 1 && !on_skip)
-            .then(|| self.recorder.single_set_cdef_indices(false));
-        let cdef_indices = single_indices.as_deref().unwrap_or(&self.cdef_zeros);
+        let layout = self.recorder.cdef_layout(on_skip);
+        let coded = self.recorder.single_set_cdef_indices(on_skip);
         let (regions, planes) = self.cdef_regions(on_skip || preset.cdef_on_skip);
         if regions.is_empty() {
             return Ok((0, FrameFilterParams::default(), Vec::new(), None));
         }
-        let (sse, kept_frame) = self.cdef_candidate_sse(
-            candidates.clone(),
-            cdef_indices,
+        let (mut sse, kept_frame) = self.cdef_candidate_sse(
+            &candidates,
+            &coded,
             (&regions, planes),
             (on_skip, damping, has_chroma, max_sets == 1),
         )?;
         self.cancel.check()?;
-        let pairs: Vec<(usize, usize)> = if tie_chroma {
-            (0..candidates.len())
-                .map(|i| (i, if has_chroma { i } else { 0 }))
-                .collect()
-        } else {
-            let chroma = if has_chroma { candidates.len() } else { 1 };
-            (0..candidates.len())
-                .flat_map(|y| (0..chroma).map(move |uv| (y, uv)))
-                .collect()
-        };
-        let eval_units = sse.first().map_or(units, Vec::len);
-        let cost = |unit: usize, (y, uv): (usize, usize)| sse[y][unit].0 + sse[uv][unit].1;
-        let mut sets: Vec<(usize, usize)> = Vec::new();
-        let mut unit_best = vec![u64::MAX; eval_units];
-        let mut best_total = u128::MAX;
-        let mut refined_best: Option<RefinedCdef> = None;
-        while sets.len() < max_sets {
-            let rate = cdef_rate(sets.len() + 1, eval_units);
-            let pick = if sets.is_empty() && !tie_chroma {
-                let best_y = (0..candidates.len())
-                    .map(|y| (sse[y].iter().map(|&(y_sse, _)| y_sse).sum::<u64>(), y))
-                    .min_by_key(|&(sum, _)| sum);
-                let chroma_n = if has_chroma { candidates.len() } else { 1 };
-                let best_uv = (0..chroma_n)
-                    .map(|uv| (sse[uv].iter().map(|&(_, uv_sse)| uv_sse).sum::<u64>(), uv))
-                    .min_by_key(|&(sum, _)| sum);
-                best_y.zip(best_uv).map(|((dy, y), (duv, uv))| {
-                    (
-                        RdCost {
-                            distortion: dy + duv,
-                            rate,
-                        }
-                        .cost(self.lambda),
-                        (y, uv),
-                    )
-                })
-            } else {
-                pairs
-                    .iter()
-                    .filter(|pair| !sets.contains(pair))
-                    .map(|&pair| {
-                        let distortion: u64 = unit_best
-                            .iter()
-                            .enumerate()
-                            .map(|(unit, &cur)| cur.min(cost(unit, pair)))
-                            .sum();
-                        (RdCost { distortion, rate }.cost(self.lambda), pair)
-                    })
-                    .min_by_key(|&(value, _)| value)
+        let chroma = if has_chroma { candidates.len() } else { 1 };
+        let pairs: Vec<(usize, usize)> = (0..candidates.len() * chroma)
+            .map(|at| (at / chroma, at % chroma))
+            .filter(|&(y, uv)| !tie_chroma || uv == y.min(chroma - 1))
+            .collect();
+        let measured = sse.first().map_or(0, Vec::len);
+        let sampled = measured != coded.len();
+        let order = if sampled {
+            let sample = |unit| CdefUnit {
+                unit,
+                neighbors: [None; 2],
             };
-            match pick {
-                Some((value, pair))
-                    if value < best_total
-                        || (preset.cdef_refine
-                            && eval_units == units
-                            && sets.len() < max_sets
-                            && sets.len() < eval_units) =>
-                {
-                    if value < best_total {
-                        best_total = value;
-                    }
-                    sets.push(pair);
-                    for (unit, best) in unit_best.iter_mut().enumerate() {
-                        *best = (*best).min(cost(unit, pair));
-                    }
-                    if preset.cdef_refine && eval_units == units {
-                        let cand = refine_cdef_sets(
-                            &sets,
-                            &sse,
-                            &candidates,
-                            (has_chroma, tie_chroma),
-                            self.lambda,
-                        );
-                        if refined_best.as_ref().is_none_or(|b| cand.0 < b.0) {
-                            refined_best = Some(cand);
-                        }
-                        if value >= best_total && sets.len() >= 2 {
-                            let no_gain = refined_best
-                                .as_ref()
-                                .is_some_and(|b| b.1.len() + 1 < sets.len());
-                            if no_gain {
-                                break;
-                            }
-                        }
+            vec![(0..measured).map(sample).collect()]
+        } else {
+            for (unit, &first) in layout.units.iter().enumerate() {
+                if let Some(first) = first.filter(|&first| first != unit) {
+                    for sse in &mut sse {
+                        let (luma, chroma) = core::mem::take(&mut sse[unit]);
+                        sse[first].0 += luma;
+                        sse[first].1 += chroma;
                     }
                 }
-                _ => break,
+            }
+            self.cdef_coding_order(layout)?
+        };
+        let units: Vec<usize> = order.iter().flatten().map(|unit| unit.unit).collect();
+        let unit_sse = |unit: usize, (y, uv): (usize, usize)| sse[y][unit].0 + sse[uv][unit].1;
+        let rd = |distortion, rate| RdCost { distortion, rate }.cost(self.lambda);
+        let cdfs = self.start.cdef_index_cdfs();
+        let cdfs = cdfs.map_err(coding("cdef_idx CDF"))?;
+        let share = if sampled {
+            let coded = coded.iter().flatten().count();
+            (measured as u64, coded.max(1) as u64)
+        } else {
+            (1, 1)
+        };
+        let adaptive = self.seq.filter.cdef_on_skip_txfm == CdefOnSkipTxfm::Adaptive;
+        let (enable, damping_code, set_count, on_skip_flag) = (1, 2, 3, u32::from(adaptive));
+        let fixed = Bits::whole(enable + damping_code + set_count + on_skip_flag);
+        let price = |sets: &[(usize, usize)]| -> Result<(u128, Vec<Option<usize>>)> {
+            let header = match sets {
+                [(0, 0)] => Bits::whole(1),
+                _ => sets.iter().fold(fixed, |bits, &set| {
+                    bits + cdef_set_header_bits(&candidates, set, has_chroma)
+                }),
+            };
+            let (cost, indices) = cdef_indices(
+                sets.len(),
+                (&order, measured),
+                (&cdfs, self.lambda),
+                |unit, index| unit_sse(unit, sets[index]),
+            )?;
+            Ok((cost + rd(0, Bits(header.0 * share.0 / share.1)), indices))
+        };
+        let cheapest = |used: &[(usize, usize)], sse: &dyn Fn((usize, usize)) -> u64| {
+            let unused = pairs.iter().copied().filter(|pair| !used.contains(pair));
+            unused.min_by_key(|&pair| {
+                let header = cdef_set_header_bits(&candidates, pair, has_chroma);
+                rd(sse(pair), header)
+            })
+        };
+        let off = vec![(0, 0)];
+        let (mut cost, mut indices) = price(&off)?;
+        let mut best = off.clone();
+        let mut sets: Vec<(usize, usize)> = Vec::new();
+        let mut unit_best = vec![u64::MAX; units.len()];
+        while sets.len() < max_sets {
+            let Some(set) = cheapest(&sets, &|pair| {
+                let kept = units.iter().zip(&unit_best);
+                kept.map(|(&unit, &kept)| kept.min(unit_sse(unit, pair)))
+                    .sum()
+            }) else {
+                break;
+            };
+            sets.push(set);
+            let mut votes: Vec<_> = sets.iter().map(|&set| (0usize, set)).collect();
+            for (&unit, kept) in units.iter().zip(&mut unit_best) {
+                *kept = (*kept).min(unit_sse(unit, set));
+                let nearest = (0..sets.len()).min_by_key(|&at| unit_sse(unit, sets[at]));
+                votes[nearest.unwrap_or(0)].0 += 1;
+            }
+            let mut ordered = Vec::with_capacity(sets.len());
+            while let Some(most) = (0..votes.len()).rev().max_by_key(|&at| votes[at].0) {
+                ordered.push(votes.remove(most).1);
+            }
+            let mut trial = price(&ordered)?;
+            for _ in 0..if preset.cdef_refine { 4 } else { 0 } {
+                let mut moved = Vec::with_capacity(ordered.len());
+                for index in 0..ordered.len() {
+                    let used = units.iter().filter(|&&unit| trial.1[unit] == Some(index));
+                    if used.clone().next().is_some() {
+                        let sse = |pair| used.clone().map(|&unit| unit_sse(unit, pair)).sum();
+                        moved.extend(cheapest(&moved, &sse));
+                    }
+                }
+                let next = price(&moved)?;
+                if next.0 >= trial.0 {
+                    break;
+                }
+                (trial, ordered) = (next, moved);
+            }
+            if trial.0 < cost {
+                (cost, indices) = trial;
+                best = ordered;
+            } else if sets.len() > 1 {
+                break;
             }
         }
-        let refined_assign = if let Some((cost_val, ref_sets, assign)) = refined_best {
-            best_total = cost_val;
-            sets = ref_sets;
-            Some(assign)
-        } else {
-            None
-        };
-        if sets.iter().all(|&(y, uv)| y == 0 && uv == 0) {
+        let skipped = |unit: &usize| !sampled && coded[*unit].is_none();
+        let skipped = (0..measured).filter(skipped);
+        cost += rd(skipped.map(|unit| unit_sse(unit, (0, 0))).sum(), Bits(0));
+        if best == off {
             if let Some((_, frame)) = kept_frame {
-                by_depth!(frame, frame => recycle(frame, &self.recorder.pool));
+                self.recycle(frame);
             }
-            return Ok((best_total, FrameFilterParams::default(), Vec::new(), None));
+            return Ok((cost, FrameFilterParams::default(), Vec::new(), None));
         }
-        let indices = if let Some(indices) = single_indices {
-            indices
-        } else if let Some(assign) = refined_assign {
-            assign.into_iter().map(Some).collect()
-        } else if sets.len() == 1 {
-            vec![Some(0); units]
-        } else {
-            assert_eq!(eval_units, units);
-            (0..units)
-                .map(|unit| {
-                    let best = sets
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|&(_, &set)| cost(unit, set));
-                    Some(best.map_or(0, |(index, _)| index))
-                })
-                .collect()
-        };
-        let strengths: Vec<CdefStrengthSet> = sets
+        let strengths: Vec<CdefStrengthSet> = best
             .iter()
             .map(|&(y, uv)| {
-                let (uv_pri_strength, uv_sec_strength) = uv_strengths(candidates[uv]);
+                let (uv_pri_strength, uv_sec_strength) =
+                    if has_chroma { candidates[uv] } else { (0, 0) };
                 CdefStrengthSet {
                     y_pri_strength: candidates[y].0,
                     y_sec_strength: candidates[y].1,
@@ -1501,7 +1561,50 @@ impl Search<'_> {
         };
         let matching_kept = kept_frame
             .and_then(|(applied, frame)| (strengths.as_slice() == [applied]).then_some(frame));
-        Ok((best_total, choice, indices, matching_kept))
+        let indices = if sampled {
+            coded
+        } else {
+            let units = layout.units.iter();
+            units
+                .map(|first| first.and_then(|at| indices[at]))
+                .collect()
+        };
+        Ok((cost, choice, indices, matching_kept))
+    }
+
+    /// The units of `layout` that code `cdef_idx`, tile by tile.
+    fn cdef_coding_order(&self, layout: &CdefLayout) -> Result<Vec<Vec<CdefUnit>>> {
+        let cols = self.cdef_grid().1;
+        let intra = self.first_pass.frame_is_intra == Some(true);
+        let side = match self.seq.partition.frame_sb_size(intra) {
+            SuperblockSize::Block64x64 => 1,
+            SuperblockSize::Block128x128 => 2,
+            SuperblockSize::Block256x256 => 4,
+        };
+        let first = |unit: usize| layout.units[unit].unwrap_or(unit);
+        let mut tiles = Vec::new();
+        for tile in 0..tile_count(self.first_pass) {
+            let tile = tile_ranges(self.first_pass, tile).map_err(coding("cdef tile"))?;
+            let (rows, columns) = (tile.0.start / 16, tile.1.start / 16);
+            let (rows, columns) = (
+                rows..tile.0.end.div_ceil(16),
+                columns..tile.1.end.div_ceil(16),
+            );
+            let units = layout
+                .order
+                .iter()
+                .map(|&unit| (unit, unit / cols, unit % cols));
+            let units = units.filter(|(_, row, col)| rows.contains(row) && columns.contains(col));
+            let units = units.map(|(unit, row, col)| CdefUnit {
+                unit,
+                neighbors: [
+                    (col > columns.start).then(|| first(unit - 1)),
+                    (row % side != 0).then(|| first(unit - cols)),
+                ],
+            });
+            tiles.push(units.collect());
+        }
+        Ok(tiles)
     }
 
     /// The CCSO choice on top of the CDEF choice of `params` and `syntax`.
@@ -1709,7 +1812,7 @@ fn skipped_tools(level: u8, fast_md: u8, kind: FrameKind) -> (bool, bool) {
 
 /// Qindex-derived CDEF `(pri, sec)` candidate for `fast_filter_search` level 3.
 fn cdef_strength_for_qindex(qindex: u32, bit_depth: splot_recon::BitDepth) -> (u8, u8) {
-    let q8 = qindex.saturating_sub(24 * u32::from(bit_depth.bits().saturating_sub(8)));
+    let q8 = crate::rd::qindex_8bit(qindex, bit_depth);
     match q8 {
         ..80 => (1, 0),
         80..128 => (2, 0),
@@ -1741,16 +1844,6 @@ fn cdef_sets(sets: &[CdefStrengthSet]) -> Result<CdefStrengthSets> {
     })
 }
 
-/// Approximate bits of `sets` strength sets: header bits plus the `cdef_idx`
-/// symbols of every unit.
-fn cdef_rate(sets: usize, units: usize) -> Bits {
-    let per_unit = match sets {
-        0 | 1 => 0,
-        n => Bits::whole(1).0 + u64::from(log2_q8(n as u32 - 1)),
-    };
-    Bits(Bits::whole(CDEF_SET_HEADER_BITS).0 * sets as u64 + per_unit * units as u64)
-}
-
 /// Exact § 5.18.7.10 header bits for one plane of a CDEF strength set:
 /// `cdef_*_pri_zero` (1b) + optional `pri_strength` (4b) + `sec_strength` (2b).
 const fn cdef_plane_header_bits((pri, _): (u8, u8)) -> u32 {
@@ -1772,160 +1865,59 @@ fn cdef_set_header_bits(
     Bits::whole(y_bits + uv_bits)
 }
 
-/// § 5.20.10.1 `read_cdef` bits for one unit choosing set `index` of `sets`:
-/// 0 bits for 1 set, `cdef_index0` (1b) for set 0, and `cdef_index0` (1b) +
-/// `cdef_index_minus_1` (`log2(sets - 1)`) for sets `1..sets`.
-fn cdef_unit_bits(index: usize, sets: usize) -> Bits {
-    if sets <= 1 {
-        Bits(0)
-    } else if index == 0 {
-        Bits::whole(1)
-    } else {
-        Bits(Bits::whole(1).0 + u64::from(log2_q8((sets - 1) as u32)))
-    }
+/// A 64x64 unit at which a leaf codes `cdef_idx`, and the units whose indices
+/// its left and above neighbors take, for the `cdef_index0` context (§ 5.20.10.1).
+#[derive(Clone)]
+struct CdefUnit {
+    unit: usize,
+    neighbors: [Option<usize>; 2],
 }
 
-/// `(cost, refined_sets, per_unit_assignments)` returned by [`refine_cdef_sets`].
-type RefinedCdef = (u128, Vec<(usize, usize)>, Vec<usize>);
-
-/// Refines greedy CDEF strength `initial` sets with up to 4 iterations of
-/// coordinate descent (Lloyd refinement), placing the majority cluster at
-/// index `0` to favor AV2 § 5.20.10.1 `cdef_index0`, and scoring with exact
-/// § 5.18.7.10 header bits.
-#[inline(never)]
-fn refine_cdef_sets(
-    initial: &[(usize, usize)],
-    sse: &[Vec<(u64, u64)>],
-    candidates: &[(u8, u8)],
-    (has_chroma, tie_chroma): (bool, bool),
-    lambda: Lambda,
-) -> RefinedCdef {
-    let units = sse.first().map_or(0, Vec::len);
-    let unit_sse = |u: usize, (y, uv): (usize, usize)| sse[y][u].0 + sse[uv][u].1;
-    let assign_all = |sets: &[(usize, usize)]| -> Vec<usize> {
-        (0..units)
-            .map(|u| {
-                let mut best = (u128::MAX, 0);
-                for (s, &pair) in sets.iter().enumerate() {
-                    let c = RdCost {
-                        distortion: unit_sse(u, pair),
-                        rate: cdef_unit_bits(s, sets.len()),
-                    }
-                    .cost(lambda);
-                    if c < best.0 {
-                        best = (c, s);
-                    }
-                }
-                best.1
-            })
-            .collect()
-    };
-    let order_by_size = |assign: &[usize], len: usize| -> Vec<usize> {
-        let mut counts = vec![0usize; len];
-        for &s in assign {
-            counts[s] += 1;
-        }
-        let mut order: Vec<usize> = (0..len).filter(|&s| counts[s] > 0).collect();
-        if order.is_empty() {
-            order.push(0);
-        }
-        order.sort_by_key(|&s| core::cmp::Reverse(counts[s]));
-        order
-    };
-    let best_cand = |assign: &[usize], old_s: usize, mode: u8| {
-        let mut best = (u128::MAX, 0);
-        for c in 0..candidates.len() {
-            let (distortion, rate) = match mode {
-                0 => (
-                    assign
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &s)| s == old_s)
-                        .map(|(u, _)| sse[c][u].0)
-                        .sum(),
-                    Bits::whole(cdef_plane_header_bits(candidates[c])),
-                ),
-                1 => (
-                    assign
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &s)| s == old_s)
-                        .map(|(u, _)| sse[c][u].1)
-                        .sum(),
-                    Bits::whole(cdef_plane_header_bits(candidates[c])),
-                ),
-                _ => {
-                    let uv = if has_chroma { c } else { 0 };
-                    (
-                        assign
-                            .iter()
-                            .enumerate()
-                            .filter(|&(_, &s)| s == old_s)
-                            .map(|(u, _)| unit_sse(u, (c, uv)))
-                            .sum(),
-                        cdef_set_header_bits(candidates, (c, uv), has_chroma),
-                    )
-                }
+/// The cheapest of the `sets` strength sets for each unit of `tiles` in a grid
+/// of `units`, and the total RD cost, from the SSE `sse(unit, set)` and the
+/// exact `cdef_idx` rate of the CDFs, which start each tile from the rows
+/// `cdfs` of [`FrameStart::cdef_index_cdfs`] and adapt in coding order.
+fn cdef_indices(
+    sets: usize,
+    (tiles, units): (&[Vec<CdefUnit>], usize),
+    (cdfs, lambda): (&[Vec<u16>], Lambda),
+    sse: impl Fn(usize, usize) -> u64,
+) -> Result<(u128, Vec<Option<usize>>)> {
+    let mut indices = vec![None; units];
+    let mut total = 0;
+    for tile in tiles {
+        let mut rows = if sets > 1 { cdfs.to_vec() } else { Vec::new() };
+        for &CdefUnit { unit, neighbors } in tile {
+            let known = neighbors.iter().flatten();
+            let zeros = known.clone().filter(|&&at| indices[at] == Some(0)).count();
+            let ctx = zeros + usize::from(zeros > 0 && zeros == known.count());
+            let symbols = |index: usize| {
+                let first = (sets > 1).then_some((ctx, usize::from(index == 0)));
+                let second = (sets > 2 && index > 0).then(|| (sets + 1, index - 1));
+                first.into_iter().chain(second)
             };
-            let cost = RdCost { distortion, rate }.cost(lambda);
-            if cost < best.0 {
-                best = (cost, c);
-            }
-        }
-        best.1
-    };
-    let mut cur = initial.to_vec();
-    let mut assign = assign_all(&cur);
-    for _ in 0..4 {
-        let mut next_sets = Vec::with_capacity(cur.len());
-        for old_s in order_by_size(&assign, cur.len()) {
-            let pair = if tie_chroma {
-                let b = best_cand(&assign, old_s, 2);
-                (b, if has_chroma { b } else { 0 })
-            } else {
-                let y = best_cand(&assign, old_s, 0);
-                let uv = if has_chroma {
-                    best_cand(&assign, old_s, 1)
-                } else {
-                    0
-                };
-                (y, uv)
+            let cost = |index| {
+                let bits = symbols(index).map(|(row, symbol)| symbol_cost(&rows[row], symbol));
+                let rate = bits.fold(Bits(0), |rate, bits| rate + bits);
+                let distortion = sse(unit, index);
+                RdCost { distortion, rate }.cost(lambda)
             };
-            if !next_sets.contains(&pair) {
-                next_sets.push(pair);
+            let (cost, index) =
+                (0..sets)
+                    .map(|index| (cost(index), index))
+                    .min()
+                    .ok_or(Error::Unsupported {
+                        what: "a CDEF choice without strength sets",
+                    })?;
+            for (row, symbol) in symbols(index) {
+                adapt_cdf_u16(&mut rows[row], Symbol::new(symbol as u8))
+                    .map_err(coding("cdef_idx CDF"))?;
             }
-        }
-        let next_assign = assign_all(&next_sets);
-        let done = next_sets == cur && next_assign == assign;
-        (cur, assign) = (next_sets, next_assign);
-        if done {
-            break;
+            total += cost;
+            indices[unit] = Some(index);
         }
     }
-    let final_sets: Vec<(usize, usize)> = order_by_size(&assign, cur.len())
-        .into_iter()
-        .map(|s| cur[s])
-        .collect();
-    let final_assign = assign_all(&final_sets);
-    let mut distortion = 0u64;
-    let mut unit_bits = Bits(0);
-    for (u, &s) in final_assign.iter().enumerate() {
-        distortion += unit_sse(u, final_sets[s]);
-        unit_bits += cdef_unit_bits(s, final_sets.len());
-    }
-    let header_bits = if final_sets.iter().all(|&p| p == (0, 0)) {
-        Bits::whole(1)
-    } else {
-        final_sets.iter().fold(Bits::whole(6), |acc, &p| {
-            acc + cdef_set_header_bits(candidates, p, has_chroma)
-        })
-    };
-    let total = RdCost {
-        distortion,
-        rate: header_bits + unit_bits,
-    }
-    .cost(lambda);
-    (total, final_sets, final_assign)
+    Ok((total, indices))
 }
 
 #[path = "loop_filter_ccso.rs"]

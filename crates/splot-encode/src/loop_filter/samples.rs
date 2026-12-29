@@ -11,7 +11,8 @@ use splot_core::headers::sequence::SequenceHeader;
 use splot_decode::codec_shared::CodecSample;
 use splot_parallel::WorkerPool;
 use splot_recon::{
-    CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneSlice, ReconSample,
+    CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneRect, PlaneSlice,
+    ReconSample,
 };
 
 use super::ccso::UnitRow;
@@ -19,7 +20,7 @@ use super::coding;
 use crate::encoder_syntax::{
     CcsoGrid, FilterRecorder, GdfFlags, GdfGrid, LrSourceBlock, LrUnit, LrUnitType,
     PcWienerClassMap, ReconFrame, RestorationSources, TileRecon, apply_loop_filters,
-    apply_loop_restoration, merge_tiles_with, recycle,
+    apply_loop_restoration, frame_workspace, merge_tiles_with, recycle,
 };
 use crate::error::{Error, Result};
 use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods};
@@ -28,9 +29,11 @@ use crate::kernels::wiener::{LumaAccumulator, WienerStats};
 use crate::padded_source::{PaddedSource, Source};
 
 mod ccso;
+mod cdef;
 mod gdf;
 mod wiener;
 
+pub(super) use cdef::CdefMeasure;
 use gdf::GdfErrors;
 
 /// A plane and the `(left, top, width, height)` to measure in it.
@@ -42,6 +45,13 @@ const PLANE_IDS: [PlaneId; 3] = [PlaneId::Y, PlaneId::U, PlaneId::V];
 const WHOLE: (usize, usize, usize, usize) = (0, 0, usize::MAX, usize::MAX);
 /// Each plane as one region.
 pub(super) const PLANES: [Region; 3] = [(0, WHOLE), (1, WHOLE), (2, WHOLE)];
+
+/// The rectangles of a plane that a restored frame takes from `frame`.
+pub(super) struct RestoredPart<'a> {
+    pub(super) frame: &'a ReconFrame,
+    pub(super) plane: usize,
+    pub(super) rects: Vec<PlaneRect>,
+}
 
 /// The steps of the filter chain (§ 7.2) that leave a frame.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -124,6 +134,18 @@ impl<'a> FilterFrames<'a> {
             frames.keep(stage, frame);
         });
         Ok(())
+    }
+
+    /// Keeps the frame CDEF and CCSO left, with the samples of `parts` from their
+    /// frames, as the one loop restoration left.
+    ///
+    /// # Errors
+    /// Returns an error when a frame has another sample type or size.
+    pub(super) fn assemble(&mut self, parts: &[RestoredPart<'_>]) -> Result<()> {
+        match self {
+            Self::Eight(frames) => frames.assemble(parts, |frame| frame.as_ref().eight()),
+            Self::Ten(frames) => frames.assemble(parts, |frame| frame.as_ref().ten()),
+        }
     }
 
     /// The frame `stage` left, without the others.
@@ -318,6 +340,38 @@ impl<T: CodecSample> Frames<'_, T> {
     ) -> Result<()> {
         let frame = self.run(from, core, choices, lr_on)?;
         self.keep(to, frame);
+        Ok(())
+    }
+
+    /// [`FilterFrames::assemble`]; `typed` gives the frame of a part, or `None` if it
+    /// has another sample type.
+    fn assemble(
+        &mut self,
+        parts: &[RestoredPart<'_>],
+        typed: fn(&ReconFrame) -> Option<&DecodedFrame<T>>,
+    ) -> Result<()> {
+        let filtered = self.frame(Stage::Filtered);
+        let (backend, mut workspace) = frame_workspace(self.backend, filtered, &self.recorder.pool)
+            .map_err(coding("restored frame"))?;
+        for part in parts {
+            let frame = typed(part.frame).ok_or(MixedDepths);
+            let frame = frame.map_err(coding("restored frame"))?;
+            let id = PLANE_IDS[part.plane];
+            let Some(plane) = frame.plane(id) else {
+                continue;
+            };
+            for &rect in &part.rects {
+                let stride = plane.stride_samples();
+                let samples = plane.samples().get(rect.y() * stride + rect.x()..);
+                workspace
+                    .write_rect_with(backend, id, rect, samples.unwrap_or(&[]), stride)
+                    .map_err(coding("restored frame"))?;
+            }
+        }
+        let frame = workspace
+            .freeze(backend)
+            .map_err(coding("restored frame"))?;
+        self.keep(Stage::Restored, frame);
         Ok(())
     }
 
