@@ -942,16 +942,7 @@ impl Encoder {
             }
             tries.push((stats.qp, stats.bits));
             let depth = self.config.bit_depth;
-            let sizes = |room| {
-                let min = if is_cbr {
-                    room / 2
-                } else if self.key_fill > 0 && planned.plan.frame_type == FrameType::Key {
-                    crate::rate_control::fill_minimum(room, self.key_fill)
-                } else {
-                    0
-                };
-                min..=room
-            };
+            let sizes = |room| if is_cbr { room / 2 } else { 0 }..=room;
             let Some(qp) = room.and_then(|room| recode_qindex(&tries, sizes(room), depth)) else {
                 break;
             };

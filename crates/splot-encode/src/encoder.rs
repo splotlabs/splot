@@ -274,7 +274,6 @@ pub struct Encoder {
     source_opening: bool,
     measure_quality: bool,
     frame_signal: tpl::FrameSignal,
-    key_fill: u8,
     opening_class: Option<bool>,
     pub(crate) observations: Option<Box<crate::observation::Observations>>,
 }
@@ -443,8 +442,6 @@ impl Encoder {
             && matches!(this.config.rate_control, RateControlMode::Vbr { .. })
         {
             this.frame_signal = tpl::FrameSignal::for_second_pass()?;
-            this.key_fill =
-                crate::rate_control::short_fill(this.config.first_pass.len())?.unwrap_or(0);
         }
         Ok(this)
     }
@@ -499,7 +496,6 @@ impl Encoder {
             source_opening: false,
             measure_quality: true,
             frame_signal: tpl::FrameSignal::Cost,
-            key_fill: 0,
             opening_class: None,
             observations: None,
         }
