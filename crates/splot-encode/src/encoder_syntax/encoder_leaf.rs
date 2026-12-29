@@ -109,12 +109,6 @@ fn take_after<T: Copy>(to: &mut Vec<T>, from: &[T], kept: usize) {
     to.extend_from_slice(from.get(kept..).unwrap_or_default());
 }
 
-/// Makes `to` the entries of `from` after the first `kept`.
-fn take_rest<T: Copy>(to: &mut Vec<T>, from: &[T], kept: usize) {
-    to.clear();
-    to.extend_from_slice(from.get(kept..).unwrap_or_default());
-}
-
 /// One published leaf: `(r, c, n4w, n4h)`, the references of an inter leaf,
 /// and its resolved motion vectors.
 type PublishedLeaf = (
@@ -158,8 +152,10 @@ fn grid_checkpoint(
     (to.leaves, to.models) = since.map_or((planes.leaves.len(), planes.models.len()), |since| {
         (since.leaves, since.models)
     });
-    take_rest(&mut to.appended.0, &planes.leaves, to.leaves);
-    take_rest(&mut to.appended.1, &planes.models, to.models);
+    let leaves = planes.leaves.get(to.leaves..).unwrap_or_default();
+    leaves.clone_into(&mut to.appended.0);
+    let models = planes.models.get(to.models..).unwrap_or_default();
+    models.clone_into(&mut to.appended.1);
 }
 
 #[inline]
@@ -870,8 +866,10 @@ impl EncoderInterTile {
         grid_checkpoint(&self.grid, footprint, grid, &mut to.grid);
         to.warp_bank.clone_from(&self.warp_bank);
         to.ref_mv_bank.clone_from(&self.ref_mv_bank);
-        to.tip_records.0 = since.map_or(self.tip_records.len(), |since| since.tip_records.0);
-        take_rest(&mut to.tip_records.1, &self.tip_records, to.tip_records.0);
+        let kept = since.map_or(self.tip_records.len(), |since| since.tip_records.0);
+        to.tip_records.0 = kept;
+        let appended = self.tip_records.get(kept..).unwrap_or_default();
+        appended.clone_into(&mut to.tip_records.1);
         to
     }
 
@@ -954,6 +952,13 @@ impl EncoderInterTile {
     #[cfg(debug_assertions)]
     pub(crate) const fn ref_mv_bank(&self) -> Option<&RefMvBank> {
         self.ref_mv_bank.as_ref()
+    }
+
+    /// The leaf that each grid cell names and the number of leaves, for the debug rollback check.
+    #[cfg(debug_assertions)]
+    pub(crate) fn grid_debug_state(&self) -> (Vec<u32>, usize) {
+        let planes = self.grid.planes();
+        (planes.cells.clone(), planes.leaves.len())
     }
 
     /// The published TIP unit records, for the debug rollback check.

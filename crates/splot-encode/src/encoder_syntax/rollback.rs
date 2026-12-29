@@ -465,6 +465,7 @@ struct WholeState {
     mi_sizes: super::TileMiSizeState,
     block_decoded: TileBlockDecodedState,
     intra_facts: super::TileIntraFactsState,
+    grid: Option<(Vec<u32>, usize)>,
     ref_mv_bank: Option<splot_decode::codec_shared::prediction::inter::find_mv_stack::RefMvBank>,
     tip_records: Vec<splot_decode::codec_shared::prediction::inter::TemporalMotionBlock>,
     warp: Option<(
@@ -763,6 +764,10 @@ impl IntraTileSyntax {
             mi_sizes: self.mi_sizes.clone(),
             block_decoded: self.recon.block_decoded.clone(),
             intra_facts: self.intra_facts.clone(),
+            grid: self
+                .inter
+                .as_ref()
+                .map(|inter| inter.tile.grid_debug_state()),
             ref_mv_bank: self
                 .inter
                 .as_ref()
