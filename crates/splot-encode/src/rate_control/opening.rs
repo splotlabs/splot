@@ -17,7 +17,6 @@ pub(super) enum Entry {
     #[default]
     Off,
     Near,
-    Wide,
     Share,
     Smooth,
 }
@@ -27,7 +26,6 @@ impl Entry {
         Ok(match std::env::var("SPLOT_RND_ENTRY").as_deref() {
             Ok("off") | Err(_) => Self::Off,
             Ok("near") if clock => Self::Near,
-            Ok("wide") if clock => Self::Wide,
             Ok("share") if clock => Self::Share,
             Ok("smooth") if clock => Self::Smooth,
             _ => {
@@ -55,11 +53,7 @@ impl Entry {
             .unwrap_or(usize::MAX)
             .min(window.len())
             .min(weights.len());
-        let test_end = if self == Self::Wide {
-            n
-        } else {
-            n.min(super::VBR_HORIZON_FRAMES as usize + 1)
-        };
+        let test_end = n.min(super::VBR_HORIZON_FRAMES as usize + 1);
         if !rest.iter().any(|f| {
             f.frame_type == super::FrameType::Inter
                 && (1..test_end as u64).contains(&f.display_index)
@@ -67,7 +61,7 @@ impl Entry {
         }) {
             return fallback;
         }
-        if matches!(self, Self::Near | Self::Wide) {
+        if self == Self::Near {
             return ((n as u64).min(super::OPENING_FRAMES as u64), u64::MAX);
         }
         let Some((&mass, _)) = weights[..n].split_first() else {

@@ -257,7 +257,7 @@ fn weighted_page_prices_use_display_order_inside_a_closed_opening_group() {
     assert_eq!(near(&group), unchanged);
     group[1].complexity += 1;
     assert_eq!(near(&group), unchanged);
-    assert_eq!(Entry::Wide.quote(&group, &[1; 58], 1_000), (24, u64::MAX));
+    assert_eq!(Entry::Share.quote(&group, &[1; 58], 1_000), unchanged);
     group[50].complexity += 1;
     assert_eq!(group[50].display_index, 8);
     assert_eq!(near(&group), (24, u64::MAX));
@@ -306,7 +306,7 @@ fn weighted_page_entry_does_not_change_the_recode_ceiling() {
         (vbr.base, vbr.frame_limit(&group[0]))
     };
     let (base, limit) = measure(Entry::Off);
-    for mode in [Entry::Near, Entry::Wide, Entry::Share, Entry::Smooth] {
+    for mode in [Entry::Near, Entry::Share, Entry::Smooth] {
         let (price, ceiling) = measure(mode);
         assert_eq!(ceiling, limit);
         assert!(price >= base);
