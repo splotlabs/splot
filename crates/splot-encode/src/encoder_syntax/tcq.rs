@@ -7,8 +7,9 @@
 
 use std::borrow::Cow;
 
-use super::{EncoderSyntaxError, IntraTileSyntax, Result, TransformBlock, rule};
-use splot_decode::codec_shared::tile_payload::coeff_loop::CoeffScanEntry;
+use super::{
+    EncoderSyntaxError, IntraTileSyntax, MAX_QUANT_MAGNITUDE, Result, TransformBlock, rule,
+};
 use splot_decode::codec_shared::tile_payload::coeff_loop::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, next_tcq_state,
 };
@@ -143,15 +144,21 @@ impl IntraTileSyntax {
         let short = || EncoderSyntaxError::Unsupported("levels shorter than the block");
         out.clear();
         out.extend_from_slice(levels);
-        let mut walk = quant_walk();
-        for (c, &pos) in scan[..eob].iter().enumerate().rev() {
-            let pos = usize::from(pos);
-            let slot = out.get_mut(pos).ok_or_else(short)?;
+        let (mut state, mut magnitudes) = (0, 0);
+        for &pos in scan[..eob].iter().rev() {
+            let slot = out.get_mut(usize::from(pos)).ok_or_else(short)?;
             let level = *slot;
-            let entry = CoeffScanEntry::new(c, pos, 0, 0);
-            *slot = walk
-                .apply_entry(c, entry, level < 0, level.unsigned_abs())
-                .map_err(rule("TCQ reconstruction index"))?;
+            let index =
+                2 * i64::from(level) - i64::from(level.signum()) * tcq_quantizer(state) as i64;
+            *slot = index as i32;
+            magnitudes |= index.unsigned_abs();
+            state = tcq_next_state(state, level as u32);
+        }
+        const { assert!(MAX_QUANT_MAGNITUDE.is_power_of_two()) };
+        if magnitudes >= u64::from(MAX_QUANT_MAGNITUDE) {
+            return Err(EncoderSyntaxError::Unsupported(
+                "a TCQ reconstruction index above the largest of the decoder",
+            ));
         }
         Ok(out.as_slice())
     }

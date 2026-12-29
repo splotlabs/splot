@@ -464,11 +464,12 @@ fn a_frame_coded_again_gives_one_attempt_per_coding() {
             FrameOutcome::Recoded => {
                 recoded += 1;
                 assert!(events.is_empty());
-                assert!(frame.bits > room);
+                let is_larger = frame.bits > room;
+                assert!(is_larger || frame.attempt > 0 && frame.bits < room / 2);
                 let (next, _) = coded[at + 1];
                 assert_eq!((next.plan, next.pts), (frame.plan, frame.pts));
                 assert_eq!(next.attempt, frame.attempt + 1);
-                assert!(next.qindex > frame.qindex);
+                assert_eq!(next.qindex > frame.qindex, is_larger);
                 assert_eq!(next.buffer_room_bits, Some(room));
             }
             FrameOutcome::Committed(_) => {
