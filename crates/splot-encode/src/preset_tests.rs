@@ -222,13 +222,28 @@ fn ist_and_ddt_placement() {
     }
 }
 
-/// The measured placement of the MVD tools: `[false, true, true]` at p0 and
-/// p3-p6, off in the other rows (see `ENC-MV-CODING`).
+/// The measured placement of the MVD tools: `[false, true, true]` at p0, p3
+/// and p4, off in the other rows (see `ENC-MV-CODING`).
 #[test]
 fn mvd_tools_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
-        let on = matches!(p, 0 | 3..=6);
+        let on = matches!(p, 0 | 3 | 4);
         assert_eq!(params.mvd_tools, [false, on, on]);
+    }
+}
+
+/// A sequence tool that adds a symbol to each block of its kind is on only in
+/// a row whose full inter search tries it on some inter frame.
+#[test]
+fn tools_with_a_symbol_per_block_are_searched() {
+    for params in PRESETS.iter().chain(&SCREEN_PRESETS) {
+        let full_search = PresetContext::ALL.iter().any(|&at| {
+            at.frame != FrameKind::Key
+                && (params.fast_md.at(at) == 0
+                    || (params.leaf_refine.at(at) == LeafRefine::All
+                        && params.intra_gate.at(at) == u8::MAX))
+        });
+        assert!(full_search || !params.same_ref_modes && params.mvd_tools == [false; 3]);
     }
 }
 

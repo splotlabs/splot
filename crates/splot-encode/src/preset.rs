@@ -316,9 +316,11 @@ pub struct PresetParams {
     /// (`JOINT_NEWMV_SCALE_FACTOR_CNT`, § 3). `1` (scale 0 only)
     /// in every row.
     pub jmvd_scales: u8,
-    /// Same-reference compound pairs also try `NEAR_NEWMV` and `NEW_NEWMV`
-    /// (§ 5.20.7.6 `compound_mode_same_refs`), not only `NEAR_NEARMV`. On
-    /// at p0; off in p1..p10.
+    /// A compound pair may take one of the first two references twice
+    /// (`num_same_ref_compound`, § 5.4.6), and such a pair also tries
+    /// `NEAR_NEWMV` and `NEW_NEWMV` (§ 5.20.7.6 `compound_mode_same_refs`),
+    /// not only `NEAR_NEARMV`. Off, no compound block codes that its pair has
+    /// two references. On at p0; off in p1..p10.
     pub same_ref_modes: bool,
     /// With adaptive MVD (`mvd_tools[0]`), each compound `NEWMV` trial also
     /// tries `use_amvd` (§ 5.20.7.6 `allow_amvd_mode`), `JOINT_NEWMV` with

@@ -236,6 +236,7 @@ impl IntraFrameCoder {
                 mv_traj: preset.mv_prediction && preset.mv_traj,
                 max_drl_bits_minus_1: u32::from(preset.drl_bits.saturating_sub(1)),
                 max_bvp_drl_bits_minus_1: u32::from(preset.intrabc_drl),
+                same_ref_compound: preset.same_ref_modes,
                 mvd_tools: preset.mvd_tools,
                 warp: preset.warp > 0,
                 global_motion: preset.global_motion > 0,

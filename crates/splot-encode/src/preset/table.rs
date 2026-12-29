@@ -328,7 +328,7 @@ preset_table! {
         compound_refs:         [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Number of joint motion-vector difference scales to test." [1, 5]
         jmvd_scales:           [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
-        "Test more compound modes that use the same reference twice."
+        "Allow compound pairs that use the same reference twice, and test more modes for them."
         same_ref_modes:        [ true, false, false, false, false, false, false, false, false, false, false],
         "Test adaptive motion-vector differences for compound motion. Requires the first mvd_tools flag."
         compound_amvd:         [false, false, false, false, false, false, false, false, false, false, false],
@@ -349,7 +349,7 @@ preset_table! {
         "Allow motion trajectory projection. Requires mv_prediction."
         mv_traj:               [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Flags for adaptive motion-vector differences, derived motion-vector sign, and flexible motion-vector precision, in that order."
-        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true], [false, true, true],
+        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false; 3], [false; 3],
                                [false; 3], [false; 3], [false; 3], [false; 3]],
         "Interpolation filter search depth. Zero uses the EIGHTTAP filter." [0, 2]
         interp_filter_search:  [    0,     0,     0,     0,     0,     0,     0,     0,     1,     1,     1],
