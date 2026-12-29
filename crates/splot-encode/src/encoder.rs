@@ -272,6 +272,7 @@ pub struct Encoder {
     /// The decision capture in progress.
     trace: Option<Capture>,
     source_opening: bool,
+    screen_depth_start: bool,
     measure_quality: bool,
     opening_class: Option<bool>,
     pub(crate) observations: Option<Box<crate::observation::Observations>>,
@@ -299,7 +300,26 @@ impl Encoder {
     pub fn new(config: Config) -> Result<Self> {
         let presets = config.validated_presets(|_, _| {})?;
         let rate_control = rate_controller(&config)?;
-        Self::open(config, &presets, rate_control, false)
+        let screen_depth_start = Self::screen_start(&config)?;
+        let mut encoder = Self::open(config, &presets, rate_control, false)?;
+        encoder.screen_depth_start = screen_depth_start;
+        Ok(encoder)
+    }
+
+    fn screen_start(config: &Config) -> Result<bool> {
+        if config.first_pass.is_empty()
+            || !matches!(config.rate_control, RateControlMode::Vbr { .. })
+        {
+            return Ok(false);
+        }
+        match std::env::var("SPLOT_RND_SCREEN_SEED").as_deref() {
+            Ok("weighted") => Ok(false),
+            Ok("mean") => Ok(true),
+            Err(_) => Ok(std::env::var("SPLOT_RND_SCREEN_TIME").as_deref() == Ok("clock")),
+            _ => Err(Error::Unsupported {
+                what: "unknown screen start experiment",
+            }),
+        }
     }
 
     pub(crate) fn analysis_config(source: &Config) -> Result<Config> {
@@ -492,6 +512,7 @@ impl Encoder {
             seq_display_base: 0,
             trace: None,
             source_opening: false,
+            screen_depth_start: false,
             measure_quality: true,
             opening_class: None,
             observations: None,
@@ -765,6 +786,7 @@ impl Encoder {
             });
         }
         let presets = config.validated_presets(|_, _| {})?;
+        let screen_depth_start = !self.custom_rate_control && Self::screen_start(&config)?;
         let new_rate_control = if self.custom_rate_control {
             None
         } else {
@@ -790,6 +812,7 @@ impl Encoder {
             seq_header_id = self.next_seq_header_id();
             rows = setups(seq_header_id)?;
         }
+        self.screen_depth_start = screen_depth_start;
         self.config = config;
         self.resized = resized;
         self.presets = presets;
@@ -1571,7 +1594,9 @@ impl Encoder {
             }
             (_, Some(base)) => base.min(max),
             (RateControlMode::Vbr { .. }, _)
-                if screen && self.config.first_pass.iter().all(|&bits| bits == 0) =>
+                if screen
+                    && (self.screen_depth_start
+                        || self.config.first_pass.iter().all(|&bits| bits == 0)) =>
             {
                 let eight = max_qindex(BitDepth::Eight);
                 max - eight + eight / 2

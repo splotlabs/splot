@@ -705,6 +705,25 @@ impl RateController for Recorder {
     }
 }
 
+#[test]
+fn weighted_screen_start_is_local_to_the_first_base_estimate() -> Result<()> {
+    let mut config = Config::new(64, 64);
+    config.bit_depth = BitDepth::Ten;
+    config.rate_control = RateControlMode::Vbr { bitrate_kbps: 96 };
+    config.first_pass = vec![48, 96];
+    let mut encoder = Encoder::new(config)?;
+    encoder.lookahead.is_screen = true;
+    assert_eq!(encoder.base_qindex_estimate(), 151);
+    encoder.screen_depth_start = true;
+    assert_eq!(encoder.base_qindex_estimate(), 175);
+    encoder.lookahead.is_screen = false;
+    assert_eq!(encoder.base_qindex_estimate(), 151);
+    encoder.lookahead.is_screen = true;
+    encoder.last_qindex = Some(91);
+    assert_eq!(encoder.base_qindex_estimate(), 91);
+    Ok(())
+}
+
 /// A caller's rate controller gets every show-existing unit's bits, and
 /// its qindex is clamped to `MaxQ`.
 #[test]
