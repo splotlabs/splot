@@ -100,6 +100,49 @@ class Comparison(unittest.TestCase):
         for t in b:
             t["actual_kbps"] = float(t["actual_kbps"]) * 8
         self.assertIn("burst_invalid", bursts(a, b))
+        self.assertIn("temporal_invalid", bursts(a, b))
+
+    def test_temporal_extrema_follow_common_log_rate_not_target(self):
+        a, b = curve(), curve()
+        for i, (r, s) in enumerate(zip(a, b, strict=True)):
+            r.update(worst_s_y=i + 29.75, last_s_y=i + 30.5, p95_jump_y=i * 0.5)
+            s.update(
+                actual_kbps=float(s["actual_kbps"]) * 2**0.5,
+                worst_s_y=i + 30.25,
+                last_s_y=i + 31,
+                p95_jump_y=i * 0.5 + 0.25,
+            )
+        info = bursts(a, b)
+        self.assertEqual(info["exact_knots"], 0)
+        self.assertEqual(info["common_knots"], 6)
+        for k in ("worst_s_y", "last_s_y", "p95_jump_y"):
+            self.assertAlmostEqual(info["common_" + k], 0)
+        s["worst_s_y"] = -200
+        b[1]["p95_jump_y"] += 1.25
+        a[1]["last_s_y"] += 0.75
+        info = bursts(a, b)
+        self.assertAlmostEqual(info["common_p95_jump_y"], 1.25)
+        self.assertAlmostEqual(info["common_jump_at_kbps"], b[1]["actual_kbps"])
+        self.assertAlmostEqual(info["common_last_s_y"], -0.75)
+        self.assertEqual(info["common_last_at_kbps"], 96)
+        self.assertEqual(info["common_worst_at_kbps"], 384)
+
+    def test_no_hidden_temporal_exclusions(self):
+        a, b = curve(), curve()
+        for r in a + b:
+            r.update(worst_s_y=28, last_s_y=30, p95_jump_y=0)
+        for k, v in (
+            ("worst_s_y", ""),
+            ("last_s_y", "inf"),
+            ("p95_jump_y", None),
+            ("temporal_exclusion", "perfect"),
+        ):
+            rows = b.copy()
+            rows[2] = dict(rows[2], **{k: v})
+            z = bursts(a, rows)
+            self.assertIn("temporal_invalid", z)
+            self.assertNotIn("common_worst_s_y", z)
+            self.assertEqual(z["common_peak_ratio"], 1)
 
     def test_identical_cross_arm_substitution_fails(self):
         for field in ("input_sha256", "keys", "scorer_sha256", "fps"):

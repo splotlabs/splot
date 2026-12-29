@@ -52,6 +52,13 @@ SUMMARY = [
     "common_knots",
     "exact_knots",
     "burst_invalid",
+    "common_worst_s_y",
+    "common_worst_at_kbps",
+    "common_last_s_y",
+    "common_last_at_kbps",
+    "common_p95_jump_y",
+    "common_jump_at_kbps",
+    "temporal_invalid",
     "one_count",
     "median_abs",
     "p95_abs",
@@ -70,7 +77,7 @@ def groups(rows):
 
 
 def bursts(a, b):
-    """Interpolate scalar packet sizes linearly against log delivered rate over shared knots."""
+    """Bound packet ratios and temporal changes at the knots of both log-rate curves."""
     data = {}
     names = (("peak_ratio", "peak_bits"), ("packet95_ratio", "p95_bits"))
     has_bits = all(r.get("payload_bits") for r in a + b)
@@ -90,22 +97,35 @@ def bursts(a, b):
     try:
         x, y = rates(a), rates(b)
     except ValueError as err:
-        return {**data, "burst_invalid": str(err)}
+        return {**data, "burst_invalid": str(err), "temporal_invalid": str(err)}
     lo, hi = max(x[0], y[0]), min(x[-1], y[-1])
     if hi <= lo:
-        return {**data, "burst_invalid": "insufficient delivered rate interval"}
+        reason = "insufficient delivered rate interval"
+        return {**data, "burst_invalid": reason, "temporal_invalid": reason}
     knots = sorted(z for z in set(x + y) if lo <= z <= hi)
     data.update(common_knots=len(knots), exact_knots=len(set(x) & set(y)))
 
     def value(rows, grid, at, k):
         j = bisect_left(grid, at)
         if grid[j] == at:
-            return int(rows[j][k])
+            return float(rows[j][k])
         weight = math.log(at / grid[j - 1]) / math.log(grid[j] / grid[j - 1])
-        return int(rows[j - 1][k]) * (1 - weight) + int(rows[j][k]) * weight
+        return float(rows[j - 1][k]) * (1 - weight) + float(rows[j][k]) * weight
 
     for label, k in names:
         data["common_" + label] = max(value(b, y, z, k) / value(a, x, z, k) for z in knots)
+    if any(r.get("temporal_exclusion") for r in a + b):
+        return {**data, "temporal_invalid": "excluded display-frame quality"}
+    columns = (("worst", "worst_s_y", min), ("last", "last_s_y", min), ("jump", "p95_jump_y", max))
+    kbps = {z: float(r["actual_kbps"]) for z, r in zip(x + y, a + b, strict=True)}
+    diagnostics = {}
+    for label, k, extreme in columns:
+        if any(r.get(k) in (None, "") or not math.isfinite(float(r[k])) for r in a + b):
+            return {**data, "temporal_invalid": "missing or nonfinite " + k}
+        change, point = extreme((value(b, y, z, k) - value(a, x, z, k), z) for z in knots)
+        diagnostics["common_" + k] = change
+        diagnostics["common_" + label + "_at_kbps"] = kbps[point]
+    data.update(diagnostics)
     return data
 
 
