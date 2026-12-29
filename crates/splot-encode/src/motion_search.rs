@@ -35,7 +35,7 @@ use crate::screen::InterHashIndex;
 use crate::tile_writer::{Result, TileWriterError};
 
 pub(crate) use planes::MotionRefSlotCache;
-use planes::{BlockMatch, EDGE, MAX_LEVEL, Rect, SearchPlanes, View};
+use planes::{BlockMatch, EDGE, MAX_LEVEL, Padded, Rect, SearchPlanes, View};
 
 /// Full samples, in `1/8` units.
 const FULL: i32 = 8;
@@ -70,6 +70,16 @@ pub(crate) type SearchSamples<'a> = ByDepth<(&'a [u8], usize), (&'a [u16], usize
 type DecodedPlanes<'a> = ByDepth<
     (&'a SearchPlanes<u8>, ReferenceLuma<'a, u8>),
     (&'a SearchPlanes<u16>, ReferenceLuma<'a, u16>),
+>;
+
+/// [`DecodedPlanes`] and what a search in one reference reads of it.
+type ProbedPlanes<'a> = ByDepth<
+    (&'a SearchPlanes<u8>, ReferenceLuma<'a, u8>, Padded<'a, u8>),
+    (
+        &'a SearchPlanes<u16>,
+        ReferenceLuma<'a, u16>,
+        Padded<'a, u16>,
+    ),
 >;
 
 /// A list reference and a vector `(dx, dy)` of whole samples.
@@ -920,7 +930,9 @@ impl MotionSearch {
         let mut sides =
             (fast && self.fast_me <= 1).then(|| self.cheaper_sides(ref_frame, block, mv, pred));
         let mut best = (u64::MAX, mv);
-        let decoded = self.with_decoded(syntax)?;
+        let decoded = by_depth!(map self.with_decoded(syntax)?, (planes, decoded) => {
+            (planes, decoded, planes.padded(ref_frame)?)
+        });
         self.subpel_probe(&decoded, (ref_frame, block, filter, mv), pred, &mut best)?;
         for &step in &steps[..depth] {
             let center = best.1;
@@ -957,7 +969,7 @@ impl MotionSearch {
     #[inline(never)]
     fn subpel_probe(
         &self,
-        decoded: &DecodedPlanes<'_>,
+        decoded: &ProbedPlanes<'_>,
         (ref_frame, block, filter, cand): (
             usize,
             (usize, usize, usize, usize),
@@ -970,8 +982,8 @@ impl MotionSearch {
         let (satd, uncached) = if let Some(s) = self.integer_satd(ref_frame, block, cand) {
             (s, false)
         } else {
-            by_depth!(decoded, (planes, decoded) => {
-                planes.decoded_satd(decoded, &[(ref_frame, cand)], filter, block, false)
+            by_depth!(decoded, (planes, decoded, padded) => {
+                planes.probe_satd((decoded, padded), (ref_frame, cand), filter, block)
             })?
         };
         let cost = satd + self.rate(cand, pred);
@@ -1202,10 +1214,9 @@ impl MotionSearch {
         {
             return Ok(satd);
         }
-        Ok(by_depth!(self.with_decoded(syntax)?, (planes, decoded) => {
-            planes.decoded_satd(&decoded, lists, filter, block, true)
-        })?
-        .0)
+        by_depth!(self.with_decoded(syntax)?, (planes, decoded) => {
+            planes.decoded_satd(&decoded, lists, filter, block)
+        })
     }
 
     /// The cost of `bits` in the same units as the block's luma SATD.
@@ -2004,7 +2015,7 @@ mod tests {
                 let motion = (MotionVector { row, col }, filter);
                 by_depth!(search.with_decoded(syntax).unwrap(), (planes, decoded) => {
                     let [mut padded, mut direct] = [Vec::new(), Vec::new()];
-                    planes.predict_into(&decoded, 0, block, motion, &mut padded).unwrap();
+                    SearchPlanes::predict_into(&decoded, (0, &planes.padded(0).unwrap()), block, motion, &mut padded).unwrap();
                     decoded.predict_into(0, block, motion, &mut direct).unwrap();
                     assert!(padded == direct, "{block:?} {motion:?}");
                 });
