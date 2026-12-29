@@ -95,8 +95,18 @@ helpers! {
                 check(format!("intra {luma_plan:?} {:?} {tool:?} {name}", plan.plane_id), &mut |workspace| {
                     let luma_context = tile_payload::LumaTransformTypeContext::new(tile_payload::IntraYMode::Dc, 0);
                     let mut step = ReconStep { backend, frame: context.frame(), scratch: &mut scratch, workspace, qindex: 255, intra_edge, luma_context };
-                    if plan.plane_id == PlaneId::Y { T::reconstruct_intra_block(&plan, &mut step, &block_decoded, pair[0], None) }
-                    else { T::reconstruct_intra_chroma_pair(&plan, &mut step, &block_decoded, pair) }.unwrap();
+                    let reconstruct = |step: &mut ReconStep<'_, T>, pair: [CoeffBlock<'_>; 2]| if plan.plane_id == PlaneId::Y { T::reconstruct_intra_block(&plan, step, &block_decoded, pair[0], None) }
+                    else { T::reconstruct_intra_chroma_pair(&plan, step, &block_decoded, pair) }.unwrap();
+                    reconstruct(&mut step, pair);
+                    let whole = samples(format, step.workspace);
+                    *step.workspace = textured::<T>(format, 1);
+                    reconstruct(&mut step, [CoeffBlock::EMPTY; 2]);
+                    match (plan.plane_id, tool) {
+                        (PlaneId::Y, _) => T::add_intra_residual(&plan, &mut step, &pair[..1]).unwrap(),
+                        (_, TransformTool::Cctx(_)) => T::add_intra_residual(&plan, &mut step, &pair).unwrap(),
+                        _ => for (plane_id, block) in [PlaneId::U, PlaneId::V].into_iter().zip(pair) { let mut plan = plan; plan.plane_id = plane_id; T::add_intra_residual(&plan, &mut step, &[block]).unwrap(); },
+                    }
+                    assert!(samples(format, step.workspace) == whole, "the residual over the prediction differs from the reconstruction");
                 });
             }
         }

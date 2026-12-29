@@ -10,9 +10,9 @@ use crate::block_evidence::stages;
 use splot_core::simd::SimdBackend;
 use splot_recon as sr;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DpcmDirection, IntraBlockFrame, IntraDcEdges, IntraDipEdges,
-    IntraPaethEdges, IntraRectBlockSize, IntraSmoothEdges, IntraSmoothFrameRequest,
-    IntraSmoothMode, PlaneId, PlaneRect, ReconError, ReconSample,
+    BitDepth, CurrentFrameWorkspace, IntraBlockFrame, IntraDcEdges, IntraDipEdges, IntraPaethEdges,
+    IntraRectBlockSize, IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode, PlaneId,
+    PlaneRect, ReconError, ReconSample,
 };
 
 #[cfg(test)]
@@ -68,8 +68,6 @@ impl BlockTarget {
         pub(crate) const fn with_luma(mut self, use_tcq: bool, luma_context: Option<LumaTransformTypeContext>) -> Self => {
             self.use_tcq = use_tcq; self.luma_context = luma_context; self
         };
-        #[inline]
-        pub(crate) const fn with_dpcm(mut self, dpcm: Option<DpcmDirection>) -> Self => { self.dpcm = dpcm; self };
     }
 }
 

@@ -50,6 +50,10 @@ impl<'a> Implementation<'a> {
         }
     }
 
+    pub(in crate::kernels) fn wide_generic(name: &'a str) -> Self {
+        Self::new(name, KernelSource::generic("avx512"))
+    }
+
     pub(in crate::kernels) fn with_v4(name: &'a str, eligible: bool) -> Self {
         if eligible && crate::test_simd_backend().name() == "avx512" {
             Self::new(name, KernelSource::NativeSimd("avx512"))
@@ -608,6 +612,27 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
             BlockDims::new(width, height).unwrap(),
             16,
         );
+    }
+    if depth == BitDepth::Ten {
+        for (height, count) in [
+            (8, 17),
+            (32, 33),
+            (64, 16),
+            (4, 57),
+            (8, 61),
+            (4, 65),
+            (8, 65),
+            (16, 65),
+            (32, 65),
+        ] {
+            sad_row(
+                depth,
+                (source, 9),
+                (prediction, 96),
+                BlockDims::new(4, height).unwrap(),
+                count,
+            );
+        }
     }
     let dims = BlockDims::new(8, 8).unwrap();
     let full_resolution = (5, 1280, 1440);

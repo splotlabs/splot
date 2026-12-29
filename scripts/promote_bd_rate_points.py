@@ -25,6 +25,7 @@ PROTECTED_PATHS = frozenset(
         "xtask/src/bd_rate.rs",
         "crates/splot-encode/src/xpsnr.rs",
         "crates/splot-cli/src/commands/xpsnr.rs",
+        "scripts/ci_scope.py",
         "scripts/promote_bd_rate_points.py",
     }
 )
