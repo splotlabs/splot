@@ -27,9 +27,9 @@ const RATE_ERROR_LIMIT: f64 = 2.0;
 type Clip = (&'static str, &'static str, &'static str);
 const HALF: &str = "--resize-denominator 16";
 const SKY: Clip = ("BlueSky", "BlueSky_360p25_v2_qp110_130f.ivf", "");
-const PEOPLE_FILE: &str = "FourPeople_480x270_60_qp110_130f.ivf";
-const PEOPLE: Clip = ("FourPeople", PEOPLE_FILE, "");
-const SMALL: Clip = ("FourPeople-half", PEOPLE_FILE, HALF);
+const HALF_SKY: Clip = ("BlueSky-half", SKY.1, HALF);
+const PEOPLE: Clip = ("FourPeople", "FourPeople_480x270_60_qp110_130f.ivf", "");
+const HALF_PEOPLE: Clip = ("FourPeople-half", PEOPLE.1, HALF);
 const SHORE: Clip = (
     "Bayshore",
     "Vertical_Bayshore_270x480_2997_qp110_130f.ivf",
@@ -41,8 +41,8 @@ const DRIVE: Clip = (
     HALF,
 );
 const SCREEN: Clip = ("Screen", "SceneComposition_1_screen_qp135_130f.ivf", "");
-const CLIPS: [Clip; 6] = [SKY, PEOPLE, SMALL, SHORE, DRIVE, SCREEN];
-const SOURCE_FRAMES: usize = 65;
+const CLIPS: [Clip; 7] = [SKY, HALF_SKY, PEOPLE, HALF_PEOPLE, SHORE, DRIVE, SCREEN];
+const SOURCE_FRAMES: usize = 130;
 const SCROLL: Clip = ("Scroll", "", "");
 const SCROLL_FRAMES: usize = 96;
 const SCROLL_KBPS: Points = [48, 96, 192, 288, 384];
@@ -50,60 +50,58 @@ const SCROLL_KBPS: Points = [48, 96, 192, 288, 384];
 type Points = [u32; 5];
 const CRF: Points = [20, 28, 36, 44, 52];
 const KBPS: Points = [250, 500, 1000, 2000, 4000];
+/// Bitrates for the half-size clips of preset 0, which are almost lossless above them.
+const HALF_KBPS: Points = [60, 120, 250, 500, 1000];
 
 type Clips = &'static [(Clip, usize)];
-/// Clips with their frame counts for each preset. A slow preset has few frames, so that each CI
-/// job of the gate takes about five minutes.
+/// Clips with their frame counts for each preset. A slow preset has fewer frames, so that each CI
+/// job of the gate stays well below its limit of ten minutes.
 const PRESETS: [Clips; 11] = [
-    &[(SMALL, 17)],
-    &[(PEOPLE, 17)],
-    &[(SKY, 17), (PEOPLE, 17)],
-    &[(SKY, 17), (PEOPLE, 17)],
-    &[(SKY, 17), (PEOPLE, 17)],
-    &[(SKY, 17), (PEOPLE, 33), (SHORE, 17)],
-    &[(SKY, 17), (PEOPLE, 33), (SHORE, 17)],
-    &[(SKY, 33), (PEOPLE, 33), (DRIVE, 17)],
-    &[(SKY, 33), (PEOPLE, 33), (DRIVE, 33)],
-    &[(SKY, 33), (PEOPLE, 65), (DRIVE, 33)],
-    &[(SKY, 65), (PEOPLE, 65), (DRIVE, 65)],
+    &[(HALF_SKY, 17), (HALF_PEOPLE, 33)],
+    &[(SKY, 17), (PEOPLE, 33)],
+    &[(SKY, 33), (PEOPLE, 33), (SHORE, 17)],
+    &[(SKY, 33), (PEOPLE, 33), (SHORE, 33), (DRIVE, 33)],
+    &[(SKY, 49), (PEOPLE, 49), (SHORE, 49), (DRIVE, 49)],
+    &[(SKY, 33), (PEOPLE, 33), (SHORE, 33), (DRIVE, 17)],
+    &[(SKY, 33), (PEOPLE, 33), (SHORE, 33), (DRIVE, 33)],
+    &[(SKY, 49), (PEOPLE, 49), (SHORE, 49), (DRIVE, 49)],
+    &[(SKY, 81), (PEOPLE, 81), (SHORE, 81), (DRIVE, 81)],
+    &[(SKY, 130), (PEOPLE, 130), (SHORE, 130), (DRIVE, 130)],
+    &[(SKY, 130), (PEOPLE, 130), (SHORE, 130), (DRIVE, 130)],
 ];
-/// Modes that every preset has: name, `splot encode` flags and operating points.
-const MODES: [(&str, &str, Points); 3] = [
-    ("crf", "--crf", CRF),
-    ("vbr", "--rc vbr --bitrate", KBPS),
-    ("cbr", "--rc cbr --bitrate", KBPS),
+/// Modes that every preset has: name and `splot encode` flags.
+const MODES: [(&str, &str); 3] = [
+    ("crf", "--crf"),
+    ("vbr", "--rc vbr --bitrate"),
+    ("cbr", "--rc cbr --bitrate"),
 ];
-/// Rows of one preset: name, preset, flags, operating points and clips.
-const EXTRA: [(&str, u8, &str, Points, Clips); 4] = [
+/// Rows of one preset: name, `splot encode` flags, operating points and clips.
+const EXTRA: [(&str, &str, Points, Clips); 4] = [
     (
         "two-pass-p8",
-        8,
-        "--rc vbr --two-pass --bitrate",
+        "--preset 8 --rc vbr --two-pass --bitrate",
         KBPS,
         PRESETS[8],
     ),
-    ("screen-p9", 9, "--crf", CRF, &[(SCREEN, 5)]),
+    ("screen-p9", "--preset 9 --crf", CRF, &[(SCREEN, 5)]),
     (
         "screen-vbr-p10",
-        10,
-        "--content screen --rc vbr --bitrate",
+        "--preset 10 --content screen --rc vbr --bitrate",
         SCROLL_KBPS,
         &[(SCROLL, SCROLL_FRAMES)],
     ),
     (
         "screen-two-pass-p10",
-        10,
-        "--content screen --rc vbr --two-pass --bitrate",
+        "--preset 10 --content screen --rc vbr --two-pass --bitrate",
         SCROLL_KBPS,
         &[(SCROLL, SCROLL_FRAMES)],
     ),
 ];
 
-/// Name, preset, `splot encode` flags before the operating point, operating points, and clips
-/// with their frame counts.
+/// Name, `splot encode` flags before the operating point, operating points, and clips with
+/// their frame counts.
 struct Row {
     name: String,
-    preset: u8,
     flags: String,
     points: Points,
     clips: Clips,
@@ -111,29 +109,36 @@ struct Row {
 
 /// Every preset in every mode, then the rows of one preset.
 fn rows() -> Vec<Row> {
-    let row = |name, preset, flags, points, clips| Row {
-        name,
-        preset,
-        flags: format!("--preset {preset} {flags}"),
-        points,
-        clips,
-    };
     let mut rows = Vec::new();
-    for (preset, clips) in (0..).zip(PRESETS) {
-        for (mode, flags, points) in MODES {
-            rows.push(row(
-                format!("{mode}-p{preset}"),
-                preset,
-                flags,
-                points,
+    for (preset, clips) in PRESETS.into_iter().enumerate() {
+        for (mode, flags) in MODES {
+            rows.push(Row {
+                name: format!("{mode}-p{preset}"),
+                flags: format!("--preset {preset} {flags}"),
+                points: match (mode, preset) {
+                    ("crf", _) => CRF,
+                    (_, 0) => HALF_KBPS,
+                    _ => KBPS,
+                },
                 clips,
-            ));
+            });
         }
     }
-    rows.extend(
-        EXTRA.map(|(name, p, flags, points, clips)| row(name.into(), p, flags, points, clips)),
-    );
+    rows.extend(EXTRA.map(|(name, flags, points, clips)| Row {
+        name: name.to_owned(),
+        flags: flags.to_owned(),
+        points,
+        clips,
+    }));
     rows
+}
+
+/// Whether `selector` is the name of the row or the end of it: `p9` selects each row of preset 9.
+fn selects(selector: &str, row: &str) -> bool {
+    row == selector
+        || row
+            .strip_suffix(selector)
+            .is_some_and(|start| start.ends_with('-'))
 }
 
 /// A fixed toolbar above a scrolling grid and changing color tiles.
@@ -192,9 +197,9 @@ pub(crate) struct BdRateOptions {
     pub(crate) head_bin: Option<PathBuf>,
     #[arg(long, requires = "base")]
     pub(crate) report_only: bool,
-    /// Presets whose rows the gate runs; all by default.
-    #[arg(long, requires = "base", value_delimiter = ',', value_parser = clap::value_parser!(u8).range(..PRESETS.len() as i64))]
-    pub(crate) presets: Vec<u8>,
+    /// Rows that the gate runs: `crf-p0`, or `p9` for each row of preset 9; all by default.
+    #[arg(long, requires = "base", value_delimiter = ',')]
+    pub(crate) rows: Vec<String>,
     /// Encodes to run at the same time; all CPUs by default.
     #[arg(long, requires = "base")]
     pub(crate) jobs: Option<NonZeroUsize>,
@@ -294,8 +299,13 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
         .iter()
         .flat_map(|row| [row.name.clone(), error_row(&row.name)])
         .collect();
-    let presets = &options.presets;
-    rows.retain(|row| presets.is_empty() || presets.contains(&row.preset));
+    if !options.rows.is_empty() {
+        for selector in &options.rows {
+            let known = rows.iter().any(|row| selects(selector, &row.name));
+            ensure!(known, "no BD-rate row ends with `{selector}`");
+        }
+        rows.retain(|row| options.rows.iter().any(|s| selects(s, &row.name)));
+    }
     let base_bin = options.base_bin.as_deref();
     let base = perf::Base::new(root, rev, base_bin, &head, ACCEPT_KEY, &names)?;
     let jobs = options
@@ -824,8 +834,8 @@ fn cubic_fit(points: &[(f64, f64)], center: f64, scale: f64) -> Option<[f64; 4]>
 #[cfg(test)]
 mod tests {
     use super::{
-        CRF, Curves, PRESETS, Point, Points, Verdict, bd_rate, bitrate, coded_bits, ivf_bytes,
-        judge, parse_score, rows, run_directory, with_streams,
+        CRF, Curves, Point, Points, Verdict, bd_rate, bitrate, coded_bits, ivf_bytes, judge,
+        parse_score, rows, run_directory, selects, with_streams,
     };
 
     #[test]
@@ -1014,16 +1024,14 @@ mod tests {
     }
 
     #[test]
-    fn ci_runs_each_preset_once() {
+    fn ci_runs_each_row_once() {
         let ci = include_str!("../../.github/workflows/ci.yml");
-        let jobs = ci.lines().find_map(|l| l.trim().strip_prefix("presets: "));
-        let mut presets: Vec<usize> = jobs
-            .unwrap()
-            .split(|c: char| !c.is_ascii_digit())
-            .filter_map(|preset| preset.parse().ok())
-            .collect();
-        presets.sort_unstable();
-        assert_eq!(presets, Vec::from_iter(0..PRESETS.len()));
+        let (_, jobs) = ci.split_once("        rows: [").unwrap();
+        let (jobs, _) = jobs.split_once(']').unwrap();
+        for row in rows() {
+            let runs = jobs.split(',').filter(|job| selects(job.trim(), &row.name));
+            assert_eq!(runs.count(), 1, "{}", row.name);
+        }
     }
 
     #[test]
