@@ -241,6 +241,7 @@ pub struct Encoder {
     window: Vec<FramePlanInfo>,
     /// The [`tpl::BlockImportance::frames`] of the planned frames.
     block_importance: BTreeMap<u64, Vec<tpl::BlockLog>>,
+    visibility_level: tpl::VisibilityLevel,
     /// The last planned inter frame of each layer of a low-delay cycle.
     cycle: [Option<FramePlanInfo>; 3],
     /// The global motion models of the planned frames.
@@ -391,6 +392,7 @@ impl Encoder {
             other,
             window: Vec::new(),
             block_importance: BTreeMap::new(),
+            visibility_level: tpl::VisibilityLevel::default(),
             cycle: [None; 3],
             global_models: BTreeMap::new(),
             global_pairs: BTreeMap::new(),
@@ -781,6 +783,7 @@ impl Encoder {
         self.last_coded_original = None;
         self.window.clear();
         self.block_importance.clear();
+        self.visibility_level = tpl::VisibilityLevel::default();
         self.cycle = [None; 3];
         self.global_models.clear();
         self.global_pairs.clear();
@@ -1105,7 +1108,11 @@ impl Encoder {
             noise: tpl::quantization_noise(base, self.config.bit_depth),
             xpsnr_aq: self.row.xpsnr_aq,
         };
-        let model = tpl::analyze(&mut self.lookahead, &plan, coded_before, tpl_opts);
+        let mut model = tpl::analyze(&mut self.lookahead, &plan, coded_before, tpl_opts);
+        if !self.rc_request.has_target_bitrate() && !self.lookahead.is_screen {
+            self.visibility_level
+                .move_frames(&mut model, self.row.xpsnr_aq);
+        }
         self.cancel.check()?;
         if let Some(fields) = self.lookahead.fields() {
             self.coder.set_open_loop_motion(fields);

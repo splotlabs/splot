@@ -292,6 +292,22 @@ fn visibility_follows_the_weights_of_the_metric() {
     }
 }
 
+/// The change over time looks one frame back, and two from 32 frames per second.
+#[test]
+fn the_first_frames_have_no_past() {
+    let config = Config::new(64, 64);
+    let still = crate::lookahead::tests::frame(&config, 0, 0, 0);
+    let past = Some(&still);
+    let has_past = |history, rate| {
+        let activity = Activity::new(crate::simd_backend(), &still, history, (rate, 1));
+        activity.unwrap().has_past
+    };
+    for (rate, frames) in [(30, [false, true, true]), (60, [false, false, true])] {
+        let histories = [[None, None], [past, None], [past, past]];
+        assert_eq!(histories.map(|history| has_past(history, rate)), frames);
+    }
+}
+
 /// The activity stays with a frame of the same size, and not with another size.
 #[test]
 fn a_changed_frame_of_the_same_size_keeps_the_activity() {
