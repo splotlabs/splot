@@ -9,12 +9,6 @@ schema_version = 1
 source = "https://media.xiph.org/video/aomctc/test_set"
 
 [[stream]]
-path = "FourPeople_480x270_60.y4m"
-folder = "a5_270p"
-input_sha256 = "c64b6a2e5bf4cb05a606fe2545f4314c46bd925eea8d80c1afb06f40ddc7f5da"
-license = "public domain"
-
-[[stream]]
 path = "Johnny_1280x720_60.y4m"
 folder = "a3_720p"
 input_sha256 = "68d51b725ee982e82e481a235e4266f0c1c85e2ca35e95dd426a93fe83bc05db"
@@ -49,3 +43,9 @@ path = "SceneComposition_1.y4m"
 folder = "b2_scc"
 input_sha256 = "efc83d8702488a7d5b8c1cc9262c175becbc9f65e1256a2d0022141f16bb61c3"
 license = "Yu-Chen Sun, CC BY-SA 4.0"
+
+[[stream]]
+path = "Neon1224_3840x2160_2997fps.y4m"
+folder = "a1_4k"
+input_sha256 = "99a0f351de7b8c227bc19b4b6c989d65bdaab89b6a0342b79dfed4f872dfd0a8"
+license = "James Leslie Skinner, CC BY-SA 4.0"

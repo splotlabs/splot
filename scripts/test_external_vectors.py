@@ -27,8 +27,6 @@ class ReleaseTest(unittest.TestCase):
         self.requests = []
         self.stall_tls = False
         self.statuses = []
-        self.ranges = []
-        self.serves_ranges = True
         resume = threading.Event()
         test = self
 
@@ -48,8 +46,7 @@ class ReleaseTest(unittest.TestCase):
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                test.ranges.append(self.headers.get("Range"))
-                self.send_response(206 if test.ranges[-1] and test.serves_ranges else 200)
+                self.send_response(200)
                 self.send_header("Content-Length", str(len(test.data)))
                 self.end_headers()
                 if len(test.requests) <= test.stalls:
@@ -85,36 +82,20 @@ input_sha256 = "{hashlib.sha256(self.data).hexdigest()}"
 """)
         vectors.check("ewouth-av2", self.root, None, fetch=[self.sample.name])
 
-    def fetch_ctc_clip(self, extra=""):
+    def test_ctc_clips_come_from_their_folder(self):
         manifest = self.root / "tests/conformance/aom-ctc.toml"
-        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.parent.mkdir(parents=True)
         manifest.write_text(f"""schema_version = 1
 source = "http://127.0.0.1:{self.port}/test_set"
 [[stream]]
 path = "{self.sample.name}"
 folder = "a3_720p"
 input_sha256 = "{hashlib.sha256(self.data).hexdigest()}"
-{extra}
 """)
         self.body, self.stalls = self.data, 0
         vectors.check("aom-ctc", self.root, None)
-
-    def test_ctc_clips_come_from_their_folder(self):
-        self.fetch_ctc_clip()
         self.assertEqual(self.sample.read_bytes(), self.data)
         self.assertEqual(self.requests, ["/test_set/a3_720p/sample.ivf"])
-        self.assertEqual(self.ranges, [None])
-
-    def test_a_clip_with_bytes_downloads_only_its_start(self):
-        size = f"bytes = {len(self.data)}"
-        self.serves_ranges = False
-        with self.assertRaisesRegex(SystemExit, "ignored the byte range"):
-            self.fetch_ctc_clip(size)
-        self.assertFalse(self.sample.exists())
-        self.serves_ranges = True
-        self.fetch_ctc_clip(size)
-        self.assertEqual(self.sample.read_bytes(), self.data)
-        self.assertEqual(self.ranges, [f"bytes=0-{len(self.data) - 1}"] * 2)
 
     def test_tls_handshake_timeout_retries(self):
         self.stall_tls = True

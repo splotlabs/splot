@@ -752,28 +752,30 @@ jobs:
           mkdir -p target/ctc-clips
           python3 scripts/check-external-vectors.py aom-ctc target/ctc-clips
 
-  # Fails when a pull request loses compression at any preset in CRF, VBR or CBR.
-  # The encoder is deterministic, so each point runs once and an unchanged stream
-  # gives exactly 0. Each preset has one job for each mode.
+  # Encodes and scores the points of the BD-rate gate at every preset in CRF, VBR and
+  # CBR. Slow rows are in parts. The build takes about five minutes, and the whole CI
+  # should stay below twenty.
   bd-rate:
     needs: [release-cli, release-cli-base, bd-rate-clips]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        rows: [
-          crf-p0, vbr-p0, cbr-p0,
-          crf-p1, vbr-p1, cbr-p1,
-          crf-p2, vbr-p2, cbr-p2,
-          crf-p3, vbr-p3, cbr-p3,
-          crf-p4, vbr-p4, cbr-p4,
-          crf-p5, vbr-p5, cbr-p5,
-          crf-p6, vbr-p6, cbr-p6,
-          crf-p7, vbr-p7, cbr-p7,
-          crf-p8, vbr-p8, cbr-p8, two-pass-p8,
-          "crf-p9,screen-p9", vbr-p9, cbr-p9,
-          crf-p10, "vbr-p10,screen-two-pass-p10", cbr-p10,
+        part: [
+          crf-p0 1/5, crf-p0 2/5, crf-p0 3/5, crf-p0 4/5, crf-p0 5/5,
+          vbr-p0 1/6, vbr-p0 2/6, vbr-p0 3/6, vbr-p0 4/6, vbr-p0 5/6, vbr-p0 6/6,
+          cbr-p0 1/6, cbr-p0 2/6, cbr-p0 3/6, cbr-p0 4/6, cbr-p0 5/6, cbr-p0 6/6,
+          crf-p1 1/2, crf-p1 2/2, vbr-p1 1/2, vbr-p1 2/2, cbr-p1 1/2, cbr-p1 2/2,
+          crf-p2 1/2, crf-p2 2/2, vbr-p2 1/2, vbr-p2 2/2, cbr-p2 1/2, cbr-p2 2/2,
+          crf-p3 1/3, crf-p3 2/3, crf-p3 3/3, vbr-p3 1/3, vbr-p3 2/3, vbr-p3 3/3, cbr-p3 1/3, cbr-p3 2/3, cbr-p3 3/3,
+          crf-p4 1/2, crf-p4 2/2, vbr-p4 1/2, vbr-p4 2/2, cbr-p4 1/2, cbr-p4 2/2,
+          crf-p5 1/2, crf-p5 2/2, vbr-p5 1/2, vbr-p5 2/2, cbr-p5 1/2, cbr-p5 2/2,
+          crf-p6 1/2, crf-p6 2/2, vbr-p6 1/2, vbr-p6 2/2, cbr-p6 1/2, cbr-p6 2/2,
+          crf-p7 1/2, crf-p7 2/2, vbr-p7 1/2, vbr-p7 2/2, cbr-p7 1/2, cbr-p7 2/2,
+          crf-p8 1/2, crf-p8 2/2, vbr-p8 1/2, vbr-p8 2/2, cbr-p8 1/2, cbr-p8 2/2, two-pass-p8 1/2, two-pass-p8 2/2,
+          crf-p9 1/2, crf-p9 2/2, vbr-p9 1/2, vbr-p9 2/2, cbr-p9 1/2, cbr-p9 2/2, screen-p9 1/1,
+          crf-p10 1/1, vbr-p10 1/1, cbr-p10 1/1, screen-two-pass-p10 1/1,
         ]
     steps:
       - *full-checkout
@@ -784,13 +786,35 @@ jobs:
         with:
           path: target/ctc-clips
           key: aom-ctc-${{ hashFiles('tests/conformance/aom-ctc.toml') }}
-      - name: Compare BD-rate and target accuracy with the base commit
+      - name: Encode and score the points
         env:
-          ROWS: ${{ matrix.rows }}
+          PART: ${{ matrix.part }}
         run: |
           head="$RUNNER_TEMP/perf-head/splot"
           base="$RUNNER_TEMP/perf-base/splot"
           chmod +x "$head" "$base"
-          set -- --base HEAD^1 --base-bin "$base" --head-bin "$head"
+          cargo xtask bd-rate --base HEAD^1 --base-bin "$base" --head-bin "$head" --rows "${PART% *}" --shard "${PART#* }"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bd-rate-${{ strategy.job-index }}
+          path: target/bd-rate/*/points.csv
+          if-no-files-found: error
+          retention-days: 7
+
+  # Fails when a pull request loses compression in one of the rows. The encoder is
+  # deterministic, so an unchanged stream gives exactly 0.
+  bd-rate-verdict:
+    needs: bd-rate
+    runs-on: ubuntu-latest
+    steps:
+      - *full-checkout
+      - uses: $/.github/actions/setup-rust
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bd-rate-*
+          path: ${{ runner.temp }}/bd-rate
+      - name: Compare BD-rate and target accuracy with the base commit
+        run: |
+          set -- --base HEAD^1 --points "$RUNNER_TEMP/bd-rate"
           if [ "$GITHUB_EVENT_NAME" = push ]; then set -- "$@" --report-only; fi
-          cargo xtask bd-rate --rows "$ROWS" "$@"
+          cargo xtask bd-rate "$@"

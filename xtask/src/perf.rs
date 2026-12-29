@@ -104,14 +104,7 @@ impl Base {
         key: &str,
         names: &[String],
     ) -> Result<Self> {
-        let rev = format!("{rev}^{{commit}}");
-        let sha = run_git(root, &["rev-parse", "--verify", &rev])?
-            .trim()
-            .to_owned();
-        let accepts = trailer_values(root, &format!("{sha}..HEAD"), key)?
-            .iter()
-            .map(|v| parse_accept(v, key, names))
-            .collect::<Result<_>>()?;
+        let (sha, accepts) = accepted_since(root, rev, key, names)?;
         let bin = build_base(root, &sha, bin)?;
         if bin.canonicalize()? == head.canonicalize()? {
             bail!(
@@ -121,6 +114,24 @@ impl Base {
         }
         Ok(Self { sha, bin, accepts })
     }
+}
+
+/// The commit of `rev`, and the rises that the `key` trailers of the commits after it accept for `names`.
+pub(crate) fn accepted_since(
+    root: &Path,
+    rev: &str,
+    key: &str,
+    names: &[String],
+) -> Result<(String, Vec<Accept>)> {
+    let rev = format!("{rev}^{{commit}}");
+    let sha = run_git(root, &["rev-parse", "--verify", &rev])?
+        .trim()
+        .to_owned();
+    let accepts = trailer_values(root, &format!("{sha}..HEAD"), key)?
+        .iter()
+        .map(|v| parse_accept(v, key, names))
+        .collect::<Result<_>>()?;
+    Ok((sha, accepts))
 }
 
 /// Runs the decode instruction-count gate comparing head against `options.base`.

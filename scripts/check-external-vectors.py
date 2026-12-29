@@ -35,12 +35,8 @@ def verify_input(source, expected):
         raise SystemExit(f"{source.name}: input SHA-256 differs: {actual}.")
 
 
-def download(url, partial, deadline, size=None):
-    headers = {"Range": f"bytes=0-{size - 1}"} if size else {}
-    request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=DOWNLOAD_IDLE_SECONDS) as response, partial.open("wb") as file:
-        if size and response.status != http.HTTPStatus.PARTIAL_CONTENT:
-            raise ValueError("the server ignored the byte range")
+def download(url, partial, deadline):
+    with urllib.request.urlopen(url, timeout=DOWNLOAD_IDLE_SECONDS) as response, partial.open("wb") as file:
         while chunk := response.read1(1024 * 1024):
             if time.monotonic() >= deadline:
                 raise TimeoutError("transfer deadline exceeded")
@@ -71,7 +67,7 @@ def prepare_sample(root, manifest, stream):
         try:
             with tempfile.TemporaryDirectory(dir=path.parent) as temp:
                 partial = pathlib.Path(temp) / (path.name + ".part")
-                download(url, partial, deadline, stream.get("bytes"))
+                download(url, partial, deadline)
                 verify_input(partial, expected)
                 partial.replace(path)
         except (OSError, http.client.HTTPException, ValueError) as error:
