@@ -29,8 +29,8 @@ use crate::lookahead::Lookahead;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
 use crate::rate_control::{
-    Cbr, ConstantQp, Crf, DecoderBuffer, FramePlanInfo, FrameType, RateController, Vbr, coarser,
-    max_qindex,
+    Cbr, ConstantQp, Crf, DecoderBuffer, FramePlanInfo, FrameType, RateController, Vbr, max_qindex,
+    recode_qindex,
 };
 use crate::stats::FrameStats;
 use crate::tpl;
