@@ -96,7 +96,7 @@ fn capped_crf_pressure_recovery_and_zero_padding() {
 /// padding, `--low-delay`, `30000/1001` fractional fps, and `Encoder::reconfigure()`.
 #[test]
 fn cbr_reservoir_buffers_initial_levels_low_delay_and_fractional_fps() {
-    use crate::rate_control::reservoir::clock_total;
+    use crate::rate_control::allocator::clock_total;
 
     assert_eq!(
         (0..30_000u64)
