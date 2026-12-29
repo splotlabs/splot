@@ -1722,15 +1722,11 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                     ist: decision.ist,
                     ..tx
                 };
+                let levels = (&*decision.levels, cand_eob);
                 #[cfg(test)]
                 exact.extend(
                     coder
-                        .luma_cost(
-                            syntax,
-                            &coded,
-                            (&decision.levels, cand_eob),
-                            (u128::MAX, None),
-                        )?
+                        .luma_cost(syntax, &coded, levels, (u128::MAX, None))?
                         .map(|cost| (tx_type, cost)),
                 );
                 let both_empty = cand_eob == Some(0) && matches!(best, Some((.., Some(0))));
@@ -1738,12 +1734,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                     None
                 } else {
                     let limit = best.as_ref().map_or(u128::MAX, |&(cost, ..)| cost);
-                    coder.luma_cost(
-                        syntax,
-                        &coded,
-                        (&decision.levels, cand_eob),
-                        (limit, energy),
-                    )?
+                    coder.luma_cost(syntax, &coded, levels, (limit, energy))?
                 };
                 let lost = match cost {
                     Some(cost) => best.replace((cost, decision, cand_eob)).map(|(_, d, _)| d),
