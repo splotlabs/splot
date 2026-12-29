@@ -125,6 +125,7 @@ pub(crate) struct BlockImportance {
     pub(crate) strength: u8,
     /// The `xpsnr_aq` strength in percent.
     pub(crate) xpsnr_aq: u8,
+    pub(crate) is_screen: bool,
     /// [`TplFrame::block_importance`] by display index.
     pub(crate) frames: BTreeMap<u64, Vec<BlockLog>>,
 }
@@ -138,6 +139,7 @@ impl BlockImportance {
             grid: self.grid,
             strength: if plan.layer == 0 { self.strength } else { 0 },
             xpsnr_aq: self.xpsnr_aq,
+            is_screen: self.is_screen,
         })
     }
 }
@@ -351,12 +353,13 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                 grid: (cols, rows, lookahead.block_luma()),
                 strength: 0,
                 xpsnr_aq: options.xpsnr_aq,
+                is_screen: lookahead.is_screen,
             };
             TplFrame {
                 display_index: frame.display_index,
                 complexity,
                 moved_complexity: if options.xpsnr_aq > 0 && !passed.importance.is_empty() {
-                    importance.moved_complexity(&passed.costs, lookahead.is_screen)
+                    importance.moved_complexity(&passed.costs)
                 } else {
                     complexity
                 },

@@ -26,6 +26,7 @@ pub(crate) struct FrameImportance<'a> {
     pub(crate) strength: u8,
     /// The `xpsnr_aq` strength in percent.
     pub(crate) xpsnr_aq: u8,
+    pub(crate) is_screen: bool,
 }
 
 /// The weighted sums of the logs of some blocks, each with the sum of its weights.
@@ -74,10 +75,15 @@ impl FrameImportance<'_> {
 
     /// The [`Sums`] of `superblock` for the step that its blocks share. The best one goes
     /// with their mean visibility by coded share, and not by area: a smooth part costs no
-    /// bits, so it must not refine the step of a busy one.
+    /// bits, so it must not refine the step of a busy one. On a screen all blocks count:
+    /// the step also sets the strength of the deblocking (§ 7.17.5), which blurs the sharp
+    /// edges of a toolbar that is an exact copy.
     fn superblock_sums(&self, superblock: Rectangle) -> Sums {
         const ONE_LOG2: i32 = 16 << 8;
         const MIDDLE: i32 = 8 << 8;
+        if self.is_screen {
+            return self.sums(superblock);
+        }
         let strength = i32::from(self.xpsnr_aq);
         let mut sums = Sums::default();
         let (mut weighted, mut shares) = (0, 0);
@@ -138,10 +144,10 @@ impl FrameImportance<'_> {
 
     /// The complexity of the frame when each block, with its part in `costs`, codes at
     /// its own `xpsnr_aq` step: most bits are in the busy blocks, which get the coarser
-    /// steps. Its bits go with one over the step, or over the root of it in `is_screen`
-    /// content, like the rate model of the frame; those of its modes do not move.
-    pub(crate) fn moved_complexity(&self, costs: &[u32], is_screen: bool) -> u64 {
-        let halvings = if is_screen { 4 } else { 2 };
+    /// steps. Its bits go with one over the step, or over the root of it on a screen,
+    /// like the rate model of the frame; those of its modes do not move.
+    pub(crate) fn moved_complexity(&self, costs: &[u32]) -> u64 {
+        let halvings = if self.is_screen { 4 } else { 2 };
         let frame = self.means();
         let blocks = costs.iter().zip(self.logs);
         blocks
@@ -254,6 +260,7 @@ mod tests {
                 grid,
                 strength,
                 xpsnr_aq: 0,
+                is_screen: false,
             };
             frame.superblock_quant((2, 1, 32))
         };
@@ -272,12 +279,13 @@ mod tests {
             grid: (0, 0, 16),
             strength: 100,
             xpsnr_aq: 0,
+            is_screen: false,
         };
         assert_eq!(empty.superblock_quant((1, 1, 64)), [(0, 0)]);
     }
 
     /// A smooth block, which costs no bits, does not move the step of the busy blocks in
-    /// its superblock, and each leaf keeps the lambda of its own blocks.
+    /// its superblock, except on a screen, and each leaf keeps the lambda of its own blocks.
     #[test]
     fn the_step_of_a_superblock_follows_the_blocks_that_cost_bits() {
         let block = |visibility, weight| BlockLog {
@@ -287,14 +295,18 @@ mod tests {
         };
         let (busy, smooth) = (block(1024, 256), block(2048, 1));
         let logs = [busy, busy, busy, smooth];
-        let frame = FrameImportance {
+        let on = |is_screen| FrameImportance {
             logs: &logs,
             grid: (4, 1, 16),
             strength: 0,
             xpsnr_aq: 50,
+            is_screen,
         };
+        let frame = on(false);
         let mean = frame.means();
         assert_eq!(mean, (0, 1280));
+        let screen = on(true).superblock_quant((2, 1, 32));
+        assert_eq!(screen, [quant_of(128), quant_of(-128)]);
         let quant = frame.superblock_quant((2, 1, 32));
         assert_eq!(quant[0], quant_of(128));
         assert!((quant[1].1 - 128).abs() <= 6, "{quant:?}");
@@ -324,8 +336,9 @@ mod tests {
                 grid: (2, 1, 16),
                 strength: 80,
                 xpsnr_aq,
+                is_screen,
             };
-            frame.moved_complexity(&costs, is_screen)
+            frame.moved_complexity(&costs)
         };
         let (busy, smooth) = (512, 1536);
         let costs = [4000, 400].map(|bits| MIN_BLOCK_COMPLEXITY + bits);
@@ -357,6 +370,7 @@ mod tests {
                 grid: (2, 2, 16),
                 strength,
                 xpsnr_aq: 0,
+                is_screen: false,
             };
             let mut superblock = SuperblockImportance::new(frame, lambda);
             superblock.start((0, 0, 32, 32), lambda);
