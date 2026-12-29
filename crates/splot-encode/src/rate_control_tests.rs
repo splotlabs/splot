@@ -54,6 +54,41 @@ fn a_key_ahead_shares_its_cost_with_its_group() {
 }
 
 #[test]
+fn weighted_short_key_limits_preserve_the_inter_allowance() {
+    let key = plan(0, FrameType::Key, 0);
+    let next = plan(1, FrameType::Inter, 0);
+    let mut v = Vbr::new(96, (30, 1)).unwrap().with_first_pass(&[3, 1]);
+    let old = v.frame_limit(&next);
+    assert!(v.frame_limit(&key).unwrap() > 4800);
+    v.short_share = true;
+    assert_eq!(v.frame_limit(&next), old);
+    assert_eq!(v.frame_limit(&key), Some(4800));
+    let page = FramePlanInfo {
+        is_screen: true,
+        ..key
+    };
+    v.screen_key_limit = 4100;
+    assert_eq!(v.frame_limit(&page), Some(4100));
+    v.screen_key_limit = 5000;
+    assert_eq!(v.frame_limit(&page), Some(4800));
+}
+
+#[test]
+fn weighted_fill_retries_only_inside_a_rate_bracket() {
+    assert_eq!(fill_minimum(u64::MAX, 8), u64::MAX / 2);
+    assert_eq!(fill_minimum(u64::MAX, 16), u64::MAX);
+    assert_eq!(fill_minimum(0, 15), 0);
+    let room = 3200;
+    let low = fill_minimum(room, 15);
+    let tries = [(1, 40912), (195, 2104)];
+    let depth = BitDepth::Eight;
+    assert_eq!(recode_qindex(&tries[1..], low..=room, depth), None);
+    assert_eq!(recode_qindex(&tries, room / 2..=room, depth), None);
+    let next = recode_qindex(&tries, low..=room, depth).unwrap();
+    assert!((2..195).contains(&next));
+}
+
+#[test]
 fn weighted_page_caps_use_the_remaining_group_and_never_raise_a_limit() {
     let first = FramePlanInfo {
         is_screen: true,

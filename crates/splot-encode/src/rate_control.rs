@@ -440,6 +440,7 @@ pub struct Vbr {
     ledger: Option<Box<ledger::Ledger>>,
     opening: Opening,
     page: Page,
+    short_share: bool,
     key_room: bool,
     pricing: Pricing,
     log_window: bool,
@@ -489,6 +490,7 @@ impl Vbr {
             ledger: None,
             opening: Opening::Legacy,
             page: Page::None,
+            short_share: false,
             key_room: false,
             pricing: Pricing::Full,
             log_window: false,
@@ -524,6 +526,7 @@ impl Vbr {
         }
         self.opening = Opening::from_source(config, self.frame_bits)?;
         self.page = Page::trial()?;
+        self.short_share = short_fill(weights.len())?.is_some();
         self.key_room = std::env::var_os("SPLOT_RND_KEY_ROOM").is_some();
         self.pricing = Pricing::trial()?;
         self.log_window = std::env::var_os("SPLOT_OBSERVE").is_some();
@@ -1155,22 +1158,22 @@ impl RateController for Vbr {
     /// On screens only keys have a limit. A noisy background can cost far
     /// more than predicted below the step that removes the noise.
     fn frame_limit(&self, info: &FramePlanInfo) -> Option<u64> {
-        if self.key_room
-            && info.frame_type == FrameType::Key
+        let key = info.frame_type == FrameType::Key;
+        let mut cap = if info.is_screen {
+            key.then_some(self.screen_key_limit)?
+        } else {
+            (self.drift_limits.1 as u64).saturating_add(self.budget(info.display_index))
+        };
+        if key
+            && self.key_room
             && let Some(book) = &self.ledger
         {
-            let cap = if info.is_screen {
-                self.screen_key_limit
-            } else {
-                (self.drift_limits.1 as u64).saturating_add(self.budget(info.display_index))
-            };
-            return Some(cap.min(book.room(info.display_index)));
+            cap = cap.min(book.room(info.display_index));
         }
-        if info.is_screen {
-            return (info.frame_type == FrameType::Key).then_some(self.screen_key_limit);
+        if key && self.short_share {
+            cap = cap.min(self.budget(info.display_index));
         }
-        let overspend = self.drift_limits.1 as u64;
-        Some(overspend.saturating_add(self.budget(info.display_index)))
+        Some(cap)
     }
 
     fn window_base_qindex(&self) -> Option<u16> {
@@ -1490,6 +1493,27 @@ fn log2_q8(x: u64) -> i64 {
 /// at least `2^k` qindex (`k` counting them), so a frame reaches `MaxQ` (255 or
 /// 303) within eight more.
 pub(crate) const MAX_RECODES: usize = 3;
+
+pub(crate) fn short_fill(frames: usize) -> Result<Option<u8>> {
+    let amount = match std::env::var("SPLOT_RND_FILL").as_deref() {
+        Err(_) | Ok("off") => return Ok(None),
+        Ok("share") => 0,
+        Ok("half") => 8,
+        Ok("tight") => 15,
+        _ => {
+            return Err(Error::Unsupported {
+                what: "unknown short group trial",
+            });
+        }
+    };
+    Ok((1..=VBR_HORIZON_FRAMES as usize)
+        .contains(&frames)
+        .then_some(amount))
+}
+
+pub(crate) fn fill_minimum(room: u64, amount: u8) -> u64 {
+    (u128::from(room) * u128::from(amount.min(16)) / 16) as u64
+}
 
 /// The qindex to code a frame again at after `tries`, its `(qindex, bits)` so
 /// far, or `None` when the last stays. While all tries are too large for `sizes`, the
