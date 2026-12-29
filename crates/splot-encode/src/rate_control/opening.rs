@@ -5,6 +5,82 @@ use super::{first_fitting_qindex, max_qindex, step};
 use crate::{Config, Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Entry {
+    #[default]
+    Off,
+    Near,
+    Wide,
+    Share,
+    Smooth,
+}
+
+impl Entry {
+    pub(super) fn trial(clock: bool) -> Result<Self> {
+        Ok(match std::env::var("SPLOT_RND_ENTRY").as_deref() {
+            Ok("off") | Err(_) => Self::Off,
+            Ok("near") if clock => Self::Near,
+            Ok("wide") if clock => Self::Wide,
+            Ok("share") if clock => Self::Share,
+            Ok("smooth") if clock => Self::Smooth,
+            _ => {
+                return Err(Error::Unsupported {
+                    what: "unknown entry trial or missing duration control",
+                });
+            }
+        })
+    }
+
+    pub(super) fn quote(
+        self,
+        window: &[super::FramePlanInfo],
+        weights: &[u64],
+        mean: u64,
+    ) -> (u64, u64) {
+        let fallback = (u64::MAX, u64::MAX);
+        let Some((key, rest)) = window.split_first() else {
+            return fallback;
+        };
+        if self == Self::Off || key.display_index != 0 || key.frame_type != super::FrameType::Key {
+            return fallback;
+        }
+        let n = usize::try_from(key.group_end)
+            .unwrap_or(usize::MAX)
+            .min(window.len())
+            .min(weights.len());
+        let test_end = if self == Self::Wide {
+            n
+        } else {
+            n.min(super::VBR_HORIZON_FRAMES as usize + 1)
+        };
+        if !rest.iter().any(|f| {
+            f.frame_type == super::FrameType::Inter
+                && (1..test_end as u64).contains(&f.display_index)
+                && f.complexity > f.min_complexity
+        }) {
+            return fallback;
+        }
+        if matches!(self, Self::Near | Self::Wide) {
+            return ((n as u64).min(super::OPENING_FRAMES as u64), u64::MAX);
+        }
+        let Some((&mass, _)) = weights[..n].split_first() else {
+            return fallback;
+        };
+        if mass == 0 || mean == 0 {
+            return fallback;
+        }
+        let total = weights[..n].iter().map(|&w| u128::from(w)).sum::<u128>();
+        let funds = mean.saturating_mul(n as u64);
+        let share = super::frame_share(u128::from(funds), mass, total).max(1);
+        let cap = if self == Self::Smooth {
+            (u128::from(funds) * u128::from(share)).isqrt() as u64
+        } else {
+            share
+        };
+        (u64::MAX, cap)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Page {
     #[default]
     None,

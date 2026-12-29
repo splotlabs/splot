@@ -239,6 +239,79 @@ fn weighted_page_carry_replaces_clipped_drift_only_after_a_late_switch() {
 }
 
 #[test]
+fn weighted_page_prices_use_display_order_inside_a_closed_opening_group() {
+    let unchanged = (u64::MAX, u64::MAX);
+    let mut group: Vec<_> = (0..58)
+        .map(|i| FramePlanInfo {
+            is_screen: true,
+            complexity: 1_000,
+            ..plan(i, FrameType::Inter, 0)
+        })
+        .collect();
+    group[0].frame_type = FrameType::Key;
+    group[1..].reverse();
+    let near = |w: &[FramePlanInfo]| Entry::Near.quote(w, &[1; 58], 1_000);
+    assert_eq!(near(&group), unchanged);
+    group[1].complexity += 1;
+    assert_eq!(near(&group), unchanged);
+    assert_eq!(Entry::Wide.quote(&group, &[1; 58], 1_000), (24, u64::MAX));
+    group[50].complexity += 1;
+    assert_eq!(group[50].display_index, 8);
+    assert_eq!(near(&group), (24, u64::MAX));
+    group[0].group_end = 8;
+    assert_eq!(near(&group), unchanged);
+    group[0].group_end = 9;
+    assert_eq!(near(&group), (9, u64::MAX));
+    assert_eq!(
+        Entry::Share.quote(&group, &[1; 58], 1_000),
+        (u64::MAX, 1_000)
+    );
+    assert_eq!(
+        Entry::Smooth.quote(&group, &[1; 58], 1_000),
+        (u64::MAX, 3_000)
+    );
+    assert_eq!(Entry::Share.quote(&group, &[0; 58], 1_000), unchanged);
+    assert_eq!(Entry::Share.quote(&group, &[], 1_000), unchanged);
+    assert_eq!(
+        Entry::Share.quote(&group, &[u64::MAX; 58], 1_000),
+        (u64::MAX, 1_000)
+    );
+    group[0].display_index = 1;
+    assert_eq!(near(&group), unchanged);
+}
+
+#[test]
+fn weighted_page_entry_does_not_change_the_recode_ceiling() {
+    let mut group: Vec<_> = (0..58)
+        .map(|i| FramePlanInfo {
+            is_screen: true,
+            complexity: 1_001,
+            ..plan(i, FrameType::Inter, 0)
+        })
+        .collect();
+    group[0] = FramePlanInfo {
+        is_screen: true,
+        complexity: 2_000_000,
+        ..plan(0, FrameType::Key, -50)
+    };
+    let measure = |entry| {
+        let mut vbr = Vbr::new(120, (30, 1)).unwrap().with_first_pass(&[1; 96]);
+        vbr.screen_clock = true;
+        vbr.entry = entry;
+        vbr.plan_window(&group);
+        assert!(!vbr.screen_motion);
+        (vbr.base, vbr.frame_limit(&group[0]))
+    };
+    let (base, limit) = measure(Entry::Off);
+    for mode in [Entry::Near, Entry::Wide, Entry::Share, Entry::Smooth] {
+        let (price, ceiling) = measure(mode);
+        assert_eq!(ceiling, limit);
+        assert!(price >= base);
+    }
+    assert!(measure(Entry::Near).0 > base);
+}
+
+#[test]
 fn weighted_duration_rows_recover_one_pass_and_restore_natural_weights() {
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let frame = |i, is_screen, frame_type| FramePlanInfo {

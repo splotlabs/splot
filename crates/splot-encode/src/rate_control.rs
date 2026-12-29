@@ -18,7 +18,7 @@ mod ledger;
 mod opening;
 pub(crate) mod probe;
 mod tail;
-use opening::{Opening, Page};
+use opening::{Entry, Opening, Page};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -445,6 +445,7 @@ pub struct Vbr {
     ledger: Option<Box<ledger::Ledger>>,
     opening: Opening,
     screen_clock: bool,
+    entry: Entry,
     carry_credit: bool,
     after_page: bool,
     duration_left: u64,
@@ -498,6 +499,7 @@ impl Vbr {
             ledger: None,
             opening: Opening::Legacy,
             screen_clock: false,
+            entry: Entry::Off,
             carry_credit: false,
             after_page: false,
             duration_left: 0,
@@ -545,6 +547,7 @@ impl Vbr {
                 });
             }
         };
+        self.entry = Entry::trial(self.screen_clock)?;
         self.carry_credit = match std::env::var("SPLOT_RND_CARRY").as_deref() {
             Ok("bounded") | Err(_) => false,
             Ok("credit") if self.screen_clock => true,
@@ -921,6 +924,12 @@ impl Vbr {
         } else {
             self.frame_bits
         };
+        let (entry_span, entry_price) = if is_first && self.clock_row() {
+            self.entry.quote(window, &self.budgets, self.frame_bits)
+        } else {
+            (u64::MAX, u64::MAX)
+        };
+        let price = price.min(entry_price);
         let win_bits = |base: u16| -> Option<u64> {
             window.iter().try_fold(0u64, |sum, info| {
                 let q = with_offset(base, info.qindex_offset, info.bit_depth);
@@ -938,7 +947,12 @@ impl Vbr {
                     } else {
                         key_h
                     };
-                    (u128::from(bits) * frames as u128 / u128::from(span)) as u64
+                    let span = if info.frame_index == first.frame_index {
+                        span.min(entry_span)
+                    } else {
+                        span
+                    };
+                    u64::try_from(u128::from(bits) * frames as u128 / u128::from(span)).ok()?
                 } else {
                     bits
                 };
@@ -959,7 +973,7 @@ impl Vbr {
             self.screen_key_limit = key_limit(target as u64).min(room);
             if self.log_window {
                 eprintln!(
-                    "screen start={} changing={changing} initial={initial} target={target} projected={:?} base={} key_room={}",
+                    "screen start={} changing={changing} initial={initial} target={target} projected={:?} base={} key_room={} entry_span={entry_span} entry_price={entry_price}",
                     first.display_index, prediction, self.base, self.screen_key_limit
                 );
             }
