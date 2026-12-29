@@ -220,9 +220,15 @@ impl Ledger {
     }
 
     pub(super) fn room(&self, i: u64) -> u64 {
-        let released = self.grant(i).unwrap_or_default();
-        let spare = self.available().saturating_sub(self.pool.floor);
-        u128::from(released).saturating_add(spare).min(CAP) as u64
+        let Some(grant) = self.grant(i).filter(|_| i < self.next as u64) else {
+            return 0;
+        };
+        let others = self.reserved - u128::from(grant);
+        self.target
+            .saturating_sub(self.committed)
+            .saturating_sub(others)
+            .saturating_sub(self.pool.floor)
+            .min(CAP) as u64
     }
 
     pub(super) fn pace(&self) -> u64 {
@@ -307,6 +313,36 @@ mod tests {
             l.target + bill.saturating_sub(l.target)
         );
     }
+    #[test]
+    fn room_releases_only_the_callers_existing_reservation() {
+        let w = [1; 4];
+        let mut l = title(&w);
+        assert!(l.prepare(&w, 0, 3, 4));
+        assert_eq!(l.room(1), 500_000);
+        assert_eq!(l.room(3), 0);
+        l.commit(Some(2), 630_000);
+        check(&l);
+        assert_eq!(l.room(0), 120_000);
+        assert_eq!(l.room(1), 120_000);
+        assert_eq!(l.room(2), 0);
+        l.commit(None, 40);
+        assert_eq!(l.room(1), 119_960);
+        l.commit(Some(0), 400_000);
+        assert_eq!(l.room(1), 0);
+        assert_eq!(l.room(u64::MAX), 0);
+        check(&l);
+
+        let floor = Floor {
+            period: 2,
+            mean: 80_000,
+        };
+        let mut l = Ledger::new(&w, 1000, (4, 1), floor, false).unwrap();
+        assert!(l.prepare(&w, 0, 2, 4));
+        l.commit(Some(0), 800_000);
+        assert_eq!(l.room(1), 110_000);
+        check(&l);
+    }
+
     #[test]
     fn repayment_reserves_only_the_admitted_groups() {
         let w = [1; 8];
