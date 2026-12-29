@@ -14,7 +14,7 @@ use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize
 use splot_parallel::{ThreadCount, WorkerPool};
 use splot_recon::{BitDepth, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneSize};
 
-use super::super::{EncoderReferences, GdfGrid, Ist, TxType, gdf_errors};
+use super::super::{EncoderReferences, GdfGrid, Ist, Partition, TxType, gdf_errors};
 use super::*;
 use splot_decode::codec_shared::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord;
 
@@ -321,6 +321,81 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
         }
     }
     assert!(used.iter().filter(|&&u| u).count() >= 4, "{used:?}");
+}
+
+/// The recorder lists the units that code `cdef_idx` in the order in which
+/// [`CdefIndexMap`] codes them, and gives every unit the index that it gets
+/// there, for the splits of a 128x128 superblock and any skipped leaves.
+#[test]
+fn recorded_cdef_layout_is_that_of_the_coded_indices() {
+    let set = |strength| CdefStrengthSet {
+        y_pri_strength: strength,
+        ..CdefStrengthSet::default()
+    };
+    let sets = core::array::from_fn::<_, 8, _>(|at| set(at as u8 + 1));
+    let splits = [
+        &[][..],
+        &[Partition::Horz],
+        &[Partition::Vert],
+        &[Partition::Split],
+        &[Partition::Horz, Partition::Vert],
+        &[Partition::Vert, Partition::Horz],
+    ];
+    let mut shared = 0;
+    for (splits, on_skip) in splits.iter().flat_map(|&of| [(of, false), (of, true)]) {
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: 200,
+            height: 128,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block128x128,
+            tools: EncoderToolFlags {
+                cdef: true,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let filters = FrameFilterParams {
+            cdef_damping: 4,
+            cdef_strengths: CdefStrengthSets::from_slice(&sets).unwrap(),
+            cdef_on_skip: on_skip,
+            ..FrameFilterParams::default()
+        };
+        let (tx, tiles) = (KeyFrameTxParams::default(), FrameTiles::default());
+        let core = build_key_frame_header(&seq, QINDEX, 0, &filters, tx, &tiles).unwrap();
+        let refs = EncoderReferences::new(&seq).unwrap();
+        let syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
+        let mut nodes = vec![syntax.superblock_root(0, 0)];
+        for &split in splits {
+            let split = |node| syntax.children(node, split).unwrap();
+            nodes = nodes.into_iter().flat_map(split).collect();
+        }
+        nodes.push(syntax.superblock_root(0, 32));
+        for skipped in 0..1u32 << nodes.len() {
+            let mut recorder = FilterRecorder::new(&seq, &core).unwrap();
+            let mut map = CdefIndexMap::new(&seq, &core, 0).unwrap();
+            let mut order = Vec::new();
+            for (at, &node) in nodes.iter().enumerate() {
+                let (leaf, skip) = (syntax.leaf(node).unwrap(), skipped >> at & 1 == 1);
+                if let Some(slot) = map.slot(&leaf, skip).unwrap() {
+                    map.set(&leaf, order.len()).unwrap();
+                    order.push(slot.unit_row * map.grid().1 + slot.unit_col);
+                }
+                recorder.record_cdef(&leaf, skip);
+            }
+            let layout = recorder.cdef_layout(on_skip);
+            let name = format!("{splits:?}, on skip {on_skip}, skipped {skipped:b}");
+            assert_eq!(layout.order, order, "{name}");
+            let indices = map.into_indices().unwrap();
+            let coded: Vec<_> = indices.iter().map(|at| at.map(|at| order[at])).collect();
+            assert_eq!(layout.units, coded, "{name}");
+            let units = coded.iter().enumerate();
+            shared += units
+                .filter(|&(at, unit)| unit.is_some_and(|unit| unit != at))
+                .count();
+        }
+    }
+    assert!(shared > 0);
 }
 
 #[test]

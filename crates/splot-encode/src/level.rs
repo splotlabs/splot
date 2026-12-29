@@ -15,11 +15,12 @@ use crate::headers::{
 use splot_core::headers::sequence::{LevelIdx, SequenceDecoderModelInfo, Tier};
 use splot_core::level::{level_limits, level_rate_limits};
 
-use crate::config::{Config, RateControlMode};
+use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::gop::{GopFrame, GopStep};
 use crate::intra_frame::{coding, frame_tiles, sequence_view};
 use crate::preset::PresetParams;
+use crate::rate_control::RateRequest;
 
 /// `seq_level_idx == 31`: maximum parameters, without level constraints.
 const MAX_PARAMETERS: LevelIdx = LevelIdx::from_bits(31);
@@ -222,15 +223,7 @@ fn check(
         let num_ref_frames = u64::from(sequence.inter.num_ref_frames);
         exceeded("NumRefFrames", num_ref_frames, slots)?;
     }
-    let kbps = match config.rate_control {
-        RateControlMode::Cbr { bitrate_kbps, .. } | RateControlMode::Vbr { bitrate_kbps } => {
-            Some(bitrate_kbps)
-        }
-        RateControlMode::CappedCrf {
-            max_bitrate_kbps, ..
-        } => Some(max_bitrate_kbps),
-        _ => None,
-    };
+    let kbps = RateRequest::from_config(config).max_bitrate_kbps();
     let max_kbps = if tier == Tier::High {
         rates.high_kbps
     } else {
