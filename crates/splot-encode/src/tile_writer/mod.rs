@@ -1059,27 +1059,19 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     };
                     block_eobs[index] = u_eob;
                     block_eobs[v_index] = v_eob;
-                    if self.syntax.skips_pixel_recon() {
-                        self.syntax.publish_unit_only(index)?;
-                        self.syntax.publish_unit_only(v_index)?;
-                    } else if u_decision.cctx == 0 {
-                        self.syntax.reconstruct_as_with_eob(
-                            index,
-                            &tx,
-                            &u_decision.levels,
-                            u_eob,
-                        )?;
-                        self.syntax.reconstruct_as_with_eob(
-                            v_index,
-                            &v,
-                            &v_decision.levels,
-                            v_eob,
-                        )?;
-                    } else {
-                        let levels = [u_decision.levels.as_slice(), &v_decision.levels];
-                        let u = &blocks[index];
+                    let pair = [u_decision.levels.as_slice(), &v_decision.levels];
+                    if u_decision.cctx == 0 {
                         self.syntax
-                            .reconstruct_cctx_pair([index, v_index], u, levels)?;
+                            .reconstruct_coded(index, &tx, (pair[0], u_eob), needs_pred)?;
+                        self.syntax
+                            .reconstruct_coded(v_index, &v, (pair[1], v_eob), needs_pred)?;
+                    } else {
+                        self.syntax.reconstruct_coded_cctx_pair(
+                            [index, v_index],
+                            &blocks[index],
+                            pair,
+                            needs_pred,
+                        )?;
                     }
                     coder.reconstructed(self.syntax, &tx)?;
                     coder.reconstructed(self.syntax, &v)?;
@@ -1094,11 +1086,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 let tx = &mut blocks[index];
                 (tx.tx_type, tx.ist) = (tx_type, ist);
                 block_eobs[index] = eob;
-                if self.syntax.skips_pixel_recon() || (needs_pred && eob == 0) {
-                    self.syntax.publish_unit_only(index)?;
-                } else {
-                    self.syntax.reconstruct_as_with_eob(index, tx, out, eob)?;
-                }
+                self.syntax
+                    .reconstruct_coded(index, tx, (out, eob), needs_pred)?;
                 coder.reconstructed(self.syntax, tx)?;
                 done[index] = true;
             }
