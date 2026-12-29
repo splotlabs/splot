@@ -259,7 +259,7 @@ impl Search<'_> {
                 return Ok((best, true));
             }
         }
-        if let Some(moved) = motion.open_loop_vector(rect) {
+        if let Some((moved, _)) = motion.open_loop_vectors(rect, 0) {
             best = best.min(MOVED_COST + self.residual(rect, Some((motion, moved)))?.0);
         }
         if best > MOVED_COST + PARTITION_COST
@@ -349,7 +349,8 @@ impl Search<'_> {
     ) -> Costed<(f32, bool)> {
         let (lambda, levels) = (self.pass.lambda, self.levels);
         let price = |coeffs: &[i32], size| levels.sums(coeffs, coefficient_unit(lambda, size));
-        let cost = self.pass.residual_cost(rect, vector, price)?;
+        let single = vector.map(|(motion, vector)| (motion, (vector, None)));
+        let cost = self.pass.residual_cost(rect, single, price)?;
         let superblock = rect.2.max(rect.3) == MAX_SIDE;
         if cost == 0.0 || (superblock && vector.is_none()) {
             return Ok((cost, vector.is_some()));
