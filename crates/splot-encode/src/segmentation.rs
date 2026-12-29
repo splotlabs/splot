@@ -285,7 +285,7 @@ fn assign_static_segments<T: ReconSample>(
         return;
     }
     let shift = u32::from(bit_depth.bits().saturating_sub(8));
-    let q8 = qindex.saturating_sub(shift * 24).max(1);
+    let q8 = crate::rd::qindex_8bit(qindex, bit_depth).max(1);
     if q8 < 115 {
         return;
     }

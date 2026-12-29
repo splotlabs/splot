@@ -220,9 +220,10 @@ impl SourceResidualCoder<'_> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let dc = dc_quantizer(plane, self.qindex, deltas, self.bit_depth);
         let ac = ac_quantizer(plane, self.qindex, deltas, self.bit_depth);
-        let rounding = self
-            .fast_zero_cache
-            .rounding_q8(syntax.leaf_is_inter(), self.qindex);
+        let rounding = self.fast_zero_cache.rounding_q8(
+            syntax.leaf_is_inter(),
+            crate::rd::qindex_8bit(self.qindex, self.bit_depth),
+        );
         let dq_denom = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
         let limit = Quantizer::empty_energy(dc.min(ac), dq_denom, rounding);
         let (block, _) = &mut **self.block.get_or_insert_default();

@@ -593,6 +593,47 @@ fn frames_do_not_reference_their_siblings() {
     }
 }
 
+/// Once the key frame has left the slots, a base frame references the last two
+/// base frames alone. It still waits for the leaf that its order hint counts from.
+#[test]
+fn base_frames_reference_the_last_two_base_frames() {
+    for (size, layers) in [(8, 2), (16, u8::MAX), (32, u8::MAX)] {
+        let planner = GopPlanner::new(NonZeroU32::new(600).unwrap(), size)
+            .with_reference_layers(layers)
+            .with_free_siblings(true);
+        let mut slots = [None; DEFAULT_REF_SLOTS];
+        let mut frames: Vec<GopFrame> = Vec::new();
+        let (mut bases, mut without_key) = (vec![0], 0);
+        for frame in coded_frames(planner, 400) {
+            let displays = |mask: u32| -> Vec<u64> {
+                let held = (0..DEFAULT_REF_SLOTS).filter(|slot| mask >> slot & 1 == 1);
+                let mut displays: Vec<u64> = held.filter_map(|slot| slots[slot]).collect();
+                displays.sort_unstable();
+                displays
+            };
+            let last_two = bases[bases.len().saturating_sub(2)..].to_vec();
+            if frame.layer == 0 && !slots.contains(&Some(0)) && frame.display_index > 0 {
+                assert_eq!(displays(frame.ref_slots), last_two, "{size} {frame:?}");
+                let leaf = displays(frame.hint_slots).pop().unwrap();
+                let coded = frames.iter().position(|f| f.display_index == leaf);
+                assert!(frames_before(frames.iter(), &frame).contains(&coded.unwrap()));
+                without_key += 1;
+            }
+            if frame.layer == 0 && frame.display_index > 0 {
+                bases.push(frame.display_index);
+            }
+            for (slot, held) in slots.iter_mut().enumerate() {
+                if frame.refresh_frame_flags >> slot & 1 == 1 {
+                    let is_first = frame.frame_type != FrameType::Key || slot == 0;
+                    *held = is_first.then_some(frame.display_index);
+                }
+            }
+            frames.push(frame);
+        }
+        assert!(without_key > 5, "{size}");
+    }
+}
+
 /// The frames that each frame waits for, and whether it codes its reference
 /// map: the second mini-GOP starts after the base frame of the first one.
 #[test]
