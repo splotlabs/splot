@@ -241,6 +241,8 @@ pub struct Encoder {
     window: Vec<FramePlanInfo>,
     /// The [`tpl::BlockImportance::frames`] of the planned frames.
     block_importance: BTreeMap<u64, Vec<tpl::BlockLog>>,
+    /// The last planned inter frame of each layer of a low-delay cycle.
+    cycle: [Option<FramePlanInfo>; 3],
     /// The global motion models of the planned frames.
     global_models: crate::global_motion::GlobalModels,
     /// The pairs of planned frames that the global motion search is done with.
@@ -389,6 +391,7 @@ impl Encoder {
             other,
             window: Vec::new(),
             block_importance: BTreeMap::new(),
+            cycle: [None; 3],
             global_models: BTreeMap::new(),
             global_pairs: BTreeMap::new(),
             steady_frames: Vec::new(),
@@ -778,6 +781,7 @@ impl Encoder {
         self.last_coded_original = None;
         self.window.clear();
         self.block_importance.clear();
+        self.cycle = [None; 3];
         self.global_models.clear();
         self.global_pairs.clear();
         self.seq_header_id = seq_header_id;
@@ -1208,10 +1212,59 @@ impl Encoder {
                 frames: self.block_importance.clone(),
             });
         }
-        self.rate_control.plan_window(&window);
+        let has_cycle = low_delay && self.rc_request.has_target_bitrate();
+        if has_cycle && window.len() < LOW_DELAY_CYCLE {
+            self.plan_cycle(planner, &window, !ended && !flushed)?;
+        } else {
+            self.rate_control.plan_window(&window);
+        }
         self.window
             .retain(|info| (first..next).contains(&info.display_index));
         self.window.extend(window);
+        Ok(())
+    }
+
+    /// Plans the bits of a whole low-delay cycle at its first frame. The later ones, which
+    /// the window does not show yet, cost what the last frame of their layer did, and the
+    /// plan of the cycle holds when they come.
+    fn plan_cycle(
+        &mut self,
+        mut planner: GopPlanner,
+        window: &[FramePlanInfo],
+        goes_on: bool,
+    ) -> Result<()> {
+        for info in window.iter().filter(|f| f.frame_type == FrameType::Inter) {
+            if let Some(last) = self.cycle.get_mut(usize::from(info.layer)) {
+                *last = Some(*info);
+            }
+        }
+        let Some(&first) = window.first().filter(|first| first.layer == 0) else {
+            return Ok(());
+        };
+        let mut cycle = window.to_vec();
+        while goes_on && cycle.len() < LOW_DELAY_CYCLE {
+            let steps = planner.plan(1)?;
+            let Some(frame) = steps.into_iter().find_map(|step| match step {
+                GopStep::Code(frame) if frame.display_index < first.group_end => Some(frame),
+                _ => None,
+            }) else {
+                break;
+            };
+            let like = self.cycle.get(usize::from(frame.layer)).copied().flatten();
+            cycle.push(FramePlanInfo {
+                frame_index: frame.frame_index,
+                display_index: frame.display_index,
+                layer: frame.layer,
+                group_end: first.group_end,
+                ..like.unwrap_or(FramePlanInfo {
+                    frame_type: FrameType::Inter,
+                    complexity: (first.complexity / 4).max(first.min_complexity),
+                    qindex_offset: tpl::qindex_offset(0, &frame, 0, true, None) as i16,
+                    ..first
+                })
+            });
+        }
+        self.rate_control.plan_window(&cycle);
         Ok(())
     }
 
@@ -1614,6 +1667,9 @@ impl RowSetup {
     }
 }
 
+/// The frames of a low-delay cycle.
+const LOW_DELAY_CYCLE: usize = 4;
+
 /// The setup of the first row of `presets` and, with [`ContentClass::Auto`], of
 /// the screen-content row, on one worker pool.
 #[cold]
@@ -1643,7 +1699,8 @@ fn row_setups(
             backend,
         )?;
         setup.lookahead.is_screen = is_screen;
-        if is_screen || rc.has_target_bitrate() {
+        let plans_frames_alone = rc.custom_controller || rc.evidence.has_first_pass_energy;
+        if is_screen || rc.has_target_bitrate() && plans_frames_alone {
             setup.planner = setup.planner.with_low_delay_hierarchy(false);
         }
         Ok::<_, Error>(setup)
