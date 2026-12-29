@@ -71,6 +71,16 @@ impl Ledger {
         self.attempts
     }
 
+    #[cfg(test)]
+    pub(crate) const fn committed_before(&self) -> u64 {
+        self.committed_before
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ahead_count(&self) -> usize {
+        self.committed_ahead.len()
+    }
+
     /// Signed remaining balance: `budget - committed - sum(reserved)`.
     pub(crate) const fn free(&self) -> i128 {
         self.budget - self.committed - self.reserved_total
@@ -176,6 +186,19 @@ impl Ledger {
             .ok_or(LedgerError::UnknownReservation)?;
         self.reserved_total -= prev;
         Ok(prev)
+    }
+
+    /// Records an accepted frame commit directly without allocating a `BTreeMap`
+    /// reservation entry, preserving [`Self::committed`] and advancing ordered
+    /// commit tracking across mode reconfigurations.
+    pub(crate) fn record_unreserved(&mut self, token: u64, actual: i128) {
+        #[cfg(test)]
+        {
+            self.attempts += 1;
+            self.committed_count += 1;
+        }
+        self.committed += actual;
+        self.mark_committed(token);
     }
 
     /// Replaces the total budget while preserving `committed` and active reservations.

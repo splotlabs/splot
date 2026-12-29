@@ -782,6 +782,7 @@ impl Encoder {
             coder.past = past;
         }
         let mut past = coder.past.clone();
+        let unconstrained = self.rc_request.is_unconstrained_quality();
         let frame_bps = self
             .rc_request
             .goal
@@ -789,21 +790,23 @@ impl Encoder {
             .map(|k| u64::from(k) * 1000);
         for frame in &frames {
             past.plan(&frame.plan);
-            let reserve = frame_bps.map_or(0, |bps| {
-                i128::from(crate::rate_control::allocator::clock_interval(
-                    frame
-                        .plan
-                        .display_index
-                        .saturating_sub(self.seq_display_base),
-                    bps,
-                    self.rc_request.frame_rate,
-                ))
-            });
-            self.ledger
-                .admit(frame.plan.frame_index, reserve, 0, false)
-                .map_err(|_| Error::Unsupported {
-                    what: "duplicate rate-control frame reservation",
-                })?;
+            if !unconstrained {
+                let reserve = frame_bps.map_or(0, |bps| {
+                    i128::from(crate::rate_control::allocator::clock_interval(
+                        frame
+                            .plan
+                            .display_index
+                            .saturating_sub(self.seq_display_base),
+                        bps,
+                        self.rc_request.frame_rate,
+                    ))
+                });
+                self.ledger
+                    .admit(frame.plan.frame_index, reserve, 0, false)
+                    .map_err(|_| Error::Unsupported {
+                        what: "duplicate rate-control frame reservation",
+                    })?;
+            }
         }
         flight.past = Some(past);
         flight.steps.extend(steps);
@@ -947,17 +950,19 @@ impl Encoder {
             };
             #[cfg(test)]
             self.clock.record_retry();
-            self.ledger
-                .attempt(
-                    planned.plan.frame_index,
-                    stats.bits as i128,
-                    false,
-                    false,
-                    0,
-                )
-                .map_err(|_| Error::Unsupported {
-                    what: "inconsistent rate-control retry accounting",
-                })?;
+            if !self.rc_request.is_unconstrained_quality() {
+                self.ledger
+                    .attempt(
+                        planned.plan.frame_index,
+                        stats.bits as i128,
+                        false,
+                        false,
+                        0,
+                    )
+                    .map_err(|_| Error::Unsupported {
+                        what: "inconsistent rate-control retry accounting",
+                    })?;
+            }
             self.trace_frame(&planned.plan, stats, (room, FrameOutcome::Recoded), None);
             self.progress.rewind_frame(self.frames_coded);
             let urgent = planned.plan.refresh_frame_flags != 0;
