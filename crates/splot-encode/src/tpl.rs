@@ -19,10 +19,12 @@
 //! a second importance, in units of quantization noise. With `D = q^2 / 12` the
 //! noise of the frame quantizer and `e` the squared error of a block's
 //! prediction from the source, the block costs `log2((e + D) / D) / 2` bits a
-//! sample. At `lambda = 2 * ln(2) * D` one unit of noise in its reference
-//! therefore costs the block `D / (e + D)` units, and a quarter of that for each
-//! of two references with close costs, which compound prediction averages. A
-//! block's importance is one unit for itself plus what later blocks pass on.
+//! sample. A block's importance `I` is one unit for itself plus what later blocks
+//! pass on, and its own noise is `D / I`. At `lambda = 2 * ln(2) * D` one unit of
+//! noise in its reference therefore costs the block `I * D / (I * e + D)` units: all
+//! of `I` for a copy, and at most `D / e` for a block that codes a change, which
+//! stops the noise. Each of two references with close costs, which compound
+//! prediction averages, takes a quarter of that.
 //! The moves average to zero over the blocks weighted by `e / (e + D)`, the
 //! share of a block's coefficients that the quantizer leaves: a flat block
 //! costs no bits, so its move must not push up the blocks that do.
@@ -567,10 +569,12 @@ fn block_share(intra: u32, best: u32, received: u64) -> u64 {
 }
 
 /// The units that a block predicted at squared `error` pays for one unit of
-/// `noise` in its reference, with its own unit and the `received` ones.
+/// `noise` in its reference, with its own unit and the `received` ones, which it
+/// divides its own noise by: a changed block pays at most `noise / error`.
 fn noise_share(received: u64, noise: u32, error: u32) -> u64 {
-    let noise = u64::from(noise);
-    (ONE + received) * noise / (u64::from(error) + noise).max(1)
+    let units = u128::from(ONE + received);
+    let noise = u128::from(noise) * u128::from(ONE);
+    (units * noise / (units * u128::from(error) + noise).max(1)) as u64
 }
 
 /// The mean squared error, in 1/16, of a residual whose 8x8 Hadamard SATD is
@@ -821,8 +825,18 @@ mod tests {
         assert_eq!(block_share(100, 40, 300), (100 + 300) * 60 / 100);
         assert_eq!(block_share(100, 100, 9), 0);
         assert_eq!(block_share(0, 0, 5), 0);
-        assert_eq!(noise_share(ONE, 100, 300), ONE / 2);
+        let changed = [0, ONE, ONE << 20].map(|received| noise_share(received, 100, 300));
+        assert_eq!(changed, [ONE / 4, ONE * 2 / 7, ONE / 3]);
         assert_eq!(noise_share(ONE, 0, 0), 0);
+        assert_eq!(noise_share(ONE / 2, 1, 1), ONE * 3 / 5);
+        for (noise, error) in [(1, 0), (1, 1), (7, 2), (100, 300), (u32::MAX, u32::MAX)] {
+            let units = (0..64).map(|i| i * ONE / 5);
+            let shares: Vec<_> = units
+                .map(|i| (ONE + i, noise_share(i, noise, error)))
+                .collect();
+            assert!(shares.iter().all(|&(units, share)| share <= units));
+            assert!(shares.is_sorted_by_key(|&(_, share)| share));
+        }
         let mut received = [Received::default(); 4];
         let amount = Received {
             cost: 64,

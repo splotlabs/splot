@@ -80,7 +80,7 @@ pub fn sad_offsets_v4(
     dims: (usize, usize),
     out: &mut [u32],
 ) -> bool {
-    crate::avx512_v4::encode_sad_offsets(v4, src, refs, dims, out)
+    crate::avx512_v4::encode_sad_offsets(v4, src.0, refs.0, (src.1, refs.1), dims, out)
 }
 
 /// Eight- or four-block ZMM `vpsadbw` HME 8x8 x 4-offset SAD (`zmul = 0`, `cols >= 4`).
@@ -487,24 +487,23 @@ fn sad8x8_row_v4_impl(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub(crate) fn sad_offsets_v4_impl(
-    source: (&[u8], usize),
-    reference: (&[u8], usize),
+    src: &[u8],
+    refs: &[u8],
+    strides: (usize, usize),
     dims: (usize, usize),
     out: &mut [u32],
 ) -> bool {
-    if dims == (8, 8) {
-        return sad8x8_row_v4_impl(source, reference, out);
-    }
     match dims {
-        (4, 4) => offsets::<4, 4, 1>(source, reference, out),
-        (4, 8) => offsets::<4, 8, 2>(source, reference, out),
-        (4, 16) => offsets::<4, 16, 4>(source, reference, out),
-        (4, 32) => offsets::<4, 32, 8>(source, reference, out),
-        (8, 4) => offsets::<8, 4, 1>(source, reference, out),
-        (8, 16) => offsets::<8, 16, 4>(source, reference, out),
-        (16, 4) => offsets::<16, 4, 2>(source, reference, out),
-        (16, 8) => offsets::<16, 8, 4>(source, reference, out),
-        (32, 4) => offsets::<32, 4, 4>(source, reference, out),
+        (8, 8) => sad8x8_row_v4_impl((src, strides.0), (refs, strides.1), out),
+        (4, 4) => offsets::<4, 4, 1>(src, refs, strides, out),
+        (4, 8) => offsets::<4, 8, 2>(src, refs, strides, out),
+        (4, 16) => offsets::<4, 16, 4>(src, refs, strides, out),
+        (4, 32) => offsets::<4, 32, 8>(src, refs, strides, out),
+        (8, 4) => offsets::<8, 4, 1>(src, refs, strides, out),
+        (8, 16) => offsets::<8, 16, 4>(src, refs, strides, out),
+        (16, 4) => offsets::<16, 4, 2>(src, refs, strides, out),
+        (16, 8) => offsets::<16, 8, 4>(src, refs, strides, out),
+        (32, 4) => offsets::<32, 4, 4>(src, refs, strides, out),
         _ => false,
     }
 }
@@ -513,8 +512,9 @@ pub(crate) fn sad_offsets_v4_impl(
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn offsets<const W: usize, const H: usize, const G: usize>(
-    (src, ss): (&[u8], usize),
-    (refs, rs): (&[u8], usize),
+    src: &[u8],
+    refs: &[u8],
+    (ss, rs): (usize, usize),
     out: &mut [u32],
 ) -> bool {
     use crate::avx512_v4::{load_u8x16, store_u32x8};
