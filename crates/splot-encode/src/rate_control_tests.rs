@@ -31,6 +31,8 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
         is_screen: false,
         repeated_rows: false,
         group_end: u64::MAX,
+        window_extent: StreamExtent::Unknown,
+        conserved_budget: None,
     }
 }
 
@@ -1527,7 +1529,7 @@ fn capped(crf: u8, max_bitrate_kbps: u32, (buffer_ms, initial_ms): (u32, u32)) -
 /// `kbps` that holds `initial_ms` first: each unit leaves, then one frame
 /// period at 30 fps arrives, up to the buffer size.
 fn underflows(units: &[Vec<u8>], kbps: u64, (buffer_ms, initial_ms): (u64, u64)) -> Vec<usize> {
-    use crate::rate_control::reservoir::clock_total;
+    use crate::rate_control::allocator::clock_total;
     let (size, bps) = (kbps * buffer_ms, kbps * 1000);
     let mut level = kbps * initial_ms;
     let mut late = Vec::new();
@@ -2402,6 +2404,8 @@ fn coding_and_output_clocks_reconcile_to_ivf_payload() {
     assert_eq!(enc.clock.emitted_payload, total_packet_bits);
 }
 
+#[path = "rate_control_allocator_tests.rs"]
+mod allocator_tests;
 #[path = "rate_control_padding_tests.rs"]
 mod padding;
 #[path = "rate_control_reservoir_tests.rs"]
