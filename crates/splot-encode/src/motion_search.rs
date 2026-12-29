@@ -845,35 +845,12 @@ impl MotionSearch {
         }
     }
 
-    /// The signs `(row, col)` from the whole-sample vector `mv` to its cheaper
-    /// vertical and horizontal neighbours.
-    fn cheaper_sides(
-        &self,
-        ref_frame: usize,
-        block: (usize, usize, usize, usize),
-        mv: MotionVector,
-        pred: MotionVector,
-    ) -> (i32, i32) {
-        let matched = self.block_match(ref_frame, 0, block, 1);
-        let [up, down, left, right] = CARDINAL.map(|(dr, dc)| {
-            let mv = MotionVector {
-                row: mv.row + dr * FULL,
-                col: mv.col + dc * FULL,
-            };
-            let at = (mv.col / FULL, mv.row / FULL);
-            let matched = matched.as_ref();
-            let sad = matched.and_then(|matched| by_depth!(matched, matched => matched.sad(at)));
-            sad.map_or(u64::MAX, |sad| u64::from(sad) + self.rate(mv, pred))
-        });
-        let sign = |before, after| if before <= after { -1 } else { 1 };
-        (sign(up, down), sign(left, right))
-    }
-
-    /// Sub-pixel refinement. When `!fast`, full 8-neighbour steps. When `fast`
-    /// at `fast_me` 0 and 1, each step probes one side per axis, and the
-    /// diagonal between them after a gain: the minimum of an axis lies between
-    /// the best vector and its cheaper side, so a move turns that side around.
-    /// Else the cardinal or axis pattern of `fast_me`.
+    /// Sub-pixel refinement: full 8-neighbour steps when `!fast`, or the
+    /// `fast_me` patterns when `fast`. At `fast_me` 0 and 1 the first step probes
+    /// both sides of each axis and the diagonal between the cheaper ones. A
+    /// later step probes one side per axis, and their diagonal after a gain: the
+    /// minimum of an axis lies between the best vector and its cheaper side, so
+    /// a move turns that side around.
     #[inline(never)]
     fn subpel_refine(
         &self,
@@ -909,39 +886,41 @@ impl MotionSearch {
         } else {
             &CARDINAL
         };
-        let mut sides =
-            (fast && self.fast_me <= 1).then(|| self.cheaper_sides(ref_frame, block, mv, pred));
+        let one_side = fast && self.fast_me <= 1;
+        let mut side = (0, 0);
         let mut best = (u64::MAX, mv);
         let decoded = by_depth!(map self.with_decoded(syntax)?, (planes, decoded) => {
             (planes, decoded, planes.padded(ref_frame)?)
         });
         self.subpel_probe(&decoded, (ref_frame, block, filter, mv), pred, &mut best)?;
-        for &step in &steps[..depth] {
+        for (index, &step) in steps[..depth].iter().enumerate() {
             let center = best.1;
-            let mut probe = |&(dr, dc): &(i32, i32)| {
+            let probe = |best: &mut _, (dr, dc): (i32, i32)| {
                 let cand = MotionVector {
                     row: center.row + dr * step,
                     col: center.col + dc * step,
                 };
-                self.subpel_probe(&decoded, (ref_frame, block, filter, cand), pred, &mut best)?;
-                Ok::<_, TileWriterError>(best.1)
+                self.subpel_probe(&decoded, (ref_frame, block, filter, cand), pred, best)
             };
-            let Some((row, col)) = &mut sides else {
-                for offset in offsets {
-                    probe(offset)?;
+            if one_side && index > 0 {
+                probe(&mut best, (side.0, 0))?;
+                probe(&mut best, (0, side.1))?;
+            } else {
+                let mut costs = [u64::MAX; NEIGHBOURS.len()];
+                for (cost, &offset) in costs.iter_mut().zip(offsets) {
+                    *cost = probe(&mut best, offset)?;
                 }
-                continue;
-            };
-            probe(&(*row, 0))?;
-            let mut moved = probe(&(0, *col))?;
-            if moved != center {
-                moved = probe(&(*row, *col))?;
+                let cheaper = |at: usize| if costs[at] <= costs[at + 1] { -1 } else { 1 };
+                side = (cheaper(0), cheaper(2));
             }
-            if moved.row != center.row {
-                *row = -*row;
+            if one_side && (index == 0 || best.1 != center) {
+                probe(&mut best, side)?;
             }
-            if moved.col != center.col {
-                *col = -*col;
+            if best.1.row != center.row {
+                side.0 = -side.0;
+            }
+            if best.1.col != center.col {
+                side.1 = -side.1;
             }
         }
         planes::commit_probe();
@@ -960,7 +939,7 @@ impl MotionSearch {
         ),
         pred: MotionVector,
         best: &mut (u64, MotionVector),
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let (satd, uncached) = if let Some(s) = self.integer_satd(ref_frame, block, cand) {
             (s, false)
         } else {
@@ -973,7 +952,7 @@ impl MotionSearch {
             *best = (cost, cand);
             planes::promote_probe(uncached);
         }
-        Ok(())
+        Ok(cost)
     }
 
     /// Fast motion search for `fast_md >= 2`: integer diamond followed by
