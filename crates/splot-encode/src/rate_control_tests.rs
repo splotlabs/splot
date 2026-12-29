@@ -2483,3 +2483,5 @@ mod padding;
 mod qsearch_tests;
 #[path = "rate_control_reservoir_tests.rs"]
 mod reservoir_tests;
+#[path = "rate_control_tail_tests.rs"]
+mod tail_tests;
