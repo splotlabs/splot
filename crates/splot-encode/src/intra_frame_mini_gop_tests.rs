@@ -318,6 +318,28 @@ fn mini_gops_are_as_long_as_the_prediction_reaches() {
     }
 }
 
+/// The filter of the base frame of each 32-frame mini-GOP reads the two frames after it:
+/// only these frames differ in a still picture.
+#[test]
+fn base_frames_filter_with_the_frames_after_them() {
+    for preset in [6, 8] {
+        let mut config = Config::new(160, 64);
+        config.preset = Preset::new(preset).unwrap();
+        config.rate_control = RateControlMode::ConstantQp { qp: 160 };
+        let make = |config: &Config, index: u32| {
+            let mut planes = pan_frame(config, 0).samples();
+            if matches!(index % 32, 1 | 2) {
+                planes[0].iter_mut().for_each(|sample| *sample += 3);
+            }
+            SourceFrame::new(config, u64::from(index), planes).unwrap()
+        };
+        let stream = tf_stream_of(config, &[], (2, 101), false, &make);
+        assert_eq!(stream.bases[..4], [0, 32, 64, 96], "preset {preset}");
+        let read = [32, 64, 96].map(|base| stream.filtered.contains(&base));
+        assert_eq!(read, [true; 3], "preset {preset}");
+    }
+}
+
 /// AVM decodes [`wave_stream`] to the encoder recon.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
