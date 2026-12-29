@@ -799,7 +799,7 @@ fn slow_rows_decode_to_the_encoder_recon() {
     }
 }
 
-/// For each tool the first seed catches corrupt tile data and the second catches luma drift.
+/// Replaying TCQ levels as plain levels can corrupt the tile or let it decode with the wrong luma.
 #[test]
 fn refined_leaves_keep_tcq_with_screen_tools() {
     let mut config = Config::new(24, 24);
