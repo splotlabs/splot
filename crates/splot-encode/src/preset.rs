@@ -124,10 +124,11 @@ pub struct PresetParams {
     /// `DCT_DCT` costs at most ten levels. `2` for the inter frames of p6 and
     /// for the middle and leaf frames of p4 and p5, `1` at p9 and p10.
     pub tx_type_model_keep: Levels<u8>,
-    /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
+    /// Residual-guided luma transform-type early exit (`0..=3`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
     /// remaining types when its quantized `eob == 0`; `2` also skips when
-    /// `eob <= 1`.
+    /// `eob <= 1`; `3` as `2`, unless the FSC identity costs less. `3` at p8 and
+    /// p9 with screen tools.
     pub tx_eob_skip: u8,
     /// `enable_chroma_dctonly` (§ 5.4.8): every chroma block takes
     /// `DCT_DCT` (§ 5.20.7.29). Off in every row: a restriction removes tools.

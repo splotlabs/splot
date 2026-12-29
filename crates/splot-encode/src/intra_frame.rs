@@ -1668,12 +1668,23 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             ) {
                 #[cfg(test)]
                 tx_choice::record_eob_skip();
-                self.scalar = scalar;
-                if plan.scalar_types {
-                    return self.code_type(syntax, &dct_tx);
+                let identity = TransformBlock {
+                    tx_type: TxType::Idtx,
+                    ..*tx
+                };
+                if plan.eob_skip < 3
+                    || !plan.offered.contains(&TxType::Idtx)
+                    || !syntax.uses_fsc(&identity)
+                {
+                    self.scalar = scalar;
+                    if plan.scalar_types {
+                        return self.code_type(syntax, &dct_tx);
+                    }
+                    self.fast_zero_cache.set_last_eob(dct_eob);
+                    return Ok(decision);
                 }
-                self.fast_zero_cache.set_last_eob(dct_eob);
-                return Ok(decision);
+                plan.offered = &[TxType::DctDct, TxType::Idtx];
+                plan.keep = plan.offered.len();
             }
             dct_cached = Some((decision, dct_eob, self.coded));
         }
@@ -1781,11 +1792,11 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             let ranked = self.model_ranking(syntax, tx, plan.offered)?;
             let rank = ranked
                 .iter()
-                .position(|&(_, index)| tx_types[index] == decision.tx_type);
+                .position(|&(_, index)| plan.offered[index] == decision.tx_type);
             let best_of = |top: usize| {
                 exact
                     .iter()
-                    .filter(|(t, _)| ranked[..top].iter().any(|&(_, i)| tx_types[i] == *t))
+                    .filter(|(t, _)| ranked[..top].iter().any(|&(_, i)| plan.offered[i] == *t))
                     .map(|&(_, cost)| cost)
                     .min()
             };

@@ -143,9 +143,9 @@ impl LumaTypePlan<'_> {
 }
 
 /// Whether a `DCT_DCT` decision with quantized `eob` triggers early exit at
-/// `level`: `0` never, `1` when `eob == 0`, `2` when `eob <= 1`.
+/// `level`: `0` never, `1` when `eob == 0`, from `2` when `eob <= 1`.
 pub(crate) const fn tx_eob_skip_accepts(level: u8, eob: usize) -> bool {
-    eob < level as usize
+    eob < if level > 2 { 2 } else { level as usize }
 }
 
 /// The transform type and the secondary transform of a luma block.
@@ -625,6 +625,8 @@ mod tests {
         assert!(tx_eob_skip_accepts(2, 0));
         assert!(tx_eob_skip_accepts(2, 1));
         assert!(!tx_eob_skip_accepts(2, 2));
+        assert!(tx_eob_skip_accepts(3, 1));
+        assert!(!tx_eob_skip_accepts(3, 2));
 
         let (mut params, context) = (PRESETS[6], PresetContext::default());
         let offered = [TxType::AdstAdst, TxType::DctDct, TxType::FlipadstDct];
