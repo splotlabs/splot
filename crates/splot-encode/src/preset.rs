@@ -596,14 +596,14 @@ pub struct PresetParams {
     /// Luma Wiener-NS bank fits per frame, each on the units the previous fit
     /// took; `0` searches PC-Wiener alone.
     pub wiener_ns: u8,
-    /// Luma loop-restoration unit sizes the Wiener-NS search tries,
-    /// `1..=4`: the superblock size, then each larger size of § 5.18.7.11 up
-    /// to 512 whose units do not cross a tile edge; the lowest RD cost wins.
+    /// Luma loop-restoration unit sizes the Wiener-NS search prices for its
+    /// filters, `1..=4`: the superblock size, then each larger size of
+    /// § 5.18.7.11 up to 512 whose units do not cross a tile edge.
     pub lr_unit_sizes: u8,
-    /// Chroma loop-restoration unit sizes the Wiener-NS chroma search tries,
-    /// `1..=4`: the size derived from the luma units, then each larger size
-    /// of § 5.18.7.11 up to 512 at chroma scale whose units do not cross a
-    /// tile edge; the lowest RD cost wins.
+    /// Chroma loop-restoration unit sizes the Wiener-NS chroma search prices
+    /// for its filters, `1..=4`: the superblock size at chroma scale, then each
+    /// larger size of § 5.18.7.11 up to 512 at that scale whose units do not
+    /// cross a tile edge.
     pub lr_chroma_unit_sizes: u8,
     /// The most CDEF strength sets a frame codes, `0..=8`; 0 disables CDEF.
     pub cdef_strengths: u8,
@@ -964,6 +964,17 @@ impl PresetParams {
             intrabc: false,
             ..*self
         })
+    }
+
+    /// Whether some inter frame tries a compound pair that takes one reference
+    /// twice: the full decision and the refinement of all leaves do, the
+    /// shortlist only with [`Self::same_ref_modes`].
+    pub(crate) fn searches_same_ref_pairs(&self) -> bool {
+        self.same_ref_modes
+            || PresetContext::ALL.iter().any(|&at| {
+                at.frame != FrameKind::Key
+                    && (self.fast_md.at(at) == 0 || self.leaf_refine.at(at) == LeafRefine::All)
+            })
     }
 }
 

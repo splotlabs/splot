@@ -82,6 +82,21 @@ input_sha256 = "{hashlib.sha256(self.data).hexdigest()}"
 """)
         vectors.check("ewouth-av2", self.root, None, fetch=[self.sample.name])
 
+    def test_ctc_clips_come_from_their_folder(self):
+        manifest = self.root / "tests/conformance/aom-ctc.toml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(f"""schema_version = 1
+source = "http://127.0.0.1:{self.port}/test_set"
+[[stream]]
+path = "{self.sample.name}"
+folder = "a3_720p"
+input_sha256 = "{hashlib.sha256(self.data).hexdigest()}"
+""")
+        self.body, self.stalls = self.data, 0
+        vectors.check("aom-ctc", self.root, None)
+        self.assertEqual(self.sample.read_bytes(), self.data)
+        self.assertEqual(self.requests, ["/test_set/a3_720p/sample.ivf"])
+
     def test_tls_handshake_timeout_retries(self):
         self.stall_tls = True
         with self.assertRaisesRegex(SystemExit, r"sample\.ivf.*download timed out"):
