@@ -47,6 +47,17 @@ impl<T: CodecSample> TileSamples<T> {
         T::reconstruct_intra_block(plan, step, block_decoded, block, palette_map)
     }
 
+    /// Adds the residual of `blocks` to samples that hold the prediction: the
+    /// one block of `plan`, or its U and V blocks with a CCTX.
+    pub(in crate::encoder_syntax) fn add_residual(
+        &mut self,
+        plan: &ResidualPlanePlan,
+        context: (FrameTileCtx, LeafContext),
+        blocks: &[CoeffBlock<'_>],
+    ) -> Result<()> {
+        T::add_intra_residual(plan, &mut self.step(context), blocks)
+    }
+
     /// Predicts both chroma transform units of `plan` and adds the residual
     /// of `pair`, whose U block names the CCTX rotation.
     pub(in crate::encoder_syntax) fn reconstruct_chroma_pair(
