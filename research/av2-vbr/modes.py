@@ -86,7 +86,13 @@ def audit(arm, root, inspector, sha):
     setting = meta["experiment"].get("SPLOT_RND_BOUND")
     depth = meta["depth"]
     if setting:
-        expected = {"best": 1, "worst": 255 + 24 * (depth - 8)}[setting]
+        if setting == "probe":
+            qs = {r["q"] for r in first if r["kind"] != "Display"}
+            if len(qs) != 1:
+                raise ValueError("the probe did not hold one step")
+            expected = qs.pop()
+        else:
+            expected = {"best": 1, "worst": 255 + 24 * (depth - 8)}[setting]
         if any(r["q"] != expected for r in last if r["kind"] != "Display"):
             raise ValueError("endpoint was not fixed")
     return dict(arm=arm, id=root.name, ivf_sha256=meta["ivf_sha256"], fixed=setting, **data)

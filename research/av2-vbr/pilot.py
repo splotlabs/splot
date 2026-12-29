@@ -22,6 +22,11 @@ CAMERA = {
 HOLD = "1e0fb93e4d9cc4635e01a326a1385ff93db7c8d6375f2eccef23816ec8f7ad88"
 TOOLS = {"splot": "splot-stock", "avmdec": "avmdec", "frame_score": "frame-score"}
 RAW = {
+    "Minecraft": (
+        "MINECRAFT_1080p_60_8bit.y4m",
+        "0e559cd17d641e9e43b547ad61e7f7176412ddc9a9db9de9ac2cd5fce5edb2b5",
+        "dev",
+    ),
     "ParkJoy": (
         "ParkJoy_480x270_50.y4m",
         "61bcf5d853f548bfdf75e5925582b9ef95ad1e60e9792bf4e0bb275c024d3826",
@@ -82,9 +87,10 @@ def matrix(args):
             "screen",
         ):
             raise ValueError("invalid pilot")
-        for rate in args.rates or (
-            [250, 500, 1000, 2000] if title in CAMERA or title in RAW else [48, 96, 192, 384]
-        ):
+        levels = [250, 500, 1000, 2000] if title in CAMERA or title in RAW else [48, 96, 192, 384]
+        if title == "Minecraft":
+            levels = [801, 2868, 11175, 35966]
+        for rate in args.rates or levels:
             ident = f"{title}-{content}-p{preset}-r{rate}-{passes}p-k{k}-t{n}"
             params = {
                 "id": ident,
