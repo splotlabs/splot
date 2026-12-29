@@ -102,6 +102,12 @@ pub trait RateController {
     fn window_base_qindex(&self) -> Option<u16> {
         None
     }
+    /// Whether a decoder buffer holds the planned frames above the qindex that they
+    /// would have without it. The encoder then plans mini-GOPs that the buffer can
+    /// hold. The default has no buffer.
+    fn is_buffer_limited(&self) -> bool {
+        false
+    }
     /// Records the statistics of the frame just coded.
     fn update(&mut self, stats: &FrameStats);
     /// Records the size in bits of a show-existing temporal unit, which codes
@@ -980,6 +986,10 @@ impl RateController for Vbr {
 pub struct Cbr {
     vbr: Vbr,
     buffer_bits: u64,
+    /// The lowest base qindex: 1, or that of the rate factor in capped CRF.
+    floor: u16,
+    /// See [`RateController::is_buffer_limited`].
+    is_limited: bool,
     /// The predicted drift of the frames of this wave that have a qindex.
     pending: i64,
     key_reserve: u64,
@@ -1019,6 +1029,8 @@ impl Cbr {
         Ok(Self {
             vbr,
             buffer_bits,
+            floor: 1,
+            is_limited: false,
             pending: 0,
             key_reserve: 0,
             buffer_range: (1, u16::MAX),
@@ -1026,6 +1038,51 @@ impl Cbr {
             coded: Vec::new(),
             tail: Vec::new(),
         })
+    }
+
+    /// Capped CRF: the bitrate is a maximum, and frames get the base qindex `floor`
+    /// while it pays for them.
+    pub(crate) fn capped(mut self, floor: u16) -> Self {
+        self.floor = floor;
+        self.buffer_range.0 = floor;
+        self
+    }
+
+    /// Whether the maximum bitrate and what more than half of the buffer holds pay for
+    /// the window at the floor of capped CRF. A key costs the window's share of its whole
+    /// group, unlike in [`Vbr::charge`]: the buffer limits it on its own.
+    fn affords_floor(&self, window: &[FramePlanInfo]) -> bool {
+        if self.floor == 1 {
+            return false;
+        }
+        let share = |info: &FramePlanInfo| {
+            let group = info.display_index..info.group_end;
+            let seen = window.iter().filter(|f| group.contains(&f.display_index));
+            let seen = seen.count().max(1) as u64;
+            let frames = info.group_end.saturating_sub(info.display_index);
+            (seen, frames.max(seen))
+        };
+        let sizes = self.vbr.plan_sizes(self.floor, window);
+        let costs = window.iter().zip(sizes).map(|(info, bits)| {
+            let is_key = info.frame_type == FrameType::Key;
+            let (seen, frames) = if is_key { share(info) } else { (1, 1) };
+            u128::from(bits) * u128::from(seen) / u128::from(frames)
+        });
+        let arrives = u128::from(self.vbr.frame_bits) * window.len() as u128;
+        let saved = self.vbr.drift.min(0).unsigned_abs();
+        costs.sum::<u128>() <= arrives + u128::from(saved)
+    }
+
+    /// Whether the plan needs a base above the floor. A limited one stays so until the
+    /// buffer has room for all its frames at the floor: only then does a longer mini-GOP
+    /// fit too, as most of its bits are in the first unit.
+    fn is_limited_by(&self, window: &[FramePlanInfo]) -> bool {
+        if self.vbr.base.max(self.buffer_range.0) > self.floor {
+            return true;
+        }
+        let sizes = self.vbr.plan_sizes(self.floor, window);
+        let room = self.vbr.drift_limits.1.saturating_sub(self.vbr.drift);
+        self.is_limited && sizes.fold(0, u64::saturating_add) > room.max(0) as u64
     }
 
     fn base(&self) -> u16 {
@@ -1056,7 +1113,7 @@ impl Cbr {
         let base = inter.clone().find(|f| f.layer == 0);
         let anchor = base.or_else(|| inter.next_back());
         let Some(anchor) = anchor.filter(|info| !info.is_screen) else {
-            return (1, u16::MAX);
+            return (self.floor, u16::MAX);
         };
         let end = at + rest.partition_point(|f| f.display_index <= anchor.display_index);
         let mut shown: Vec<u64> = frames[..end].iter().map(|f| f.display_index).collect();
@@ -1085,7 +1142,7 @@ impl Cbr {
             }
             Ordering::Equal
         };
-        let finest = first_fitting_qindex(1, max, |base| first_limit(base).is_le());
+        let finest = first_fitting_qindex(self.floor, max, |base| first_limit(base).is_le());
         let coarsest = first_fitting_qindex(finest, max, |base| first_limit(base + 1).is_lt());
         (finest, coarsest)
     }
@@ -1144,15 +1201,22 @@ impl RateController for Cbr {
             }
         }
         self.vbr.plan_window(window);
+        let is_affordable = self.affords_floor(window);
+        if is_affordable {
+            self.vbr.base = self.floor;
+            self.key_reserve = 0;
+        }
         self.plan_drift = self.vbr.drift;
         self.coded.clear();
         self.buffer_range = self.fit_buffer(window);
+        self.is_limited = self.is_limited_by(window);
         self.tail.clear();
         let Some(first) = window.first() else {
             return;
         };
         let group = || window.iter().filter(|f| f.display_index < first.group_end);
-        if !first.is_screen
+        if !is_affordable
+            && !first.is_screen
             && first.frame_index > 1
             && group().any(|f| f.display_index.saturating_add(1) >= first.group_end)
             && group().all(|f| f.frame_type == FrameType::Inter)
@@ -1180,7 +1244,7 @@ impl RateController for Cbr {
         {
             qindex = qindex
                 .saturating_add_signed(self.tail_adjustment())
-                .clamp(1, max_qindex(info.bit_depth));
+                .clamp(limit(self.floor), max_qindex(info.bit_depth));
             self.tail.pop();
         }
         let level = (self.buffer_bits as i64 / 2)
@@ -1218,6 +1282,10 @@ impl RateController for Cbr {
 
     fn window_base_qindex(&self) -> Option<u16> {
         (self.vbr.planned_end > 0).then(|| self.base())
+    }
+
+    fn is_buffer_limited(&self) -> bool {
+        self.is_limited
     }
 
     fn update(&mut self, stats: &FrameStats) {
