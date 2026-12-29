@@ -402,6 +402,10 @@ fn least_budget(target: u64, is_last: bool) -> u64 {
     if is_last { 0 } else { target / 4 }
 }
 
+fn reserve_key_limit(group_budget: u64, non_flat_inters: u64) -> u64 {
+    ((u128::from(group_budget) * 24 / u128::from(24 + non_flat_inters)) as u64).max(1)
+}
+
 /// Variable bitrate: the average bitrate meets the target over a few
 /// windows. [`Cbr`] uses the same model.
 #[derive(Debug, Clone)]
@@ -418,6 +422,8 @@ pub struct Vbr {
     is_screen: bool,
     /// Detailed inter residuals in all planned frames of the screen key's group.
     screen_motion: bool,
+    /// Latched at the opening of a screen key's scene; true when rows repeat across frames.
+    screen_repeated_rows: bool,
     /// Cost of the first natural key, for the first inter projection.
     opening_complexity: u64,
     /// Until this display index, spread screen debt over more frames.
@@ -443,6 +449,8 @@ pub struct Vbr {
     screen_inter_count: u64,
     /// The most bits that the last plan of a screen window allows a key frame.
     screen_key_limit: u64,
+    /// Remaining conserved-budget ceiling for screen frames in the current window.
+    screen_inter_cap: u64,
 }
 
 impl Vbr {
@@ -499,6 +507,8 @@ impl Vbr {
             screen_key_limit: 0,
             screen_inter_weight: 0,
             screen_inter_count: 0,
+            screen_inter_cap: u64::MAX,
+            screen_repeated_rows: false,
         }
     }
 
@@ -690,6 +700,7 @@ impl Vbr {
         };
         self.spend(stats.bits, budget);
         self.open.budget = self.open.budget.saturating_sub(stats.bits);
+        self.screen_inter_cap = self.screen_inter_cap.saturating_sub(stats.bits);
         if frame.frame_index == 0 && frame.frame_type == FrameType::Key && !frame.is_screen {
             self.opening_complexity = frame.complexity;
         }
@@ -846,9 +857,8 @@ impl Vbr {
         window: &[FramePlanInfo],
         first: &FramePlanInfo,
         (is_first, ending): (bool, bool),
-        frames: i64,
-        target: i64,
-        conserved_excess: Option<i128>,
+        (end, frames, target): (u64, i64, i64),
+        conserved: Option<(u64, i128)>,
     ) {
         let max = highest_base(window, first.bit_depth);
         let is_cbr = self.horizon == 1;
@@ -857,21 +867,69 @@ impl Vbr {
         let single_pass = self.single_pass_vbr();
         let key_h = SCREEN_KEY_HORIZON_FRAMES;
         let short_h = (OPENING_FRAMES.max(frames) as u64).min(key_h);
+        let non_flat_inters = window
+            .iter()
+            .filter(|f| f.frame_type == FrameType::Inter && !is_flat(f))
+            .count() as u64;
+        let near_changing = !is_cbr
+            && !self.screen_repeated_rows
+            && !first.repeated_rows
+            && window
+                .iter()
+                .skip(1)
+                .take(16)
+                .any(|f| f.frame_type == FrameType::Inter && !is_flat(f));
+        let wave_changing = !is_cbr
+            && !self.screen_repeated_rows
+            && !first.repeated_rows
+            && window
+                .iter()
+                .take(16)
+                .any(|f| f.frame_type == FrameType::Inter && !is_flat(f));
+        let (conserved_excess, conserved_cap) = if let Some((total_frames, free_bits)) = conserved {
+            let future_target = self.target_range(end, total_frames);
+            let remaining_target = (target as u128).saturating_add(future_target);
+            let excess = i128::try_from(remaining_target).unwrap_or(i128::MAX) - free_bits;
+            let future_floor = future_target / 2;
+            let cap = (free_bits - i128::try_from(future_floor).unwrap_or(i128::MAX)).max(0) as u64;
+            (Some(excess), cap)
+        } else {
+            (None, u64::MAX)
+        };
+        self.screen_inter_cap = conserved.map_or(u64::MAX, |(_, free_bits)| {
+            u64::try_from(free_bits.max(0)).unwrap_or(u64::MAX)
+        });
         let win_bits = |base: u16| -> Option<u64> {
             window.iter().try_fold(0u64, |sum, info| {
                 let q = with_offset(base, info.qindex_offset, info.bit_depth);
                 let bits = self.predict(info, q);
                 let charge = if info.frame_type == FrameType::Key {
-                    let span = if ending {
-                        info.group_end.saturating_sub(info.display_index).max(1)
-                    } else if single_pass {
-                        info.group_end
-                            .saturating_sub(info.display_index)
-                            .clamp(short_h, key_h)
-                    } else {
-                        key_h
+                    let group_len = info.group_end.saturating_sub(info.display_index).max(1);
+                    let in_group = || {
+                        window
+                            .iter()
+                            .filter(|f| {
+                                (info.display_index..info.group_end).contains(&f.display_index)
+                            })
+                            .count()
+                            .max(1) as u64
                     };
-                    (u128::from(bits) * frames as u128 / u128::from(span)) as u64
+                    let (numerator, span) = if ending {
+                        (in_group(), group_len)
+                    } else if near_changing && info.frame_index == first.frame_index {
+                        let count = in_group();
+                        (count, group_len.min(count).max(1))
+                    } else if near_changing {
+                        (
+                            frames as u64,
+                            group_len.clamp((frames as u64).min(key_h), key_h),
+                        )
+                    } else if single_pass {
+                        (frames as u64, group_len.clamp(short_h, key_h))
+                    } else {
+                        (frames as u64, key_h)
+                    };
+                    (u128::from(bits) * u128::from(numerator) / u128::from(span)) as u64
                 } else {
                     bits
                 };
@@ -879,12 +937,17 @@ impl Vbr {
             })
         };
         let key_limit = |budget: u64| {
-            let bits = u128::from(budget) * u128::from(key_h) / frames as u128;
-            u64::try_from(bits).unwrap_or(u64::MAX)
+            if near_changing && non_flat_inters > 0 {
+                reserve_key_limit(budget.min(conserved_cap), non_flat_inters)
+            } else {
+                let bits = u128::from(budget) * u128::from(key_h) / frames as u128;
+                u64::try_from(bits).unwrap_or(u64::MAX).min(conserved_cap)
+            }
         };
         if is_first {
+            let first_budget = (target as u64).min(conserved_cap);
             self.base = first_fitting_qindex(1, max, |b| {
-                win_bits(b).is_some_and(|bits| bits <= target as u64)
+                win_bits(b).is_some_and(|bits| bits <= first_budget)
             });
             self.ending_limit = self.base;
             self.screen_key_limit = key_limit(target as u64);
@@ -950,7 +1013,9 @@ impl Vbr {
         if all_flat {
             fall = 24;
             rise = 0;
-        } else if first.frame_type == FrameType::Key {
+        } else if first.frame_type == FrameType::Key
+            || (wave_changing && eff_excess > 0 && self.screen_inter_count <= 8)
+        {
             rise = max;
         } else if self.base < 64 {
             rise = 64;
@@ -989,13 +1054,15 @@ impl RateController for Vbr {
         if self.is_screen != first.is_screen {
             self.is_screen = first.is_screen;
             self.planned_end = 0;
+            self.screen_repeated_rows = false;
         }
         if first.frame_type == FrameType::Key {
+            self.screen_repeated_rows = first.is_screen && first.repeated_rows;
             let in_group = |f: &&FramePlanInfo| f.display_index < first.group_end;
             let mut group = rest.iter().filter(in_group).peekable();
             self.screen_motion = first.is_screen
                 && !first.repeated_rows
-                && self.single_pass_vbr()
+                && self.horizon != 1
                 && group.peek().is_some()
                 && group.all(detailed_inter);
             if self.screen_motion {
@@ -1027,21 +1094,29 @@ impl RateController for Vbr {
         if is_page {
             self.debt_end = start.saturating_add(VBR_DEBT_FRAMES as u64);
             self.open.frames.clear();
-            let conserved_excess = conserved.map(|(total_frames, free_bits)| {
-                let remaining_target =
-                    (target as u128).saturating_add(self.target_range(end, total_frames));
-                i128::try_from(remaining_target).unwrap_or(i128::MAX) - free_bits
-            });
             self.plan_screen_window(
                 window,
                 first,
                 (is_first, ending),
-                frames,
-                target,
-                conserved_excess,
+                (end, frames, target),
+                conserved,
             );
             return;
         }
+        if self.screen_motion && first.frame_type == FrameType::Key {
+            let conserved_cap = conserved.map_or(u64::MAX, |(total_frames, free_bits)| {
+                let future_floor = self.target_range(end, total_frames) / 2;
+                (free_bits - i128::try_from(future_floor).unwrap_or(i128::MAX)).max(0) as u64
+            });
+            let non_flat = rest
+                .iter()
+                .filter(|f| f.frame_type == FrameType::Inter && !is_flat(f))
+                .count() as u64;
+            self.screen_key_limit = reserve_key_limit((target as u64).min(conserved_cap), non_flat);
+        }
+        self.screen_inter_cap = conserved.map_or(u64::MAX, |(_, free_bits)| {
+            u64::try_from(free_bits.max(0)).unwrap_or(u64::MAX)
+        });
         if self.horizon != 1 {
             let planned = frames.saturating_mul(self.frame_bits as i64);
             self.drift_limits.1 = self.drift_limits.1.max(planned);
@@ -1068,7 +1143,8 @@ impl RateController for Vbr {
         let inter = first.frame_type == FrameType::Inter;
         let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
         let is_last_frame = ending && frames == 1;
-        if inter && !is_first && !buffer_high && !is_last_frame {
+        let unlearned_screen_inter = self.screen_motion && self.model_q8[0][1] == [None; 2];
+        if inter && !is_first && !buffer_high && !is_last_frame && !unlearned_screen_inter {
             let credit = -self.drift.min(0);
             let base_only = self.horizon == 1
                 && frames > 1
@@ -1105,7 +1181,11 @@ impl RateController for Vbr {
             let least = least_budget(target, self.open.is_last);
             let budget = self.open.budget.max(least);
             let desired = self.fit_window(window, budget, highest_base(window, info.bit_depth));
-            self.base = desired.max(self.open.base);
+            self.base = if self.screen_motion && self.open.is_last {
+                desired
+            } else {
+                desired.max(self.open.base)
+            };
         }
         self.planned_qp(info)
     }
@@ -1115,7 +1195,33 @@ impl RateController for Vbr {
     /// more than predicted below the step that removes the noise.
     fn frame_limit(&self, info: &FramePlanInfo) -> Option<u64> {
         if info.is_screen {
-            return (info.frame_type == FrameType::Key).then_some(self.screen_key_limit);
+            if info.frame_type == FrameType::Key {
+                return Some(self.screen_key_limit);
+            }
+            if self.horizon == 1 || info.repeated_rows || self.screen_repeated_rows {
+                return None;
+            }
+            if self.screen_motion {
+                let overspend = self.drift_limits.1 as u64;
+                return Some(
+                    overspend
+                        .saturating_add(self.budget(info.display_index))
+                        .min(self.screen_inter_cap),
+                );
+            }
+            let credit_bank = (-self.excess)
+                .clamp(0, (SCREEN_HORIZON_FRAMES / 2) * self.frame_bits as i64)
+                as u64;
+            let mult = if self.screen_inter_count < 8 {
+                if info.layer == 0 { 4 } else { 2 }
+            } else if info.layer == 0 {
+                16
+            } else {
+                8
+            };
+            let unit = self.budget(info.display_index).max(self.frame_bits);
+            let cap = unit.saturating_mul(mult).saturating_add(credit_bank);
+            return Some(cap.min(self.screen_inter_cap.max(unit)));
         }
         let overspend = self.drift_limits.1 as u64;
         Some(overspend.saturating_add(self.budget(info.display_index)))
@@ -1137,12 +1243,14 @@ impl RateController for Vbr {
 
     fn update_show_existing(&mut self, bits: u64) {
         self.spend(bits, 0);
+        self.screen_inter_cap = self.screen_inter_cap.saturating_sub(bits);
     }
 
     /// The repeat's own budget is credited, so later windows get the bits
     /// it saves.
     fn update_repeat(&mut self, bits: u64, display_index: u64) {
         self.spend(bits, self.budget(display_index));
+        self.screen_inter_cap = self.screen_inter_cap.saturating_sub(bits);
     }
 }
 
