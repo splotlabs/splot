@@ -860,7 +860,7 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 /// The FNV-1a hash of the 8-bit `dip` stream of one trial, recorded with the
 /// quadrants that both binary partition paths share and again for the TCQ
 /// multiplier and for `explicit_ref_frame_map`.
-const DIP_ONE_TRIAL_GOLDEN: u64 = 2_080_826_085_077_704_233;
+const DIP_ONE_TRIAL_GOLDEN: u64 = 12_495_291_130_525_317_373;
 
 /// TCQ off codes no TCQ syntax. Each preset turns TCQ on in key and base frames
 /// only. The three fastest screen rows never use it.
@@ -2136,6 +2136,23 @@ static QUARTER_PEL: std::sync::LazyLock<PresetParams> = std::sync::LazyLock::new
     ..*EIGHTH_PEL
 });
 
+/// Equal quantizer steps relative to the sample range give equal preset
+/// contexts: 10 bits reach a step at a qindex 48 higher.
+#[test]
+fn preset_context_does_not_depend_on_the_bit_depth() {
+    let [eight, ten] = [BitDepth::Eight, BitDepth::Ten]
+        .map(|depth| IntraFrameCoder::new(&config(72, 8, depth, 6, 90)).unwrap());
+    for plan in [0, 1].map(|index| crate::gop::plan(index, Config::new(72, 8).keyint)) {
+        for qindex in [56, 104, 105, 192, 193] {
+            assert_eq!(
+                eight.preset_context(&plan, qindex),
+                ten.preset_context(&plan, qindex + 48),
+                "{qindex}"
+            );
+        }
+    }
+}
+
 /// Eighth-pel refinement up to the preset's quantizer threshold: the search
 /// picks odd vector components, the stream decodes to the encoder recon, and
 /// 1, 2 and 8 threads write the same bytes. Above the threshold the frames
@@ -2154,6 +2171,24 @@ fn eighth_pel_vectors_decode_to_the_encoder_recon_on_any_thread_count() {
     assert_eq!(
         tiled_stream(above, 1, Some(&*EIGHTH_PEL)).0,
         tiled_stream(above, 1, Some(&*QUARTER_PEL)).0
+    );
+    for (qp, is_quarter) in [(148, false), (149, true)] {
+        let ten = (72, 8, BitDepth::Ten, 9, qp, (1, 0));
+        assert_eq!(
+            tiled_stream(ten, 1, Some(&*EIGHTH_PEL)).0
+                == tiled_stream(ten, 1, Some(&*QUARTER_PEL)).0,
+            is_quarter,
+            "10 bits at {qp}"
+        );
+    }
+    let never: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        eighth_pel_max_qindex: 0,
+        ..*EIGHTH_PEL
+    }));
+    let fine = (72, 8, BitDepth::Ten, 9, 40, (1, 0));
+    assert!(
+        tiled_stream(fine, 1, Some(never)).0 == tiled_stream(fine, 1, Some(&*QUARTER_PEL)).0,
+        "a limit of zero never codes eighth-pel vectors"
     );
     let config = config(72, 8, BitDepth::Eight, 9, 90);
     let mut coder = IntraFrameCoder::new(&config).unwrap();

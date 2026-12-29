@@ -13,7 +13,7 @@
 6. Encoder differential testing: CI decodes encoder streams with a pinned
    `avmdec`. The `avm_*` tests of `splot-encode` cover each coding tool.
    `scripts/check-encoder-avm.py` encodes natural and screen clips with the CLI.
-7. External streams: CI fetches upstream dav2d test data (HEAD) and pinned EwoutH/AV2 samples.
+7. External streams: CI fetches upstream dav2d test data (HEAD), pinned EwoutH/AV2 samples and AOM CTC clips.
    `scripts/check-external-vectors.py` checks complete decoded output against
    recorded hashes. `tests/conformance/ewouth-av2.toml` records AVM SHA-256
    hashes and output sizes for all 88 samples at 1 and 7 threads.

@@ -75,6 +75,7 @@ fn plan(display: u64, frame_type: FrameType) -> GopFrame {
         tlayer: splot_core::types::TemporalLayerId::BASE,
         mlayer: splot_core::types::EmbeddedLayerId::BASE,
         scene: (0..u64::MAX).into(),
+        hint_slots: 0,
     }
 }
 

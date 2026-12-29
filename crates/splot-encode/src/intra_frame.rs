@@ -236,6 +236,7 @@ impl IntraFrameCoder {
                 mv_traj: preset.mv_prediction && preset.mv_traj,
                 max_drl_bits_minus_1: u32::from(preset.drl_bits.saturating_sub(1)),
                 max_bvp_drl_bits_minus_1: u32::from(preset.intrabc_drl),
+                same_ref_compound: preset.searches_same_ref_pairs(),
                 mvd_tools: preset.mvd_tools,
                 warp: preset.warp > 0,
                 global_motion: preset.global_motion > 0,
@@ -776,7 +777,7 @@ impl IntraFrameCoder {
         PresetContext {
             resolution: ResolutionClass::of(self.params.width, self.params.height),
             frame,
-            coeff: CoeffLevel::of(qindex),
+            coeff: CoeffLevel::of(crate::rd::qindex_8bit(qindex, self.bit_depth)),
         }
     }
 
@@ -795,7 +796,8 @@ impl IntraFrameCoder {
         };
         let qindex = u32::from(qp);
         let context = self.preset_context(plan, qindex);
-        let mut tools = gop::frame_tools((&self.preset, context), &self.tiles, qindex);
+        let qindex_8bit = crate::rd::qindex_8bit(qindex, self.bit_depth);
+        let mut tools = gop::frame_tools((&self.preset, context), &self.tiles, qindex_8bit);
         if plan.switch.is_some() {
             (tools.2.1, tools.2.3, tools.2.9) = (false, None, None);
         }
@@ -1043,7 +1045,7 @@ impl IntraFrameCoder {
             .is_some_and(|i| i.allow_intrabc == Some(true));
         let want_bv = core.allow_intrabc == Some(true)
             || (inter_ibc
-                && (fast_md_level < 2 || (context.frame != FrameKind::Leaf && qindex < 160)));
+                && (fast_md_level < 2 || (context.frame != FrameKind::Leaf && qindex_8bit < 160)));
         let bv_search =
             want_bv.then(|| BvSearch::with_backend(state.references.backend, &padded, sb));
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
@@ -1667,12 +1669,23 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             ) {
                 #[cfg(test)]
                 tx_choice::record_eob_skip();
-                self.scalar = scalar;
-                if plan.scalar_types {
-                    return self.code_type(syntax, &dct_tx);
+                let identity = TransformBlock {
+                    tx_type: TxType::Idtx,
+                    ..*tx
+                };
+                if plan.eob_skip < 3
+                    || !plan.offered.contains(&TxType::Idtx)
+                    || !syntax.uses_fsc(&identity)
+                {
+                    self.scalar = scalar;
+                    if plan.scalar_types {
+                        return self.code_type(syntax, &dct_tx);
+                    }
+                    self.fast_zero_cache.set_last_eob(dct_eob);
+                    return Ok(decision);
                 }
-                self.fast_zero_cache.set_last_eob(dct_eob);
-                return Ok(decision);
+                plan.offered = &[TxType::DctDct, TxType::Idtx];
+                plan.keep = plan.offered.len();
             }
             dct_cached = Some((decision, dct_eob, self.coded));
         }
@@ -1780,11 +1793,11 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             let ranked = self.model_ranking(syntax, tx, plan.offered)?;
             let rank = ranked
                 .iter()
-                .position(|&(_, index)| tx_types[index] == decision.tx_type);
+                .position(|&(_, index)| plan.offered[index] == decision.tx_type);
             let best_of = |top: usize| {
                 exact
                     .iter()
-                    .filter(|(t, _)| ranked[..top].iter().any(|&(_, i)| tx_types[i] == *t))
+                    .filter(|(t, _)| ranked[..top].iter().any(|&(_, i)| plan.offered[i] == *t))
                     .map(|&(_, cost)| cost)
                     .min()
             };
@@ -2184,9 +2197,10 @@ impl SourceResidualCoder<'_> {
             && !fsc
             && (!self.fast_zero_cache.is_enabled()
                 || (!self.trial && !syntax.leaf_is_inter() && self.fast_zero_cache.is_screen()));
-        let rounding_q8 = self
-            .fast_zero_cache
-            .rounding_q8(syntax.leaf_is_inter(), self.qindex);
+        let rounding_q8 = self.fast_zero_cache.rounding_q8(
+            syntax.leaf_is_inter(),
+            crate::rd::qindex_8bit(self.qindex, self.bit_depth),
+        );
         let lambda_q8 = if use_rdoq || parity.is_some() {
             self.coeff_lambda_q8(tx)?
         } else {

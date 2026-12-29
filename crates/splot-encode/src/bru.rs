@@ -172,15 +172,16 @@ pub(crate) fn plan_bru_frame(
         .map(|(prev, _)| prev.as_ref());
 
     let shift = bit_depth.bits().saturating_sub(8);
+    let qindex_8bit = crate::rd::qindex_8bit(qindex, bit_depth);
     let max_thresh = if lossless {
         0u16
     } else {
-        ((qindex / 64).min(3) as u16) << shift
+        ((qindex_8bit / 64).min(3) as u16) << shift
     };
     let avg_thresh = if lossless {
         0u64
     } else {
-        u64::from(qindex >= 64) << shift
+        u64::from(qindex_8bit >= 64) << shift
     };
     let sub_x = usize::from(chroma.subsampling_x());
     let sub_y = usize::from(chroma.subsampling_y());

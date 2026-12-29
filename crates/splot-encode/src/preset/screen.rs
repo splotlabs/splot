@@ -17,6 +17,8 @@ use super::{LeafRefine, Levels, PRESETS, PresetParams};
 /// this saves 17% to 37% of the bits and doubles the work.
 /// Every row searches intra where the reference has none (`ref_intra_margin`): text that
 /// appears on a still page needs palettes and copies.
+/// p8 and p9 test the identity where the DCT leaves no levels (`tx_eob_skip`): a thin
+/// stroke that appears on a still page can have only DCT coefficients that quantize to 0.
 /// Secondary transforms are off: they save 0.2% of the bits for 1.7% of the work.
 pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
     let mut rows = PRESETS;
@@ -93,6 +95,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             tpl_delta_q: 0,
             tf_frames: Levels::all(0),
             tx_type_model_keep: Levels::all(0),
+            tx_eob_skip: if i == 8 || i == 9 {
+                3
+            } else {
+                natural.tx_eob_skip
+            },
             tcq: if fast {
                 Levels::all(false)
             } else {
