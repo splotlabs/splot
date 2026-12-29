@@ -626,3 +626,64 @@ fn encode_rejects_malformed_and_unsupported_y4m_without_writing_output() {
         assert!(String::from_utf8_lossy(&out.stderr).contains(expected));
     }
 }
+
+#[test]
+fn encode_stats_csv_and_rate_control_contracts_hold_across_modes() {
+    let mut y4m = b"YUV4MPEG2 W32 H32 F30:1 Ip A1:1 C420jpeg\n".to_vec();
+    for frame in 0..3u8 {
+        y4m.extend_from_slice(b"FRAME\n");
+        y4m.extend(std::iter::repeat_n(40 + frame * 20, 32 * 32));
+        y4m.extend(std::iter::repeat_n(128u8, 2 * 16 * 16));
+    }
+    let inp = Tmp::input("y4m", &y4m);
+    for flags in [
+        "",
+        "--crf 22 --max-bitrate 120 --buffer 500",
+        "--bitrate 120",
+        "--bitrate 120 --two-pass",
+        "--bitrate 120 --rc cbr --cbr-padding",
+        "--qp 90",
+        "--lossless",
+    ] {
+        let out_ivf = Tmp::out("ivf");
+        let full = format!("{flags} --preset 10 --stats --progress off");
+        let out = run_flags(&["encode", inp.s(), "-o", out_ivf.s()], &full);
+        assert_eq!(out.status.code(), Some(0), "{flags}: {:?}", out.stderr);
+        let csv = String::from_utf8(out.stdout).expect("utf8 csv");
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next(),
+            Some("frame,pts,qp,bits,psnr_y,psnr_u,psnr_v,xpsnr_y,xpsnr_u,xpsnr_v"),
+            "{flags}"
+        );
+        let rows: Vec<_> = lines.collect();
+        assert_eq!(rows.len(), 3, "{flags}: {csv}");
+        for row in rows {
+            let cols: Vec<_> = row.split(',').collect();
+            assert_eq!(cols.len(), 10, "{flags}: {row}");
+            for col in cols {
+                assert!(col.parse::<f64>().is_ok(), "{flags}: {col}");
+            }
+        }
+    }
+
+    for (flags, expected) in [
+        ("--crf 20 --cbr-padding", "--cbr-padding needs --rc cbr"),
+        (
+            "--crf 20 --max-bitrate 120 --cbr-padding",
+            "--cbr-padding needs --rc cbr",
+        ),
+        ("--qp 80 --cbr-padding", "--cbr-padding needs --rc cbr"),
+        ("--lossless --cbr-padding", "--cbr-padding needs --rc cbr"),
+        (
+            "--bitrate 120 --two-pass --sequence-change 1:32x32",
+            "cannot be used with",
+        ),
+    ] {
+        let out = run_flags(&["encode", inp.s(), "-o", Tmp::out("ivf").s()], flags);
+        assert!(
+            out.status.code() == Some(2) && String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{flags}"
+        );
+    }
+}
