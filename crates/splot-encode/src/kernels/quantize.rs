@@ -463,6 +463,28 @@ pub(crate) fn residual_energy(backend: SimdBackend, residual: &[i32]) -> u32 {
     })
 }
 
+/// Turns `other`, the residual of a second prediction of the block of
+/// `residual`, into that of the rounded average of both predictions. Gives the
+/// squared errors of `residual` and of the average, as [`residual_energy`] does.
+pub(crate) fn average_residual(
+    backend: SimdBackend,
+    residual: &[i32],
+    other: &mut [i32],
+) -> [u32; 2] {
+    super::encode_simd!(Some(backend), simd => {
+        let mut sums = [fearless_simd::u32x8::splat(simd, 0); 2];
+        let pairs = residual.as_chunks::<LANES>().0.iter();
+        for (chunk, other) in pairs.zip(other.as_chunks_mut::<LANES>().0) {
+            let error = i32x8::load_array_ref(simd, chunk);
+            let average = (error + i32x8::load_array_ref(simd, other)) >> 1;
+            average.store_array(other);
+            sums[0] += (error * error).cast_unsigned();
+            sums[1] += (average * average).cast_unsigned();
+        }
+        [sums[0].reduce_sum(), sums[1].reduce_sum()]
+    })
+}
+
 /// The sums of `min(c * c, limit)` and of `c * c` over the `coeffs`, whose
 /// length is a multiple of eight.
 pub(crate) fn limited_energy(backend: SimdBackend, coeffs: &[i32], limit: f32) -> [f32; 2] {
