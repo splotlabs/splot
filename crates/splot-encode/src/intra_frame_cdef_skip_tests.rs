@@ -34,7 +34,7 @@ fn tiled_filter_stream(
     flag: fn(&FrameHeaderCore) -> bool,
     cols_log2: u8,
 ) -> (Vec<Vec<u8>>, Vec<u8>, Vec<bool>) {
-    let mut config = config(200, 136, BitDepth::Eight, 9, 200);
+    let mut config = config(200, 136, BitDepth::Eight, 9, 160);
     config.tiles = TileLayout::Uniform {
         cols_log2,
         rows_log2: 0,
@@ -45,7 +45,7 @@ fn tiled_filter_stream(
     for index in 0..4 {
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         let mut coded = coder
-            .code_frame(&panning_frame(&config, index), &plan, 200, &[])
+            .code_frame(&panning_frame(&config, index), &plan, 160, &[])
             .unwrap();
         let core = &coded.reference.as_ref().unwrap().0;
         flags.push(flag(core));

@@ -37,7 +37,7 @@ fn qm_stream(
 const CASES: [((PixelFormat, BitDepth, u16), u8, u8); 3] = [
     ((PixelFormat::Yuv420, BitDepth::Eight, 160), 2, 8),
     ((PixelFormat::Yuv444, BitDepth::Ten, 234), 3, 11),
-    ((PixelFormat::Yuv422, BitDepth::Eight, 200), 1, 13),
+    ((PixelFormat::Yuv422, BitDepth::Eight, 180), 1, 13),
 ];
 
 /// Each frame codes `using_qmatrix` with the level that rises with
