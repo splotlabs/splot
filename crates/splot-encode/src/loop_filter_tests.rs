@@ -813,7 +813,7 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
         BitDepth::Eight,
         splot_recon::PixelFormat::Yuv420,
         6,
-        100,
+        80,
     );
     let (_, counts0) = encode_stream_with_counts(
         base_case,

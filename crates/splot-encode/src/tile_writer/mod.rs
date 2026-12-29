@@ -275,6 +275,7 @@ impl KeyFrameTileWriter {
         out
     }
 
+    /// Commits or writes a decision. Replay skips the quantizer that clears scalar trial pricing.
     fn code_superblock(
         &mut self,
         decision: &SuperblockDecision,
@@ -284,11 +285,12 @@ impl KeyFrameTileWriter {
         let root = self
             .next_superblock_root()
             .ok_or(TileWriterError::TileComplete)?;
-        if let Some(mode) = decision.bru_mode {
-            return self.code_bru_superblock(root, decision, mode, coder, write);
-        }
         self.syntax.begin_superblock(root);
-        self.walk_active_superblock(root, decision, coder, write)?;
+        self.syntax.set_scalar_trial(false);
+        match decision.bru_mode {
+            Some(mode) => self.code_bru_superblock(root, decision, mode, coder, write)?,
+            None => self.walk_active_superblock(root, decision, coder, write)?,
+        }
         self.written += 1;
         Ok(())
     }
@@ -333,22 +335,19 @@ impl KeyFrameTileWriter {
         coder: &mut impl ResidualCoder,
         write: bool,
     ) -> Result<()> {
-        self.syntax.begin_superblock(root);
         if write && self.bru_tile_active == Some(true) {
             self.syntax.write_bru_mode(mode, &mut self.symbols)?;
         }
         self.filters.record_bru_mode(root, mode);
         if mode == BruMode::Active {
-            self.walk_active_superblock(root, decision, coder, write)?;
+            self.walk_active_superblock(root, decision, coder, write)
         } else {
             if write && self.syntax.sdp_roots(root).is_none() {
                 self.filters
                     .write_lr_units(&mut self.syntax, &mut self.symbols, root)?;
             }
-            self.write_bru_non_active_node(root, write)?;
+            self.write_bru_non_active_node(root, write)
         }
-        self.written += 1;
-        Ok(())
     }
 
     #[cold]
