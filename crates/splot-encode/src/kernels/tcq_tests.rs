@@ -514,10 +514,11 @@ fn rates_and_indices_of_dense_blocks_are_those_of_the_syntax() {
         let buffers = (&mut rates, &mut scratch);
         let lambda = 1 + next() % 40_000;
         let backend = crate::test_simd_backend();
-        let (eob, rate) = tcq(backend, &b, &coeffs, buffers, lambda, &mut levels).unwrap();
+        let (eob, coded) = tcq(backend, &b, &coeffs, buffers, lambda, &mut levels).unwrap();
         let [found, distortion] =
             [lambda, 0].map(|lambda| path_cost(&mut rates, &b, &coeffs, &levels, lambda));
-        assert_eq!(rate, Some(Bits((found - distortion) / lambda)), "{case}");
+        let rate = Bits((found - distortion) / lambda);
+        assert_eq!(coded.map(|(rate, _)| rate), Some(rate), "{case}");
         drop(rates);
 
         let mut indices = levels.clone();
