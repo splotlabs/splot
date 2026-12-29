@@ -292,7 +292,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.cdef_damping_search,
             p0.df_sub_pu,
         ),
-        (0, 1, 1, 16, false, false)
+        (0, 4, 4, 16, false, false)
     );
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
         assert_eq!(row.sdp_chroma_search, u8::from(i < 2));
