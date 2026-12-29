@@ -475,6 +475,87 @@ fn trellis_is_optimal_on_small_blocks() {
     }
 }
 
+/// The rate the trellis returns is that of its levels in the contexts of the writer, and the
+/// reconstruction indices of those levels are the ones of the decoder, in blocks that use every
+/// diagonal, `coeff_br` and remainders.
+#[test]
+fn rates_and_indices_of_dense_blocks_are_those_of_the_syntax() {
+    let mut seed = 0x51f_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut syntax = tcq_syntax(BitDepthIdc::Eight);
+    let (mut rows, mut scratch) = (RowCaches::default(), TcqScratch::default());
+    for case in 0..48 {
+        let (tx_size, log2) = [(0, 2), (1, 3), (2, 4), (3, 5)][case % 4];
+        let block = tx(0, tx_size, TxType::DctDct);
+        let b = RdoqBlock {
+            dc_q2: 300,
+            ac_q2: 320,
+            dq_denom: 2,
+            bit_depth: BitDepth::Eight,
+            log2_width: log2,
+            log2_height: log2,
+            plane: 0,
+            tx_type: TxType::DctDct,
+            qm: None,
+        };
+        let coeffs: Vec<_> = (0..1 << (2 * log2))
+            .map(|_| (next() % (40 << (next() % 6))) as i32 * [1, -1][(next() % 2) as usize])
+            .collect();
+        let mut levels = vec![0; coeffs.len()];
+        rows.invalidate();
+        let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
+        let buffers = (&mut rates, &mut scratch);
+        let lambda = 1 + next() % 40_000;
+        let backend = crate::test_simd_backend();
+        let (eob, rate) = tcq(backend, &b, &coeffs, buffers, lambda, &mut levels).unwrap();
+        let [found, distortion] =
+            [lambda, 0].map(|lambda| path_cost(&mut rates, &b, &coeffs, &levels, lambda));
+        assert_eq!(rate, Some(Bits((found - distortion) / lambda)), "{case}");
+        drop(rates);
+
+        let mut indices = levels.clone();
+        let mut state = 0;
+        for &pos in type_scan(1 << log2, 1 << log2, TxType::DctDct).unwrap()[..eob]
+            .iter()
+            .rev()
+        {
+            let level = levels[usize::from(pos)];
+            let index = tcq_index(state, level.unsigned_abs()).unwrap() as i32;
+            indices[usize::from(pos)] = index * level.signum();
+            state = tcq_next_state(state, level.unsigned_abs());
+        }
+        assert_eq!(syntax.decoder_quant(&block, &levels).unwrap(), indices);
+    }
+}
+
+/// A level whose reconstruction index the decoder accepts passes; the next level does not.
+#[test]
+fn decoder_quant_refuses_indices_above_those_of_the_decoder() {
+    let syntax = tcq_syntax(BitDepthIdc::Eight);
+    let block = tx(0, 0, TxType::DctDct);
+    let mut levels = [0; 16];
+    for (level, passes) in [
+        ((1 << 19) - 1, true),
+        (1 - (1 << 19), true),
+        (1 << 19, false),
+        (1 << 20, false),
+        (i32::MIN, false),
+        (i32::MAX, false),
+    ] {
+        levels[0] = level;
+        assert_eq!(
+            syntax.decoder_quant(&block, &levels).is_ok(),
+            passes,
+            "{level}"
+        );
+    }
+}
+
 /// Of each quantizer one even and one odd level around the coefficient, each
 /// with the exact change of the distortion. An even level can be zero.
 #[test]
