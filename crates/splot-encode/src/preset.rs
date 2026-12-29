@@ -964,6 +964,17 @@ impl PresetParams {
             ..*self
         })
     }
+
+    /// Whether some inter frame tries a compound pair that takes one reference
+    /// twice: the full decision and the refinement of all leaves do, the
+    /// shortlist only with [`Self::same_ref_modes`].
+    pub(crate) fn searches_same_ref_pairs(&self) -> bool {
+        self.same_ref_modes
+            || PresetContext::ALL.iter().any(|&at| {
+                at.frame != FrameKind::Key
+                    && (self.fast_md.at(at) == 0 || self.leaf_refine.at(at) == LeafRefine::All)
+            })
+    }
 }
 
 /// A speed preset, `0..=10`.
