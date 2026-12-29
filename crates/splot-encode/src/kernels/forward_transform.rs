@@ -727,6 +727,60 @@ fn dct_odd<S: Simd, V: Lanes<S>, const N: usize, const HALF: usize, const PAIRS_
 
 /// Applies one 1D forward matrix across `vals` into `out`. `narrow` tells that
 /// `vals` are residuals: then their 8-point differences fit 16 bits too.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn transform_in_scope<S: Simd, V: Lanes<S>>(
+    matrix: &ForwardMatrix,
+    vals: &mut [V],
+    out: &mut [V],
+    shift: Shift,
+    narrow: bool,
+) {
+    match &matrix.plan {
+        MatrixPlan::Diagonal(scale) => {
+            for (dst, &src) in out.iter_mut().zip(vals.iter()) {
+                *dst = (src * *scale).round_shift(shift);
+            }
+        }
+        MatrixPlan::Symmetric { weights } => {
+            if let (Some(vals), Some(weights), 4) =
+                (vals.first_chunk(), weights.each.first_chunk(), out.len())
+            {
+                return out.copy_from_slice(&dct4(*vals, weights, shift));
+            }
+            let mut at = 0;
+            if out.len() == 32 {
+                dct_odd::<S, V, 32, 16, 8>(vals, (weights, at), out, shift);
+                at += 256;
+            }
+            if out.len() >= 16 {
+                dct_odd::<S, V, 16, 8, 4>(vals, (weights, at), out, shift);
+                at += 64;
+            }
+            if let Some(vals) = vals.first_chunk() {
+                let step = out.len() / 8;
+                let low = if PAIRS && narrow {
+                    dct8::<S, V, true>(vals, (weights, at), shift)
+                } else {
+                    dct8::<S, V, false>(vals, (weights, at), shift)
+                };
+                for (out, v) in out.iter_mut().step_by(step).zip(low) {
+                    *out = v;
+                }
+            }
+        }
+        MatrixPlan::Dense { transposed } => {
+            if let Some(vals) = vals.as_array::<4>() {
+                dense::<S, V, 4, 2>(vals, transposed, out, shift, narrow);
+            } else if let Some(vals) = vals.as_array::<8>() {
+                dense::<S, V, 8, 4>(vals, transposed, out, shift, narrow);
+            } else if let Some(vals) = vals.as_array::<16>() {
+                dense::<S, V, 16, 8>(vals, transposed, out, shift, true);
+            }
+        }
+    }
+}
+
 #[inline]
 fn transform_1d<S: Simd, V: Lanes<S>>(
     simd: S,
@@ -738,49 +792,7 @@ fn transform_1d<S: Simd, V: Lanes<S>>(
 ) {
     splot_core::in_scope!(
         simd,
-        match &matrix.plan {
-            MatrixPlan::Diagonal(scale) => {
-                for (dst, &src) in out.iter_mut().zip(vals.iter()) {
-                    *dst = (src * *scale).round_shift(shift);
-                }
-            }
-            MatrixPlan::Symmetric { weights } => {
-                if let (Some(vals), Some(weights), 4) =
-                    (vals.first_chunk(), weights.each.first_chunk(), out.len())
-                {
-                    return out.copy_from_slice(&dct4(*vals, weights, shift));
-                }
-                let mut at = 0;
-                if out.len() == 32 {
-                    dct_odd::<S, V, 32, 16, 8>(vals, (weights, at), out, shift);
-                    at += 256;
-                }
-                if out.len() >= 16 {
-                    dct_odd::<S, V, 16, 8, 4>(vals, (weights, at), out, shift);
-                    at += 64;
-                }
-                if let Some(vals) = vals.first_chunk() {
-                    let step = out.len() / 8;
-                    let low = if PAIRS && narrow {
-                        dct8::<S, V, true>(vals, (weights, at), shift)
-                    } else {
-                        dct8::<S, V, false>(vals, (weights, at), shift)
-                    };
-                    for (out, v) in out.iter_mut().step_by(step).zip(low) {
-                        *out = v;
-                    }
-                }
-            }
-            MatrixPlan::Dense { transposed } => {
-                if let Some(vals) = vals.as_array::<4>() {
-                    dense::<S, V, 4, 2>(vals, transposed, out, shift, narrow);
-                } else if let Some(vals) = vals.as_array::<8>() {
-                    dense::<S, V, 8, 4>(vals, transposed, out, shift, narrow);
-                } else if let Some(vals) = vals.as_array::<16>() {
-                    dense::<S, V, 16, 8>(vals, transposed, out, shift, true);
-                }
-            }
-        }
+        transform_in_scope::<S, V>(matrix, vals, out, shift, narrow)
     );
 }
 
@@ -908,10 +920,10 @@ fn forward_square_in_reg<S: Simd, V: Lanes<S>, const N: usize>(
         |r| V::from_slice(simd, &input[r * N..r * N + N]),
     ));
     let mut mid = [V::splat(simd, 0); N];
-    transform_1d::<S, V>(simd, tx.row, &mut rows, &mut mid, tx.row_shift, true);
+    transform_in_scope::<S, V>(tx.row, &mut rows, &mut mid, tx.row_shift, true);
     let mut cols = transpose(mid);
     let mut out = [V::splat(simd, 0); N];
-    transform_1d::<S, V>(simd, tx.col, &mut cols, &mut out, tx.col_shift, false);
+    transform_in_scope::<S, V>(tx.col, &mut cols, &mut out, tx.col_shift, false);
     for (dst, v) in coeffs.chunks_exact_mut(N).zip(out) {
         v.store_slice(dst);
     }
