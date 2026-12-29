@@ -62,12 +62,17 @@ impl<T: CodecSample> Frames<'_, T> {
                 })
                 .then_some(());
         }
-        let copy = |plane: PlaneSlice<'_, T>, [x, y]: Span, pad: &mut [u16; CDEF_PADDED_AREA]| {
-            pad.fill(CDEF_UNAVAILABLE);
+        let copy = |plane: PlaneSlice<'_, T>,
+                    [x, y]: Span,
+                    whole,
+                    pad: &mut [u16; CDEF_PADDED_AREA]| {
             let row = y.start + 2 - span[1].start;
             let at = row * CDEF_PADDED_SIDE + x.start + 2 - span[0].start;
             let stride = plane.stride_samples();
             let (from, size) = (y.start * stride + x.start, (x.len(), y.len()));
+            if size != (whole, whole) {
+                pad.fill(CDEF_UNAVAILABLE);
+            }
             size.0 == 0
                 || size.1 == 0
                 || cdef_gather_rows_with(backend, plane.samples(), stride, pad, (from, at), size)
@@ -76,7 +81,8 @@ impl<T: CodecSample> Frames<'_, T> {
         let shown = [source.width(), source.height()];
         let shown = [0, 1].map(|axis| span[axis].start..span[axis].end.min(shown[axis]));
         let [pad, source_pad] = pads;
-        (copy(filtered, taps.clone(), pad) && copy(source, shown, source_pad)).then_some(())
+        (copy(filtered, taps.clone(), CDEF_PADDED_SIDE, pad) && copy(source, shown, 8, source_pad))
+            .then_some(())
     }
 }
 
@@ -111,6 +117,7 @@ impl FilterFrames<'_> {
             pad: [0; CDEF_PADDED_AREA],
             source: [0; CDEF_PADDED_AREA],
             pair: false,
+            rows: 8,
         };
         for unit in (0..cols).filter(|unit| regions[3 * unit].1.3 != 0) {
             let mut changes = vec![[0; 2]; measure.strengths];
@@ -135,6 +142,7 @@ impl FilterFrames<'_> {
                         );
                         span[axis].start.saturating_sub(2).max(first)..(span[axis].end + 2).min(end)
                     });
+                    block.rows = span[1].len();
                     block.pair = plane == 1
                         && sub == [1, 1]
                         && taps

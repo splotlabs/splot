@@ -25,44 +25,48 @@ pub(crate) struct CdefBlock {
     pub(crate) source: [u16; CDEF_PADDED_AREA],
     /// The layout: a 4x4 chroma pair, or at most 8x8 samples of one plane.
     pub(crate) pair: bool,
+    /// The rows to measure, 4 or 8.
+    pub(crate) rows: usize,
 }
 
 /// The strengths of a search that all code a primary strength, or all none:
 /// § 7.18.1 gives those the same direction.
 #[derive(Default)]
 struct Group {
-    /// A strength for each distinct primary and each distinct secondary one.
-    primary: Vec<CdefStrengths>,
+    /// A strength for each distinct primary one, and the strengths with it as
+    /// their places in the search and in `secondary`.
+    primary: Vec<(CdefStrengths, Vec<(usize, usize)>)>,
+    /// A strength for each distinct secondary one.
     secondary: Vec<CdefStrengths>,
-    /// The place of each strength in the search, `primary` and `secondary`.
-    pairs: Vec<[usize; 3]>,
 }
 
 /// The strengths of a search.
 pub(crate) struct CdefSearch(Vec<Group>);
 
-/// The most distinct primary and secondary strengths that a header codes.
-const PRIMARY: usize = 16;
+/// The most distinct secondary strengths that a header codes.
 const SECONDARY: usize = 4;
 
 impl CdefSearch {
     /// A search over `strengths` that a frame header can code, each the same
     /// for luma and chroma, with one damping, bit depth and chroma format.
     pub(crate) fn new(strengths: &[CdefStrengths]) -> Self {
-        let place = |list: &mut Vec<CdefStrengths>, new, key: fn(&CdefStrengths) -> i32| {
-            let known = list.iter().position(|known| key(known) == key(&new));
-            known.unwrap_or_else(|| {
-                list.push(new);
-                list.len() - 1
-            })
-        };
         let mut groups = <[Group; 2]>::default();
         for (at, &new) in strengths.iter().enumerate() {
-            if (new.y_pri, new.y_sec) != (0, 0) {
-                let group = &mut groups[usize::from(new.y_pri == 0)];
-                let primary = place(&mut group.primary, new, |known| known.y_pri);
-                let secondary = place(&mut group.secondary, new, |known| known.y_sec);
-                group.pairs.push([at, primary, secondary]);
+            if (new.y_pri, new.y_sec) == (0, 0) {
+                continue;
+            }
+            let Group { primary, secondary } = &mut groups[usize::from(new.y_pri == 0)];
+            let known = secondary.iter().position(|known| known.y_sec == new.y_sec);
+            let second = known.unwrap_or(secondary.len());
+            if known.is_none() {
+                secondary.push(new);
+            }
+            match primary
+                .iter_mut()
+                .find(|(known, _)| known.y_pri == new.y_pri)
+            {
+                Some((_, pairs)) => pairs.push((at, second)),
+                None => primary.push((new, vec![(at, second)])),
             }
         }
         Self(groups.into())
@@ -79,7 +83,7 @@ impl CdefSearch {
         changes: &mut [[i64; 2]],
     ) {
         for group in &self.0 {
-            if let Some(first) = group.primary.first() {
+            if let Some((first, _)) = group.primary.first() {
                 super::encode_simd!(backend, simd => {
                     add_group(simd, (group, first), block, (plane, luma), changes);
                 });
@@ -106,11 +110,12 @@ fn add_group<S: Simd>(
     (plane, (y_dir, var)): (usize, (usize, i32)),
     changes: &mut [[i64; 2]],
 ) {
-    let (stride, center, step, pairs) = if block.pair {
-        (CDEF_PAIR_STRIDE, 4, 2, 2)
+    let (stride, center, step) = if block.pair {
+        (CDEF_PAIR_STRIDE, 4, 2)
     } else {
-        (CDEF_PADDED_SIDE, 2, 1, 4)
+        (CDEF_PADDED_SIDE, 2, 1)
     };
+    let pairs = block.rows / 2;
     let load = {
         #[inline(always)]
         |samples: &[u16; CDEF_PADDED_AREA], at: usize| -> i16x16<S> {
@@ -133,10 +138,8 @@ fn add_group<S: Simd>(
     let unavailable = i16x16::splat(simd, CDEF_UNAVAILABLE as i16);
     let mut diffs = [[zero; 12]; 4];
     let mut limits = [[zero; 3]; 4];
-    for (at, (diffs, [low, high, twice])) in diffs.iter_mut().zip(&mut limits).enumerate() {
-        if at == pairs {
-            break;
-        }
+    let rows = diffs.iter_mut().zip(&mut limits).take(pairs);
+    for (at, (diffs, [low, high, twice])) in rows.enumerate() {
         let start = 2 * at * stride;
         let value = load(&block.pad, start + 2 * stride + center);
         let source = load(&block.source, start + 2 * stride + center);
@@ -155,16 +158,6 @@ fn add_group<S: Simd>(
             (u16x16::splat(simd, strength as u16), shift.max(0) as u32)
         }
     };
-    let mut primary = [[zero; 4]; PRIMARY];
-    for (sums, strengths) in primary.iter_mut().zip(&group.primary) {
-        let strength = strengths.filters(y_dir, var)[plane].pri_str;
-        let odd = (strength >> filter.coeff_shift & 1) as i16;
-        let near = threshold(strength);
-        for (sum, diffs) in sums.iter_mut().zip(&diffs[..pairs]) {
-            *sum = (constrain(diffs[0], near) + constrain(diffs[1], near)) * (4 - odd)
-                + (constrain(diffs[2], near) + constrain(diffs[3], near)) * (2 + odd);
-        }
-    }
     let mut secondary = [[zero; 4]; SECONDARY];
     for (sums, strengths) in secondary.iter_mut().zip(&group.secondary) {
         let near = threshold(strengths.filters(y_dir, var)[plane].sec_str);
@@ -178,15 +171,25 @@ fn add_group<S: Simd>(
             }
         }
     }
-    for &[at, first, second] in &group.pairs {
-        let mut change = i32x8::splat(simd, 0);
-        let sums = primary[first].iter().zip(&secondary[second]);
-        for ((&primary, &secondary), &[low, high, twice]) in sums.zip(&limits[..pairs]) {
-            let sum = primary + secondary;
-            let step = ((sum + 8 + (sum >> 15)) >> 4).max(low).min(high);
-            change += simd.pairwise_dot_product_i16x16(step, step + twice);
+    for (strengths, uses) in &group.primary {
+        let strength = strengths.filters(y_dir, var)[plane].pri_str;
+        let odd = (strength >> filter.coeff_shift & 1) as i16;
+        let near = threshold(strength);
+        let mut primary = [zero; 4];
+        for (sum, diffs) in primary.iter_mut().zip(&diffs[..pairs]) {
+            *sum = (constrain(diffs[0], near) + constrain(diffs[1], near)) * (4 - odd)
+                + (constrain(diffs[2], near) + constrain(diffs[3], near)) * (2 + odd);
         }
-        changes[at][plane] += i64::from(change.reduce_sum());
+        for &(at, second) in uses {
+            let mut change = i32x8::splat(simd, 0);
+            let sums = primary.iter().zip(&secondary[second]);
+            for ((&primary, &secondary), &[low, high, twice]) in sums.zip(&limits[..pairs]) {
+                let sum = primary + secondary;
+                let step = ((sum + 8 + (sum >> 15)) >> 4).max(low).min(high);
+                change += simd.pairwise_dot_product_i16x16(step, step + twice);
+            }
+            changes[at][plane] += i64::from(change.reduce_sum());
+        }
     }
 }
 
@@ -239,6 +242,7 @@ mod tests {
                 pad: core::array::from_fn(&mut sample),
                 source: core::array::from_fn(&mut sample),
                 pair,
+                rows: if pair || case % 8 == 2 { 4 } else { 8 },
             };
             if !pair && case % 4 == 0 {
                 let (cols, first) = (random(11) + 2, random(3));
@@ -252,10 +256,10 @@ mod tests {
                     }
                 }
             }
-            let (stride, center, rows) = if pair {
-                (CDEF_PAIR_STRIDE, 4, 4)
+            let (stride, center) = if pair {
+                (CDEF_PAIR_STRIDE, 4)
             } else {
-                (CDEF_PADDED_SIDE, 2, 8)
+                (CDEF_PADDED_SIDE, 2)
             };
             let mut changes = vec![[0; 2]; strengths.len()];
             for plane in 0..2 {
@@ -278,7 +282,7 @@ mod tests {
                             backend, pad, 8, 8, filter, &mut out, 8,
                         )
                     });
-                    let expected: i64 = (0..8 * rows)
+                    let expected: i64 = (0..8 * block.rows)
                         .map(|lane| ((lane / 8 + 2) * stride + center + lane % 8, out[lane]))
                         .filter(|&(at, _)| block.source[at] != CDEF_UNAVAILABLE)
                         .map(|(at, out)| {
