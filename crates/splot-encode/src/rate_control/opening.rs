@@ -100,14 +100,6 @@ pub(super) enum Opening {
     Forward,
 }
 
-fn pressure(mass: u128, budget: u128, probe: u64, coded: u64) -> bool {
-    if probe == 0 || probe > coded {
-        return false;
-    }
-    let (a, b) = (u128::from(probe), u128::from(coded));
-    mass > budget / b * a + budget % b * a / b
-}
-
 fn equivalent(probe: u64, trial: u64, elastic: bool) -> u64 {
     if elastic && trial < probe {
         (trial * probe).isqrt()
@@ -160,13 +152,6 @@ impl Opening {
             Ok("pair") => Self::Run(2),
             Ok("warm") => Self::Warm(q(false)),
             Ok("forward") => Self::Forward,
-            Ok("pressure") => {
-                if pressure(mass(), budget, area(probe), area(final_size)) {
-                    Self::Forward
-                } else {
-                    Self::Residual
-                }
-            }
             _ => {
                 return Err(Error::Unsupported {
                     what: "unknown opening experiment",
@@ -207,18 +192,6 @@ impl Opening {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn probe_pressure_compares_sample_rates_without_rounding_or_overflow() {
-        for (budget, probe, coded) in [(400, 1, 4), (403, 1, 4), (397, 8, 15), (220, 9, 9)] {
-            let floor = budget * u128::from(probe) / u128::from(coded);
-            assert!(!pressure(floor, budget, probe, coded));
-            assert!(pressure(floor + 1, budget, probe, coded));
-        }
-        assert!(!pressure(u128::MAX, u128::MAX, u64::MAX, u64::MAX));
-        assert!(pressure(u128::MAX, u128::MAX, u64::MAX - 1, u64::MAX));
-        assert!(!pressure(1, 0, 0, 0));
-        assert!(!pressure(1, 0, 3, 2));
-    }
     #[test]
     fn movement_follows_committed_detail_only() {
         for change in [false, true] {
