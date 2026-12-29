@@ -1,0 +1,7 @@
+arm,id,frames,probe_key,key,order_diff,group_diff,role_diff,ref_diff,anchor_diff,layer_diff,tlayer_diff,refresh_diff,row_diff,probe_screen,screen,probe_bits,probe_display,committed_bits,display_bits,retries,max_retries,first_q,last_q,p95_dq,predicted_bits,median_abs_residual,archived_order,archived_q,archived_bits,archived_l1,fresh_order,fresh_q,fresh_bits,fresh_l1
+aligned,FourPeople-auto-p8-r1414-2p-k120-t1,130,0 120,0 120,0,0,0,0,0,0,0,0,0,0,0,238248,2520,3056424,2520,0,0,57,92,44,3145347,823.5,0,0,130,57688,0,0,126,44264
+aligned,FourPeople-auto-p8-r1414-2p-k240-t1,130,0,0,0,0,0,0,0,0,0,0,0,0,0,218832,2560,3055736,2560,0,0,54,88,42,3181884,808.0,2,0,130,77520,2,0,128,65904
+aligned,FourPeople-auto-p8-r354-2p-k120-t1,130,0 120,0 120,0,0,0,0,0,0,0,0,0,0,0,238248,2520,763512,2520,0,0,105,153,45,711054,181.5,0,0,130,57688,0,0,126,44264
+aligned,FourPeople-auto-p8-r354-2p-k240-t1,130,0,0,0,0,0,0,0,0,0,0,0,0,0,218832,2560,762248,2560,0,0,102,139,46,700894,188.0,2,0,130,77520,2,0,128,65904
+aligned,FourPeople-auto-p8-r707-2p-k120-t1,130,0 120,0 120,0,0,0,0,0,0,0,0,0,0,0,238248,2520,1527336,2520,0,0,81,131,46,1468375,333.5,0,0,130,57688,0,0,126,44264
+aligned,FourPeople-auto-p8-r707-2p-k240-t1,130,0,0,0,0,0,0,0,0,0,0,0,0,0,218832,2560,1526256,2560,0,0,78,106,43,1456157,362.5,2,0,130,77520,2,0,128,65904
