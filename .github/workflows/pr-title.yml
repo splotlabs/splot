@@ -19,14 +19,22 @@ jobs:
   conventional-title:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-
       - name: Check Conventional Commits title
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
-        run: cargo xtask check-conventional-title "$PR_TITLE"
+        run: |
+          python3 - <<'PYTHON'
+          import os, re, sys
+          title = os.environ["PR_TITLE"]
+          types = "build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test"
+          if re.fullmatch(rf"({types})(\([a-z0-9_./-]+\))?!?: .*\S.*", title):
+              print("check-conventional-title: ok")
+              sys.exit(0)
+          print(
+              f"non-conventional PR title: {title}\n"
+              f"expected: <type>[optional scope][!]: <description>; "
+              f"allowed types: {types.replace('|', ' ')}",
+              file=sys.stderr,
+          )
+          sys.exit(1)
+          PYTHON
