@@ -2293,9 +2293,13 @@ impl SourceResidualCoder<'_> {
         let use_tcq = syntax.uses_tcq(tx);
         let kind = Some((tx.tx_type, use_tcq));
         if block.kind != kind {
-            block.kind = None;
-            let (coeffs, made) = (&mut block.coeffs, &mut block.transform);
-            self.forward_residual(tx, syntax, use_tcq, &block.residual, coeffs, made)?;
+            let transformed = block.kind.take().is_some_and(|(t, _)| t == tx.tx_type);
+            if transformed {
+                block.transform = Some(self.block_transform(tx, syntax, use_tcq)?);
+            } else {
+                let (coeffs, made) = (&mut block.coeffs, &mut block.transform);
+                self.forward_residual(tx, syntax, use_tcq, &block.residual, coeffs, made)?;
+            }
             block.kind = kind;
         }
         let (params, forward) = (block.transform)
@@ -2303,6 +2307,38 @@ impl SourceResidualCoder<'_> {
             .ok_or(TileWriterError::Shape("no primary coefficients"))?;
         let len = forward.coeff_width() * forward.coeff_height();
         Ok((params, forward, &block.coeffs[..len]))
+    }
+
+    /// The quantizer and the transform of `tx`. Only the quantizer reads `use_tcq`.
+    fn block_transform(
+        &self,
+        tx: &TransformBlock,
+        syntax: &IntraTileSyntax,
+        use_tcq: bool,
+    ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (params, transform) = recon_params_for_segment(
+            self.qindex,
+            plane_id(tx.plane)?,
+            (log2_w, log2_h),
+            (tx.tx_type, use_tcq, syntax.uses_ddt()),
+            (
+                self.bit_depth,
+                syntax.quant_matrices(),
+                syntax.quantizer_deltas(),
+            ),
+            syntax.user_quant_matrices(),
+            syntax.leaf_segment_id(),
+        )?;
+        let forward = ForwardTransform2d::new(
+            log2_w,
+            log2_h,
+            transform.row_type,
+            transform.col_type,
+            self.bit_depth,
+        )
+        .map_err(kernel)?;
+        Ok((params, forward))
     }
 
     /// The coefficients of `tx` over its prediction in the samples of `syntax`.
@@ -2330,28 +2366,8 @@ impl SourceResidualCoder<'_> {
         made: &'t mut BlockTransform,
     ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (params, transform) = recon_params_for_segment(
-            self.qindex,
-            plane_id(tx.plane)?,
-            (log2_w, log2_h),
-            (tx.tx_type, use_tcq, syntax.uses_ddt()),
-            (
-                self.bit_depth,
-                syntax.quant_matrices(),
-                syntax.quantizer_deltas(),
-            ),
-            syntax.user_quant_matrices(),
-            syntax.leaf_segment_id(),
-        )?;
-        let forward = ForwardTransform2d::new(
-            log2_w,
-            log2_h,
-            transform.row_type,
-            transform.col_type,
-            self.bit_depth,
-        )
-        .map_err(kernel)?;
-        let made = &*made.insert((params, forward));
+        let made = &*made.insert(self.block_transform(tx, syntax, use_tcq)?);
+        let forward = &made.1;
         let len = forward.coeff_width() * forward.coeff_height();
         let res_in = &residual[..(1usize << log2_w) * (1usize << log2_h)];
         if coeffs.len() < len {
@@ -2373,7 +2389,7 @@ impl SourceResidualCoder<'_> {
             return Ok(made);
         }
         kernels()
-            .forward_transform_2d(syntax.samples.backend(), &made.1, res_in, coeffs_out)
+            .forward_transform_2d(syntax.samples.backend(), forward, res_in, coeffs_out)
             .map_err(kernel)?;
         Ok(made)
     }
