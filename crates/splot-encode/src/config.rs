@@ -16,7 +16,7 @@ use crate::content::{ContentDescription, FrameMetadata, KeyFrameMetadata};
 use crate::error::{Error, Result};
 use crate::intra_frame::check_frame_setup;
 use crate::preset::{Preset, PresetContext, PresetField, PresetParams, ResolutionClass};
-use crate::rate_control::{Crf, check_bitrate, check_cbr, max_qindex};
+use crate::rate_control::{Crf, RateRequest, check_bitrate, check_cbr, max_qindex};
 
 /// The source of a resolved preset value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,13 +214,6 @@ pub enum RateControlMode {
         /// at the target bitrate, `0..=buffer_ms`.
         initial_ms: u32,
     },
-}
-
-impl RateControlMode {
-    /// Whether the mode fits a base qindex per lookahead window to a bitrate.
-    pub(crate) const fn has_target_bitrate(self) -> bool {
-        matches!(self, Self::Vbr { .. } | Self::Cbr { .. })
-    }
 }
 
 impl core::fmt::Display for RateControlMode {
@@ -1051,12 +1044,8 @@ impl Config {
         if !self.bru {
             return None;
         }
-        let bitrate_rc = matches!(
-            self.rate_control,
-            RateControlMode::Vbr { .. }
-                | RateControlMode::Cbr { .. }
-                | RateControlMode::CappedCrf { .. }
-        );
+        let rc = RateRequest::from_config(self);
+        let bitrate_rc = rc.has_target_bitrate() || rc.buffer.is_some();
         Some(if self.single_picture {
             "single_picture (no inter frames, § 5.4.1)"
         } else if self.embedded_layers > 1 {

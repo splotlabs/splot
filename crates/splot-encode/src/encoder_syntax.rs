@@ -130,7 +130,7 @@ pub use filters::{
     apply_loop_restoration, ccso_offset, ccso_taps, cdef_unit_grid, merge_tiles,
     pc_wiener_cell_classes,
 };
-pub(crate) use filters::{frame_workspace, merge_tiles_with};
+pub(crate) use filters::{CdefLayout, frame_workspace, merge_tiles_with};
 pub use gdf::{GdfBlockMap, GdfFlags, GdfGrid, gdf_errors};
 /// The first tap `(dy, dx, coeff_index)` of each § 7.20.3 luma pair; the partner is `(-dy, -dx)`.
 pub use splot_recon::WIENER_NS_CONFIG_Y_PAIRS;

@@ -19,7 +19,9 @@ use splot_core::types::{EmbeddedLayerId, ExtendedLayerId};
 use splot_recon::{BitDepth, PlaneId};
 
 use crate::cancel::CancelToken;
-use crate::config::{Config, ContentClass, RateControlMode};
+#[cfg(test)]
+use crate::config::RateControlMode;
+use crate::config::{Config, ContentClass};
 use crate::error::{Error, Result, coding};
 use crate::frame::{SourceFrame, by_depth};
 use crate::gop::{GopFrame, GopPlanner, GopStep, ShowExistingFlags};
@@ -29,8 +31,8 @@ use crate::lookahead::Lookahead;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
 use crate::rate_control::{
-    Cbr, ConstantQp, Crf, DecoderBuffer, FramePlanInfo, FrameType, RateController, Vbr, max_qindex,
-    recode_qindex,
+    Crf, DecoderBuffer, FramePlanInfo, FrameType, RateController, RateGoal, RateRequest,
+    StreamExtent, max_qindex, recode_qindex,
 };
 use crate::stats::FrameStats;
 use crate::tpl;
@@ -210,7 +212,7 @@ pub struct Encoder {
     resized: Option<Config>,
     coder: IntraFrameCoder,
     rate_control: Box<dyn RateController + Send>,
-    custom_rate_control: bool,
+    rc_request: RateRequest,
     stats_sink: Option<StatsSink>,
     pending: VecDeque<Arc<SourceFrame>>,
     /// Pre-denoise source frames matching `pending` when
@@ -328,16 +330,18 @@ impl Encoder {
         let first_pass = core::mem::take(&mut config.first_pass);
         let resized = config.resized();
         config.first_pass = first_pass;
+        let rc_request =
+            RateRequest::from_config(&config).with_custom_controller(custom_rate_control);
         let handles = (CancelToken::default(), Progress::default());
         let rows = row_setups(
             crate::simd_backend(),
             (&config, resized.as_ref().unwrap_or(&config)),
             presets,
             0,
-            custom_rate_control,
+            &rc_request,
             &handles,
         )?;
-        let rate_control = (rate_control, custom_rate_control);
+        let rate_control = (rate_control, rc_request);
         Ok(Self::with_rows(
             (config, *presets),
             resized,
@@ -352,12 +356,13 @@ impl Encoder {
         (config, presets): (Config, [PresetParams; 2]),
         resized: Option<Config>,
         (row, other): (RowSetup, Option<Box<RowSetup>>),
-        (rate_control, custom_rate_control): (Box<dyn RateController + Send>, bool),
+        (rate_control, rc_request): (Box<dyn RateController + Send>, RateRequest),
         (cancel, progress): (CancelToken, Progress),
     ) -> Self {
+        let buffer = DecoderBuffer::from_constraint(rc_request.buffer, rc_request.frame_rate);
         Self {
             rate_control,
-            custom_rate_control,
+            rc_request,
             stats_sink: None,
             pending: VecDeque::new(),
             pending_originals: VecDeque::new(),
@@ -376,7 +381,7 @@ impl Encoder {
             global_pairs: BTreeMap::new(),
             steady_frames: Vec::new(),
             last_qindex: None,
-            buffer: DecoderBuffer::new(&config),
+            buffer,
             #[cfg(test)]
             tap: None,
             resized,
@@ -637,20 +642,30 @@ impl Encoder {
             });
         }
         let presets = config.validated_presets(|_, _| {})?;
-        let new_rate_control = if self.custom_rate_control {
+        let rc_request = RateRequest::from_config(&config)
+            .with_custom_controller(self.rc_request.custom_controller);
+        let new_rate_control = if self.rc_request.custom_controller {
             None
         } else {
-            Some(rate_controller(&config)?)
+            Some(rc_request.build_controller(&config.first_pass)?)
         };
         let resized = config.resized();
         let coded = resized.as_ref().unwrap_or(&config);
         let context = (self.cancel.clone(), self.progress.clone());
-        let custom = self.custom_rate_control;
         let backend = self.backend();
-        let setups = |id| row_setups(backend, (&config, coded), &presets, id, custom, &context);
+        let setups = |id| {
+            row_setups(
+                backend,
+                (&config, coded),
+                &presets,
+                id,
+                &rc_request,
+                &context,
+            )
+        };
         let mut seq_header_id = self.next_seq_header_id();
         let mut rows = setups(seq_header_id)?;
-        let buffer = DecoderBuffer::new(&config);
+        let buffer = DecoderBuffer::from_constraint(rc_request.buffer, rc_request.frame_rate);
 
         let mut flushed = Vec::new();
         self.state = State::Flushed;
@@ -665,6 +680,7 @@ impl Encoder {
         self.config = config;
         self.resized = resized;
         self.presets = presets;
+        self.rc_request = rc_request;
         if let Some(rate_control) = new_rate_control {
             self.rate_control = rate_control;
         }
@@ -732,7 +748,7 @@ impl Encoder {
                 (&self.config, coded),
                 &self.presets,
                 seq_header_id,
-                self.custom_rate_control,
+                &self.rc_request,
                 &(self.cancel.clone(), self.progress.clone()),
             )?;
             self.start_sequence(seq_header_id, rows);
@@ -801,7 +817,7 @@ impl Encoder {
                 self.planner.set_window(self.row.lookahead_frames);
                 let is_limited = self.rate_control.is_buffer_limited();
                 self.planner.set_mini_gop_limit(if is_limited {
-                    buffer_mini_gop_size(&self.config)
+                    self.rc_request.buffer_mini_gop_size()
                 } else {
                     u8::MAX
                 });
@@ -952,7 +968,7 @@ impl Encoder {
         let (mut planned, mut steps_count) = (0, 0usize);
         let dynamic = self.row.dynamic_mini_gop;
         let plans_bits =
-            self.config.rate_control.has_target_bitrate() || self.rate_control.is_buffer_limited();
+            self.rc_request.has_target_bitrate() || self.rate_control.is_buffer_limited();
         let two_steps = dynamic && !plans_bits;
         let few = usize::from(two_steps && self.pending.len() >= window) * FRAMES_AFTER_BASE;
         while (steps_count < 2 || !two_steps)
@@ -984,11 +1000,16 @@ impl Encoder {
         let low_delay = self.planner.low_delay_hierarchy();
         let flushed = drained && self.state == State::Flushed;
         let goes_on = !ended && (layered || (low_delay && !flushed));
+        let window_extent = if flushed && ended {
+            StreamExtent::Drained(planner.next_display())
+        } else {
+            self.rc_request.extent
+        };
         let group_end = if ended {
             planner.next_display()
         } else {
             let key = planner.window_key();
-            self.config.frame_count_hint.unwrap_or(key).min(key)
+            window_extent.legacy_hint().unwrap_or(key).min(key)
         };
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
@@ -1048,7 +1069,7 @@ impl Encoder {
         let scene = usize::try_from(scene).unwrap_or(usize::MAX);
         let mut sources = self.pending.iter().take(planned.min(scene));
         let repeated_rows = is_screen
-            && matches!(self.config.rate_control, RateControlMode::Vbr { .. })
+            && matches!(self.rc_request.goal, RateGoal::Average { .. })
             && plan.first().is_some_and(GopFrame::is_intra)
             && sources.all(|f| f.mostly_repeated_rows());
         let window: Vec<FramePlanInfo> = plan
@@ -1110,7 +1131,7 @@ impl Encoder {
                 frames: self.block_importance.clone(),
             });
         }
-        let has_cycle = low_delay && self.config.rate_control.has_target_bitrate();
+        let has_cycle = low_delay && self.rc_request.has_target_bitrate();
         if has_cycle && window.len() < LOW_DELAY_CYCLE {
             self.plan_cycle(planner, &window, !ended && !flushed)?;
         } else {
@@ -1254,7 +1275,7 @@ impl Encoder {
     fn finish_temporal_unit(&mut self, display_index: u64) -> Result<()> {
         if let Some(buffer) = &mut self.buffer {
             let overflow = buffer.overflow();
-            if self.config.cbr_padding && overflow > 0 {
+            if self.rc_request.buffer.is_some_and(|b| b.padding) && overflow > 0 {
                 let padding = encode_padding_obu_in_xlayer(
                     overflow.div_ceil(8) as usize,
                     ExtendedLayerId::from_bits(self.config.extended_layer),
@@ -1380,16 +1401,16 @@ impl Encoder {
         let previous = self.rate_control.window_base_qindex().or(self.last_qindex);
         let depth = self.config.bit_depth;
         let max = max_qindex(depth);
-        let screen = self.lookahead.is_screen && !self.custom_rate_control;
-        match (self.config.rate_control, previous) {
-            (_, Some(base)) if self.custom_rate_control => base,
-            (RateControlMode::ConstantQp { qp }, _) => qp,
-            (RateControlMode::Crf { crf }, _) | (RateControlMode::CappedCrf { crf, .. }, None) => {
+        let screen = self.lookahead.is_screen && !self.rc_request.custom_controller;
+        match (self.rc_request.goal, self.rc_request.buffer, previous) {
+            (_, _, Some(base)) if self.rc_request.custom_controller => base,
+            (RateGoal::FixedQp { qp }, _, _) => qp,
+            (RateGoal::Quality { crf }, None, _) | (RateGoal::Quality { crf }, Some(_), None) => {
                 Crf { crf }.base_qindex(depth)
             }
-            (_, Some(base)) => base.min(max),
-            (RateControlMode::Vbr { .. }, _)
-                if screen && self.config.first_pass.iter().all(|&bits| bits == 0) =>
+            (_, _, Some(base)) => base.min(max),
+            (RateGoal::Average { .. }, _, None)
+                if screen && !self.rc_request.evidence.has_first_pass_energy =>
             {
                 let eight = max_qindex(BitDepth::Eight);
                 max - eight + eight / 2
@@ -1497,7 +1518,7 @@ impl RowSetup {
         (config, coded): (&Config, &Config),
         params: &PresetParams,
         coder: IntraFrameCoder,
-        (custom_rate_control, tpl_pyramid): (bool, bool),
+        (rc, tpl_pyramid): (&RateRequest, bool),
         (cancel, shared): (&CancelToken, Arc<flight::Shared>),
         backend: Option<splot_core::simd::SimdBackend>,
     ) -> Result<Self> {
@@ -1509,12 +1530,12 @@ impl RowSetup {
         let pool = coder.pool();
         let mut lookahead = Lookahead::with_backend(coded, params, pool.clone(), backend);
         lookahead.cancel = cancel.clone();
-        let lookahead_frames = lookahead_frames(config, params, custom_rate_control, tpl_pyramid);
-        let held = flight::held_frames(config, params, custom_rate_control)?;
-        let ahead = flight::independent(config, params, custom_rate_control);
+        let lookahead_frames = lookahead_frames(rc, config, params, tpl_pyramid);
+        let held = flight::held_frames(config, params, rc)?;
+        let ahead = flight::independent(config, params, rc);
         Ok(Self {
             coder,
-            planner: gop_planner_with_pyramid(config, params, custom_rate_control, tpl_pyramid)?,
+            planner: gop_planner_with_pyramid(rc, config, params, tpl_pyramid)?,
             lookahead,
             settings: RowSettings {
                 lookahead_frames,
@@ -1522,13 +1543,8 @@ impl RowSetup {
                 xpsnr_aq: params.xpsnr_aq,
                 lambda_pct: params.lambda_pct,
                 tpl_pyramid,
-                dynamic_mini_gop: can_adapt_mini_gop(
-                    config,
-                    params,
-                    custom_rate_control,
-                    tpl_pyramid,
-                ),
-                overlap: overlaps(config, params, custom_rate_control),
+                dynamic_mini_gop: can_adapt_mini_gop(rc, config, params, tpl_pyramid),
+                overlap: overlaps(config, params, rc),
                 flight: Flight::new((shared, ahead, lookahead_frames + held), cancel, pool),
                 global_motion: params.global_motion,
                 temporal_filter: [FrameKind::Key, FrameKind::Base].map(|frame| {
@@ -1552,7 +1568,7 @@ fn row_setups(
     (config, coded): (&Config, &Config),
     [normal, screen]: &[PresetParams; 2],
     seq_header_id: u8,
-    custom_rate_control: bool,
+    rc: &RateRequest,
     (cancel, progress): &(CancelToken, Progress),
 ) -> Result<(RowSetup, Option<Box<RowSetup>>)> {
     let flight = Arc::<flight::Shared>::default();
@@ -1562,8 +1578,8 @@ fn row_setups(
             IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id, backend)?;
         coder.cancel = cancel.clone();
         coder.progress = progress.clone();
-        let tpl_pyramid = effective_tpl_pyramid(config, params, custom_rate_control);
-        let rate_control = (custom_rate_control, tpl_pyramid);
+        let tpl_pyramid = effective_tpl_pyramid(rc, config, params);
+        let rate_control = (rc, tpl_pyramid);
         let mut setup = RowSetup::new(
             (config, coded),
             params,
@@ -1573,8 +1589,8 @@ fn row_setups(
             backend,
         )?;
         setup.lookahead.is_screen = is_screen;
-        let plans_frames_alone = custom_rate_control || !config.first_pass.is_empty();
-        if is_screen || config.rate_control.has_target_bitrate() && plans_frames_alone {
+        let plans_frames_alone = rc.custom_controller || rc.evidence.has_first_pass_energy;
+        if is_screen || rc.has_target_bitrate() && plans_frames_alone {
             setup.planner = setup.planner.with_low_delay_hierarchy(false);
         }
         Ok::<_, Error>(setup)
@@ -1588,50 +1604,35 @@ fn row_setups(
 
 /// The coding-order planner of `config` with the preset `params`.
 pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopPlanner> {
-    gop_planner_with_pyramid(config, params, false, params.tpl_pyramid)
+    let rc = RateRequest::from_config(config);
+    gop_planner_with_pyramid(&rc, config, params, params.tpl_pyramid)
 }
 
-/// The most frames of a mini-GOP that CBR can plan: the largest power of two whose
-/// frames the decoder buffer holds. In a longer one the buffer runs full before the
-/// next base frame, and the bits that arrive after that are lost.
-fn buffer_mini_gop_size(config: &Config) -> u8 {
-    let (RateControlMode::Cbr { buffer_ms, .. } | RateControlMode::CappedCrf { buffer_ms, .. }) =
-        config.rate_control
-    else {
-        return u8::MAX;
-    };
-    let (numerator, denominator) = config.frame_rate;
-    let frames = u64::from(buffer_ms) * u64::from(numerator) / (1000 * u64::from(denominator));
-    1 << frames.clamp(1, 128).ilog2()
-}
-
-pub(crate) fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
+fn base_mini_gop_size_for(rc: &RateRequest, config: &Config, params: &PresetParams) -> u8 {
     if config.embedded_layers > 1 {
         1
-    } else if config.rate_control.has_target_bitrate() {
-        params
-            .bitrate_mini_gop_size
-            .min(buffer_mini_gop_size(config))
+    } else if rc.has_target_bitrate() {
+        params.bitrate_mini_gop_size.min(rc.buffer_mini_gop_size())
     } else {
         params.mini_gop_size
     }
 }
 
-fn effective_tpl_pyramid(
-    config: &Config,
-    params: &PresetParams,
-    custom_rate_control: bool,
-) -> bool {
-    params.tpl_pyramid && !custom_rate_control && base_mini_gop_size(config, params) > 2
+pub(crate) fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
+    base_mini_gop_size_for(&RateRequest::from_config(config), config, params)
+}
+
+fn effective_tpl_pyramid(rc: &RateRequest, config: &Config, params: &PresetParams) -> bool {
+    params.tpl_pyramid && !rc.custom_controller && base_mini_gop_size_for(rc, config, params) > 2
 }
 
 fn can_adapt_mini_gop(
+    rc: &RateRequest,
     config: &Config,
     params: &PresetParams,
-    custom_rate_control: bool,
     tpl_pyramid: bool,
 ) -> bool {
-    !custom_rate_control
+    !rc.custom_controller
         && tpl_pyramid
         && !config.decoder_model
         && config.embedded_layers <= 1
@@ -1649,31 +1650,31 @@ const BITRATE_MINI_GOP_FRAMES: u8 = 16;
 /// The most frames that a mini-GOP grows to, `None` when it keeps the size of
 /// the preset.
 fn longest_mini_gop(
+    rc: &RateRequest,
     config: &Config,
     params: &PresetParams,
-    custom_rate_control: bool,
     tpl_pyramid: bool,
 ) -> Option<u8> {
-    let base = base_mini_gop_size(config, params);
-    let longest = base.max(if config.rate_control.has_target_bitrate() {
-        BITRATE_MINI_GOP_FRAMES.min(buffer_mini_gop_size(config))
+    let base = base_mini_gop_size_for(rc, config, params);
+    let longest = base.max(if rc.has_target_bitrate() {
+        BITRATE_MINI_GOP_FRAMES.min(rc.buffer_mini_gop_size())
     } else {
         32
     });
     (base > 2
-        && can_adapt_mini_gop(config, params, custom_rate_control, tpl_pyramid)
+        && can_adapt_mini_gop(rc, config, params, tpl_pyramid)
         && params.ref_slots() >= params.required_slots(longest))
     .then_some(longest)
 }
 
 fn gop_planner_with_pyramid(
+    rc: &RateRequest,
     config: &Config,
     params: &PresetParams,
-    custom_rate_control: bool,
     tpl_pyramid: bool,
 ) -> Result<GopPlanner> {
-    let longest = longest_mini_gop(config, params, custom_rate_control, tpl_pyramid);
-    let mini_gop_size = longest.unwrap_or_else(|| base_mini_gop_size(config, params));
+    let longest = longest_mini_gop(rc, config, params, tpl_pyramid);
+    let mini_gop_size = longest.unwrap_or_else(|| base_mini_gop_size_for(rc, config, params));
     let switch_kind = crate::gop::SwitchKind::from_preset(params.switch_type)?;
     let max_tlayer_id = if config.single_picture {
         0
@@ -1700,8 +1701,8 @@ fn gop_planner_with_pyramid(
             Some(config.keyint)
         })
         .with_embedded_layers(config.embedded_layers)
-        .with_reference_layers(reference_layers(config, params))
-        .with_free_siblings(overlaps(config, params, custom_rate_control))
+        .with_reference_layers(reference_layers(rc, config, params))
+        .with_free_siblings(overlaps(config, params, rc))
         .with_adapt_ref_layers(longest.is_some())
         .with_bru(config.bru))
 }
@@ -1711,12 +1712,8 @@ fn gop_planner_with_pyramid(
 /// whole pyramid, repeats have their own plan, and an open-loop key or a switch
 /// frame ends the references of the frames that a run codes next to it: these
 /// have no limit.
-const fn reference_layers(config: &Config, params: &PresetParams) -> u8 {
-    let quality = matches!(
-        config.rate_control,
-        RateControlMode::ConstantQp { .. } | RateControlMode::Crf { .. }
-    );
-    if quality
+const fn reference_layers(rc: &RateRequest, config: &Config, params: &PresetParams) -> u8 {
+    if rc.has_unbounded_quality_goal()
         && config.embedded_layers <= 1
         && params.mini_gop_size > 1
         && params.max_tlayer_id == 0
@@ -1735,17 +1732,17 @@ const fn reference_layers(config: &Config, params: &PresetParams) -> u8 {
 /// the result of a wave changes the next wave. It does for a custom rate
 /// controller, for the [`crate::warp::WarpGate`] of `warp = 3` and for bridge
 /// frames.
-pub(crate) fn overlaps(config: &Config, params: &PresetParams, custom_rate_control: bool) -> bool {
-    !custom_rate_control
+pub(crate) fn overlaps(config: &Config, params: &PresetParams, rc: &RateRequest) -> bool {
+    !rc.custom_controller
         && params.warp < 3
         && !config.bridge_frames
-        && reference_layers(config, params) != u8::MAX
+        && reference_layers(rc, config, params) != u8::MAX
 }
 
 /// The lookahead of VBR and CBR at every key interval: three of their longest
 /// mini-GOPs and ten more frames. Their rate controllers plan all of it.
-fn bitrate_lookahead_frames(config: &Config, params: &PresetParams) -> usize {
-    3 * usize::from(base_mini_gop_size(config, params).max(BITRATE_MINI_GOP_FRAMES)) + 10
+fn bitrate_lookahead_frames(rc: &RateRequest, config: &Config, params: &PresetParams) -> usize {
+    3 * usize::from(base_mini_gop_size_for(rc, config, params).max(BITRATE_MINI_GOP_FRAMES)) + 10
 }
 
 /// The frames after the last base frame that overlapping mini-GOPs show to the temporal
@@ -1758,24 +1755,24 @@ const FRAMES_AFTER_BASE: usize = 4;
 /// next is planned, which then sees [`FRAMES_AFTER_BASE`] too. With a target
 /// bitrate and hidden frames, [`bitrate_lookahead_frames`] if that is more.
 fn lookahead_frames(
+    rc: &RateRequest,
     config: &Config,
     params: &PresetParams,
-    custom_rate_control: bool,
     tpl_pyramid: bool,
 ) -> usize {
-    let overlap = overlaps(config, params, custom_rate_control);
+    let overlap = overlaps(config, params, rc);
     let after_base = if overlap { FRAMES_AFTER_BASE } else { 0 };
     let mini_gop_size = usize::from(params.mini_gop_size);
-    let run = if reference_layers(config, params) == u8::MAX {
+    let run = if reference_layers(rc, config, params) == u8::MAX {
         0
     } else {
         2 * mini_gop_size + after_base
     };
     let mut frames = run.max(usize::from(params.lookahead_frames));
-    if config.rate_control.has_target_bitrate() && mini_gop_size > 1 {
-        frames = frames.max(bitrate_lookahead_frames(config, params));
+    if rc.has_target_bitrate() && mini_gop_size > 1 {
+        frames = frames.max(bitrate_lookahead_frames(rc, config, params));
     }
-    if let Some(longest) = longest_mini_gop(config, params, custom_rate_control, tpl_pyramid) {
+    if let Some(longest) = longest_mini_gop(rc, config, params, tpl_pyramid) {
         let longest = usize::from(longest);
         let next = if overlap { longest } else { longest / 2 };
         frames = frames.max(longest + next + after_base);
@@ -1784,32 +1781,7 @@ fn lookahead_frames(
 }
 
 fn rate_controller(config: &Config) -> Result<Box<dyn RateController + Send>> {
-    Ok(match config.rate_control {
-        RateControlMode::ConstantQp { qp } => Box::new(ConstantQp { qp }),
-        RateControlMode::Crf { crf } => Box::new(Crf { crf }),
-        RateControlMode::CappedCrf {
-            crf,
-            max_bitrate_kbps,
-            buffer_ms,
-            initial_ms,
-        } => {
-            let buffer = (buffer_ms, initial_ms);
-            let cbr = Cbr::new(max_bitrate_kbps, buffer, config.frame_rate)?;
-            Box::new(cbr.capped(Crf { crf }.base_qindex(config.bit_depth)))
-        }
-        RateControlMode::Vbr { bitrate_kbps } => {
-            Box::new(Vbr::new(bitrate_kbps, config.frame_rate)?.with_first_pass(&config.first_pass))
-        }
-        RateControlMode::Cbr {
-            bitrate_kbps,
-            buffer_ms,
-            initial_ms,
-        } => Box::new(Cbr::new(
-            bitrate_kbps,
-            (buffer_ms, initial_ms),
-            config.frame_rate,
-        )?),
-    })
+    RateRequest::from_config(config).build_controller(&config.first_pass)
 }
 
 /// What `window` has planned about `frame`.

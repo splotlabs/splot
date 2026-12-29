@@ -16,15 +16,15 @@ use splot_parallel::ThreadCount;
 use splot_recon::BitDepth;
 
 use super::ccso::{CcsoInput, class_sums};
-use super::cdef_rate;
 use super::samples::{FilterFrames, Stage};
+use super::{CdefUnit, cdef_indices};
 use crate::config::{Config, RateControlMode, TileLayout};
 use crate::encoder::CodedFrame;
 use crate::frame::{SourceFrame, by_depth};
 use crate::intra_frame::IntraFrameCoder;
 use crate::padded_source::Source;
 use crate::preset::Preset;
-use crate::rd::Lambda;
+use crate::rd::{Bits, Lambda, RdCost};
 use crate::test_support::{
     assert_same_samples, avm_decode, avm_decoder, decode, recon_bytes, required_avm_decoder,
     tool_overrides,
@@ -234,10 +234,87 @@ fn gdf_skips_frames_with_a_lossless_segment() {
     assert!(errors);
 }
 
+/// A unit takes the set of least error unless the `cdef_idx` of another one
+/// saves more; the CDFs adapt from unit to unit and one set codes no index.
 #[test]
-fn more_cdef_sets_cost_more_bits() {
-    let rates: Vec<_> = (1..=8).map(|sets| cdef_rate(sets, 10)).collect();
-    assert!(rates.windows(2).all(|pair| pair[0] < pair[1]));
+fn cdef_indices_weigh_error_against_the_adapting_rate() {
+    let mut cdfs = vec![vec![16384, 0, 0]; 4];
+    cdfs.extend((3..=8u16).map(|sets| {
+        let row = (1..sets - 1).map(|symbol| symbol * (32768 / (sets - 1)));
+        row.chain([0, 0]).collect()
+    }));
+    let lambda = Lambda::from_qindex(160, BitDepth::Eight).unwrap();
+    let bit = lambda.sse_per_bit_q16() >> 16;
+    let tile: Vec<_> = (0..12usize)
+        .map(|unit| CdefUnit {
+            unit,
+            neighbors: [unit.checked_sub(1), None],
+        })
+        .collect();
+    let run = |sets: usize, sse: &dyn Fn(usize, usize) -> u64| {
+        cdef_indices(
+            sets,
+            (core::slice::from_ref(&tile), 12),
+            (&cdfs, lambda),
+            sse,
+        )
+        .unwrap()
+    };
+    for (sets, least, margin, expected) in [
+        (1, 0, 0, 0),
+        (2, 1, 100, 1),
+        (3, 2, 100, 2),
+        (8, 5, 100, 5),
+        (3, 2, 0, 0),
+        (8, 5, 1, 0),
+    ] {
+        let sse = |_, set| 1000 * bit + if set == least { 0 } else { margin * bit };
+        let (cost, indices) = run(sets, &sse);
+        assert_eq!(
+            indices,
+            [Some(expected); 12],
+            "{sets} sets, margin {margin}"
+        );
+        let error = RdCost {
+            distortion: 12 * sse(0, expected),
+            rate: Bits(0),
+        }
+        .cost(lambda);
+        assert_eq!(cost > error, sets > 1, "{sets} sets, margin {margin}");
+    }
+    let (_, indices) = run(2, &|unit, set| {
+        if unit < 11 && set == 1 {
+            100 * bit
+        } else {
+            bit / 4 * (1 - set as u64)
+        }
+    });
+    assert_eq!(
+        indices,
+        [Some(0); 12],
+        "the last unit follows the adapted CDF"
+    );
+}
+
+/// A leaf larger than 64x64 codes one `cdef_idx` for all units it covers
+/// (§ 5.20.10.1). The search gives those one index, so the tile writer codes the
+/// searched index of every unit, also with CDEF on skipped blocks.
+#[test]
+fn cdef_codes_the_searched_index_of_large_leaves() {
+    let yuv420 = splot_recon::PixelFormat::Yuv420;
+    let case = (328, 264, BitDepth::Eight, yuv420, 6, 120);
+    for on_skip in ["0", "1"] {
+        let overrides = [
+            ("mini_gop_size", "4"),
+            ("max_block_log2", "7"),
+            ("cdef_pairs", "16"),
+            ("fast_filter_search", "0"),
+            ("cdef_on_skip_mode", on_skip),
+        ];
+        let (_, counts) = encode_stream_with_counts(case, 5, 1, &overrides);
+        assert_eq!(counts.cdef_changed, 0, "mode {on_skip}: {counts:?}");
+        assert!(counts.cdef_shared > 0, "mode {on_skip}: {counts:?}");
+    }
 }
 
 /// AVM decodes every filtered frame to the splot output.
@@ -540,6 +617,8 @@ fn parallel_cdef_and_deblocking_match_across_thread_counts() {
 struct FilterCounts {
     deblock: usize,
     cdef: usize,
+    cdef_shared: usize,
+    cdef_changed: usize,
     ccso_variants: usize,
     wiener_fits: usize,
     gdf_candidates: usize,
@@ -553,6 +632,8 @@ impl FilterCounts {
         Self {
             deblock: get(&counts.deblock_total),
             cdef: get(&counts.cdef_total),
+            cdef_shared: get(&counts.cdef_shared),
+            cdef_changed: get(&counts.cdef_changed),
             ccso_variants: get(&counts.ccso_variants),
             wiener_fits: get(&counts.wiener_fits),
             gdf_candidates: get(&counts.gdf_candidates),
@@ -957,25 +1038,6 @@ fn avm_decodes_fast_filter_search_frames_like_splot() {
             );
         }
     }
-}
-
-#[test]
-fn refine_cdef_sets_moves_stale_set_and_puts_majority_at_index_zero() {
-    let candidates = [(0u8, 0u8), (4, 1), (8, 2), (12, 4)];
-    let mut sse = vec![vec![(10_000u64, 10_000u64); 6]; 4];
-    for u in 0..4 {
-        sse[1][u] = (100, 100);
-        sse[2][u] = (4_000, 4_000);
-    }
-    for u in 4..6 {
-        sse[3][u] = (100, 100);
-        sse[2][u] = (4_000, 4_000);
-    }
-    let lambda = Lambda::from_qindex(160, BitDepth::Eight).unwrap();
-    let (_, sets, assign) =
-        super::refine_cdef_sets(&[(2, 2), (3, 3)], &sse, &candidates, (true, false), lambda);
-    assert_eq!(sets, vec![(1, 1), (3, 3)]);
-    assert_eq!(assign, vec![0, 0, 0, 0, 1, 1]);
 }
 
 const CDEF_REFINE_OVERRIDES: &[(&str, &str)] = &[

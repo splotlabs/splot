@@ -223,7 +223,7 @@ fn stats_compare_filtered_frames_with_the_input() {
 #[test]
 fn a_zero_count_or_strength_codes_the_unfiltered_stream() {
     let stream =
-        |sets: &[(&str, &str)]| tf_stream(config(72, 40, BitDepth::Eight, 9, 255), sets, 1);
+        |sets: &[(&str, &str)]| tf_stream(config(72, 40, BitDepth::Eight, 9, 200), sets, 1);
     let off = stream(&[("tf_frames", "0")]);
     assert!(off.filtered.is_empty());
     assert!(stream(&ON).units != off.units, "the filter is on");
