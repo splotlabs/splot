@@ -36,7 +36,7 @@ license = "NTIA/ITS, research purposes only"
 path = "DrivingPOV_1280x720p_5994_10bit_420.y4m"
 folder = "a3_720p"
 input_sha256 = "4ac81b4d36f7e20c2f3796114824b8009d18aa39e16c0dbedcd4b19532905a7e"
-license = "Netflix, CC BY-NC-ND 4.0"
+license = "Netflix, Creative Commons Attribution-NonCommercial-NoDerivatives 4.0"
 
 [[stream]]
 path = "PedestrianArea_1920x1080p25.y4m"
