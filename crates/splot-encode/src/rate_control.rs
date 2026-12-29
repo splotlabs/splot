@@ -18,6 +18,7 @@ mod ledger;
 mod opening;
 pub(crate) mod probe;
 mod tail;
+mod value;
 use opening::{Carry, Entry, Exit, Opening, Page};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -1815,6 +1816,7 @@ pub struct FirstPass {
     bits: Vec<u64>,
     costs: Option<probe::ReusedCosts>,
     tail: Option<tail::Tail>,
+    value: Option<value::Value>,
 }
 
 impl FirstPass {
@@ -1824,10 +1826,13 @@ impl FirstPass {
     /// Returns a configuration or encoder setup error.
     pub fn new(config: &crate::Config) -> Result<Self> {
         let costs = probe::ReusedCosts::new(config)?;
+        let tail = tail::Tail::trial(costs.is_some())?;
+        let value = value::Value::trial(costs.is_some() || tail.is_some())?;
         Ok(Self {
             encoder: crate::Encoder::analysis(config)?,
             bits: Vec::new(),
-            tail: tail::Tail::trial(costs.is_some())?,
+            tail,
+            value,
             costs,
         })
     }
@@ -1882,6 +1887,12 @@ impl FirstPass {
                 }
             }
         }
+        if let Some(value) = self.value {
+            let applied = value.apply(&mut self.bits);
+            if rows.is_some() {
+                eprintln!("group-value applied={applied}");
+            }
+        }
         Ok((self.bits, rows))
     }
 
@@ -1893,10 +1904,13 @@ impl FirstPass {
                 .map_err(|error| self.encoder.fail(error));
         }
         while let Some(packet) = self.encoder.receive_packet()? {
-            if let Some(tail) = &mut self.tail
-                && packet.frame_type == FrameType::Key
-            {
-                tail.key(packet.display_index, packet.random_access);
+            if packet.frame_type == FrameType::Key {
+                if let Some(tail) = &mut self.tail {
+                    tail.key(packet.display_index, packet.random_access);
+                }
+                if let Some(value) = &mut self.value {
+                    value.key(packet.display_index, packet.random_access);
+                }
             }
             for stats in packet.stats {
                 let Some(bits) = usize::try_from(stats.display_index)
@@ -1907,6 +1921,9 @@ impl FirstPass {
                         what: "first-pass statistics outside the accepted input",
                     }));
                 };
+                if let Some(value) = &mut self.value {
+                    value.sample(stats.display_index as usize, stats.xpsnr_y, *bits != 0);
+                }
                 *bits = bits.saturating_add(stats.bits);
             }
         }
