@@ -1003,9 +1003,11 @@ impl Encoder {
             noise: tpl::quantization_noise(base, self.config.bit_depth),
             xpsnr_aq: self.row.xpsnr_aq,
         };
-        let model = tpl::analyze(&mut self.lookahead, &plan, coded_before, tpl_opts);
-        self.visibility_level.add(&model);
-        let moves_frames = !self.config.rate_control.has_target_bitrate() && !self.lookahead.is_screen;
+        let mut model = tpl::analyze(&mut self.lookahead, &plan, coded_before, tpl_opts);
+        if !self.config.rate_control.has_target_bitrate() && !self.lookahead.is_screen {
+            self.visibility_level
+                .move_frames(&mut model, self.row.xpsnr_aq);
+        }
         self.cancel.check()?;
         if let Some(fields) = self.lookahead.fields() {
             self.coder.set_open_loop_motion(fields);
@@ -1059,10 +1061,6 @@ impl Encoder {
                     .config
                     .scheduled_dimensions(frame.display_index)
                     .is_some_and(|dims| dims != max_size);
-                let mut offset = model.qindex_offset;
-                if moves_frames {
-                    offset += self.visibility_level.qindex_offset(&model, self.row.xpsnr_aq);
-                }
                 if !scaled && !model.block_importance.is_empty() {
                     self.block_importance
                         .insert(frame.display_index, model.block_importance);
@@ -1072,7 +1070,7 @@ impl Encoder {
                 } else {
                     (FrameType::Inter, 0)
                 };
-                let offset = if scaled { 0 } else { offset };
+                let offset = if scaled { 0 } else { model.qindex_offset };
                 let source = self.pending.get((frame.display_index - next) as usize);
                 let (complexity, min_complexity) = source
                     .filter(|_| is_screen && frame_type == FrameType::Key)
