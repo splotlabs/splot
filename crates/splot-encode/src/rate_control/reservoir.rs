@@ -3,6 +3,7 @@
 
 //! Unified temporal-unit leaky-bucket reservoir for CBR and capped CRF.
 
+use super::allocator::clock_total;
 use super::contract::BufferConstraint;
 
 /// Failure returned by [`Reservoir`] when strict buffer invariants fail.
@@ -12,25 +13,6 @@ pub(crate) enum ReservoirError {
     InvalidArgument,
     /// Temporal unit size exceeds prior credit before refill.
     Infeasible { needed: u64, credit: u64 },
-}
-
-/// Total target bits for `ticks` display intervals at `(bps, fps_num, fps_den)`
-/// rounded half-up: `(2 * ticks * bps * fps_den + fps_num) / (2 * fps_num)`.
-pub(crate) fn clock_total(ticks: u64, bps: u64, (fps_num, fps_den): (u32, u32)) -> u64 {
-    if ticks == 0 || bps == 0 || fps_num == 0 || fps_den == 0 {
-        return 0;
-    }
-    let den = u128::from(fps_num);
-    let total = u128::from(ticks)
-        .checked_mul(u128::from(bps))
-        .and_then(|v| v.checked_mul(u128::from(fps_den)))
-        .and_then(|v| v.checked_mul(2))
-        .and_then(|v| v.checked_add(den))
-        .map(|v| v / (2 * den));
-    match total {
-        Some(bits) => u64::try_from(bits).unwrap_or(u64::MAX),
-        None => u64::MAX,
-    }
 }
 
 /// Temporal-unit buffer with one refill tick per completed output unit.

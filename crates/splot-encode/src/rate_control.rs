@@ -22,9 +22,11 @@ use splot_recon::{BitDepth, max_quantizer_index, quantizer_value};
 use crate::error::{Error, Result};
 use crate::stats::FrameStats;
 
+pub(crate) mod allocator;
 pub(crate) mod contract;
 pub(crate) mod ledger;
 pub(crate) mod reservoir;
+use allocator::{AllocatorError, clock_total_u128};
 #[cfg(test)]
 pub(crate) use contract::BufferConstraint;
 pub(crate) use contract::{RateGoal, RateRequest, StreamExtent};
@@ -75,6 +77,10 @@ pub struct FramePlanInfo {
     pub(crate) repeated_rows: bool,
     /// Exclusive display index of the next key, scene boundary or input end.
     pub(crate) group_end: u64,
+    /// Verified/drained/hinted stream extent for this planning step.
+    pub(crate) window_extent: StreamExtent,
+    /// Remaining conserved budget (`T(N) - committed - other_live_reservations`).
+    pub(crate) conserved_budget: Option<i128>,
 }
 
 /// Picks per-frame quantizers and learns from the coded result.
@@ -362,6 +368,7 @@ fn frame_bits(bitrate_kbps: u32, (numerator, denominator): (u32, u32)) -> u64 {
 
 /// Returns `floor(target * bits / total)` up to `MAX_FRAME_BITS`. When the
 /// product exceeds 128 bits, compare both halves to determine each bit.
+#[cfg(test)]
 fn frame_share(target: u128, bits: u64, total: u128) -> u64 {
     let (lo, hi) = target.carrying_mul(u128::from(bits), 0);
     if hi == 0 {
@@ -400,6 +407,8 @@ fn least_budget(target: u64, is_last: bool) -> u64 {
 #[derive(Debug, Clone)]
 pub struct Vbr {
     frame_bits: u64,
+    bps: u64,
+    frame_rate: (u32, u32),
     /// Smallest number of frames that repay the drift.
     horizon: i64,
     /// Largest underspend and overspend the drift holds.
@@ -427,6 +436,7 @@ pub struct Vbr {
     /// The qindex of the last key or base frame, which the next base frame predicts from.
     base_reference: Option<u16>,
     budgets: Vec<u64>,
+    prefix_budgets: Vec<u128>,
     screen_ref_qp: u16,
     screen_key_weight: u128,
     screen_inter_weight: u128,
@@ -447,12 +457,26 @@ impl Vbr {
         let frame_bits = frame_bits(bitrate_kbps, frame_rate);
         let limit = |frames: i64| frames.saturating_mul(frame_bits as i64);
         let limits = (limit(VBR_HORIZON_FRAMES), limit(VBR_DEBT_FRAMES));
-        Ok(Self::with_limits(frame_bits, VBR_HORIZON_FRAMES, limits))
+        Ok(Self::with_limits(
+            frame_bits,
+            u64::from(bitrate_kbps) * 1000,
+            frame_rate,
+            VBR_HORIZON_FRAMES,
+            limits,
+        ))
     }
 
-    fn with_limits(frame_bits: u64, horizon: i64, drift_limits: (i64, i64)) -> Self {
+    fn with_limits(
+        frame_bits: u64,
+        bps: u64,
+        frame_rate: (u32, u32),
+        horizon: i64,
+        drift_limits: (i64, i64),
+    ) -> Self {
         Self {
             frame_bits,
+            bps,
+            frame_rate,
             horizon,
             drift_limits,
             model_q8: [[[None; 2]; CLASSES]; 2],
@@ -469,6 +493,7 @@ impl Vbr {
             open: OpenPlan::default(),
             base_reference: None,
             budgets: Vec::new(),
+            prefix_budgets: Vec::new(),
             screen_ref_qp: u16::MAX,
             screen_key_weight: 0,
             screen_key_limit: 0,
@@ -482,11 +507,30 @@ impl Vbr {
     #[must_use]
     pub fn with_first_pass(mut self, first_pass: &[u64]) -> Self {
         let total: u128 = first_pass.iter().map(|&bits| u128::from(bits)).sum();
-        let target = u128::from(self.frame_bits) * first_pass.len() as u128;
         self.budgets.clear();
+        self.prefix_budgets.clear();
         if total > 0 {
-            let share = |&bits| frame_share(target, bits, total);
-            self.budgets.extend(first_pass.iter().map(share));
+            let target = clock_total_u128(first_pass.len() as u64, self.bps, self.frame_rate);
+            let weights: Vec<u128> = first_pass.iter().map(|&bits| u128::from(bits)).collect();
+            let durations = vec![1u128; first_pass.len()];
+            let floors = vec![0u128; first_pass.len()];
+            let caps = vec![u128::from(MAX_FRAME_BITS); first_pass.len()];
+            if let Ok((grants, _)) = allocator::allocate(
+                i128::try_from(target).unwrap_or(i128::MAX),
+                &weights,
+                &durations,
+                &floors,
+                &caps,
+            ) {
+                let mut acc = 0u128;
+                self.prefix_budgets.push(0);
+                for grant in grants {
+                    let g = grant.min(u128::from(MAX_FRAME_BITS)) as u64;
+                    self.budgets.push(g);
+                    acc = acc.saturating_add(u128::from(g));
+                    self.prefix_budgets.push(acc);
+                }
+            }
         }
         self
     }
@@ -497,6 +541,92 @@ impl Vbr {
             .and_then(|i| self.budgets.get(i))
             .copied()
             .unwrap_or(self.frame_bits)
+    }
+
+    fn target_range(&self, start: u64, end: u64) -> u128 {
+        if end <= start {
+            return 0;
+        }
+        if self.horizon == 1 {
+            return u128::from(self.frame_bits) * u128::from(end - start);
+        }
+        if self.budgets.is_empty() {
+            return clock_total_u128(end, self.bps, self.frame_rate)
+                .saturating_sub(clock_total_u128(start, self.bps, self.frame_rate));
+        }
+        let fp_len = self.budgets.len() as u64;
+        let fp_start = usize::try_from(start.min(fp_len)).unwrap_or(self.budgets.len());
+        let fp_end = usize::try_from(end.min(fp_len)).unwrap_or(self.budgets.len());
+        let fp_sum = self.prefix_budgets[fp_end] - self.prefix_budgets[fp_start];
+        let tail_start = start.max(fp_len);
+        let tail_sum = if end > tail_start {
+            clock_total_u128(end, self.bps, self.frame_rate).saturating_sub(clock_total_u128(
+                tail_start,
+                self.bps,
+                self.frame_rate,
+            ))
+        } else {
+            0
+        };
+        fp_sum.saturating_add(tail_sum)
+    }
+
+    fn conserved_natural_budget(
+        &self,
+        window: &[FramePlanInfo],
+        end: u64,
+        total_frames: u64,
+        free_bits: i128,
+        window_target: u128,
+    ) -> i64 {
+        let future_frames = total_frames.saturating_sub(end);
+        let min_window = (window_target / 4).max(1);
+        let max_window = window_target.saturating_mul(2).max(min_window);
+        if future_frames == 0 {
+            let max_tail = if window.len() > 17
+                && free_bits > i128::try_from(window_target).unwrap_or(i128::MAX)
+            {
+                let wt = i128::try_from(window_target).unwrap_or(i128::MAX);
+                let surplus = free_bits - wt;
+                let damped = wt.saturating_add(
+                    surplus * i128::from(VBR_HORIZON_FRAMES) / i128::from(window.len() as i64),
+                );
+                damped.min(i128::try_from(max_window).unwrap_or(i128::MAX))
+            } else {
+                i128::try_from(max_window).unwrap_or(i128::MAX)
+            };
+            return free_bits.clamp(0, max_tail) as i64;
+        }
+        let future_target = self.target_range(end, total_frames);
+        let f_floor = future_target / 4;
+        let f_cap = future_target.saturating_mul(2).max(f_floor);
+        let weights = [window_target, future_target];
+        let durations = [
+            u128::from(window.len().max(1) as u64),
+            u128::from(future_frames),
+        ];
+        match allocator::allocate(
+            free_bits,
+            &weights,
+            &durations,
+            &[min_window, f_floor],
+            &[max_window, f_cap],
+        ) {
+            Ok((grants, _)) => grants[0].clamp(min_window, max_window) as i64,
+            Err(AllocatorError::InvalidArgument | AllocatorError::Infeasible { .. }) => {
+                let remaining_target = window_target.saturating_add(future_target);
+                let deficit = i128::try_from(remaining_target)
+                    .unwrap_or(i128::MAX)
+                    .saturating_sub(free_bits);
+                let frames = window.len().max(1) as i64;
+                let horizon = frames.max(VBR_DEBT_FRAMES);
+                let repaid = deficit * i128::from(frames) / i128::from(horizon);
+                (i128::try_from(window_target).unwrap_or(i128::MAX) - repaid).clamp(
+                    i128::try_from(min_window).unwrap_or(i128::MAX),
+                    i128::try_from(max_window).unwrap_or(i128::MAX),
+                ) as i64
+            }
+        }
     }
 
     fn single_pass_vbr(&self) -> bool {
@@ -676,10 +806,12 @@ impl Vbr {
     }
 
     /// The position of the frame in the open plan, if all frames before it are coded
-    /// and there is one. The frames from there on can be fitted to actual sizes.
-    fn next_layer(&self, info: &FramePlanInfo) -> Option<usize> {
+    /// and there is one. The frames from there on can be fitted to actual sizes. `info`
+    /// replaces what the plan holds of the frame, an estimate in a low-delay cycle.
+    fn next_layer(&mut self, info: &FramePlanInfo) -> Option<usize> {
         let is_next = |frame: &FramePlanInfo| frame.frame_index == info.frame_index;
         let at = self.open.frames.iter().position(is_next)?;
+        self.open.frames[at] = *info;
         (at > 0 && self.planned.is_empty()).then_some(at)
     }
 
@@ -716,6 +848,7 @@ impl Vbr {
         (is_first, ending): (bool, bool),
         frames: i64,
         target: i64,
+        conserved_excess: Option<i128>,
     ) {
         let max = highest_base(window, first.bit_depth);
         let is_cbr = self.horizon == 1;
@@ -729,7 +862,9 @@ impl Vbr {
                 let q = with_offset(base, info.qindex_offset, info.bit_depth);
                 let bits = self.predict(info, q);
                 let charge = if info.frame_type == FrameType::Key {
-                    let span = if single_pass {
+                    let span = if ending {
+                        info.group_end.saturating_sub(info.display_index).max(1)
+                    } else if single_pass {
                         info.group_end
                             .saturating_sub(info.display_index)
                             .clamp(short_h, key_h)
@@ -766,11 +901,14 @@ impl Vbr {
         let mut eff_excess = i128::from(if is_cbr {
             self.drift
         } else {
-            self.excess.clamp(-cap, cap)
+            conserved_excess
+                .unwrap_or(i128::from(self.excess))
+                .clamp(-i128::from(cap), i128::from(cap)) as i64
         });
         if ending {
             let tolerance = i128::from(first.display_index) * i128::from(self.frame_bits) / 50;
-            eff_excess = eff_excess.min((i128::from(self.excess) - tolerance).max(0));
+            let raw_excess = conserved_excess.unwrap_or(i128::from(self.excess));
+            eff_excess = eff_excess.min((raw_excess - tolerance).max(0));
         }
         let has_key = window.iter().any(|f| f.frame_type == FrameType::Key);
         let all_flat = !has_key && window.iter().all(is_flat);
@@ -876,33 +1014,55 @@ impl RateController for Vbr {
         } else {
             usize::MAX
         };
+        let verified_total = first.window_extent.verified_total();
         let ending = end <= self.planned_end && window.len() <= last;
         self.planned_end = self.planned_end.max(end);
         let frames = i64::try_from(window.len()).unwrap_or(i64::MAX);
         let start = first.display_index;
+        let conserved = if self.horizon != 1 {
+            verified_total.zip(first.conserved_budget)
+        } else {
+            None
+        };
         if is_page {
             self.debt_end = start.saturating_add(VBR_DEBT_FRAMES as u64);
             self.open.frames.clear();
-            self.plan_screen_window(window, first, (is_first, ending), frames, target);
+            let conserved_excess = conserved.map(|(total_frames, free_bits)| {
+                let remaining_target =
+                    (target as u128).saturating_add(self.target_range(end, total_frames));
+                i128::try_from(remaining_target).unwrap_or(i128::MAX) - free_bits
+            });
+            self.plan_screen_window(
+                window,
+                first,
+                (is_first, ending),
+                frames,
+                target,
+                conserved_excess,
+            );
             return;
         }
         if self.horizon != 1 {
             let planned = frames.saturating_mul(self.frame_bits as i64);
             self.drift_limits.1 = self.drift_limits.1.max(planned);
         }
-        let horizon = if ending {
-            frames
-        } else if start < self.debt_end {
-            frames.max(VBR_DEBT_FRAMES)
+        let budget = if let Some((total_frames, free_bits)) = conserved {
+            self.conserved_natural_budget(window, end, total_frames, free_bits, target as u128)
         } else {
-            frames.max(self.horizon)
+            let horizon = if ending {
+                frames
+            } else if start < self.debt_end {
+                frames.max(VBR_DEBT_FRAMES)
+            } else {
+                frames.max(self.horizon)
+            };
+            let drift = self.window_drift(window, ending);
+            let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));
+            target.saturating_sub(repaid as i64).clamp(
+                least_budget(target as u64, ending) as i64,
+                target.saturating_mul(2),
+            )
         };
-        let drift = self.window_drift(window, ending);
-        let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));
-        let budget = target.saturating_sub(repaid as i64).clamp(
-            least_budget(target as u64, ending) as i64,
-            target.saturating_mul(2),
-        );
         let max = highest_base(window, first.bit_depth);
         let desired = self.fit_window(window, budget as u64, max);
         let inter = first.frame_type == FrameType::Inter;
@@ -1035,7 +1195,13 @@ impl Cbr {
         let initial_bits = u64::from(bitrate_kbps) * u64::from(initial_ms);
         let frame_bits = frame_bits(bitrate_kbps, frame_rate);
         let half = buffer_bits as i64 / 2;
-        let mut vbr = Vbr::with_limits(frame_bits, 1, (half, half));
+        let mut vbr = Vbr::with_limits(
+            frame_bits,
+            u64::from(bitrate_kbps) * 1000,
+            frame_rate,
+            1,
+            (half, half),
+        );
         vbr.drift = (half - initial_bits as i64).clamp(-half, half);
         Ok(Self {
             vbr,

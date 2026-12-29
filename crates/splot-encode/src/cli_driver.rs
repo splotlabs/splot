@@ -689,13 +689,17 @@ pub fn run(
         .map(|file| reader.frames_in(file.len()));
     let extent = input_stream_extent(file_frames, limit);
     let frames = extent.legacy_hint();
-    config.frame_count_hint = frames;
+    config.frame_count_hint = extent.verified_total();
     let mut setup = config.clone();
+    let mut verified_extent = extent;
     if let Some(mut input) = analysis_input {
         ctx(config.validate(), || {
             "failed to create the encoder".to_owned()
         })?;
         setup.first_pass = first_pass(&mut reader, &config, limit, on_event)?;
+        let accepted = setup.first_pass.len() as u64;
+        setup.frame_count_hint = Some(accepted);
+        verified_extent = StreamExtent::Verified(accepted);
         ctx(input.rewind(), || {
             "failed to rewind the two-pass input".to_owned()
         })?;
@@ -705,7 +709,7 @@ pub fn run(
         }
     }
     let accepted = setup.first_pass.len() as u64;
-    let mut encoder = ctx(Encoder::new(setup), || {
+    let mut encoder = ctx(Encoder::new_with_extent(setup, verified_extent), || {
         "failed to create the encoder".to_owned()
     })?;
     on_event(EncodeEvent::Pass {

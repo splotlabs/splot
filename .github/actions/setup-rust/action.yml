@@ -69,10 +69,10 @@ runs:
           fi
         fi
         prefix="cargo-$RUNNER_OS-$RUNNER_ARCH-$GITHUB_JOB-${VARIANT//,/-}-${tools%% *}"
-        # Nightly fuzz builds cache workspace crates in fuzz/target; stable jobs exclude them.
+        # Nightly fuzz builds cache fuzz/target weekly so -Z checksum-freshness rebuilds
+        # only changed crates without saving ~650 MB per commit on main.
         if [[ "$channel" == nightly ]]; then
-          sources=$(git ls-tree HEAD -- crates xtask tests/downstream fuzz | sha256sum)
-          echo "key=$prefix-${sources%% *}" >> "$GITHUB_OUTPUT"
+          echo "key=$prefix-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
           echo "prefix=$prefix-" >> "$GITHUB_OUTPUT"
         else
           echo "key=$prefix" >> "$GITHUB_OUTPUT"
