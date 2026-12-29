@@ -272,8 +272,9 @@ impl SourceResidualCoder<'_> {
     /// reconstruction and the frozen CDF rows; `None` when the decoder would
     /// infer another type for the levels, or when the cost is not below `limit`.
     /// The `energy` of a residual that is all visible gives the error of the
-    /// levels before the inverse transform, because a transform keeps the
-    /// energy; an eighth covers the rounding.
+    /// levels before the inverse transform. Kernels in integers miss up to
+    /// 1/128 of the energy, rounding to samples hides up to a quarter for each,
+    /// and an eighth of the error covers most samples that clip.
     pub(crate) fn luma_cost(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -294,15 +295,17 @@ impl SourceResidualCoder<'_> {
             None => None,
         };
         let least = known.unwrap_or(Bits(0));
-        let error = match (self.coded, energy) {
+        let bound = match (self.coded, energy) {
             (Some((_, error)), Some(energy)) => {
                 let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
                 let dq = i64::from(Quantizer::dq_denom_without_tcq(log2_w, log2_h));
-                energy.saturating_add_signed(error * dq * dq / 64)
+                let error = energy.saturating_add_signed(error * dq * dq / 64);
+                let rounding = energy / 128 + (1 << (log2_w + log2_h)) / 4;
+                (error / 8 * 7).saturating_sub(rounding)
             }
             _ => 0,
         };
-        if below(error / 8 * 7, least).is_none() {
+        if below(bound, least).is_none() {
             return Ok(None);
         }
         let distortion = self.coded_sse(syntax, tx, levels, eob)?;
