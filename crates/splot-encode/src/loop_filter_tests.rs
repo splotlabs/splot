@@ -244,15 +244,21 @@ fn cdef_indices_weigh_error_against_the_adapting_rate() {
         row.chain([0, 0]).collect()
     }));
     let lambda = Lambda::from_qindex(160, BitDepth::Eight).unwrap();
-    let bit = (lambda.sse_per_bit_q16() >> 16) as u64;
-    let units: Vec<_> = (0..12usize)
+    let bit = lambda.sse_per_bit_q16() >> 16;
+    let tile: Vec<_> = (0..12usize)
         .map(|unit| CdefUnit {
             unit,
             neighbors: [unit.checked_sub(1), None],
         })
         .collect();
     let run = |sets: usize, sse: &dyn Fn(usize, usize) -> u64| {
-        cdef_indices(sets, (&[units.clone()], 12), (&cdfs, lambda), sse).unwrap()
+        cdef_indices(
+            sets,
+            (core::slice::from_ref(&tile), 12),
+            (&cdfs, lambda),
+            sse,
+        )
+        .unwrap()
     };
     for (sets, least, margin, expected) in [
         (1, 0, 0, 0),

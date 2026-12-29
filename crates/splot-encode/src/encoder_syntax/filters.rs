@@ -113,12 +113,16 @@ impl FrameStart {
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid row.
     pub fn cdef_index_cdfs(&self) -> Result<Vec<Vec<u16>>> {
         let mut cdfs = self.cdfs.tile_copy();
-        let index0 = (0..4).map(|ctx| TileCdfSelector::CdefIndex0 { ctx });
-        let minus1 = (3..=8).map(|strengths| TileCdfSelector::CdefIndexMinus1 { strengths });
-        index0
-            .chain(minus1)
-            .map(|row| Ok(cdfs.row_mut(row).map_err(rule("CDF row"))?.to_vec()))
-            .collect()
+        let mut rows = Vec::with_capacity(10);
+        for ctx in 0..4 {
+            let row = cdfs.row_mut(TileCdfSelector::CdefIndex0 { ctx });
+            rows.push(row.map_err(rule("CDF row"))?.to_vec());
+        }
+        for strengths in 3..=8 {
+            let row = cdfs.row_mut(TileCdfSelector::CdefIndexMinus1 { strengths });
+            rows.push(row.map_err(rule("CDF row"))?.to_vec());
+        }
+        Ok(rows)
     }
 }
 

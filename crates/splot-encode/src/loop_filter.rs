@@ -1497,22 +1497,25 @@ impl Search<'_> {
             let (rows, columns) =
                 tile_ranges(self.first_pass, tile).map_err(coding("cdef tile"))?;
             let (left, right) = (columns.start / 16, columns.end.div_ceil(16));
-            let mut units: Vec<(usize, usize)> = (rows.start / 16..rows.end.div_ceil(16))
-                .flat_map(|row| (left..right).map(move |col| (row, col)))
-                .filter(|&(row, col)| coded[row * cols + col].is_some())
-                .collect();
-            units.sort_by_key(|&(row, col)| {
-                let (y, x) = (row % side, col % side);
-                (row / side, col / side, y / 2, x / 2, y, x)
-            });
-            let unit = |(row, col)| CdefUnit {
-                unit: row * cols + col,
-                neighbors: [
-                    (col > left).then(|| row * cols + col - 1),
-                    (row % side > 0).then(|| (row - 1) * cols + col),
-                ],
-            };
-            Ok(units.into_iter().map(unit).collect())
+            let (top, bottom) = (rows.start / 16, rows.end.div_ceil(16));
+            let mut units = Vec::new();
+            for sb_row in (top..bottom).step_by(side) {
+                for sb_col in (left..right).step_by(side) {
+                    for z in 0..side * side {
+                        let row = sb_row + (((z >> 1) & 1) | ((z >> 2) & 2));
+                        let col = sb_col + ((z & 1) | ((z >> 1) & 2));
+                        let unit = row * cols + col;
+                        if row < bottom && col < right && coded[unit].is_some() {
+                            let neighbors = [
+                                (col > left).then(|| unit - 1),
+                                (row > sb_row).then(|| unit - cols),
+                            ];
+                            units.push(CdefUnit { unit, neighbors });
+                        }
+                    }
+                }
+            }
+            Ok(units)
         };
         (0..tile_count(self.first_pass)).map(tile_units).collect()
     }
