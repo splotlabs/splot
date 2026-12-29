@@ -101,8 +101,9 @@ Quality or bitrate (choose one mode):
       --qp <1-303>
           Fixed quantizer for every frame; the limit is 255 for 8-bit input.
           
-          This is base_q_idx of AV2. The quality changes with the content; --crf
-          is better for normal use.
+          This is base_q_idx of AV2; frames with trellis-coded quantization code
+          up to 2 steps more. The quality changes with the content; --crf is
+          better for normal use.
 
       --lossless
           The decoded video is equal to the input.

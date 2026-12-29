@@ -14,7 +14,7 @@ use super::{Cbr, ConstantQp, Crf, MAX_BUFFER_MS, RateController, Vbr};
 /// What the built-in rate controller optimizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RateGoal {
-    /// Fixed `base_q_idx` (`0` codes lossless).
+    /// Fixed quantizer index (`0` codes lossless).
     FixedQp { qp: u16 },
     /// Constant visual quality at the depth-adjusted `crf` scale.
     Quality { crf: u8 },

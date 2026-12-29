@@ -134,7 +134,8 @@ pub trait RateController {
 /// Uses the same quantizer for every frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstantQp {
-    /// The `base_q_idx` of every frame.
+    /// The quantizer index of every frame. A frame with trellis-coded
+    /// quantization codes a `base_q_idx` up to 2 steps higher.
     pub qp: u16,
 }
 
