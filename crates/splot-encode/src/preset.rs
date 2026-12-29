@@ -89,7 +89,7 @@ pub struct PresetParams {
     /// in every row: its gain per CPU does not beat the next slower row.
     pub parity_hiding: bool,
     /// The frames that quantize with TCQ (`allow_tcq`); they code no parity
-    /// hiding. Key and base frames.
+    /// hiding. All natural frames from p5 to p7, else key and base frames.
     pub tcq: Levels<bool>,
     /// The final trial of each leaf in the partition search runs the TCQ
     /// trellis; off, it prices TCQ blocks as plain levels and only the frame
@@ -97,8 +97,7 @@ pub struct PresetParams {
     pub tcq_search_trellis: bool,
     /// The full mode trials, the luma transform-type search and the luma trial
     /// before the chroma search run the TCQ trellis; off, they price TCQ blocks
-    /// as plain levels. On from p0 to p8. It acts on the TCQ frames only (key and
-    /// base).
+    /// as plain levels. On from p0 to p8. It acts on the TCQ frames only.
     pub tcq_type_trellis: bool,
     /// The candidates of a mode, transform-partition or leaf choice that
     /// get a full trial, with RDOQ and the transform-type search: `0` gives
