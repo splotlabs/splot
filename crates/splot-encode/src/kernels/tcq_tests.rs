@@ -443,7 +443,7 @@ fn trellis_is_optimal_on_small_blocks() {
         let mut rows = RowCaches::default();
         let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
         let mut levels = vec![0; coeffs.len()];
-        let (eob, rate) = tcq(
+        let (eob, coded) = tcq(
             crate::test_simd_backend(),
             &b,
             &coeffs,
@@ -466,9 +466,11 @@ fn trellis_is_optimal_on_small_blocks() {
         );
         let found = path_cost(&mut rates, &b, &coeffs, &levels, lambda);
         let without_rate = path_cost(&mut rates, &b, &coeffs, &levels, 0);
+        let energy: i64 = coeffs.iter().map(|&c| i64::from(c).pow(2)).sum();
+        let error = (without_rate >> 16) as i64 - energy;
         assert_eq!(
-            rate,
-            (end > 0).then(|| Bits((found - without_rate) / lambda))
+            coded,
+            (end > 0).then(|| (Bits((found - without_rate) / lambda), error))
         );
         let best = brute_force(&mut rates, &b, &coeffs, end, lambda);
         assert_eq!(found, best, "case {case}: {coeffs:?} {levels:?}");
@@ -512,10 +514,11 @@ fn rates_and_indices_of_dense_blocks_are_those_of_the_syntax() {
         let buffers = (&mut rates, &mut scratch);
         let lambda = 1 + next() % 40_000;
         let backend = crate::test_simd_backend();
-        let (eob, rate) = tcq(backend, &b, &coeffs, buffers, lambda, &mut levels).unwrap();
+        let (eob, coded) = tcq(backend, &b, &coeffs, buffers, lambda, &mut levels).unwrap();
         let [found, distortion] =
             [lambda, 0].map(|lambda| path_cost(&mut rates, &b, &coeffs, &levels, lambda));
-        assert_eq!(rate, Some(Bits((found - distortion) / lambda)), "{case}");
+        let rate = Bits((found - distortion) / lambda);
+        assert_eq!(coded.map(|(rate, _)| rate), Some(rate), "{case}");
         drop(rates);
 
         let mut indices = levels.clone();
