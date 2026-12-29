@@ -58,7 +58,9 @@ impl FrameKind {
 /// The coefficient level of a frame, from its qindex: a fine quantizer
 /// leaves high levels.
 ///
-/// The limit 104 is the qindex of a base frame at CRF 32. Up to it, the wider
+/// The limits are on the 8-bit scale: 10 bits have the same quantizer step
+/// relative to the sample range at a qindex 48 higher. 104 is the qindex of a
+/// base frame at CRF 32. Up to it, the wider
 /// partition search of [`PresetParams::fast_partition`] costs more work at p5
 /// and p6 than its gain in rate is worth; the gain grows with the qindex. No
 /// preset row uses the limit 192.
@@ -74,7 +76,7 @@ pub enum CoeffLevel {
 }
 
 impl CoeffLevel {
-    /// The level of a frame coded at `qindex`.
+    /// The level of a frame coded at `qindex`, on the 8-bit scale.
     #[must_use]
     pub const fn of(qindex: u32) -> Self {
         match qindex {

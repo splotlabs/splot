@@ -223,12 +223,34 @@ fn ist_and_ddt_placement() {
 }
 
 /// The measured placement of the MVD tools: `[false, true, true]` at p0 and
-/// p3-p6, off in the other rows (see `ENC-MV-CODING`).
+/// p3-p5, off in the other rows (see `ENC-MV-CODING`).
 #[test]
 fn mvd_tools_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
-        let on = matches!(p, 0 | 3..=6);
+        let on = matches!(p, 0 | 3..=5);
         assert_eq!(params.mvd_tools, [false, on, on]);
+    }
+}
+
+/// A tool that adds a symbol to each block of its kind is on only in the rows
+/// that search it on some inter frame: only the full decision tries a coarser
+/// vector precision, and the fast rows try no pair of equal references. p5 is
+/// the exception: with both symbols off its rate grew by 0.37% on three short
+/// clips.
+#[test]
+fn tools_with_a_symbol_per_block_are_searched() {
+    for (p, (natural, screen)) in PRESETS.iter().zip(&SCREEN_PRESETS).enumerate() {
+        assert_eq!(natural.searches_same_ref_pairs(), p <= 4);
+        assert_eq!(screen.searches_same_ref_pairs(), p <= 9);
+        for params in [natural, screen] {
+            let full_decision = PresetContext::ALL.iter().any(|&at| {
+                at.frame != FrameKind::Key
+                    && (params.fast_md.at(at) == 0
+                        || (params.leaf_refine.at(at) == LeafRefine::All
+                            && params.intra_gate.at(at) == u8::MAX))
+            });
+            assert!(full_decision || params.mvd_tools == [false; 3] || p == 5);
+        }
     }
 }
 
@@ -563,7 +585,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("chroma_lambda_pct", "201")], "chroma_lambda_pct"),
         (&[("lambda_pct", "24")], "lambda_pct"),
         (&[("lambda_pct", "201")], "lambda_pct"),
-        (&[("tx_eob_skip", "3")], "tx_eob_skip"),
+        (&[("tx_eob_skip", "4")], "tx_eob_skip"),
         (&[("fast_filter_search", "5")], "fast_filter_search"),
         (&[("fast_filter_search", "0,1,2,5")], "fast_filter_search"),
         (&[("fast_me", "4")], "fast_me"),

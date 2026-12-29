@@ -124,10 +124,11 @@ pub struct PresetParams {
     /// `DCT_DCT` costs at most ten levels. `2` for the inter frames of p6 and
     /// for the middle and leaf frames of p4 and p5, `1` at p9 and p10.
     pub tx_type_model_keep: Levels<u8>,
-    /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
+    /// Residual-guided luma transform-type early exit (`0..=3`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
     /// remaining types when its quantized `eob == 0`; `2` also skips when
-    /// `eob <= 1`.
+    /// `eob <= 1`; `3` as `2`, unless the FSC identity costs less. `3` at p8 and
+    /// p9 with screen tools.
     pub tx_eob_skip: u8,
     /// `enable_chroma_dctonly` (§ 5.4.8): every chroma block takes
     /// `DCT_DCT` (§ 5.20.7.29). Off in every row: a restriction removes tools.
@@ -199,8 +200,8 @@ pub struct PresetParams {
     /// `3` runs a 1-step full-pel cross around the best seed and at most 2
     /// half-pel probes along the winning gradient axis.
     pub fast_me: Levels<u8>,
-    /// The largest frame `base_q_idx` that codes eighth-pel vectors when
-    /// `subpel_depth` is `3`; other inter frames code quarter-pel vectors and
+    /// The largest frame `base_q_idx`, on the 8-bit scale of [`CoeffLevel`],
+    /// that codes eighth-pel vectors when `subpel_depth` is `3`; other inter frames code quarter-pel vectors and
     /// refine to quarter samples. `0` never codes eighth-pel.
     pub eighth_pel_max_qindex: u16,
     /// Loop-filter search depth. Deblocking: `0` derives the level from the
@@ -964,6 +965,17 @@ impl PresetParams {
             intrabc: false,
             ..*self
         })
+    }
+
+    /// Whether some inter frame tries a compound pair that takes one reference
+    /// twice: the full decision and the refinement of all leaves do, the
+    /// shortlist only with [`Self::same_ref_modes`].
+    pub(crate) fn searches_same_ref_pairs(&self) -> bool {
+        self.same_ref_modes
+            || PresetContext::ALL.iter().any(|&at| {
+                at.frame != FrameKind::Key
+                    && (self.fast_md.at(at) == 0 || self.leaf_refine.at(at) == LeafRefine::All)
+            })
     }
 }
 

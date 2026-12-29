@@ -264,7 +264,7 @@ preset_table! {
                                [    0,     0,     0,     0,     0,     0,     2,     0,     0,     1,     1],
                                [    0,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1],
                                [    0,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1]]),
-        "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2). Zero disables early exit." [0, 2]
+        "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2), or test only the identity then (3). Zero disables early exit." [0, 3]
         tx_eob_skip:           [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
         "Code enable_chroma_dctonly: every chroma block uses DCT_DCT."
         chroma_dct_only:       [false, false, false, false, false, false, false, false, false, false, false],
@@ -320,7 +320,7 @@ preset_table! {
                                [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     2],
                                [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     1],
                                [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     1]]),
-        "Largest qindex that allows eighth-pel vectors. Requires subpel_depth of 3. Zero disables eighth-pel vectors."
+        "Largest qindex, on the 8-bit scale, that allows eighth-pel vectors. Requires subpel_depth of 3. Zero disables eighth-pel vectors."
         eighth_pel_max_qindex: [  255,   128,   128,   128,   128,   128,   128,     0,     0,     0,     0],
         "Number of compound candidates to test with full rate-distortion trials. Zero also disables skip-mode blocks."
         compound_candidates:   [    5,     6,     6,     4,     4,     4,     4,     2,     2,     2,     2],
@@ -349,7 +349,7 @@ preset_table! {
         "Allow motion trajectory projection. Requires mv_prediction."
         mv_traj:               [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Flags for adaptive motion-vector differences, derived motion-vector sign, and flexible motion-vector precision, in that order."
-        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true], [false, true, true],
+        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true], [false; 3],
                                [false; 3], [false; 3], [false; 3], [false; 3]],
         "Interpolation filter search depth. Zero uses the EIGHTTAP filter." [0, 2]
         interp_filter_search:  [    0,     0,     0,     0,     0,     0,     0,     0,     1,     1,     1],

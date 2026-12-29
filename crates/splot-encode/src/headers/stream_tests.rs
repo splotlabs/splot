@@ -204,6 +204,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
         mv_traj: true,
         max_drl_bits_minus_1: 3,
         max_bvp_drl_bits_minus_1: 2,
+        same_ref_compound: true,
         mvd_tools: [true, false, true],
         warp: true,
         global_motion: true,
@@ -265,6 +266,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
     assert_eq!(inter.seq_max_drl_bits_minus_1, 3);
     assert_eq!(inter.seq_max_bvp_drl_bits_minus_1, 2);
     assert!(inter.enable_tip && inter.enable_tip_output && inter.enable_tip_hole_fill);
+    assert_eq!(inter.num_same_ref_compound, 2);
     assert!(inter.enable_adaptive_mvd && !inter.enable_mvd_sign_derive && inter.enable_flex_mvres);
     assert_eq!(
         inter.seq_enabled_motion_modes,
