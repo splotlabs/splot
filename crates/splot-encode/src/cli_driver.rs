@@ -9,6 +9,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use crate::ivf::IvfWriter;
+use crate::rate_control::StreamExtent;
 use crate::xpsnr::{Evaluator, Quality};
 use crate::y4m::{Y4mHeader, Y4mReader};
 use crate::{
@@ -682,11 +683,12 @@ pub fn run(
     }
     let requested = req.limit.map_or(u64::MAX, NonZeroU64::get);
     let limit = if req.still { 1 } else { requested };
-    let frames = input_info
+    let file_frames = input_info
         .as_ref()
         .filter(|file| file.is_file())
-        .map(|file| reader.frames_in(file.len()).min(limit))
-        .or_else(|| (limit != u64::MAX).then_some(limit));
+        .map(|file| reader.frames_in(file.len()));
+    let extent = input_stream_extent(file_frames, limit);
+    let frames = extent.legacy_hint();
     config.frame_count_hint = frames;
     let mut setup = config.clone();
     if let Some(mut input) = analysis_input {
@@ -824,6 +826,17 @@ pub fn run(
     ctx(pending.publish(output.get_mut()), || {
         format!("failed to publish output file: {}", req.output.display())
     })
+}
+
+pub(crate) const fn input_stream_extent(file_frames: Option<u64>, limit: u64) -> StreamExtent {
+    if let Some(frames) = file_frames {
+        let bounded = if frames < limit { frames } else { limit };
+        StreamExtent::Verified(bounded)
+    } else if limit != u64::MAX {
+        StreamExtent::Hint(limit)
+    } else {
+        StreamExtent::Unknown
+    }
 }
 
 fn first_pass(
