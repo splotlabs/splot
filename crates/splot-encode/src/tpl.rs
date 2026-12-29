@@ -97,9 +97,61 @@ pub(crate) struct TplFrame {
     pub(crate) min_complexity: u64,
     /// The suggested change to the base qindex.
     pub(crate) qindex_offset: i16,
+    /// The mean of [`BlockLog::visibility`] over the blocks that have one; 0 without.
+    pub(crate) visibility: i32,
     /// The [`BlockLog`] of each block in raster order; empty for a frame
     /// below the top layer without `xpsnr_aq`.
     pub(crate) block_importance: Vec<BlockLog>,
+}
+
+/// How visible an error is in the mean of the frames planned so far.
+#[derive(Debug, Default)]
+pub(crate) struct VisibilityLevel {
+    sum: i64,
+    frames: i64,
+    /// The display index after the last of those frames.
+    next: u64,
+}
+
+impl VisibilityLevel {
+    /// The frames after which the oldest ones start to fade out.
+    const MEMORY: i64 = 1024;
+
+    /// Adds the frames of `model` that are new.
+    pub(crate) fn add(&mut self, model: &[TplFrame]) {
+        let next = self.next;
+        for frame in model.iter().filter(|frame| frame.display_index >= next) {
+            self.next = self.next.max(frame.display_index + 1);
+            if frame.visibility == 0 {
+                continue;
+            }
+            if self.frames == Self::MEMORY {
+                self.sum -= self.sum / self.frames;
+                self.frames -= 1;
+            }
+            self.sum += i64::from(frame.visibility);
+            self.frames += 1;
+        }
+    }
+
+    /// The change to the qindex of `frame` at `strength` percent: finer where an error
+    /// is more visible than in the mean of the frames.
+    pub(crate) fn qindex_offset(&self, frame: &TplFrame, strength: u8) -> i16 {
+        let env = |name: &str, or: i32| {
+            std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or)
+        };
+        if frame.visibility == 0 || self.frames == 0 || env("RCV", 1) == 0 {
+            return 0;
+        }
+        let above = frame.visibility - (self.sum / self.frames) as i32;
+        let strength = env("RCS", i32::from(strength));
+        let offset = -above * QINDEX_PER_IMPORTANCE_OCTAVE as i32 * strength / (100 * 256);
+        let cap = env("RCC", 12);
+        if env("RCTRACE", 0) > 0 {
+            eprintln!("RC {} vis {} mean {} off {} move {}", frame.display_index, frame.visibility, self.sum / self.frames, frame.qindex_offset, offset.clamp(-cap, cap));
+        }
+        offset.clamp(-cap, cap) as i16
+    }
 }
 
 /// The importance of a block to later frames.
@@ -361,6 +413,7 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                 intra_complexity: intra,
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
                 qindex_offset: offset as i16,
+                visibility: importance.visibility(),
                 block_importance: if frame.layer == 0
                     || !lookahead.visibility(frame.display_index).is_empty()
                 {
