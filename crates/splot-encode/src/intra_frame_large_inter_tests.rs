@@ -499,3 +499,41 @@ fn avm_decodes_large_inter_leaves_like_splot() {
         assert!(avm == expected, "pan {chroma:?}: AVM output differs");
     }
 }
+
+/// Each block of a still superblock that the screen tree keeps whole names
+/// reference 0, whose samples in place gave it its cost. The leaf search
+/// dropped that reference where the others had a lower SAD at a scroll, and
+/// lost the exact copy.
+#[test]
+fn a_still_superblock_names_the_reference_of_its_blocks() {
+    let config = config(136, 136, BitDepth::Eight, 9, 110);
+    let preset = &crate::preset::SCREEN_PRESETS[9];
+    let context = crate::preset::PresetContext::default();
+    let lambda = Lambda::from_qindex(110, config.bit_depth).unwrap();
+    in_first_inter_frame(&config, preset, |syntax, root, residual| {
+        let still = install_source(syntax, &panning_frame(&config, 0), config.chroma);
+        let motion = MotionSearch::new(syntax, &still, (preset, context), lambda, Vec::new())?;
+        let presets = (preset, context);
+        let tree = crate::fast_md::ScreenTree::search(
+            &mut None,
+            syntax,
+            residual,
+            presets,
+            root,
+            motion.as_ref(),
+        )?;
+        let tree = tree.ok_or(TileWriterError::Shape("no screen tree"))?;
+        let mut nodes = vec![root];
+        while let Some(node) = nodes.pop() {
+            match tree.partition(node) {
+                Partition::None => {
+                    let (w, h) = node.dimensions()?;
+                    let rect = (node.col4() * 4, node.row4() * 4, w, h);
+                    assert_eq!(tree.reference(rect), 1, "{rect:?}");
+                }
+                split => nodes.extend(syntax.children(node, split)?),
+            }
+        }
+        Ok(())
+    });
+}

@@ -509,12 +509,12 @@ impl<'a> TrialCoder<'a, '_> {
             .collect::<core::result::Result<Vec<_>, _>>()?;
         let bru_ref = self.syntax.bru_ref();
         let rect = leaf_rect(leaf)?;
-        let moved = self.tree.as_ref();
-        let moved = moved.map_or(0, |tree| tree.moved_reference(rect));
+        let tree = self.tree.as_ref();
+        let chosen = tree.map_or(0, |tree| tree.reference(rect));
         let hme_mask = if self.preset.hme_ref_prune > 0
             && let Some(motion) = self.motion
         {
-            let mask = moved
+            let mask = chosen
                 | motion.hme_ref_mask(
                     rect,
                     &all_mvs,
@@ -536,7 +536,7 @@ impl<'a> TrialCoder<'a, '_> {
         } else {
             u16::MAX
         };
-        let searches = moved | self.newmv_references(leaf, &all_mvs, hme_mask)?;
+        let searches = chosen | self.newmv_references(leaf, &all_mvs, hme_mask)?;
         Ok((all_mvs, hme_mask, searches))
     }
 
