@@ -246,3 +246,50 @@ fn screen_repeated_rows_latch_cbr_isolation_and_wide_window_clamp() {
     assert_eq!(bits_1p.0.len(), total as usize);
     assert_eq!(bits_2p.0.len(), total as usize);
 }
+
+#[test]
+fn screen_show_existing_repeat_and_short_key_group_charge_stay_bounded() {
+    let make_win = |group_end: u64, budget: Option<i128>| -> Vec<FramePlanInfo> {
+        (0..16u64)
+            .map(|i| FramePlanInfo {
+                is_screen: true,
+                complexity: if i == 0 { 12_000_000 } else { 1_000 },
+                min_complexity: 100,
+                group_end,
+                window_extent: StreamExtent::Verified(16),
+                conserved_budget: budget,
+                ..plan(
+                    i,
+                    if i == 0 {
+                        FrameType::Key
+                    } else {
+                        FrameType::Inter
+                    },
+                    0,
+                )
+            })
+            .collect()
+    };
+
+    let win = make_win(16, Some(15_000));
+    let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+    vbr.plan_window(&win);
+    assert_eq!(vbr.frame_limit(&win[1]), Some(15_000));
+    vbr.update_show_existing(3_000);
+    assert_eq!(vbr.screen_inter_cap, 12_000);
+    assert_eq!(vbr.frame_limit(&win[1]), Some(12_000));
+    vbr.update_repeat(1_500, 1);
+    assert_eq!(vbr.screen_inter_cap, 10_500);
+    assert_eq!(vbr.frame_limit(&win[1]), Some(10_500));
+
+    let short_win = make_win(8, None);
+    let full_win = make_win(16, None);
+    let mut vbr_short = Vbr::new(300, (30, 1)).unwrap();
+    let mut vbr_full = Vbr::new(300, (30, 1)).unwrap();
+    vbr_short.plan_window(&short_win);
+    vbr_full.plan_window(&full_win);
+    let short_qp = vbr_short.frame_qp(&short_win[0]);
+    assert!(short_qp > 1);
+    assert_eq!(short_qp, vbr_full.frame_qp(&full_win[0]));
+    assert!(vbr_short.predict(&short_win[0], short_qp) * 2 > 16 * 10_000);
+}

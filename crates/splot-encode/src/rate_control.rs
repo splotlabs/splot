@@ -902,23 +902,32 @@ impl Vbr {
                 let q = with_offset(base, info.qindex_offset, info.bit_depth);
                 let bits = self.predict(info, q);
                 let charge = if info.frame_type == FrameType::Key {
-                    let span = if ending {
-                        info.group_end.saturating_sub(info.display_index).max(1)
-                    } else if near_changing {
-                        let group_len = info.group_end.saturating_sub(info.display_index).max(1);
-                        if info.frame_index == first.frame_index {
-                            group_len.min(frames as u64).max(1)
-                        } else {
-                            group_len.clamp((frames as u64).min(key_h), key_h)
-                        }
-                    } else if single_pass {
-                        info.group_end
-                            .saturating_sub(info.display_index)
-                            .clamp(short_h, key_h)
-                    } else {
-                        key_h
+                    let group_len = info.group_end.saturating_sub(info.display_index).max(1);
+                    let in_group = || {
+                        window
+                            .iter()
+                            .filter(|f| {
+                                (info.display_index..info.group_end).contains(&f.display_index)
+                            })
+                            .count()
+                            .max(1) as u64
                     };
-                    (u128::from(bits) * frames as u128 / u128::from(span)) as u64
+                    let (numerator, span) = if ending {
+                        (in_group(), group_len)
+                    } else if near_changing && info.frame_index == first.frame_index {
+                        let count = in_group();
+                        (count, group_len.min(count).max(1))
+                    } else if near_changing {
+                        (
+                            frames as u64,
+                            group_len.clamp((frames as u64).min(key_h), key_h),
+                        )
+                    } else if single_pass {
+                        (frames as u64, group_len.clamp(short_h, key_h))
+                    } else {
+                        (frames as u64, key_h)
+                    };
+                    (u128::from(bits) * u128::from(numerator) / u128::from(span)) as u64
                 } else {
                     bits
                 };
@@ -1232,12 +1241,14 @@ impl RateController for Vbr {
 
     fn update_show_existing(&mut self, bits: u64) {
         self.spend(bits, 0);
+        self.screen_inter_cap = self.screen_inter_cap.saturating_sub(bits);
     }
 
     /// The repeat's own budget is credited, so later windows get the bits
     /// it saves.
     fn update_repeat(&mut self, bits: u64, display_index: u64) {
         self.spend(bits, self.budget(display_index));
+        self.screen_inter_cap = self.screen_inter_cap.saturating_sub(bits);
     }
 }
 
