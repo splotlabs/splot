@@ -344,13 +344,22 @@ fn blend_i16<S: Simd, const TEN_BIT: bool>(p0: i16x8<S>, p1: i16x8<S>, mask: i16
             );
             (low, high, (512 << 10) + 512, 1023i16)
         } else {
-            let (diff, scale) = (p0 - p1, i16x8::splat(simd, 64));
-            (
-                diff.zip_low(p1).pairwise_dot_product(mask.zip_low(scale)),
-                diff.zip_high(p1).pairwise_dot_product(mask.zip_high(scale)),
-                512,
-                255i16,
-            )
+            let diff = p0 - p1;
+            #[cfg(target_arch = "aarch64")]
+            let (low, high) = {
+                let (l0, h0) = diff.widening_mul(mask);
+                let (p1l, p1h) = p1.widen();
+                ((p1l << 6) + l0, (p1h << 6) + h0)
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let (low, high) = {
+                let scale = i16x8::splat(simd, 64);
+                (
+                    diff.zip_low(p1).pairwise_dot_product(mask.zip_low(scale)),
+                    diff.zip_high(p1).pairwise_dot_product(mask.zip_high(scale)),
+                )
+            };
+            (low, high, 512, 255i16)
         };
         ((low + bias_round) >> 10)
             .narrow((high + bias_round) >> 10)
