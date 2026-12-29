@@ -541,7 +541,7 @@ impl<T: ReconSample> SearchPlanes<T> {
         let motion = (mv, InterpolationFilter::Bilinear);
         with_predictions(|Predictions { other, .. }| {
             let predicted = T::depth_vec(&mut other.0, &mut other.1);
-            let n = decoded.predict_into(ref_frame, block, motion, predicted)?;
+            let n = self.predict_into(decoded, ref_frame, block, motion, predicted)?;
             let predicted = &mut predicted[..n];
             let reference = self.references.get(ref_frame);
             if let Some(&(_, gain)) = reference.and_then(|r| r.matched.as_ref()) {
@@ -625,6 +625,42 @@ impl<T: ReconSample> SearchPlanes<T> {
         ))
     }
 
+    /// [`ReferenceLuma::predict_into`]. The copies of the edge samples around an unscaled reference
+    /// are what the decoder reads there.
+    pub(super) fn predict_into(
+        &self,
+        decoded: &ReferenceLuma<'_, T>,
+        ref_frame: usize,
+        block: Rect,
+        motion: (MotionVector, InterpolationFilter),
+        predicted: &mut Vec<T>,
+    ) -> Result<usize> {
+        let Some(reference) = self.references.get(ref_frame).filter(|r| !r.scaled) else {
+            return Ok(decoded.predict_into(ref_frame, block, motion, predicted)?);
+        };
+        let ((x, y, w, h), (mv, interp)) = (block, motion);
+        let ((backend, bit_depth), (view, pad)) = (decoded.kernel(), reference.full.padded()?);
+        let start =
+            |at: usize, mv: i32| (at + pad) as i32 * SCALE_ONE + mv * (SCALE_ONE / FULL) + 32;
+        let params = SubpelPredictParams {
+            interp,
+            w,
+            h,
+            start_x: start(x, mv.col),
+            start_y: start(y, mv.row),
+            step_x: SCALE_ONE,
+            step_y: SCALE_ONE,
+            first_x: 0,
+            first_y: 0,
+            last_x: view.width() as i32 - 1,
+            last_y: view.height() as i32 - 1,
+            bit_depth,
+        };
+        let out = front(predicted, w * h);
+        subpel_predict_block_strided_into_with(backend, &view, &params, out, w)?;
+        Ok(w * h)
+    }
+
     /// The SATD of `block` against the decoder's prediction with `filter` from
     /// the one or two `(reference, vector)` of `lists`; two lists take the
     /// rounded average. When `cache` is `false`, a single-list miss predicts
@@ -639,7 +675,7 @@ impl<T: ReconSample> SearchPlanes<T> {
         cache: bool,
     ) -> Result<(u64, bool)> {
         let predict = |(ref_frame, mv), out: &mut _| {
-            decoded.predict_into(ref_frame, block, (mv, filter), out)?;
+            self.predict_into(decoded, ref_frame, block, (mv, filter), out)?;
             Ok(true)
         };
         let satd = self.predicted_satd(lists, Some(filter), block, cache, predict)?;

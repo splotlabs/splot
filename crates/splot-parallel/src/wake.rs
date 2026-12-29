@@ -19,6 +19,8 @@ use crate::error::ParallelError;
 pub(crate) const WORKER_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
 
 const DEFAULT_SPIN_TRIES: usize = 16;
+/// How often a thread without work naps before it parks until it is woken.
+const NAPS: usize = 5;
 const INLINE_UNPARK_BATCH: usize = 16;
 
 const COUNT_MASK: u64 = (1u64 << 20) - 1;
@@ -64,21 +66,17 @@ impl WaitSignal {
         }
     }
 
-    pub(crate) fn wait_while(&self, mut should_wait: impl FnMut() -> bool) {
+    /// Parks for `nap` at a time while `should_wait`.
+    pub(crate) fn wait_while(&self, nap: Duration, mut should_wait: impl FnMut() -> bool) {
         while should_wait() {
-            self.wait_once_if(&mut should_wait);
+            let mut lock = self.lock.lock();
+            self.parked.fetch_add(1, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            if should_wait() {
+                self.changed.wait_for(&mut lock, nap);
+            }
+            self.parked.fetch_sub(1, Ordering::Release);
         }
-    }
-
-    pub(crate) fn wait_once_if(&self, should_wait: impl FnOnce() -> bool) {
-        let mut lock = self.lock.lock();
-        self.parked.fetch_add(1, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
-        if should_wait() {
-            self.changed.wait(&mut lock);
-        }
-        self.parked.fetch_sub(1, Ordering::Release);
-        drop(lock);
     }
 }
 
@@ -205,6 +203,7 @@ pub(crate) struct IdleWake {
     state: Line<Mutex<WakeState>>,
     spin_tries: usize,
     spin_time: Duration,
+    nap: Duration,
     tickets: Box<[AtomicBool]>,
     threads: Box<[OnceLock<Thread>]>,
 }
@@ -216,14 +215,15 @@ impl Drop for IdleWake {
 }
 
 impl IdleWake {
-    /// The wake state of `workers` threads that spin for `spin_time` before they park.
-    pub(crate) fn new(workers: usize, spin_time: Duration) -> Self {
+    /// The wake state of `workers` threads that spin for `spin_time` before they park, first for
+    /// `nap` at a time.
+    pub(crate) fn new(workers: usize, spin_time: Duration, nap: Duration) -> Self {
         LIVE_WAKES.fetch_add(1, Ordering::Relaxed);
         let host = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        let (spin_tries, spin_time) = if workers <= host {
-            (DEFAULT_SPIN_TRIES, spin_time)
+        let (spin_tries, spin_time, nap) = if workers <= host {
+            (DEFAULT_SPIN_TRIES, spin_time, nap)
         } else {
-            (0, Duration::ZERO)
+            (0, Duration::ZERO, Duration::MAX)
         };
         Self {
             work_epoch: Line(AtomicU64::new(1)),
@@ -237,6 +237,7 @@ impl IdleWake {
             })),
             spin_tries,
             spin_time,
+            nap,
             tickets: (0..workers).map(|_| AtomicBool::new(false)).collect(),
             threads: (0..workers).map(|_| OnceLock::new()).collect(),
         }
@@ -273,7 +274,7 @@ impl IdleWake {
 
     /// Spins until `done`, at most for the spin time of the threads; returns whether it is done.
     #[inline]
-    pub(crate) fn spin_until(&self, done: impl Fn() -> bool) -> bool {
+    fn spin_until(&self, done: impl Fn() -> bool) -> bool {
         let start = (self.spin_time > Duration::ZERO).then(Instant::now);
         loop {
             for _ in 0..self.spin_tries {
@@ -285,6 +286,13 @@ impl IdleWake {
             if start.is_none_or(|start| start.elapsed() >= self.spin_time) {
                 return false;
             }
+        }
+    }
+
+    /// Spins and then parks until `changed`; `signal` wakes the thread after a change.
+    pub(crate) fn wait_until(&self, signal: &WaitSignal, changed: impl Fn() -> bool) {
+        if !self.spin_until(&changed) {
+            signal.wait_while(self.nap, || !changed());
         }
     }
 
@@ -541,6 +549,7 @@ impl IdleWake {
             ticket.store(true, Ordering::Release);
         }
         before_park();
+        let mut naps = core::iter::repeat_n(self.nap, NAPS);
         while ticket.load(Ordering::Acquire) {
             if self.is_shutdown() {
                 let mut st = self.state.0.lock();
@@ -556,7 +565,7 @@ impl IdleWake {
                 st.publish(&self.counts_mirror.0);
                 return WaitOutcome::Shutdown;
             }
-            std::thread::park();
+            std::thread::park_timeout(naps.next().unwrap_or(Duration::MAX));
         }
         if self.is_shutdown() {
             self.finish_transit();

@@ -91,6 +91,8 @@ pub(crate) struct TplFrame {
     pub(crate) complexity: u64,
     /// See [`FrameImportance::moved_complexity`].
     pub(crate) moved_complexity: u64,
+    /// Sum of the blocks' intra costs.
+    pub(crate) intra_complexity: u64,
     /// The complexity of a frame whose blocks all cost the minimum.
     pub(crate) min_complexity: u64,
     /// The suggested change to the base qindex.
@@ -356,6 +358,7 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                 } else {
                     complexity
                 },
+                intra_complexity: intra,
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
                 qindex_offset: offset as i16,
                 block_importance: if frame.layer == 0

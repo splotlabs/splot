@@ -148,6 +148,13 @@ impl<T: ReconSample> Plane<T> {
         PlaneSlice::from_strided(samples, self.stride, self.width, self.height).ok()
     }
 
+    /// The samples with the padding, and the padding.
+    pub(crate) fn padded(&self) -> splot_recon::Result<(PlaneSlice<'_, T>, usize)> {
+        let rows = self.height + 2 * self.pad;
+        let samples = PlaneSlice::from_strided(&self.samples, self.stride, self.stride, rows)?;
+        Ok((samples, self.pad))
+    }
+
     /// The plane, including its padding, scaled by a Q12 brightness gain.
     pub(crate) fn scaled(&self, backend: SimdBackend, gain: u32) -> Self {
         let mut samples = vec![T::default(); self.samples.len()];

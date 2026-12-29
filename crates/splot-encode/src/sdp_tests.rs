@@ -8,13 +8,16 @@ use crate::tile_writer::Partition;
 
 /// `(width, height, bit depth, preset, chroma, (cols_log2, rows_log2))`: a
 /// 64x64 superblock with two tiles, then 128x128 superblocks in 4:2:2 and
-/// 4:4:4 at odd sizes.
+/// 4:4:4 at odd sizes. In the last case the luma tree splits a 16x64 node at
+/// the right edge into 8x64 blocks, which have no 4:2:2 chroma block, and the
+/// edge forbids `NONE`: the chroma tree cannot merge the luma tree there.
 type SdpCase = (u32, u32, BitDepth, u8, PixelFormat, (u8, u8));
 
-const SDP_CASES: [SdpCase; 3] = [
+const SDP_CASES: [SdpCase; 4] = [
     (136, 80, BitDepth::Eight, 9, PixelFormat::Yuv420, (1, 0)),
     (97, 70, BitDepth::Ten, 6, PixelFormat::Yuv422, (0, 0)),
     (72, 40, BitDepth::Eight, 6, PixelFormat::Yuv444, (0, 1)),
+    (24, 64, BitDepth::Ten, 6, PixelFormat::Yuv422, (0, 0)),
 ];
 
 /// The frame filter tools some coded frame turned on: deblocking, CDEF with
