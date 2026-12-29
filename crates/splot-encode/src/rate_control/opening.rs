@@ -76,6 +76,15 @@ pub(super) enum Opening {
     Transition,
     Run(u64),
     Warm(u16),
+    Forward,
+}
+
+fn pressure(mass: u128, budget: u128, probe: u64, coded: u64) -> bool {
+    if probe == 0 || probe > coded {
+        return false;
+    }
+    let (a, b) = (u128::from(probe), u128::from(coded));
+    mass > budget / b * a + budget % b * a / b
 }
 
 fn equivalent(probe: u64, trial: u64, elastic: bool) -> u64 {
@@ -90,24 +99,26 @@ impl Opening {
     pub(super) fn from_source(config: &Config, frame_bits: u64) -> Result<Self> {
         let probe = super::probe::size(config)?;
         let qp = super::probe::qp(config)?;
-        let q = |elastic: bool| {
-            let depth = config.bit_depth;
-            let source = (config.width, config.height);
-            let final_size = config.resized_dimensions().unwrap_or(source);
-            let area = |(w, h): (u32, u32)| u128::from(w) * u128::from(h);
-            let mass = config
+        let source = (config.width, config.height);
+        let final_size = config.resized_dimensions().unwrap_or(source);
+        let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+        let mass = || {
+            config
                 .first_pass
                 .iter()
-                .fold(0u128, |v, &x| v + u128::from(x));
-            let Some(demand) = mass
-                .checked_mul(area(final_size))
+                .map(|&x| u128::from(x))
+                .sum::<u128>()
+        };
+        let budget = u128::from(frame_bits) * config.first_pass.len() as u128;
+        let q = |elastic: bool| {
+            let depth = config.bit_depth;
+            let Some(demand) = mass()
+                .checked_mul(u128::from(area(final_size)))
                 .and_then(|n| n.checked_mul(u128::from(step(qp, depth))))
             else {
                 return max_qindex(depth);
             };
-            let funds = u128::from(frame_bits)
-                .saturating_mul(config.first_pass.len() as u128)
-                .saturating_mul(area(probe));
+            let funds = budget.saturating_mul(u128::from(area(probe)));
             first_fitting_qindex(1, max_qindex(depth), |b| {
                 let effective = equivalent(step(qp, depth), step(b, depth), elastic);
                 funds.saturating_mul(u128::from(effective)) >= demand
@@ -127,6 +138,14 @@ impl Opening {
             Ok("run") => Self::Run(super::VBR_HORIZON_FRAMES as u64),
             Ok("pair") => Self::Run(2),
             Ok("warm") => Self::Warm(q(false)),
+            Ok("forward") => Self::Forward,
+            Ok("pressure") => {
+                if pressure(mass(), budget, area(probe), area(final_size)) {
+                    Self::Forward
+                } else {
+                    Self::Residual
+                }
+            }
             _ => {
                 return Err(Error::Unsupported {
                     what: "unknown opening experiment",
@@ -136,7 +155,10 @@ impl Opening {
     }
 
     pub(super) fn sampling(self) -> bool {
-        matches!(self, Self::Transition | Self::Run(_) | Self::Warm(_))
+        matches!(
+            self,
+            Self::Forward | Self::Transition | Self::Run(_) | Self::Warm(_)
+        )
     }
 
     pub(super) fn span(self) -> u64 {
@@ -164,6 +186,18 @@ impl Opening {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn probe_pressure_compares_sample_rates_without_rounding_or_overflow() {
+        for (budget, probe, coded) in [(400, 1, 4), (403, 1, 4), (397, 8, 15), (220, 9, 9)] {
+            let floor = budget * u128::from(probe) / u128::from(coded);
+            assert!(!pressure(floor, budget, probe, coded));
+            assert!(pressure(floor + 1, budget, probe, coded));
+        }
+        assert!(!pressure(u128::MAX, u128::MAX, u64::MAX, u64::MAX));
+        assert!(pressure(u128::MAX, u128::MAX, u64::MAX - 1, u64::MAX));
+        assert!(!pressure(1, 0, 0, 0));
+        assert!(!pressure(1, 0, 3, 2));
+    }
     #[test]
     fn movement_follows_committed_detail_only() {
         for change in [false, true] {

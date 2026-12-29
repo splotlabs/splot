@@ -437,6 +437,7 @@ pub struct Vbr {
     budgets: Vec<u64>,
     ledger: Option<Box<ledger::Ledger>>,
     opening: Opening,
+    screen_clock: bool,
     page: Page,
     key_room: bool,
     reserve_next_key: bool,
@@ -486,6 +487,7 @@ impl Vbr {
             budgets: Vec::new(),
             ledger: None,
             opening: Opening::Legacy,
+            screen_clock: false,
             page: Page::None,
             key_room: false,
             reserve_next_key: false,
@@ -521,6 +523,15 @@ impl Vbr {
             return Ok(self);
         }
         self.opening = Opening::from_source(config, self.frame_bits)?;
+        self.screen_clock = match std::env::var("SPLOT_RND_SCREEN_TIME").as_deref() {
+            Ok("probe") | Err(_) => false,
+            Ok("clock") => true,
+            _ => {
+                return Err(Error::Unsupported {
+                    what: "unknown screen time experiment",
+                });
+            }
+        };
         self.page = Page::trial()?;
         self.key_room = std::env::var_os("SPLOT_RND_KEY_ROOM").is_some();
         self.reserve_next_key = match std::env::var("SPLOT_RND_NEXT_KEY").as_deref() {
@@ -543,6 +554,11 @@ impl Vbr {
                 });
             }
         };
+        if self.screen_clock {
+            return Err(Error::Unsupported {
+                what: "duration charges cannot settle a weighted ledger",
+            });
+        }
         let floor = ledger::Floor {
             mean,
             period: config.keyint.get() as usize,
@@ -565,6 +581,9 @@ impl Vbr {
         Ok(self)
     }
     fn budget(&self, display_index: u64) -> u64 {
+        if self.clock_row() {
+            return self.frame_bits;
+        }
         if let Some(book) = &self.ledger {
             return book.grant(display_index).unwrap_or_default();
         }
@@ -575,8 +594,12 @@ impl Vbr {
             .unwrap_or(self.frame_bits)
     }
 
+    fn clock_row(&self) -> bool {
+        self.screen_clock && self.is_screen
+    }
     fn single_pass_vbr(&self) -> bool {
-        self.horizon != 1 && (self.budgets.is_empty() || self.opening == Opening::Shared)
+        self.horizon != 1
+            && (self.budgets.is_empty() || self.clock_row() || self.opening == Opening::Shared)
     }
 
     fn screen_model(&self, info: &FramePlanInfo) -> bool {
@@ -738,7 +761,7 @@ impl Vbr {
         if info.frame_type != FrameType::Key || is_first {
             return bits;
         }
-        if !self.budgets.is_empty() {
+        if !self.budgets.is_empty() && !self.clock_row() {
             return if self.reserve_next_key {
                 self.budget(info.display_index)
             } else {
@@ -1035,15 +1058,24 @@ impl RateController for Vbr {
         }
         let key = first.frame_type == FrameType::Key;
         if key || (first.is_screen && self.sample_screen_rows() && detailed_inter(first)) {
-            let start = window
-                .iter()
-                .map(|f| f.display_index)
-                .min()
-                .unwrap_or(first.display_index);
-            let end = start
-                .saturating_add(u64::from(key))
-                .saturating_add(self.opening.span());
-            let in_group = |f: &&FramePlanInfo| f.display_index < first.group_end.min(end);
+            let (start, end) = if !key && self.opening == Opening::Forward {
+                let start = first.display_index.saturating_add(1);
+                (start, start.saturating_add(VBR_HORIZON_FRAMES as u64))
+            } else {
+                let start = window
+                    .iter()
+                    .map(|f| f.display_index)
+                    .min()
+                    .unwrap_or(first.display_index);
+                (
+                    start,
+                    start
+                        .saturating_add(u64::from(key))
+                        .saturating_add(self.opening.span()),
+                )
+            };
+            let remaining = start..end.min(first.group_end);
+            let in_group = |f: &&FramePlanInfo| remaining.contains(&f.display_index);
             let mut group = rest.iter().filter(in_group).peekable();
             self.screen_motion = first.is_screen
                 && !first.repeated_rows

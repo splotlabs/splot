@@ -108,6 +108,95 @@ fn weighted_reserve_only_prices_a_later_key_at_its_grant() {
 }
 
 #[test]
+fn weighted_forward_screen_test_excludes_older_displays() {
+    let screen = |i| FramePlanInfo {
+        is_screen: true,
+        ..plan(i, FrameType::Inter, 0)
+    };
+    let flat = |i| FramePlanInfo {
+        complexity: 1_000,
+        ..screen(i)
+    };
+    let pivot = screen(8);
+    let active = |opening, frames: &[FramePlanInfo]| {
+        let mut vbr = Vbr::new(100, (30, 1)).unwrap().with_first_pass(&[1; 24]);
+        vbr.opening = opening;
+        vbr.plan_window(frames);
+        vbr.screen_motion
+    };
+    let forward = |frames: &[FramePlanInfo]| active(Opening::Forward, frames);
+    let ordered = [pivot, flat(7), flat(4), screen(16), screen(10), screen(9)];
+    assert!(!active(Opening::Run(8), &ordered));
+    assert!(forward(&ordered));
+    assert!(!forward(&[pivot, flat(7), flat(4)]));
+    assert!(!forward(&[pivot, screen(7)]));
+    assert!(!forward(&[pivot, screen(17)]));
+    assert!(forward(&[pivot, flat(17), screen(16)]));
+    assert!(!forward(&[pivot, flat(16), screen(9)]));
+    assert!(!forward(&[
+        FramePlanInfo {
+            repeated_rows: true,
+            ..pivot
+        },
+        screen(9)
+    ]));
+    assert!(!forward(&[
+        FramePlanInfo {
+            group_end: 9,
+            ..pivot
+        },
+        screen(9)
+    ]));
+    let key = FramePlanInfo {
+        frame_type: FrameType::Key,
+        ..pivot
+    };
+    assert!(!forward(&[key, screen(9), flat(17)]));
+    assert!(forward(&[key, screen(9), screen(17)]));
+}
+
+#[test]
+fn weighted_duration_rows_recover_one_pass_and_restore_natural_weights() {
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        let frame = |i, is_screen, frame_type| FramePlanInfo {
+            bit_depth: depth,
+            is_screen,
+            ..plan(i, frame_type, 0)
+        };
+        let mut stock = Vbr::new(120, (30, 1)).unwrap();
+        let mut clock = stock.clone().with_first_pass(&[10, 1, 1, 1, 1, 1, 0, 1]);
+        clock.screen_clock = true;
+        assert_eq!(clock.budget(0), 20000);
+        assert_eq!(clock.budget(6), 0);
+        let key = frame(0, true, FrameType::Key);
+        let mut win: Vec<_> = (0..8).map(|i| frame(i, true, FrameType::Inter)).collect();
+        win[0] = key;
+        win[4] = frame(4, true, FrameType::Key);
+        for controller in [&mut stock, &mut clock] {
+            controller.plan_window(&win);
+            assert!(controller.single_pass_vbr());
+            assert_eq!(controller.budget(0), 4000);
+            assert_eq!(controller.budget(6), 4000);
+        }
+        assert_eq!(clock.base, stock.base);
+        assert_eq!(clock.frame_limit(&key), stock.frame_limit(&key));
+        assert_eq!(
+            clock.charge(&win, &win[4], 16000),
+            stock.charge(&win, &win[4], 16000)
+        );
+        assert_eq!(clock.frame_qp(&key), stock.frame_qp(&key));
+        assert_eq!(clock.planned.front().unwrap().1, 4000);
+        clock.update_repeat(128, 6);
+        assert_eq!(clock.excess, 128 - 4000);
+        clock.plan_window(&[frame(6, false, FrameType::Key)]);
+        assert!(!clock.single_pass_vbr());
+        assert_eq!(clock.budget(0), 20000);
+        assert_eq!(clock.budget(6), 0);
+        assert_eq!(clock.charge(&win, &win[4], 16000), 16000);
+    }
+}
+
+#[test]
 fn weighted_motion_model_uses_the_opening_displays_in_coding_order() {
     let screen = |i, kind| FramePlanInfo {
         is_screen: true,
