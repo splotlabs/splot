@@ -49,7 +49,10 @@ jobs:
           persist-credentials: false
       - id: scope
         name: Determine affected CI jobs from crate dependency graph
-        run: python3 scripts/ci_scope.py --event "$GITHUB_EVENT_NAME"
+        env:
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+        run: python3 scripts/ci_scope.py --event "$GITHUB_EVENT_NAME" --draft "$PR_DRAFT" --head-ref "$PR_HEAD_REF"
 
   ci:
     runs-on: ubuntu-latest

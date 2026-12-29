@@ -185,7 +185,35 @@ def build_fuzz_matrices(
     return groups, pairs
 
 
-def compute_scope(repo_root: Path, event_name: str, files: list[str] | None) -> dict[str, object]:
+def compute_scope(
+    repo_root: Path,
+    event_name: str,
+    files: list[str] | None,
+    *,
+    draft: bool = False,
+    head_ref: str = "",
+) -> dict[str, object]:
+    if event_name == "pull_request" and draft and head_ref.startswith("release-plz-"):
+        return {
+            "workspace-tests": False,
+            "decode": False,
+            "cli": False,
+            "encode": False,
+            "capi": False,
+            "coverage": False,
+            "clippy-arm": False,
+            "arm-suites": [],
+            "generic-x86-checks": [],
+            "ewouth": False,
+            "encoder-avm-clips": False,
+            "release-cli": False,
+            "perf": False,
+            "bd-rate": False,
+            "fuzz": False,
+            "fuzz-groups": [],
+            "fuzz-pairs": [],
+            "supply-chain": False,
+        }
     all_crates, rev = load_reverse_deps(repo_root)
     fuzz_all, target_to_group = load_fuzz_targets(repo_root)
 
@@ -354,10 +382,18 @@ def write_outputs(scope: dict[str, object]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--event", required=True)
+    parser.add_argument("--draft", default="false")
+    parser.add_argument("--head-ref", default="")
     args = parser.parse_args()
     repo_root = Path(__file__).resolve().parent.parent
     files = changed_files_from_git(repo_root) if args.event == "pull_request" else None
-    scope = compute_scope(repo_root, args.event, files)
+    scope = compute_scope(
+        repo_root,
+        args.event,
+        files,
+        draft=args.draft == "true",
+        head_ref=args.head_ref,
+    )
     write_outputs(scope)
     return 0
 

@@ -59,6 +59,15 @@ jobs:
           CREATE_MISSING_TAG: ${{ inputs.create_missing_tag }}
         run: python3 scripts/release/deliver.py candidate
 
+  release-pr:
+    needs: candidate
+    if: github.event_name == 'push' && needs.candidate.outputs.sha == ''
+    permissions:
+      contents: read
+    uses: $/.github/workflows/release-pr.yml
+    secrets:
+      RELEASE_PLZ_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
   tag:
     needs: candidate
     if: needs.candidate.outputs.sha != ''

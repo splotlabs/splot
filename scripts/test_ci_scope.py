@@ -134,6 +134,31 @@ class CiScopeTest(unittest.TestCase):
         self.assertTrue(scope["bd-rate"])
         self.assertEqual(len(scope["fuzz-groups"]), 4)
 
+    def test_draft_release_plz_pr_skips_heavy_matrix_until_ready(self):
+        draft_scope = ci_scope.compute_scope(
+            REPO_ROOT,
+            "pull_request",
+            ["Cargo.toml", "Cargo.lock", "CHANGELOG.md"],
+            draft=True,
+            head_ref="release-plz-2026-12-27T20-58-39Z",
+        )
+        self.assertFalse(draft_scope["decode"])
+        self.assertFalse(draft_scope["encode"])
+        self.assertFalse(draft_scope["release-cli"])
+        self.assertEqual(draft_scope["arm-suites"], [])
+        self.assertEqual(draft_scope["generic-x86-checks"], [])
+
+        ready_scope = ci_scope.compute_scope(
+            REPO_ROOT,
+            "pull_request",
+            ["Cargo.toml", "Cargo.lock", "CHANGELOG.md"],
+            draft=False,
+            head_ref="release-plz-2026-12-27T20-58-39Z",
+        )
+        self.assertTrue(ready_scope["decode"])
+        self.assertTrue(ready_scope["encode"])
+        self.assertTrue(ready_scope["release-cli"])
+
 
 if __name__ == "__main__":
     unittest.main()
