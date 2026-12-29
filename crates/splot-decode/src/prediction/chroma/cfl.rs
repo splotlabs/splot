@@ -735,7 +735,7 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
                     let taps = if let Some(t) = start.checked_sub(lead).and_then(|f| row.get(f..)).and_then(<[P]>::first_chunk::<17>) { t }
                     else { padded = padded_taps(row, start, lead); &padded };
                     if lead == 0 { return P::load_halves(simd, taps).0 * weights[1] as u16; }
-                    if F >= RUNTIME_WEIGHTS {
+                    if F >= RUNTIME_WEIGHTS || cfg!(target_arch = "aarch64") {
                         let (lo, hi) = P::load_halves(simd, &taps[1..]);
                         let centre = simd.unzip_low_u16x8(lo, hi);
                         let mut acc = centre * weights[1] as u16;

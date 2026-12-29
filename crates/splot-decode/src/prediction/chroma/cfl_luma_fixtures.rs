@@ -109,7 +109,7 @@ fn run<const F: usize>((policy, resolved): (SimdPolicy, SimdBackend), luma: &[u8
                 continue;
             }
             Luma420Rows::Pairs(rows) => measure!(&workload, "pairs", apply_pairs, rows),
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             Luma420Rows::Narrow(source) => measure!(&workload, "narrow", apply_narrow, source),
         }
         measure!(&format!("{workload}/rows"), "rows", apply_rows);
