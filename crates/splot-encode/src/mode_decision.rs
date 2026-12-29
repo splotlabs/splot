@@ -501,22 +501,27 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
 
 impl<'a> TrialCoder<'a, '_> {
     /// The vectors of `leaf` in each reference, the mask of the references that
-    /// its candidates may use, and that of those that get a motion search.
+    /// its candidates may use, and that of those that get a motion search. Both
+    /// keep the reference that the partition was chosen for.
     fn search_references(&mut self, leaf: &LeafBlock) -> Result<(Vec<SingleMvs>, u16, u16)> {
         let all_mvs = (0..self.syntax.reference_count())
             .map(|ref_frame| self.syntax.single_mvs(leaf, ref_frame))
             .collect::<core::result::Result<Vec<_>, _>>()?;
         let bru_ref = self.syntax.bru_ref();
+        let rect = leaf_rect(leaf)?;
+        let moved = self.tree.as_ref();
+        let moved = moved.map_or(0, |tree| tree.moved_reference(rect));
         let hme_mask = if self.preset.hme_ref_prune > 0
             && let Some(motion) = self.motion
         {
-            let mask = motion.hme_ref_mask(
-                leaf_rect(leaf)?,
-                &all_mvs,
-                bru_ref,
-                self.syntax.ref_backward_mask(),
-                self.preset.hme_ref_prune,
-            );
+            let mask = moved
+                | motion.hme_ref_mask(
+                    rect,
+                    &all_mvs,
+                    bru_ref,
+                    self.syntax.ref_backward_mask(),
+                    self.preset.hme_ref_prune,
+                );
             #[cfg(test)]
             {
                 let active = (0..all_mvs.len().min(16))
@@ -531,7 +536,7 @@ impl<'a> TrialCoder<'a, '_> {
         } else {
             u16::MAX
         };
-        let searches = self.newmv_references(leaf, &all_mvs, hme_mask)?;
+        let searches = moved | self.newmv_references(leaf, &all_mvs, hme_mask)?;
         Ok((all_mvs, hme_mask, searches))
     }
 
