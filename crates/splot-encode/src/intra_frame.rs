@@ -65,9 +65,11 @@ use crate::tx_choice;
 use crate::user_qm;
 use crate::wavefront;
 
-/// The TCQ trellis multiplier in percent of the RDOQ one: at preset 7 on
-/// paris and rush_hour, 60 loses 0.5% BD-rate (mean of four measures) and 100
-/// loses 0.3% in PSNR-Y.
+/// The steps that a frame with TCQ adds to `base_q_idx` at the same lambda
+/// where [`PresetParams::tcq_own_step`] is on: TCQ has a lower distortion than
+/// a scalar quantizer of the same step.
+const TCQ_QINDEX_OFFSET: u16 = 2;
+/// The trellis multiplier of the other frames in percent of the RDOQ one.
 const TCQ_LAMBDA_PERCENT: u64 = 80;
 /// Quantizer deadzone in Q8 (`128` rounds to nearest).
 pub(crate) const DEADZONE_ROUNDING_Q8: u32 = 96;
@@ -818,6 +820,14 @@ impl IntraFrameCoder {
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
         tools.0.allow_bawp =
             !self.window.steady_frames.contains(&plan.display_index) && !post_restricted_switch;
+        let nominal = qindex;
+        let tcq = tools.0.allow_tcq || (single && self.params.tools.tcq);
+        let offset = if tcq && qp > 0 && self.preset.tcq_own_step() {
+            TCQ_QINDEX_OFFSET.min(crate::rate_control::max_qindex(self.bit_depth) - qp)
+        } else {
+            0
+        };
+        let qindex = nominal + u32::from(offset);
         let user_qm = self.user_qm.as_deref();
         let frame_qm = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
         tools.0.qm_level = frame_qm;
@@ -946,7 +956,7 @@ impl IntraFrameCoder {
                     &probe,
                     &state.references,
                     source,
-                    (self.chroma, self.bit_depth, qindex),
+                    (self.chroma, self.bit_depth, nominal),
                     (&self.preset, context, &self.cancel),
                 )?;
             }
@@ -991,7 +1001,7 @@ impl IntraFrameCoder {
         let (mi_rows, mi_cols) = first.syntax().mi_dimensions();
         let sb = first.syntax().superblock_size4() * 4;
         let padded = Source::for_tile(source, self.chroma, first.syntax());
-        let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
+        let lambda = Lambda::from_qindex(nominal, self.bit_depth).map_err(coding("lambda"))?;
         let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
         let tip_output = match tools.2.3 {
             Some(tip)
@@ -1004,7 +1014,7 @@ impl IntraFrameCoder {
                     plan,
                     (tip, film_grain, tools.0.frame_size),
                     &[&removal, grain_obu, &self.frame_obus(plan)?].concat(),
-                    (&core, qindex, lambda),
+                    (&core, nominal, lambda),
                 )?;
                 if self.preset.tip_output >= 100 && tip.keeps_quality(state, &core) {
                     let (columns, rows, _) = self.superblock_grid(plan, source);
@@ -1302,6 +1312,7 @@ impl IntraFrameCoder {
             &self.cancel,
             FirstPass {
                 core,
+                lambda,
                 start: initial.clone(),
                 tiles,
                 bru_tile_active: bru_tile_active.clone(),
@@ -2131,7 +2142,10 @@ impl SourceResidualCoder<'_> {
     ) -> core::result::Result<Option<usize>, TileWriterError> {
         let mut user_4x4 = [0u8; 16];
         let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
-        let lambda_q8 = self.coeff_lambda_q8(tx)? * TCQ_LAMBDA_PERCENT / 100;
+        let mut lambda_q8 = self.coeff_lambda_q8(tx)?;
+        if !self.preset.tcq_own_step() {
+            lambda_q8 = lambda_q8 * TCQ_LAMBDA_PERCENT / 100;
+        }
         out.resize(coeffs.len(), 0);
         let (rows, trellis) = &mut self.rates;
         let backend = syntax.samples.backend();
