@@ -54,6 +54,39 @@ fn a_key_ahead_shares_its_cost_with_its_group() {
 }
 
 #[test]
+fn weighted_page_caps_use_the_remaining_group_and_never_raise_a_limit() {
+    let first = FramePlanInfo {
+        is_screen: true,
+        group_end: 130,
+        ..plan(120, FrameType::Key, -50)
+    };
+    let next = FramePlanInfo {
+        is_screen: true,
+        ..plan(121, FrameType::Inter, 0)
+    };
+    let mut weights = [1; 130];
+    weights[120] = 100;
+    let base = Vbr::new(96, (30, 1)).unwrap().with_first_pass(&weights);
+    let check = |page| {
+        let mut v = base.clone();
+        v.page = page;
+        v.plan_window(&[first, next]);
+        assert_eq!(v.frame_limit(&next), None);
+        (v.base, v.frame_limit(&first).unwrap())
+    };
+    let usual = check(Page::None);
+    let cap = check(Page::Limit);
+    let price = check(Page::Forecast);
+    let both = check(Page::Both);
+    assert_eq!(cap.0, usual.0);
+    assert_eq!(cap.1, 10 * 3200);
+    assert!(cap.1 < usual.1);
+    assert_eq!(price.1, usual.1);
+    assert!(price.0 >= usual.0);
+    assert_eq!(both, (price.0, cap.1));
+}
+
+#[test]
 fn weighted_boundary_preserves_a_key_at_the_front_and_ignores_later_keys() {
     let rows = [
         plan(0, FrameType::Key, 0),

@@ -5,6 +5,65 @@ use super::{first_fitting_qindex, max_qindex, step};
 use crate::{Config, Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Page {
+    #[default]
+    None,
+    Limit,
+    Forecast,
+    Both,
+    Settle,
+}
+
+impl Page {
+    pub(super) fn trial() -> Result<Self> {
+        Ok(match std::env::var("SPLOT_RND_PAGE").as_deref() {
+            Ok("stock") | Err(_) => Self::None,
+            Ok("limit") => Self::Limit,
+            Ok("forecast") => Self::Forecast,
+            Ok("both") => Self::Both,
+            Ok("settle") => Self::Settle,
+            _ => {
+                return Err(Error::Unsupported {
+                    what: "unknown page trial",
+                });
+            }
+        })
+    }
+
+    pub(super) fn caps(
+        self,
+        mean: u64,
+        grant: u64,
+        changing: bool,
+        frames: u64,
+        funds: u64,
+    ) -> (u64, u64) {
+        if self == Self::None || frames == 0 {
+            return (u64::MAX, u64::MAX);
+        }
+        let stretch = if changing {
+            super::OPENING_FRAMES as u64
+        } else {
+            super::SCREEN_KEY_HORIZON_FRAMES
+        };
+        let horizon = mean.saturating_mul(frames.min(stretch));
+        let extra = mean.saturating_mul(super::VBR_HORIZON_FRAMES as u64);
+        let room = horizon.min(grant.saturating_add(extra)).min(funds);
+        let price = if self == Self::Limit {
+            u64::MAX
+        } else {
+            grant.max(mean).min(room)
+        };
+        let limit = if self == Self::Forecast {
+            u64::MAX
+        } else {
+            room
+        };
+        (price, limit)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Opening {
     #[default]
     Legacy,
@@ -169,6 +228,24 @@ mod tests {
         assert_eq!(
             4 * step(128, crate::BitDepth::Eight),
             step(176, crate::BitDepth::Ten)
+        );
+    }
+
+    #[test]
+    fn price_and_recode_caps_are_independent() {
+        let trial = |p: Page| p.caps(100, 400, true, 120, 4000);
+        assert_eq!(trial(Page::None), (u64::MAX, u64::MAX));
+        assert_eq!(trial(Page::Limit), (u64::MAX, 1200));
+        assert_eq!(trial(Page::Forecast), (400, u64::MAX));
+        assert_eq!(trial(Page::Both), (400, 1200));
+        assert_eq!(Page::Settle.caps(100, 400, true, 1, 4000), (100, 100));
+        assert_eq!(Page::Both.caps(100, 0, true, 120, 4000), (100, 800));
+        assert_eq!(Page::Both.caps(100, 4000, true, 120, 4000), (2400, 2400));
+        assert_eq!(Page::Both.caps(100, 4000, false, 120, 4000), (4000, 4000));
+        assert_eq!(Page::Both.caps(100, u64::MAX, false, 120, 0), (0, 0));
+        assert_eq!(
+            Page::Both.caps(u64::MAX, u64::MAX, false, 120, 500),
+            (500, 500)
         );
     }
 }

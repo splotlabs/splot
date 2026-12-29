@@ -18,7 +18,7 @@ mod ledger;
 mod opening;
 mod pricing;
 pub(crate) mod probe;
-use opening::Opening;
+use opening::{Opening, Page};
 use pricing::Pricing;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -439,6 +439,7 @@ pub struct Vbr {
     budgets: Vec<u64>,
     ledger: Option<Box<ledger::Ledger>>,
     opening: Opening,
+    page: Page,
     key_room: bool,
     pricing: Pricing,
     log_window: bool,
@@ -487,6 +488,7 @@ impl Vbr {
             budgets: Vec::new(),
             ledger: None,
             opening: Opening::Legacy,
+            page: Page::None,
             key_room: false,
             pricing: Pricing::Full,
             log_window: false,
@@ -521,6 +523,7 @@ impl Vbr {
             return Ok(self);
         }
         self.opening = Opening::from_source(config, self.frame_bits)?;
+        self.page = Page::trial()?;
         self.key_room = std::env::var_os("SPLOT_RND_KEY_ROOM").is_some();
         self.pricing = Pricing::trial()?;
         self.log_window = std::env::var_os("SPLOT_OBSERVE").is_some();
@@ -821,12 +824,32 @@ impl Vbr {
             self.moving_inter && first.frame_type != FrameType::Key && !is_first,
             self.screen_inter_count != 0 && !is_first,
         );
+        let (price, limit) = if self.page != Page::None && first.frame_type == FrameType::Key {
+            let left = first
+                .group_end
+                .min(self.budgets.len() as u64)
+                .saturating_sub(first.display_index);
+            let funds = self
+                .ledger
+                .as_ref()
+                .map_or(target as u64, |b| b.room(first.display_index));
+            self.page.caps(
+                self.frame_bits,
+                self.budget(first.display_index),
+                changing,
+                left,
+                funds,
+            )
+        } else {
+            (u64::MAX, u64::MAX)
+        };
         let room = if guard && first.frame_type == FrameType::Key {
             self.ledger
                 .as_ref()
                 .map_or(u64::MAX, |b| b.room(first.display_index))
+                .min(limit)
         } else {
-            u64::MAX
+            limit
         };
         let reserve = if guard {
             self.ledger.as_ref().map_or(self.frame_bits, |b| b.pace())
@@ -837,6 +860,9 @@ impl Vbr {
             window.iter().try_fold(0u64, |sum, info| {
                 let q = with_offset(base, info.qindex_offset, info.bit_depth);
                 let bits = self.predict(info, q);
+                if bits > price && info.frame_index == first.frame_index {
+                    return None;
+                }
                 let charge = if info.frame_type == FrameType::Key {
                     let span = if price_key {
                         frames as u64
@@ -937,7 +963,7 @@ impl Vbr {
         } else if self.base < 64 {
             rise = 64;
         }
-        if single_pass && eff_excess > 0 {
+        if (single_pass || self.page == Page::Settle) && eff_excess > 0 {
             fall = 0;
         }
         let lowest = self.base.saturating_sub(fall);
