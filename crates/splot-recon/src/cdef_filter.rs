@@ -7,7 +7,7 @@
 use fearless_simd::{Avx2, SimdInto};
 use fearless_simd::{
     Bytes, Select as _, Simd as SimdToken, SimdBase, SimdInt as _, SimdMask as _, i8x16, i16x8,
-    i16x16, i32x4, i32x8, u8x16, u16x8, u16x16, u64x2,
+    i16x16, i32x4, u8x16, u16x8, u16x16, u64x2,
 };
 
 use crate::ReconSample;
@@ -1236,11 +1236,9 @@ fn cdef_filter_block_chroma_pair_rows<S: SimdToken>(
 
 #[cfg(any(test, feature = "test-oracle"))]
 mod oracle;
-mod search;
 mod segment;
 #[cfg(any(test, feature = "test-oracle"))]
 pub use oracle::{CdefSampleTaps, CdefTap, cdef_direction, cdef_filter_sample};
-pub use search::{CdefErrorBlock, CdefErrorSearch};
 pub use segment::{
     CdefLumaSegment, CdefPairSegment, CdefSegmentBlock, CdefSegmentOutput, CdefStrengths,
     CdefUnitFilters, cdef_filter_segment_with, cdef_publish_chroma_pair_with,

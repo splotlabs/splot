@@ -181,9 +181,9 @@ pub use ccso_filter::{
 pub use cdef_filter::{
     CDEF_DIRECTIONS, CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_OUTPUT,
     CDEF_PAIR_SEGMENT_STRIDE, CDEF_PAIR_STRIDE, CDEF_SEGMENT_BLOCKS, CDEF_SEGMENT_STRIDE,
-    CDEF_UNAVAILABLE, CDEF_UV_DIR, CdefBlockFilter, CdefErrorBlock, CdefErrorSearch,
-    CdefLumaSegment, CdefPairSegment, CdefSegmentBlock, CdefSegmentOutput, CdefStrengths,
-    CdefUnitFilters, cdef_direction_padded_with, cdef_filter_block_boundary_to_valid_stride_with,
+    CDEF_UNAVAILABLE, CDEF_UV_DIR, CdefBlockFilter, CdefLumaSegment, CdefPairSegment,
+    CdefSegmentBlock, CdefSegmentOutput, CdefStrengths, CdefUnitFilters,
+    cdef_direction_padded_with, cdef_filter_block_boundary_to_valid_stride_with,
     cdef_filter_block_chroma_pair_with, cdef_filter_block_interior_to_valid_stride_with,
     cdef_filter_segment_with, cdef_gather_chroma_pair_with, cdef_gather_rows_with,
     cdef_publish_chroma_pair_with, cdef_row_holds_value_with, cdef_window_flat_with,

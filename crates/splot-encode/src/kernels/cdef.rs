@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! CDEF strength search (§ 7.18.3).
+//!
+//! A filtered sample is its value plus the rounded sum of a primary and a
+//! secondary part, limited to the range of its taps. The secondary part does
+//! not depend on the primary strength, and the range depends on no strength.
+//! So all strengths of a search share the taps, the range and most sums.
+
+use fearless_simd::{
+    Bytes as _, Select as _, Simd, SimdBase as _, SimdInt as _, i16x16, i32x8, u16x8, u16x16,
+};
+use splot_core::simd::SimdBackend;
+use splot_recon::{
+    CDEF_DIRECTIONS, CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_STRIDE, CDEF_UNAVAILABLE,
+    CdefStrengths,
+};
+
+/// The samples of a block with the border of its taps, and the source samples
+/// at the same places. [`CDEF_UNAVAILABLE`] marks the taps outside the filter
+/// region and the source samples not to measure.
+pub(crate) struct CdefBlock {
+    pub(crate) pad: [u16; CDEF_PADDED_AREA],
+    pub(crate) source: [u16; CDEF_PADDED_AREA],
+    /// The layout: a 4x4 chroma pair, or at most 8x8 samples of one plane.
+    pub(crate) pair: bool,
+}
+
+/// The strengths of a search that all code a primary strength, or all none:
+/// § 7.18.1 gives those the same direction.
+#[derive(Default)]
+struct Group {
+    /// A strength for each distinct primary and each distinct secondary one.
+    primary: Vec<CdefStrengths>,
+    secondary: Vec<CdefStrengths>,
+    /// The place of each strength in the search, `primary` and `secondary`.
+    pairs: Vec<[usize; 3]>,
+}
+
+/// The strengths of a search.
+pub(crate) struct CdefSearch(Vec<Group>);
+
+/// The most distinct primary and secondary strengths that a header codes.
+const PRIMARY: usize = 16;
+const SECONDARY: usize = 4;
+
+impl CdefSearch {
+    /// A search over `strengths` that a frame header can code, each the same
+    /// for luma and chroma, with one damping, bit depth and chroma format.
+    pub(crate) fn new(strengths: &[CdefStrengths]) -> Self {
+        let place = |list: &mut Vec<CdefStrengths>, new, key: fn(&CdefStrengths) -> i32| {
+            let known = list.iter().position(|known| key(known) == key(&new));
+            known.unwrap_or_else(|| {
+                list.push(new);
+                list.len() - 1
+            })
+        };
+        let mut groups = <[Group; 2]>::default();
+        for (at, &new) in strengths.iter().enumerate() {
+            if (new.y_pri, new.y_sec) != (0, 0) {
+                let group = &mut groups[usize::from(new.y_pri == 0)];
+                let primary = place(&mut group.primary, new, |known| known.y_pri);
+                let secondary = place(&mut group.secondary, new, |known| known.y_sec);
+                group.pairs.push([at, primary, secondary]);
+            }
+        }
+        Self(groups.into())
+    }
+
+    /// Adds to `changes[i][plane]` what strength `i` changes in the squared
+    /// error of a block of `plane` (0 luma, 1 chroma), with the luma direction
+    /// and variance `luma` (§ 7.18.2).
+    pub(crate) fn add_changes(
+        &self,
+        backend: Option<SimdBackend>,
+        block: &CdefBlock,
+        (plane, luma): (usize, (usize, i32)),
+        changes: &mut [[i64; 2]],
+    ) {
+        for group in &self.0 {
+            if let Some(first) = group.primary.first() {
+                super::encode_simd!(backend, simd => {
+                    add_group(simd, (group, first), block, (plane, luma), changes);
+                });
+            }
+        }
+    }
+}
+
+/// The § 7.18.3 `constrain` of `diff` by a strength and its damping shift.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn constrain<S: Simd>(diff: i16x16<S>, (strength, shift): (u16x16<S>, u32)) -> i16x16<S> {
+    let reduced = strength.saturating_sub(diff.abs().bitcast::<u16x16<S>>() >> shift);
+    let limit = reduced.bitcast::<i16x16<S>>();
+    diff.min(limit).max(-limit)
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn add_group<S: Simd>(
+    simd: S,
+    (group, first): (&Group, &CdefStrengths),
+    block: &CdefBlock,
+    (plane, (y_dir, var)): (usize, (usize, i32)),
+    changes: &mut [[i64; 2]],
+) {
+    let (stride, center, step, pairs) = if block.pair {
+        (CDEF_PAIR_STRIDE, 4, 2, 2)
+    } else {
+        (CDEF_PADDED_SIDE, 2, 1, 4)
+    };
+    let load = {
+        #[inline(always)]
+        |samples: &[u16; CDEF_PADDED_AREA], at: usize| -> i16x16<S> {
+            let [upper, lower] = [at, at + stride].map(
+                #[inline(always)]
+                |at| u16x8::from_slice(simd, &samples[at..at + 8]),
+            );
+            simd.combine_u16x8(upper, lower).bitcast()
+        }
+    };
+    let filter = first.filters(y_dir, var)[plane];
+    let taps: [usize; 12] = core::array::from_fn(|tap| {
+        let direction = CDEF_DIRECTIONS[(filter.dir + [0, 2, 6][tap / 4]) & 7];
+        let [down, right] = direction[tap / 2 % 2];
+        let offset = down as isize * stride as isize + right as isize * step;
+        let start = 2 * stride + center;
+        start.wrapping_add_signed(if tap % 2 == 0 { offset } else { -offset })
+    });
+    let zero = i16x16::splat(simd, 0);
+    let unavailable = i16x16::splat(simd, CDEF_UNAVAILABLE as i16);
+    let mut diffs = [[zero; 12]; 4];
+    let mut limits = [[zero; 3]; 4];
+    for (at, (diffs, [low, high, twice])) in diffs.iter_mut().zip(&mut limits).enumerate() {
+        if at == pairs {
+            break;
+        }
+        let start = 2 * at * stride;
+        let value = load(&block.pad, start + 2 * stride + center);
+        let source = load(&block.source, start + 2 * stride + center);
+        *twice = (value - source) << 1;
+        for (diff, tap) in diffs.iter_mut().zip(taps) {
+            let sample = load(&block.pad, start + tap);
+            let outside = sample.simd_eq(unavailable) | source.simd_eq(unavailable);
+            *diff = outside.select(zero, sample - value);
+            (*low, *high) = (low.min(*diff), high.max(*diff));
+        }
+    }
+    let threshold = {
+        #[inline(always)]
+        |strength: i32| {
+            let shift = filter.damping - strength.max(1).ilog2() as i32;
+            (u16x16::splat(simd, strength as u16), shift.max(0) as u32)
+        }
+    };
+    let mut primary = [[zero; 4]; PRIMARY];
+    for (sums, strengths) in primary.iter_mut().zip(&group.primary) {
+        let strength = strengths.filters(y_dir, var)[plane].pri_str;
+        let odd = (strength >> filter.coeff_shift & 1) as i16;
+        let near = threshold(strength);
+        for (sum, diffs) in sums.iter_mut().zip(&diffs[..pairs]) {
+            *sum = (constrain(diffs[0], near) + constrain(diffs[1], near)) * (4 - odd)
+                + (constrain(diffs[2], near) + constrain(diffs[3], near)) * (2 + odd);
+        }
+    }
+    let mut secondary = [[zero; 4]; SECONDARY];
+    for (sums, strengths) in secondary.iter_mut().zip(&group.secondary) {
+        let near = threshold(strengths.filters(y_dir, var)[plane].sec_str);
+        for (sum, diffs) in sums.iter_mut().zip(&diffs[..pairs]) {
+            for tap in [4, 5, 8, 9] {
+                *sum += constrain(diffs[tap], near);
+            }
+            *sum = *sum << 1;
+            for tap in [6, 7, 10, 11] {
+                *sum += constrain(diffs[tap], near);
+            }
+        }
+    }
+    for &[at, first, second] in &group.pairs {
+        let mut change = i32x8::splat(simd, 0);
+        let sums = primary[first].iter().zip(&secondary[second]);
+        for ((&primary, &secondary), &[low, high, twice]) in sums.zip(&limits[..pairs]) {
+            let sum = primary + secondary;
+            let step = ((sum + 8 + (sum >> 15)) >> 4).max(low).min(high);
+            change += simd.pairwise_dot_product_i16x16(step, step + twice);
+        }
+        changes[at][plane] += i64::from(change.reduce_sum());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use splot_recon::{
+        CDEF_PAIR_OUTPUT, CDEF_UV_DIR, cdef_filter_block_boundary_to_valid_stride_with,
+        cdef_filter_block_chroma_pair_with,
+    };
+
+    use super::*;
+
+    /// Each change is that of the filter of the decoder, for random and
+    /// extreme samples, in both layouts and every direction, at both bit
+    /// depths, with taps and samples outside the region.
+    #[test]
+    fn changes_are_those_of_the_decoder_filter() {
+        let backend = crate::test_simd_backend();
+        let mut state = 0x2545_f491u32;
+        let mut random = move |below: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 12) as usize % below
+        };
+        for case in 0..480usize {
+            let (pair, coeff_shift) = (case % 2 == 1, case as u32 / 16 % 2 * 2);
+            let luma = (case / 2 % 8, [0, 40, 64, 3000, 70_000, 1 << 20][random(6)]);
+            let strengths: Vec<CdefStrengths> = (0..64)
+                .filter(|_| random(3) != 0)
+                .map(|at| {
+                    let (pri, sec) = (at / 4, [0, 1, 2, 4][at as usize % 4]);
+                    CdefStrengths {
+                        y_pri: pri,
+                        y_sec: sec,
+                        uv_pri: pri,
+                        uv_sec: sec,
+                        damping: 3 + case as i32 / 5 % 4,
+                        coeff_shift,
+                        uv_dir: CDEF_UV_DIR[1][case / 32 % 2],
+                    }
+                })
+                .collect();
+            let max = (256usize << coeff_shift) - 1;
+            let (base, reach) = (random(max + 1), [2, 12, 60, max][case / 6 % 4]);
+            let mut sample = |_| {
+                let extreme = [0, max][random(2)];
+                let near = (base + random(reach + 1)).min(max);
+                (if case % 11 < 2 { extreme } else { near }) as u16
+            };
+            let mut block = CdefBlock {
+                pad: core::array::from_fn(&mut sample),
+                source: core::array::from_fn(&mut sample),
+                pair,
+            };
+            if !pair && case % 4 == 0 {
+                let (cols, first) = (random(11) + 2, random(3));
+                for at in 0..CDEF_PADDED_SIDE * CDEF_PADDED_SIDE {
+                    let (row, col) = (at / CDEF_PADDED_SIDE, at % CDEF_PADDED_SIDE);
+                    if row < first || col > cols {
+                        block.pad[at] = CDEF_UNAVAILABLE;
+                    }
+                    if col > cols.min(6) {
+                        block.source[at] = CDEF_UNAVAILABLE;
+                    }
+                }
+            }
+            let (stride, center, rows) = if pair {
+                (CDEF_PAIR_STRIDE, 4, 4)
+            } else {
+                (CDEF_PADDED_SIDE, 2, 8)
+            };
+            let mut changes = vec![[0; 2]; strengths.len()];
+            for plane in 0..2 {
+                CdefSearch::new(&strengths).add_changes(
+                    Some(backend),
+                    &block,
+                    (plane, luma),
+                    &mut changes,
+                );
+            }
+            for (strength, changes) in strengths.iter().zip(changes) {
+                for (filter, change) in strength.filters(luma.0, luma.1).iter().zip(changes) {
+                    let mut out = [0u16; 64];
+                    let pad = &block.pad;
+                    assert!(if pair {
+                        let out = out.first_chunk_mut::<CDEF_PAIR_OUTPUT>().unwrap();
+                        cdef_filter_block_chroma_pair_with(backend, pad, 4, filter, out)
+                    } else {
+                        cdef_filter_block_boundary_to_valid_stride_with(
+                            backend, pad, 8, 8, filter, &mut out, 8,
+                        )
+                    });
+                    let expected: i64 = (0..8 * rows)
+                        .map(|lane| ((lane / 8 + 2) * stride + center + lane % 8, out[lane]))
+                        .filter(|&(at, _)| block.source[at] != CDEF_UNAVAILABLE)
+                        .map(|(at, out)| {
+                            let error = |sample: u16| {
+                                (i64::from(sample) - i64::from(block.source[at])).pow(2)
+                            };
+                            error(out) - error(pad[at])
+                        })
+                        .sum();
+                    assert_eq!(change, expected, "case {case} {filter:?}");
+                }
+            }
+        }
+    }
+}
