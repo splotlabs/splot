@@ -386,3 +386,22 @@ fn residual_energy_keeps_the_high_bit() {
         4096 * 1023 * 1023
     );
 }
+
+#[test]
+fn the_average_residual_is_that_of_the_rounded_average_prediction() {
+    let source = |i: i32| (i * 37) % 1024;
+    let predictions = [|i: i32| (i * 91 + 5) % 1024, |i: i32| (i * 53 + 700) % 1024];
+    let [residual, mut other] = predictions.map(|prediction| {
+        (0..64)
+            .map(|i| source(i) - prediction(i))
+            .collect::<Vec<_>>()
+    });
+    let sums = super::average_residual(crate::test_simd_backend(), &residual, &mut other);
+    let [one, both] = predictions;
+    let expected: Vec<_> = (0..64)
+        .map(|i| source(i) - ((one(i) + both(i) + 1) >> 1))
+        .collect();
+    assert_eq!(other, expected);
+    let energy = |residual: &[i32]| residual.iter().map(|v| (v * v) as u32).sum::<u32>();
+    assert_eq!(sums, [energy(&residual), energy(&expected)]);
+}

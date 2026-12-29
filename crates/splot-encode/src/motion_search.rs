@@ -135,6 +135,9 @@ pub(crate) fn one_sided_steps(
 /// A list reference and a vector `(dx, dy)` of whole samples.
 pub(crate) type WholeVector = (usize, (i32, i32));
 
+/// The vector that predicts a block, and one whose prediction averages with it.
+pub(crate) type OpenLoopVectors = (WholeVector, Option<WholeVector>);
+
 /// The motion search state of one frame.
 pub(crate) struct MotionSearch {
     planes: ByDepth<SearchPlanes<u8>, SearchPlanes<u16>>,
@@ -262,18 +265,30 @@ impl MotionSearch {
     }
 
     /// The lookahead vector with the lowest SAD for `block`, or the zero vector
-    /// of reference 0 when the lookahead has none; `None` when that reference is
-    /// scaled.
-    pub(crate) fn open_loop_vector(
+    /// of reference 0 when the lookahead has none, and the best vector of the
+    /// references on the other side of the frame in display order, where
+    /// `backward_mask` marks the later ones; `None` when the first is scaled.
+    pub(crate) fn open_loop_vectors(
         &self,
         block: (usize, usize, usize, usize),
-    ) -> Option<WholeVector> {
-        let (reference, mv) = (0..self.reference_count())
-            .filter_map(|r| Some((r, self.open_loop_leaf(r, block)?)))
-            .min_by_key(|(_, leaf)| leaf.sad)
-            .and_then(|(r, leaf)| Some((r, leaf.seeds[0]?)))
-            .unwrap_or((0, MotionVector::default()));
-        self.readable((reference, (mv.col / FULL, mv.row / FULL)), block)
+        backward_mask: u16,
+    ) -> Option<OpenLoopVectors> {
+        let later = |reference: usize| backward_mask >> reference & 1 != 0;
+        let best = |side: Option<bool>| {
+            (0..self.reference_count())
+                .filter(|&r| side.is_none_or(|side| later(r) == side))
+                .filter_map(|r| Some((r, self.open_loop_leaf(r, block)?)))
+                .min_by_key(|(_, leaf)| leaf.sad)
+                .and_then(|(r, leaf)| Some((r, leaf.seeds[0]?)))
+        };
+        let whole = |(r, mv): (usize, MotionVector)| {
+            self.readable((r, (mv.col / FULL, mv.row / FULL)), block)
+        };
+        let first = best(None);
+        let other = first
+            .filter(|_| backward_mask != 0 && !self.skips_compound(block))
+            .and_then(|(r, _)| whole(best(Some(!later(r)))?));
+        Some((whole(first.unwrap_or_default())?, other))
     }
 
     /// `vector` when the search has the samples that it gives `block`.
@@ -1597,6 +1612,37 @@ mod tests {
             hash_index: None,
             warp_bits: 0,
         }
+    }
+
+    #[test]
+    fn the_second_open_loop_vector_is_the_best_of_the_other_side() {
+        let plane = || {
+            let plane = Plane::build(64, 64, 64, |_, row| row.fill(0));
+            Pyramid::build(crate::simd_backend(), Arc::new(plane), false, false)
+        };
+        let field = |sad, dx| {
+            let motion = Motion { sad, mv: [dx, 0] };
+            Some(Arc::new(FrameMotion::from_fn((1, 1), |_, _, _| motion)))
+        };
+        let mut motion = search_of((0..4).map(|_| plane()).collect(), plane(), 1, 0);
+        motion.open_loop = vec![
+            field(9000, 1),
+            field(9500, 2),
+            field(9900, 3),
+            field(9800, 4),
+        ];
+        let block = (0, 0, 64, 64);
+        let first = (0, (1, 0));
+        for (later, other) in [
+            (0b1100, Some((3, (4, 0)))),
+            (0b0010, Some((1, (2, 0)))),
+            (0, None),
+        ] {
+            assert_eq!(motion.open_loop_vectors(block, later), Some((first, other)));
+        }
+        motion.compound_skip_sad = 40;
+        let alone = motion.open_loop_vectors(block, 0b1100);
+        assert_eq!(alone, Some((first, None)));
     }
 
     /// A single row of equal errors gives one nonzero coefficient per
