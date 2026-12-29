@@ -12,7 +12,8 @@ pub struct FrameStats {
     pub display_index: u64,
     /// Presentation timestamp of the source frame.
     pub pts: u64,
-    /// The frame's `base_q_idx`.
+    /// The quantizer index of the frame. A frame with trellis-coded
+    /// quantization codes a `base_q_idx` up to 2 steps higher.
     pub qp: u16,
     /// Size of the frame's OBUs in bits, with the temporal delimiter (and the
     /// sequence header of a key frame) when the frame opens its temporal unit.
