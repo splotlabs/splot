@@ -1135,7 +1135,20 @@ pub(crate) fn sad_row_with<T: ReconSample>(
     if dims.width() == 4
         && out.len() >= 16
         && let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
-        && splot_recon::encode_v4::distortion::sad_row_candidates_v4(
+    {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(simd) =
+            sad_words_token(backend, src_stride, pred_stride, dims.height(), out.len())
+        {
+            return sad_row_words16(
+                simd,
+                (src, src_stride),
+                (pred, pred_stride),
+                dims.height(),
+                out,
+            );
+        }
+        if splot_recon::encode_v4::distortion::sad_row_candidates_v4(
             backend,
             src,
             src_stride,
@@ -1143,9 +1156,9 @@ pub(crate) fn sad_row_with<T: ReconSample>(
             pred_stride,
             dims.height(),
             out,
-        )
-    {
-        return;
+        ) {
+            return;
+        }
     }
     super::encode_simd!(backend, simd => {
         if prefer_candidate_lanes::<T>(dims, out.len())
@@ -1156,6 +1169,115 @@ pub(crate) fn sad_row_with<T: ReconSample>(
             sad_row_by_block(simd, src, src_stride, pred, pred_stride, dims, out);
         }
     });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn sad_words_token(
+    backend: Option<SimdBackend>,
+    ss: usize,
+    ps: usize,
+    height: usize,
+    count: usize,
+) -> Option<fearless_simd::Avx512> {
+    const MAX_ROWS: usize = u16::MAX as usize / (2 * 1023);
+    let token = backend?.avx512_token()?;
+    if height <= MAX_ROWS && (4..=1 << 24).contains(&ss) && (count + 3..=1 << 24).contains(&ps) {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn sad_word_pairs<S: Simd>(simd: S, s: &[u16; 4], p: &[u16; 19]) -> fearless_simd::u16x32<S> {
+    use fearless_simd::{u16x32, u32x16};
+    let overlapping = u16x16::from_slice(simd, &p[..16])
+        .combine(u16x16::from_slice(simd, &p[3..]))
+        .to_array();
+    let diff = {
+        #[inline(always)]
+        |k: usize| {
+            let bits = u32::from(s[k]) | (u32::from(s[k + 1]) << 16);
+            let source = u32x16::splat(simd, bits).bitcast::<u16x32<_>>();
+            let lanes = splot_core::simd::lanes_from_fn(
+                #[inline(always)]
+                |lane| {
+                    let pos = k + ((lane + 1) >> 1);
+                    overlapping[if pos < 16 { pos } else { pos + (16 - 3) }]
+                },
+            );
+            let candidates = u16x32::load_array_ref(simd, &lanes);
+            (source - candidates).cast_signed().unsigned_abs()
+        }
+    };
+    diff(0) + diff(2)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn sad_word_groups<S: Simd, const WINDOW: usize, const GROUPS: usize>(
+    simd: S,
+    (src, ss): (&[u16], usize),
+    (pred, ps): (&[u16], usize),
+    height: usize,
+    out: &mut [u32],
+    offsets: [usize; GROUPS],
+) {
+    let mut sums = [fearless_simd::u16x32::splat(simd, 0); GROUPS];
+    row_groups::<_, 2>(
+        (src, ss),
+        (pred, ps),
+        (4, height, WINDOW - 4),
+        #[inline(always)]
+        |a, b| {
+            for row in 0..2 {
+                let s = &a[row * ss..].as_chunks::<4>().0[0];
+                let p = &b[row * ps..].as_chunks::<WINDOW>().0[0];
+                for (sum, offset) in sums.iter_mut().zip(offsets) {
+                    *sum += sad_word_pairs(simd, s, &p[offset..].as_chunks::<19>().0[0]);
+                }
+            }
+        },
+    );
+    for (sum, offset) in sums.into_iter().zip(offsets) {
+        simd.pairwise_widening_add_u16x32(sum)
+            .store_slice(&mut out[offset..offset + 16]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn sad_row_words16<S: Simd>(
+    simd: S,
+    src: (&[u16], usize),
+    (pred, ps): (&[u16], usize),
+    height: usize,
+    out: &mut [u32],
+) {
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let count = out.len();
+            if count == 65 {
+                sad_word_groups::<_, 68, 5>(simd, src, (pred, ps), height, out, [0, 1, 17, 33, 49]);
+                return;
+            }
+            for col in (0..count).step_by(16) {
+                let col = col.min(count - 16);
+                sad_word_groups::<_, 19, 1>(
+                    simd,
+                    src,
+                    (&pred[col..], ps),
+                    height,
+                    &mut out[col..col + 16],
+                    [0],
+                );
+            }
+        },
+    );
 }
 
 const SAD_ROW_LANES: usize = 8;
@@ -1215,10 +1337,17 @@ pub(super) fn register_sad_row<T: ReconSample>(
         } else {
             BLOCKS.1
         };
-        Implementation::with_v4(
-            id,
-            dims.width() == 4 && count >= 16 && T::u16_slice(src).is_some(),
-        )
+        let words = dims.width() == 4 && count >= 16 && T::u16_slice(src).is_some();
+        #[cfg(target_arch = "x86_64")]
+        let wide =
+            words && sad_words_token(backend, stride, pred_stride, dims.height(), count).is_some();
+        #[cfg(not(target_arch = "x86_64"))]
+        let wide = false;
+        if wide {
+            Implementation::wide_generic(id)
+        } else {
+            Implementation::with_v4(id, words && stride >= 4 && pred_stride >= count + 3)
+        }
     };
     case.entry(implementation, &initial, scalar, |dst| {
         sad_row_with(

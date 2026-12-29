@@ -21,6 +21,39 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      workspace-tests: ${{ steps.scope.outputs.workspace-tests }}
+      decode: ${{ steps.scope.outputs.decode }}
+      cli: ${{ steps.scope.outputs.cli }}
+      encode: ${{ steps.scope.outputs.encode }}
+      capi: ${{ steps.scope.outputs.capi }}
+      coverage: ${{ steps.scope.outputs.coverage }}
+      clippy-arm: ${{ steps.scope.outputs.clippy-arm }}
+      arm-suites: ${{ steps.scope.outputs.arm-suites }}
+      generic-x86-checks: ${{ steps.scope.outputs.generic-x86-checks }}
+      ewouth: ${{ steps.scope.outputs.ewouth }}
+      encoder-avm-clips: ${{ steps.scope.outputs.encoder-avm-clips }}
+      release-cli: ${{ steps.scope.outputs.release-cli }}
+      perf: ${{ steps.scope.outputs.perf }}
+      bd-rate: ${{ steps.scope.outputs.bd-rate }}
+      fuzz: ${{ steps.scope.outputs.fuzz }}
+      fuzz-groups: ${{ steps.scope.outputs.fuzz-groups }}
+      fuzz-pairs: ${{ steps.scope.outputs.fuzz-pairs }}
+      supply-chain: ${{ steps.scope.outputs.supply-chain }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: scope
+        name: Determine affected CI jobs from crate dependency graph
+        env:
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+        run: python3 scripts/ci_scope.py --event "$GITHUB_EVENT_NAME" --draft "$PR_DRAFT" --head-ref "$PR_HEAD_REF"
+
   ci:
     runs-on: ubuntu-latest
     steps:
@@ -84,6 +117,8 @@ jobs:
         run: cargo xtask ci --only checks
 
   workspace-tests:
+    needs: changes
+    if: needs.changes.outputs.workspace-tests == 'true'
     runs-on: ubuntu-latest
     steps:
       - &checkout
@@ -115,6 +150,8 @@ jobs:
       - run: cargo xtask ci --only tests --exclude-tests splot-decode --exclude-tests splot-encode --exclude-tests splot-cli
 
   test-decode:
+    needs: changes
+    if: needs.changes.outputs.decode == 'true'
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -125,12 +162,14 @@ jobs:
 
   # Only this job tests the NEON kernels.
   test-arm:
+    needs: changes
+    if: needs.changes.outputs.arm-suites != '[]'
     name: test-arm (${{ matrix.suite }})
     runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
       matrix:
-        suite: [recon-decode, encode-kernels]
+        suite: ${{ fromJSON(needs.changes.outputs.arm-suites) }}
     steps:
       - *checkout
       - uses: $/.github/actions/setup-rust
@@ -152,6 +191,8 @@ jobs:
 
   # The other clippy jobs use x86-64, so they miss code that is unused or wrong on arm64.
   clippy-arm:
+    needs: changes
+    if: needs.changes.outputs.clippy-arm == 'true'
     runs-on: ubuntu-24.04-arm
     steps:
       - *checkout
@@ -162,6 +203,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   block-evidence:
+    needs: changes
+    if: needs.changes.outputs.decode == 'true'
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -173,14 +216,14 @@ jobs:
   # linted, and the crates that hold them tested, with the backend parity
   # test's forced SSE2 and AVX2 policies. Each kernel builds for both levels.
   generic-x86:
+    needs: changes
+    if: needs.changes.outputs.generic-x86-checks != '[]'
+    name: generic-x86 (${{ matrix.check }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        check:
-          - clippy --workspace --all-targets --all-features --locked -- -D warnings
-          - test --locked -p splot-core -p splot-recon -p splot-decode --lib
-          - test --locked -p splot-decode --test simd_backend_parity
+        include: ${{ fromJSON(needs.changes.outputs.generic-x86-checks) }}
     env:
       RUSTFLAGS: -C target-cpu=x86-64 -C link-arg=-Wl,-z,pack-relative-relocs
       CHECK: ${{ matrix.check }}
@@ -189,7 +232,7 @@ jobs:
       - uses: $/.github/actions/setup-rust
         with:
           components: clippy
-          variant: ${{ strategy.job-index }}
+          variant: ${{ matrix.variant }}
           sccache: ${{ !startsWith(matrix.check, 'clippy') }}
 
       - *test-profile
@@ -203,6 +246,8 @@ jobs:
 
   # CLI tests select different decoder features from the encoder tests.
   test-cli:
+    needs: changes
+    if: needs.changes.outputs.cli == 'true'
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -211,6 +256,8 @@ jobs:
       - run: cargo test -p splot-cli --all-targets --locked
 
   build-encoder-tests:
+    needs: changes
+    if: needs.changes.outputs.encode == 'true'
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -279,6 +326,8 @@ jobs:
           done
 
   decode-release:
+    needs: changes
+    if: needs.changes.outputs.decode == 'true'
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -290,7 +339,8 @@ jobs:
           CARGO_PROFILE_CI_RELEASE_OPT_LEVEL: 2
 
   ewouth-av2-samples:
-    needs: release-cli
+    needs: [changes, release-cli]
+    if: needs.changes.outputs.ewouth == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -321,7 +371,10 @@ jobs:
 
   # Build the oracle once, in parallel with the encoder tests.
   build-avmdec:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: changes
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+      && (needs.changes.outputs.encode == 'true' || needs.changes.outputs.encoder-avm-clips == 'true')
     runs-on: ubuntu-latest
     env:
       AVM_REV: 01803db6afa5a0616702a3814fc5934ab9e99adf
@@ -386,7 +439,8 @@ jobs:
 
   # Agreement of our encoder and decoder is not proof, because they share code.
   encoder-avm-clips:
-    needs: [release-cli, build-avmdec]
+    needs: [changes, release-cli, build-avmdec]
+    if: needs.changes.outputs.encoder-avm-clips == 'true'
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -404,6 +458,8 @@ jobs:
 
   # Advisories are informational because the database changes independently of PRs.
   supply-chain:
+    needs: changes
+    if: needs.changes.outputs.supply-chain == 'true'
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -417,38 +473,11 @@ jobs:
         continue-on-error: true
         run: cargo-deny check advisories --all-features
 
-  fuzz-list:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-latest
-    outputs:
-      groups: ${{ steps.list.outputs.groups }}
-      pairs: ${{ steps.list.outputs.pairs }}
-    steps:
-      - *checkout
-      # One job per group of required features: it builds the splot crates once.
-      - id: list
-        name: Group the fuzz targets by required features
-        run: |
-          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
-          import json, sys, tomllib
-          group_of = {("core",): "core,validate", ("validate",): "core,validate", ("recon",): "recon", ("decode",): "decode", ("encode",): "encode"}
-          with open("fuzz/Cargo.toml", "rb") as f:
-              bins = tomllib.load(f)["bin"]
-          groups = {}
-          for b in bins:
-              key = tuple(sorted(b.get("required-features", [])))
-              if key not in group_of:
-                  sys.exit("fuzz target %s: no CI group for required-features %s" % (b["name"], list(key)))
-              groups.setdefault(group_of[key], []).append(b["name"])
-          print("groups=" + json.dumps([{"features": g, "targets": " ".join(t)} for g, t in groups.items()]))
-          print("pairs=" + json.dumps([
-              {"features": g, "targets": " ".join(t[i:i+4])}
-              for g, t in groups.items() for i in range(0, len(t), 4)
-          ]))
-          PYTHON
-
   fuzz-seeds:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: changes
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+      && needs.changes.outputs.fuzz == 'true'
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -467,14 +496,17 @@ jobs:
 
   fuzz-build:
     name: fuzz-build (${{ matrix.features }})
-    needs: fuzz-list
+    needs: changes
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+      && needs.changes.outputs.fuzz == 'true'
     runs-on: ubuntu-latest
     env:
       FEATURES: ${{ matrix.features }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.fuzz-list.outputs.groups) }}
+        include: ${{ fromJSON(needs.changes.outputs.fuzz-groups) }}
     steps:
       - *checkout
 
@@ -524,12 +556,15 @@ jobs:
   # Keep up to four targets per 4-vCPU runner so each target gets the full smoke budget.
   fuzz:
     name: fuzz (${{ matrix.targets }})
-    needs: [fuzz-list, fuzz-build, fuzz-seeds]
+    needs: [changes, fuzz-build, fuzz-seeds]
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+      && needs.changes.outputs.fuzz == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.fuzz-list.outputs.pairs) }}
+        include: ${{ fromJSON(needs.changes.outputs.fuzz-pairs) }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -574,23 +609,28 @@ jobs:
 
   # Stable branch-protection check across changes to the fuzz target matrix.
   fuzz-smoke:
-    needs: [fuzz-list, fuzz]
-    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    needs: [changes, fuzz]
+    if: >-
+      always()
+      && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+      && needs.changes.outputs.fuzz == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Require every fuzz target to have passed
         env:
-          LIST_RESULT: ${{ needs.fuzz-list.result }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
           FUZZ_RESULT: ${{ needs.fuzz.result }}
         run: |
-          echo "fuzz-list: $LIST_RESULT; fuzz matrix: $FUZZ_RESULT"
-          if [ "$LIST_RESULT" != "success" ] || [ "$FUZZ_RESULT" != "success" ]; then
+          echo "changes: $CHANGES_RESULT; fuzz matrix: $FUZZ_RESULT"
+          if [ "$CHANGES_RESULT" != "success" ] || [ "$FUZZ_RESULT" != "success" ]; then
             echo "fuzz-smoke failed: a target crashed or the target list was not produced."
             exit 1
           fi
           echo "All fuzz targets passed."
 
   coverage:
+    needs: changes
+    if: needs.changes.outputs.coverage == 'true'
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -611,6 +651,8 @@ jobs:
           cargo llvm-cov report --fail-under-lines 90 --ignore-filename-regex 'crates/splot-(core|parallel|recon|decode|encode|cli|capi)/|(^|/)xtask/|(^|/)fuzz/'
 
   capi-size:
+    needs: changes
+    if: needs.changes.outputs.capi == 'true'
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -618,7 +660,10 @@ jobs:
       - run: cargo xtask check-binary-size --artifact capi
 
   release-cli:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: changes
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+      && needs.changes.outputs.release-cli == 'true'
     permissions:
       contents: read
       actions: read
@@ -726,9 +771,11 @@ jobs:
 
   # The first parent, from the cache of its own run or built beside the head.
   release-cli-base:
+    needs: changes
     if: >-
-      github.event_name == 'push'
-      || (!github.event.pull_request.draft && !startsWith(github.head_ref, 'release-plz-'))
+      (github.event_name == 'push'
+       || (!github.event.pull_request.draft && !startsWith(github.head_ref, 'release-plz-')))
+      && (needs.changes.outputs.perf == 'true' || needs.changes.outputs.bd-rate == 'true')
     runs-on: ubuntu-latest
     outputs:
       sha256: ${{ steps.base-hash.outputs.sha256 }}
@@ -808,10 +855,11 @@ jobs:
           retention-days: 1
 
   perf:
-    needs: [release-cli, release-cli-base]
+    needs: [changes, release-cli, release-cli-base]
     if: >-
-      (github.event_name == 'push'
-       || (!github.event.pull_request.draft && !startsWith(github.head_ref, 'release-plz-')))
+      needs.changes.outputs.perf == 'true'
+      && (github.event_name == 'push'
+          || (!github.event.pull_request.draft && !startsWith(github.head_ref, 'release-plz-')))
       && (needs.release-cli.outputs.sha256 != needs.release-cli-base.outputs.sha256
           || needs.release-cli-base.outputs.perf-spec-changed == 'true')
     runs-on: ubuntu-latest
@@ -873,9 +921,11 @@ jobs:
 
   # Downloads the uncompressed clips once. The BD-rate jobs share them from the cache.
   bd-rate-clips:
+    needs: changes
     if: >-
-      github.event_name == 'push'
-      || (!github.event.pull_request.draft && !startsWith(github.head_ref, 'release-plz-'))
+      (github.event_name == 'push'
+       || (!github.event.pull_request.draft && !startsWith(github.head_ref, 'release-plz-')))
+      && needs.changes.outputs.bd-rate == 'true'
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -906,15 +956,16 @@ jobs:
   # inputs are byte-identical to base, on draft or release-plz PRs, or on main when
   # points for the merged binary are already cached or promoted from its PR.
   bd-rate:
-    needs: [release-cli, release-cli-base, bd-rate-clips]
+    needs: [changes, release-cli, release-cli-base, bd-rate-clips]
     if: >-
-      (github.event_name == 'push'
-       && needs.release-cli.outputs.bd-rate-head-cached != 'true')
-      || (github.event_name != 'push'
-          && !github.event.pull_request.draft
-          && !startsWith(github.head_ref, 'release-plz-')
-          && (needs.release-cli.outputs.sha256 != needs.release-cli-base.outputs.sha256
-              || needs.release-cli-base.outputs.bd-rate-spec-changed == 'true'))
+      needs.changes.outputs.bd-rate == 'true'
+      && ((github.event_name == 'push'
+           && needs.release-cli.outputs.bd-rate-head-cached != 'true')
+          || (github.event_name != 'push'
+              && !github.event.pull_request.draft
+              && !startsWith(github.head_ref, 'release-plz-')
+              && (needs.release-cli.outputs.sha256 != needs.release-cli-base.outputs.sha256
+                  || needs.release-cli-base.outputs.bd-rate-spec-changed == 'true')))
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
@@ -973,9 +1024,10 @@ jobs:
   # Fails when a pull request loses compression in one of the rows. The encoder is
   # deterministic, so an unchanged stream gives exactly 0.
   bd-rate-verdict:
-    needs: [release-cli, release-cli-base, bd-rate]
+    needs: [changes, release-cli, release-cli-base, bd-rate]
     if: >-
       always()
+      && needs.changes.outputs.bd-rate == 'true'
       && (github.event_name == 'push'
           || (!github.event.pull_request.draft && !startsWith(github.head_ref, 'release-plz-')))
       && needs.release-cli.result == 'success'

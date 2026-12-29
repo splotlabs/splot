@@ -5,6 +5,7 @@ name: Native release bundles
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - '.github/workflows/release*.yml'
       - '.cargo/config.toml'
@@ -38,6 +39,7 @@ permissions:
 
 jobs:
   smoke:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Bundle and test (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
