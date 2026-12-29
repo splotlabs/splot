@@ -205,7 +205,10 @@ impl<T: CodecSample> Frames<'_, T> {
 
     /// The `MiRowStarts` and `MiColStarts` of the frame when its filters stay
     /// inside their tile, `None` when they read the whole picture.
-    fn tile_starts<'c>(&self, core: &'c FrameHeaderCore) -> (Option<&'c [u32]>, Option<&'c [u32]>) {
+    pub(super) fn tile_starts<'c>(
+        &self,
+        core: &'c FrameHeaderCore,
+    ) -> (Option<&'c [u32]>, Option<&'c [u32]>) {
         let across = self.seq.filter.disable_loopfilters_across_tiles;
         match core.tile_info.as_ref().filter(|_| across) {
             Some(info) => (Some(&info.mi_row_starts[..]), Some(&info.mi_col_starts[..])),
@@ -217,7 +220,7 @@ impl<T: CodecSample> Frames<'_, T> {
 /// The § 7.19.1 luma clamp range of the unit that starts at luma sample
 /// `start` on a picture axis of `len` samples: its tile with `starts`, else
 /// the picture.
-fn luma_clamp(starts: Option<&[u32]>, start: usize, len: usize) -> (isize, isize) {
+pub(super) fn luma_clamp(starts: Option<&[u32]>, start: usize, len: usize) -> (isize, isize) {
     let frame_max = len as isize - 1;
     let Some(starts) = starts else {
         return (0, frame_max);
