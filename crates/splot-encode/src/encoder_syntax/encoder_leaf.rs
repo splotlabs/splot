@@ -109,6 +109,12 @@ fn take_after<T: Copy>(to: &mut Vec<T>, from: &[T], kept: usize) {
     to.extend_from_slice(from.get(kept..).unwrap_or_default());
 }
 
+/// Makes `to` the entries of `from` after the first `kept`.
+fn take_rest<T: Copy>(to: &mut Vec<T>, from: &[T], kept: usize) {
+    to.clear();
+    to.extend_from_slice(from.get(kept..).unwrap_or_default());
+}
+
 /// One published leaf: `(r, c, n4w, n4h)`, the references of an inter leaf,
 /// and its resolved motion vectors.
 type PublishedLeaf = (
@@ -120,6 +126,7 @@ type PublishedLeaf = (
 );
 
 /// A saved [`NeighbourMvGrid`] region.
+#[derive(Default)]
 struct GridCheckpoint {
     leaves: usize,
     models: usize,
@@ -133,33 +140,26 @@ fn grid_checkpoint(
     grid: &NeighbourMvGrid,
     (r, c, n4w, n4h): (usize, usize, usize, usize),
     since: Option<&GridCheckpoint>,
-) -> GridCheckpoint {
-    let mut cells = Vec::new();
-    let footprint = grid.raw_footprint(r, c, n4w, n4h);
+    to: &mut GridCheckpoint,
+) {
+    to.cells.clear();
+    to.footprint = grid.raw_footprint(r, c, n4w, n4h);
     let planes = grid.planes();
-    if let Some((rows, cols)) = &footprint {
+    if let Some((rows, cols)) = &to.footprint {
         for row in rows.clone() {
             if let Some(saved) = grid
                 .raw_row_span(row, cols)
                 .and_then(|span| planes.cells.get(span))
             {
-                cells.extend_from_slice(saved);
+                to.cells.extend_from_slice(saved);
             }
         }
     }
-    let (leaves, models) = since.map_or((planes.leaves.len(), planes.models.len()), |since| {
+    (to.leaves, to.models) = since.map_or((planes.leaves.len(), planes.models.len()), |since| {
         (since.leaves, since.models)
     });
-    GridCheckpoint {
-        leaves,
-        models,
-        appended: (
-            planes.leaves.get(leaves..).unwrap_or_default().to_vec(),
-            planes.models.get(models..).unwrap_or_default().to_vec(),
-        ),
-        footprint,
-        cells,
-    }
+    take_rest(&mut to.appended.0, &planes.leaves, to.leaves);
+    take_rest(&mut to.appended.1, &planes.models, to.models);
 }
 
 #[inline]
@@ -391,6 +391,7 @@ pub(crate) struct EncoderInterContexts {
 }
 
 /// A saved [`EncoderInterTile`] region.
+#[derive(Default)]
 pub(crate) struct EncoderInterCheckpoint {
     grid: GridCheckpoint,
     warp_bank: WarpParamBank,
@@ -856,22 +857,22 @@ impl EncoderInterTile {
     }
 
     /// Saves the state a leaf inside `footprint` can change; with `since`, an
-    /// older live checkpoint, it stays valid after a rollback to `since`.
+    /// older live checkpoint, it stays valid after a rollback to `since`. It
+    /// takes the place of `unused`.
     pub(crate) fn checkpoint(
         &self,
         footprint: (usize, usize, usize, usize),
         since: Option<&EncoderInterCheckpoint>,
-    ) -> EncoderInterCheckpoint {
-        let kept = since.map_or(self.tip_records.len(), |since| since.tip_records.0);
-        EncoderInterCheckpoint {
-            grid: grid_checkpoint(&self.grid, footprint, since.map(|since| &since.grid)),
-            warp_bank: self.warp_bank.clone(),
-            ref_mv_bank: self.ref_mv_bank.clone(),
-            tip_records: (
-                kept,
-                self.tip_records.get(kept..).unwrap_or_default().to_vec(),
-            ),
-        }
+        unused: Option<Box<EncoderInterCheckpoint>>,
+    ) -> Box<EncoderInterCheckpoint> {
+        let mut to = unused.unwrap_or_default();
+        let grid = since.map(|since| &since.grid);
+        grid_checkpoint(&self.grid, footprint, grid, &mut to.grid);
+        to.warp_bank.clone_from(&self.warp_bank);
+        to.ref_mv_bank.clone_from(&self.ref_mv_bank);
+        to.tip_records.0 = since.map_or(self.tip_records.len(), |since| since.tip_records.0);
+        take_rest(&mut to.tip_records.1, &self.tip_records, to.tip_records.0);
+        to
     }
 
     /// The state that the leaves of a superblock change, borrowed for

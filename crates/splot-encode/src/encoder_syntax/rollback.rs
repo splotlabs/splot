@@ -353,6 +353,7 @@ struct Buffers {
     palettes: Vec<LumaPalette>,
     block_decoded: Vec<u64>,
     samples: Option<Saved>,
+    inter: super::inter::InterSnapshot,
 }
 
 /// The unused buffers of the snapshots of one facade. A snapshot gives its buffers back here on
@@ -440,7 +441,6 @@ struct Region {
     buffers: Buffers,
     /// Where the buffers go when this region is dropped.
     spare: Spare,
-    inter: super::inter::InterSnapshot,
     /// The segment counters and active leaf segment.
     segment: super::segment::SegmentSnapshot,
 }
@@ -539,7 +539,7 @@ impl IntraTileSyntax {
         if !kept {
             self.restore_region(snapshot)?;
         }
-        self.inter_restore(&snapshot.region.inter, kept);
+        self.inter_restore(&snapshot.region.buffers.inter, kept);
         self.restore_segment(snapshot.region.segment);
         #[cfg(debug_assertions)]
         if let Some(whole) = &snapshot.check
@@ -657,6 +657,8 @@ impl IntraTileSyntax {
                 buffers.block_decoded.extend_from_slice(words);
             }
         }
+        let start = since.map(|start| &start.region.buffers.inter);
+        buffers.inter = self.inter_snapshot((x, y, w, h), start, buffers.inter.take());
         Ok(SyntaxSnapshot {
             generation: self.journal.generation,
             mark,
@@ -671,7 +673,6 @@ impl IntraTileSyntax {
                 palettes,
                 buffers,
                 spare: self.spare.clone(),
-                inter: self.inter_snapshot((x, y, w, h), since.map(|start| &start.region.inter)),
                 segment: self.segment_snapshot(),
             }),
             #[cfg(debug_assertions)]
