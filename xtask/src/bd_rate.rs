@@ -938,7 +938,7 @@ fn judge(rows: &[Row], all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>,
             push(row.clone(), clip, result, y.max(yuv), limit, psnr);
         };
         let mut measured = [const { Vec::new() }; 4];
-        let mut errors = [0.0; 2];
+        let (mut abs_errors, mut signed_errors, mut worst_clip) = ([0.0; 2], [0.0; 2], 0.0f64);
         for (i, ((clip, _), pair)) in clips.iter().zip(curves).enumerate() {
             let (points, clip) = (case.points(clip), clip.0);
             ensure!(
@@ -952,13 +952,16 @@ fn judge(rows: &[Row], all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>,
             if clips.len() > 1 {
                 push_rates(clip, rates, limit * CLIP_LIMIT_FACTOR);
             }
-            let mut peak = [0.0f64; 2];
+            let (mut peak, mut clip_abs) = ([0.0f64; 2], [0.0f64; 2]);
             for (side, name) in ["base", "head"].into_iter().enumerate() {
                 if has_target {
                     for (p, target) in pair[side].iter().zip(points) {
-                        let error = error_pct(p.0, target).abs();
-                        peak[side] = peak[side].max(error);
-                        errors[side] += error;
+                        let signed = error_pct(p.0, target);
+                        let abs = signed.abs();
+                        peak[side] = peak[side].max(abs);
+                        clip_abs[side] += abs;
+                        abs_errors[side] += abs;
+                        signed_errors[side] += signed;
                     }
                 }
                 if let Some((_, single)) = single {
@@ -971,6 +974,11 @@ fn judge(rows: &[Row], all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>,
                     );
                 }
             }
+            if has_target {
+                worst_clip = worst_clip
+                    .max((clip_abs[1] - clip_abs[0]) / points.len() as f64)
+                    .max(peak[1] - peak[0]);
+            }
             let worst = if has_target {
                 format!("{:.3}% → {:.3}%", peak[0], peak[1])
             } else {
@@ -982,13 +990,22 @@ fn judge(rows: &[Row], all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>,
             .map(|all| (!all.is_empty()).then(|| all.iter().sum::<f64>() / all.len() as f64));
         push_rates("mean", mean, limit);
         if has_target {
-            let [base, head] = errors.map(|sum| sum / (curves.len() * CRF.len()) as f64);
-            let result = format!("{base:.3}% → {head:.3}% from the target");
+            let count = (curves.len() * CRF.len()) as f64;
+            let ([base, head], [base_s, head_s]) = (
+                abs_errors.map(|s| s / count),
+                signed_errors.map(|s| s / count),
+            );
+            let delta = (head - base)
+                .max(head_s.abs() - base_s.abs())
+                .max(worst_clip / CLIP_LIMIT_FACTOR);
+            let result = format!(
+                "{base:.3}% → {head:.3}% from the target (signed {base_s:+.3}% → {head_s:+.3}%)"
+            );
             push(
                 error_row(row),
                 "mean",
                 result,
-                head - base,
+                delta,
                 RATE_ERROR_LIMIT,
                 String::new(),
             );
@@ -1481,5 +1498,95 @@ mod tests {
         assert!(
             (rate + 10.0).abs() < 1e-6 && bd_rate(&anchor, &[(1.0, 50.0), (2.0, 51.0)]).is_none()
         );
+    }
+
+    #[test]
+    fn rate_error_and_chroma_failure_gates_trip_without_mean_masking() {
+        type Synth = fn(&str, usize, usize, u32) -> (f64, super::Quality);
+        fn q(y: f64, yuv: f64) -> super::Quality {
+            [y, yuv, y, yuv]
+        }
+        let rows: Vec<_> = rows().into_iter().filter(|r| r.name == "vbr-p8").collect();
+        let make = |f: Synth| -> Vec<Curves> {
+            let row = &rows[0];
+            vec![
+                row.clips
+                    .iter()
+                    .map(|(clip, _)| {
+                        [0usize, 1].map(|side| {
+                            row.points(clip)
+                                .into_iter()
+                                .enumerate()
+                                .map(|(pi, t)| {
+                                    let (scale, q) = f(clip.0, side, pi, t);
+                                    (f64::from(t) * scale, q)
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect(),
+            ]
+        };
+        let fail_labels = |curves: Vec<Curves>| -> Vec<String> {
+            judge(&rows, &curves, &[])
+                .unwrap()
+                .0
+                .into_iter()
+                .filter(|l| l.4 == Verdict::Fail)
+                .map(|l| format!("{} {}", l.0, l.1))
+                .collect()
+        };
+        let outlier_curves = make(|clip, side, pi, t| {
+            let scale = match (side, clip, pi) {
+                (0, "Johnny-720p" | "ControlledBurn-720p" | "DrivingPOV-720p-10bit", _) => 1.02,
+                (1, "PedestrianArea-1080p", 4) => 1.08,
+                _ => 1.0,
+            };
+            let y = 10.0 * (f64::from(t) * scale).log10();
+            (scale, q(y, y))
+        });
+        assert_eq!(fail_labels(outlier_curves), ["vbr-p8-error mean"]);
+
+        let signed_shift = make(|clip, side, _, t| {
+            let scale = match (side, clip) {
+                (0, "Johnny-720p" | "ControlledBurn-720p") => 0.96,
+                (0, _) => 1.04,
+                (1, _) => 1.045,
+                _ => 1.0,
+            };
+            let y = 10.0 * (f64::from(t) * scale).log10();
+            (scale, q(y, y))
+        });
+        assert_eq!(fail_labels(signed_shift), ["vbr-p8-error mean"]);
+
+        let same_target_diff_achieved = make(|_, side, _, t| {
+            let scale = if side == 1 { 0.85 } else { 1.0 };
+            let y = 10.0 * (f64::from(t) * scale).log10();
+            (scale, q(y, y))
+        });
+        assert_eq!(
+            fail_labels(same_target_diff_achieved),
+            ["vbr-p8-error mean"]
+        );
+
+        for chroma in [
+            make(|_, side, pi, t| {
+                let y = 10.0 * f64::from(t).log10();
+                let yuv = if side == 1 && pi == 3 {
+                    10.0 * f64::from(t / 2).log10()
+                } else {
+                    y
+                };
+                (1.0, q(y, yuv))
+            }),
+            make(|_, side, pi, t| {
+                let y = 10.0 * f64::from(t).log10();
+                let yuv = if side == 1 && pi == 2 { f64::NAN } else { y };
+                (1.0, q(y, yuv))
+            }),
+        ] {
+            let fails = fail_labels(chroma);
+            assert!(fails.contains(&"vbr-p8 mean".to_owned()), "{fails:?}");
+        }
     }
 }
