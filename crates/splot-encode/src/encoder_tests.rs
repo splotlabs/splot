@@ -781,12 +781,12 @@ fn custom_rate_controller_gets_each_reference_before_the_next_wave() -> Result<(
     Ok(())
 }
 
-/// The lookahead sets the packet delay: 64 frames where a mini-GOP can grow to
-/// 32, else two and a half mini-GOPs. With a bitrate every preset looks 58 frames
-/// ahead, past the next key too.
+/// The lookahead sets the packet delay: two mini-GOPs of 32 or 8 frames and four
+/// frames after them. With a bitrate every preset looks 58 frames ahead, past the
+/// next key too.
 #[test]
 fn the_mini_gop_size_sets_the_packet_delay() -> Result<()> {
-    for (preset, expected) in [(6, 63), (10, 19)] {
+    for (preset, expected) in [(6, 67), (10, 19)] {
         let mut config = Config::new(16, 16);
         config.preset = Preset::new(preset)?;
         let delay = Encoder::new(config)?.packet_delay().frames;
@@ -807,6 +807,40 @@ fn the_mini_gop_size_sets_the_packet_delay() -> Result<()> {
         .to_vec();
     let delay = Encoder::new(config)?.packet_delay().frames;
     assert_eq!(delay, 105, "VBR, mini-GOPs of 32");
+    Ok(())
+}
+
+/// A CBR mini-GOP has no more frames than the decoder buffer holds: the first base
+/// frame after the key is as far ahead as the largest power of two that fits. The
+/// lookahead keeps its 58 frames. p10 has slots for at most 8 frames.
+#[test]
+fn the_cbr_buffer_limits_the_mini_gop() -> Result<()> {
+    for (buffer_ms, frame_rate, expected) in [
+        (1000, (30, 1), 16),
+        (500, (30, 1), 8),
+        (250, (30, 1), 4),
+        (250, (30000, 1001), 4),
+        (250, (60, 1), 8),
+        (100, (30, 1), 2),
+        (40, (30, 1), 1),
+    ] {
+        let mut config = Config::new(16, 16);
+        config.frame_rate = frame_rate;
+        config.rate_control = RateControlMode::Cbr {
+            bitrate_kbps: 200,
+            buffer_ms,
+            initial_ms: buffer_ms,
+        };
+        for preset in 0..Preset::MAX {
+            config.preset = Preset::new(preset)?;
+            let case = format!("{buffer_ms} ms at {frame_rate:?}, preset {preset}");
+            let params = config.resolve()?.normal.params;
+            let planner = gop_planner(&config, &params)?;
+            assert_eq!(planner.mini_gop_size(), expected, "{case}");
+            let delay = Encoder::new(config.clone())?.packet_delay().frames;
+            assert_eq!(delay, 57, "{case}");
+        }
+    }
     Ok(())
 }
 

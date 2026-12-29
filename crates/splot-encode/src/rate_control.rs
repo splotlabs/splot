@@ -13,7 +13,9 @@
 //! still pages use the square root of the step. Each class learns separate
 //! values of `k` for flat and detailed frames. All decisions use integers.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 
 use splot_recon::{BitDepth, max_quantizer_index, quantizer_value};
 
@@ -51,6 +53,8 @@ pub struct FramePlanInfo {
     /// The complexity of a frame whose blocks all cost the floor. Below
     /// twice this value, the controller uses the model for flat frames.
     pub min_complexity: u64,
+    /// The complexity without references, which bounds what a coarse reference adds.
+    pub(crate) intra_complexity: u64,
     /// The lookahead's suggested change to the base qindex: lower for frames
     /// that later frames predict from, and above zero for frames that few or no
     /// frames predict from.
@@ -97,6 +101,12 @@ pub trait RateController {
     /// the last frame, which includes the offset of that frame.
     fn window_base_qindex(&self) -> Option<u16> {
         None
+    }
+    /// Whether a decoder buffer holds the planned frames above the qindex that they
+    /// would have without it. The encoder then plans mini-GOPs that the buffer can
+    /// hold. The default has no buffer.
+    fn is_buffer_limited(&self) -> bool {
+        false
     }
     /// Records the statistics of the frame just coded.
     fn update(&mut self, stats: &FrameStats);
@@ -235,6 +245,21 @@ fn detailed_inter(info: &FramePlanInfo) -> bool {
     info.frame_type == FrameType::Inter && !is_flat(info)
 }
 
+/// The complexity of a frame at `qindex`. The lookahead compares source frames. A
+/// base frame with a finer step than its `reference` codes part of the quantization
+/// error of the reference too: 0.7 of the difference in steps per block, until the
+/// blocks cost less without the reference.
+fn coded_complexity(info: &FramePlanInfo, qindex: u16, reference: Option<u16>) -> u64 {
+    let own = step(qindex, info.bit_depth);
+    let reference = reference.filter(|_| class(info) == 1);
+    let finer = reference.map_or(0, |q| step(q, info.bit_depth).saturating_sub(own));
+    let blocks = info.min_complexity / u64::from(crate::tpl::MIN_BLOCK_COMPLEXITY);
+    let error = u128::from(finer) * u128::from(blocks) * 7 / 10;
+    let error = u64::try_from(error >> (info.bit_depth.bits() - 8)).unwrap_or(u64::MAX);
+    let highest = info.intra_complexity.max(info.complexity).max(1);
+    info.complexity.saturating_add(error).clamp(1, highest)
+}
+
 /// The model class of a frame.
 fn class(info: &FramePlanInfo) -> usize {
     match info.frame_type {
@@ -344,13 +369,11 @@ fn frame_share(target: u128, bits: u64, total: u128) -> u64 {
     share.min(MAX_FRAME_BITS)
 }
 
-/// What the coded frames of a natural window leave to the others.
+/// The last natural window and what its coded frames leave to the others.
 #[derive(Debug, Clone, Default)]
 struct OpenPlan {
-    /// The frames without a qindex, in coding order.
+    /// The frames in coding order.
     frames: Vec<FramePlanInfo>,
-    /// Whether a frame of the window has a qindex.
-    is_started: bool,
     budget: u64,
     /// Whether no later frame can repay what these frames overspend.
     is_last: bool,
@@ -392,6 +415,8 @@ pub struct Vbr {
     planned_end: u64,
     planned: VecDeque<(FramePlanInfo, u64)>,
     open: OpenPlan,
+    /// The qindex of the last key or base frame, which the next base frame predicts from.
+    base_reference: Option<u16>,
     budgets: Vec<u64>,
     screen_ref_qp: u16,
     screen_key_weight: u128,
@@ -433,6 +458,7 @@ impl Vbr {
             planned_end: 0,
             planned: VecDeque::new(),
             open: OpenPlan::default(),
+            base_reference: None,
             budgets: Vec::new(),
             screen_ref_qp: u16::MAX,
             screen_key_weight: 0,
@@ -472,7 +498,12 @@ impl Vbr {
         info.is_screen && (!self.screen_motion || info.frame_type == FrameType::Key)
     }
 
+    /// The size of a frame after the coded ones.
     fn predict(&self, info: &FramePlanInfo, qindex: u16) -> u64 {
+        self.predict_from(self.base_reference, info, qindex)
+    }
+
+    fn predict_from(&self, reference: Option<u16>, info: &FramePlanInfo, qindex: u16) -> u64 {
         let class = class(info);
         let screen = self.screen_model(info);
         let [detail, flat] = self.model_q8[usize::from(screen)][class];
@@ -484,7 +515,8 @@ impl Vbr {
             self.initial_model(class, is_flat(info), depth)
         };
         let k = flat.filter(|_| is_flat(info)).or(detail).unwrap_or(initial);
-        let bits = (u128::from(k) * u128::from(info.complexity.max(1))
+        let reference = reference.filter(|_| !screen);
+        let bits = (u128::from(k) * u128::from(coded_complexity(info, qindex, reference))
             / u128::from(divisor(qindex, info, screen)))
             >> 8;
         u64::try_from(bits).unwrap_or(u64::MAX)
@@ -523,6 +555,10 @@ impl Vbr {
             self.opening_complexity = frame.complexity;
         }
         let screen = self.screen_model(&frame);
+        let reference = self.base_reference.filter(|_| !screen);
+        if frame.layer == 0 {
+            self.base_reference = Some(stats.qp);
+        }
         let div = u128::from(divisor(stats.qp, &frame, screen));
         let weight = u128::from(stats.bits) * div;
         let flat = is_flat(&frame);
@@ -550,7 +586,8 @@ impl Vbr {
                 self.screen_inter_count += 1;
             }
         }
-        let observed = (weight << 8) / u128::from(frame.complexity.max(1));
+        let complexity = coded_complexity(&frame, stats.qp, reference);
+        let observed = (weight << 8) / u128::from(complexity);
         let model = &mut self.model_q8[usize::from(screen)][class(&frame)][usize::from(flat)];
         let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
         *model = Some(u64::try_from(blended).unwrap_or(u64::MAX));
@@ -623,11 +660,18 @@ impl Vbr {
     /// The lowest base at which the budget pays every [`Self::charge`].
     fn fit_window(&self, window: &[FramePlanInfo], budget: u64, max: u16) -> u16 {
         first_fitting_qindex(1, max, |base| {
-            let debit = |left: u64, info: &FramePlanInfo| {
-                left.checked_sub(self.charge(window, info, self.predict_at(base, info)))
-            };
-            window.iter().try_fold(budget, debit).is_some()
+            let mut sizes = window.iter().zip(self.plan_sizes(base, window));
+            let debit = |left: u64, (info, bits)| left.checked_sub(self.charge(window, info, bits));
+            sizes.try_fold(budget, debit).is_some()
         })
+    }
+
+    /// The position of the frame in the open plan, if all frames before it are coded
+    /// and there is one. The frames from there on can be fitted to actual sizes.
+    fn next_layer(&self, info: &FramePlanInfo) -> Option<usize> {
+        let is_next = |frame: &FramePlanInfo| frame.frame_index == info.frame_index;
+        let at = self.open.frames.iter().position(is_next)?;
+        (at > 0 && self.planned.is_empty()).then_some(at)
     }
 
     fn planned_qp(&mut self, info: &FramePlanInfo) -> u16 {
@@ -639,9 +683,21 @@ impl Vbr {
         with_offset(self.base, info.qindex_offset, info.bit_depth)
     }
 
-    /// [`Self::predict`] at the qindex of the frame in a plan with this base.
-    fn predict_at(&self, base: u16, info: &FramePlanInfo) -> u64 {
-        self.predict(info, with_offset(base, info.qindex_offset, info.bit_depth))
+    /// The predicted sizes of the next frames in a plan with this base.
+    fn plan_sizes<'a>(
+        &'a self,
+        base: u16,
+        frames: impl IntoIterator<Item = &'a FramePlanInfo> + 'a,
+    ) -> impl Iterator<Item = u64> + 'a {
+        let mut reference = self.base_reference;
+        frames.into_iter().map(move |info| {
+            let qindex = with_offset(base, info.qindex_offset, info.bit_depth);
+            let bits = self.predict_from(reference, info, qindex);
+            if info.layer == 0 {
+                reference = Some(qindex);
+            }
+            bits
+        })
     }
 
     fn plan_screen_window(
@@ -864,7 +920,6 @@ impl RateController for Vbr {
         }
         self.open = OpenPlan {
             frames: window.to_vec(),
-            is_started: false,
             budget: budget as u64,
             is_last: ending,
             base: self.base,
@@ -875,21 +930,13 @@ impl RateController for Vbr {
     /// next layer to what the layers before it left of the window budget. Bits to
     /// spare are for the next base frame, which more frames predict from.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
-        let is_next = |frame: &FramePlanInfo| frame.frame_index == info.frame_index;
-        if let Some(at) = self.open.frames.iter().position(is_next) {
-            self.open.frames.drain(..at);
-            if self.open.is_started && self.planned.is_empty() {
-                let window = &self.open.frames;
-                let target: u64 = window.iter().map(|f| self.budget(f.display_index)).sum();
-                let budget = self
-                    .open
-                    .budget
-                    .max(least_budget(target, self.open.is_last));
-                let desired = self.fit_window(window, budget, highest_base(window, info.bit_depth));
-                self.base = desired.max(self.open.base);
-            }
-            self.open.frames.remove(0);
-            self.open.is_started = true;
+        if let Some(at) = self.next_layer(info) {
+            let window = &self.open.frames[at..];
+            let target: u64 = window.iter().map(|f| self.budget(f.display_index)).sum();
+            let least = least_budget(target, self.open.is_last);
+            let budget = self.open.budget.max(least);
+            let desired = self.fit_window(window, budget, highest_base(window, info.bit_depth));
+            self.base = desired.max(self.open.base);
         }
         self.planned_qp(info)
     }
@@ -939,12 +986,20 @@ impl RateController for Vbr {
 pub struct Cbr {
     vbr: Vbr,
     buffer_bits: u64,
+    /// The lowest base qindex: 1, or that of the rate factor in capped CRF.
+    floor: u16,
+    /// See [`RateController::is_buffer_limited`].
+    is_limited: bool,
     /// The predicted drift of the frames of this wave that have a qindex.
     pending: i64,
     key_reserve: u64,
-    /// The lowest base qindex at which the window fits the buffer. It holds for one
-    /// plan: the base of the budget does not remember it.
-    buffer_base: u16,
+    /// The lowest base qindex at which the next frames fit the buffer, and the highest
+    /// one at which they do not run it empty. Both hold for one layer: the base of the
+    /// budget does not remember them.
+    buffer_range: (u16, u16),
+    /// The drift before the open plan, and the sizes of its coded frames.
+    plan_drift: i64,
+    coded: Vec<u64>,
     /// Inter pictures after the anchor in a closing plan, in reverse coding order.
     tail: Vec<FramePlanInfo>,
 }
@@ -974,47 +1029,122 @@ impl Cbr {
         Ok(Self {
             vbr,
             buffer_bits,
+            floor: 1,
+            is_limited: false,
             pending: 0,
             key_reserve: 0,
-            buffer_base: 1,
+            buffer_range: (1, u16::MAX),
+            plan_drift: 0,
+            coded: Vec::new(),
             tail: Vec::new(),
         })
     }
 
-    fn base(&self) -> u16 {
-        self.vbr.base.max(self.buffer_base)
+    /// Capped CRF: the bitrate is a maximum, and frames get the base qindex `floor`
+    /// while it pays for them.
+    pub(crate) fn capped(mut self, floor: u16) -> Self {
+        self.floor = floor;
+        self.buffer_range.0 = floor;
+        self
     }
 
-    /// The lowest base qindex at which a natural key and the mini-GOP after it, or the
-    /// next mini-GOP, never overflow the encoder buffer. Without it a key takes the bits
-    /// of the base frame that the whole mini-GOP copies. Later frames have a later plan.
-    /// The buffer drains when a frame is shown, so a hidden frame shares that with the
-    /// next frame shown.
-    fn fit_buffer(&self, window: &[FramePlanInfo]) -> u16 {
-        let anchor = window.iter().find(|f| f.frame_type == FrameType::Inter);
-        let Some(anchor) = anchor.filter(|info| !info.is_screen) else {
-            return 1;
+    /// Whether the maximum bitrate and what more than half of the buffer holds pay for
+    /// the window at the floor of capped CRF. A key costs the window's share of its whole
+    /// group, unlike in [`Vbr::charge`]: the buffer limits it on its own.
+    fn affords_floor(&self, window: &[FramePlanInfo]) -> bool {
+        if self.floor == 1 {
+            return false;
+        }
+        let share = |info: &FramePlanInfo| {
+            let group = info.display_index..info.group_end;
+            let seen = window.iter().filter(|f| group.contains(&f.display_index));
+            let seen = seen.count().max(1) as u64;
+            let frames = info.group_end.saturating_sub(info.display_index);
+            (seen, frames.max(seen))
         };
-        let coded = window.partition_point(|f| f.display_index <= anchor.display_index);
-        let window = &window[..coded];
-        let mut shown: Vec<u64> = window.iter().map(|info| info.display_index).collect();
+        let sizes = self.vbr.plan_sizes(self.floor, window);
+        let costs = window.iter().zip(sizes).map(|(info, bits)| {
+            let is_key = info.frame_type == FrameType::Key;
+            let (seen, frames) = if is_key { share(info) } else { (1, 1) };
+            u128::from(bits) * u128::from(seen) / u128::from(frames)
+        });
+        let arrives = u128::from(self.vbr.frame_bits) * window.len() as u128;
+        let saved = self.vbr.drift.min(0).unsigned_abs();
+        costs.sum::<u128>() <= arrives + u128::from(saved)
+    }
+
+    /// Whether the plan needs a base above the floor. A limited one stays so until the
+    /// buffer has room for all its frames at the floor: only then does a longer mini-GOP
+    /// fit too, as most of its bits are in the first unit.
+    fn is_limited_by(&self, window: &[FramePlanInfo]) -> bool {
+        if self.vbr.base.max(self.buffer_range.0) > self.floor {
+            return true;
+        }
+        let sizes = self.vbr.plan_sizes(self.floor, window);
+        let room = self.vbr.drift_limits.1.saturating_sub(self.vbr.drift);
+        self.is_limited && sizes.fold(0, u64::saturating_add) > room.max(0) as u64
+    }
+
+    fn base(&self) -> u16 {
+        let (finest, coarsest) = self.buffer_range;
+        self.vbr.base.min(coarsest).max(finest)
+    }
+
+    /// Charges `bits` outside a coded frame to the last frame of the plan with a size.
+    fn add_to_last(&mut self, bits: u64) {
+        match self.coded.last_mut() {
+            Some(last) => *last = last.saturating_add(bits),
+            None => self.plan_drift = self.plan_drift.saturating_add_unsigned(bits),
+        }
+    }
+
+    /// The base qindices between which the frames of the plan without a size keep the
+    /// encoder buffer neither full nor empty: a natural key and the mini-GOP after it, or
+    /// the rest of a mini-GOP and the next one. The first of the two limits that a base
+    /// reaches decides, since the frames after it do not depend on that base. Below the
+    /// range a key takes the bits of the base frame that the whole mini-GOP copies, and
+    /// the frames after a base frame those of the next one. Above it the plan saves bits
+    /// for later frames that the buffer cannot hold. It drains when a frame is shown, so
+    /// a hidden frame shares that with the next frame shown.
+    fn fit_buffer(&self, frames: &[FramePlanInfo]) -> (u16, u16) {
+        let at = self.coded.len();
+        let rest = &frames[at..];
+        let mut inter = rest.iter().filter(|f| f.frame_type == FrameType::Inter);
+        let base = inter.clone().find(|f| f.layer == 0);
+        let anchor = base.or_else(|| inter.next_back());
+        let Some(anchor) = anchor.filter(|info| !info.is_screen) else {
+            return (self.floor, u16::MAX);
+        };
+        let end = at + rest.partition_point(|f| f.display_index <= anchor.display_index);
+        let mut shown: Vec<u64> = frames[..end].iter().map(|f| f.display_index).collect();
+        shown.push(anchor.display_index.saturating_add(1));
         for i in (1..shown.len()).rev() {
             shown[i - 1] = shown[i - 1].min(shown[i]);
         }
         let (lowest, highest) = (-self.vbr.drift_limits.0, self.vbr.drift_limits.1);
-        first_fitting_qindex(1, highest_base(window, anchor.bit_depth), |base| {
-            let mut drift = self.vbr.drift;
+        let max = highest_base(&frames[at..end], anchor.bit_depth);
+        let first_limit = |base| {
+            let mut drift = self.plan_drift;
             let mut before = shown[0];
-            window.iter().zip(&shown).all(|(info, &shown)| {
+            let planned = self.vbr.plan_sizes(base, &frames[at..end]);
+            let sizes = self.coded.iter().copied().chain(planned).chain([0]);
+            for (i, (bits, &shown)) in sizes.zip(&shown).enumerate() {
                 let drained = self.vbr.frame_bits.saturating_mul(shown - before);
                 before = shown;
-                drift = drift
-                    .saturating_sub_unsigned(drained)
-                    .max(lowest)
-                    .saturating_add_unsigned(self.vbr.predict_at(base, info));
-                drift <= highest
-            })
-        })
+                drift = drift.saturating_sub_unsigned(drained);
+                if i > at && drift <= lowest {
+                    return Ordering::Less;
+                }
+                drift = drift.clamp(lowest, highest).saturating_add_unsigned(bits);
+                if i >= at && drift > highest {
+                    return Ordering::Greater;
+                }
+            }
+            Ordering::Equal
+        };
+        let finest = first_fitting_qindex(self.floor, max, |base| first_limit(base).is_le());
+        let coarsest = first_fitting_qindex(finest, max, |base| first_limit(base + 1).is_lt());
+        (finest, coarsest)
     }
 
     /// Coarse inter pictures with almost no residual can make a finer
@@ -1046,9 +1176,8 @@ impl Cbr {
             .saturating_mul(frame as i64)
             .saturating_sub(spent)
             .max(0) as u64;
-        let estimate = self.tail.iter().fold(0u64, |sum, f| {
-            sum.saturating_add(self.vbr.predict_at(self.base(), f))
-        });
+        let sizes = self.vbr.plan_sizes(self.base(), self.tail.iter().rev());
+        let estimate = sizes.fold(0, u64::saturating_add);
         let delta = log2_q8(estimate.saturating_add(frame)) - log2_q8(budget.saturating_add(frame));
         (delta * 10 / 256).clamp(-8, 8) as i16
     }
@@ -1072,13 +1201,22 @@ impl RateController for Cbr {
             }
         }
         self.vbr.plan_window(window);
-        self.buffer_base = self.fit_buffer(window);
+        let is_affordable = self.affords_floor(window);
+        if is_affordable {
+            self.vbr.base = self.floor;
+            self.key_reserve = 0;
+        }
+        self.plan_drift = self.vbr.drift;
+        self.coded.clear();
+        self.buffer_range = self.fit_buffer(window);
+        self.is_limited = self.is_limited_by(window);
         self.tail.clear();
         let Some(first) = window.first() else {
             return;
         };
         let group = || window.iter().filter(|f| f.display_index < first.group_end);
-        if !first.is_screen
+        if !is_affordable
+            && !first.is_screen
             && first.frame_index > 1
             && group().any(|f| f.display_index.saturating_add(1) >= first.group_end)
             && group().all(|f| f.frame_type == FrameType::Inter)
@@ -1089,10 +1227,16 @@ impl RateController for Cbr {
         }
     }
 
-    /// Adjust the closing plan before enforcing the decoder buffer limit.
+    /// Adjust the closing plan before enforcing the decoder buffer limit. After each
+    /// layer, fit the frames that are left to the room that the coded ones leave.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
-        let limit = with_offset(self.buffer_base, info.qindex_offset, info.bit_depth);
-        let mut qindex = self.vbr.planned_qp(info).max(limit);
+        if self.vbr.next_layer(info) == Some(self.coded.len()) {
+            self.buffer_range = self.fit_buffer(&self.vbr.open.frames);
+        }
+        let (finest, coarsest) = self.buffer_range;
+        let limit = |base| with_offset(base, info.qindex_offset, info.bit_depth);
+        let planned = self.vbr.planned_qp(info);
+        let mut qindex = planned.min(limit(coarsest)).max(limit(finest));
         if self
             .tail
             .last()
@@ -1100,7 +1244,7 @@ impl RateController for Cbr {
         {
             qindex = qindex
                 .saturating_add_signed(self.tail_adjustment())
-                .clamp(1, max_qindex(info.bit_depth));
+                .clamp(limit(self.floor), max_qindex(info.bit_depth));
             self.tail.pop();
         }
         let level = (self.buffer_bits as i64 / 2)
@@ -1140,21 +1284,29 @@ impl RateController for Cbr {
         (self.vbr.planned_end > 0).then(|| self.base())
     }
 
+    fn is_buffer_limited(&self) -> bool {
+        self.is_limited
+    }
+
     fn update(&mut self, stats: &FrameStats) {
         self.pending = 0;
-        if let Some(frame) = self.vbr.learn(stats)
-            && frame.is_screen
-        {
+        let Some(frame) = self.vbr.learn(stats) else {
+            return;
+        };
+        self.coded.push(stats.bits);
+        if frame.is_screen {
             let planned = with_offset(self.vbr.base, frame.qindex_offset, frame.bit_depth);
             self.vbr.base += stats.qp.saturating_sub(planned);
         }
     }
 
     fn update_show_existing(&mut self, bits: u64) {
+        self.add_to_last(bits);
         self.vbr.update_show_existing(bits);
     }
 
     fn update_repeat(&mut self, bits: u64, display_index: u64) {
+        self.add_to_last(bits);
         self.vbr.update_repeat(bits, display_index);
     }
 }
@@ -1166,21 +1318,47 @@ fn log2_q8(x: u64) -> i64 {
     i64::from(k) * 256 + (mantissa & 0xff) as i64
 }
 
-/// Retries of one frame that [`coarser`] aims freely; each later retry rises
+/// Retries of one frame that [`recode_qindex`] aims freely; each later retry rises
 /// at least `2^k` qindex (`k` counting them), so a frame reaches `MaxQ` (255 or
 /// 303) within eight more.
 pub(crate) const MAX_RECODES: usize = 3;
 
 /// The qindex to code a frame again at after `tries`, its `(qindex, bits)` so
-/// far in rising qindex, or `None` when the last fits `room` or is at `MaxQ`.
+/// far, or `None` when the last stays. While all tries are too large for `sizes`, the
+/// retry is a [`coarser`] one. When a retry is too small, the next search between it
+/// and the coarsest that is too large, with `log2(bits)` linear in qindex. After
+/// [`MAX_RECODES`] the finest that fits stays.
+pub(crate) fn recode_qindex(
+    tries: &[(u16, u64)],
+    sizes: RangeInclusive<u64>,
+    bit_depth: BitDepth,
+) -> Option<u16> {
+    let &(_, last) = tries.last()?;
+    if sizes.contains(&last) {
+        return None;
+    }
+    let (least, room) = sizes.into_inner();
+    let Some(&(high, small)) = tries.iter().filter(|t| t.1 <= room).min() else {
+        return coarser(tries, room.max(1), bit_depth);
+    };
+    let &(low, large) = tries.iter().filter(|t| t.1 > room && t.0 < high).max()?;
+    if tries.len() > MAX_RECODES || high - low < 2 {
+        return (last > room).then_some(high);
+    }
+    let fall = log2_q8(large) - log2_q8(small);
+    let need = log2_q8(large) - log2_q8(least.midpoint(room));
+    let rise = i64::from(high - low) * need / fall.max(1);
+    Some((low + rise as u16).clamp(low + 1, high - 1))
+}
+
 /// The first retry takes the step that fits when bits scale as `1 / step`;
 /// later ones move `log2(bits)` linearly in qindex along the flattest falling
 /// secant from an earlier try to the last, and past [`MAX_RECODES`] rise at
 /// least `2^k`.
-pub(crate) fn coarser(tries: &[(u16, u64)], room: u64, bit_depth: BitDepth) -> Option<u16> {
+fn coarser(tries: &[(u16, u64)], room: u64, bit_depth: BitDepth) -> Option<u16> {
     let &(qindex, bits) = tries.last()?;
-    let (room, max) = (room.max(1), max_qindex(bit_depth));
-    if bits <= room || qindex >= max {
+    let max = max_qindex(bit_depth);
+    if qindex >= max {
         return None;
     }
     let flattest = tries[..tries.len() - 1]

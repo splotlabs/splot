@@ -2293,9 +2293,10 @@ impl SourceResidualCoder<'_> {
         let use_tcq = syntax.uses_tcq(tx);
         let kind = Some((tx.tx_type, use_tcq));
         if block.kind != kind {
-            block.kind = None;
+            let kept = block.kind.take().is_some_and(|(t, _)| t == tx.tx_type);
+            let residual = (!kept).then_some(&*block.residual);
             let (coeffs, made) = (&mut block.coeffs, &mut block.transform);
-            self.forward_residual(tx, syntax, use_tcq, &block.residual, coeffs, made)?;
+            self.forward_residual(tx, syntax, use_tcq, residual, coeffs, made)?;
             block.kind = kind;
         }
         let (params, forward) = (block.transform)
@@ -2315,17 +2316,18 @@ impl SourceResidualCoder<'_> {
         made: &'t mut BlockTransform,
     ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
         syntax.samples.block_residual(tx, residual)?;
-        self.forward_residual(tx, syntax, use_tcq, residual, coeffs, made)
+        self.forward_residual(tx, syntax, use_tcq, Some(residual), coeffs, made)
     }
 
     /// The coefficients of `residual` in the type of `tx`, with their quantizer and
-    /// transform in `made`.
+    /// transform in `made`. Without `residual` the `coeffs` of that type stay: only the
+    /// quantizer reads `use_tcq`.
     pub(crate) fn forward_residual<'t>(
         &self,
         tx: &TransformBlock,
         syntax: &IntraTileSyntax,
         use_tcq: bool,
-        residual: &[i32],
+        residual: Option<&[i32]>,
         coeffs: &mut Vec<i32>,
         made: &'t mut BlockTransform,
     ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
@@ -2352,6 +2354,9 @@ impl SourceResidualCoder<'_> {
         )
         .map_err(kernel)?;
         let made = &*made.insert((params, forward));
+        let Some(residual) = residual else {
+            return Ok(made);
+        };
         let len = forward.coeff_width() * forward.coeff_height();
         let res_in = &residual[..(1usize << log2_w) * (1usize << log2_h)];
         if coeffs.len() < len {

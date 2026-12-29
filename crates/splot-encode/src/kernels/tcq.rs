@@ -23,8 +23,8 @@
 
 use fearless_simd::{
     Bytes as _, Select, Simd, SimdBase as _, SimdCombine as _, SimdInt, SimdIntWiden,
-    SimdMask as _, SimdNarrow as _, SimdSplit as _, i16x16, i32x4, i32x16, i64x2, i64x8, mask8x16,
-    mask64x8, u8x16, u16x16, u32x4, u32x8, u32x16, u64x2,
+    SimdMask as _, SimdNarrow as _, SimdSplit as _, i16x16, i32x4, i32x16, i64x2, i64x4, i64x8,
+    mask8x16, mask64x8, u8x16, u8x32, u16x8, u16x16, u32x4, u32x8, u32x16, u64x2, u64x4,
 };
 
 use crate::encoder_syntax::{
@@ -33,7 +33,7 @@ use crate::encoder_syntax::{
 };
 use crate::rd::{
     Bits,
-    coeff_rate::{CdfCoeffRates, LF_CONTEXTS},
+    coeff_rate::{BandCosts, CdfCoeffRates, UNPRICED},
 };
 use splot_core::simd::{SimdBackend, lanes_from_fn};
 use splot_recon::{TransformClass, dequant_coefficient, tx_class};
@@ -121,7 +121,7 @@ pub(crate) fn step_simd(
     lambda: u32,
 ) -> Survivors {
     super::encode_simd!(backend, simd => {
-        let rate = b.rate.map(|rate| u32x8::load_array(simd, rate));
+        let rate = b.rate.map(|rate| by_quantizer(simd, rate));
         let (cost, picks) = step(simd, i64x8::load_array_ref(simd, prev), &b.levels, rate, lambda);
         (*cost, core::array::from_fn(|t| picks[t]))
     })
@@ -163,9 +163,37 @@ const LANE_PICKS: [u8; LANES] = {
 /// What an [`EVEN`] level adds to the pick of its lane.
 const EVEN_PICKS: [u8; LANES] = [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
 
-/// Adds the costs of the slots, from `levels` and the `rate` of each slot, to the
-/// path costs `prev` of every state and keeps the cheaper branch into each next
-/// state (the first on a tie). The upper eight picks are [`START`].
+/// The state in each lane of a vector of rates. Each 128-bit block has the states of one
+/// quantizer, so one lookup in the costs of both reads all.
+const RATE_STATES: [usize; TCQ_STATES] = [0, 4, 1, 5, 2, 6, 3, 7];
+
+/// The `rate` of each state in the order of [`RATE_STATES`].
+#[inline]
+fn by_quantizer<S: Simd>(simd: S, rate: [u32; TCQ_STATES]) -> u32x8<S> {
+    let (low, high) = u32x8::load_array(simd, rate).split();
+    let (q0, q1) = low.interleave(high);
+    q0.combine(q1)
+}
+
+/// `lambda * rate` of each state, from the order of [`RATE_STATES`].
+#[inline]
+fn weigh<S: Simd>(simd: S, rate: u32x8<S>, lambda: u32) -> i64x8<S> {
+    if S::i32s::LEN > 4 {
+        let (pairs, mask) = (rate.bitcast::<u64x4<S>>(), u64::from(u32::MAX));
+        let lambda = u64x4::splat(simd, u64::from(lambda));
+        let low = (pairs & u64x4::splat(simd, mask)) * lambda;
+        return low.combine((pairs >> 32) * lambda).bitcast();
+    }
+    let (q0, q1) = rate.split();
+    let (low, high) = q0.deinterleave(q1);
+    let lambda = u32x4::splat(simd, lambda);
+    let ((s01, s23), (s45, s67)) = (low.widening_mul(lambda), high.widening_mul(lambda));
+    s01.combine(s23).combine(s45.combine(s67)).bitcast()
+}
+
+/// Adds the costs of the slots, from `levels` and the `rate` of each slot in the order of
+/// [`RATE_STATES`], to the path costs `prev` of every state and keeps the cheaper branch into
+/// each next state (the first on a tie). The upper eight picks are [`START`].
 #[inline]
 fn step<S: Simd>(
     simd: S,
@@ -174,10 +202,7 @@ fn step<S: Simd>(
     rate: [u32x8<S>; SLOTS],
     lambda: u32,
 ) -> (i64x8<S>, u8x16<S>) {
-    let rate = |k: usize| {
-        let (lo, hi) = simd.widening_mul_u32x8(rate[k], u32x8::splat(simd, lambda));
-        lo.combine(hi).bitcast::<i64x8<S>>()
-    };
+    let rate = |k: usize| weigh(simd, rate[k], lambda);
     let level = |parity: usize| {
         let q0 = i64x2::splat(simd, levels[parity]);
         let half = q0.combine(i64x2::splat(simd, levels[2 + parity]));
@@ -637,10 +662,9 @@ impl<S: Simd> Paths<S> {
         &self,
         row: usize,
         (near, far): ([usize; N], [usize; F]),
-        [limit, cap]: [u8; 2],
+        [limit, cap]: [u8x16<S>; 2],
     ) -> u8x16<S> {
         let row = row % MAX_SIDE;
-        let limit = u8x16::splat(self.simd, limit);
         let mut sum = u8x16::splat(self.simd, 1);
         for i in near {
             sum += self.near[row..row + 3][i].min(limit);
@@ -648,32 +672,65 @@ impl<S: Simd> Paths<S> {
         for i in far {
             sum += self.far[row..row + 3][i].min(limit);
         }
-        let contexts = (sum >> 1).min(u8x16::splat(self.simd, cap));
-        self.simd.swizzle_dyn_u8x16(contexts, self.lanes)
+        self.simd.swizzle_dyn_u8x16((sum >> 1).min(cap), self.lanes)
     }
+}
 
-    /// [`CdfCoeffRates::luma_base`] rows of the coefficient in `row` of `diagonal`.
+/// The places of the costs for the context of each state in the vectors of a [`BandCosts`].
+#[derive(Clone, Copy)]
+struct Places<S: Simd> {
+    contexts: u8x16<S>,
+    /// The places as bytes, in the order of [`RATE_STATES`].
+    bytes: u8x32<S>,
+}
+
+impl<S: Simd> Places<S> {
     #[inline]
-    fn base_rows(&self, row: usize, diagonal: usize) -> u8x16<S> {
-        let (limit, cap, first) = match diagonal {
-            0 => (5, 8, 0),
-            1 => (5, 6, 9),
-            2 | 3 => (5, 4, 16),
-            4 | 5 => (3, 4, LF_CONTEXTS as u8),
-            6 | 7 => (3, 4, LF_CONTEXTS as u8 + 5),
-            _ => (3, 4, LF_CONTEXTS as u8 + 10),
+    fn new(simd: S, contexts: u8x16<S>) -> Self {
+        /// The state of each byte.
+        const STATES: [u8; 32] = {
+            let mut states = [0; 32];
+            let mut i = 0;
+            while i < 32 {
+                states[i] = RATE_STATES[i / 4] as u8;
+                i += 1;
+            }
+            states
         };
-        let contexts = self.contexts(row, ([0, 1], [0, 1, 2]), [limit, cap]);
-        contexts
-            + contexts
-            + u8x16::splat(self.simd, 2 * first)
-            + u8x16::load_array(self.simd, QUANTIZERS)
+        /// The two bytes of a cost and, twice, the last byte of the vector, which is zero.
+        const BYTES: [u8; 32] = {
+            let mut bytes = [15; 32];
+            let mut i = 0;
+            while i < 32 {
+                (bytes[i], bytes[i + 1]) = (0, 1);
+                i += 4;
+            }
+            bytes
+        };
+        let states = u8x32::load_array(simd, STATES);
+        let places = contexts + contexts;
+        let places = simd.swizzle_dyn_within_blocks_u8x32(places.combine(places), states);
+        Self {
+            contexts,
+            bytes: places | u8x32::load_array(simd, BYTES),
+        }
     }
 
-    /// The `coeff_br` contexts of the coefficient in `row`, from `first` on.
+    /// The costs in the vector `q0` of `band` for the states of quantizer 0, and in `q1` for
+    /// the others. SSE2 has no shuffle by a vector of places and reads one state at a time.
     #[inline]
-    fn br_contexts(&self, row: usize, first: usize) -> u8x16<S> {
-        self.contexts(row, ([0, 1], [1]), [5, 6]) + u8x16::splat(self.simd, first as u8)
+    fn costs<const N: usize>(self, simd: S, band: &BandCosts<N>, q0: usize, q1: usize) -> u32x8<S> {
+        let (q0, q1) = (&band.0[q0], &band.0[q1]);
+        if cfg!(target_arch = "x86_64") && S::i32s::LEN == 4 {
+            let state = |lane: usize| {
+                let context = usize::from(self.contexts[RATE_STATES[lane]]);
+                u32::from(if lane < 4 { q0 } else { q1 }[context % q0.len()])
+            };
+            return u32x8::load_array(simd, lanes_from_fn(state));
+        }
+        let costs = u16x8::load_array_ref(simd, q0).combine(u16x8::load_array_ref(simd, q1));
+        simd.swizzle_dyn_within_blocks_u8x32(costs.bitcast(), self.bytes)
+            .bitcast()
     }
 }
 
@@ -692,7 +749,9 @@ fn trellis<S: Simd>(
     let weigh = |rate: u32| i64::from(lambda) * i64::from(rate);
 
     let mut paths = Paths::new(simd);
-    let mut diagonal = usize::MAX;
+    let splat = |limits: [u8; 2]| limits.map(|limit| u8x16::splat(simd, limit));
+    let br_limits = splat([5, 6]);
+    let (mut diagonal, mut band, mut base_limits) = (usize::MAX, 0, br_limits);
     let mut cost = i64x8::splat(simd, UNREACHED);
     let mut hr = [0u32; TCQ_STATES];
     for c in (0..end).rev() {
@@ -703,15 +762,25 @@ fn trellis<S: Simd>(
                 paths.end_diagonal();
             }
             diagonal = row + col;
+            let limits;
+            (band, limits) = match diagonal {
+                0 => (0, [5, 8]),
+                1 => (0, [5, 6]),
+                2 | 3 => (1, [5, 4]),
+                4 | 5 => (2, [3, 4]),
+                6 | 7 => (3, [3, 4]),
+                _ => (4, [3, 4]),
+            };
+            base_limits = splat(limits);
         }
         let is_lf = diagonal < 4;
-        let first_br = if is_lf && c > 0 { 7 } else { 0 };
+        let br_band = if is_lf { usize::from(c > 0) } else { 2 };
         let (quants, deltas) = match ac {
             Some(ac) if pos != 0 => ac.candidates(simd, coeffs[pos]),
             _ => candidates(block, pos, coeffs[pos]),
         };
         let sign = weigh(if c == 0 { dc_sign } else { BIT });
-        let costs = deltas.map(|delta| (delta << 16) + sign);
+        let costs = *((i64x4::load_array(simd, deltas) << 16) + sign);
         let max_base = base_levels(is_lf) + 1;
         let base = quants.map(|quant| quant.min(max_base) as usize);
         let max_level = visible_max_level(is_lf, 0);
@@ -726,32 +795,56 @@ fn trellis<S: Simd>(
         let mut next = cost;
         let mut pick = u8x16::splat(simd, START << 2);
         if c + 1 < end {
-            let mut more = [[0; TCQ_STATES]; 2];
-            if has_br {
-                let contexts = paths.br_contexts(row, first_br);
-                for s in 0..TCQ_STATES {
-                    let br = rates.br_in(is_lf, usize::from(contexts[s]));
-                    for (parity, more) in more.iter_mut().enumerate() {
-                        more[s] = beyond[tcq_quantizer(s) << 1 | parity].rate(br, hr[s]);
-                    }
-                }
-            }
-            let [more_even, more_odd] = more.map(|more| u32x8::load_array(simd, more));
-            let rows = paths.base_rows(row, diagonal);
-            let rows: [u8; TCQ_STATES] = core::array::from_fn(|s| rows[s]);
-            let table = rates.luma_base(rows);
-            let rate = |[q0, q1]: [usize; 2]| {
-                let state = |s: usize| {
-                    let symbol = if tcq_quantizer(s) == 0 { q0 } else { q1 };
-                    table[usize::from(rows[s])].costs[symbol]
+            let contexts = paths.contexts(row, ([0, 1], [0, 1, 2]), base_limits);
+            let rows = contexts + contexts + u8x16::load_array(simd, QUANTIZERS);
+            let mut rate = if diagonal == 0 {
+                let rows: [u8; TCQ_STATES] = core::array::from_fn(|s| rows[s]);
+                let table = rates.luma_base(rows);
+                let rate = |[q0, q1]: [usize; 2]| {
+                    let state = |s: usize| {
+                        let symbol = if tcq_quantizer(s) == 0 { q0 } else { q1 };
+                        table[usize::from(rows[s])].costs[symbol]
+                    };
+                    by_quantizer(simd, lanes_from_fn(state))
                 };
-                u32x8::load_array(simd, core::array::from_fn(state))
+                [
+                    rate([0, 0]),
+                    rate([base[0], base[2]]),
+                    rate([base[1], base[3]]),
+                ]
+            } else {
+                let places = Places::new(simd, contexts);
+                let mut zero = places.costs(simd, rates.base_band(band), 0, 1);
+                if zero.simd_eq(u32::from(UNPRICED)).any_true() {
+                    rates.price_base_band(band, core::array::from_fn(|s| rows[s]));
+                    zero = places.costs(simd, rates.base_band(band), 0, 1);
+                }
+                let costs = rates.base_band(band);
+                [
+                    zero,
+                    places.costs(simd, costs, 2 * base[0], 2 * base[2] + 1),
+                    places.costs(simd, costs, 2 * base[1], 2 * base[3] + 1),
+                ]
             };
-            let rate = [
-                rate([0, 0]),
-                rate([base[0], base[2]]) + more_even,
-                rate([base[1], base[3]]) + more_odd,
-            ];
+            if has_br {
+                let contexts = paths.contexts(row, ([0, 1], [1]), br_limits);
+                let places = Places::new(simd, contexts);
+                let first = places.costs(simd, rates.br_band(br_band), 0, 0);
+                if first.simd_eq(u32::from(UNPRICED)).any_true() {
+                    rates.price_br_band(br_band, core::array::from_fn(|s| contexts[s]));
+                }
+                let costs = rates.br_band(br_band);
+                rate[EVEN] += places.costs(simd, costs, beyond[0].br, beyond[2].br);
+                rate[ODD] += places.costs(simd, costs, beyond[1].br, beyond[3].br);
+            }
+            if has_remainder {
+                let golomb = |parity: usize| {
+                    let state = |s| beyond[tcq_quantizer(s) << 1 | parity].golomb(hr[s]);
+                    by_quantizer(simd, lanes_from_fn(state))
+                };
+                rate[EVEN] += golomb(0);
+                rate[ODD] += golomb(1);
+            }
             (next, pick) = step(simd, cost, &costs, rate, lambda);
             debug_assert!(next.iter().all(|&cost| {
                 cost.abs() <= COST_LIMIT || (cost - UNREACHED).abs() <= COST_LIMIT
@@ -767,7 +860,7 @@ fn trellis<S: Simd>(
             let start = weigh(rates.eob(block, c + 1));
             let base_rates = *rates.base_eob(c, is_lf);
             let br = if has_br {
-                *rates.br_in(is_lf, first_br)
+                *rates.br_in(is_lf, if br_band == 1 { 7 } else { 0 })
             } else {
                 [0; BR_SYMBOLS]
             };
@@ -808,7 +901,7 @@ fn trellis<S: Simd>(
 /// How one level magnitude codes beyond its base symbol.
 #[derive(Clone, Copy)]
 struct Beyond {
-    /// The `coeff_br` symbol; [`BR_SYMBOLS`] or more without one.
+    /// The `coeff_br` symbol; [`BR_SYMBOLS`] without one.
     br: usize,
     /// The § 5.20.7.28 remainder.
     remainder: Option<u32>,
@@ -833,8 +926,13 @@ impl Beyond {
     /// The rate under the `coeff_br` costs `br` and the `hrLevelAvg` `average`.
     #[inline]
     fn rate(&self, br: &[u32; BR_SYMBOLS], average: u32) -> u32 {
-        br.get(self.br).copied().unwrap_or(0)
-            + self.remainder.map_or(0, |x| golomb_bits(x, average))
+        br.get(self.br).copied().unwrap_or(0) + self.golomb(average)
+    }
+
+    /// The rate of the remainder under the `hrLevelAvg` `average`.
+    #[inline]
+    fn golomb(&self, average: u32) -> u32 {
+        self.remainder.map_or(0, |x| golomb_bits(x, average))
     }
 
     /// The `hrLevelAvg` after this level.

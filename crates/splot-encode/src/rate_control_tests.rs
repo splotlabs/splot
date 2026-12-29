@@ -25,6 +25,7 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
         layer: 0,
         complexity: 50_000,
         min_complexity: 1_000,
+        intra_complexity: 50_000,
         qindex_offset: offset,
         bit_depth: BitDepth::Eight,
         is_screen: false,
@@ -258,6 +259,8 @@ fn a_base_only_plan_leaves_more_for_inter_frames() {
     assert_eq!(qp(64, 150_000, key, 1), qp(8, 150_000, key, 1));
 }
 
+/// A closing plan always adjusts, another one only to an anchor that takes the room
+/// of the frames after it.
 #[test]
 fn a_closing_plan_adjusts_to_the_actual_size_of_the_anchor() {
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
@@ -277,8 +280,10 @@ fn a_closing_plan_adjusts_to_the_actual_size_of_the_anchor() {
             cbr.frame_qp(&frames[1])
         };
         let open = next(u64::MAX, 1_000);
-        assert_eq!(open, next(u64::MAX, 20_000));
-        assert!(next(33, 1_000) < next(33, 20_000));
+        assert_eq!(open, next(u64::MAX, 4_000));
+        assert!(open < next(u64::MAX, 20_000));
+        assert!(next(33, 1_000) < next(33, 4_000));
+        assert!(next(33, 4_000) < next(33, 20_000));
     }
 }
 
@@ -908,8 +913,8 @@ fn static_content_banks_no_unbounded_credit() {
 }
 
 /// A page of drawn text stands still for 60 frames. Then each frame has new
-/// text in seven of its eleven rows, which no motion search finds. VBR stays
-/// under its target. The still page gets a fine qindex, the new text brings it
+/// text in seven of its eleven rows, which no motion search finds. VBR ends
+/// within 1% of its target. The still page gets a fine qindex, the new text brings it
 /// back in four windows, and then it does not swing.
 #[test]
 fn new_text_after_a_still_page_does_not_swing() {
@@ -952,7 +957,7 @@ fn new_text_after_a_still_page(tune: crate::Tune, coarse: u16) {
             qps.extend(packet.stats.iter().map(|stats| stats.qp));
         }
     }
-    assert!(bits <= 50 * 4000, "{bits} bits");
+    assert!(bits.abs_diff(50 * 4000) <= 50 * 40, "{bits} bits");
     assert!(qps[20] <= 8 && qps[63] >= coarse, "{tune:?}: {qps:?}");
     let falls = qps[60..]
         .windows(2)
@@ -1219,19 +1224,193 @@ fn a_cbr_key_leaves_room_for_the_mini_gop_after_it() {
             }
         })
         .collect();
-    let mut cbr = Cbr::new(200, (1000, 500), (30, 1)).unwrap();
-    cbr.plan_window(&window);
-    let sizes: Vec<_> = window[..4]
-        .iter()
-        .map(|info| {
+    let room = 200 * 500 + 200_000 / 30;
+    let sizes = |percent: [u64; 2]| -> Vec<u64> {
+        let mut cbr = Cbr::new(200, (1000, 500), (30, 1)).unwrap();
+        cbr.plan_window(&window);
+        let mut code = |info: &FramePlanInfo| {
+            if info.frame_index == 1 {
+                cbr.plan_window(&window[1..]);
+            }
             let qindex = cbr.frame_qp(info);
-            cbr.vbr.predict(info, qindex)
+            let percent = percent.get(info.frame_index as usize).unwrap_or(&100);
+            let bits = cbr.vbr.predict(info, qindex) * percent / 100;
+            cbr.update(&stats(info.frame_index, qindex, bits * 9 / 10));
+            cbr.update_show_existing(bits / 10);
+            bits
+        };
+        window[..4].iter().map(&mut code).collect()
+    };
+    for percent in [[100, 100], [70, 100], [100, 70]] {
+        let sizes = sizes(percent);
+        let used = sizes.iter().sum::<u64>();
+        let case = format!("{percent:?}: {sizes:?} in {room} bits");
+        assert!(used <= room, "{case}");
+        assert!(used > room * 9 / 10, "{case}");
+    }
+}
+
+/// The room that a cheap base frame leaves is not only for the frames that it hides:
+/// they share it with the next base frame.
+#[test]
+fn the_frames_after_a_base_frame_leave_room_for_the_next_one() {
+    let buffer_base = |next_base: u64| {
+        let order = [
+            (4, 0),
+            (2, 1),
+            (1, 2),
+            (3, 2),
+            (8, 0),
+            (6, 1),
+            (5, 2),
+            (7, 2),
+        ];
+        let window: Vec<_> = (1..)
+            .zip(order)
+            .map(|(index, (display_index, layer))| FramePlanInfo {
+                display_index,
+                layer,
+                complexity: if display_index == 8 {
+                    next_base
+                } else {
+                    50_000
+                },
+                ..plan(index, FrameType::Inter, 0)
+            })
+            .collect();
+        let mut cbr = Cbr::new(200, (1000, 500), (30, 1)).unwrap();
+        cbr.plan_window(&window);
+        let qindex = cbr.frame_qp(&window[0]);
+        let bits = cbr.vbr.predict(&window[0], qindex);
+        cbr.update(&stats(1, qindex, bits));
+        cbr.frame_qp(&window[1]);
+        cbr.buffer_range.0
+    };
+    let bases = [50_000, 200_000, 800_000].map(buffer_base);
+    assert!(bases.is_sorted_by(|a, b| a < b), "{bases:?}");
+}
+
+/// Two seconds of quiet frames come before a busy scene in one plan. A buffer of 250 ms
+/// cannot save bits for that scene, so the quiet frames spend their own budget but for
+/// the half buffer at the start, 6% of it. One of four seconds can save them.
+#[test]
+fn a_short_cbr_buffer_saves_no_bits_for_a_later_scene() {
+    let window: Vec<_> = (0..90)
+        .map(|index| FramePlanInfo {
+            complexity: if index < 60 { 20_000 } else { 2_000_000 },
+            ..plan(index, FrameType::Inter, 0)
         })
         .collect();
-    let room = 200 * 500 + 200_000 / 30;
-    let used = sizes.iter().sum::<u64>();
-    assert!(used <= room, "{sizes:?} in {room} bits");
-    assert!(used > room * 9 / 10, "{sizes:?} in {room} bits");
+    let spent = |buffer_ms| {
+        let mut cbr = Cbr::new(200, (buffer_ms, buffer_ms / 2), (30, 1)).unwrap();
+        let mut spent = 0;
+        for at in 0..60 {
+            cbr.plan_window(&window[at..]);
+            let qindex = cbr.frame_qp(&window[at]);
+            let bits = cbr.vbr.predict(&window[at], qindex);
+            cbr.update(&stats(at as u64, qindex, bits));
+            spent += bits;
+        }
+        spent * 100 / (60 * cbr.vbr.frame_bits)
+    };
+    let (short, long) = (spent(250), spent(4000));
+    assert!((92..=100).contains(&short) && long < 80, "{short}% {long}%");
+}
+
+/// Frames that cost almost nothing leave an empty buffer empty, however many of them
+/// are hidden. A key that the buffer reaches empty does not make them coarser.
+#[test]
+fn cheap_frames_in_a_small_buffer_have_no_buffer_limit() {
+    let order = [
+        (16, 0),
+        (8, 1),
+        (4, 2),
+        (2, 3),
+        (1, 4),
+        (3, 4),
+        (6, 3),
+        (5, 4),
+    ];
+    for key in [50_000, 5_000_000] {
+        let mini_gop = order.map(|(display, layer)| (display, layer, FrameType::Inter, 1_000));
+        let next = [
+            (17, 0, FrameType::Key, key),
+            (25, 0, FrameType::Inter, 50_000),
+        ];
+        let window: Vec<_> = (1..)
+            .zip(mini_gop.into_iter().chain(next))
+            .map(
+                |(index, (display_index, layer, kind, complexity))| FramePlanInfo {
+                    display_index,
+                    layer,
+                    complexity,
+                    ..plan(index, kind, 0)
+                },
+            )
+            .collect();
+        let mut cbr = Cbr::new(1000, (133, 133), (30, 1)).unwrap();
+        cbr.plan_window(&window);
+        for info in &window[..5] {
+            let qindex = cbr.frame_qp(info);
+            assert_eq!(
+                cbr.buffer_range.0, 1,
+                "frame {} before {key}",
+                info.frame_index
+            );
+            cbr.update(&stats(info.frame_index, qindex, 100));
+        }
+    }
+}
+
+/// A base frame with a finer step than its reference also codes the error of the
+/// reference, up to its cost without one. The size of the frame teaches the model the
+/// rest.
+#[test]
+fn a_refined_base_frame_codes_the_error_of_its_reference() {
+    let key = plan(0, FrameType::Key, 0);
+    let base = plan(1, FrameType::Inter, 0);
+    let between = FramePlanInfo {
+        layer: 1,
+        ..plan(2, FrameType::Inter, 0)
+    };
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let [key, base, between] = [key, base, between].map(|info| FramePlanInfo {
+            min_complexity: 25_600,
+            intra_complexity: 1_000_000,
+            bit_depth,
+            ..info
+        });
+        let after = |reference: u16| {
+            let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+            vbr.plan_window(&[key, base, between]);
+            vbr.frame_qp(&key);
+            vbr.update(&stats(0, reference, 20_000));
+            vbr
+        };
+        let sizes = |vbr: &Vbr| [&base, &between].map(|info| vbr.predict(info, 120));
+        let (equal, coarser) = (after(120), after(168));
+        assert_eq!(sizes(&after(100)), sizes(&equal));
+        assert_eq!(sizes(&coarser)[1], sizes(&equal)[1]);
+        let own = step(120, bit_depth) >> (bit_depth.bits() - 8);
+        let error = (own * 3 * 200 * 7 / 10) as f64 / 50_000.0;
+        let growth = sizes(&coarser)[0] as f64 / sizes(&equal)[0] as f64 - 1.0;
+        assert!((growth / error - 1.0).abs() < 0.05, "{growth} for {error}");
+        let growth = sizes(&after(max_qindex(bit_depth)))[0] / sizes(&equal)[0];
+        assert!((19..=20).contains(&growth), "{growth}");
+        let fine = FramePlanInfo {
+            qindex_offset: -48,
+            ..base
+        };
+        let planned: Vec<u64> = equal.plan_sizes(168, [&base, &fine]).collect();
+        assert_eq!(planned[1], sizes(&coarser)[0]);
+
+        let mut vbr = coarser;
+        vbr.frame_qp(&base);
+        let bits = vbr.predict(&base, 120);
+        let model = vbr.predict(&base, 168);
+        vbr.update(&stats(1, 120, bits));
+        assert!(vbr.predict(&base, 168).abs_diff(model) * 100 <= model);
+    }
 }
 
 #[test]
@@ -1361,15 +1540,17 @@ fn underflows(units: &[Vec<u8>], kbps: u64, (buffer_ms, initial_ms): (u64, u64))
     late
 }
 
-/// A cap above every unit codes the CRF stream of the same pyramid byte for
-/// byte, with no frame coded twice.
+/// A cap that the CRF stream never reaches codes that stream byte for byte, with no
+/// frame coded twice.
 #[test]
 fn capped_crf_with_a_loose_cap_is_the_crf_stream() {
     let pyramid = [("reference_layers", "255")];
     let plain = encode_overriding(RateControlMode::Crf { crf: 20 }, false, &pyramid);
-    let loose = encode(capped(20, MAX_BITRATE_KBPS, (1000, 500)), false);
-    assert_eq!(loose.units, plain.units);
-    assert_eq!((plain.recodes, loose.recodes), (0, 0));
+    for cap in [2 * plain.kbps() as u32, MAX_BITRATE_KBPS] {
+        let loose = encode(capped(20, cap, (1000, 500)), false);
+        assert!(loose.units == plain.units, "{cap} kbit/s");
+        assert_eq!((plain.recodes, loose.recodes), (0, 0));
+    }
 }
 
 /// A cap at 60% of the CRF rate underflows the CRF stream; capped CRF codes
@@ -1389,6 +1570,41 @@ fn capped_crf_keeps_the_decoder_buffer_and_decodes_to_the_recon() {
     assert_same_samples(&decode(&stream.units.concat()), &stream.expected, "capped");
 }
 
+/// Half of the CRF rate through a buffer of three frames: the stream uses most of it.
+#[test]
+fn capped_crf_uses_the_maximum_bitrate_of_a_small_buffer() {
+    let plain = encode(RateControlMode::Crf { crf: 20 }, false);
+    let cap = plain.kbps() / 2;
+    let stream = encode(capped(20, cap as u32, (100, 50)), false);
+    assert_eq!(underflows(&stream.units, cap, (100, 50)), [] as [usize; 0]);
+    let used = 100 * stream.kbps() / cap;
+    assert!((80..=105).contains(&used), "{used}% of {cap} kbit/s");
+}
+
+/// The plan of capped CRF is at the qindex of its rate factor while the maximum bitrate
+/// pays for that, else coarser, and only then limited by the buffer. With more input than
+/// the frame count hint, a group ends before its key.
+#[test]
+fn capped_crf_plans_no_finer_than_its_rate_factor() {
+    const FLOOR: u16 = 100;
+    for (kbps, limited) in [(20, true), (20_000, false)] {
+        for group_end in [50, u64::MAX] {
+            let mut frames = [plan(64, FrameType::Inter, 0); 16];
+            for (index, info) in (64..).zip(&mut frames) {
+                (info.frame_index, info.display_index) = (index, index);
+                info.group_end = group_end;
+            }
+            frames[0].frame_type = FrameType::Key;
+            let mut cbr = Cbr::new(kbps, (1000, 500), (30, 1)).unwrap().capped(FLOOR);
+            cbr.plan_window(&frames);
+            let base = cbr.window_base_qindex().unwrap();
+            let case = format!("{kbps} kbit/s, group end {group_end}: base {base}");
+            assert_eq!(cbr.is_buffer_limited(), limited, "{case}");
+            assert!(if limited { base > FLOOR } else { base == FLOOR }, "{case}");
+        }
+    }
+}
+
 /// A 250 ms CBR buffer that starts half full: the planned qindex of a frame
 /// can still overflow it, and the frame is coded again so that no unit
 /// underflows the decoder buffer.
@@ -1406,11 +1622,12 @@ fn cbr_codes_a_frame_again_instead_of_underflowing_a_small_buffer() {
 }
 
 /// The tries of a frame first coded at `first` and coded again while
-/// [`coarser`] asks, where qindex `q` costs `bits(q)`.
-fn fit(buffer: &DecoderBuffer, first: u16, bits: impl Fn(u16) -> u64) -> Vec<(u16, u64)> {
+/// [`recode_qindex`] asks for one of `sizes`, where qindex `q` costs `bits(q)`.
+fn fit(sizes: RangeInclusive<u64>, first: u16, bits: impl Fn(u16) -> u64) -> Vec<(u16, u64)> {
     let mut tries = vec![(first, bits(first))];
-    while let Some(next) = coarser(&tries, buffer.room((0, 0)), BitDepth::Eight) {
-        assert!(next > tries.last().unwrap().0, "{tries:?} then {next}");
+    while let Some(next) = recode_qindex(&tries, sizes.clone(), BitDepth::Eight) {
+        let rises = next > tries.last().unwrap().0;
+        assert!(rises || *sizes.start() > 0, "{tries:?} then {next}");
         tries.push((next, bits(next)));
     }
     tries
@@ -1419,8 +1636,31 @@ fn fit(buffer: &DecoderBuffer, first: u16, bits: impl Fn(u16) -> u64) -> Vec<(u1
 /// A custom controller can leave a frame no room: it goes to `MaxQ`.
 #[test]
 fn a_frame_without_room_goes_to_the_maximum_qindex() {
-    let next = coarser(&[(235, 90)], 0, BitDepth::Eight);
+    let next = recode_qindex(&[(235, 90)], 0..=0, BitDepth::Eight);
     assert_eq!(next, Some(max_qindex(BitDepth::Eight)));
+}
+
+/// At a low rate the size falls much faster than `1 / step`. A retry that is too small
+/// for `sizes` is followed by finer ones, and the last coding always fits. A first coding
+/// that is small stays: the plan chose it.
+#[test]
+fn a_retry_that_wastes_the_room_is_followed_by_a_finer_one() {
+    let sizes = 6_000..=12_000;
+    for power in [2, 3] {
+        for first in [112, 140, 165] {
+            let to_step = |q| step(q, BitDepth::Eight).pow(power);
+            let steep = |q| 130_000 * to_step(first) / to_step(q);
+            let capped = fit(0..=12_000, first, steep);
+            assert!(capped[1].1 < 6_000, "{capped:?}");
+            let tries = fit(sizes.clone(), first, steep);
+            assert_eq!(tries[..2], capped[..2]);
+            assert!(sizes.contains(&tries.last().unwrap().1), "{tries:?}");
+            assert!(tries.len() <= MAX_RECODES + 2, "{tries:?}");
+        }
+    }
+    let cliff = |q| if q < 150 { 40_000 } else { 100 };
+    assert_eq!(fit(sizes.clone(), 120, cliff).last().unwrap().1, 100);
+    assert_eq!(fit(sizes, 160, cliff), [(160, 100)]);
 }
 
 /// Bits that fall slower than `1 / step`, that rise between two tries, that
@@ -1433,7 +1673,7 @@ fn the_buffer_re_code_ends_fitting_or_at_the_maximum_qindex() {
         drain: 1_000,
         level: 25_320,
     };
-    let room = 4_680;
+    let room = buffer.room((0, 0));
     let max = max_qindex(BitDepth::Eight);
     let flat = |q: u16| 60_000 / step(q, BitDepth::Eight).isqrt();
     let curves: [(&str, &dyn Fn(u16) -> u64); 4] = [
@@ -1446,10 +1686,12 @@ fn the_buffer_re_code_ends_fitting_or_at_the_maximum_qindex() {
     ];
     for (name, bits) in curves {
         for first in [20, 69, 120, 200] {
-            let tries = fit(&buffer, first, bits);
-            let &(qindex, last) = tries.last().unwrap();
-            assert!(last <= room || qindex == max, "{name}: {tries:?}");
-            assert!(tries.len() <= MAX_RECODES + 9, "{name}: {tries:?}");
+            for least in [0, room / 2] {
+                let tries = fit(least..=room, first, bits);
+                let &(qindex, last) = tries.last().unwrap();
+                assert!(last <= room || qindex == max, "{name}: {tries:?}");
+                assert!(tries.len() <= MAX_RECODES + 9, "{name}: {tries:?}");
+            }
         }
     }
 }

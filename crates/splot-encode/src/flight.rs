@@ -24,8 +24,8 @@ use splot_core::types::EmbeddedLayerId;
 use splot_parallel::{AbortOnUnwind, Background, WorkerPool};
 
 use super::{
-    CodedFrame, Encoder, MiniGop, State, coarser, frame_stats, frames_later_in_unit, plan_info,
-    prepend_bytes,
+    CodedFrame, Encoder, MiniGop, State, frame_stats, frames_later_in_unit, plan_info,
+    prepend_bytes, recode_qindex,
 };
 use crate::cancel::CancelToken;
 use crate::coded_state::{PastFrames, SlotFrame};
@@ -904,8 +904,9 @@ impl Encoder {
     }
 
     /// `coded`, the coding of `frame`, with the `bridges` in front of it. While it takes more
-    /// than `room` bits below `MaxQ`, the frame coded again at a [`coarser`] qindex. A new
-    /// coding reruns the frame coder only (mode decision, loop filters and entropy coding)
+    /// than `room` bits below `MaxQ`, the frame coded again at a coarser qindex. With a
+    /// decoder buffer a retry should also use half of `room`, as a full buffer loses the
+    /// rest. A new coding reruns the frame coder only (mode decision, loop filters and entropy coding)
     /// with the lookahead motion, TPL and filtered source of the first.
     fn fit_room(
         &mut self,
@@ -927,7 +928,9 @@ impl Encoder {
             }
             tries.push((stats.qp, stats.bits));
             let depth = self.config.bit_depth;
-            let Some(qp) = room.and_then(|room| coarser(&tries, room, depth)) else {
+            let has_buffer = self.buffer.is_some();
+            let sizes = |room| if has_buffer { room / 2 } else { 0 }..=room;
+            let Some(qp) = room.and_then(|room| recode_qindex(&tries, sizes(room), depth)) else {
                 break;
             };
             self.trace_frame(&planned.plan, stats, (room, FrameOutcome::Recoded), None);
