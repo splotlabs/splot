@@ -847,6 +847,15 @@ fn filter_chroma_block<O: ChromaOutputSample, T: ReconSample + LumaSimdSource>(
         return filter_chroma_block_neon(t, output, params, chroma, luma, max_sample);
     }
     #[cfg(target_arch = "x86_64")]
+    if params.height >= 2
+        && let Some(t) = backend.avx512_token()
+    {
+        return t.vectorize(
+            #[inline(always)]
+            || avx512::wide(t, output, params, chroma, luma, max_sample),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
         return filter_chroma_avx2::<_, _, false>(t, output, params, chroma, luma, max_sample);
     }

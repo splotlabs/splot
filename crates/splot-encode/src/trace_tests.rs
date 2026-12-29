@@ -24,6 +24,8 @@ fn attempt(display_index: u64) -> FrameAttempt {
             is_screen: false,
             repeated_rows: false,
             group_end: u64::MAX,
+            window_extent: crate::rate_control::StreamExtent::Unknown,
+            conserved_budget: None,
         },
         pts: display_index,
         attempt: 0,

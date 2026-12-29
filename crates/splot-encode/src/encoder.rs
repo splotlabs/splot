@@ -30,6 +30,7 @@ use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::Lookahead;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
+use crate::rate_control::allocator::clock_total_u128;
 use crate::rate_control::{
     ClockReconciliation, Crf, FramePlanInfo, FrameType, Ledger, RateController, RateGoal,
     RateRequest, Reservoir, StreamExtent, max_qindex, recode_qindex,
@@ -241,6 +242,8 @@ pub struct Encoder {
     /// The [`tpl::BlockImportance::frames`] of the planned frames.
     block_importance: BTreeMap<u64, Vec<tpl::BlockLog>>,
     visibility_level: tpl::VisibilityLevel,
+    /// The last planned inter frame of each layer of a low-delay cycle.
+    cycle: [Option<FramePlanInfo>; 3],
     /// The global motion models of the planned frames.
     global_models: crate::global_motion::GlobalModels,
     /// The pairs of planned frames that the global motion search is done with.
@@ -276,6 +279,8 @@ pub struct Encoder {
     seq_header_id: u8,
     /// First display index of the active coded video sequence.
     seq_display_base: u64,
+    /// Spent/committed useful bits before the active coded video sequence.
+    seq_budget_base: i128,
     /// The decision capture in progress.
     trace: Option<Capture>,
 }
@@ -303,6 +308,14 @@ impl Encoder {
         let presets = config.validated_presets(|_, _| {})?;
         let rate_control = rate_controller(&config)?;
         Self::open(config, &presets, rate_control, false)
+    }
+
+    #[cold]
+    pub(crate) fn new_with_extent(config: Config, extent: StreamExtent) -> Result<Self> {
+        let mut encoder = Self::new(config)?;
+        encoder.rc_request.extent = extent;
+        encoder.sync_ledger_extent(extent);
+        Ok(encoder)
     }
 
     /// Creates an encoder whose quantizers come from `rate_control` instead
@@ -363,7 +376,7 @@ impl Encoder {
         (cancel, progress): (CancelToken, Progress),
     ) -> Self {
         let reservoir = Reservoir::from_constraint(rc_request.buffer, rc_request.frame_rate);
-        Self {
+        let mut encoder = Self {
             rate_control,
             rc_request,
             stats_sink: None,
@@ -380,6 +393,7 @@ impl Encoder {
             window: Vec::new(),
             block_importance: BTreeMap::new(),
             visibility_level: tpl::VisibilityLevel::default(),
+            cycle: [None; 3],
             global_models: BTreeMap::new(),
             global_pairs: BTreeMap::new(),
             steady_frames: Vec::new(),
@@ -404,8 +418,29 @@ impl Encoder {
             packets: 0,
             seq_header_id: 0,
             seq_display_base: 0,
+            seq_budget_base: 0,
             trace: None,
+        };
+        encoder.sync_ledger_extent(encoder.rc_request.extent);
+        encoder
+    }
+
+    fn sync_ledger_extent(&mut self, extent: StreamExtent) -> Option<i128> {
+        if self.rc_request.custom_controller {
+            return None;
         }
+        let total_frames = extent.verified_total()?;
+        let kbps = self.rc_request.goal.bitrate_kbps()?;
+        let seq_frames = total_frames.saturating_sub(self.seq_display_base);
+        let seq_budget = i128::try_from(clock_total_u128(
+            seq_frames,
+            u64::from(kbps) * 1000,
+            self.rc_request.frame_rate,
+        ))
+        .unwrap_or(i128::MAX);
+        self.ledger
+            .reset_budget(self.seq_budget_base.saturating_add(seq_budget));
+        Some(self.ledger.free() - i128::from(self.clock.show_existing + self.clock.repeat))
     }
 
     fn use_row(&mut self, row: RowSetup) {
@@ -690,6 +725,8 @@ impl Encoder {
                 what: "unresolved rate-control accounting across sequence change",
             });
         }
+        self.seq_budget_base =
+            self.ledger.committed() + i128::from(self.clock.show_existing + self.clock.repeat);
         self.ledger.reset_budget(self.ledger.budget());
         let reservoir = match (self.reservoir.take(), rc_request.buffer) {
             (Some(mut prev), Some(constraint)) => {
@@ -713,6 +750,7 @@ impl Encoder {
         self.last_qindex = None;
         self.reservoir = reservoir;
         self.start_sequence(seq_header_id, rows);
+        self.sync_ledger_extent(self.rc_request.extent);
         Ok(flushed)
     }
 
@@ -746,6 +784,7 @@ impl Encoder {
         self.window.clear();
         self.block_importance.clear();
         self.visibility_level = tpl::VisibilityLevel::default();
+        self.cycle = [None; 3];
         self.global_models.clear();
         self.global_pairs.clear();
         self.seq_header_id = seq_header_id;
@@ -1033,20 +1072,26 @@ impl Encoder {
         }
         let drained = planned >= self.pending.len();
         let ended = planner.window_ends_at_scene() || (drained && self.pending.len() < window);
+        let flushed = drained && self.state == State::Flushed;
         let layered = self.planner.mini_gop_size() > 1;
         let low_delay = self.planner.low_delay_hierarchy();
-        let flushed = drained && self.state == State::Flushed;
         let goes_on = !ended && (layered || (low_delay && !flushed));
-        let window_extent = if flushed && ended {
-            StreamExtent::Drained(planner.next_display())
-        } else {
-            self.rc_request.extent
-        };
+        let is_verified = self.rc_request.extent.verified_total().is_some();
+        let window_extent =
+            if flushed && ended && (is_verified || self.pending.len() <= min_frames.max(1)) {
+                StreamExtent::Drained(planner.next_display())
+            } else {
+                self.rc_request.extent
+            };
+        let conserved_budget = self.sync_ledger_extent(window_extent);
         let group_end = if ended {
             planner.next_display()
         } else {
             let key = planner.window_key();
-            window_extent.legacy_hint().unwrap_or(key).min(key)
+            let cap = window_extent
+                .verified_total()
+                .or(self.config.frame_count_hint);
+            cap.unwrap_or(key).min(key)
         };
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
@@ -1160,6 +1205,8 @@ impl Encoder {
                     } else {
                         group_end
                     },
+                    window_extent,
+                    conserved_budget,
                 }
             })
             .collect();
@@ -1172,10 +1219,59 @@ impl Encoder {
                 frames: self.block_importance.clone(),
             });
         }
-        self.rate_control.plan_window(&window);
+        let has_cycle = low_delay && self.rc_request.has_target_bitrate();
+        if has_cycle && window.len() < LOW_DELAY_CYCLE {
+            self.plan_cycle(planner, &window, !ended && !flushed)?;
+        } else {
+            self.rate_control.plan_window(&window);
+        }
         self.window
             .retain(|info| (first..next).contains(&info.display_index));
         self.window.extend(window);
+        Ok(())
+    }
+
+    /// Plans the bits of a whole low-delay cycle at its first frame. The later ones, which
+    /// the window does not show yet, cost what the last frame of their layer did, and the
+    /// plan of the cycle holds when they come.
+    fn plan_cycle(
+        &mut self,
+        mut planner: GopPlanner,
+        window: &[FramePlanInfo],
+        goes_on: bool,
+    ) -> Result<()> {
+        for info in window.iter().filter(|f| f.frame_type == FrameType::Inter) {
+            if let Some(last) = self.cycle.get_mut(usize::from(info.layer)) {
+                *last = Some(*info);
+            }
+        }
+        let Some(&first) = window.first().filter(|first| first.layer == 0) else {
+            return Ok(());
+        };
+        let mut cycle = window.to_vec();
+        while goes_on && cycle.len() < LOW_DELAY_CYCLE {
+            let steps = planner.plan(1)?;
+            let Some(frame) = steps.into_iter().find_map(|step| match step {
+                GopStep::Code(frame) if frame.display_index < first.group_end => Some(frame),
+                _ => None,
+            }) else {
+                break;
+            };
+            let like = self.cycle.get(usize::from(frame.layer)).copied().flatten();
+            cycle.push(FramePlanInfo {
+                frame_index: frame.frame_index,
+                display_index: frame.display_index,
+                layer: frame.layer,
+                group_end: first.group_end,
+                ..like.unwrap_or(FramePlanInfo {
+                    frame_type: FrameType::Inter,
+                    complexity: (first.complexity / 4).max(first.min_complexity),
+                    qindex_offset: tpl::qindex_offset(0, &frame, 0, true, None) as i16,
+                    ..first
+                })
+            });
+        }
+        self.rate_control.plan_window(&cycle);
         Ok(())
     }
 
@@ -1578,6 +1674,9 @@ impl RowSetup {
     }
 }
 
+/// The frames of a low-delay cycle.
+const LOW_DELAY_CYCLE: usize = 4;
+
 /// The setup of the first row of `presets` and, with [`ContentClass::Auto`], of
 /// the screen-content row, on one worker pool.
 #[cold]
@@ -1607,7 +1706,8 @@ fn row_setups(
             backend,
         )?;
         setup.lookahead.is_screen = is_screen;
-        if is_screen || rc.has_target_bitrate() {
+        let plans_frames_alone = rc.custom_controller || rc.evidence.has_first_pass_energy;
+        if is_screen || rc.has_target_bitrate() && plans_frames_alone {
             setup.planner = setup.planner.with_low_delay_hierarchy(false);
         }
         Ok::<_, Error>(setup)
