@@ -672,3 +672,79 @@ fn chroma_sse_enough_checks_relative_floor_without_overflow() {
         );
     }
 }
+
+/// In frames whose sides leave a rest of a unit, with one tile and with several, the
+/// sums over the units of the superblock size are those over the samples of each larger
+/// unit, in luma and in chroma.
+#[test]
+fn larger_units_take_the_sums_of_the_units_they_cover() {
+    for (width, height, tiles) in [(352, 288, 0), (424, 600, 0), (1368, 760, 0), (1000, 488, 1)] {
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width,
+            height,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags {
+                loop_restoration: true,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let zero = one_class_bank(0, false, &[0; CHROMA_COEFFS]).unwrap();
+        let info = DecodedFrameInfo::new(
+            OutputIndex::new(0),
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            PlaneSize::new(width as usize, height as usize).unwrap(),
+            PlaneRect::new(0, 0, width as usize, height as usize).unwrap(),
+        )
+        .unwrap();
+        let units = |scale: u32| {
+            let filters = FrameFilterParams {
+                lr_luma_unit_size: Some(64 * scale),
+                lr_luma_wiener_ns: Some(luma_probe().unwrap()),
+                lr_chroma_unit_size: Some(32 * scale),
+                lr_chroma_wiener_ns: [Some(choice(None, &zero)); 2],
+                ..FrameFilterParams::default()
+            };
+            let tiles = FrameTiles {
+                cols_log2: tiles,
+                rows_log2: tiles,
+                size_bytes: 4,
+                ..FrameTiles::default()
+            };
+            let tx = KeyFrameTxParams::default();
+            let core = build_key_frame_header(&seq, 120, 0, &filters, tx, &tiles).unwrap();
+            let fits = units_fit_tiles(&core, 64 * scale);
+            fits.then(|| Units::new(&seq, &core, info).unwrap())
+        };
+        let options = |units: &Units| -> Options {
+            let sum = |blocks: &Vec<LrSourceBlock>| {
+                let rects = blocks.iter().map(|block| block.rect);
+                let samples = rects.flat_map(|r| {
+                    (r.y()..r.y() + r.height())
+                        .flat_map(move |y| (r.x()..r.x() + r.width()).map(move |x| (x, y)))
+                });
+                samples.map(|(x, y)| (x * 7 + y * 31) as i64 % 257).sum()
+            };
+            let deltas = units.blocks.iter().map(sum);
+            deltas
+                .map(|delta| vec![(None, 0), (Some(LrUnitType::WienerNs), delta)])
+                .collect()
+        };
+        let small = units(1).unwrap();
+        let small_options = options(&small);
+        let mut sizes = 0;
+        for scale in [2, 4, 8] {
+            let Some(large) = units(scale) else {
+                continue;
+            };
+            let input = (&small.coded[..], &small_options);
+            let merged = merged_options(input, &large.coded, |_| scale as usize);
+            assert!(merged == options(&large), "{width}x{height} scale {scale}");
+            sizes += 1;
+        }
+        assert!(sizes > 0, "{width}x{height}");
+    }
+}
