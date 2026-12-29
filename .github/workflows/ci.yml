@@ -770,8 +770,8 @@ jobs:
           python3 scripts/check-external-vectors.py aom-ctc target/ctc-clips
 
   # Encodes and scores the points of the BD-rate gate at every preset in CRF, VBR and
-  # CBR. The slow rows are in parts. GitHub runs about 48 jobs at once, so the first
-  # ones are the longest, and the whole CI stays below twenty minutes.
+  # CBR. GitHub runs about 48 jobs at once, so the rows are in parts of about six minutes
+  # and the longest are first. The whole CI stays below twenty minutes.
   bd-rate:
     needs: [release-cli, release-cli-base, bd-rate-clips]
     runs-on: ubuntu-latest
@@ -780,22 +780,26 @@ jobs:
       fail-fast: false
       matrix:
         part: [
-          crf-p10 1/1, vbr-p10 1/1, cbr-p10 1/1, vbr-p7 1/1, crf-p7 1/1, two-pass-p8 1/1,
-          cbr-p0 1/6, cbr-p0 2/6, cbr-p0 3/6, cbr-p0 4/6, cbr-p0 5/6, cbr-p0 6/6,
-          vbr-p0 1/5, vbr-p0 2/5, vbr-p0 3/5, vbr-p0 4/5, vbr-p0 5/5,
-          crf-p0 1/4, crf-p0 2/4, crf-p0 3/4, crf-p0 4/4, cbr-p1 1/2, cbr-p1 2/2, vbr-p1 1/2, vbr-p1 2/2,
-          crf-p1 1/2, crf-p1 2/2, cbr-p9 1/2, cbr-p9 2/2, vbr-p9 1/2, vbr-p9 2/2, crf-p9 1/2, crf-p9 2/2,
-          cbr-p5 1/3, cbr-p5 2/3, cbr-p5 3/3, vbr-p5 1/3, vbr-p5 2/3, vbr-p5 3/3,
-          crf-p5 1/3, crf-p5 2/3, crf-p5 3/3, cbr-p4 1/3, cbr-p4 2/3, cbr-p4 3/3,
-          vbr-p4 1/3, vbr-p4 2/3, vbr-p4 3/3, crf-p4 1/3, crf-p4 2/3, crf-p4 3/3,
-          cbr-p3 1/5, cbr-p3 2/5, cbr-p3 3/5, cbr-p3 4/5, cbr-p3 5/5,
-          vbr-p3 1/4, vbr-p3 2/4, vbr-p3 3/4, vbr-p3 4/4, crf-p3 1/3, crf-p3 2/3, crf-p3 3/3,
-          cbr-p6 1/3, cbr-p6 2/3, cbr-p6 3/3, vbr-p6 1/2, vbr-p6 2/2, crf-p6 1/2, crf-p6 2/2,
-          cbr-p2 1/2, cbr-p2 2/2, vbr-p2 1/2, vbr-p2 2/2, crf-p2 1/2, crf-p2 2/2, cbr-p8 1/1, vbr-p8 1/1,
-          crf-p8 1/1, cbr-p7 1/1, screen-p9 1/1, screen-two-pass-p10 1/1,
+          crf-p6 1/2, crf-p6 2/2, two-pass-p8 1/2, two-pass-p8 2/2, cbr-p2 1/2, cbr-p2 2/2, crf-p2 1/1,
+          cbr-p9 1/2, cbr-p9 2/2, crf-p4 1/2, crf-p4 2/2, cbr-p3 1/6, cbr-p3 2/6, cbr-p3 3/6, cbr-p3 4/6,
+          cbr-p3 5/6, cbr-p3 6/6, crf-p5 1/2, crf-p5 2/2, vbr-p4 1/3, vbr-p4 2/3, vbr-p4 3/3, vbr-p1 1/3,
+          vbr-p1 2/3, vbr-p1 3/3, vbr-p7 1/2, vbr-p7 2/2, vbr-p9 1/2, vbr-p9 2/2, crf-p1 1/3, crf-p1 2/3,
+          crf-p1 3/3, vbr-p8 1/1, crf-p3 1/4, crf-p3 2/4, crf-p3 3/4, crf-p3 4/4, vbr-p3 1/4, vbr-p3 2/4,
+          vbr-p3 3/4, vbr-p3 4/4, cbr-p4 1/4, cbr-p4 2/4, cbr-p4 3/4, cbr-p4 4/4, cbr-p6 1/4, cbr-p6 2/4,
+          cbr-p6 3/4, cbr-p6 4/4, vbr-p0 1/5, vbr-p0 2/5, vbr-p0 3/5, vbr-p0 4/5, vbr-p0 5/5, vbr-p6 1/3,
+          vbr-p6 2/3, vbr-p6 3/3, cbr-p5 1/4, cbr-p5 2/4, cbr-p5 3/4, cbr-p5 4/4, cbr-p1 1/3, cbr-p1 2/3,
+          cbr-p1 3/3, cbr-p0 1/6, cbr-p0 2/6, cbr-p0 3/6, cbr-p0 4/6, cbr-p0 5/6, cbr-p0 6/6, crf-p7 1/2,
+          crf-p7 2/2, crf-p10 1/2, crf-p10 2/2, vbr-p5 1/3, vbr-p5 2/3, vbr-p5 3/3, crf-p8 1/1, crf-p0 1/3,
+          crf-p0 2/3, crf-p0 3/3, vbr-p2 1/2, vbr-p2 2/2, cbr-p7 1/3, cbr-p7 2/3, cbr-p7 3/3, vbr-p10 1/2,
+          vbr-p10 2/2, cbr-p10 1/2, cbr-p10 2/2, cbr-p8 1/2, cbr-p8 2/2, crf-p9 1/2, crf-p9 2/2,
+          screen-p9 1/1, screen-two-pass-p10 1/1,
         ]
     steps:
-      - *full-checkout
+      # The merge commit and its parents. A full fetch in each of so many jobs is slow.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
       - *download-perf-binaries
       - name: Restore the clips
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
