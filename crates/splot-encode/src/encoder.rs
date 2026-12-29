@@ -929,7 +929,7 @@ impl Encoder {
                 return Ok(());
             };
             self.start_mini_gop(len)?;
-            if self.lookahead_left() <= self.planner.mini_gop_size() {
+            if self.lookahead_left() <= self.planner.mini_gop_size() + FRAMES_AFTER_BASE {
                 return Ok(());
             }
         }
@@ -949,13 +949,10 @@ impl Encoder {
         let dynamic = self.row.dynamic_mini_gop;
         let plans_bits =
             self.config.rate_control.has_target_bitrate() || self.rate_control.is_buffer_limited();
-        let max_steps = if dynamic && !plans_bits {
-            2
-        } else {
-            usize::MAX
-        };
-        while steps_count < max_steps
-            && let Some(mut len) = planner.next_span(remaining, true)
+        let two_steps = dynamic && !plans_bits;
+        let few = usize::from(two_steps && self.pending.len() >= window) * FRAMES_AFTER_BASE;
+        while (steps_count < 2 || !two_steps)
+            && let Some(mut len) = planner.next_span(remaining, planned == 0 || remaining > few)
         {
             if planned == 0 {
                 len = len.min(min_frames).max(usize::from(min_frames > 0));
@@ -1694,12 +1691,15 @@ fn bitrate_lookahead_frames(config: &Config, params: &PresetParams) -> usize {
     3 * usize::from(base_mini_gop_size(config, params).max(BITRATE_MINI_GOP_FRAMES)) + 10
 }
 
+/// The frames after the last base frame that overlapping mini-GOPs show to the temporal
+/// filter and the scene cuts. Only the end of the input makes them a mini-GOP.
+const FRAMES_AFTER_BASE: usize = 4;
+
 /// The frames the encoder queues before it plans: the preset's
 /// `lookahead_frames`, and at least two mini-GOPs under a limit of
 /// [`reference_layers`]. When their waves overlap, one mini-GOP waits while the
-/// next is planned: a short one then sees half a mini-GOP after its base frame.
-/// With a target bitrate and hidden frames, [`bitrate_lookahead_frames`] if that
-/// is more.
+/// next is planned, which then sees [`FRAMES_AFTER_BASE`] too. With a target
+/// bitrate and hidden frames, [`bitrate_lookahead_frames`] if that is more.
 fn lookahead_frames(
     config: &Config,
     params: &PresetParams,
@@ -1707,13 +1707,12 @@ fn lookahead_frames(
     tpl_pyramid: bool,
 ) -> usize {
     let overlap = overlaps(config, params, custom_rate_control);
+    let after_base = if overlap { FRAMES_AFTER_BASE } else { 0 };
     let mini_gop_size = usize::from(params.mini_gop_size);
     let run = if reference_layers(config, params) == u8::MAX {
         0
-    } else if overlap && mini_gop_size <= 8 {
-        2 * mini_gop_size + mini_gop_size / 2
     } else {
-        2 * mini_gop_size
+        2 * mini_gop_size + after_base
     };
     let mut frames = run.max(usize::from(params.lookahead_frames));
     if config.rate_control.has_target_bitrate() && mini_gop_size > 1 {
@@ -1721,7 +1720,8 @@ fn lookahead_frames(
     }
     if let Some(longest) = longest_mini_gop(config, params, custom_rate_control, tpl_pyramid) {
         let longest = usize::from(longest);
-        frames = frames.max(longest + if overlap { longest } else { longest / 2 });
+        let next = if overlap { longest } else { longest / 2 };
+        frames = frames.max(longest + next + after_base);
     }
     frames
 }
