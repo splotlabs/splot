@@ -204,7 +204,7 @@ fn avm_decodes_fast_me_frames_like_splot() {
     }
 }
 
-/// Verifies `MotionSearch::new` coarse-pyramid omission, `fast_subpel` depth
+/// Verifies `MotionSearch::new` coarse-pyramid omission, `subpel_refine` depth
 /// and axis bounds, and `MotionSearch::search` across `fast_me` levels `0..=3`.
 #[test]
 fn fast_me_subpel_and_pyramid_search_paths() {
