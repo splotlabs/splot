@@ -180,44 +180,31 @@ fn filter_chroma_padded_output<O: ChromaOutputSample, T: ReconSample>(
         let Some(output) = output.get_mut(first * params.output_stride..) else {
             return;
         };
-        let luma: [&[u16]; BAND_WINDOW_ROWS] = core::array::from_fn(|k| {
-            luma_ds
-                .get((first + k) * padded_width..)
-                .and_then(|row| row.get(..padded_width))
-                .unwrap_or_default()
-        });
-        macro_rules! run_chroma {
-            ($cast:expr) => {{
-                let chroma = band_rows(chroma_src, first, padded_width, $cast);
-                filter_chroma_padded_simd(
-                    backend,
-                    output,
-                    &band,
-                    &chroma[..rows],
-                    &luma[..rows],
-                    max_sample,
-                );
-            }};
+        let mut luma = [&[][..]; BAND_WINDOW_ROWS];
+        for (row, data) in luma[..rows]
+            .iter_mut()
+            .zip(luma_ds.chunks_exact(padded_width).skip(first))
+        {
+            *row = data;
         }
-        if T::u16_slice(&[]).is_some() {
-            run_chroma!(T::u16_slice);
-        } else if T::u8_slice(&[]).is_some() {
-            run_chroma!(T::u8_slice);
+        let (source, col) = chroma_src;
+        let source = &source[first..][..rows];
+        let mut trimmed;
+        let chroma = if col == 0 && band.width >= 8 {
+            source
+        } else {
+            trimmed = [&[][..]; BAND_WINDOW_ROWS];
+            for (dst, row) in trimmed[..rows].iter_mut().zip(source) {
+                *dst = &row[col..][..padded_width];
+            }
+            &trimmed[..rows]
+        };
+        if let Some(chroma) = T::rows_u16(chroma) {
+            filter_chroma_padded_simd(backend, output, &band, chroma, &luma[..rows], max_sample);
+        } else if let Some(chroma) = T::rows_u8(chroma) {
+            filter_chroma_padded_simd(backend, output, &band, chroma, &luma[..rows], max_sample);
         }
     }
-}
-
-fn band_rows<'a, T, S>(
-    (rows, col): (&'a [&'a [T]], usize),
-    first: usize,
-    width: usize,
-    cast: impl Fn(&'a [T]) -> Option<&'a [S]>,
-) -> [&'a [S]; BAND_WINDOW_ROWS] {
-    core::array::from_fn(|k| {
-        row_slice(rows, col, first + k, width)
-            .and_then(&cast)
-            .unwrap_or_default()
-    })
 }
 
 /// The § 7.20.3 `get_luma_sample` value at every position of the padded chroma window.
@@ -304,7 +291,7 @@ fn validate_padded_samples<T: ReconSample>(
     max_sample: u16,
 ) -> Result<()> {
     if max_sample < T::MAX_VALUE
-        && width >= 32
+        && width >= 16
         && let Some(words) = T::rows_u16(rows).and_then(|rows| rows.get(..height))
         && let Some(end) = col.checked_add(width)
         && window_fits(backend, words, col, end, max_sample)
@@ -327,6 +314,18 @@ fn validate_padded_samples<T: ReconSample>(
 fn window_fits(backend: SimdBackend, rows: &[&[u16]], col: usize, end: usize, max: u16) -> bool {
     splot_core::with_simd!(backend, simd => {
         use fearless_simd::u16x32;
+        if end - col < 32 {
+            let mut peak = u16x16::splat(simd, 0);
+            for row in rows {
+                let Some(samples) = row.get(col..end) else { return false; };
+                let (Some(first), Some(last)) = (samples.first_chunk(), samples.last_chunk()) else {
+                    return false;
+                };
+                peak = peak.max(u16x16::load_array_ref(simd, first))
+                    .max(u16x16::load_array_ref(simd, last));
+            }
+            return peak.simd_gt(u16x16::splat(simd, max)).to_bitmask() == 0;
+        }
         let mut left = u16x32::splat(simd, 0);
         let mut right = left;
         for row in rows {
@@ -1002,19 +1001,18 @@ fn filter_chroma_lanes8<S: Simd, O: ChromaOutputSample, T: ReconSample + LumaSim
         let (mut chroma_copy, mut luma_copy) = ([[0; lanes8::REACH]; 5], [[0; lanes8::REACH]; 5]);
         for r in 0..params.height {
             let output = &mut output[r * params.output_stride..][..params.width];
+            let chroma_rows = &chroma[r..][..5];
+            let luma_rows = &luma_ds[r..][..5];
             for col in (0..params.width).step_by(8) {
                 let c = col.min(last);
-                let chroma_rows = chroma.get(r..).unwrap_or_default();
-                let chroma =
-                    match T::u16_table(chroma_rows).and_then(|rows| lanes8::window(rows, c)) {
-                        Some(window) => window,
-                        None => lanes8::padded_window(simd, chroma_rows, c, &mut chroma_copy),
-                    };
+                let chroma = match T::u16_table(chroma_rows).and_then(|rows| five_rows(rows, c)) {
+                    Some(window) => window,
+                    None => lanes8::padded_window(simd, chroma_rows, c, &mut chroma_copy),
+                };
                 let luma = if reads_luma {
-                    let rows = luma_ds.get(r..).unwrap_or_default();
-                    match lanes8::window(rows, c) {
+                    match five_rows(luma_rows, c) {
                         Some(window) => window,
-                        None => lanes8::padded_window(simd, rows, c, &mut luma_copy),
+                        None => lanes8::padded_window(simd, luma_rows, c, &mut luma_copy),
                     }
                 } else {
                     chroma
@@ -1130,7 +1128,7 @@ mod lanes8 {
 
     use super::{
         WIENER_NS_CHROMA_COEFF_SLOTS, WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS,
-        WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_UV_PAIRS, WIENER_NS_PREC_BITS, five_rows,
+        WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_UV_PAIRS, WIENER_NS_PREC_BITS,
     };
 
     const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
@@ -1138,11 +1136,6 @@ mod lanes8 {
     const TERMS: usize = WIENER_NS_CHROMA_COEFF_SLOTS + WIENER_NS_CONFIG_UV.len();
 
     pub(super) type Window<'a> = [&'a [u16; REACH]; 2 * R + 1];
-
-    #[inline]
-    pub(super) fn window<'a>(rows: &[&'a [u16]], c: usize) -> Option<Window<'a>> {
-        five_rows(rows, c)
-    }
 
     #[inline(always)]
     pub(super) fn padded_window<'c, S: Simd, T: ReconSample>(
@@ -1163,7 +1156,11 @@ mod lanes8 {
             } else {
                 let mut pad = [T::ZERO_BLOCK[0]; 16];
                 let pixels = source.first_chunk().unwrap_or_else(|| {
-                    pad[..source.len()].copy_from_slice(source); // splot-copy-ok: widen an incomplete window
+                    if let Some(full) = source.first_chunk::<REACH>() {
+                        pad[..REACH].copy_from_slice(full); // splot-copy-ok: widen one filter window
+                    } else {
+                        pad[..source.len()].copy_from_slice(source); // splot-copy-ok: widen an incomplete window
+                    }
                     &pad
                 });
                 row.copy_from_slice(&T::lanes(simd, pixels).as_array()[..REACH]); // splot-copy-ok: retain active samples

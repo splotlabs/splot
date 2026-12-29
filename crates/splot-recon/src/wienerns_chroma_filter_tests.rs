@@ -315,6 +315,7 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 (1, 1),
                 (4, 4),
                 (7, 5),
+                (9, 65),
                 (12, 4),
                 (13, 3),
                 (15, 5),
@@ -329,24 +330,15 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 let (cpw, cph, stride) = (width + 2 * R, height + 2 * R, width + 3);
                 let (lpw, lph) = (cpw << sub_x, cph << sub_y);
                 for kind in 0..4u8 {
-                    let cbuf = pattern_plane::<T>(
-                        cpw,
-                        cph,
-                        depth,
-                        kind,
-                        0x2545_f491_4f6c_dd1c ^ ((cpw as u64) << 12),
-                    );
-                    let lbuf = pattern_plane::<T>(
-                        lpw,
-                        lph,
-                        depth,
-                        kind,
-                        0x2545_f491_4f6c_dd1f ^ ((lpw as u64) << 12),
-                    );
-                    let (crows, lrows): (Vec<_>, Vec<_>) = (
-                        cbuf.chunks_exact(cpw).collect(),
-                        lbuf.chunks_exact(lpw).collect(),
-                    );
+                    let col = usize::from(kind & 1);
+                    let pitch = cpw + usize::from(kind);
+                    let chroma_seed = 0x2545_f491_4f6c_dd1c ^ ((cpw as u64) << 12);
+                    let luma_seed = 0x2545_f491_4f6c_dd1f ^ ((lpw as u64) << 12);
+                    let cbuf = pattern_plane::<T>(pitch, cph, depth, kind, chroma_seed);
+                    let lbuf = pattern_plane::<T>(lpw, lph, depth, kind, luma_seed);
+                    let crows: Vec<_> = cbuf.chunks_exact(pitch).collect();
+                    let lrows: Vec<_> = lbuf.chunks_exact(lpw).collect();
+                    let trimmed: Vec<_> = crows.iter().map(|row| &row[col..][..cpw]).collect();
                     let clip = matches!(width, 12 | 15 | 32 | 59);
                     let window = WienerNsChromaLumaWindow {
                         x: 4,
@@ -377,12 +369,12 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                             };
                             let [mut ref_out, mut got_out] =
                                 core::array::from_fn(|_| vec![T::default(); height * stride]);
-                            reference_chroma(&mut ref_out, &params, &crows, &lrows);
+                            reference_chroma(&mut ref_out, &params, &trimmed, &lrows);
                             wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
                                 backend,
                                 &mut got_out,
                                 &params,
-                                (&crows, 0),
+                                (&crows, col),
                                 &scratch,
                             )
                             .unwrap();
@@ -482,7 +474,7 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
 #[test]
 fn padded_chroma_range_respects_column_and_first_error() {
     let backend = crate::test_backend();
-    for width in [31, 32, 33, 63, 64, 65, 72, 97] {
+    for width in [15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 65, 72, 97] {
         let mut good = [u16::MAX; 104];
         good[3..3 + width].fill(1023);
         let mut bad = good;
