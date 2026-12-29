@@ -67,8 +67,9 @@ pub(super) struct Pass<'a> {
     pub(super) syntax: &'a mut IntraTileSyntax,
     pub(super) frame: (usize, usize),
     motion: Option<&'a MotionSearch>,
-    /// [`IntraTileSyntax::ref_backward_mask`] when the frame codes the average of
-    /// two references, or else 0.
+    /// [`IntraTileSyntax::ref_backward_mask`] when the preset codes compounds, TIP
+    /// and optical flow, or else 0. Without TIP an average costs a second vector,
+    /// and without optical flow large blocks predict worse than the pass expects.
     later: u16,
     pub(super) lambda: Lambda,
     /// The cost of a leaf without a residual, in 1/256 bit.
@@ -115,7 +116,7 @@ impl FirstPass {
     ) -> Costed<FastSplitMask> {
         let mut pass = Pass::new(self, syntax, lambda, (preset, context));
         (pass.motion, pass.mask) = (motion, FastSplitMask::new(left, top));
-        if preset.compound_candidates > 0 {
+        if preset.compound_candidates > 0 && preset.tip > 0 && preset.opfl {
             pass.later = pass.syntax.ref_backward_mask();
         }
         pass.min_side = pass.min_side.max(8);
