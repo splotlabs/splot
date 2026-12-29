@@ -3,99 +3,186 @@
 
 //! BD-rate (`cargo xtask bd-rate`): the regression gate with `--base <rev>`, or one local clip.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::process::{Command, Stdio};
 
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::perf::{self, Accept, Verdict, accepted_pct, verdict};
-use crate::util::{ensure_dir, run_checked, write_bytes, ws_args};
+use crate::util::{collect_files, ensure_dir, read_text, run_checked, write_bytes, ws_args};
 
 const ACCEPT_KEY: &str = "Bd-Rate-Accept";
 const CRF_LIMIT: f64 = 0.3;
 const TARGET_LIMIT: f64 = 1.0;
 const CLIP_LIMIT_FACTOR: f64 = 3.0;
 const RATE_ERROR_LIMIT: f64 = 2.0;
+/// The rise that curves without a BD-rate count as. Only a trailer with this rise accepts it.
+const NO_BD_RATE: f64 = 100.0;
 
-/// Name, source file, and optional resize flags for preparing a matching scoring source.
-type Clip = (&'static str, &'static str, &'static str);
-const SKY: Clip = ("BlueSky", "BlueSky_360p25_v2_qp110_130f.ivf", "");
-const PEOPLE: Clip = ("FourPeople", "FourPeople_480x270_60_qp110_130f.ivf", "");
-const SHORE: Clip = (
-    "Bayshore",
-    "Vertical_Bayshore_270x480_2997_qp110_130f.ivf",
-    "",
+type Points = [u32; 5];
+const CRF: Points = [28, 34, 40, 46, 52];
+const SLOW_CRF: Points = [36, 40, 44, 48, 52];
+const HD_KBPS: Points = [300, 600, 1200, 2400, 4800];
+
+/// Name, uncompressed source file in `tests/conformance/aom-ctc.toml`, CRF values, and target
+/// bitrates that the clip can reach. A clip without a file is made by [`scroll_y4m`].
+type Clip = (&'static str, &'static str, Points, Points);
+/// The cheap points of [`JOHNNY`]. One encode at preset 0 and 2400 kbit/s takes more than
+/// 25 minutes of CPU time.
+const JOHNNY_SLOW: Clip = (JOHNNY.0, JOHNNY.1, SLOW_CRF, [100, 150, 250, 400, 600]);
+const JOHNNY: Clip = (
+    "Johnny-720p",
+    "Johnny_1280x720_60.y4m",
+    CRF,
+    [100, 200, 400, 800, 1600],
+);
+const BURN: Clip = (
+    "ControlledBurn-720p",
+    "ControlledBurn_1280x720p30_420.y4m",
+    CRF,
+    HD_KBPS,
+);
+const WIND: Clip = (
+    "WestWindEasy-720p",
+    "WestWindEasy_1280x720p30_420.y4m",
+    CRF,
+    [1000, 2000, 4000, 8000, 16000],
 );
 const DRIVE: Clip = (
-    "DrivingPOV-10bit",
-    "Netflix_DrivingPOV_720p_60fps_10bit_420_qp160_209f.ivf",
-    "--resize-denominator 16",
+    "DrivingPOV-720p-10bit",
+    "DrivingPOV_1280x720p_5994_10bit_420.y4m",
+    CRF,
+    HD_KBPS,
 );
-const SCREEN: Clip = ("Screen", "SceneComposition_1_screen_qp135_130f.ivf", "");
-const CLIPS: [Clip; 5] = [SKY, PEOPLE, SHORE, DRIVE, SCREEN];
-const SOURCE_FRAMES: usize = 65;
-const SCROLL: Clip = ("Scroll", "scroll.y4m", "");
+const AREA: Clip = (
+    "PedestrianArea-1080p",
+    "PedestrianArea_1920x1080p25.y4m",
+    CRF,
+    HD_KBPS,
+);
+const NEON: Clip = (
+    "Neon1224-4K-10bit",
+    "Neon1224_3840x2160_2997fps.y4m",
+    CRF,
+    [1000, 2000, 4000, 8000, 16000],
+);
+const SCREEN: Clip = ("Screen-1080p", "SceneComposition_1.y4m", CRF, HD_KBPS);
+const SCROLL: Clip = ("Scroll-720p", "", CRF, [750, 1500, 2500, 4000, 6000]);
 const SCROLL_FRAMES: usize = 96;
-const SCROLL_KBPS: [u32; 4] = [48, 96, 192, 384];
+
 type Clips = &'static [(Clip, usize)];
-const P5_P6_CLIPS: Clips = &[(SKY, 17), (PEOPLE, 33), (SHORE, 17)];
-const P6_CBR: Clips = &[(DRIVE, 17), (PEOPLE, 33)];
-const P8_CLIPS: Clips = &[(SKY, 33), (DRIVE, 33)];
-const P10_CRF: Clips = &[(SKY, 65), (PEOPLE, 65), (DRIVE, 65)];
-const P10_VBR: Clips = &[(DRIVE, 33)];
-const P10_SCREEN: Clips = &[(SCROLL, SCROLL_FRAMES)];
-
-const CRF: [u32; 4] = [22, 30, 38, 46];
-const KBPS: [u32; 4] = [250, 500, 1000, 2000];
-
-/// Name, `splot encode` flags before the operating point, operating points, and clips with
-/// their frame counts.
-type Row = (&'static str, &'static str, [u32; 4], Clips);
-const ROWS: [Row; 11] = [
-    ("crf-p5", "--preset 5 --crf", CRF, P5_P6_CLIPS),
-    ("crf-p6", "--preset 6 --crf", CRF, P5_P6_CLIPS),
-    ("cbr-p6", "--preset 6 --rc cbr --bitrate", KBPS, P6_CBR),
-    ("vbr-p8", "--preset 8 --rc vbr --bitrate", KBPS, P8_CLIPS),
-    ("crf-p8", "--preset 8 --crf", CRF, P8_CLIPS),
-    ("screen-p9", "--preset 9 --crf", CRF, &[(SCREEN, 5)]),
-    ("crf-p10", "--preset 10 --crf", CRF, P10_CRF),
-    ("vbr-p10", "--preset 10 --rc vbr --bitrate", KBPS, P10_VBR),
+/// Clips with their frame counts for each preset. The clips have 130 frames, more than the 120 of
+/// a default GOP. Preset 0 is too slow for that: it codes a key frame and 32 frames, the longest
+/// mini-GOP.
+const PRESETS: [Clips; 11] = [
+    &[(JOHNNY_SLOW, 33)],
+    &[(JOHNNY, 130)],
+    &[(JOHNNY, 130)],
+    &[(JOHNNY, 130), (BURN, 130)],
+    &[(JOHNNY, 130), (BURN, 130)],
+    MEDIUM,
+    MEDIUM,
+    MEDIUM,
+    &[(JOHNNY, 130), (BURN, 130), (DRIVE, 130), (AREA, 130)],
+    FAST,
+    FAST,
+];
+const MEDIUM: Clips = &[(JOHNNY, 130), (BURN, 130), (DRIVE, 130)];
+const FAST: Clips = &[
+    (JOHNNY, 130),
+    (BURN, 130),
+    (WIND, 130),
+    (DRIVE, 130),
+    (AREA, 130),
+    (NEON, 130),
+];
+/// Modes that every preset has: name and `splot encode` flags.
+const MODES: [(&str, &str); 3] = [
+    ("crf", "--crf"),
+    ("vbr", "--rc vbr --bitrate"),
+    ("cbr", "--rc cbr --bitrate"),
+];
+/// Rows of one preset: name, `splot encode` flags and clips.
+const EXTRA: [(&str, &str, Clips); 4] = [
     (
         "two-pass-p8",
-        "--two-pass --preset 8 --rc vbr --bitrate",
-        KBPS,
-        P8_CLIPS,
+        "--preset 8 --rc vbr --two-pass --bitrate",
+        PRESETS[8],
     ),
+    ("screen-p9", "--preset 9 --crf", &[(SCREEN, 130)]),
     (
         "screen-vbr-p10",
         "--preset 10 --content screen --rc vbr --bitrate",
-        SCROLL_KBPS,
-        P10_SCREEN,
+        &[(SCROLL, SCROLL_FRAMES)],
     ),
     (
         "screen-two-pass-p10",
-        "--two-pass --preset 10 --content screen --rc vbr --bitrate",
-        SCROLL_KBPS,
-        P10_SCREEN,
+        "--preset 10 --content screen --rc vbr --two-pass --bitrate",
+        &[(SCROLL, SCROLL_FRAMES)],
     ),
 ];
 
+/// Name, `splot encode` flags before the operating point, and clips with their frame counts.
+struct Row {
+    name: String,
+    flags: String,
+    clips: Clips,
+}
+
+impl Row {
+    fn has_target(&self) -> bool {
+        self.flags.ends_with("--bitrate")
+    }
+
+    fn points(&self, clip: &Clip) -> Points {
+        if self.has_target() { clip.3 } else { clip.2 }
+    }
+}
+
+/// Every preset in every mode, then the rows of one preset.
+fn rows() -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (preset, clips) in PRESETS.into_iter().enumerate() {
+        for (mode, flags) in MODES {
+            rows.push(Row {
+                name: format!("{mode}-p{preset}"),
+                flags: format!("--preset {preset} {flags}"),
+                clips,
+            });
+        }
+    }
+    rows.extend(EXTRA.map(|(name, flags, clips)| Row {
+        name: name.to_owned(),
+        flags: flags.to_owned(),
+        clips,
+    }));
+    rows
+}
+
+/// Whether `selector` is the name of the row or the end of it: `p9` selects each row of preset 9.
+fn selects(selector: &str, row: &str) -> bool {
+    row == selector
+        || row
+            .strip_suffix(selector)
+            .is_some_and(|start| start.ends_with('-'))
+}
+
 /// A fixed toolbar above a scrolling grid and changing color tiles.
 fn scroll_y4m() -> Vec<u8> {
-    let mut out = b"YUV4MPEG2 W192 H128 F30:1 Ip A1:1 C420jpeg\n".to_vec();
+    let mut out = b"YUV4MPEG2 W1280 H720 F30:1 Ip A1:1 C420jpeg\n".to_vec();
     for t in 0..SCROLL_FRAMES {
         out.extend_from_slice(b"FRAME\n");
         for (step, color) in [(1, 1), (2, 3), (2, 5)] {
-            for y in (0..128).step_by(step) {
+            for y in (0..720).step_by(step) {
                 let sy = y + t.saturating_sub(16) * 3;
-                for x in (0..192).step_by(step) {
-                    let tile = if y < 16 {
+                for x in (0..1280).step_by(step) {
+                    let tile = if y < 48 {
                         x / 16
-                    } else if x >= 128 {
+                    } else if x >= 960 {
                         (x / 4 * (y / 4 + t / 2)) ^ (t + y / 4)
                     } else if sy % 12 < 8 && x % 6 < 4 {
                         (x / 6) ^ (sy / 12)
@@ -140,9 +227,39 @@ pub(crate) struct BdRateOptions {
     pub(crate) head_bin: Option<PathBuf>,
     #[arg(long, requires = "base")]
     pub(crate) report_only: bool,
-    /// Encodes to run at the same time; all CPUs by default.
+    /// Rows that the gate runs: `crf-p0`, or `p9` for each row of preset 9; all by default.
+    #[arg(long, requires = "base", value_delimiter = ',')]
+    pub(crate) rows: Vec<String>,
+    /// Part of the encodes to run, `2/3` for the second of three. It writes the points and does not judge them.
+    #[arg(long, requires = "base", conflicts_with = "points", value_parser = parse_shard)]
+    pub(crate) shard: Option<Shard>,
+    /// Judge the `points.csv` of each directory in this one, and encode nothing.
     #[arg(long, requires = "base")]
-    pub(crate) jobs: Option<NonZeroUsize>,
+    pub(crate) points: Option<PathBuf>,
+}
+
+/// Part of the encodes, from 1, and the number of parts.
+type Shard = (usize, usize);
+
+fn parse_shard(value: &str) -> Result<Shard> {
+    let shard = value
+        .split_once('/')
+        .and_then(|(part, of)| Some((part.parse().ok()?, of.parse().ok()?)));
+    shard
+        .filter(|(part, of)| (1..=*of).contains(part))
+        .with_context(|| format!("`{value}` is not a part such as 2/3"))
+}
+
+/// Deals the encodes, the dearest first, to the parts. Each round goes back, so that the parts
+/// cost about the same.
+fn deals((part, of): Shard, position: usize) -> bool {
+    let (round, place) = (position / of, position % of);
+    let place = if round % 2 == 0 {
+        place
+    } else {
+        of - 1 - place
+    };
+    place + 1 == part
 }
 
 /// Runs the BD-rate comparison.
@@ -225,149 +342,198 @@ type Point = (f64, Quality);
 /// Base and head points of each clip of one row.
 type Curves = Vec<[Vec<Point>; 2]>;
 
-/// Fails when head has a worse XPSNR BD-rate or target accuracy than `rev`. The head binary
-/// scores the streams of both sides. The encoder is deterministic, so each point runs once
-/// and equal streams give exactly 0. The files have a directory for each process, because
-/// two runs in one checkout must not score the streams of each other.
+/// Fails when head has a worse XPSNR BD-rate or target accuracy than `rev`. With a shard it only
+/// writes its points, and a run with `points` judges the points of all shards.
 fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
-    let head = options.head_bin.clone().map_or_else(
-        || crate::conformance::build_splot_binary(root, &["--release"]),
-        Ok,
-    )?;
-    let names: Vec<String> = ROWS
+    let mut rows = rows();
+    let names: Vec<String> = rows
         .iter()
-        .flat_map(|row| [row.0.to_owned(), error_row(row.0)])
+        .flat_map(|row| [row.name.clone(), error_row(&row.name)])
         .collect();
-    let base_bin = options.base_bin.as_deref();
-    let base = perf::Base::new(root, rev, base_bin, &head, ACCEPT_KEY, &names)?;
-    let jobs = options
-        .jobs
-        .map_or_else(std::thread::available_parallelism, Ok)?;
-    let results = run_directory(&root.join("target/bd-rate"))?;
-    let (points, csv) = with_streams(&results, |work| {
-        let streams = root.join("target/perf-streams");
-        perf::fetch_streams(root, &streams, CLIPS.map(|(_, sample, _)| sample))?;
-        let source = |sample: &str| work.join(sample).with_extension("y4m");
-        parallel(jobs, &CLIPS, |(_, sample, resize)| {
-            let y4m = source(sample);
-            let run = |flags: &str, output: &Path, input: &Path| {
-                let args = ws_args(flags, &[output.as_os_str(), input.as_os_str()]);
-                run_checked(&base.bin, None, &[], args)
-            };
-            let decode = format!("decode --output-format y4m --limit {SOURCE_FRAMES} -o");
-            run(&decode, &y4m, &streams.join(sample))?;
-            if !resize.is_empty() {
-                let resized = y4m.with_extension("ivf");
-                let encode = format!("encode --qp 1 --preset 10 --progress off {resize} -o");
-                run(&encode, &resized, &y4m)?;
-                run(&decode, &y4m, &resized)?;
-            }
-            Ok(())
-        })?;
-
-        write_bytes(&source(SCROLL.1), scroll_y4m())?;
-        let mut encodes = Vec::new();
-        for (row, flags, points, clips) in &ROWS {
-            for &((clip, sample, _), frames) in *clips {
-                for (side, bin) in [("base", &base.bin), ("head", &head)] {
-                    encodes.extend(points.map(|point| {
-                        let output = work.join(format!("{side}-{row}-{clip}-{point}.ivf"));
-                        let flags = format!(
-                            "encode --threads 1 --stats --progress off --limit {frames} {flags} {point} -o"
-                        );
-                        let id = format!("{row},{clip},{side},{point}");
-                        let target = (*points != CRF).then_some(point);
-                        (bin, flags, output, source(sample), frames, id, target)
-                    }));
-                }
+    if !options.rows.is_empty() {
+        for selector in &options.rows {
+            let known = rows.iter().any(|row| selects(selector, &row.name));
+            ensure!(known, "no BD-rate row ends with `{selector}`");
+        }
+        rows.retain(|row| options.rows.iter().any(|s| selects(s, &row.name)));
+    }
+    let (csv, (sha, accepts)) = if let Some(dir) = &options.points {
+        let mut csv = String::new();
+        for file in collect_files(dir, &["csv"])? {
+            for line in read_text(&file)?.lines().skip(1) {
+                csv.push_str(line);
+                csv.push('\n');
             }
         }
-        let measured = parallel(
-            jobs,
-            &encodes,
-            |(bin, flags, output, source, frames, id, target)| {
-                let args = ws_args(flags, &[output.as_os_str(), source.as_os_str()]);
-                let stats = run_checked(bin, None, &[], args)?.stdout;
-                let coded = coded_bits(&String::from_utf8(stats)?)
-                    .with_context(|| format!("--stats of {}", output.display()))?;
-                let fps = y4m_frame_rate(source)?;
-                let bytes = payload(output, fps, *frames, true)?;
-                let kbps = bitrate(bytes, fps, *frames);
-                let (count, quality) = score(&head, source, output)?;
-                ensure!(
-                    count == *frames,
-                    "{} has {count} displayed frames, expected {frames}",
-                    output.display()
-                );
-                let errors = if let Some(target) = target {
-                    let error = error_pct(kbps, *target);
-                    format!("{error},{}", error.abs())
-                } else {
-                    ",".to_owned()
-                };
-                let (num, den) = fps;
-                let [xy, xyuv, y, yuv] = quality;
-                let line = format!(
-                    "{id},{frames},{num},{den},{bytes},{coded},{kbps},{errors},{xy},{xyuv},{y},{yuv}\n"
-                );
-                Ok(((kbps, quality), line))
-            },
+        (csv, perf::accepted_since(root, rev, ACCEPT_KEY, &names)?)
+    } else {
+        let head = options.head_bin.clone().map_or_else(
+            || crate::conformance::build_splot_binary(root, &["--release"]),
+            Ok,
         )?;
-        let (points, data): (Vec<_>, String) = measured.into_iter().unzip();
-        let csv = format!(
-            "row,clip,side,point,frames,fps_num,fps_den,payload_bytes,coded_bits,kbps,error_pct,abs_error_pct,xpsnr_y,xpsnr_611,psnr_y,psnr_611\n{data}"
-        );
-        let path = results.join("points.csv");
-        write_bytes(&path, &csv)?;
-        println!("BD-rate points in {}\n{csv}", path.display());
-        Ok((points, csv))
-    })?;
-    let mut points = points.chunks(CRF.len()).map(<[Point]>::to_vec);
-    let mut next = || points.next().context("an encode is missing");
-    let curves: Vec<Curves> = ROWS
-        .iter()
-        .map(|row| row.3.iter().map(|_| Ok([next()?, next()?])).collect())
-        .collect::<Result<_>>()?;
-
-    let judged = judge(&curves, &base.accepts);
-    let mut summary = match &judged {
-        Ok((lines, detail)) => {
-            let mut summary = format!(
-                "### XPSNR BD-rate: head vs base `{}`\n\n| Row | Clip | Result | Limit | Verdict | PSNR BD-rate, not judged |\n|---|---|---|---:|---|---|\n",
-                &base.sha[..base.sha.len().min(12)]
-            );
-            for (row, clip, result, limit, verdict, psnr) in lines {
-                let _ = writeln!(
-                    summary,
-                    "| {row} | {clip} | {result} | {limit:.2}% | {verdict:?} | {psnr} |"
-                );
-                if *verdict == Verdict::Fail {
-                    println!("::error::bd-rate {row} {clip}: {result}, limit {limit:.2}%");
-                }
-            }
-            for (row, pct, reason) in &base.accepts {
-                let _ = writeln!(summary, "\n{ACCEPT_KEY}: {row} +{pct}% {reason}");
-            }
-            summary.push_str(detail);
-            summary
-        }
-        Err(error) => format!("### Invalid BD-rate comparison\n\n{error:#}\n"),
+        let base_bin = options.base_bin.as_deref();
+        let base = perf::Base::new(root, rev, base_bin, &head, ACCEPT_KEY, &names)?;
+        let csv = measure(root, &rows, &base.bin, &head, options.shard)?;
+        (csv, (base.sha, base.accepts))
     };
+    if options.shard.is_some() {
+        return Ok(());
+    }
+    let curves = curves(&rows, &csv)?;
+
+    let (lines, detail) = judge(&rows, &curves, &accepts)?;
+    let mut summary = format!(
+        "### XPSNR BD-rate: head vs base `{}`\n\n| Row | Clip | Result | Limit | Verdict | PSNR BD-rate, not judged |\n|---|---|---|---:|---|---|\n",
+        &sha[..sha.len().min(12)]
+    );
+    for (row, clip, result, limit, verdict, psnr) in &lines {
+        let _ = writeln!(
+            summary,
+            "| {row} | {clip} | {result} | {limit:.2}% | {verdict:?} | {psnr} |"
+        );
+        if *verdict == Verdict::Fail {
+            println!("::error::bd-rate {row} {clip}: {result}, limit {limit:.2}%");
+        }
+    }
+    for (row, pct, reason) in &accepts {
+        let _ = writeln!(summary, "\n{ACCEPT_KEY}: {row} +{pct}% {reason}");
+    }
+    summary.push_str(&detail);
     println!("{summary}");
     let _ = write!(
         summary,
-        "\n<details><summary>Bitrate and quality of each point</summary>\n\n~~~csv\n{csv}~~~\n\n</details>\n"
+        "\n<details><summary>Bitrate and quality of each point</summary>\n\n~~~csv\n{CSV_HEADER}\n{csv}~~~\n\n</details>\n"
     );
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         write_bytes(Path::new(&path), &summary).context("failed to write GITHUB_STEP_SUMMARY")?;
     }
-    let (lines, _) = judged?;
     if !options.report_only && lines.iter().any(|l| l.4 == Verdict::Fail) {
         bail!(
             "BD-rate or target accuracy is worse than the limit; see the table, or add a `{ACCEPT_KEY}: <row> +X% <reason>` trailer"
         );
     }
     Ok(())
+}
+
+const CSV_HEADER: &str = "row,clip,side,point,frames,fps_num,fps_den,payload_bytes,coded_bits,kbps,error_pct,abs_error_pct,xpsnr_y,xpsnr_611,psnr_y,psnr_611";
+
+/// Encodes each point of `rows`, or those of one shard, with both binaries, and returns a CSV
+/// line for each. The head binary scores the streams of both sides. The encoder is deterministic,
+/// so each point runs once and equal streams give exactly 0. The files have a directory for each
+/// process, because two runs in one checkout must not score the streams of each other.
+fn measure(
+    root: &Path,
+    rows: &[Row],
+    base: &Path,
+    head: &Path,
+    shard: Option<Shard>,
+) -> Result<String> {
+    let threads = std::thread::available_parallelism()?;
+    let results = run_directory(&root.join("target/bd-rate"))?;
+    let csv = with_streams(&results, |work| {
+        let clips = root.join("target/ctc-clips");
+        let used = rows.iter().flat_map(|row| row.clips);
+        let mut files: BTreeSet<_> = used.map(|(clip, _)| clip.1).collect();
+        let scroll = work.join("scroll.y4m");
+        if files.remove(SCROLL.1) {
+            write_bytes(&scroll, scroll_y4m())?;
+        }
+        perf::fetch_streams(root, "aom-ctc", &clips, files)?;
+        let mut encodes = Vec::new();
+        for row in rows {
+            for &(clip, frames) in row.clips {
+                for (i, point) in row.points(&clip).into_iter().enumerate() {
+                    let cheaper = if row.has_target() { CRF.len() - i } else { i };
+                    for (side, bin) in [("base", base), ("head", head)] {
+                        encodes.push((cheaper, row, clip, frames, point, side, bin));
+                    }
+                }
+            }
+        }
+        encodes.sort_by_key(|encode| encode.0);
+        let mut csv = String::new();
+        for (i, (_, row, clip, frames, point, side, bin)) in encodes.into_iter().enumerate() {
+            if !shard.is_none_or(|shard| deals(shard, i)) {
+                continue;
+            }
+            let source = if clip == SCROLL {
+                scroll.clone()
+            } else {
+                clips.join(clip.1)
+            };
+            let (name, flags, clip) = (&row.name, &row.flags, clip.0);
+            let output = work.join(format!("{side}-{name}-{clip}-{point}.ivf"));
+            let flags = format!(
+                "encode --threads {threads} --stats --progress off --limit {frames} {flags} {point} -o"
+            );
+            let args = ws_args(&flags, &[output.as_os_str(), source.as_os_str()]);
+            let stats = run_checked(bin, None, &[], args)?.stdout;
+            let coded = coded_bits(&String::from_utf8(stats)?)
+                .with_context(|| format!("--stats of {}", output.display()))?;
+            let (num, den) = y4m_frame_rate(&source)?;
+            let bytes = payload(&output, (num, den), frames, true)?;
+            let kbps = bitrate(bytes, (num, den), frames);
+            let (count, [xy, xyuv, y, yuv]) = score(head, &source, &output)?;
+            ensure!(
+                count == frames,
+                "{} has {count} displayed frames, expected {frames}",
+                output.display()
+            );
+            let errors = if row.has_target() {
+                let error = error_pct(kbps, point);
+                format!("{error},{}", error.abs())
+            } else {
+                ",".to_owned()
+            };
+            let _ = writeln!(
+                csv,
+                "{name},{clip},{side},{point},{frames},{num},{den},{bytes},{coded},{kbps},{errors},{xy},{xyuv},{y},{yuv}"
+            );
+        }
+        Ok(csv)
+    })?;
+    let path = results.join("points.csv");
+    write_bytes(&path, format!("{CSV_HEADER}\n{csv}"))?;
+    println!("BD-rate points in {}\n{CSV_HEADER}\n{csv}", path.display());
+    Ok(csv)
+}
+
+/// Reads the curves of each row from the lines of [`measure`]. Each point must be there once.
+fn curves(rows: &[Row], csv: &str) -> Result<Vec<Curves>> {
+    let mut points = BTreeMap::new();
+    for line in csv.lines() {
+        let fields: Vec<_> = line.split(',').collect();
+        let [row, clip, side, point, .., kbps, _, _, xy, xyuv, y, yuv] = fields[..] else {
+            bail!("`{line}` is not a BD-rate point");
+        };
+        let values = [kbps, xy, xyuv, y, yuv].map(str::parse::<f64>);
+        let [Ok(kbps), Ok(xy), Ok(xyuv), Ok(y), Ok(yuv)] = values else {
+            bail!("`{line}` has a value that is not a number");
+        };
+        let id = [row, clip, side, point].join(",");
+        let first = points.insert(id, (kbps, [xy, xyuv, y, yuv])).is_none();
+        ensure!(first, "`{line}` repeats a BD-rate point");
+    }
+    let mut curve = |row: &Row, clip: &Clip, side: &str| -> Result<Vec<Point>> {
+        let ids = row
+            .points(clip)
+            .map(|point| format!("{},{},{side},{point}", row.name, clip.0));
+        ids.iter()
+            .map(|id| {
+                points
+                    .remove(id)
+                    .with_context(|| format!("no BD-rate point {id}"))
+            })
+            .collect()
+    };
+    rows.iter()
+        .map(|row| {
+            let clips = row.clips.iter();
+            clips
+                .map(|(clip, _)| Ok([curve(row, clip, "base")?, curve(row, clip, "head")?]))
+                .collect()
+        })
+        .collect()
 }
 
 fn with_streams<T>(results: &Path, run: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
@@ -378,32 +544,6 @@ fn with_streams<T>(results: &Path, run: impl FnOnce(&Path) -> Result<T>) -> Resu
     let points = measured?;
     cleanup?;
     Ok(points)
-}
-
-/// Applies `work` to each job on `workers` threads and returns the results in job order.
-fn parallel<J: Sync, T: Send>(
-    workers: NonZeroUsize,
-    jobs: &[J],
-    work: impl Fn(&J) -> Result<T> + Sync,
-) -> Result<Vec<T>> {
-    let next = AtomicUsize::new(0);
-    let run = || {
-        std::iter::from_fn(|| {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            Some((index, work(jobs.get(index)?)))
-        })
-        .collect::<Vec<_>>()
-    };
-    let mut results = Vec::new();
-    std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..workers.get()).map(|_| scope.spawn(run)).collect();
-        for thread in threads {
-            results.extend(thread.join().map_err(|_| anyhow!("a worker panicked"))?);
-        }
-        anyhow::Ok(())
-    })?;
-    results.sort_by_key(|&(index, _)| index);
-    results.into_iter().map(|(_, result)| result).collect()
 }
 
 fn y4m_frame_rate(path: &Path) -> Result<(u32, u32)> {
@@ -502,14 +642,27 @@ fn coded_bits(csv: &str) -> Result<u64> {
 /// Decodes `stream` and compares it with the Y4M file `source`. Returns the number of
 /// frames and the quality.
 fn score(splot: &Path, source: &Path, stream: &Path) -> Result<(usize, Quality)> {
-    let decoded = stream.with_extension("y4m");
-    let paths = [decoded.as_os_str(), stream.as_os_str()];
-    let decode = ws_args("decode --threads 1 --output-format y4m -o", &paths);
-    run_checked(splot, None, &[], decode)?;
-    let compare = ws_args("xpsnr", &[source.as_os_str(), decoded.as_os_str()]);
-    let csv = run_checked(splot, None, &[], compare)?.stdout;
-    std::fs::remove_file(&decoded)?;
-    parse_score(&String::from_utf8(csv)?)
+    let mut decoder = Command::new(splot)
+        .args(["decode", "--output-format", "y4m", "-o", "-"])
+        .arg(stream)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let pictures = decoder.stdout.take().context("the decoder has no output")?;
+    let compared = Command::new(splot)
+        .arg("xpsnr")
+        .arg(source)
+        .arg("/dev/stdin")
+        .stdin(pictures)
+        .stderr(Stdio::inherit())
+        .output()?;
+    let decoded = decoder.wait()?;
+    ensure!(
+        decoded.success() && compared.status.success(),
+        "scoring {} failed: decode {decoded}, xpsnr {}",
+        stream.display(),
+        compared.status
+    );
+    parse_score(&String::from_utf8(compared.stdout)?)
         .with_context(|| format!("unexpected score of {}", stream.display()))
 }
 
@@ -533,28 +686,25 @@ fn error_row(row: &str) -> String {
     format!("{row}-error")
 }
 
-fn compare(base: &[Point], head: &[Point]) -> Result<(Quality, String)> {
-    let mut rates = [f64::NAN; 4];
+/// BD-rates and common XPSNR ranges. A BD-rate needs strictly monotone finite points and a common
+/// range of at least 50%, or equal points.
+fn compare(base: &[Point], head: &[Point]) -> ([Option<f64>; 4], String) {
     let mut ranges = Vec::new();
-    for (quality, rate) in rates.iter_mut().enumerate() {
+    let rates = [0, 1, 2, 3].map(|quality| {
         let measured = plane_bd_rate(base, head, quality);
-        if quality < 2 {
-            let plane = ["Y", "6:1:1"][quality];
-            let (pct, lo, hi) = measured.with_context(|| {
-                format!("invalid XPSNR {plane} curves, need four strictly monotone finite points and at least 50% common range")
-            })?;
-            *rate = pct;
-            ranges.push(format!("{lo:.3}–{hi:.3}"));
-        } else if let Some((pct, ..)) = measured {
-            *rate = pct;
-        }
-    }
-    Ok((rates, ranges.join(" / ")))
+        ranges.push(match measured {
+            Some((_, lo, hi)) => format!("{lo:.3}–{hi:.3}"),
+            None if base == head => "equal points".to_owned(),
+            None => "none".to_owned(),
+        });
+        measured.map_or((base == head).then_some(0.0), |(pct, ..)| Some(pct))
+    });
+    (rates, ranges[..2].join(" / "))
 }
 
-/// Judges each mode against its base. The difference between modes is diagnostic.
-fn judge(all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>, String)> {
-    ensure!(all.len() == ROWS.len(), "incomplete BD-rate matrix");
+/// Judges each row against its base. The difference between one and two passes is diagnostic.
+fn judge(rows: &[Row], all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>, String)> {
+    ensure!(all.len() == rows.len(), "incomplete BD-rate matrix");
     let mut lines = Vec::new();
     let mut detail = String::from(
         "\n| Row | Clip | Common XPSNR dB, Y / 6:1:1 | Peak absolute target error, base → head |\n|---|---|---|---|\n",
@@ -562,43 +712,37 @@ fn judge(all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>, String)> {
     let mut modes = String::from(
         "\n### Two passes vs one, diagnostic\n\n| Row | Clip | Binary | XPSNR-Y | XPSNR 6:1:1 | Common dB, Y / 6:1:1 |\n|---|---|---|---|---|---|\n",
     );
-    for ((row, flags, points, clips), curves) in ROWS.iter().zip(all) {
+    for (case, curves) in rows.iter().zip(all) {
+        let (row, clips) = (&case.name, case.clips);
         ensure!(curves.len() == clips.len(), "{row} is missing a clip pair");
-        let has_target = *points != CRF;
-        let single = if let Some(one) = flags.strip_prefix("--two-pass ") {
-            let idx = ROWS
-                .iter()
-                .position(|(_, args, rates, cases)| {
-                    *args == one && rates == points && cases == clips
-                })
-                .with_context(|| format!("{row} has no matching one-pass row"))?;
-            Some(&all[idx])
-        } else {
-            None
-        };
+        let has_target = case.has_target();
+        let one_pass = case.flags.replace("--two-pass ", "");
+        let mut others = rows.iter().zip(all);
+        let single =
+            others.find(|(r, _)| one_pass != case.flags && r.flags == one_pass && r.clips == clips);
         let limit = if has_target { TARGET_LIMIT } else { CRF_LIMIT };
         let mut push = |row: String, clip: &'static str, result, delta, limit: f64, psnr| {
             let effective = limit.max(accepted_pct(accepts, &row));
             let verdict = verdict(delta, limit, effective);
             lines.push((row, clip, result, effective, verdict, psnr));
         };
-        let mut push_rates = |clip: &'static str, rates: Quality, limit| {
-            let [y, yuv, psnr_y, psnr_yuv] = rates;
+        let mut push_rates = |clip: &'static str, rates: [Option<f64>; 4], limit| {
+            let [y, yuv, psnr_y, psnr_yuv] = rates.map(|rate| rate.unwrap_or(NO_BD_RATE));
             let [result, psnr] = [(y, yuv), (psnr_y, psnr_yuv)]
                 .map(|(y, yuv)| format!("{y:+.3}% Y, {yuv:+.3}% 6:1:1"));
-            push((*row).to_owned(), clip, result, y.max(yuv), limit, psnr);
+            push(row.clone(), clip, result, y.max(yuv), limit, psnr);
         };
-        let mut mean = [0.0; 4];
+        let mut measured = [const { Vec::new() }; 4];
         let mut errors = [0.0; 2];
-        for (i, (((clip, ..), _), pair)) in clips.iter().zip(curves).enumerate() {
+        for (i, ((clip, _), pair)) in clips.iter().zip(curves).enumerate() {
+            let (points, clip) = (case.points(clip), clip.0);
             ensure!(
                 pair.iter().all(|side| side.len() == points.len()),
                 "{row} {clip} is missing a point"
             );
-            let (rates, ranges) =
-                compare(&pair[0], &pair[1]).with_context(|| format!("{row} {clip}"))?;
-            for (avg, rate) in mean.iter_mut().zip(rates) {
-                *avg += rate / clips.len() as f64;
+            let (rates, ranges) = compare(&pair[0], &pair[1]);
+            for (all, rate) in measured.iter_mut().zip(rates) {
+                all.extend(rate);
             }
             if clips.len() > 1 {
                 push_rates(clip, rates, limit * CLIP_LIMIT_FACTOR);
@@ -606,16 +750,16 @@ fn judge(all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>, String)> {
             let mut peak = [0.0f64; 2];
             for (side, name) in ["base", "head"].into_iter().enumerate() {
                 if has_target {
-                    for (p, &target) in pair[side].iter().zip(points) {
+                    for (p, target) in pair[side].iter().zip(points) {
                         let error = error_pct(p.0, target).abs();
                         peak[side] = peak[side].max(error);
                         errors[side] += error;
                     }
                 }
-                if let Some(single) = single {
+                if let Some((_, single)) = single {
                     let one = single.get(i).context("missing one-pass clip")?;
-                    let ([y, yuv, ..], common) = compare(&one[side], &pair[side])
-                        .with_context(|| format!("{row} {clip} {name} vs one pass"))?;
+                    let (rates, common) = compare(&one[side], &pair[side]);
+                    let [y, yuv, ..] = rates.map(|rate| rate.unwrap_or(f64::NAN));
                     let _ = writeln!(
                         modes,
                         "| {row} | {clip} | {name} | {y:+.3}% | {yuv:+.3}% | {common} |"
@@ -629,9 +773,11 @@ fn judge(all: &[Curves], accepts: &[Accept]) -> Result<(Vec<Line>, String)> {
             };
             let _ = writeln!(detail, "| {row} | {clip} | {ranges} | {worst} |");
         }
+        let mean = measured
+            .map(|all| (!all.is_empty()).then(|| all.iter().sum::<f64>() / all.len() as f64));
         push_rates("mean", mean, limit);
         if has_target {
-            let [base, head] = errors.map(|sum| sum / (curves.len() * points.len()) as f64);
+            let [base, head] = errors.map(|sum| sum / (curves.len() * CRF.len()) as f64);
             let result = format!("{base:.3}% → {head:.3}% from the target");
             push(
                 error_row(row),
@@ -762,8 +908,8 @@ fn cubic_fit(points: &[(f64, f64)], center: f64, scale: f64) -> Option<[f64; 4]>
 #[cfg(test)]
 mod tests {
     use super::{
-        CRF, Curves, Point, ROWS, Verdict, bd_rate, bitrate, coded_bits, ivf_bytes, judge,
-        parse_score, run_directory, with_streams,
+        CRF, Clip, Curves, Point, Points, Verdict, bd_rate, bitrate, coded_bits, curves, deals,
+        ivf_bytes, judge, parse_score, parse_shard, rows, run_directory, selects, with_streams,
     };
 
     #[test]
@@ -864,27 +1010,30 @@ mod tests {
     fn an_xpsnr_loss_fails_in_its_own_row_and_a_trailer_accepts_it() {
         type Head = fn(&str, &str) -> (f64, f64);
         let run = |head: Head, accept: &str| {
-            let curve = |points: &[u32; 4], (rate, chroma): (f64, f64)| -> Vec<Point> {
-                let point = |&p: &u32| {
-                    let kbps = f64::from(if *points == CRF { 2000 / p } else { p });
+            let curve = |points: Points, (rate, chroma): (f64, f64)| -> Vec<Point> {
+                let point = |p: u32| {
+                    let kbps = f64::from(if points == CRF { 2000 / p } else { p });
                     let xpsnr = 10.0 * kbps.log10();
                     let psnr = if rate < 1.0 { xpsnr - 1.0 } else { xpsnr };
                     (kbps * rate, [xpsnr, xpsnr + chroma, psnr, 30.0])
                 };
-                points.iter().map(point).collect()
+                points.map(point).to_vec()
             };
-            let curves: Vec<Curves> = ROWS
+            let rows = rows();
+            let curves: Vec<Curves> = rows
                 .iter()
-                .map(|(row, _, points, clips)| {
-                    let sides =
-                        |clip: &str| [(1.0, 0.0), head(row, clip)].map(|h| curve(points, h));
-                    clips.iter().map(|((clip, ..), _)| sides(clip)).collect()
+                .map(|row| {
+                    let sides = |clip: &Clip| {
+                        [(1.0, 0.0), head(&row.name, clip.0)].map(|h| curve(row.points(clip), h))
+                    };
+                    row.clips.iter().map(|(clip, _)| sides(clip)).collect()
                 })
                 .collect();
-            let (lines, detail) =
-                judge(&curves, &[(accept.to_owned(), 0.6, String::new())]).unwrap();
-            assert!(detail.contains("screen-two-pass-p10 | Scroll | head |"));
-            assert!(detail.contains("two-pass-p8 | BlueSky | head |"));
+            let (accept, pct) = accept.split_once(" +").unwrap_or((accept, "0.6"));
+            let accepts = [(accept.to_owned(), pct.parse().unwrap(), String::new())];
+            let (lines, detail) = judge(&rows, &curves, &accepts).unwrap();
+            assert!(detail.contains("screen-two-pass-p10 | Scroll-720p | head |"));
+            assert!(detail.contains("two-pass-p8 | Johnny-720p | head |"));
             lines
                 .iter()
                 .filter(|l| matches!(l.4, Verdict::Accepted | Verdict::Fail))
@@ -896,7 +1045,12 @@ mod tests {
             "crf-p8" => (1.005, 0.0),
             _ => (0.99, 0.0),
         };
-        let cases: [(Head, &str, &str); 10] = [
+        let no_common_range: Head = |row, clip| match (row, clip) {
+            ("crf-p8", "Johnny-720p") => (1.0, 90.0),
+            ("crf-p8", _) => (1.005, 0.0),
+            _ => (1.0, 0.0),
+        };
+        let cases: [(Head, &str, &str); 12] = [
             (|_, _| (1.0, 0.0), "", ""),
             (|_, _| (0.99, 0.0), "", ""),
             (preset_8_loses, "", "crf-p8 mean Fail"),
@@ -917,12 +1071,12 @@ mod tests {
             (preset_8_loses, "crf-p8", "crf-p8 mean Accepted"),
             (
                 |row, clip| match (row, clip) {
-                    ("crf-p8", "BlueSky") => (1.02, 0.0),
+                    ("crf-p8", "Johnny-720p") => (1.02, 0.0),
                     ("crf-p8", _) => (0.98, 0.0),
                     _ => (1.0, 0.0),
                 },
                 "",
-                "crf-p8 BlueSky Fail",
+                "crf-p8 Johnny-720p Fail",
             ),
             (
                 |row, _| (1.0, if row == "screen-p9" { -0.5 } else { 0.0 }),
@@ -934,6 +1088,16 @@ mod tests {
                 "",
                 "cbr-p6-error mean Fail",
             ),
+            (
+                no_common_range,
+                "crf-p8",
+                "crf-p8 Johnny-720p Fail, crf-p8 mean Accepted",
+            ),
+            (
+                no_common_range,
+                "crf-p8 +100",
+                "crf-p8 Johnny-720p Accepted, crf-p8 mean Accepted",
+            ),
         ];
         for (head, accept, expected) in cases {
             assert_eq!(run(head, accept), expected);
@@ -941,13 +1105,62 @@ mod tests {
     }
 
     #[test]
+    fn ci_runs_each_part_of_each_row_once() {
+        let ci = include_str!("../../.github/workflows/ci.yml");
+        let (_, jobs) = ci.split_once("        part: [").unwrap();
+        let (jobs, _) = jobs.split_once(']').unwrap();
+        let jobs: Vec<_> = jobs
+            .split(',')
+            .filter_map(|job| job.trim().split_once(' '))
+            .map(|(row, shard)| (row, parse_shard(shard).unwrap()))
+            .collect();
+        for row in rows() {
+            let parts = jobs.iter().filter(|(name, _)| selects(name, &row.name));
+            let parts: Vec<_> = parts.map(|&(_, shard)| shard).collect();
+            let of = parts.first().unwrap_or_else(|| panic!("{}", row.name)).1;
+            let all: Vec<_> = (1..=of).map(|part| (part, of)).collect();
+            assert_eq!(parts, all, "{}", row.name);
+        }
+    }
+
+    #[test]
+    fn shards_cover_each_encode_once_and_share_the_dear_ones() {
+        let part = |shard| -> Vec<_> { (0..10).filter(|&i| deals(shard, i)).collect() };
+        assert_eq!(part((1, 1)), Vec::from_iter(0..10));
+        assert_eq!(part((1, 3)), [0, 5, 6]);
+        assert_eq!(part((2, 3)), [1, 4, 7]);
+        assert_eq!(part((3, 3)), [2, 3, 8, 9]);
+        for bad in ["", "1", "0/3", "4/3", "1/0", "a/3"] {
+            assert!(parse_shard(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn curves_need_each_point_of_the_shards_once() {
+        let rows = &rows()[3..4];
+        let (clip, _) = rows[0].clips[0];
+        let line = |side: &str, point: u32| {
+            let id = format!("{},{},{side},{point}", rows[0].name, clip.0);
+            format!("{id},33,60,1,9,72,{point}.5,,,30,31,32,inf\n")
+        };
+        let base: String = CRF.map(|point| line("base", point)).concat();
+        let head: String = CRF.map(|point| line("head", point)).concat();
+        let all = curves(rows, &format!("{head}{base}")).unwrap();
+        assert_eq!(all[0][0][0], all[0][0][1]);
+        assert_eq!(all[0][0][0][1], (34.5, [30.0, 31.0, 32.0, f64::INFINITY]));
+        for bad in [
+            base.clone(),
+            format!("{base}{head}{}", line("head", CRF[0])),
+            format!("{base}{head}x\n"),
+            format!("{base}{}", head.replace(",30,", ",x,")),
+        ] {
+            assert!(curves(rows, &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn incomplete_pairs_and_invalid_curves_fail() {
         let anchor = [(1.0, 30.0), (2.0, 33.0), (3.0, 36.0), (4.0, 39.0)];
-        let pts: Vec<_> = anchor.map(|(r, q)| (r, [q; 4])).into();
-        let mut curves: Vec<_> = ROWS
-            .iter()
-            .map(|r| vec![[pts.clone(), pts.clone()]; r.3.len()])
-            .collect();
         assert_eq!(bd_rate(&anchor, &anchor), Some((0.0, 30.0, 39.0)));
         for point in [
             (0.0, 33.0),
@@ -963,18 +1176,23 @@ mod tests {
         for shift in [4.0, 10.0] {
             assert!(bd_rate(&anchor, &anchor.map(|(r, q)| (r, q + shift))).is_none());
         }
-        assert!(judge(&curves, &[]).is_ok());
-        let mut shifted = curves.clone();
-        let other = anchor.map(|(r, q)| (r, [q + 4.0; 4])).to_vec();
-        shifted.last_mut().unwrap()[0] = [other.clone(), other];
-        let error = judge(&shifted, &[]).unwrap_err();
-        assert!(error.to_string().contains("vs one pass"), "{error}");
-        curves.last_mut().unwrap()[0][1].pop();
-        assert!(judge(&curves, &[]).is_err());
-        curves.last_mut().unwrap().pop();
-        assert!(judge(&curves, &[]).is_err());
+        let rows = &rows()[..2];
+        let points = vec![(1.0, [30.0; 4]); CRF.len()];
+        let mut curves: Vec<_> = rows
+            .iter()
+            .map(|row| vec![[points.clone(), points.clone()]; row.clips.len()])
+            .collect();
+        let (lines, _) = judge(rows, &curves, &[]).unwrap();
+        assert!(
+            lines.iter().all(|line| line.4 == Verdict::Ok),
+            "equal points"
+        );
+        curves[1][0][1].pop();
+        assert!(judge(rows, &curves, &[]).is_err());
+        curves[1].pop();
+        assert!(judge(rows, &curves, &[]).is_err());
         curves.pop();
-        assert!(judge(&curves, &[]).is_err());
+        assert!(judge(rows, &curves, &[]).is_err());
     }
 
     #[test]
