@@ -296,6 +296,27 @@ fn cdef_indices_weigh_error_against_the_adapting_rate() {
     );
 }
 
+/// A leaf larger than 64x64 codes one `cdef_idx` for all units it covers
+/// (§ 5.20.10.1). The search gives those one index, so the tile writer codes the
+/// searched index of every unit, also with CDEF on skipped blocks.
+#[test]
+fn cdef_codes_the_searched_index_of_large_leaves() {
+    let yuv420 = splot_recon::PixelFormat::Yuv420;
+    let case = (328, 264, BitDepth::Eight, yuv420, 6, 120);
+    for on_skip in ["0", "1"] {
+        let overrides = [
+            ("mini_gop_size", "4"),
+            ("max_block_log2", "7"),
+            ("cdef_pairs", "16"),
+            ("fast_filter_search", "0"),
+            ("cdef_on_skip_mode", on_skip),
+        ];
+        let (_, counts) = encode_stream_with_counts(case, 5, 1, &overrides);
+        assert_eq!(counts.cdef_changed, 0, "mode {on_skip}: {counts:?}");
+        assert!(counts.cdef_shared > 0, "mode {on_skip}: {counts:?}");
+    }
+}
+
 /// AVM decodes every filtered frame to the splot output.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
@@ -596,6 +617,8 @@ fn parallel_cdef_and_deblocking_match_across_thread_counts() {
 struct FilterCounts {
     deblock: usize,
     cdef: usize,
+    cdef_shared: usize,
+    cdef_changed: usize,
     ccso_variants: usize,
     wiener_fits: usize,
     gdf_candidates: usize,
@@ -609,6 +632,8 @@ impl FilterCounts {
         Self {
             deblock: get(&counts.deblock_total),
             cdef: get(&counts.cdef_total),
+            cdef_shared: get(&counts.cdef_shared),
+            cdef_changed: get(&counts.cdef_changed),
             ccso_variants: get(&counts.ccso_variants),
             wiener_fits: get(&counts.wiener_fits),
             gdf_candidates: get(&counts.gdf_candidates),

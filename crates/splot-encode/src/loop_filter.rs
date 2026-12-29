@@ -20,9 +20,9 @@
 use std::collections::BTreeMap;
 
 use crate::encoder_syntax::{
-    EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, Palette,
-    ReconFrame, Samples, TileEnd, TileRecon, TransformBlock, cdef_unit_grid, recycle, tile_count,
-    tile_ranges,
+    CdefLayout, EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax,
+    LeafBlock, Palette, ReconFrame, Samples, TileEnd, TileRecon, TransformBlock, cdef_unit_grid,
+    recycle, tile_count, tile_ranges,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -81,6 +81,8 @@ pub(super) struct TrialCounts {
     pub(super) cdef: core::sync::atomic::AtomicUsize,
     pub(super) deblock_total: core::sync::atomic::AtomicUsize,
     pub(super) cdef_total: core::sync::atomic::AtomicUsize,
+    pub(super) cdef_shared: core::sync::atomic::AtomicUsize,
+    pub(super) cdef_changed: core::sync::atomic::AtomicUsize,
     pub(super) ccso_variants: core::sync::atomic::AtomicUsize,
     pub(super) wiener_fits: core::sync::atomic::AtomicUsize,
     pub(super) gdf_candidates: core::sync::atomic::AtomicUsize,
@@ -808,6 +810,18 @@ pub(crate) fn finish_frame(
     let mut units = coded.cdef_indices.iter().zip(&syntax.cdef_indices);
     let searched = units.all(|(coded, unit)| coded == unit);
     #[cfg(test)]
+    {
+        let sets = core.cdef_params.and_then(|cdef| cdef.cdef_strengths);
+        let units = &search.recorder.cdef_layout(params.cdef_on_skip).units;
+        let mut units = units.iter().enumerate();
+        if sets > Some(1) && units.any(|(at, first)| first.is_some_and(|first| first != at)) {
+            record_trial(search.trial_counts.as_ref(), |c| &c.cdef_shared);
+        }
+        if !searched {
+            record_trial(search.trial_counts.as_ref(), |c| &c.cdef_changed);
+        }
+    }
+    #[cfg(test)]
     let chain = search.whole_chain(&core, &coded)?;
     let recon = if searched {
         search.frames.into_frame(Stage::Restored)
@@ -890,12 +904,7 @@ impl Search<'_> {
             params.cdef_damping = cdef_damping(self.qindex, self.info.bit_depth());
             params.cdef_strengths = cdef_sets(&[set])?;
             params.cdef_on_skip = matches!(filter.cdef_on_skip_txfm, CdefOnSkipTxfm::AlwaysOn);
-            syntax.cdef_indices = if params.cdef_on_skip {
-                let (rows, cols) = self.cdef_grid();
-                vec![Some(0); rows * cols]
-            } else {
-                self.recorder.single_set_cdef_indices(false)
-            };
+            syntax.cdef_indices = self.recorder.single_set_cdef_indices(params.cdef_on_skip);
             self.filter(&params, &syntax)?;
             return Ok((params, syntax));
         }
@@ -1208,9 +1217,10 @@ impl Search<'_> {
     /// odd so that it does not follow a column.
     fn cdef_regions(&self, every_unit: bool) -> (Vec<Region>, usize) {
         let (rows, cols) = self.cdef_grid();
-        let units = self.recorder.single_set_cdef_indices(every_unit);
+        let units = self.recorder.single_set_cdef_indices(false);
+        let measured = |at: usize| every_unit || units[at].is_some();
         if self.fast_md > 0 && self.fast_level >= 3 {
-            let coded: Vec<usize> = (0..rows * cols).filter(|&at| units[at].is_some()).collect();
+            let coded: Vec<usize> = (0..rows * cols).filter(|&at| measured(at)).collect();
             let region = |&at: &usize| (0, (at % cols * 64, at / cols * 64, 64, 64));
             let step = ((coded.len() / 8).clamp(1, 9) - 1) | 1;
             return (coded.iter().step_by(step).map(region).collect(), 1);
@@ -1218,7 +1228,7 @@ impl Search<'_> {
         let format = self.info.pixel_format();
         let chroma = (64 >> format.subsampling_x(), 64 >> format.subsampling_y());
         let regions = (0..rows * cols)
-            .map(|unit| (unit / cols, unit % cols, units[unit].is_some()))
+            .map(|unit| (unit / cols, unit % cols, measured(unit)))
             .flat_map(|(row, col, measured)| {
                 (0..3).map(move |plane| {
                     let (w, h) = if plane == 0 { (64, 64) } else { chroma };
@@ -1400,12 +1410,13 @@ impl Search<'_> {
         if !on_skip && !self.recorder.has_blocks(false) {
             candidates.truncate(1);
         }
+        let layout = self.recorder.cdef_layout(on_skip);
         let coded = self.recorder.single_set_cdef_indices(on_skip);
         let (regions, planes) = self.cdef_regions(on_skip || preset.cdef_on_skip);
         if regions.is_empty() {
             return Ok((0, FrameFilterParams::default(), Vec::new(), None));
         }
-        let (sse, kept_frame) = self.cdef_candidate_sse(
+        let (mut sse, kept_frame) = self.cdef_candidate_sse(
             &candidates,
             &coded,
             (&regions, planes),
@@ -1426,17 +1437,28 @@ impl Search<'_> {
             };
             vec![(0..measured).map(sample).collect()]
         } else {
-            self.cdef_coding_order(&coded)?
+            for (unit, &first) in layout.units.iter().enumerate() {
+                if let Some(first) = first.filter(|&first| first != unit) {
+                    for sse in &mut sse {
+                        let (luma, chroma) = core::mem::take(&mut sse[unit]);
+                        sse[first].0 += luma;
+                        sse[first].1 += chroma;
+                    }
+                }
+            }
+            self.cdef_coding_order(layout)?
         };
         let units: Vec<usize> = order.iter().flatten().map(|unit| unit.unit).collect();
         let unit_sse = |unit: usize, (y, uv): (usize, usize)| sse[y][unit].0 + sse[uv][unit].1;
         let rd = |distortion, rate| RdCost { distortion, rate }.cost(self.lambda);
         let cdfs = self.start.cdef_index_cdfs();
         let cdfs = cdfs.map_err(coding("cdef_idx CDF"))?;
-        let share = (
-            units.len() as u64,
-            coded.iter().flatten().count().max(1) as u64,
-        );
+        let share = if sampled {
+            let coded = coded.iter().flatten().count();
+            (measured as u64, coded.max(1) as u64)
+        } else {
+            (1, 1)
+        };
         let adaptive = self.seq.filter.cdef_on_skip_txfm == CdefOnSkipTxfm::Adaptive;
         let (enable, damping_code, set_count, on_skip_flag) = (1, 2, 3, u32::from(adaptive));
         let fixed = Bits::whole(enable + damping_code + set_count + on_skip_flag);
@@ -1539,12 +1561,19 @@ impl Search<'_> {
         };
         let matching_kept = kept_frame
             .and_then(|(applied, frame)| (strengths.as_slice() == [applied]).then_some(frame));
-        let indices = if sampled { coded } else { indices };
+        let indices = if sampled {
+            coded
+        } else {
+            let units = layout.units.iter();
+            units
+                .map(|first| first.and_then(|at| indices[at]))
+                .collect()
+        };
         Ok((cost, choice, indices, matching_kept))
     }
 
-    /// The units of `coded` that code `cdef_idx`, tile by tile in coding order.
-    fn cdef_coding_order(&self, coded: &[Option<usize>]) -> Result<Vec<Vec<CdefUnit>>> {
+    /// The units of `layout` that code `cdef_idx`, tile by tile.
+    fn cdef_coding_order(&self, layout: &CdefLayout) -> Result<Vec<Vec<CdefUnit>>> {
         let cols = self.cdef_grid().1;
         let intra = self.first_pass.frame_is_intra == Some(true);
         let side = match self.seq.partition.frame_sb_size(intra) {
@@ -1552,30 +1581,28 @@ impl Search<'_> {
             SuperblockSize::Block128x128 => 2,
             SuperblockSize::Block256x256 => 4,
         };
+        let first = |unit: usize| layout.units[unit].unwrap_or(unit);
         let mut tiles = Vec::new();
         for tile in 0..tile_count(self.first_pass) {
-            let (rows, columns) =
-                tile_ranges(self.first_pass, tile).map_err(coding("cdef tile"))?;
-            let (left, right) = (columns.start / 16, columns.end.div_ceil(16));
-            let (top, bottom) = (rows.start / 16, rows.end.div_ceil(16));
-            let mut units = Vec::new();
-            for sb_row in (top..bottom).step_by(side) {
-                for sb_col in (left..right).step_by(side) {
-                    for z in 0..side * side {
-                        let row = sb_row + (((z >> 1) & 1) | ((z >> 2) & 2));
-                        let col = sb_col + ((z & 1) | ((z >> 1) & 2));
-                        let unit = row * cols + col;
-                        if row < bottom && col < right && coded[unit].is_some() {
-                            let neighbors = [
-                                (col > left).then(|| unit - 1),
-                                (row > sb_row).then(|| unit - cols),
-                            ];
-                            units.push(CdefUnit { unit, neighbors });
-                        }
-                    }
-                }
-            }
-            tiles.push(units);
+            let tile = tile_ranges(self.first_pass, tile).map_err(coding("cdef tile"))?;
+            let (rows, columns) = (tile.0.start / 16, tile.1.start / 16);
+            let (rows, columns) = (
+                rows..tile.0.end.div_ceil(16),
+                columns..tile.1.end.div_ceil(16),
+            );
+            let units = layout
+                .order
+                .iter()
+                .map(|&unit| (unit, unit / cols, unit % cols));
+            let units = units.filter(|(_, row, col)| rows.contains(row) && columns.contains(col));
+            let units = units.map(|(unit, row, col)| CdefUnit {
+                unit,
+                neighbors: [
+                    (col > columns.start).then(|| first(unit - 1)),
+                    (row % side != 0).then(|| first(unit - cols)),
+                ],
+            });
+            tiles.push(units.collect());
         }
         Ok(tiles)
     }
@@ -1838,8 +1865,8 @@ fn cdef_set_header_bits(
     Bits::whole(y_bits + uv_bits)
 }
 
-/// A 64x64 unit that codes `cdef_idx`, and the units left of and above it
-/// that its `cdef_index0` context reads (§ 5.20.10.1).
+/// A 64x64 unit at which a leaf codes `cdef_idx`, and the units whose indices
+/// its left and above neighbors take, for the `cdef_index0` context (§ 5.20.10.1).
 #[derive(Clone)]
 struct CdefUnit {
     unit: usize,
