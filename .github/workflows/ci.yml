@@ -15,8 +15,7 @@ env:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Runs on main finish, so main saves the caches that pull requests restore.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -745,8 +744,9 @@ jobs:
     needs: [release-cli, release-cli-base]
     if: >-
       github.event_name == 'push'
-      || needs.release-cli.outputs.sha256 != needs.release-cli-base.outputs.sha256
-      || needs.release-cli-base.outputs.perf-spec-changed == 'true'
+      || (!startsWith(github.head_ref, 'release-plz-')
+          && (needs.release-cli.outputs.sha256 != needs.release-cli-base.outputs.sha256
+              || needs.release-cli-base.outputs.perf-spec-changed == 'true'))
     runs-on: ubuntu-latest
     env:
       DYNAMORIO_TAG: release_11.3.0-1
@@ -833,13 +833,18 @@ jobs:
 
   # Encodes and scores the points of the BD-rate gate at every preset in CRF, VBR and
   # CBR across balanced HD and 4K pools. Skipped when the release binary and BD-rate
-  # inputs are byte-identical to base.
+  # inputs are byte-identical to base, or on release-plz version-bump PRs.
   bd-rate:
     needs: [release-cli, release-cli-base, bd-rate-clips]
     if: >-
-      needs.release-cli.outputs.sha256 != needs.release-cli-base.outputs.sha256
-      || needs.release-cli-base.outputs.bd-rate-spec-changed == 'true'
-      || (github.event_name == 'push' && needs.release-cli-base.outputs.bd-rate-base-cached != 'true')
+      (github.event_name == 'push'
+       && (needs.release-cli.outputs.sha256 != needs.release-cli-base.outputs.sha256
+           || needs.release-cli-base.outputs.bd-rate-spec-changed == 'true'
+           || needs.release-cli-base.outputs.bd-rate-base-cached != 'true'))
+      || (github.event_name != 'push'
+          && !startsWith(github.head_ref, 'release-plz-')
+          && (needs.release-cli.outputs.sha256 != needs.release-cli-base.outputs.sha256
+              || needs.release-cli-base.outputs.bd-rate-spec-changed == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
