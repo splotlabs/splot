@@ -1,0 +1,11 @@
+arm,id,frames,probe_key,key,order_diff,group_diff,role_diff,ref_diff,anchor_diff,layer_diff,tlayer_diff,refresh_diff,row_diff,probe_screen,screen,probe_bits,probe_display,committed_bits,display_bits,retries,max_retries,first_q,last_q,p95_dq,predicted_bits,median_abs_residual,archived_order,archived_q,archived_bits,archived_l1,fresh_order,fresh_q,fresh_bits,fresh_l1
+best,hold-auto-p8-r96-2p-k120-t1,96,0,0,34,32,53,95,70,46,0,13,96,0,96,78528,1880,912752,1880,0,0,1,1,0,0,13184.0,,,,,,,,
+best,moving-auto-p8-r96-2p-k120-t1,96,0,0,34,32,53,95,70,46,0,13,96,0,96,126320,1880,1631072,1880,0,0,1,1,0,0,15448.0,,,,,,,,
+best,still-scroll-10b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,34,32,53,95,67,46,0,13,96,0,96,422000,1880,86496,1880,0,0,1,1,0,0,456.0,,,,,,,,
+best,still-scroll-8b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,34,32,53,95,67,46,0,13,96,0,96,163720,1880,69248,1880,0,0,1,1,0,0,456.0,,,,,,,,
+best,zoom10-auto-p8-r96-2p-k120-t1,96,0,0,0,0,13,88,51,0,0,13,0,0,0,535576,1880,16200040,1880,0,0,1,1,0,0,166464.0,,,,,,,,
+worst,hold-auto-p8-r96-2p-k120-t1,96,0,0,34,32,53,95,70,46,0,13,96,0,96,78528,1880,12048,1880,0,0,255,255,0,0,128.0,,,,,,,,
+worst,moving-auto-p8-r96-2p-k120-t1,96,0,0,34,32,53,95,70,46,0,13,96,0,96,126320,1880,13336,1880,0,0,255,255,0,0,136.0,,,,,,,,
+worst,still-scroll-10b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,34,32,53,95,67,46,0,13,96,0,96,422000,1880,11176,1880,0,0,303,303,0,0,136.0,,,,,,,,
+worst,still-scroll-8b-30-1-96f-auto-p8-r96-2p-k120-t1,96,0,0,34,32,53,95,67,46,0,13,96,0,96,163720,1880,11120,1880,0,0,255,255,0,0,136.0,,,,,,,,
+worst,zoom10-auto-p8-r96-2p-k120-t1,96,0,0,0,0,13,88,51,0,0,13,0,0,0,535576,1880,10928,1880,0,0,303,303,0,0,112.0,,,,,,,,
