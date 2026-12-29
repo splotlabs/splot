@@ -31,8 +31,8 @@ use crate::lookahead::Lookahead;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
 use crate::rate_control::{
-    ClockReconciliation, Crf, DecoderBuffer, FramePlanInfo, FrameType, Ledger, RateController,
-    RateGoal, RateRequest, StreamExtent, max_qindex, recode_qindex,
+    ClockReconciliation, Crf, FramePlanInfo, FrameType, Ledger, RateController, RateGoal,
+    RateRequest, Reservoir, StreamExtent, max_qindex, recode_qindex,
 };
 use crate::stats::FrameStats;
 use crate::tpl;
@@ -249,8 +249,8 @@ pub struct Encoder {
     steady_frames: Vec<u64>,
     /// The last frame qindex, which estimates the next ones.
     last_qindex: Option<u16>,
-    /// The decoder buffer of [`RateControlMode::CappedCrf`] and [`RateControlMode::Cbr`].
-    buffer: Option<DecoderBuffer>,
+    /// The temporal-unit reservoir of [`RateControlMode::CappedCrf`] and [`RateControlMode::Cbr`].
+    pub(crate) reservoir: Option<Reservoir>,
     pub(crate) ledger: Ledger,
     pub(crate) clock: ClockReconciliation,
     #[cfg(test)]
@@ -362,7 +362,7 @@ impl Encoder {
         (rate_control, rc_request): (Box<dyn RateController + Send>, RateRequest),
         (cancel, progress): (CancelToken, Progress),
     ) -> Self {
-        let buffer = DecoderBuffer::from_constraint(rc_request.buffer, rc_request.frame_rate);
+        let reservoir = Reservoir::from_constraint(rc_request.buffer, rc_request.frame_rate);
         Self {
             rate_control,
             rc_request,
@@ -384,7 +384,7 @@ impl Encoder {
             global_pairs: BTreeMap::new(),
             steady_frames: Vec::new(),
             last_qindex: None,
-            buffer,
+            reservoir,
             ledger: Ledger::new(0),
             clock: ClockReconciliation::default(),
             #[cfg(test)]
@@ -675,7 +675,6 @@ impl Encoder {
         };
         let mut seq_header_id = self.next_seq_header_id();
         let mut rows = setups(seq_header_id)?;
-        let buffer = DecoderBuffer::from_constraint(rc_request.buffer, rc_request.frame_rate);
 
         let mut flushed = Vec::new();
         self.state = State::Flushed;
@@ -685,12 +684,20 @@ impl Encoder {
         if self.ledger.reserved_count() != 0
             || !self.clock.is_balanced()
             || !self.clock.matches_ledger(&self.ledger)
+            || self.reservoir.as_ref().is_some_and(|r| r.pending() != 0)
         {
             return Err(Error::Unsupported {
                 what: "unresolved rate-control accounting across sequence change",
             });
         }
         self.ledger.reset_budget(self.ledger.budget());
+        let reservoir = match (self.reservoir.take(), rc_request.buffer) {
+            (Some(mut prev), Some(constraint)) => {
+                prev.reconfigure(constraint, rc_request.frame_rate);
+                Some(prev)
+            }
+            (_, constraint) => Reservoir::from_constraint(constraint, rc_request.frame_rate),
+        };
         self.state = State::Accepting;
         if self.next_seq_header_id() != seq_header_id {
             seq_header_id = self.next_seq_header_id();
@@ -704,7 +711,7 @@ impl Encoder {
             self.rate_control = rate_control;
         }
         self.last_qindex = None;
-        self.buffer = buffer;
+        self.reservoir = reservoir;
         self.start_sequence(seq_header_id, rows);
         Ok(flushed)
     }
@@ -904,7 +911,8 @@ impl Encoder {
                         && self.ready.is_empty()
                         && (self.ledger.reserved_count() != 0
                             || !self.clock.is_balanced()
-                            || !self.clock.matches_ledger(&self.ledger))
+                            || !self.clock.matches_ledger(&self.ledger)
+                            || self.reservoir.as_ref().is_some_and(|r| r.pending() != 0))
                     {
                         return Err(Error::Unsupported {
                             what: "unresolved rate-control accounting at stream drain",
@@ -1242,8 +1250,10 @@ impl Encoder {
             .coder
             .show_existing_frame(slot, order_hint, flags, display_index)?;
         let bits = unit.len() as u64 * 8;
-        if let Some(buffer) = &mut self.buffer {
-            buffer.add(bits);
+        if let Some(reservoir) = &mut self.reservoir {
+            reservoir.add(bits, false).map_err(|_| Error::Unsupported {
+                what: "reservoir rejected show-existing frame",
+            })?;
         }
         match order_hint {
             Some(_) => self.rate_control.update_repeat(bits, display_index),
@@ -1254,12 +1264,12 @@ impl Encoder {
         self.finish_temporal_unit(display_index)
     }
 
-    /// Drains the decoder buffer, pads under CBR if needed, and pushes the
+    /// Drains the reservoir, pads under CBR if needed, and pushes the
     /// finished temporal unit for `display_index` into [`Self::ready`].
     fn finish_temporal_unit(&mut self, display_index: u64) -> Result<()> {
-        if let Some(buffer) = &mut self.buffer {
-            let overflow = buffer.overflow();
-            if self.rc_request.buffer.is_some_and(|b| b.padding) && overflow > 0 {
+        if let Some(reservoir) = &mut self.reservoir {
+            let overflow = reservoir.overflow_on_next_tick();
+            let pad_bits = if self.rc_request.buffer.is_some_and(|b| b.padding) && overflow > 0 {
                 let padding = encode_padding_obu_in_xlayer(
                     overflow.div_ceil(8) as usize,
                     ExtendedLayerId::from_bits(self.config.extended_layer),
@@ -1269,12 +1279,18 @@ impl Encoder {
                     source: Box::new(source),
                 })?;
                 let bits = padding.len() as u64 * 8;
-                buffer.add(bits);
                 self.rate_control.update_padding(bits);
                 self.clock.record_padding(bits);
                 self.tu_data.extend(padding);
-            }
-            buffer.drain();
+                bits
+            } else {
+                0
+            };
+            reservoir
+                .finish_next(pad_bits, false)
+                .map_err(|_| Error::Unsupported {
+                    what: "reservoir failed to close temporal unit",
+                })?;
         }
         let packet_bits = self.tu_data.len() as u64 * 8;
         if !self.clock.close_temporal_unit(packet_bits) {
@@ -1313,10 +1329,10 @@ impl Encoder {
     }
 
     /// The most bits that the frame `plan` may take when `later` hidden and
-    /// shown frames follow in its unit: what fits the [`DecoderBuffer`] and the
+    /// shown frames follow in its unit: what fits the [`Reservoir`] and the
     /// limit of the rate controller. `None` without either.
     fn frame_room(&self, plan: &GopFrame, later: (u64, u64)) -> Option<u64> {
-        let buffer = self.buffer.as_ref().map(|buffer| buffer.room(later));
+        let buffer = self.reservoir.as_ref().map(|r| r.room(later));
         let info = plan_info(&self.window, plan);
         let limit = info.and_then(|info| self.rate_control.frame_limit(&info));
         buffer.into_iter().chain(limit).min()
