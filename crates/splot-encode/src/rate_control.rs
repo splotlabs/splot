@@ -393,8 +393,6 @@ struct OpenPlan {
     budget: u64,
     /// Whether no later frame can repay what these frames overspend.
     is_last: bool,
-    /// Whether `budget` came from conserved finite-extent accounting.
-    conserved: bool,
     base: u16,
 }
 
@@ -1091,7 +1089,6 @@ impl RateController for Vbr {
             frames: window.to_vec(),
             budget: budget as u64,
             is_last: ending,
-            conserved: conserved.is_some(),
             base: self.base,
         };
     }
@@ -1106,11 +1103,7 @@ impl RateController for Vbr {
             let least = least_budget(target, self.open.is_last);
             let budget = self.open.budget.max(least);
             let desired = self.fit_window(window, budget, highest_base(window, info.bit_depth));
-            self.base = if self.open.conserved && self.open.is_last {
-                desired
-            } else {
-                desired.max(self.open.base)
-            };
+            self.base = desired.max(self.open.base);
         }
         self.planned_qp(info)
     }

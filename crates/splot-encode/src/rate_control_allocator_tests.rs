@@ -225,6 +225,68 @@ fn partial_final_gops_and_tail_debt_stay_bounded_and_conserved() {
     }];
     vbr.plan_window(&drained);
     assert_eq!(vbr.frame_qp(&drained[0]), max_qindex(BitDepth::Eight));
+
+    let mut surplus_vbr = Vbr::new(400, (60, 1)).unwrap();
+    let warm = [
+        FramePlanInfo {
+            window_extent: StreamExtent::Verified(10),
+            conserved_budget: Some(1_000_000),
+            ..plan(0, FrameType::Inter, 0)
+        },
+        FramePlanInfo {
+            window_extent: StreamExtent::Verified(10),
+            conserved_budget: Some(1_000_000),
+            ..plan(1, FrameType::Inter, 0)
+        },
+    ];
+    surplus_vbr.plan_window(&warm);
+    let tail = [
+        FramePlanInfo {
+            layer: 0,
+            complexity: 500_000,
+            window_extent: StreamExtent::Drained(10),
+            conserved_budget: Some(2_000_000),
+            ..plan(8, FrameType::Inter, 0)
+        },
+        FramePlanInfo {
+            layer: 1,
+            complexity: 500_000,
+            window_extent: StreamExtent::Drained(10),
+            conserved_budget: Some(2_000_000),
+            ..plan(9, FrameType::Inter, 0)
+        },
+    ];
+    surplus_vbr.planned_end = 10;
+    surplus_vbr.base = 130;
+    surplus_vbr.plan_window(&tail);
+    assert!(surplus_vbr.open.is_last);
+    let open_base = surplus_vbr.open.base;
+    let q0 = surplus_vbr.frame_qp(&tail[0]);
+    surplus_vbr.update(&crate::FrameStats {
+        frame_index: 8,
+        display_index: 8,
+        pts: 8,
+        qp: q0,
+        bits: 500,
+        xpsnr_y: 0.0,
+        xpsnr_u: 0.0,
+        xpsnr_v: 0.0,
+        psnr_y: 0.0,
+        psnr_u: 0.0,
+        psnr_v: 0.0,
+    });
+    assert_eq!(surplus_vbr.next_layer(&tail[1]), Some(1));
+    let desired = surplus_vbr.fit_window(
+        &tail[1..],
+        surplus_vbr.open.budget,
+        highest_base(&tail[1..], BitDepth::Eight),
+    );
+    assert!(
+        desired < open_base,
+        "desired={desired} open_base={open_base}"
+    );
+    let q1 = surplus_vbr.frame_qp(&tail[1]);
+    assert!(surplus_vbr.open.base == open_base && q1 >= open_base && q0 >= open_base);
 }
 
 #[test]
