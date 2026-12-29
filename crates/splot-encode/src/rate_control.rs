@@ -17,6 +17,7 @@ mod blend;
 mod ledger;
 mod opening;
 pub(crate) mod probe;
+mod tail;
 use opening::{Opening, Page};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -1726,6 +1727,7 @@ pub struct FirstPass {
     pub(crate) encoder: crate::Encoder,
     bits: Vec<u64>,
     costs: Option<probe::ReusedCosts>,
+    tail: Option<tail::Tail>,
 }
 
 impl FirstPass {
@@ -1734,10 +1736,12 @@ impl FirstPass {
     /// # Errors
     /// Returns a configuration or encoder setup error.
     pub fn new(config: &crate::Config) -> Result<Self> {
+        let costs = probe::ReusedCosts::new(config)?;
         Ok(Self {
             encoder: crate::Encoder::analysis(config)?,
             bits: Vec::new(),
-            costs: probe::ReusedCosts::new(config)?,
+            tail: tail::Tail::trial(costs.is_some())?,
+            costs,
         })
     }
 
@@ -1781,6 +1785,16 @@ impl FirstPass {
         if let Some(rows) = &rows {
             rows.check_bits(&self.bits)?;
         }
+        if let Some(tail) = self.tail {
+            let change = tail.apply(&mut self.bits);
+            if rows.is_some() {
+                if let Some((at, weight)) = change {
+                    eprintln!("terminal-key at={at} weight={weight}");
+                } else {
+                    eprintln!("terminal-key unchanged");
+                }
+            }
+        }
         Ok((self.bits, rows))
     }
 
@@ -1792,6 +1806,11 @@ impl FirstPass {
                 .map_err(|error| self.encoder.fail(error));
         }
         while let Some(packet) = self.encoder.receive_packet()? {
+            if let Some(tail) = &mut self.tail
+                && packet.frame_type == FrameType::Key
+            {
+                tail.key(packet.display_index, packet.random_access);
+            }
             for stats in packet.stats {
                 let Some(bits) = usize::try_from(stats.display_index)
                     .ok()

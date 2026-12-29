@@ -29,6 +29,7 @@ const REFRESH: u16 = 32;
 const INTRA: u16 = 64;
 const SCENE: u16 = 128;
 const TIP: u16 = 256;
+const CLOSED: u16 = 512;
 const ROLE: u16 = HIDDEN | REFRESH | INTRA;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -275,8 +276,17 @@ impl Observations {
         Ok(())
     }
 
-    pub(crate) fn packet(&mut self, bytes: usize) {
+    pub(crate) fn packet(&mut self, bytes: usize, display: u64, closed: bool) -> Result<()> {
+        let row = self
+            .rows
+            .get_mut(usize::try_from(display).map_err(|_| BAD)?)
+            .ok_or(BAD)?;
+        if closed && row.kind != Kind::Key {
+            return Err(BAD);
+        }
+        row.flags |= flag(closed, CLOSED);
         self.payload += bytes as u128 * 8;
+        Ok(())
     }
 
     pub(crate) fn complete(&mut self, trace: DecisionTrace) -> Result<()> {

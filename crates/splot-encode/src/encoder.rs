@@ -1471,7 +1471,7 @@ impl Encoder {
         self.rate_control.bill_packet(self.tu_data.len());
         self.packets += 1;
         if let Some(rows) = &mut self.observations {
-            rows.packet(self.tu_data.len());
+            rows.packet(self.tu_data.len(), display_index, random_access)?;
         }
         self.ready.push_back(Packet {
             data: core::mem::take(&mut self.tu_data),
