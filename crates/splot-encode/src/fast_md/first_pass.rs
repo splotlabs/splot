@@ -16,9 +16,11 @@ use splot_recon::{InverseTransform1dType, InverseTransform2dDim};
 use super::partition::FastSplitMask;
 use super::*;
 use crate::encoder_syntax::LumaRect;
-use crate::kernels::{ForwardTransform2d, Quantizer, limited_energy, residual_energy};
+use crate::kernels::{
+    ForwardTransform2d, Quantizer, average_residual, limited_energy, residual_energy,
+};
 use crate::mode_decision::md_cache::screen_tools_enabled;
-use crate::motion_search::WholeVector;
+use crate::motion_search::OpenLoopVectors;
 use crate::palette::PaletteSearch;
 
 /// The price of a coded coefficient in 1/256 bit: 1200 of rate and 185 of
@@ -41,6 +43,10 @@ const SPLIT_FLOOR: u64 = 16;
 /// 0.1% more bits for 1% more work.
 const HALVES_COST: u64 = 4 << 8;
 
+/// The rate of a second vector in 1/256 bit: about two bits, because it often
+/// follows its neighbours.
+const SECOND_VECTOR_COST: f32 = 512.0;
+
 pub(super) const MAX_SIDE: usize = 64;
 
 pub(super) type Costed<T> = core::result::Result<T, TileWriterError>;
@@ -51,6 +57,7 @@ pub(crate) struct FirstPass {
     /// The DCTs by log2 height and log2 width, from 4 to 64 samples.
     transforms: [[Option<ForwardTransform2d>; 5]; 5],
     pub(super) residual: Vec<i32>,
+    other: Vec<i32>,
     coeffs: Vec<i32>,
     pub(super) palette: PaletteSearch,
 }
@@ -60,6 +67,9 @@ pub(super) struct Pass<'a> {
     pub(super) syntax: &'a mut IntraTileSyntax,
     pub(super) frame: (usize, usize),
     motion: Option<&'a MotionSearch>,
+    /// [`IntraTileSyntax::ref_backward_mask`] when the frame codes the average of
+    /// two references, or else 0.
+    later: u16,
     pub(super) lambda: Lambda,
     /// The cost of a leaf without a residual, in 1/256 bit.
     leaf_cost: u64,
@@ -86,6 +96,7 @@ impl FirstPass {
         Self {
             transforms: from_fn(|log2_h| from_fn(|log2_w| transform(log2_h, log2_w))),
             residual: vec![0; area],
+            other: vec![0; area],
             coeffs: vec![0; area / 4],
             palette: PaletteSearch::default(),
         }
@@ -104,6 +115,9 @@ impl FirstPass {
     ) -> Costed<FastSplitMask> {
         let mut pass = Pass::new(self, syntax, lambda, (preset, context));
         (pass.motion, pass.mask) = (motion, FastSplitMask::new(left, top));
+        if preset.compound_candidates > 0 {
+            pass.later = pass.syntax.ref_backward_mask();
+        }
         pass.min_side = pass.min_side.max(8);
         pass.square((left, top, side))?;
         Ok(pass.mask)
@@ -122,6 +136,7 @@ impl<'a> Pass<'a> {
             syntax,
             frame: (cols4 * 4, rows4 * 4),
             motion: None,
+            later: 0,
             lambda,
             leaf_cost: u64::from(preset.pd0_leaf_bits) << 8,
             min_side: 1 << preset.min_block_log2.at(context),
@@ -133,7 +148,10 @@ impl<'a> Pass<'a> {
 
     /// The cost of the best tree of `(x, y, s)` in 1/256 bit, and the lookahead
     /// vector of the square; marks the squares that split.
-    fn square(&mut self, (x, y, s): (usize, usize, usize)) -> Costed<(u64, Option<WholeVector>)> {
+    fn square(
+        &mut self,
+        (x, y, s): (usize, usize, usize),
+    ) -> Costed<(u64, Option<OpenLoopVectors>)> {
         if x >= self.frame.0 || y >= self.frame.1 {
             return Ok((0, None));
         }
@@ -177,10 +195,10 @@ impl<'a> Pass<'a> {
 
     /// The lookahead vector of the square `rect`: above [`MAX_SIDE`], the one of
     /// its quadrants with the lowest SAD.
-    fn vector(&self, rect: LumaRect) -> Option<WholeVector> {
+    fn vector(&self, rect: LumaRect) -> Option<OpenLoopVectors> {
         let (motion, (x, y, s, _)) = (self.motion?, rect);
         if s <= MAX_SIDE {
-            return motion.open_loop_vector(rect);
+            return motion.open_loop_vectors(rect, self.later);
         }
         let half = s / 2;
         let vectors = [(x, y), (x + half, y), (x, y + half), (x + half, y + half)]
@@ -212,7 +230,7 @@ impl<'a> Pass<'a> {
         square: (usize, usize, usize),
         best: u64,
         costs: &[u64; 4],
-        vectors: &[Option<WholeVector>; 5],
+        vectors: &[Option<OpenLoopVectors>; 5],
     ) -> Costed<u64> {
         let candidates = [
             (Partition::Horz, [[0, 1], [2, 3]]),
@@ -251,10 +269,10 @@ impl<'a> Pass<'a> {
     fn least_sad<const N: usize>(
         &self,
         rect: LumaRect,
-        vectors: [Option<WholeVector>; N],
-    ) -> Option<(u64, Option<WholeVector>)> {
+        vectors: [Option<OpenLoopVectors>; N],
+    ) -> Option<(u64, Option<OpenLoopVectors>)> {
         let motion = self.motion?;
-        let sad = |vector| {
+        let sad = |(vector, _): OpenLoopVectors| {
             if rect.2.max(rect.3) <= MAX_SIDE {
                 return motion.whole_sad(vector, rect);
             }
@@ -267,9 +285,9 @@ impl<'a> Pass<'a> {
             .min_by_key(|&(sad, _)| sad)
     }
 
-    /// The cost of `rect` as one leaf that `vector` predicts, or its neighbours
-    /// without one, in 1/256 bit.
-    fn leaf(&mut self, rect: LumaRect, vector: Option<WholeVector>) -> Costed<u64> {
+    /// The cost of `rect` as one leaf that `vector` predicts, alone or with its
+    /// second reference, or its neighbours without one, in 1/256 bit.
+    fn leaf(&mut self, rect: LumaRect, vector: Option<OpenLoopVectors>) -> Costed<u64> {
         if rect.2.max(rect.3) > MAX_SIDE {
             let mut cost = self.leaf_cost;
             for part in self.parts(rect) {
@@ -293,13 +311,14 @@ impl<'a> Pass<'a> {
     pub(super) fn residual_cost(
         &mut self,
         rect: LumaRect,
-        vector: Option<(&MotionSearch, WholeVector)>,
+        vector: Option<(&MotionSearch, OpenLoopVectors)>,
         price: impl Fn(&[i32], (u32, u32)) -> [f32; 2],
     ) -> Costed<f32> {
         let (_, _, w, h) = rect;
         let FirstPass {
             transforms,
             residual,
+            other,
             coeffs,
             ..
         } = &mut *self.buffers;
@@ -309,8 +328,20 @@ impl<'a> Pass<'a> {
             .ok_or(TileWriterError::Shape("first pass block"))?;
         let residual = &mut residual[..w * h];
         let samples = &mut self.syntax.samples;
-        if !samples.open_loop_residual(rect, vector, residual)? {
+        let single = vector.map(|(motion, (vector, _))| (motion, vector));
+        if !samples.open_loop_residual(rect, single, residual)? {
             return Ok(0.0);
+        }
+        let (mut residual, mut second_vector) = (&*residual, 0.0);
+        if let Some((motion, (_, Some(second)))) = vector
+            && motion.readable(second, rect).is_some()
+        {
+            let other = &mut other[..w * h];
+            samples.open_loop_residual(rect, Some((motion, second)), other)?;
+            let [one, both] = average_residual(samples.backend(), residual, other);
+            if one.saturating_sub(both) as f32 * sample_unit(self.lambda) > SECOND_VECTOR_COST {
+                (residual, second_vector) = (other, SECOND_VECTOR_COST);
+            }
         }
         let coeffs = &mut coeffs[..transform.coeff_width() * transform.coeff_height()];
         kernels()
@@ -322,7 +353,7 @@ impl<'a> Pass<'a> {
             let sse = residual_energy(samples.backend(), residual);
             cost += (sse as f32 * sample_unit(self.lambda) - coded).max(0.0);
         }
-        Ok(cost)
+        Ok(cost + second_vector)
     }
 }
 
@@ -546,6 +577,41 @@ mod tests {
         let corner = moved((SIDE, SIDE), &|x, y| [3, 9 - x as i16 / 32 * 14][y / 32]);
         assert_eq!(splits(SIDE, &corner), [(root, Partition::Horz)]);
         assert!(corner.keeps_half((0, 0), (6, 5)) && !corner.keeps_half((0, 32), (6, 5)));
+    }
+
+    #[test]
+    fn a_leaf_takes_a_second_vector_only_where_the_average_is_better() {
+        let both = |x: usize, y: usize| (texture(x + 3, y) + texture(x + 9, y)).div_ceil(2);
+        let one = |x: usize, y: usize| texture(x + 3, y);
+        let still: &dyn Fn(usize, usize) -> i16 = &|_, _| 3;
+        for (luma, averages) in [(both as fn(usize, usize) -> u16, true), (one, false)] {
+            at_superblock(
+                (SIDE, SIDE),
+                texture,
+                luma,
+                Some(still),
+                |syntax, lambda, motion| {
+                    let mut buffers = FirstPass::new(BitDepth::Eight);
+                    let presets = (&PRESETS[10], PresetContext::default());
+                    let mut pass = Pass::new(&mut buffers, syntax, lambda, presets);
+                    pass.motion = motion;
+                    let mut cost = |second| {
+                        let vectors = Some(((0, (3, 0)), second));
+                        pass.leaf((0, 0, 32, 32), vectors).unwrap() - pass.leaf_cost
+                    };
+                    let (alone, pair) = (cost(None), cost(Some((0, (9, 0)))));
+                    if averages {
+                        let second_vector = SECOND_VECTOR_COST as u64;
+                        assert!(
+                            (second_vector..alone / 2).contains(&pair),
+                            "{pair} of {alone}"
+                        );
+                    } else {
+                        assert_eq!(pair, alone);
+                    }
+                },
+            );
+        }
     }
 
     #[test]
