@@ -54,7 +54,10 @@ fn a_key_ahead_shares_its_cost_with_its_group() {
         vbr.base
     };
     assert!(base(128, &[]) < base(16, &[]));
-    assert_eq!(base(128, &[1; 16]), base(16, &[1; 16]));
+    assert_eq!(base(128, &[1; 16]), base(128, &[]));
+    let mut key_weighted = [1u64; 16];
+    key_weighted[8] = 20;
+    assert_eq!(base(128, &key_weighted), base(16, &key_weighted));
 }
 
 #[test]
@@ -1645,9 +1648,15 @@ fn low_delay_bitrate_modes_plan_whole_cycles() {
         initial_ms: 250,
     };
     let source = |config: &Config, index| frame(config, index, 2 * index as usize, 0);
-    for (mode, first_pass) in [(vbr, vec![]), (cbr, vec![]), (vbr, vec![2000; 30])] {
+    let mut diff_fp = vec![2000; 30];
+    diff_fp[0] = 4000;
+    for (mode, first_pass, has_cycles) in [
+        (vbr, vec![], true),
+        (cbr, vec![], true),
+        (vbr, vec![2000; 30], true),
+        (vbr, diff_fp, false),
+    ] {
         config.rate_control = mode;
-        let has_cycles = first_pass.is_empty();
         config.first_pass = first_pass;
         let stream = encode_config(&config, source);
         let qps: Vec<u16> = stream.stats.iter().map(|stats| stats.qp).collect();
@@ -2067,7 +2076,7 @@ fn rate_request_maps_all_modes_and_constraints() {
     assert_eq!(req.goal, RateGoal::Average { bitrate_kbps: 412 });
     assert_eq!(req.buffer, None);
     assert_eq!(req.extent, StreamExtent::Hint(130));
-    assert!(!req.evidence.has_first_pass_energy);
+    assert!(!req.evidence.has_differential_first_pass);
     assert!(req.has_target_bitrate());
     assert!(!req.is_unconstrained_quality());
     assert_eq!(req.max_bitrate_kbps(), Some(412));
@@ -2075,12 +2084,17 @@ fn rate_request_maps_all_modes_and_constraints() {
     let mut vbr_2p = vbr_1p.clone();
     vbr_2p.first_pass = vec![0, 1_200, 800];
     let req = RateRequest::from_config(&vbr_2p);
-    assert!(req.evidence.has_first_pass_energy);
+    assert!(req.evidence.has_differential_first_pass);
+
+    let mut vbr_uniform = vbr_1p.clone();
+    vbr_uniform.first_pass = vec![5_000, 5_000];
+    let req = RateRequest::from_config(&vbr_uniform);
+    assert!(!req.evidence.has_differential_first_pass);
 
     let mut vbr_zero = vbr_1p;
     vbr_zero.first_pass = vec![0, 0];
     let req = RateRequest::from_config(&vbr_zero);
-    assert!(!req.evidence.has_first_pass_energy);
+    assert!(!req.evidence.has_differential_first_pass);
 
     for (padding, low_delay, expected_delay) in [(false, false, 57), (true, true, 0)] {
         let mut cbr = base.clone();
@@ -2457,6 +2471,8 @@ fn coding_and_output_clocks_reconcile_to_ivf_payload() {
 
 #[path = "rate_control_allocator_tests.rs"]
 mod allocator_tests;
+#[path = "rate_control_firstpass_tests.rs"]
+mod firstpass_tests;
 #[path = "rate_control_lookahead_tests.rs"]
 mod lookahead_tests;
 #[path = "rate_control_opening_tests.rs"]

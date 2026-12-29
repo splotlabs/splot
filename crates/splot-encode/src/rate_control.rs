@@ -508,10 +508,12 @@ impl Vbr {
     /// the end use the mean budget. All frames use it if the sum is zero.
     #[must_use]
     pub fn with_first_pass(mut self, first_pass: &[u64]) -> Self {
-        let total: u128 = first_pass.iter().map(|&bits| u128::from(bits)).sum();
         self.budgets.clear();
         self.prefix_budgets.clear();
-        if total > 0 {
+        let differential = first_pass
+            .split_first()
+            .is_some_and(|(&first, rest)| rest.iter().any(|&bits| bits != first));
+        if differential {
             let target = clock_total_u128(first_pass.len() as u64, self.bps, self.frame_rate);
             let weights: Vec<u128> = first_pass.iter().map(|&bits| u128::from(bits)).collect();
             let durations = vec![1u128; first_pass.len()];
@@ -631,10 +633,6 @@ impl Vbr {
         }
     }
 
-    fn single_pass_vbr(&self) -> bool {
-        self.horizon != 1 && self.budgets.is_empty()
-    }
-
     fn screen_model(&self, info: &FramePlanInfo) -> bool {
         info.is_screen && (!self.screen_motion || info.frame_type == FrameType::Key)
     }
@@ -650,7 +648,7 @@ impl Vbr {
         let [detail, flat] = self.model_q8[usize::from(screen)][class];
         let depth = info.bit_depth.bits() - 8;
         let initial = if screen {
-            let shift = if self.single_pass_vbr() { depth / 2 } else { 0 };
+            let shift = if self.horizon != 1 { depth / 2 } else { 0 };
             INITIAL_SCREEN_MODEL_Q8[class] << shift
         } else {
             self.initial_model(class, is_flat(info), depth)
@@ -782,12 +780,37 @@ impl Vbr {
         drift - debt + debt * 2 / (2 + extra)
     }
 
+    fn probe_funded_key(&self, info: &FramePlanInfo, budgeted: u64) -> bool {
+        let Some(start) = usize::try_from(info.display_index).ok() else {
+            return false;
+        };
+        if start >= self.budgets.len() {
+            return false;
+        }
+        let end = usize::try_from(info.group_end.min(self.budgets.len() as u64))
+            .unwrap_or(self.budgets.len());
+        let rest = self.budgets.get(start + 1..end).unwrap_or(&[]);
+        if rest.is_empty() {
+            return budgeted >= self.frame_bits;
+        }
+        let rest_sum: u128 = rest.iter().map(|&b| u128::from(b)).sum();
+        u128::from(budgeted) * (rest.len() as u128) > rest_sum.saturating_add(rest_sum / 2)
+    }
+
     /// The bits that the budget of `window` pays for `info`. The frames up to the
     /// next key share the cost of a key ahead, as far as the drift can carry it, so
     /// those before the key do not pay it all.
     fn charge(&self, window: &[FramePlanInfo], info: &FramePlanInfo, bits: u64) -> u64 {
         let is_first = window.first().map(|f| f.frame_index) == Some(info.frame_index);
-        if info.frame_type != FrameType::Key || is_first || !self.budgets.is_empty() {
+        if info.frame_type != FrameType::Key || is_first {
+            return bits;
+        }
+        let budgeted = usize::try_from(info.display_index)
+            .ok()
+            .and_then(|i| self.budgets.get(i))
+            .copied()
+            .unwrap_or(0);
+        if self.probe_funded_key(info, budgeted) {
             return bits;
         }
         let group = info.display_index..info.group_end;
@@ -796,7 +819,9 @@ impl Vbr {
         let carried = self.drift_limits.1 as u64 / self.frame_bits.max(1);
         let frames = info.group_end.saturating_sub(info.display_index);
         let frames = frames.min(carried).max(seen);
-        (u128::from(bits) * u128::from(seen) / u128::from(frames)) as u64
+        let funded = budgeted.min(bits);
+        let extra = bits.saturating_sub(funded);
+        funded.saturating_add((u128::from(extra) * u128::from(seen) / u128::from(frames)) as u64)
     }
 
     /// The lowest base at which the budget pays every [`Self::charge`].
@@ -867,7 +892,6 @@ impl Vbr {
         let is_cbr = self.horizon == 1;
         let frame_bits = self.frame_bits.max(1) as i64;
         let buf_frames = (self.drift_limits.1.saturating_mul(2) / frame_bits).max(frames);
-        let single_pass = self.single_pass_vbr();
         let key_h = SCREEN_KEY_HORIZON_FRAMES;
         let short_h = (OPENING_FRAMES.max(frames) as u64).min(key_h);
         let non_flat_inters = window
@@ -927,7 +951,7 @@ impl Vbr {
                             frames as u64,
                             group_len.clamp((frames as u64).min(key_h), key_h),
                         )
-                    } else if single_pass {
+                    } else if !is_cbr {
                         (frames as u64, group_len.clamp(short_h, key_h))
                     } else {
                         (frames as u64, key_h)
@@ -1023,7 +1047,7 @@ impl Vbr {
         } else if self.base < 64 {
             rise = 64;
         }
-        if single_pass && eff_excess > 0 {
+        if !is_cbr && eff_excess > 0 {
             fall = 0;
         }
         let lowest = self.base.saturating_sub(fall);

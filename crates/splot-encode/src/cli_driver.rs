@@ -16,7 +16,7 @@ use crate::{
     BitDepth, ChromaSamplePosition, Config, ContentClass, ContentLightLevel, CroppingWindow,
     Encoder, FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION,
     MasteringDisplay, Packet, Preset, PresetParams, ProfileIdc, Progress, RateControlMode,
-    ThreadCount, Tier, TileLayout, Tune,
+    SourceFrame, SourcePlanes, ThreadCount, Tier, TileLayout, Tune,
 };
 
 /// The preset overrides of `--low-delay`.
@@ -692,11 +692,14 @@ pub fn run(
     config.frame_count_hint = extent.verified_total();
     let mut setup = config.clone();
     let mut verified_extent = extent;
+    let mut pass_hashes = Vec::new();
     if let Some(mut input) = analysis_input {
         ctx(config.validate(), || {
             "failed to create the encoder".to_owned()
         })?;
-        setup.first_pass = first_pass(&mut reader, &config, limit, on_event)?;
+        let (weights, hashes) = first_pass(&mut reader, &config, limit, on_event)?;
+        setup.first_pass = weights;
+        pass_hashes = hashes;
         let accepted = setup.first_pass.len() as u64;
         setup.frame_count_hint = Some(accepted);
         verified_extent = StreamExtent::Verified(accepted);
@@ -799,6 +802,11 @@ pub fn run(
             next_change += 1;
         }
         let frame = frame.map_err(|e| e.to_string())?;
+        if req.two_pass && pass_hashes.get(pts as usize) != Some(&frame_fingerprint(&frame)) {
+            return Err(format!(
+                "the Y4M input changed between passes at index {pts}"
+            ));
+        }
         let active = encoder.config();
         let frame = if active.width == header.width && active.height == header.height {
             frame
@@ -843,15 +851,57 @@ pub(crate) const fn input_stream_extent(file_frames: Option<u64>, limit: u64) ->
     }
 }
 
+pub(crate) fn frame_fingerprint(frame: &SourceFrame) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut step = |word: u64| hash = (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    match frame.planes() {
+        SourcePlanes::Eight(planes) => {
+            for (samples, stride) in planes {
+                step(stride as u64);
+                step(samples.len() as u64);
+                let mut chunks = samples.chunks_exact(8);
+                for chunk in &mut chunks {
+                    let mut word = [0u8; 8];
+                    word.copy_from_slice(chunk);
+                    step(u64::from_le_bytes(word));
+                }
+                let mut tail = [0u8; 8];
+                tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+                step(u64::from_le_bytes(tail));
+            }
+        }
+        SourcePlanes::Ten(planes) => {
+            for (samples, stride) in planes {
+                step(stride as u64);
+                step(samples.len() as u64);
+                let mut chunks = samples.chunks_exact(4);
+                for chunk in &mut chunks {
+                    step(
+                        u64::from(chunk[0])
+                            | (u64::from(chunk[1]) << 16)
+                            | (u64::from(chunk[2]) << 32)
+                            | (u64::from(chunk[3]) << 48),
+                    );
+                }
+                for &sample in chunks.remainder() {
+                    step(u64::from(sample));
+                }
+            }
+        }
+    }
+    hash
+}
+
 fn first_pass(
     reader: &mut Y4mReader<BufReader<Box<dyn Read + '_>>>,
     config: &Config,
     limit: u64,
     on_event: &mut dyn FnMut(EncodeEvent<'_>),
-) -> Result<Vec<u64>, String> {
+) -> Result<(Vec<u64>, Vec<u64>), String> {
     let mut first = ctx(FirstPass::new(config), || {
         "failed to create the first pass".to_owned()
     })?;
+    let mut hashes = Vec::new();
     on_event(EncodeEvent::Pass {
         analysis: true,
         config,
@@ -865,11 +915,11 @@ fn first_pass(
         else {
             break;
         };
-        first
-            .send_frame(frame.map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+        let frame = frame.map_err(|e| e.to_string())?;
+        hashes.push(frame_fingerprint(&frame));
+        first.send_frame(frame).map_err(|e| e.to_string())?;
     }
-    first.finish().map_err(|e| e.to_string())
+    Ok((first.finish().map_err(|e| e.to_string())?, hashes))
 }
 
 /// Opens a Y4M file with the reader type of [`run`], so that the binary has the
