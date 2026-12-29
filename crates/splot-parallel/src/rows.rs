@@ -163,7 +163,7 @@ impl<W: FrameWork + Clone> Core<W> {
             handoff: Line(Mutex::new(VecDeque::with_capacity(workers.max(4)))),
             handoff_len: Line(AtomicUsize::new(0)),
             parked_lists: (0..workers).map(|_| Line(Mutex::new((0, None)))).collect(),
-            idle: IdleWake::new(workers, Duration::ZERO),
+            idle: IdleWake::new(workers, Duration::ZERO, Duration::MAX),
             driver: WaitSignal::default(),
             #[cfg(test)]
             transit_hold: Mutex::new(()),
@@ -561,7 +561,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
             return;
         }
         self.core.sweep_stale_parked();
-        self.core.driver.wait_while(|| !ready());
+        self.core.driver.wait_while(Duration::MAX, || !ready());
     }
 
     /// The number of worker threads.

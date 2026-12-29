@@ -1076,6 +1076,7 @@ impl Encoder {
                     layer: frame.layer,
                     complexity,
                     min_complexity,
+                    intra_complexity: model.intra_complexity,
                     qindex_offset: offset - boost,
                     bit_depth: self.config.bit_depth,
                     is_screen,
@@ -1525,11 +1526,25 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
     gop_planner_with_pyramid(config, params, false, params.tpl_pyramid)
 }
 
+/// The most frames of a mini-GOP that CBR can plan: the largest power of two whose
+/// frames the decoder buffer holds. In a longer one the buffer runs full before the
+/// next base frame, and the bits that arrive after that are lost.
+fn buffer_mini_gop_size(config: &Config) -> u8 {
+    let RateControlMode::Cbr { buffer_ms, .. } = config.rate_control else {
+        return u8::MAX;
+    };
+    let (numerator, denominator) = config.frame_rate;
+    let frames = u64::from(buffer_ms) * u64::from(numerator) / (1000 * u64::from(denominator));
+    1 << frames.clamp(1, 128).ilog2()
+}
+
 pub(crate) fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
     if config.embedded_layers > 1 {
         1
     } else if config.rate_control.has_target_bitrate() {
-        params.bitrate_mini_gop_size
+        params
+            .bitrate_mini_gop_size
+            .min(buffer_mini_gop_size(config))
     } else {
         params.mini_gop_size
     }
@@ -1574,7 +1589,7 @@ fn longest_mini_gop(
 ) -> Option<u8> {
     let base = base_mini_gop_size(config, params);
     let longest = base.max(if config.rate_control.has_target_bitrate() {
-        BITRATE_MINI_GOP_FRAMES
+        BITRATE_MINI_GOP_FRAMES.min(buffer_mini_gop_size(config))
     } else {
         32
     });
