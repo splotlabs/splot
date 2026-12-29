@@ -302,7 +302,7 @@ fn cdef_indices_weigh_error_against_the_adapting_rate() {
 #[test]
 fn cdef_codes_the_searched_index_of_large_leaves() {
     let yuv420 = splot_recon::PixelFormat::Yuv420;
-    let case = (328, 264, BitDepth::Eight, yuv420, 6, 120);
+    let case = (328, 264, BitDepth::Eight, yuv420, 6, 118);
     for on_skip in ["0", "1"] {
         let overrides = [
             ("mini_gop_size", "4"),
