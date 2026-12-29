@@ -549,7 +549,8 @@ impl Vbr {
         self.carry = match std::env::var("SPLOT_RND_CARRY").as_deref() {
             Ok("bounded") | Err(_) => Carry::Bounded,
             Ok("credit") if self.screen_clock => Carry::Credit,
-            Ok("whole") if self.screen_clock => Carry::Whole,
+            Ok("guarded") if self.screen_clock => Carry::Guarded,
+            Ok("reserve") if self.screen_clock => Carry::Reserve,
             _ => {
                 return Err(Error::Unsupported {
                     what: "credit trial requires screen duration weights",
@@ -622,18 +623,29 @@ impl Vbr {
     }
 
     fn repayment(&self, frames: i64, drift: i128, horizon: i64) -> i128 {
-        if self.saved_credit() {
-            i128::from(self.excess) * i128::from(frames)
-                / i128::from(self.duration_left)
-                    .max(i128::from(frames))
-                    .max(1)
-        } else {
-            drift * i128::from(frames) / i128::from(horizon.max(1))
+        if !self.saved_credit() {
+            return drift * i128::from(frames) / i128::from(horizon.max(1));
+        }
+        let n = i128::from(self.duration_left)
+            .max(i128::from(frames))
+            .max(1);
+        let weighted = i128::from(self.excess) * i128::from(frames);
+        let slice = weighted / n;
+        if n == 1 {
+            return slice;
+        }
+        match self.carry {
+            Carry::Guarded => {
+                let nominal = i128::from(self.frame_bits) * i128::from(frames);
+                slice.max((weighted / (n + 1)).min(-nominal))
+            }
+            Carry::Reserve => weighted / (n + 1),
+            Carry::Credit | Carry::Bounded => slice,
         }
     }
 
     fn settle(&self, target: i64, repaid: i128, ending: bool) -> i64 {
-        let cap = if self.carry == Carry::Whole && self.saved_credit() {
+        let cap = if matches!(self.carry, Carry::Guarded | Carry::Reserve) && self.saved_credit() {
             target.saturating_sub(self.excess)
         } else {
             target.saturating_mul(2)
