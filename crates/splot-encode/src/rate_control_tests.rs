@@ -1328,10 +1328,37 @@ fn the_frames_after_a_base_frame_leave_room_for_the_next_one() {
         let bits = cbr.vbr.predict(&window[0], qindex);
         cbr.update(&stats(1, qindex, bits));
         cbr.frame_qp(&window[1]);
-        cbr.buffer_base
+        cbr.buffer_range.0
     };
     let bases = [50_000, 200_000, 800_000].map(buffer_base);
     assert!(bases.is_sorted_by(|a, b| a < b), "{bases:?}");
+}
+
+/// Two seconds of quiet frames come before a busy scene in one plan. A buffer of 250 ms
+/// cannot save bits for that scene, so the quiet frames spend their own budget but for
+/// the half buffer at the start, 6% of it. One of four seconds can save them.
+#[test]
+fn a_short_cbr_buffer_saves_no_bits_for_a_later_scene() {
+    let window: Vec<_> = (0..90)
+        .map(|index| FramePlanInfo {
+            complexity: if index < 60 { 20_000 } else { 2_000_000 },
+            ..plan(index, FrameType::Inter, 0)
+        })
+        .collect();
+    let spent = |buffer_ms| {
+        let mut cbr = Cbr::new(200, (buffer_ms, buffer_ms / 2), (30, 1)).unwrap();
+        let mut spent = 0;
+        for at in 0..60 {
+            cbr.plan_window(&window[at..]);
+            let qindex = cbr.frame_qp(&window[at]);
+            let bits = cbr.vbr.predict(&window[at], qindex);
+            cbr.update(&stats(at as u64, qindex, bits));
+            spent += bits;
+        }
+        spent * 100 / (60 * cbr.vbr.frame_bits)
+    };
+    let (short, long) = (spent(250), spent(4000));
+    assert!((92..=100).contains(&short) && long < 80, "{short}% {long}%");
 }
 
 /// Frames that cost almost nothing leave an empty buffer empty, however many of them
@@ -1370,7 +1397,7 @@ fn cheap_frames_in_a_small_buffer_have_no_buffer_limit() {
         for info in &window[..5] {
             let qindex = cbr.frame_qp(info);
             assert_eq!(
-                cbr.buffer_base, 1,
+                cbr.buffer_range.0, 1,
                 "frame {} before {key}",
                 info.frame_index
             );

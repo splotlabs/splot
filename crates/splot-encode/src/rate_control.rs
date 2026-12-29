@@ -18,6 +18,7 @@ mod ledger;
 mod opening;
 pub(crate) mod probe;
 use opening::Opening;
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use splot_recon::{BitDepth, max_quantizer_index, quantizer_value};
@@ -1150,9 +1151,10 @@ pub struct Cbr {
     /// The predicted drift of the frames of this wave that have a qindex.
     pending: i64,
     key_reserve: u64,
-    /// The lowest base qindex at which the next frames fit the buffer. It holds for
-    /// one layer: the base of the budget does not remember it.
-    buffer_base: u16,
+    /// The lowest base qindex at which the next frames fit the buffer, and the highest
+    /// one at which they do not run it empty. Both hold for one layer: the base of the
+    /// budget does not remember them.
+    buffer_range: (u16, u16),
     /// The drift before the open plan, and the sizes of its coded frames.
     plan_drift: i64,
     coded: Vec<u64>,
@@ -1187,7 +1189,7 @@ impl Cbr {
             buffer_bits,
             pending: 0,
             key_reserve: 0,
-            buffer_base: 1,
+            buffer_range: (1, u16::MAX),
             plan_drift: 0,
             coded: Vec::new(),
             tail: Vec::new(),
@@ -1195,7 +1197,8 @@ impl Cbr {
     }
 
     fn base(&self) -> u16 {
-        self.vbr.base.max(self.buffer_base)
+        let (finest, coarsest) = self.buffer_range;
+        self.vbr.base.min(coarsest).max(finest)
     }
 
     /// Charges `bits` outside a coded frame to the last frame of the plan with a size.
@@ -1206,48 +1209,53 @@ impl Cbr {
         }
     }
 
-    /// The lowest base qindex at which the frames of the plan without a size never
-    /// overflow the encoder buffer: a natural key and the mini-GOP after it, or the rest
-    /// of a mini-GOP and the next one. Without it a key takes the bits of the base frame
-    /// that the whole mini-GOP copies, and the frames after a base frame those of the
-    /// next one. Frames after the buffer runs empty do not depend on this choice. The
-    /// buffer drains when a frame is shown, so a hidden frame shares that with the next
-    /// frame shown.
-    fn fit_buffer(&self, frames: &[FramePlanInfo]) -> u16 {
+    /// The base qindices between which the frames of the plan without a size keep the
+    /// encoder buffer neither full nor empty: a natural key and the mini-GOP after it, or
+    /// the rest of a mini-GOP and the next one. The first of the two limits that a base
+    /// reaches decides, since the frames after it do not depend on that base. Below the
+    /// range a key takes the bits of the base frame that the whole mini-GOP copies, and
+    /// the frames after a base frame those of the next one. Above it the plan saves bits
+    /// for later frames that the buffer cannot hold. It drains when a frame is shown, so
+    /// a hidden frame shares that with the next frame shown.
+    fn fit_buffer(&self, frames: &[FramePlanInfo]) -> (u16, u16) {
         let at = self.coded.len();
         let rest = &frames[at..];
         let mut inter = rest.iter().filter(|f| f.frame_type == FrameType::Inter);
         let base = inter.clone().find(|f| f.layer == 0);
         let anchor = base.or_else(|| inter.next_back());
         let Some(anchor) = anchor.filter(|info| !info.is_screen) else {
-            return 1;
+            return (1, u16::MAX);
         };
         let end = at + rest.partition_point(|f| f.display_index <= anchor.display_index);
         let mut shown: Vec<u64> = frames[..end].iter().map(|f| f.display_index).collect();
+        shown.push(anchor.display_index.saturating_add(1));
         for i in (1..shown.len()).rev() {
             shown[i - 1] = shown[i - 1].min(shown[i]);
         }
         let (lowest, highest) = (-self.vbr.drift_limits.0, self.vbr.drift_limits.1);
         let max = highest_base(&frames[at..end], anchor.bit_depth);
-        first_fitting_qindex(1, max, |base| {
+        let first_limit = |base| {
             let mut drift = self.plan_drift;
             let mut before = shown[0];
             let planned = self.vbr.plan_sizes(base, &frames[at..end]);
-            let sizes = self.coded.iter().copied().chain(planned);
+            let sizes = self.coded.iter().copied().chain(planned).chain([0]);
             for (i, (bits, &shown)) in sizes.zip(&shown).enumerate() {
                 let drained = self.vbr.frame_bits.saturating_mul(shown - before);
                 before = shown;
                 drift = drift.saturating_sub_unsigned(drained);
                 if i > at && drift <= lowest {
-                    return true;
+                    return Ordering::Less;
                 }
                 drift = drift.clamp(lowest, highest).saturating_add_unsigned(bits);
                 if i >= at && drift > highest {
-                    return false;
+                    return Ordering::Greater;
                 }
             }
-            true
-        })
+            Ordering::Equal
+        };
+        let finest = first_fitting_qindex(1, max, |base| first_limit(base).is_le());
+        let coarsest = first_fitting_qindex(finest, max, |base| first_limit(base + 1).is_lt());
+        (finest, coarsest)
     }
 
     /// Coarse inter pictures with almost no residual can make a finer
@@ -1306,7 +1314,7 @@ impl RateController for Cbr {
         self.vbr.plan_window(window);
         self.plan_drift = self.vbr.drift;
         self.coded.clear();
-        self.buffer_base = self.fit_buffer(window);
+        self.buffer_range = self.fit_buffer(window);
         self.tail.clear();
         let Some(first) = window.first() else {
             return;
@@ -1327,10 +1335,12 @@ impl RateController for Cbr {
     /// layer, fit the frames that are left to the room that the coded ones leave.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
         if self.vbr.next_layer(info) == Some(self.coded.len()) {
-            self.buffer_base = self.fit_buffer(&self.vbr.open.frames);
+            self.buffer_range = self.fit_buffer(&self.vbr.open.frames);
         }
-        let limit = with_offset(self.buffer_base, info.qindex_offset, info.bit_depth);
-        let mut qindex = self.vbr.planned_qp(info).max(limit);
+        let (finest, coarsest) = self.buffer_range;
+        let limit = |base| with_offset(base, info.qindex_offset, info.bit_depth);
+        let planned = self.vbr.planned_qp(info);
+        let mut qindex = planned.min(limit(coarsest)).max(limit(finest));
         if self
             .tail
             .last()
