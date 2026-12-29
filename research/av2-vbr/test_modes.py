@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 import unittest
 
-from modes import TIP, join
+from modes import INTRA, TIP, join
 
 
 class ModeTrace(unittest.TestCase):
@@ -76,6 +76,22 @@ class ModeTrace(unittest.TestCase):
         self.assertEqual(result["tip_positions"], [1])
         self.assertIsNone(result["tip_diff"])
         self.assertIsNone(result["probe_count"])
+
+    def test_intra_refresh_requires_both_observation_fields(self):
+        self.headers[1]["frame_header_core"]["frame_type"] = "intra_only"
+        with self.assertRaisesRegex(ValueError, "type differs"):
+            self.evaluate()
+        self.last[2]["flags"] |= INTRA
+        self.assertEqual(self.evaluate()["quantized"], 2)
+        self.last[2]["kind"] = "Key"
+        with self.assertRaisesRegex(ValueError, "type differs"):
+            self.evaluate()
+
+    def test_intra_only_may_not_be_a_tip_output(self):
+        self.headers[2]["frame_header_core"]["frame_type"] = "intra_only"
+        self.last[1]["flags"] |= INTRA
+        with self.assertRaisesRegex(ValueError, "TIP"):
+            self.evaluate()
 
     def test_no_lost_tip_flags(self):
         self.last[1]["flags"] = 0

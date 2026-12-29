@@ -13,6 +13,7 @@ from measure import digest
 from tables import save
 from traces import load
 
+INTRA = 64
 TIP = 256
 
 
@@ -27,16 +28,19 @@ def join(headers, first, final):
     tips, qp = [], []
     for order, (h, r) in enumerate(zip(coded, planned, strict=True)):
         c = h["frame_header_core"]
+        kind = r["kind"].lower()
+        if kind == "inter" and r["flags"] & INTRA:
+            kind = "intra_only"
         if (order, h["ivf_frame"]["index"], c["frame_type"]) != (
             r["order"],
             r["packet"],
-            r["kind"].lower(),
+            kind,
         ):
             raise ValueError("coding order, packet or type differs")
         tip = c.get("inter", {}).get("tip_frame_mode") == "as_output"
         q = c.get("quantization", {}).get("base_q_idx")
         if tip:
-            if q is not None or r["kind"] != "Inter":
+            if q is not None or kind != "inter":
                 raise ValueError("unexpected quantized TIP output")
             tips.append(r["display"])
         elif q is None or q != r["q"]:
