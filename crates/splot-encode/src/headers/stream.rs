@@ -277,8 +277,8 @@ pub struct EncoderToolFlags {
     /// `seq_max_bvp_drl_bits_minus_1` (§ 5.4.6), `0..=2`: IntraBC leaves code
     /// `RefMvIdx` below `seq_max_bvp_drl_bits_minus_1 + 2` (§ 5.20.5.4).
     pub max_bvp_drl_bits_minus_1: u32,
-    /// `num_same_ref_compound` of 2: each of the first two ranked references may
-    /// pair with itself in a compound block (§ 5.20.7.11).
+    /// `num_same_ref_compound` of 2 (§ 5.4.6): each of the first two ranked
+    /// references may pair with itself in a compound block (§ 5.20.7.11).
     pub same_ref_compound: bool,
     /// `enable_adaptive_mvd`, `enable_mvd_sign_derive` and
     /// `enable_flex_mvres` (§ 5.4.6).

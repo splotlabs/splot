@@ -328,7 +328,7 @@ preset_table! {
         compound_refs:         [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Number of joint motion-vector difference scales to test." [1, 5]
         jmvd_scales:           [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
-        "Allow compound pairs that use the same reference twice, and test more modes for them."
+        "Test more compound modes that use the same reference twice."
         same_ref_modes:        [ true, false, false, false, false, false, false, false, false, false, false],
         "Test adaptive motion-vector differences for compound motion. Requires the first mvd_tools flag."
         compound_amvd:         [false, false, false, false, false, false, false, false, false, false, false],

@@ -232,18 +232,23 @@ fn mvd_tools_placement() {
     }
 }
 
-/// A sequence tool that adds a symbol to each block of its kind is on only in
-/// a row whose full inter search tries it on some inter frame.
+/// A tool that adds a symbol to each block of its kind is on only in the rows
+/// that search it on some inter frame: only the full decision tries a coarser
+/// vector precision, and the fast rows try no pair of equal references.
 #[test]
 fn tools_with_a_symbol_per_block_are_searched() {
-    for params in PRESETS.iter().chain(&SCREEN_PRESETS) {
-        let full_search = PresetContext::ALL.iter().any(|&at| {
-            at.frame != FrameKind::Key
-                && (params.fast_md.at(at) == 0
-                    || (params.leaf_refine.at(at) == LeafRefine::All
-                        && params.intra_gate.at(at) == u8::MAX))
-        });
-        assert!(full_search || !params.same_ref_modes && params.mvd_tools == [false; 3]);
+    for (p, (natural, screen)) in PRESETS.iter().zip(&SCREEN_PRESETS).enumerate() {
+        assert_eq!(natural.searches_same_ref_pairs(), p <= 4);
+        assert_eq!(screen.searches_same_ref_pairs(), p <= 9);
+        for params in [natural, screen] {
+            let full_decision = PresetContext::ALL.iter().any(|&at| {
+                at.frame != FrameKind::Key
+                    && (params.fast_md.at(at) == 0
+                        || (params.leaf_refine.at(at) == LeafRefine::All
+                            && params.intra_gate.at(at) == u8::MAX))
+            });
+            assert!(full_decision || params.mvd_tools == [false; 3]);
+        }
     }
 }
 
