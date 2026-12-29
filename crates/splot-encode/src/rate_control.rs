@@ -24,8 +24,12 @@ use crate::stats::FrameStats;
 
 pub(crate) mod contract;
 pub(crate) mod ledger;
-pub(crate) use contract::{BufferConstraint, RateGoal, RateRequest, StreamExtent};
+pub(crate) mod reservoir;
+#[cfg(test)]
+pub(crate) use contract::BufferConstraint;
+pub(crate) use contract::{RateGoal, RateRequest, StreamExtent};
 pub(crate) use ledger::{ClockReconciliation, Ledger};
+pub(crate) use reservoir::Reservoir;
 
 /// The kind of frame the encoder will code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -993,6 +997,8 @@ impl RateController for Vbr {
 pub struct Cbr {
     vbr: Vbr,
     buffer_bits: u64,
+    bps: u64,
+    frame_rate: (u32, u32),
     /// The lowest base qindex: 1, or that of the rate factor in capped CRF.
     floor: u16,
     /// See [`RateController::is_buffer_limited`].
@@ -1036,6 +1042,8 @@ impl Cbr {
         Ok(Self {
             vbr,
             buffer_bits,
+            bps: u64::from(bitrate_kbps) * 1000,
+            frame_rate,
             floor: 1,
             is_limited: false,
             pending: 0,
@@ -1128,22 +1136,28 @@ impl Cbr {
         for i in (1..shown.len()).rev() {
             shown[i - 1] = shown[i - 1].min(shown[i]);
         }
-        let (lowest, highest) = (-self.vbr.drift_limits.0, self.vbr.drift_limits.1);
+        let half = self.buffer_bits as i64 / 2;
+        let initial_credit = (half - self.plan_drift).clamp(0, self.buffer_bits as i64) as u64;
         let max = highest_base(&frames[at..end], anchor.bit_depth);
         let first_limit = |base| {
-            let mut drift = self.plan_drift;
+            let Ok(mut sim) =
+                Reservoir::new(self.buffer_bits, initial_credit, self.bps, self.frame_rate)
+            else {
+                return Ordering::Equal;
+            };
             let mut before = shown[0];
             let planned = self.vbr.plan_sizes(base, &frames[at..end]);
             let sizes = self.coded.iter().copied().chain(planned).chain([0]);
-            for (i, (bits, &shown)) in sizes.zip(&shown).enumerate() {
-                let drained = self.vbr.frame_bits.saturating_mul(shown - before);
-                before = shown;
-                drift = drift.saturating_sub_unsigned(drained);
-                if i > at && drift <= lowest {
-                    return Ordering::Less;
+            for (i, (bits, &tu_disp)) in sizes.zip(&shown).enumerate() {
+                let ticks = tu_disp - before;
+                before = tu_disp;
+                if ticks > 0 {
+                    let full = sim.finish_ticks(ticks);
+                    if i > at && full {
+                        return Ordering::Less;
+                    }
                 }
-                drift = drift.clamp(lowest, highest).saturating_add_unsigned(bits);
-                if i >= at && drift > highest {
+                if sim.add(bits, i >= at).is_err() {
                     return Ordering::Greater;
                 }
             }
@@ -1390,59 +1404,6 @@ fn coarser(tries: &[(u16, u64)], room: u64, bit_depth: BitDepth) -> Option<u16> 
     };
     let extra = tries.len().saturating_sub(MAX_RECODES).min(15);
     Some(next.max(qindex.saturating_add(1 << extra)).min(max))
-}
-
-/// The decoder buffer of [`crate::config::RateControlMode::CappedCrf`] and
-/// [`crate::config::RateControlMode::Cbr`], kept as the encoder level (the buffer size less
-/// the decoder level): each temporal unit adds its bits, then one frame
-/// period at the bitrate drains, and a full decoder buffer takes no more. A
-/// unit that would take the level past the size underflows the decoder.
-#[derive(Debug, Clone)]
-pub(crate) struct DecoderBuffer {
-    size: u64,
-    drain: u64,
-    level: u64,
-}
-
-impl DecoderBuffer {
-    /// The buffer of `constraint`, or `None` for a mode without one.
-    pub(crate) fn from_constraint(
-        constraint: Option<BufferConstraint>,
-        frame_rate: (u32, u32),
-    ) -> Option<Self> {
-        let buffer = constraint?;
-        Some(Self {
-            size: buffer.capacity_bits,
-            drain: frame_bits(buffer.bitrate_kbps, frame_rate),
-            level: buffer.capacity_bits.saturating_sub(buffer.initial_bits),
-        })
-    }
-
-    /// The bits a frame coded before `later` hidden and shown frames of its
-    /// unit may take. It leaves them one frame period per hidden (reference)
-    /// frame and a quarter period per shown frame, at most half the room.
-    pub(crate) fn room(&self, (hidden, shown): (u64, u64)) -> u64 {
-        let room = self.size.saturating_sub(self.level);
-        let reserve = hidden.saturating_mul(self.drain) + shown.saturating_mul(self.drain / 4);
-        (room - reserve.min(room / 2)).max(1)
-    }
-
-    /// Adds the bits of a coded or show-existing frame.
-    pub(crate) fn add(&mut self, bits: u64) {
-        self.level = self.level.saturating_add(bits);
-    }
-
-    /// The bits by which the decoder buffer would overflow when the next frame
-    /// period arrives: the arrival less the room the decoder has emptied.
-    pub(crate) fn overflow(&self) -> u64 {
-        self.drain.saturating_sub(self.level)
-    }
-
-    /// Ends a temporal unit: an underflow empties the decoder buffer, then
-    /// one frame period arrives.
-    pub(crate) fn drain(&mut self) {
-        self.level = self.level.min(self.size).saturating_sub(self.drain);
-    }
 }
 
 /// The first pass of a two-pass VBR encode. Send frames in input order and
