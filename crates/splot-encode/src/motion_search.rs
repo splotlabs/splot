@@ -82,6 +82,56 @@ type ProbedPlanes<'a> = ByDepth<
     ),
 >;
 
+/// `center` moved by `(row, col)` steps.
+fn offset_by(center: MotionVector, (row, col): (i32, i32), step: i32) -> MotionVector {
+    MotionVector {
+        row: center.row + row * step,
+        col: center.col + col * step,
+    }
+}
+
+/// The cheaper side of each axis, from the costs at [`CARDINAL`].
+fn cheaper_sides(costs: &[u64]) -> (i32, i32) {
+    let side = |at: usize| if costs[at] <= costs[at + 1] { -1 } else { 1 };
+    (side(0), side(2))
+}
+
+/// Moves `best` with `probe`, which returns the cost of a vector and keeps the
+/// best one. The first of `steps` probes both sides of each axis and the
+/// diagonal between the cheaper ones. A later step probes one side per axis,
+/// and their diagonal after a gain: the minimum of an axis lies between the
+/// best vector and its cheaper side, so a move turns that side around.
+pub(crate) fn one_sided_steps(
+    steps: &[i32],
+    best: &mut (u64, MotionVector),
+    mut probe: impl FnMut(&mut (u64, MotionVector), MotionVector) -> Result<u64>,
+) -> Result<()> {
+    let mut side = (0, 0);
+    for (index, &step) in steps.iter().enumerate() {
+        let center = best.1;
+        if index == 0 {
+            let mut costs = [0; CARDINAL.len()];
+            for (cost, offset) in costs.iter_mut().zip(CARDINAL) {
+                *cost = probe(best, offset_by(center, offset, step))?;
+            }
+            side = cheaper_sides(&costs);
+        } else {
+            probe(best, offset_by(center, (side.0, 0), step))?;
+            probe(best, offset_by(center, (0, side.1), step))?;
+        }
+        if index == 0 || best.1 != center {
+            probe(best, offset_by(center, side, step))?;
+        }
+        if best.1.row != center.row {
+            side.0 = -side.0;
+        }
+        if best.1.col != center.col {
+            side.1 = -side.1;
+        }
+    }
+    Ok(())
+}
+
 /// A list reference and a vector `(dx, dy)` of whole samples.
 pub(crate) type WholeVector = (usize, (i32, i32));
 
@@ -846,11 +896,8 @@ impl MotionSearch {
     }
 
     /// Sub-pixel refinement: full 8-neighbour steps when `!fast`, or the
-    /// `fast_me` patterns when `fast`. At `fast_me` 0 and 1 the first step probes
-    /// both sides of each axis and the diagonal between the cheaper ones. A
-    /// later step at `fast_me` 1 probes one side per axis, and their diagonal
-    /// after a gain: the minimum of an axis lies between the best vector and its
-    /// cheaper side, so a move turns that side around.
+    /// `fast_me` patterns when `fast`: at `fast_me` 0 the four directions, with
+    /// the diagonal at the first step, and at `fast_me` 1 [`one_sided_steps`].
     #[inline(never)]
     fn subpel_refine(
         &self,
@@ -886,42 +933,26 @@ impl MotionSearch {
         } else {
             &CARDINAL
         };
-        let diagonal = fast && self.fast_me <= 1;
-        let one_side = fast && self.fast_me == 1;
-        let mut side = (0, 0);
         let mut best = (u64::MAX, mv);
         let decoded = by_depth!(map self.with_decoded(syntax)?, (planes, decoded) => {
             (planes, decoded, planes.padded(ref_frame)?)
         });
-        self.subpel_probe(&decoded, (ref_frame, block, filter, mv), pred, &mut best)?;
-        for (index, &step) in steps[..depth].iter().enumerate() {
-            let center = best.1;
-            let probe = |best: &mut _, (dr, dc): (i32, i32)| {
-                let cand = MotionVector {
-                    row: center.row + dr * step,
-                    col: center.col + dc * step,
-                };
-                self.subpel_probe(&decoded, (ref_frame, block, filter, cand), pred, best)
-            };
-            if one_side && index > 0 {
-                probe(&mut best, (side.0, 0))?;
-                probe(&mut best, (0, side.1))?;
-            } else {
+        let probe = |best: &mut _, cand| {
+            self.subpel_probe(&decoded, (ref_frame, block, filter, cand), pred, best)
+        };
+        probe(&mut best, mv)?;
+        if fast && self.fast_me == 1 {
+            one_sided_steps(&steps[..depth], &mut best, probe)?;
+        } else {
+            for (index, &step) in steps[..depth].iter().enumerate() {
+                let center = best.1;
                 let mut costs = [u64::MAX; NEIGHBOURS.len()];
                 for (cost, &offset) in costs.iter_mut().zip(offsets) {
-                    *cost = probe(&mut best, offset)?;
+                    *cost = probe(&mut best, offset_by(center, offset, step))?;
                 }
-                let cheaper = |at: usize| if costs[at] <= costs[at + 1] { -1 } else { 1 };
-                side = (cheaper(0), cheaper(2));
-            }
-            if diagonal && (index == 0 || one_side && best.1 != center) {
-                probe(&mut best, side)?;
-            }
-            if best.1.row != center.row {
-                side.0 = -side.0;
-            }
-            if best.1.col != center.col {
-                side.1 = -side.1;
+                if fast && self.fast_me == 0 && index == 0 {
+                    probe(&mut best, offset_by(center, cheaper_sides(&costs), step))?;
+                }
             }
         }
         planes::commit_probe();
