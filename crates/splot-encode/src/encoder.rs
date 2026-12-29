@@ -273,7 +273,6 @@ pub struct Encoder {
     trace: Option<Capture>,
     source_opening: bool,
     measure_quality: bool,
-    frame_signal: tpl::FrameSignal,
     opening_class: Option<bool>,
     pub(crate) observations: Option<Box<crate::observation::Observations>>,
 }
@@ -436,14 +435,13 @@ impl Encoder {
             &handles,
         )?;
         let rate_control = (rate_control, custom_rate_control);
-        let mut this = Self::with_rows((config, *presets), resized, rows, rate_control, handles);
-        if !custom_rate_control
-            && !this.config.first_pass.is_empty()
-            && matches!(this.config.rate_control, RateControlMode::Vbr { .. })
-        {
-            this.frame_signal = tpl::FrameSignal::for_second_pass()?;
-        }
-        Ok(this)
+        Ok(Self::with_rows(
+            (config, *presets),
+            resized,
+            rows,
+            rate_control,
+            handles,
+        ))
     }
 
     #[cold]
@@ -495,7 +493,6 @@ impl Encoder {
             trace: None,
             source_opening: false,
             measure_quality: true,
-            frame_signal: tpl::FrameSignal::Cost,
             opening_class: None,
             observations: None,
         }
@@ -1185,7 +1182,6 @@ impl Encoder {
         let base = self.base_qindex_estimate();
         let base_q8 = base.saturating_sub(extra_q).min(255) as u8;
         let tpl_opts = tpl::TplOptions {
-            frame_signal: self.frame_signal,
             dpb_multi_ref: self.row.tpl_pyramid,
             base_q8: Some(base_q8),
             layered,
