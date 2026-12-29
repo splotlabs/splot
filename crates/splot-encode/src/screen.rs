@@ -50,11 +50,10 @@ impl DenseHashes {
             .then(|| self.hashes[y * self.cols + x])
     }
 
-    /// The hash of every 16th block across and down.
-    fn samples(&self) -> impl Iterator<Item = ((usize, usize), Option<u32>)> {
+    /// The rows of the hashes of every 16th block across and down.
+    fn samples(&self) -> impl Iterator<Item = impl Iterator<Item = Option<u32>>> {
         let rows = (0..self.rows).step_by(16);
-        rows.flat_map(|y| (0..self.cols).step_by(16).map(move |x| (x, y)))
-            .map(|(x, y)| ((x, y), self.get(x, y)))
+        rows.map(move |y| (0..self.cols).step_by(16).map(move |x| self.get(x, y)))
     }
 
     /// Keep raster order even when a bucket needs thinning.
@@ -104,7 +103,7 @@ pub(crate) struct SourceHashTables {
     hash8: BlockHashTable,
     /// The [`DenseHashes::samples`] of the 8x8 blocks: a full bucket of `hash8`
     /// has only some of its blocks.
-    samples8: Vec<Option<u32>>,
+    samples8: Vec<Vec<Option<u32>>>,
     hash4: Option<BlockHashTable>,
 }
 
@@ -253,7 +252,7 @@ impl SourceHashTables {
             let dense8 = hashes_8x8(backend, plane, 1);
             Self {
                 hash8: table(&dense8, 8),
-                samples8: dense8.samples().map(|(_, hash)| hash).collect(),
+                samples8: dense8.samples().map(Iterator::collect).collect(),
                 hash4: build_4x4.then(|| table(&hashes_4x4(backend, plane), 4)),
             }
         })
@@ -328,25 +327,29 @@ impl BlockHashTable {
 
 /// The main vectors of the blocks of `src8` in `reference`, the best first. A
 /// block that is not the same in its own place has moved: its vote, which its
-/// equal blocks share, outweighs those of still blocks.
+/// equal blocks share, outweighs those of still blocks. The extension of the
+/// source past the edges of the reference has no vote.
 fn dominant_frame_mvs(src8: &DenseHashes, reference: &SourceHashTables) -> Vec<(i32, i32)> {
     let mut votes = Vec::new();
-    for (((sx, sy), hash), &before) in src8.samples().zip(&reference.samples8) {
-        let Some(hash) = hash else {
-            continue;
-        };
-        let equal = || {
-            let bucket = reference.hash8.bucket(hash).iter();
-            bucket.filter(|entry| entry.hash == hash)
-        };
-        let count = equal().count();
-        if (1..=4).contains(&count) {
-            let still = before == Some(hash);
-            let weight = if still { 1 } else { MOVED_VOTE / count };
-            votes.extend(equal().map(|entry| {
-                let (x, y) = (entry.packed_xy & 0xFFFF, entry.packed_xy >> 16);
-                ((x as i32 - sx as i32, y as i32 - sy as i32), weight)
-            }));
+    for (row, (hashes, before)) in src8.samples().zip(&reference.samples8).enumerate() {
+        for (col, (hash, &before)) in hashes.zip(before).enumerate() {
+            let Some(hash) = hash else {
+                continue;
+            };
+            let equal = || {
+                let bucket = reference.hash8.bucket(hash).iter();
+                bucket.filter(|entry| entry.hash == hash)
+            };
+            let count = equal().count();
+            if (1..=4).contains(&count) {
+                let still = before == Some(hash);
+                let weight = if still { 1 } else { MOVED_VOTE / count };
+                votes.extend(equal().map(|entry| {
+                    let (x, y) = (entry.packed_xy & 0xFFFF, entry.packed_xy >> 16);
+                    let mv = (x as i32 - 16 * col as i32, y as i32 - 16 * row as i32);
+                    (mv, weight)
+                }));
+            }
         }
     }
     votes.sort_unstable();
@@ -677,13 +680,15 @@ mod tests {
         check::<u16>();
     }
 
-    /// Each glyph of the header is there twice, at its own distance.
+    /// Each glyph of the header is there twice, at its own distance. The source
+    /// of a search is larger than the frame.
     #[test]
     fn a_page_moves_by_its_scroll_under_a_still_header() {
         let backend = crate::simd_backend();
-        let page = |scroll: usize| {
-            Plane::<u8>::build(640, 360, 0, |y, row| {
+        let page = |scroll: usize, extension: usize| {
+            Plane::<u8>::build(640 + extension, 360 + extension, 0, |y, row| {
                 for (x, out) in row.iter_mut().enumerate() {
+                    let (x, y) = (x.min(639), y.min(359));
                     let cell = x / 16;
                     let at = match y {
                         0..48 => (cell * cell % 41 * 16 + x % 16, 1000 + y),
@@ -696,13 +701,14 @@ mod tests {
                 }
             })
         };
-        let tables = SourceHashTables::of_luma(backend, page(40).visible().unwrap(), false);
-        let tables = tables.map(Arc::new);
-        for scroll in [3, 41, 77] {
+        for (before, now) in [(40, 3), (40, 41), (40, 77), (40, 340), (340, 40)] {
+            let tables =
+                SourceHashTables::of_luma(backend, page(before, 0).visible().unwrap(), false);
+            let source = page(now, 64);
             let index =
-                InterHashIndex::build(backend, &page(scroll), [tables.clone()], false, false);
+                InterHashIndex::build(backend, &source, [tables.map(Arc::new)], false, false);
             let first = index.unwrap().dominant(0).first().copied();
-            assert_eq!(first, Some((0, scroll as i32 - 40)));
+            assert_eq!(first, Some((0, now as i32 - before as i32)));
         }
     }
 
