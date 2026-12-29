@@ -719,6 +719,10 @@ impl GopPlanner {
             .min()
     }
 
+    pub(crate) fn is_scene_cut(&self, display_index: u64) -> bool {
+        display_index > self.start_display && self.cut_from(display_index) == Some(display_index)
+    }
+
     /// The fewest frames from a key frame to the key frame of a scene cut. With
     /// temporal layers only a key frame can start a scene, so none is too near by
     /// default.
