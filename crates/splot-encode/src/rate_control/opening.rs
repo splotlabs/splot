@@ -15,6 +15,8 @@ pub(super) enum Opening {
     Motion(u16),
     Residual,
     Transition,
+    Run(u64),
+    Warm(u16),
 }
 
 fn equivalent(probe: u64, trial: u64, elastic: bool) -> u64 {
@@ -63,12 +65,31 @@ impl Opening {
             Ok("joint") => Self::Motion(q(true)),
             Ok("residual") => Self::Residual,
             Ok("transition") => Self::Transition,
+            Ok("run") => Self::Run(super::VBR_HORIZON_FRAMES as u64),
+            Ok("pair") => Self::Run(2),
+            Ok("warm") => Self::Warm(q(false)),
             _ => {
                 return Err(Error::Unsupported {
                     what: "unknown opening experiment",
                 });
             }
         })
+    }
+
+    pub(super) fn sampling(self) -> bool {
+        matches!(self, Self::Transition | Self::Run(_) | Self::Warm(_))
+    }
+
+    pub(super) fn span(self) -> u64 {
+        match self {
+            Self::Run(span) => span,
+            Self::Warm(_) => super::VBR_HORIZON_FRAMES as u64,
+            _ => u64::MAX,
+        }
+    }
+
+    pub(super) fn start(self) -> u16 {
+        if let Self::Warm(q) = self { q } else { 1 }
     }
 
     pub(super) fn lower_bound(self, change: bool, observed: bool, counted: bool) -> u16 {

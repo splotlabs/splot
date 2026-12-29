@@ -436,6 +436,7 @@ pub struct Vbr {
     budgets: Vec<u64>,
     ledger: Option<Box<ledger::Ledger>>,
     opening: Opening,
+    key_room: bool,
     log_window: bool,
     screen_ref_qp: u16,
     screen_key_weight: u128,
@@ -482,6 +483,7 @@ impl Vbr {
             budgets: Vec::new(),
             ledger: None,
             opening: Opening::Legacy,
+            key_room: false,
             log_window: false,
             screen_ref_qp: u16::MAX,
             screen_key_weight: 0,
@@ -514,6 +516,7 @@ impl Vbr {
             return Ok(self);
         }
         self.opening = Opening::from_source(config, self.frame_bits)?;
+        self.key_room = std::env::var_os("SPLOT_RND_KEY_ROOM").is_some();
         self.log_window = std::env::var_os("SPLOT_OBSERVE").is_some();
         let mean = match std::env::var("SPLOT_RND_ALLOC").as_deref() {
             Ok("book") => 0,
@@ -964,7 +967,7 @@ impl RateController for Vbr {
         self.ledger.as_deref().is_none_or(ledger::Ledger::settled)
     }
     fn sample_screen_rows(&self) -> bool {
-        self.opening == Opening::Transition && !self.screen_motion
+        self.opening.sampling() && !self.screen_motion
     }
     fn estimate(&self, frame: &FramePlanInfo, q: u16) -> (u64, u64) {
         (self.budget(frame.display_index), self.predict(frame, q))
@@ -987,12 +990,21 @@ impl RateController for Vbr {
         }
         let key = first.frame_type == FrameType::Key;
         if key || (first.is_screen && self.sample_screen_rows() && detailed_inter(first)) {
-            let in_group = |f: &&FramePlanInfo| f.display_index < first.group_end;
+            let start = window
+                .iter()
+                .map(|f| f.display_index)
+                .min()
+                .unwrap_or(first.display_index);
+            let end = start
+                .saturating_add(u64::from(key))
+                .saturating_add(self.opening.span());
+            let in_group = |f: &&FramePlanInfo| f.display_index < first.group_end.min(end);
             let mut group = rest.iter().filter(in_group).peekable();
             self.screen_motion = first.is_screen
                 && !first.repeated_rows
                 && (self.single_pass_vbr()
-                    || matches!(self.opening, Opening::Residual | Opening::Transition))
+                    || self.opening == Opening::Residual
+                    || self.opening.sampling())
                 && group.peek().is_some()
                 && group.all(detailed_inter);
             if self.screen_motion && key {
@@ -1048,7 +1060,10 @@ impl RateController for Vbr {
             target.saturating_mul(2),
         );
         let max = highest_base(window, first.bit_depth);
-        let desired = self.fit_window(window, budget as u64, max);
+        let mut desired = self.fit_window(window, budget as u64, max);
+        if self.screen_motion && (key || self.open.frames.is_empty()) {
+            desired = desired.max(self.opening.start().min(max));
+        }
         let inter = first.frame_type == FrameType::Inter;
         let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
         let is_last_frame = ending && frames == 1;
@@ -1098,6 +1113,17 @@ impl RateController for Vbr {
     /// On screens only keys have a limit. A noisy background can cost far
     /// more than predicted below the step that removes the noise.
     fn frame_limit(&self, info: &FramePlanInfo) -> Option<u64> {
+        if self.key_room
+            && info.frame_type == FrameType::Key
+            && let Some(book) = &self.ledger
+        {
+            let cap = if info.is_screen {
+                self.screen_key_limit
+            } else {
+                (self.drift_limits.1 as u64).saturating_add(self.budget(info.display_index))
+            };
+            return Some(cap.min(book.room(info.display_index)));
+        }
         if info.is_screen {
             return (info.frame_type == FrameType::Key).then_some(self.screen_key_limit);
         }

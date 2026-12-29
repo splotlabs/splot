@@ -54,6 +54,49 @@ fn a_key_ahead_shares_its_cost_with_its_group() {
 }
 
 #[test]
+fn weighted_motion_model_uses_the_opening_displays_in_coding_order() {
+    let screen = |i, kind| FramePlanInfo {
+        is_screen: true,
+        ..plan(i, kind, 0)
+    };
+    let motion = |i| screen(i, FrameType::Inter);
+    let flat = |i| FramePlanInfo {
+        complexity: 1_000,
+        ..motion(i)
+    };
+    for (policy, active) in [
+        (Opening::Run(2), true),
+        (Opening::Run(8), false),
+        (Opening::Transition, false),
+    ] {
+        let mut vbr = Vbr::new(100, (30, 1)).unwrap().with_first_pass(&[1; 16]);
+        vbr.opening = policy;
+        vbr.plan_window(&[
+            screen(0, FrameType::Key),
+            motion(4),
+            motion(2),
+            motion(1),
+            flat(3),
+        ]);
+        assert_eq!(vbr.screen_motion, active);
+        vbr.plan_window(&[screen(5, FrameType::Key), flat(6)]);
+        assert!(!vbr.screen_motion);
+        vbr.plan_window(&[motion(10), motion(8), motion(7), flat(9)]);
+        assert_eq!(vbr.screen_motion, active);
+        vbr.plan_window(&[
+            FramePlanInfo {
+                repeated_rows: true,
+                ..screen(11, FrameType::Key)
+            },
+            motion(12),
+        ]);
+        assert!(!vbr.screen_motion);
+        vbr.plan_window(&[motion(13), motion(14)]);
+        assert!(vbr.screen_motion);
+    }
+}
+
+#[test]
 fn weighted_motion_model_respects_quiet_windows_key_resets_and_repeated_rows() {
     for policy in [Opening::Legacy, Opening::Residual, Opening::Transition] {
         let mut vbr = Vbr::new(100, (30, 1)).unwrap().with_first_pass(&[1; 12]);
