@@ -177,9 +177,10 @@ fn wave_stream_of(
 /// `warp = 3` ends a wave after each reference.
 #[test]
 fn mini_gops_overlap_and_keep_the_plan_of_waiting_frames() {
-    let expected: [&[u64]; 7] = [
+    let expected: [&[u64]; 8] = [
         &[0],
-        &[8, 4, 1, 2, 3, 5, 6, 7, 16],
+        &[8],
+        &[4, 1, 2, 3, 5, 6, 7, 16],
         &[12, 9, 10, 11, 13, 14, 15, 24],
         &[20, 17, 18, 19, 21, 22, 23],
         &[25],
@@ -315,6 +316,27 @@ fn mini_gops_are_as_long_as_the_prediction_reaches() {
         let (.., bases) = pyramid_stream(config, 2, 65, &make);
         let expected: Vec<u64> = (0..65).step_by(len).collect();
         assert_eq!(bases.concat(), expected, "{mode:?}, moves {moves}");
+    }
+}
+
+/// The filter of the base frame of each 32-frame mini-GOP reads the two frames after it:
+/// only these frames differ in a still picture.
+#[test]
+fn base_frames_filter_with_the_frames_after_them() {
+    for preset in [6, 8] {
+        let mut config = Config::new(160, 64);
+        config.preset = Preset::new(preset).unwrap();
+        config.rate_control = RateControlMode::ConstantQp { qp: 160 };
+        let make = |config: &Config, index: u32| {
+            let mut planes = pan_frame(config, 0).samples();
+            let light = 3 * u16::from(matches!(index % 32, 1 | 2));
+            planes[0].iter_mut().for_each(|sample| *sample += light);
+            SourceFrame::new(config, u64::from(index), planes).unwrap()
+        };
+        let stream = tf_stream_of(config, &[], (2, 101), false, &make);
+        assert_eq!(stream.bases[..4], [0, 32, 64, 96], "preset {preset}");
+        let read = [32, 64, 96].map(|base| stream.filtered.contains(&base));
+        assert_eq!(read, [true; 3], "preset {preset}");
     }
 }
 
