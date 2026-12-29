@@ -734,20 +734,29 @@ jobs:
             exit "$status"
           fi
 
-  # Fails when a pull request loses compression. The encoder is deterministic,
-  # so each point runs once and an unchanged stream gives exactly 0.
+  # Fails when a pull request loses compression at any preset in CRF, VBR or CBR.
+  # The encoder is deterministic, so each point runs once and an unchanged stream
+  # gives exactly 0. Each job takes about five minutes.
   bd-rate:
+    name: bd-rate (p${{ matrix.presets }})
     needs: [release-cli, release-cli-base]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        presets: ["0", "1", "2", "3,4", "5,6", "7,8", "9,10"]
     steps:
       - *full-checkout
       - uses: $/.github/actions/setup-rust
       - *download-perf-binaries
       - name: Compare BD-rate and target accuracy with the base commit
+        env:
+          PRESETS: ${{ matrix.presets }}
         run: |
           head="$RUNNER_TEMP/perf-head/splot"
           base="$RUNNER_TEMP/perf-base/splot"
           chmod +x "$head" "$base"
           set -- --base HEAD^1 --base-bin "$base" --head-bin "$head"
           if [ "$GITHUB_EVENT_NAME" = push ]; then set -- "$@" --report-only; fi
-          cargo xtask bd-rate "$@"
+          cargo xtask bd-rate --presets "$PRESETS" "$@"
