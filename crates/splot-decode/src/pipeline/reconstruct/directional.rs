@@ -8,7 +8,7 @@ use core::ops::{Deref, DerefMut};
 use splot_core::simd::SimdBackend;
 use splot_recon as sr;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DpcmDirection, IntraCardinalDirection, IntraDirectionalAngle,
+    BitDepth, CurrentFrameWorkspace, IntraCardinalDirection, IntraDirectionalAngle,
     IntraDirectionalAngleEdges, IntraDirectionalAngleIdifEdges, IntraMiddleDirectionalAngle,
     IntraMiddleDirectionalAngleEdges, IntraMiddleDirectionalAngleIdifEdges, IntraRectBlockSize,
     IntraSmoothMode, PlaneId, ReconError, ReconSample,
@@ -346,8 +346,7 @@ def_fns! {
         Ok(())
     };
 
-    pub(crate) fn reconstruct_general_intra_chroma_block_into[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, base: BlockTarget, dpcm: Option<DpcmDirection>, mode: Cm, (num4_ar, num4_bl): (usize, usize), ibp_dc: bool, av: IntraEdgeAvailability) -> Res => {
-        debug_assert!(base.dpcm.is_none(), "DPCM arrives only through the dpcm argument");
+    pub(crate) fn reconstruct_general_intra_chroma_block_into[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, base: BlockTarget, mode: Cm, (num4_ar, num4_bl): (usize, usize), ibp_dc: bool, av: IntraEdgeAvailability) -> Res => {
         match mode {
             Cm::Dc => reconstruct_dc_block(be, ws, scratch, block, base, ibp_dc, av),
             Cm::Smooth | Cm::SmoothVertical | Cm::SmoothHorizontal => reconstruct_smooth_block(
@@ -364,7 +363,7 @@ def_fns! {
             }
             Cm::VerticalFollow | Cm::Vertical | Cm::HorizontalFollow | Cm::Horizontal => {
                 let dir = if matches!(mode, Cm::VerticalFollow | Cm::Vertical) { IntraCardinalDirection::Vertical } else { IntraCardinalDirection::Horizontal };
-                reconstruct_cardinal_block(be, ws, scratch, block, base.with_dpcm(dpcm), dir, av)
+                reconstruct_cardinal_block(be, ws, scratch, block, base, dir, av)
             }
             Cm::D45Follow | Cm::D45 | Cm::D67Follow | Cm::D67 | Cm::D203Follow | Cm::D203 => {
                 let (angle, from_above, far, eff_av) = match mode {
@@ -372,7 +371,7 @@ def_fns! {
                     Cm::D67Follow | Cm::D67 => (67, true, num4_ar, av),
                     _ => (203, false, num4_bl, IntraEdgeAvailability::new(false, av.left)),
                 };
-                reconstruct_one_sided_block(be, ws, scratch, block, base.with_dpcm(dpcm), angle, from_above, far, OneSidedMrl::default(), eff_av, OneSidedEdgeFilter::default())
+                reconstruct_one_sided_block(be, ws, scratch, block, base, angle, from_above, far, OneSidedMrl::default(), eff_av, OneSidedEdgeFilter::default())
             }
         }
     };
