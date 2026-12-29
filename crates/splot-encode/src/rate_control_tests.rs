@@ -1769,27 +1769,42 @@ fn vbr_limits_a_frame_to_what_it_can_repay() {
         is_screen: true,
         ..window[2]
     };
-    assert_eq!(vbr.frame_limit(&screen), None);
+    assert_eq!(vbr.frame_limit(&screen), Some(4 * 10_000));
+    let repeated = FramePlanInfo {
+        repeated_rows: true,
+        ..screen
+    };
+    assert_eq!(vbr.frame_limit(&repeated), None);
 }
 
-/// A key frame of screen content may take the 96 frame budgets that its plan
-/// allows, and a later one up to twice as many after frames that saved bits.
+/// A key frame of flat screen content may take up to 96 frame budgets, while
+/// unlearned Wave-1 screen inters keep a bounded limit; later keys keep headroom
+/// after savings and repeated-row scrolling inters remain unlimited.
 #[test]
 fn vbr_limits_a_screen_key_to_its_plan() {
     let mut vbr = Vbr::new(300, (30, 1)).unwrap();
     let window = |start: u64| {
         let screen = |i| FramePlanInfo {
             is_screen: true,
+            complexity: 100,
             ..plan(i, FrameType::Inter, 0)
         };
         let mut window: Vec<_> = (start..start + 8).map(screen).collect();
         window[0].frame_type = FrameType::Key;
+        window[0].complexity = 2_000;
         window
     };
     let first = window(0);
     vbr.plan_window(&first);
     assert_eq!(vbr.frame_limit(&first[0]), Some(96 * 10_000));
-    assert_eq!(vbr.frame_limit(&first[1]), None);
+    assert_eq!(vbr.frame_limit(&first[1]), Some(4 * 10_000));
+    assert_eq!(
+        vbr.frame_limit(&FramePlanInfo {
+            repeated_rows: true,
+            ..first[1]
+        }),
+        None
+    );
     for (i, info) in first.iter().enumerate() {
         let qindex = vbr.frame_qp(info);
         vbr.update(&stats(i as u64, qindex, 100));
@@ -2440,6 +2455,8 @@ fn coding_and_output_clocks_reconcile_to_ivf_payload() {
 
 #[path = "rate_control_allocator_tests.rs"]
 mod allocator_tests;
+#[path = "rate_control_opening_tests.rs"]
+mod opening_tests;
 #[path = "rate_control_padding_tests.rs"]
 mod padding;
 #[path = "rate_control_reservoir_tests.rs"]

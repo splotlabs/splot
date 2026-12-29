@@ -16,7 +16,7 @@ use crate::encoder_syntax::{
 };
 use crate::intra_frame::SourceResidualCoder;
 use crate::mode_decision::{codable, luma_prediction_satd};
-use crate::motion_search::MotionSearch;
+use crate::motion_search::{MotionSearch, one_sided_steps};
 use crate::preset::FrameKind;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda};
@@ -248,6 +248,49 @@ pub(crate) fn choose_leaf_shortlist(
 
     let choice = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, None)?;
     Ok(single_list(choice))
+}
+
+/// `comp` with one new vector moved by up to a quarter of a sample to where its
+/// average with the other list has the least SATD, below `satd`. Of two new
+/// vectors, the one whose own prediction is worse moves. `None` without a gain
+/// and for other modes.
+#[inline(never)]
+fn refine_new_vector(
+    syntax: &mut IntraTileSyntax,
+    costs: &mut BlockCosts<'_>,
+    leaf: &LeafBlock,
+    mut comp: CompoundModes,
+    satd: u64,
+) -> crate::tile_writer::Result<Option<(CompoundModes, u64)>> {
+    let steps: &[i32] = match syntax.mv_step() {
+        1 => &[2, 1],
+        2 => &[2],
+        _ => return Ok(None),
+    };
+    let mvs = syntax.inter_mvs(leaf, InterPrediction::Compound(comp));
+    let Some(mvs) = codable(mvs.map_err(Into::into))? else {
+        return Ok(None);
+    };
+    let mut lists = [(comp.refs.0, mvs[0]), (comp.refs.1, mvs[1])];
+    let moving = match comp.mode {
+        CompoundMode::NewNear => 0,
+        CompoundMode::NearNew => 1,
+        CompoundMode::NewNew => {
+            usize::from(costs.satd(syntax, lists[1])? > costs.satd(syntax, lists[0])?)
+        }
+        _ => return Ok(None),
+    };
+    let mut best = (satd, lists[moving].1);
+    one_sided_steps(steps, &mut best, |best, mv| {
+        lists[moving].1 = mv;
+        let satd = costs.average_satd(syntax, lists)?;
+        if satd < best.0 {
+            *best = (satd, mv);
+        }
+        Ok(satd)
+    })?;
+    comp.mvs[moving] = best.1;
+    Ok((best.0 < satd).then_some((comp, best.0)))
 }
 
 #[inline(never)]
@@ -660,6 +703,23 @@ fn inter_shortlist(
             }
         }
 
+        if let Some(ScoredCandidate { cost, satd, choice }) = slots.best_comp
+            && satd > area >> 1
+            && slots.best_inter().is_some_and(|best| best.cost == cost)
+            && let Some(InterPrediction::Compound(comp)) = choice.inter
+            && let Some((refined, satd)) = refine_new_vector(syntax, &mut costs, leaf, comp, satd)?
+        {
+            Slots::push_inter(
+                &mut slots.best_comp,
+                None,
+                (syntax, motion, leaf, rate_scale),
+                coder.trace.as_mut().map(|t| (t, lambda)),
+                InterPrediction::Compound(refined),
+                (satd, 0),
+                6,
+            )?;
+        }
+
         if let Some(ScoredCandidate {
             satd: best_comp_satd,
             choice:
@@ -906,4 +966,110 @@ pub(super) fn eval_compound_blend(
     })?;
     let best = costs.types.into_iter().flatten();
     Ok(best.min_by_key(|&(cost, _)| cost).map(|(_, blend)| blend))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gop::{frame_tools, plan};
+    use crate::headers::FrameFilterParams;
+    use crate::intra_frame::IntraFrameCoder;
+    use crate::padded_source::Source;
+    use crate::preset::{PRESETS, PresetContext};
+
+    /// A block that is the average of one reference as it is and of another one
+    /// that moved: from up to a quarter of a sample away, the new vector of
+    /// either list gets to the motion. There, and with no new vector, it stays.
+    /// List 0 is the second frame, the closest one.
+    #[test]
+    fn the_new_vector_of_a_compound_compensates_the_other_list() {
+        let mut config = crate::Config::new(64, 64);
+        config.rate_control = crate::RateControlMode::ConstantQp { qp: 20 };
+        let texture = |periods: (f64, f64), i: usize, width: usize, shift: (f64, f64)| {
+            let (x, y) = ((i % width) as f64 + shift.0, (i / width) as f64 + shift.1);
+            128.0 + 50.0 * (x / periods.0).sin() + 50.0 * (y / periods.1).sin()
+        };
+        let frame = |pts: u64, sample: &dyn Fn(usize, usize) -> f64| {
+            let sizes = config.plane_sizes().unwrap();
+            let planes = core::array::from_fn(|plane| {
+                let (width, height) = (sizes[plane].width(), sizes[plane].height());
+                (0..width * height)
+                    .map(|i| sample(i, width).round() as u16)
+                    .collect()
+            });
+            crate::SourceFrame::new(&config, pts, planes).unwrap()
+        };
+        let periods = [(3.0, 4.0), (4.5, 2.5)];
+        let (row, params) = (&PRESETS[5], PresetContext::default());
+        let mut coder = IntraFrameCoder::with_preset(&config, row).unwrap();
+        for (pts, periods) in (0..).zip(periods) {
+            let still = frame(pts, &|i, width| texture(periods, i, width, (0.0, 0.0)));
+            let step = plan(pts, config.keyint);
+            coder.encode_frame(&still, &step, 20).unwrap();
+        }
+        let references = &coder.state.references;
+        let tools = frame_tools((row, params), &coder.tiles, 20);
+        let core = plan(2, config.keyint)
+            .header(
+                &coder.sequence,
+                references,
+                20,
+                &FrameFilterParams::default(),
+                tools,
+            )
+            .unwrap();
+        let mut syntax = IntraTileSyntax::new(&coder.sequence, &core, references, 0).unwrap();
+        let root = syntax.superblock_root(0, 0);
+        syntax.begin_superblock(root);
+        let leaf = syntax.leaf(root).unwrap();
+        let lambda = Lambda::from_qindex(20, config.bit_depth).unwrap();
+        let motion = MotionVector { row: 11, col: -6 };
+        let shift = (f64::from(motion.col) / 8.0, f64::from(motion.row) / 8.0);
+
+        for (mode, moved) in [(CompoundMode::NewNear, 1), (CompoundMode::NearNew, 0)] {
+            let source = frame(2, &|i, width| {
+                let still = texture(periods[1 - moved], i, width, (0.0, 0.0));
+                f64::midpoint(texture(periods[moved], i, width, shift), still)
+            });
+            let source = Source::for_tile(&source, config.chroma, &syntax);
+            let search = MotionSearch::new(&syntax, &source, (row, params), lambda, Vec::new());
+            let search = search.unwrap().unwrap();
+            let mut costs = BlockCosts::new(&search, (0, 0, 64, 64));
+            for (dr, dc) in (-2..=2).flat_map(|dr| (-2..=2).map(move |dc| (dr, dc))) {
+                let list = 1 - moved;
+                let mut comp = CompoundModes {
+                    refs: (0, 1),
+                    mode,
+                    drl: [0, 0],
+                    mvs: [MotionVector::default(); 2],
+                    jmvd_scale_mode: 0,
+                    amvd: false,
+                    filter: InterpolationFilter::EightTap,
+                    optflow: false,
+                    refinemv: false,
+                    local_warp: false,
+                    blend: CompoundType::default(),
+                };
+                comp.mvs[list] = MotionVector {
+                    row: motion.row + dr,
+                    col: motion.col + dc,
+                };
+                let mut refine = |comp: CompoundModes| {
+                    let mvs = syntax.inter_mvs(&leaf, InterPrediction::Compound(comp));
+                    let mvs = mvs.unwrap();
+                    let satd = costs
+                        .average_satd(&syntax, [(0, mvs[0]), (1, mvs[1])])
+                        .unwrap();
+                    let refined = refine_new_vector(&mut syntax, &mut costs, &leaf, comp, satd);
+                    refined
+                        .unwrap()
+                        .map(|(comp, cost)| (comp.mvs[list], cost < satd))
+                };
+                let found = ((dr, dc) != (0, 0)).then_some((motion, true));
+                assert_eq!(refine(comp), found, "{mode:?} {dr} {dc}");
+                comp.mode = CompoundMode::NearNear;
+                assert_eq!(refine(comp), None);
+            }
+        }
+    }
 }
