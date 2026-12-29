@@ -16,8 +16,10 @@
 mod blend;
 mod ledger;
 mod opening;
+mod pricing;
 pub(crate) mod probe;
 use opening::Opening;
+use pricing::Pricing;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -438,6 +440,7 @@ pub struct Vbr {
     ledger: Option<Box<ledger::Ledger>>,
     opening: Opening,
     key_room: bool,
+    pricing: Pricing,
     log_window: bool,
     screen_ref_qp: u16,
     screen_key_weight: u128,
@@ -485,6 +488,7 @@ impl Vbr {
             ledger: None,
             opening: Opening::Legacy,
             key_room: false,
+            pricing: Pricing::Full,
             log_window: false,
             screen_ref_qp: u16::MAX,
             screen_key_weight: 0,
@@ -518,6 +522,7 @@ impl Vbr {
         }
         self.opening = Opening::from_source(config, self.frame_bits)?;
         self.key_room = std::env::var_os("SPLOT_RND_KEY_ROOM").is_some();
+        self.pricing = Pricing::trial()?;
         self.log_window = std::env::var_os("SPLOT_OBSERVE").is_some();
         let mean = match std::env::var("SPLOT_RND_ALLOC").as_deref() {
             Ok("book") => 0,
@@ -721,7 +726,15 @@ impl Vbr {
     /// those before the key do not pay it all.
     fn charge(&self, window: &[FramePlanInfo], info: &FramePlanInfo, bits: u64) -> u64 {
         let is_first = window.first().map(|f| f.frame_index) == Some(info.frame_index);
-        if info.frame_type != FrameType::Key || is_first || !self.budgets.is_empty() {
+        if info.frame_type != FrameType::Key || is_first {
+            return bits;
+        }
+        let pricing = if self.budgets.is_empty() {
+            Pricing::Spread
+        } else {
+            self.pricing
+        };
+        if matches!(pricing, Pricing::Full | Pricing::Split) {
             return bits;
         }
         let group = info.display_index..info.group_end;
@@ -730,7 +743,8 @@ impl Vbr {
         let carried = self.drift_limits.1 as u64 / self.frame_bits.max(1);
         let frames = info.group_end.saturating_sub(info.display_index);
         let frames = frames.min(carried).max(seen);
-        (u128::from(bits) * u128::from(seen) / u128::from(frames)) as u64
+        let grant = || self.budget(info.display_index);
+        pricing.quote(bits, grant, seen, frames)
     }
 
     /// The lowest base at which the budget pays every [`Self::charge`].
@@ -982,6 +996,7 @@ impl RateController for Vbr {
     /// a clip has none.
     /// A screen group with sustained motion uses the residual fit for inter frames.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
+        let window = self.pricing.before_boundary(window);
         let Some((first, rest)) = window.split_first() else {
             return;
         };

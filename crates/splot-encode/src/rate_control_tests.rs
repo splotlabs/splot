@@ -54,6 +54,38 @@ fn a_key_ahead_shares_its_cost_with_its_group() {
 }
 
 #[test]
+fn weighted_boundary_preserves_a_key_at_the_front_and_ignores_later_keys() {
+    let rows = [
+        plan(0, FrameType::Key, 0),
+        plan(1, FrameType::Inter, 0),
+        plan(2, FrameType::Key, 0),
+        plan(3, FrameType::Inter, 0),
+    ];
+    for (start, n) in [(0, 2), (1, 1), (2, 2), (3, 1), (4, 0)] {
+        for price in [
+            Pricing::Full,
+            Pricing::Spread,
+            Pricing::Reserve,
+            Pricing::Excess,
+            Pricing::Split,
+        ] {
+            let win = price.before_boundary(&rows[start..]);
+            assert_eq!(
+                win.len(),
+                if price == Pricing::Split {
+                    n
+                } else {
+                    rows.len() - start
+                }
+            );
+            if !win.is_empty() {
+                assert_eq!(win[0].display_index, start as u64);
+            }
+        }
+    }
+}
+
+#[test]
 fn weighted_motion_model_uses_the_opening_displays_in_coding_order() {
     let screen = |i, kind| FramePlanInfo {
         is_screen: true,
