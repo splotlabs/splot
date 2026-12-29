@@ -14,6 +14,7 @@
 //! values of `k` for flat and detailed frames. All decisions use integers.
 
 mod blend;
+mod domain;
 mod ledger;
 mod opening;
 pub(crate) mod probe;
@@ -838,11 +839,15 @@ impl Vbr {
 
     /// The lowest base at which the budget pays every [`Self::charge`].
     fn fit_window(&self, window: &[FramePlanInfo], budget: u64, max: u16) -> u16 {
-        first_fitting_qindex(1, max, |base| {
+        let picked = first_fitting_qindex(1, max, |base| {
             let mut sizes = window.iter().zip(self.plan_sizes(base, window));
             let debit = |left: u64, (info, bits)| left.checked_sub(self.charge(window, info, bits));
             sizes.try_fold(budget, debit).is_some()
-        })
+        });
+        if self.log_window && std::env::var_os("SPLOT_RND_DOMAIN").is_some() {
+            domain::audit(self, window, budget, max, picked);
+        }
+        picked
     }
 
     /// The position of the frame in the open plan, if all frames before it are coded

@@ -34,6 +34,56 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
     }
 }
 
+#[test]
+fn weighted_step_search_holds_for_every_fixed_base_reference() {
+    let vbr = Vbr::new(120, (30, 1)).unwrap().with_first_pass(&[1, 1]);
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let max = max_qindex(bit_depth);
+        for layer in [0, 1, 2, 3] {
+            for is_screen in [false, true] {
+                let info = FramePlanInfo {
+                    bit_depth,
+                    layer,
+                    is_screen,
+                    min_complexity: 6144,
+                    complexity: 6145,
+                    intra_complexity: 960_000,
+                    ..plan(1, FrameType::Inter, 0)
+                };
+                for reference in 1..=max {
+                    let mut last = u64::MAX;
+                    for q in 1..=max {
+                        let price = vbr.predict_from(Some(reference), &info, q);
+                        assert!(price <= last);
+                        last = price;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn weighted_step_audit_detects_a_moving_reference_skip() {
+    let vbr = Vbr::new(120, (30, 1)).unwrap().with_first_pass(&[1, 1]);
+    for (bit_depth, shift) in [(BitDepth::Eight, 0), (BitDepth::Ten, 48)] {
+        let base = |index, offset| FramePlanInfo {
+            min_complexity: 6144,
+            complexity: 6144,
+            intra_complexity: 960_000,
+            bit_depth,
+            ..plan(index, FrameType::Inter, offset)
+        };
+        let window = [base(0, -8), base(1, -24)];
+        let max = highest_base(&window, bit_depth);
+        let prices = domain::prices(&vbr, &window, max);
+        let start = 128 + usize::from(shift);
+        assert_eq!(&prices[start..start + 5], &[1005, 1005, 1006, 1007, 974]);
+        assert!(prices[..start].iter().all(|&price| price > 1005));
+        assert_eq!(vbr.fit_window(&window, 1005, max), 133 + shift);
+    }
+}
+
 /// A key ahead in the window costs the frames before it only the window's share
 /// of its group. With a first pass each frame has a budget of its own.
 #[test]
