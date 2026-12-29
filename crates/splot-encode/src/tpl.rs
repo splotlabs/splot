@@ -753,6 +753,16 @@ mod tests {
     }
 
     fn model(shift: usize) -> Vec<TplFrame> {
+        model_with(
+            shift,
+            TplOptions {
+                layered: true,
+                ..TplOptions::default()
+            },
+        )
+    }
+
+    fn model_with(shift: usize, options: TplOptions) -> Vec<TplFrame> {
         let config = Config::new(64, 64);
         let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
         let frames: Vec<_> = (0..5)
@@ -761,20 +771,61 @@ mod tests {
         for (index, frame) in (0..).zip(&frames) {
             lookahead.push(frame, index);
         }
-        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 4);
-        let plan: Vec<GopFrame> = [1, 4]
-            .into_iter()
+        let lengths: &[usize] = if options.low_delay { &[1; 5] } else { &[1, 4] };
+        let mut planner = GopPlanner::new(
+            NonZeroU32::new(100).unwrap(),
+            if options.low_delay { 1 } else { 4 },
+        );
+        assert_eq!(planner.low_delay_hierarchy(), options.low_delay);
+        let plan: Vec<GopFrame> = lengths
+            .iter()
+            .copied()
             .flat_map(|len| planner.plan(len).unwrap())
             .filter_map(|step| match step {
                 GopStep::Code(frame) => Some(frame),
                 GopStep::ShowExisting { .. } => None,
             })
             .collect();
-        let options = TplOptions {
-            layered: true,
-            ..TplOptions::default()
-        };
         analyze(&mut lookahead, &plan, None, options)
+    }
+
+    #[test]
+    fn frame_signal_does_not_change_block_importance_or_complexity() {
+        for xpsnr_aq in [0, 50] {
+            for shift in [0, 2] {
+                for low_delay in [false, true] {
+                    let frames = |frame_signal| {
+                        model_with(
+                            shift,
+                            TplOptions {
+                                frame_signal,
+                                xpsnr_aq,
+                                low_delay,
+                                layered: !low_delay,
+                                noise: quantization_noise(150, BitDepth::Eight),
+                                ..TplOptions::default()
+                            },
+                        )
+                    };
+                    let reference = frames(FrameSignal::Cost);
+                    assert!(reference.iter().any(|f| f.qindex_offset != 0));
+                    for signal in [FrameSignal::Neutral, FrameSignal::Half, FrameSignal::Noise] {
+                        let mut changed = frames(signal);
+                        assert_eq!(changed.len(), reference.len());
+                        for (a, b) in reference.iter().zip(&mut changed) {
+                            if signal != FrameSignal::Noise {
+                                assert_eq!(
+                                    b.qindex_offset,
+                                    signal.apply(i32::from(a.qindex_offset))
+                                );
+                            }
+                            b.qindex_offset = a.qindex_offset;
+                            assert_eq!(a, b);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The fast analysis gives the rate control the unit of the full one, at
@@ -1074,6 +1125,7 @@ mod tests {
         assert_eq!(FrameSignal::Cost.octaves(900, &logs), 900);
         for offset in -48..=48 {
             assert_eq!(FrameSignal::Cost.apply(offset), offset as i16);
+            assert_eq!(FrameSignal::Noise.apply(offset), offset as i16);
             assert_eq!(FrameSignal::Neutral.apply(offset), 0);
             assert_eq!(FrameSignal::Half.apply(offset), (offset / 2) as i16);
         }
