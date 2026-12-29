@@ -50,6 +50,33 @@ class Transfers(unittest.TestCase):
         rows[0]["tail_bits"] = 20
         self.assertIsNone(m.cost(rows, 1)["left_ratio"])
 
+    def test_log_interpolation_of_bursts_and_tails(self):
+        points = [
+            {
+                "actual_kbps": 2**i,
+                "xpsnr_y": 10 + i,
+                "xpsnr_611": 9 + i,
+                "worst_s_y": 8 + i,
+                "last_s_y": 9 + i,
+                "peak_bits": 80 * (i + 1),
+                "p95_bits": 40 * (i + 1),
+                "p95_jump_y": 3 - i * 0.25,
+            }
+            for i in range(7)
+        ]
+        x = dict(points[2], actual_kbps=2**1.5)
+        z = m.residual(points, x)
+        self.assertAlmostEqual(z["linear_xpsnr_y"], 0.5)
+        self.assertAlmostEqual(z["delta_worst_s_y"], 0.5)
+        self.assertAlmostEqual(z["delta_last_s_y"], 0.5)
+        self.assertAlmostEqual(z["delta_p95_jump_y"], -0.125)
+        self.assertAlmostEqual(z["ratio_peak_bits"], 1.2)
+        self.assertAlmostEqual(z["ratio_p95_bits"], 1.2)
+        with self.assertRaisesRegex(ValueError, "nonfinite"):
+            m.residual(points, dict(x, last_s_y=math.inf))
+        with self.assertRaisesRegex(ValueError, "zero packet"):
+            m.residual([dict(r, peak_bits=0) for r in points], x)
+
     def test_only_exact_visible_key_boundary_is_accepted(self):
         with TemporaryDirectory() as target:
             path = Path(target) / "out.ivf"

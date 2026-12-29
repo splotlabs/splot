@@ -17,6 +17,7 @@ from measure import digest, ivf, rate_metrics, read_csv, temporal, verify_input
 from tables import save
 
 RATES = (250, 500, 1000, 2000)
+DENSE = (250, 354, 500, 707, 1000, 1414, 2000)
 BASE = "118106b4c17b1cf9e760915d5e746fa1f3bab331d81a4b08c3e221df1ce99684"
 CUT = 120
 LENGTH = 130
@@ -147,7 +148,7 @@ def residual(anchor, row):
     from scipy.interpolate import PchipInterpolator
 
     rates = np.log([p["actual_kbps"] for p in anchor])
-    if len(rates) != 4 or not np.all(np.diff(rates) > 0):
+    if len(rates) not in (4, 7) or not np.all(np.diff(rates) > 0):
         raise ValueError("expected ordered rate grid")
     x = math.log(row["actual_kbps"])
     if x < rates[0] - 1e-13 or x > rates[-1] + 1e-13:
@@ -162,6 +163,20 @@ def residual(anchor, row):
         z = np.polynomial.Polynomial.fit(rates, points, deg=3)(x)
         result["delta_" + k] = float(row[k] - y)
         result["cubic_" + k] = float(row[k] - z)
+        if len(rates) == 7:
+            result["linear_" + k] = float(row[k] - np.interp(x, rates, points))
+    if len(rates) == 7:
+        for k in ("worst_s_y", "last_s_y", "p95_jump_y", "peak_bits", "p95_bits"):
+            points = [p[k] for p in anchor]
+            if not all(map(math.isfinite, [row[k], *points])):
+                raise ValueError("nonfinite temporal score")
+            value = float(np.interp(x, rates, points))
+            if k.endswith("_bits"):
+                if value <= 0:
+                    raise ValueError("zero packet size")
+                result["ratio_" + k] = row[k] / value
+            else:
+                result["delta_" + k] = row[k] - value
     return result
 
 
@@ -241,12 +256,13 @@ def verify(dest, a, b, row, checks):
     row["verification_sha256"] = digest(receipt)
 
 
-def run(root, output, screen):
+def run(root, output, screen, dense=False):
     rows, gains = [], []
+    rates = DENSE if dense else RATES
     for name in ("FourPeople", "Bayshore", "BlueSky"):
-        sources = [donor(root, name, k) for k in RATES]
+        sources = [donor(root, name, k) for k in rates]
         baseline = [diagnostic(a, a) for a in sources]
-        gains.extend(cost(baseline, i) for i in (1, 2))
+        gains.extend(cost(baseline, i) for i in range(1, len(rates) - 1))
         checks = {}
         for a, b in sorted(itertools.product(sources, repeat=2), key=lambda p: p[0] is not p[1]):
             point = diagnostic(a, b)
@@ -256,6 +272,8 @@ def run(root, output, screen):
             rows.append(point)
         print(name, len(rows), "points", "simulated" if screen else "verified", flush=True)
     suffix = "preview" if screen else "verified"
+    if dense:
+        suffix += "-dense"
     save(output / (suffix + ".csv"), rows, list(rows[0]))
     save(output / (suffix + "-gains.csv"), gains, list(gains[0]))
 
@@ -264,6 +282,7 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("root", type=Path)
     cli.add_argument("output", type=Path)
+    cli.add_argument("--dense", action="store_true", help="compare all seven donor rates")
     cli.add_argument(
         "--screen",
         action="store_true",
@@ -271,4 +290,4 @@ if __name__ == "__main__":
     )
     args = cli.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    run(args.root, args.output, args.screen)
+    run(args.root, args.output, args.screen, args.dense)
