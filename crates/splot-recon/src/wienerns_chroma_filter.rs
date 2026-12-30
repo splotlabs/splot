@@ -513,31 +513,22 @@ fn downsample_luma_mode<S: Simd, T: LumaSimdSource + crate::ReconSample, const M
 ) -> Result<()> {
     let get_row =
         |idx: usize| row_slice(source, 0, idx, source_width).ok_or(len_err(source_width, 0));
-    let rows_at = |r: usize| -> Result<(&[T], &[T])> {
-        let top = get_row(r)?;
-        Ok((
-            top,
-            if mode_blends_rows::<MODE>() {
-                get_row(r + 1)?
-            } else {
-                top
-            },
-        ))
-    };
-    let Some(bounds) = clipped else {
-        let scale_y = scale_y as usize;
-        for (r, out) in output.chunks_exact_mut(output_stride).enumerate() {
-            let (top, bot) = rows_at(scale_y * r)?;
-            downsample_luma_row::<S, T, MODE>(simd, out, top, bot)?;
-        }
-        return Ok(());
-    };
-    let (first_y, last_y) = bounds.row_range()?;
+    let (scale_y, y_bounds) = (
+        scale_y as usize,
+        clipped.map(ClippedLumaBounds::row_range).transpose()?,
+    );
     for (row, out) in output.chunks_exact_mut(output_stride).enumerate() {
-        let source_y = (row * scale_y as usize).clamp(first_y, last_y);
-        let (top_row, bot_row) = rows_at(source_y)?;
-        downsample_luma_row::<S, T, MODE>(simd, out, top_row, bot_row)?;
-        extend_clipped::<_, _, MODE>(simd, out, top_row, bot_row, bounds)?;
+        let sy = y_bounds.map_or(scale_y * row, |(lo, hi)| (scale_y * row).clamp(lo, hi));
+        let top = get_row(sy)?;
+        let bot = if mode_blends_rows::<MODE>() {
+            get_row(sy + 1)?
+        } else {
+            top
+        };
+        downsample_luma_row::<S, T, MODE>(simd, out, top, bot)?;
+        if let Some(bounds) = clipped {
+            extend_clipped(out, top, bot, bounds, MODE)?;
+        }
     }
     Ok(())
 }
@@ -548,24 +539,22 @@ impl ClippedLumaBounds {
         let first_y = 0isize.saturating_sub(self.luma_origin_y).max(0) as usize;
         let last_y = usize::try_from(self.luma_last_y.saturating_sub(self.luma_origin_y))
             .map_err(|_| ovf("Wiener NS chroma padded luma source y"))?;
-
         Ok((first_y, last_y))
     }
 }
 
-#[inline(always)]
-fn extend_clipped<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
-    simd: S,
+#[cold]
+#[inline(never)]
+fn extend_clipped<T: crate::ReconSample>(
     out: &mut [u16],
     top_row: &[T],
     bot_row: &[T],
     bounds: ClippedLumaBounds,
+    mode: u8,
 ) -> Result<()> {
-    let aligned =
-        bounds.luma_start_x.abs_diff(bounds.luma_origin_x) == bounds.start * mode_step::<MODE>();
-    let edge = |x: isize| -> Result<u16> {
-        clamped_edge_sample::<S, T, MODE>(simd, top_row, bot_row, x, bounds.luma_origin_x)
-    };
+    let step = if mode == MODE_COPY { 1 } else { 2 };
+    let aligned = bounds.luma_start_x.abs_diff(bounds.luma_origin_x) == bounds.start * step;
+    let edge = |x: isize| clamped_edge_sample(top_row, bot_row, x, bounds.luma_origin_x, mode);
     if bounds.start != 0 {
         let value = if aligned && bounds.start < bounds.end {
             out[bounds.start]
@@ -580,13 +569,12 @@ fn extend_clipped<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u
     Ok(())
 }
 
-#[inline(always)]
-fn clamped_edge_sample<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
-    simd: S,
+fn clamped_edge_sample<T: crate::ReconSample>(
     top_row: &[T],
     bottom_row: &[T],
     luma_x: isize,
     luma_origin_x: isize,
+    mode: u8,
 ) -> Result<u16> {
     const CTX: &str = "Wiener NS chroma padded luma source x";
     let source_x = luma_x
@@ -594,17 +582,21 @@ fn clamped_edge_sample<S: Simd, T: LumaSimdSource + crate::ReconSample, const MO
         .and_then(|o| usize::try_from(o).ok())
         .ok_or(ovf(CTX))?;
     let end = source_x
-        .checked_add(1 + usize::from(MODE == MODE_BLEND_BOX))
+        .checked_add(1 + usize::from(mode == MODE_BLEND_BOX))
         .ok_or(ovf(CTX))?;
     let top = top_row.get(source_x..end).ok_or(len_err(0, 0))?;
-    let bot = if mode_blends_rows::<MODE>() {
+    let blends = mode == MODE_BLEND_VERTICAL || mode == MODE_BLEND_BOX;
+    let bot = if blends {
         bottom_row.get(source_x..end).ok_or(len_err(0, 0))?
     } else {
         top
     };
-    let mut out = [0u16; 1];
-    downsample_luma_row::<S, T, MODE>(simd, &mut out, top, bot)?;
-    Ok(out[0])
+    let (t0, b0) = (u32::from(top[0].to_u16()), u32::from(bot[0].to_u16()));
+    Ok(match mode {
+        MODE_BLEND_VERTICAL => (t0 + b0) >> 1,
+        MODE_BLEND_BOX => (t0 + u32::from(top[1].to_u16()) + b0 + u32::from(bot[1].to_u16())) >> 2,
+        _ => t0,
+    } as u16)
 }
 
 #[expect(
