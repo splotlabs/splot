@@ -246,3 +246,53 @@ fn partial_final_gops_drained_overdraw_and_unaffected_modes() {
         }
     }
 }
+
+#[test]
+fn hinted_ending_multi_frame_window_keeps_tail_floor_under_mild_overdraw() {
+    let hint_plan = |i: u64, hint: u64| FramePlanInfo {
+        window_extent: StreamExtent::Hint(hint),
+        conserved_budget: None,
+        queue_boundary: false,
+        ..plan(i, FrameType::Inter, 0)
+    };
+
+    let mut multi = Vbr::new(96, (30, 1)).unwrap();
+    multi.planned_end = 96;
+    multi.spend(30_200, 3_200);
+    let tail3: Vec<_> = (93..96).map(|i| hint_plan(i, 96)).collect();
+    multi.plan_window(&tail3);
+    let base_multi = multi.frame_qp(&tail3[0]);
+    assert!(
+        base_multi < max_qindex(BitDepth::Eight),
+        "multi-frame Hint ending clamped to max_qindex: base={base_multi}"
+    );
+    assert_eq!(multi.open.budget, 9_600 / 8);
+
+    let mut single = Vbr::new(96, (30, 1)).unwrap();
+    single.planned_end = 96;
+    single.spend(10_000, 3_200);
+    let tail1 = [hint_plan(95, 96)];
+    single.plan_window(&tail1);
+    assert_eq!(single.open.budget, 0);
+    assert_eq!(single.frame_qp(&tail1[0]), max_qindex(BitDepth::Eight));
+
+    let mut severe = Vbr::new(96, (30, 1)).unwrap();
+    severe.planned_end = 96;
+    severe.spend(90_000, 3_200);
+    severe.plan_window(&tail3);
+    assert_eq!(severe.open.budget, 0);
+
+    let mut wide = Vbr::new(96, (30, 1)).unwrap();
+    wide.planned_end = 96;
+    wide.spend(80_000, 3_200);
+    let tail12: Vec<_> = (84..96).map(|i| hint_plan(i, 96)).collect();
+    wide.plan_window(&tail12);
+    assert_eq!(wide.open.budget, 0);
+
+    let mut cbr = Cbr::new(96, (500, 250), (30, 1)).unwrap();
+    cbr.vbr.planned_end = 96;
+    cbr.vbr.spend(30_200, 3_200);
+    cbr.plan_window(&tail3);
+    assert_eq!(cbr.vbr.open.budget, 0);
+    assert_eq!(cbr.frame_qp(&tail3[0]), max_qindex(BitDepth::Eight));
+}
