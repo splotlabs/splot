@@ -257,22 +257,25 @@ const fn master_weight(bnd: usize, dir: usize, col: usize, row: usize) -> u16 {
     (if dist >= 0 { w } else { 16 - w }) << 2
 }
 
-const fn master_masks<const LEN: usize>(bnd: usize, first_row: usize) -> [[u8; LEN]; WEDGE_ANGLES] {
-    let (mut masks, mut ang) = ([[0; LEN]; WEDGE_ANGLES], 0);
-    while ang < WEDGE_ANGLES {
-        let mut i = 0;
-        while i < LEN {
+fn master_masks(bnd: usize, first_row: usize, len: usize) -> Box<[u8]> {
+    let mut masks = vec![0u8; WEDGE_ANGLES * len];
+    for ang in 0..WEDGE_ANGLES {
+        let dst = &mut masks[ang * len..(ang + 1) * len];
+        for (i, slot) in dst.iter_mut().enumerate() {
             let (x, y) = (i % MASK_MASTER_SIZE, first_row + i / MASK_MASTER_SIZE);
-            masks[ang][i] = master_weight(bnd, ang, x, y) as u8;
-            i += 1;
+            *slot = master_weight(bnd, ang, x, y) as u8;
         }
-        ang += 1;
     }
-    masks
+    masks.into_boxed_slice()
 }
-static SHARP_MASKS: [[u8; 32 * MASK_MASTER_SIZE]; WEDGE_ANGLES] =
-    master_masks(0, SHARP_MASK_FIRST_ROW);
-static SMOOTH_MASKS: [[u8; MASK_MASTER_SIZE * MASK_MASTER_SIZE]; WEDGE_ANGLES] = master_masks(1, 0);
+
+const SHARP_MASK_LEN: usize = 32 * MASK_MASTER_SIZE;
+const SMOOTH_MASK_LEN: usize = MASK_MASTER_SIZE * MASK_MASTER_SIZE;
+
+static SHARP_MASKS: std::sync::LazyLock<Box<[u8]>> =
+    std::sync::LazyLock::new(|| master_masks(0, SHARP_MASK_FIRST_ROW, SHARP_MASK_LEN));
+static SMOOTH_MASKS: std::sync::LazyLock<Box<[u8]>> =
+    std::sync::LazyLock::new(|| master_masks(1, 0, SMOOTH_MASK_LEN));
 
 fn wedge_window(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<(&'static [u8], usize)> {
     let bad_index = ovf("interintra wedge index");
@@ -285,10 +288,16 @@ fn wedge_window(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<(&'stati
             .ok_or(ovf("wedge mask block size"))
     };
     let (row, col) = (start(yo, lh)?, start(xo, lw)?);
-    let (master, row): (&[u8], _) = if lw <= 16 && lh <= 16 {
-        (&SHARP_MASKS[dir], row - SHARP_MASK_FIRST_ROW)
+    let (master, row): (&'static [u8], _) = if lw <= 16 && lh <= 16 {
+        (
+            &SHARP_MASKS[dir * SHARP_MASK_LEN..(dir + 1) * SHARP_MASK_LEN],
+            row - SHARP_MASK_FIRST_ROW,
+        )
     } else {
-        (&SMOOTH_MASKS[dir], row)
+        (
+            &SMOOTH_MASKS[dir * SMOOTH_MASK_LEN..(dir + 1) * SMOOTH_MASK_LEN],
+            row,
+        )
     };
     let base = row * MASK_MASTER_SIZE + col;
     let len = lh.saturating_sub(1) * MASK_MASTER_SIZE + lw;

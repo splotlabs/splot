@@ -18,22 +18,18 @@ const fn offset(width: usize, height: usize) -> usize {
 
 /// The inverse of the 2D scan, packed by width, then height. Each smaller
 /// power-of-two side contributes to a prefix of total length `side - 4`.
-static RANKS: [u16; SIDES * SIDES] = {
-    let mut ranks = [0; SIDES * SIDES];
-    let mut shape = 0;
-    while shape < 16 {
+static RANKS: std::sync::LazyLock<Box<[u16]>> = std::sync::LazyLock::new(|| {
+    let mut ranks = vec![0u16; SIDES * SIDES].into_boxed_slice();
+    for shape in 0..16 {
         let (wi, hi) = (shape / 4, shape % 4);
         let (width, height) = (4 << wi, 4 << hi);
-        let mut rank = 0;
-        while rank < width * height {
+        for rank in 0..width * height {
             let at = coefficient_scan_position(wi, hi, TransformClass::TwoD, rank);
             ranks[offset(width, height) + at as usize] = rank as u16;
-            rank += 1;
         }
-        shape += 1;
     }
     ranks
-};
+});
 
 /// Quantization checked the shape and both output lengths. All three
 /// scans start at DC and end at the bottom right corner.
