@@ -1713,6 +1713,22 @@ fn a_retry_that_wastes_the_room_is_followed_by_a_finer_one() {
     assert_eq!(fit(sizes, 160, cliff), [(160, 100)]);
 }
 
+/// The sizes of a frame at preset 2 where a coarser retry took more bits: the next retry
+/// went to `MaxQ` and stayed there with 1992 bits.
+#[test]
+fn a_retry_sent_to_the_maximum_by_noise_is_followed_by_a_finer_one() {
+    let depth = BitDepth::Eight;
+    let sizes = 216_628..=433_256;
+    let bits = |q| match q {
+        96 => 438_536,
+        97 => 479_128,
+        _ => 480_040 * step(92, depth) / step(q, depth),
+    };
+    let tries = fit(sizes.clone(), 92, bits);
+    assert_eq!(tries[3].0, max_qindex(depth), "{tries:?}");
+    assert!(sizes.contains(&tries.last().unwrap().1), "{tries:?}");
+}
+
 /// Bits that fall slower than `1 / step`, that rise between two tries, that
 /// close in on the room from above, or that never fit: the last try fits the
 /// room or is at `MaxQ`, within `MAX_RECODES + 8` retries.
@@ -2176,8 +2192,6 @@ fn stream_extent_separates_hint_from_verified_length() {
 /// [`Ledger`] overlap, sibling replacement, and reservation cancellation.
 #[test]
 fn ledger_overlap_and_sibling() {
-    use crate::rate_control::ledger::Ledger;
-
     let mut book = Ledger::new(1_000_000);
     for token in [1, 2, 3] {
         book.admit(token, 250_000, 0, true).unwrap();
@@ -2195,7 +2209,7 @@ fn ledger_overlap_and_sibling() {
 /// on strict commit, and rejects duplicate commits.
 #[test]
 fn ledger_retries_and_future_floor() {
-    use crate::rate_control::ledger::{Ledger, LedgerError};
+    use crate::rate_control::ledger::LedgerError;
 
     let mut book = Ledger::new(1_000);
     book.admit(0, 500, 350, true).unwrap();
@@ -2230,8 +2244,6 @@ fn ledger_retries_and_future_floor() {
 /// [`Ledger`] preserves signed overdraw without unsigned wrap or clamping.
 #[test]
 fn ledger_signed_overdraw() {
-    use crate::rate_control::ledger::Ledger;
-
     let mut book = Ledger::new(100);
     book.admit(0, 100, 0, true).unwrap();
     book.attempt(0, 128, true, false, 0).unwrap();
@@ -2242,8 +2254,6 @@ fn ledger_signed_overdraw() {
 /// Worker completion order does not alter coding-order [`Ledger`] commits or balance.
 #[test]
 fn ledger_completion_order() {
-    use crate::rate_control::ledger::Ledger;
-
     let permutations = [
         [0usize, 1, 2],
         [0, 2, 1],
