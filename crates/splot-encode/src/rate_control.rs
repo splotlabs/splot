@@ -1657,7 +1657,8 @@ pub(crate) const MAX_RECODES: usize = 3;
 /// far, or `None` when the last stays. While all tries are too large for `sizes`, the
 /// retry is a [`coarser`] one. When a retry is too small, the next search between it
 /// and the coarsest that is too large, with `log2(bits)` linear in qindex. After
-/// [`MAX_RECODES`] the finest that fits stays.
+/// [`MAX_RECODES`] the finest that fits stays, but the first that fits gets two finer
+/// ones in any case: size noise can send the retry before it straight to `MaxQ`.
 pub(crate) fn recode_qindex(
     tries: &[(u16, u64)],
     sizes: RangeInclusive<u64>,
@@ -1672,7 +1673,8 @@ pub(crate) fn recode_qindex(
         return coarser(tries, room.max(1), bit_depth);
     };
     let &(low, large) = tries.iter().filter(|t| t.1 > room && t.0 < high).max()?;
-    if tries.len() > MAX_RECODES || high - low < 2 {
+    let since_fit = tries.iter().skip_while(|t| t.1 > room).count();
+    if (tries.len() > MAX_RECODES && since_fit > 2) || high - low < 2 {
         return (last > room).then_some(high);
     }
     let fall = log2_q8(large) - log2_q8(small);

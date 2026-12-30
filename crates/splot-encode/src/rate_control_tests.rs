@@ -1704,6 +1704,22 @@ fn a_retry_that_wastes_the_room_is_followed_by_a_finer_one() {
     assert_eq!(fit(sizes, 160, cliff), [(160, 100)]);
 }
 
+/// The sizes of a frame at preset 2 where a coarser retry took more bits: the next retry
+/// went to `MaxQ` and stayed there with 1992 bits.
+#[test]
+fn a_retry_sent_to_the_maximum_by_noise_is_followed_by_a_finer_one() {
+    let depth = BitDepth::Eight;
+    let sizes = 216_628..=433_256;
+    let bits = |q| match q {
+        96 => 438_536,
+        97 => 479_128,
+        _ => 480_040 * step(92, depth) / step(q, depth),
+    };
+    let tries = fit(sizes.clone(), 92, bits);
+    assert_eq!(tries[3].0, max_qindex(depth), "{tries:?}");
+    assert!(sizes.contains(&tries.last().unwrap().1), "{tries:?}");
+}
+
 /// Bits that fall slower than `1 / step`, that rise between two tries, that
 /// close in on the room from above, or that never fit: the last try fits the
 /// room or is at `MaxQ`, within `MAX_RECODES + 8` retries.
