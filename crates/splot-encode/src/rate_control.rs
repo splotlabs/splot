@@ -153,7 +153,7 @@ pub trait RateController {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstantQp {
     /// The quantizer index of every frame. A frame with trellis-coded
-    /// quantization codes a `base_q_idx` up to 2 steps higher.
+    /// quantization codes a `base_q_idx` up to 2 steps higher, or 4 with 10 bits.
     pub qp: u16,
 }
 
@@ -1370,10 +1370,17 @@ impl RateController for Vbr {
             };
             let drift = self.window_drift(window, ending);
             let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));
-            target.saturating_sub(repaid as i64).clamp(
-                least_budget(target as u64, ending) as i64,
-                target.saturating_mul(2),
-            )
+            let rem = i128::from(target) - repaid;
+            let least = if ending
+                && self.horizon != 1
+                && (2..=8).contains(&window.len())
+                && rem >= -i128::from(target).saturating_mul(4)
+            {
+                target / 8
+            } else {
+                least_budget(target as u64, ending) as i64
+            };
+            rem.clamp(i128::from(least), i128::from(target).saturating_mul(2)) as i64
         };
         let max = highest_base(window, first.bit_depth);
         let finite_small_tail =

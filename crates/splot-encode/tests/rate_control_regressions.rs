@@ -13,8 +13,9 @@ use splot_core::types::ObuType;
 use splot_decode::{DataProps, Decoder, DecoderSettings, SendStatus};
 use splot_encode::ivf::IvfWriter;
 use splot_encode::{
-    BitDepth, Config, Crf, Encoder, Error, FramePlanInfo, FrameStats, Packet, Preset,
-    RateControlMode, RateController, SourceFrame, ThreadCount, TileLayout, max_qindex,
+    BitDepth, Config, ContentClass, Crf, Encoder, Error, FirstPass, FramePlanInfo, FrameStats,
+    Packet, Preset, RateControlMode, RateController, SourceFrame, ThreadCount, TileLayout,
+    max_qindex,
 };
 
 fn base_config(width: u32, height: u32, bit_depth: BitDepth, rc: RateControlMode) -> Config {
@@ -582,4 +583,492 @@ fn fractional_fps_reconfigure_partial_gops_and_validation() {
         bad.validate(),
         Err(Error::InvalidFrameRate { .. })
     ));
+}
+
+fn screen_frame(cfg: &Config, index: u64, scroll_rows: bool) -> SourceFrame {
+    let sizes = cfg.plane_sizes().unwrap();
+    let t = index as usize;
+    let mut planes = Vec::with_capacity(3);
+    for (p_idx, size) in sizes.into_iter().enumerate() {
+        let (width, height) = (size.width(), size.height());
+        let mut samples = Vec::with_capacity(width * height);
+        let box_x = if scroll_rows {
+            (t * 5) % (width.saturating_sub(24).max(1))
+        } else {
+            8
+        };
+        let box_y = if scroll_rows {
+            height / 4 + ((t * 3) % (height / 2).max(1))
+        } else {
+            height / 4
+        };
+        for at in 0..width * height {
+            let (x, y) = (at % width, at / width);
+            let val = if p_idx != 0 {
+                if (x >= box_x && x < box_x + 24) && (y >= box_y && y < box_y + 16) {
+                    160
+                } else {
+                    128
+                }
+            } else if y < height / 6 {
+                if (x / 16) % 2 == 0 { 40 } else { 210 }
+            } else if (x >= box_x && x < box_x + 144) && (y >= box_y && y < box_y + 80) {
+                let (tx, ty) = ((x - box_x) as u32, (y - box_y) as u32);
+                let hash = ((tx.wrapping_mul(7919) ^ ty.wrapping_mul(104_729))
+                    .wrapping_mul(2_654_435_761))
+                    >> 26;
+                20 + (hash as usize) * 3
+            } else {
+                235 - ((x / 32 + y / 32) % 2) * 15
+            };
+            samples.push(val as u16);
+        }
+        planes.push(samples);
+    }
+    SourceFrame::new(cfg, index, planes.try_into().unwrap()).unwrap()
+}
+
+fn textured_frame(cfg: &Config, pts: u64, shift: usize, scene: u32) -> SourceFrame {
+    let sizes = cfg.plane_sizes().unwrap();
+    let mut planes = Vec::with_capacity(3);
+    for (p, size) in sizes.iter().enumerate() {
+        let mut buf = vec![128u16; size.width() * size.height()];
+        for y in 0..size.height() {
+            for x in 0..size.width() {
+                let u = (x + 1000 - shift) as u32;
+                let v = y as u32;
+                let noise =
+                    ((u / 3 * 7 + v / 3 * 13).wrapping_mul(2_654_435_761 + 6 * scene)) >> 28;
+                let grad = (u * u / (9 + 4 * scene) + v * 5) % 97;
+                buf[y * size.width() + x] = (20 + (grad + noise) / (p as u32 + 1)) as u16;
+            }
+        }
+        planes.push(buf);
+    }
+    SourceFrame::new(cfg, pts, planes.try_into().unwrap()).unwrap()
+}
+
+fn first_pass_bits(cfg: &Config, frames: &[SourceFrame]) -> Vec<u64> {
+    let mut pass = FirstPass::new(cfg).unwrap();
+    for frame in frames {
+        pass.send_frame(frame.clone()).unwrap();
+    }
+    pass.finish().unwrap()
+}
+
+fn kbps_of(cfg: &Config, packets: &[Packet]) -> f64 {
+    let total_bits = packets
+        .iter()
+        .map(|p| p.data.len() as f64 * 8.0)
+        .sum::<f64>();
+    let (num, den) = cfg.frame_rate;
+    total_bits * f64::from(num) / (1000.0 * packets.len() as f64 * f64::from(den))
+}
+
+fn ordered_stats(packets: &[Packet]) -> Vec<FrameStats> {
+    let mut stats: Vec<_> = packets
+        .iter()
+        .flat_map(|p| p.stats.iter().copied())
+        .collect();
+    stats.sort_unstable_by_key(|s| s.display_index);
+    stats
+}
+
+#[test]
+fn screen_opening_key_protects_budget_without_packet_exhaustion() {
+    for content in [ContentClass::Screen, ContentClass::Auto] {
+        let mut cfg = base_config(
+            192,
+            128,
+            BitDepth::Eight,
+            RateControlMode::Vbr { bitrate_kbps: 96 },
+        );
+        cfg.preset = Preset::new(8).unwrap();
+        cfg.keyint = NonZeroU32::new(120).unwrap();
+        cfg.content_class = content;
+        cfg.frame_count_hint = Some(96);
+
+        let frames: Vec<_> = (0..96).map(|i| screen_frame(&cfg, i, i >= 8)).collect();
+        let fp = first_pass_bits(&cfg, &frames);
+        let mut cfg_2p = cfg.clone();
+        cfg_2p.first_pass = fp;
+
+        for (pass_name, pass_cfg) in [("1p", cfg.clone()), ("2p", cfg_2p)] {
+            let mut cfg_3t = pass_cfg.clone();
+            cfg_3t.threads = ThreadCount::from(3);
+            let pkts = encode_frames(&pass_cfg, frames.clone());
+            assert_eq!(pkts, encode_frames(&cfg_3t, frames.clone()), "{pass_name}");
+            assert_eq!(pkts.len(), 96);
+            assert_eq!(decode_packets(&pkts).len(), 96);
+
+            let kbps = kbps_of(&pass_cfg, &pkts);
+            assert!(
+                (80.0..=112.0).contains(&kbps),
+                "{content:?} {pass_name}: achieved {kbps:.2} kb/s out of 96 kb/s"
+            );
+            let pkt8_bits: u64 = pkts[..8].iter().map(|p| p.data.len() as u64 * 8).sum();
+            let total_budget = 96_000 * 96 / 30;
+            assert!(
+                pkt8_bits * 100 <= total_budget * 50,
+                "{content:?} {pass_name}: packet-8 spend {pkt8_bits} / {total_budget}"
+            );
+            let stats = ordered_stats(&pkts);
+            assert!(
+                stats[0].qp > 1 && stats.iter().all(|s| s.qp < 255),
+                "{content:?} {pass_name}: first_qp={}",
+                stats[0].qp
+            );
+        }
+    }
+}
+
+#[test]
+fn unaffected_crf_fast_path_and_nonmonotone_qsearch_stability() {
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        let mut cfg_plain = base_config(64, 64, depth, RateControlMode::Crf { crf: 24 });
+        cfg_plain.preset = Preset::new(8).unwrap();
+        let frames: Vec<_> = (0..12)
+            .map(|i| source_frame(&cfg_plain, i, i % 3 == 0, false).0)
+            .collect();
+        let mut cfg_hinted = cfg_plain.clone();
+        cfg_hinted.frame_count_hint = Some(12);
+        cfg_hinted.first_pass = vec![10_000; 12];
+        assert_eq!(
+            encode_frames(&cfg_plain, frames.clone()),
+            encode_frames(&cfg_hinted, frames),
+            "CRF fast path must ignore hint/first_pass for {depth:?}"
+        );
+    }
+
+    let mut cfg = base_config(
+        96,
+        64,
+        BitDepth::Eight,
+        RateControlMode::Vbr { bitrate_kbps: 80 },
+    );
+    cfg.preset = Preset::new(8).unwrap();
+    cfg.preset_overrides = vec![("max_tlayer_id".to_owned(), "2".to_owned())];
+    cfg.frame_count_hint = Some(16);
+    let frames: Vec<_> = (0..16)
+        .map(|i| source_frame(&cfg, i, i % 4 == 0, false).0)
+        .collect();
+    let rates: Vec<_> = [80u32, 160, 320]
+        .into_iter()
+        .map(|kbps| {
+            let mut c = cfg.clone();
+            c.rate_control = RateControlMode::Vbr { bitrate_kbps: kbps };
+            let pkts = encode_frames(&c, frames.clone());
+            assert_eq!(decode_packets(&pkts).len(), 16);
+            kbps_of(&c, &pkts)
+        })
+        .collect();
+    assert!(
+        rates[0] < rates[1] && rates[1] < rates[2],
+        "expected monotone target response across [80, 160, 320]: {rates:?}"
+    );
+}
+
+#[test]
+fn scene_cut_isolation_and_long_lookahead_horizon() {
+    let mut cfg = base_config(
+        128,
+        64,
+        BitDepth::Eight,
+        RateControlMode::Vbr { bitrate_kbps: 150 },
+    );
+    cfg.preset = Preset::new(8).unwrap();
+    cfg.keyint = NonZeroU32::new(120).unwrap();
+    cfg.frame_count_hint = Some(40);
+    let frames: Vec<_> = (0..40)
+        .map(|i| source_frame(&cfg, i, i >= 20, false).0)
+        .collect();
+    let mut cfg_3t = cfg.clone();
+    cfg_3t.threads = ThreadCount::from(3);
+    let pkts = encode_frames(&cfg, frames.clone());
+    assert_eq!(pkts, encode_frames(&cfg_3t, frames.clone()));
+    assert_eq!(decode_packets(&pkts).len(), 40);
+    assert!(
+        pkts[20].random_access,
+        "scene cut at 20 should be a key frame"
+    );
+    let pre_cut_psnr: f64 = ordered_stats(&pkts)[..20]
+        .iter()
+        .map(|s| s.psnr_y)
+        .sum::<f64>()
+        / 20.0;
+    assert!(
+        pre_cut_psnr >= 30.0,
+        "pre-cut PSNR collapsed: {pre_cut_psnr}"
+    );
+
+    let mut no_cut_cfg = cfg.clone();
+    no_cut_cfg.scene_cut = false;
+    let no_cut = encode_frames(&no_cut_cfg, frames);
+    assert!(!no_cut[20].random_access);
+
+    let mut long_cfg = base_config(
+        128,
+        64,
+        BitDepth::Eight,
+        RateControlMode::Vbr { bitrate_kbps: 96 },
+    );
+    long_cfg.keyint = NonZeroU32::new(120).unwrap();
+    let long_frames: Vec<_> = (0..260u64)
+        .map(|i| textured_frame(&long_cfg, i, 2 * i as usize, u32::from(i >= 130)))
+        .collect();
+    for hint in [None, Some(260)] {
+        let mut c = long_cfg.clone();
+        c.frame_count_hint = hint;
+        let pkts = encode_frames(&c, long_frames.clone());
+        assert_eq!(pkts.len(), 260);
+        assert_eq!(decode_packets(&pkts).len(), 260);
+        let kbps = kbps_of(&c, &pkts);
+        assert!(
+            (80.0..=112.0).contains(&kbps),
+            "260f hint={hint:?} achieved {kbps:.2} kb/s"
+        );
+        let tail_min_qp = ordered_stats(&pkts)[240..]
+            .iter()
+            .map(|s| s.qp)
+            .max()
+            .unwrap();
+        assert!(
+            tail_min_qp < 245,
+            "260f tail collapsed: max_qp={tail_min_qp}"
+        );
+    }
+}
+
+#[test]
+fn first_pass_uniform_parity_and_mismatched_probe_fallback() {
+    let mut cfg = base_config(
+        64,
+        64,
+        BitDepth::Eight,
+        RateControlMode::Vbr { bitrate_kbps: 150 },
+    );
+    cfg.preset = Preset::new(8).unwrap();
+    cfg.keyint = NonZeroU32::new(16).unwrap();
+    cfg.frame_count_hint = Some(24);
+
+    let frames: Vec<_> = (0..24)
+        .map(|i| source_frame(&cfg, i, i >= 12, false).0)
+        .collect();
+    let one_pass = encode_frames(&cfg, frames.clone());
+    let keys_1p: Vec<_> = one_pass
+        .iter()
+        .filter(|p| p.random_access)
+        .map(|p| p.display_index)
+        .collect();
+
+    let mut uniform_cfg = cfg.clone();
+    uniform_cfg.first_pass = vec![10_000; 24];
+    let uniform = encode_frames(&uniform_cfg, frames.clone());
+    let keys_uniform: Vec<_> = uniform
+        .iter()
+        .filter(|p| p.random_access)
+        .map(|p| p.display_index)
+        .collect();
+    assert_eq!(keys_uniform, keys_1p);
+
+    let unforced_fp = first_pass_bits(&cfg, &frames);
+    let mismatched_frames: Vec<_> = (0..24)
+        .map(|i| source_frame(&cfg, i, i >= 12, i == 10).0)
+        .collect();
+    for (probe, input_frames) in [
+        (vec![0; 24], &frames),
+        (vec![5_000; 5], &frames),
+        (unforced_fp, &mismatched_frames),
+    ] {
+        let mut c = cfg.clone();
+        c.first_pass = probe;
+        let mut c_3t = c.clone();
+        c_3t.threads = ThreadCount::from(3);
+        let pkts = encode_frames(&c, input_frames.clone());
+        assert_eq!(pkts, encode_frames(&c_3t, input_frames.clone()));
+        assert_eq!(decode_packets(&pkts).len(), 24);
+        let kbps = kbps_of(&c, &pkts);
+        assert!(
+            (125.0..=175.0).contains(&kbps),
+            "fallback achieved {kbps:.2} kb/s"
+        );
+    }
+}
+
+#[test]
+fn still_to_motion_tail_recovery_and_partial_final_gop() {
+    let mut cfg = base_config(
+        128,
+        96,
+        BitDepth::Eight,
+        RateControlMode::Vbr { bitrate_kbps: 96 },
+    );
+    cfg.preset = Preset::new(8).unwrap();
+    cfg.keyint = NonZeroU32::new(120).unwrap();
+    cfg.frame_count_hint = Some(96);
+
+    let frames: Vec<_> = (0..96u64)
+        .map(|i| {
+            let shift = if i < 64 { 0 } else { 4 * (i - 64) as usize };
+            textured_frame(&cfg, i, shift, 0)
+        })
+        .collect();
+    let mut cfg_2p = cfg.clone();
+    cfg_2p.first_pass = first_pass_bits(&cfg, &frames);
+
+    for (label, c) in [("1p", cfg), ("2p", cfg_2p)] {
+        let pkts = encode_frames(&c, frames.clone());
+        assert_eq!(pkts.len(), 96);
+        assert_eq!(decode_packets(&pkts).len(), 96);
+        let stats = ordered_stats(&pkts);
+        assert!(
+            stats.iter().all(|s| s.qp < 255),
+            "{label}: terminal q255 cliff: {:?}",
+            stats
+                .iter()
+                .map(|s| (s.display_index, s.qp, s.bits, s.psnr_y as u32))
+                .collect::<Vec<_>>()
+        );
+        let tail_min_psnr = stats[64..]
+            .iter()
+            .map(|s| s.psnr_y)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            tail_min_psnr >= 24.0,
+            "{label}: tail min PSNR dropped to {tail_min_psnr}"
+        );
+    }
+
+    let mut partial_cfg = base_config(
+        64,
+        64,
+        BitDepth::Eight,
+        RateControlMode::Vbr { bitrate_kbps: 150 },
+    );
+    partial_cfg.preset = Preset::new(8).unwrap();
+    partial_cfg.keyint = NonZeroU32::new(10).unwrap();
+    partial_cfg.frame_count_hint = Some(13);
+    let partial_frames: Vec<_> = (0..13)
+        .map(|i| source_frame(&partial_cfg, i, i >= 10, false).0)
+        .collect();
+    let pkts = encode_frames(&partial_cfg, partial_frames);
+    assert_eq!(pkts.len(), 13);
+    assert_eq!(decode_packets(&pkts).len(), 13);
+    let tail = ordered_stats(&pkts);
+    assert!(
+        tail[12].qp < 240 && tail[12].psnr_y >= 25.0,
+        "{:?}",
+        tail[12]
+    );
+}
+
+#[test]
+fn hier_inter_kalman_vbr_cold_start_cut_and_multi_rate_stability() {
+    let mut base = base_config(
+        128,
+        96,
+        BitDepth::Eight,
+        RateControlMode::Vbr { bitrate_kbps: 150 },
+    );
+    base.preset = Preset::new(7).unwrap();
+    base.keyint = NonZeroU32::new(120).unwrap();
+    base.frame_count_hint = Some(48);
+
+    let frames: Vec<_> = (0..48u64)
+        .map(|i| textured_frame(&base, i, 2 * i as usize, u32::from(i >= 24)))
+        .collect();
+
+    let mut rates = Vec::new();
+    for kbps in [150u32, 250, 400] {
+        let mut cfg = base.clone();
+        cfg.rate_control = RateControlMode::Vbr { bitrate_kbps: kbps };
+        let pkts = encode_frames(&cfg, frames.clone());
+        assert_eq!(pkts.len(), 48);
+        assert_eq!(decode_packets(&pkts).len(), 48);
+        if kbps == 250 {
+            let mut cfg_3t = cfg.clone();
+            cfg_3t.threads = ThreadCount::from(3);
+            assert_eq!(pkts, encode_frames(&cfg_3t, frames.clone()));
+        }
+        let achieved = kbps_of(&cfg, &pkts);
+        let stats = ordered_stats(&pkts);
+        let min_psnr = stats.iter().map(|s| s.psnr_y).fold(f64::INFINITY, f64::min);
+        let early_max_qp = stats[..8].iter().map(|s| s.qp).max().unwrap();
+        let cut_qp = stats[24].qp;
+        assert!(
+            (f64::from(kbps) * 0.78..=f64::from(kbps) * 1.22).contains(&achieved),
+            "target {kbps} kb/s drifted to {achieved:.2} kb/s"
+        );
+        assert!(
+            early_max_qp < 245 && cut_qp < 245 && min_psnr >= 24.0,
+            "target {kbps} kb/s cold-start/cut instability: early_max_qp={early_max_qp}, cut_qp={cut_qp}, min_psnr={min_psnr:.2}"
+        );
+        rates.push(achieved);
+    }
+    assert!(
+        rates[0] < rates[1] && rates[1] < rates[2],
+        "expected monotone rates across [150, 250, 400]: {rates:?}"
+    );
+}
+
+#[test]
+fn two_pass_confidence_blend_damps_skew_and_preserves_one_pass_parity() {
+    let mut cfg = base_config(
+        96,
+        64,
+        BitDepth::Eight,
+        RateControlMode::Vbr { bitrate_kbps: 180 },
+    );
+    cfg.preset = Preset::new(8).unwrap();
+    cfg.keyint = NonZeroU32::new(120).unwrap();
+    cfg.frame_count_hint = Some(24);
+
+    let frames: Vec<_> = (0..24u64)
+        .map(|i| {
+            let shift = if i < 10 { 0 } else { (i - 10) as usize * 5 };
+            textured_frame(&cfg, i, shift, 0)
+        })
+        .collect();
+
+    let one_pass = encode_frames(&cfg, frames.clone());
+    for flat_bits in [0u64, 9_000] {
+        let mut flat_cfg = cfg.clone();
+        flat_cfg.first_pass = vec![flat_bits; 24];
+        assert_eq!(
+            encode_frames(&flat_cfg, frames.clone()),
+            one_pass,
+            "flat first_pass ({flat_bits}) should match 1-pass packets"
+        );
+    }
+
+    let mut skewed = vec![1_000u64; 24];
+    skewed[0] = 60_000;
+    skewed[12] = 0;
+    skewed[23] = 40_000;
+    for (label, probe) in [
+        ("real_2p", first_pass_bits(&cfg, &frames)),
+        ("skewed", skewed),
+    ] {
+        let mut pass_cfg = cfg.clone();
+        pass_cfg.first_pass = probe;
+        let pkts = encode_frames(&pass_cfg, frames.clone());
+        assert_eq!(pkts.len(), 24);
+        assert_eq!(decode_packets(&pkts).len(), 24);
+        if label == "skewed" {
+            let mut pass_3t = pass_cfg.clone();
+            pass_3t.threads = ThreadCount::from(3);
+            assert_eq!(pkts, encode_frames(&pass_3t, frames.clone()));
+        }
+        let achieved = kbps_of(&pass_cfg, &pkts);
+        let stats = ordered_stats(&pkts);
+        let min_psnr = stats.iter().map(|s| s.psnr_y).fold(f64::INFINITY, f64::min);
+        assert!(
+            (135.0..=225.0).contains(&achieved),
+            "{label}: target 180 kb/s drifted to {achieved:.2} kb/s"
+        );
+        assert!(
+            stats.iter().all(|s| s.qp < 255) && min_psnr >= 24.0,
+            "{label}: starved frames under blend: min_psnr={min_psnr:.2}"
+        );
+    }
 }

@@ -485,6 +485,18 @@ pub(crate) fn average_residual(
     })
 }
 
+/// Squared error in the same floating-point order as [`limited_energy`], for the empty-block test.
+pub(crate) fn residual_energy_f32(backend: SimdBackend, residual: &[i32]) -> f32 {
+    super::encode_simd!(Some(backend), simd => {
+        let mut sums = f32x8::splat(simd, 0.0);
+        for chunk in residual.as_chunks::<LANES>().0 {
+            let error = f32x8::float_from(i32x8::load_array_ref(simd, chunk));
+            sums += error * error;
+        }
+        sums.to_array().into_iter().sum()
+    })
+}
+
 /// The sums of `min(c * c, limit)` and of `c * c` over the `coeffs`, whose
 /// length is a multiple of eight.
 pub(crate) fn limited_energy(backend: SimdBackend, coeffs: &[i32], limit: f32) -> [f32; 2] {
@@ -607,6 +619,110 @@ fn screen_pairs<S: Simd>(simd: S, chunks: &[[i32; 16]], unit: f32, price: [f32; 
         sums += second;
     }
     ordered_totals(simd, sums.split())
+}
+
+/// Sum nearest-color costs in histogram order, counting overlapping vector lanes only once.
+pub(crate) fn palette_loss(
+    backend: SimdBackend,
+    values: &[(u32, u16)],
+    colors: &[u16],
+    unit: f32,
+    price: [f32; 2],
+) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if values.len() > 8
+        && let Some(simd) = backend.avx512_token()
+    {
+        return simd.vectorize(
+            #[inline(always)]
+            || {
+                palette_terms::<_, fearless_simd::i32x16<_>, fearless_simd::f32x16<_>, 16, 8>(
+                    simd, values, colors, unit, price,
+                )
+            },
+        );
+    }
+    super::encode_simd!(Some(backend), simd => {
+        if values.len() <= 4 {
+            palette_terms::<_, fearless_simd::i32x4<_>, fearless_simd::f32x4<_>, 4, 2>(
+                simd, values, colors, unit, price,
+            )
+        } else {
+            palette_terms::<_, i32x8<_>, f32x8<_>, 8, 4>(simd, values, colors, unit, price)
+        }
+    })
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn palette_terms<S, I, F, const N: usize, const HALF: usize>(
+    simd: S,
+    values: &[(u32, u16)],
+    colors: &[u16],
+    unit: f32,
+    price: [f32; 2],
+) -> f32
+where
+    S: Simd,
+    I: SimdInt<S, Element = i32, Array = [i32; N]>,
+    F: SimdFloat<S, Element = f32, ByteVector = I::ByteVector, Array = [f32; N]> + SimdCvtFloat<I>,
+{
+    const { assert!(HALF * 2 == N) };
+    let Some((&first, others)) = colors.split_first() else {
+        return 0.0;
+    };
+    let apply = {
+        #[inline(always)]
+        |chunk: &[(u32, u16); N]| {
+            let bins = I::load_array_ref(simd, &chunk.map(|x| i32::from(x.1)));
+            let freq = I::load_array_ref(simd, &chunk.map(|x| x.0 as i32));
+            let distance = {
+                #[inline(always)]
+                |color: u16| {
+                    let delta = bins - I::splat(simd, i32::from(color));
+                    delta.abs()
+                }
+            };
+            let mut d = distance(first);
+            for &c in others {
+                d = d.min(distance(c));
+            }
+            let [cost, _]: [F; 2] = screen_terms(d, unit, price);
+            (cost * F::float_from(freq)).to_array()
+        }
+    };
+
+    let Some((head, rest)) = values.split_first_chunk::<N>() else {
+        if let Some((&first, extra)) = values.split_first_chunk::<HALF>()
+            && let Some(&last) = values.last_chunk::<HALF>()
+            && let Some(block) = [first, last].as_flattened().first_chunk::<N>()
+        {
+            let costs = apply(block);
+            let suffix = &costs[N - extra.len()..];
+            return costs[..HALF].iter().chain(suffix).sum();
+        }
+        let padded = core::array::from_fn(|i| values.get(i).copied().unwrap_or_default());
+        return apply(&padded).into_iter().sum();
+    };
+    let init = apply(head);
+    if !rest.is_empty() && rest.len() < N {
+        let extra = apply(values.last_chunk().unwrap_or(head));
+        return init.iter().chain(&extra[N - rest.len()..]).sum();
+    }
+    let (middle, tail) = rest.as_chunks::<N>();
+    let mut total: f32 = init.into_iter().sum();
+    for chunk in middle {
+        for x in apply(chunk) {
+            total += x;
+        }
+    }
+    if !tail.is_empty() {
+        let extra = apply(values.last_chunk().unwrap_or(head));
+        for &x in &extra[N - tail.len()..] {
+            total += x;
+        }
+    }
+    total
 }
 
 /// The count of nonzero levels and, with `ERROR`, the squared error.

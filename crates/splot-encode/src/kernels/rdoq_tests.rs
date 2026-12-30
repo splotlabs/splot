@@ -402,6 +402,73 @@ fn key_frame_syntax(tools: EncoderToolFlags) -> IntraTileSyntax {
     IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap()
 }
 
+#[test]
+fn fsc_magnitudes_preserve_order_and_borders() {
+    use super::fsc::{SIDE, magnitude_grid};
+    use crate::encoder_syntax::FSC_MAX_LEVEL;
+
+    let backend = crate::test_simd_backend();
+    let extremes = [
+        i32::MIN,
+        i32::MAX,
+        -32769,
+        32768,
+        -129,
+        128,
+        -127,
+        127,
+        -7,
+        -6,
+        -5,
+        -1,
+        0,
+        1,
+        5,
+        6,
+        7,
+    ];
+    for width in [4, 8, 16, 32] {
+        for height in [4, 8, 16, 32] {
+            for offset in 0..extremes.len() {
+                let levels: Vec<_> = (0..width * height)
+                    .map(|i| extremes[(i + offset) % extremes.len()])
+                    .collect();
+                let mut grid = [0xa5; SIDE * SIDE];
+                let mut expected = grid;
+                for (i, &level) in levels.iter().enumerate() {
+                    let row = i / width + 1;
+                    expected[row * (width + 1) + i % width + 1] =
+                        i64::from(level).abs().min(i64::from(FSC_MAX_LEVEL)) as u8;
+                }
+                magnitude_grid(backend, width, &levels, &mut grid);
+                assert_eq!(grid, expected, "{width}x{height}, offset {offset}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fsc_rejects_partial_and_oversized_scans() {
+    let block = RdoqBlock {
+        tx_type: TxType::Idtx,
+        ..small_block()
+    };
+    for n in [0, 15, 17] {
+        assert!(
+            rdoq_fsc(
+                (&SimdKernels, crate::test_simd_backend()),
+                &block,
+                &[0; 17][..n],
+                &super::FscCosts::default(),
+                |_| 0,
+                1,
+                (&mut [0; 17][..n], &mut [0; 17][..n]),
+            )
+            .is_err()
+        );
+    }
+}
+
 /// The FSC rate is that of the writer, whether a level is dropped or not, and the chosen
 /// levels cost less than the deadzone and the nearest ones.
 #[test]

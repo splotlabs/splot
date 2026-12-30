@@ -18,7 +18,81 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], resi
     ist(depth, coefficients);
     quantize(depth, coefficients);
     trellis(depth, source, prediction);
+    fsc_magnitudes(depth, residual);
+    residual_energy_f32(depth, residual);
     screen_energy(depth, residual);
+    palette_loss(depth, source);
+}
+
+fn fsc_magnitudes(depth: BitDepth, residual: &[i32]) {
+    use crate::kernels::rdoq::fsc::{SIDE, magnitude_grid};
+    let backend = crate::test_simd_backend();
+    for width in [4, 8, 16, 32] {
+        for height in [4, 8, 16, 32] {
+            let levels = &residual[..width * height];
+            let case = Workload::new(
+                depth,
+                &format!("fsc_magnitudes/{width}x{height}"),
+                "fsc-magnitudes",
+                format_args!(r#""width":{width},"height":{height},"blocks_per_call":1"#),
+                || fingerprint(levels.iter().copied().flat_map(i32::to_le_bytes)),
+            );
+            #[cfg(target_arch = "x86_64")]
+            let wide =
+                crate::kernels::rdoq::fsc::magnitude_token(backend, width, levels.len()).is_some();
+            #[cfg(not(target_arch = "x86_64"))]
+            let wide = false;
+            let isa = if wide { "avx512" } else { encoder_isa() };
+            case.entry(
+                Implementation::new("encoder-fsc-magnitudes", KernelSource::generic(isa)),
+                || [0u8; SIDE * SIDE],
+                |grid| {
+                    for (row, src) in grid
+                        .chunks_exact_mut(width + 1)
+                        .skip(1)
+                        .zip(levels.chunks_exact(width))
+                    {
+                        for (cell, level) in row[1..].iter_mut().zip(src) {
+                            *cell = level
+                                .unsigned_abs()
+                                .min(crate::encoder_syntax::FSC_MAX_LEVEL)
+                                as u8;
+                        }
+                    }
+                },
+                |grid| magnitude_grid(backend, width, black_box(levels), grid),
+            );
+        }
+    }
+}
+
+fn residual_energy_f32(depth: BitDepth, residual: &[i32]) {
+    let backend = crate::test_simd_backend();
+    for n in [16, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
+        let values = &residual[..n];
+        let case = Workload::new(
+            depth,
+            &format!("residual_energy_f32/{n}"),
+            "residual-energy-f32",
+            format_args!(r#""samples":{n},"blocks_per_call":1"#),
+            || fingerprint(values.iter().copied().flat_map(i32::to_le_bytes)),
+        );
+        case.entry(
+            Implementation::new(
+                "encoder-residual-energy-f32",
+                KernelSource::generic(encoder_isa()),
+            ),
+            || (),
+            |()| {
+                let mut sums = [0.0f32; 8];
+                for (i, &v) in values.iter().enumerate() {
+                    sums[i % 8] += v as f32 * v as f32;
+                }
+                sums.iter().sum::<f32>().to_bits()
+            },
+            |()| crate::kernels::residual_energy_f32(backend, black_box(values)).to_bits(),
+        );
+    }
 }
 
 fn forward(depth: BitDepth, residual: &[i32]) {
@@ -173,6 +247,84 @@ fn screen_energy(depth: BitDepth, residual: &[i32]) {
                     black_box([level, step]),
                 )
                 .map(f32::to_bits)
+            },
+        );
+    }
+}
+
+fn palette_loss(depth: BitDepth, source: &[u16]) {
+    let backend = crate::test_simd_backend();
+    let (level, step, unit) = (1385.0f32, 11.114f32, 16_777_216.0f32 / 373_876.0);
+    let values: [(u32, u16); 64] =
+        core::array::from_fn(|i| (1 + u32::from(source[i + 64] % 31), source[i]));
+    #[cfg(target_arch = "x86_64")]
+    let wide = backend.avx512_token().is_some();
+    #[cfg(not(target_arch = "x86_64"))]
+    let wide = false;
+    for (n, k) in [
+        (3, 2),
+        (7, 4),
+        (9, 8),
+        (15, 8),
+        (16, 8),
+        (17, 8),
+        (31, 8),
+        (32, 8),
+        (63, 8),
+        (64, 8),
+    ] {
+        let values = &values[..n];
+        let mut palette: [u16; 8] = core::array::from_fn(|i| source[i + 128]);
+        let colors = &mut palette[..k];
+        colors.sort_unstable();
+        let colors = &*colors;
+        let case = Workload::new(
+            depth,
+            &format!("palette_loss/{n}/{k}"),
+            "palette-loss",
+            format_args!(
+                r#""values":{n},"colors":{k},"level":{level},"step_log2":{step},"unit":{unit},"blocks_per_call":1"#
+            ),
+            || {
+                fingerprint(
+                    values
+                        .iter()
+                        .flat_map(|&(count, value)| {
+                            count.to_le_bytes().into_iter().chain(value.to_le_bytes())
+                        })
+                        .chain(colors.iter().flat_map(|v| v.to_le_bytes())),
+                )
+            },
+        );
+        let isa = if n > 8 && wide {
+            "avx512"
+        } else {
+            encoder_isa()
+        };
+        case.entry(
+            Implementation::new("encoder-palette-loss", KernelSource::generic(isa)),
+            || (),
+            |()| {
+                values
+                    .iter()
+                    .map(|&(count, value)| {
+                        let distance = f32::from(crate::palette::nearest(colors, value).1);
+                        let energy = distance * distance * unit;
+                        let log2 = energy.to_bits() as i32 as f32 / 8_388_608.0 - 127.0;
+                        count as f32 * energy.min(level + 256.0 * (log2 - step).max(0.0))
+                    })
+                    .sum::<f32>()
+                    .to_bits()
+            },
+            |()| {
+                crate::kernels::palette_loss(
+                    backend,
+                    black_box(values),
+                    black_box(colors),
+                    black_box(unit),
+                    black_box([level, step]),
+                )
+                .to_bits()
             },
         );
     }

@@ -530,9 +530,14 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
         let view = PlaneSlice::from_contiguous(&src, rw, rh).unwrap();
         for flt in FILTERS {
             for sz in [4usize, 8] {
-                for case in 0..12 {
+                let cases = if cfg!(target_arch = "aarch64") {
+                    15
+                } else {
+                    12
+                };
+                for case in 0..cases {
                     let frame = [None, Some((19, 17)), Some((rw + 1, rh + 1))][case % 3];
-                    let (fwd, st) = ([-4i16, 8, 16, 20][case / 3], 4 * sz);
+                    let (fwd, st) = ([-4i16, 8, 16, 20, 11][case / 3], 4 * sz);
                     let mut prog = CompoundCells::default();
                     let (mut want, mut got) =
                         (vec![T::default(); st * st], vec![T::default(); st * st]);
@@ -543,7 +548,15 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                             let (px, py) = (16 + ri * 3 - (idx as i32 % 5), 15 - ri);
                             let pv = (ph + ri * 73) % 256;
                             let near = [px - 2, 12, px + sz as i32 + 2, 15 + sz as i32];
-                            let bnd = [[0, 0, 47, 39], near][idx % 2];
+                            let (px, py, bnd) = if case >= 12 {
+                                (
+                                    42 + idx as i32,
+                                    38 + ri,
+                                    [[0, 0, 47, 39], [45, 37, 47, 39]][idx % 2],
+                                )
+                            } else {
+                                (px, py, [[0, 0, 47, 39], near][idx % 2])
+                            };
                             let start =
                                 [(px << 10) + ((pv % 16) << 6), (py << 10) + ((pv / 16) << 6)];
                             (start, bnd)
@@ -580,8 +593,8 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                             (sz, frame),
                             &mut prog,
                             (fwd, bd),
-                        )[0];
-                        assert_eq!((m, &got), ([0xff, 0, 0, 0], &want));
+                        );
+                        assert_eq!((m, &got), ([[0xff, 0, 0, 0], [0; 4]], &want));
                     }
                 }
             }

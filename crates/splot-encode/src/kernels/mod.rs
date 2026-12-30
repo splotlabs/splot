@@ -86,7 +86,8 @@ use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u16x8, u16x16, u16x32, u32x4, u3
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
 pub(crate) use gradient::gradient_products;
 pub(crate) use quantize::{
-    Quantizer, average_residual, limited_energy, residual_energy, screen_energy,
+    Quantizer, average_residual, limited_energy, palette_loss, residual_energy,
+    residual_energy_f32, screen_energy,
 };
 use splot_recon::{ReconSample, SecondaryTransformLayout};
 

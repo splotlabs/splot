@@ -67,10 +67,6 @@ use crate::tx_choice;
 use crate::user_qm;
 use crate::wavefront;
 
-/// The steps that a frame with TCQ adds to `base_q_idx` at the same lambda
-/// where [`PresetParams::tcq_own_step`] is on: TCQ has a lower distortion than
-/// a scalar quantizer of the same step.
-const TCQ_QINDEX_OFFSET: u16 = 2;
 /// The trellis multiplier of the other frames in percent of the RDOQ one.
 const TCQ_LAMBDA_PERCENT: u64 = 80;
 /// Quantizer deadzone in Q8 (`128` rounds to nearest).
@@ -824,8 +820,9 @@ impl IntraFrameCoder {
             !self.window.steady_frames.contains(&plan.display_index) && !post_restricted_switch;
         let nominal = qindex;
         let tcq = tools.0.allow_tcq || (single && self.params.tools.tcq);
-        let offset = if tcq && qp > 0 && self.preset.tcq_own_step() {
-            TCQ_QINDEX_OFFSET.min(crate::rate_control::max_qindex(self.bit_depth) - qp)
+        let offset = if tcq && qp > 0 {
+            let steps = self.preset.tcq_qindex_offset(self.bit_depth);
+            steps.min(crate::rate_control::max_qindex(self.bit_depth) - qp)
         } else {
             0
         };
@@ -2001,15 +1998,24 @@ impl SourceResidualCoder<'_> {
         (tcq_on, params, eob): (bool, &DequantBlockParams, Option<usize>),
     ) {
         self.fast_zero_cache.set_last_eob(eob);
+        let tcq_error = match self.coded {
+            Some((_, error)) if tcq_on => Some(error),
+            None if tcq_on => return,
+            _ => None,
+        };
         let q = (
             self.lossless,
-            tcq_on,
+            tcq_error,
             params.dc_quant,
             params.ac_quant,
-            params.dq_denom,
+            params.dq_denom >> u32::from(tcq_on),
         );
+        let zero = out.is_empty();
         self.fast_zero_cache
             .drop_sparse_inter(syntax, tx, coeffs, out, q);
+        if out.is_empty() && !zero {
+            self.coded = None;
+        }
     }
 
     /// Codes plain `u` and `v` and their rotated CCTX candidates from a single

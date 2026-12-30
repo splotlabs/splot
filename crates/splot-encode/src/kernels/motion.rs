@@ -165,8 +165,8 @@ impl<S: Simd> Grid<S> {
 /// bytes. `load` gives a row of each block: with two columns these are the rows
 /// `r` and `r + 8`.
 ///
-/// At the end `left` and `right` hold the 16-bit sums of two offsets each, side
-/// by side, once for each half of the columns of a block.
+/// Each 8×8 SAD fits in 16 bits (64 × 255). NEON adds pairs down to one
+/// halfword per block and offset before the transpose.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn four_blocks<S: Simd>(
@@ -197,25 +197,37 @@ fn four_blocks<S: Simd>(
     add_row(5);
     add_row(6);
     add_row(7);
-    let words = {
-        #[inline(always)]
-        |sum: u16x16<S>| pair_groups(simd, sum).bitcast::<u64x4<S>>()
+    let fold = || -> u16x16<S> {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(t) = simd.level().as_neon() {
+            use core::arch::aarch64::{uint16x8_t, vpaddq_u16};
+            use fearless_simd::SimdFrom as _;
+            fearless_simd::kernel!(
+                #[inline(always)]
+                fn pairs(_t: Neon, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+                    vpaddq_u16(a, b)
+                }
+            );
+            let add = |(a, b): (u16x8<S>, u16x8<S>)| {
+                u16x8::<S>::simd_from(simd, pairs(t, a.into(), b.into()))
+            };
+            let [s0, s1, s2, s3] = sums.map(|v| add(v.split()));
+            let (lo, hi) = add((s0, s2)).interleave(add((s1, s3)));
+            let (p, q) = simd.interleave_u32x4(lo.bitcast(), hi.bitcast());
+            return simd.combine_u32x4(p, q).bitcast::<u16x16<S>>();
+        }
+        let [a, b, c, d] = sums.map(|v| pair_groups(simd, v).bitcast::<u64x4<S>>());
+        let join = |p: u64x4<S>, q: u64x4<S>| {
+            let pair = p | (q << 16);
+            pair + (pair >> 32)
+        };
+        let low = u64x4::splat(simd, u64::from(u32::MAX));
+        ((join(a, b) & low) | (join(c, d) << 32)).bitcast()
     };
-    let [s0, s1, s2, s3] = sums;
-    let left = words(s0) | (words(s1) << 16);
-    let right = words(s2) | (words(s3) << 16);
-    let fold = {
-        #[inline(always)]
-        |pair: u64x4<S>| pair + (pair >> 32)
-    };
-    let low = u64x4::splat(simd, u64::from(u32::MAX));
-    let lanes = (fold(left) & low) | (fold(right) << 32);
-    let (upper, lower) = lanes.bitcast::<u16x16<S>>().widen();
-    let mut out = [[0; WAYS]; 4];
-    for (out, sums) in out.as_chunks_mut::<2>().0.iter_mut().zip([upper, lower]) {
-        sums.store_slice(out.as_flattened_mut());
-    }
-    out
+    let (upper, lower) = fold().widen();
+    let (a, b) = upper.split();
+    let (c, d) = lower.split();
+    [*a, *b, *c, *d]
 }
 
 #[inline]
@@ -761,36 +773,6 @@ impl<S: Simd> Grid<S> {
     #[inline(always)]
     pub(crate) fn keep_best(self, sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [Motion]) {
         let simd = self.simd;
-        #[cfg(target_arch = "aarch64")]
-        if let Some(t) = simd.level().as_neon() {
-            use core::arch::aarch64::{uint32x4_t, vceqq_u32, vdupq_n_u32, vminvq_u32, vornq_u32};
-            fearless_simd::kernel!(
-                #[inline]
-                fn min_u32(_t: Neon, s: uint32x4_t) -> u32 {
-                    vminvq_u32(s)
-                }
-            );
-            fearless_simd::kernel!(
-                #[inline]
-                fn first_min_lane(_t: Neon, s: uint32x4_t, min: u32, idx: uint32x4_t) -> i16 {
-                    let eq = vceqq_u32(s, vdupq_n_u32(min));
-                    vminvq_u32(vornq_u32(idx, eq)) as i16
-                }
-            );
-            let idx: uint32x4_t = u32x4::load_array(simd, [0, 1, 2, 3]).into();
-            for (sads, best) in sads.iter().zip(best.iter_mut()) {
-                let s: uint32x4_t = u32x4::load_array_ref(simd, sads).into();
-                let min = min_u32(t, s);
-                if min < best.sad {
-                    let lane = first_min_lane(t, s, min, idx);
-                    *best = Motion {
-                        sad: min,
-                        mv: [mv[0].wrapping_add(lane), mv[1]],
-                    };
-                }
-            }
-            return;
-        }
         for (sads, best) in sads.iter().zip(best.iter_mut()) {
             let sads = u32x4::load_array_ref(simd, sads);
             let select = || {
@@ -810,7 +792,15 @@ impl<S: Simd> Grid<S> {
                     return best_lane(t, sads.into());
                 }
                 let min = sads.reduce_min();
-                (min, sads.simd_eq(min).to_bitmask().trailing_zeros() as i16)
+                let mask = sads.simd_eq(min);
+                #[cfg(target_arch = "aarch64")]
+                let lane = {
+                    let indices = u32x4::load_array(simd, [0, 1, 2, 3]);
+                    (indices | (!mask.to_vector()).bitcast::<u32x4<S>>()).reduce_min() as i16
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let lane = mask.to_bitmask().trailing_zeros() as i16;
+                (min, lane)
             };
             let (min, lane) = select();
             if min < best.sad {
@@ -1023,7 +1013,7 @@ mod tests {
         #[test]
         fn sads_match_scalar(
             (cols, rows, src_stride, ref_stride) in (1usize..=8, 1usize..4, 0usize..5, 0usize..9),
-            seed in prop::collection::vec(any::<u8>(), 4096),
+            seed in prop_oneof![prop::collection::vec(any::<u8>(), 4096), Just([0u8, 255].repeat(2048))],
             short in 0u8..3,
         ) {
             let src_stride = cols * 8 + src_stride;

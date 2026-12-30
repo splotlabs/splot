@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! DC, palette and prediction-average intra primitives.
+//! DC, CfL, palette and prediction-average intra primitives.
 
 use crate::error::len_err;
 use crate::intra_dc_math::IntraLaneSample;
@@ -121,6 +121,66 @@ fn run_palette<P: PaletteSample>(
         return P::run_palette_v4(v4, low, high, map, output);
     }
     splot_core::with_simd!(backend, simd => palette_lanes(simd, low, high, map, output))
+}
+
+/// Forms the Q3 left column for 8-bit 4:2:0 CfL filter `F`. Filters outside 0..=2 leave it unchanged.
+/// `origin` points to the block's first byte. Each pair of rows must have three
+/// preceding samples, or two with `clamp_left`. The top tap repeats the first
+/// centre, then uses the preceding pair's bottom sample across SIMD groups.
+pub fn cfl_left_420_u8<const F: usize>(
+    simd: impl Simd,
+    luma: &[u8],
+    origin: usize,
+    stride: usize,
+    clamp_left: bool,
+    left: &mut [i16],
+) {
+    use fearless_simd::i16x8;
+    if F >= 3 {
+        return;
+    }
+    splot_core::in_scope!(simd, {
+        let mut previous = u16x8::splat(simd, 0);
+        for (g, group) in left.chunks_mut(8).enumerate() {
+            let at = |i: usize| origin + (8 * g + i.min(group.len() - 1)) * 2 * stride;
+            let pairs = |offset, back| {
+                u16x8::load_array(
+                    simd,
+                    splot_core::simd::lanes_from_fn(|i| {
+                        u16::from_le_bytes(luma[at(i) + offset - back..].as_chunks().0[0])
+                    }),
+                )
+            };
+            let mid = pairs(0, 2);
+            let bottom_pair = pairs(stride, 2);
+            let centre = |v: u16x8<_>| v & 255;
+
+            let add = |row: u16x8<_>| (row & 255) + (row >> 8);
+            let sum = match F {
+                0 => (add(mid) + add(bottom_pair)) * 2,
+                1 if clamp_left => {
+                    add(mid) + add(bottom_pair) + (centre(mid) + centre(bottom_pair)) * 2
+                }
+                1 => add(mid) + add(bottom_pair) + add(pairs(0, 3)) + add(pairs(stride, 3)),
+                _ => {
+                    if g == 0 {
+                        previous = u16x8::splat(simd, u16::from(luma[origin - 2]));
+                    }
+                    let bottom = centre(bottom_pair);
+                    let top = simd.slide_u16x8::<7>(previous, bottom);
+                    previous = bottom;
+                    let west = if clamp_left {
+                        centre(mid)
+                    } else {
+                        centre(pairs(0, 3))
+                    };
+                    centre(mid) * 4 + west + (mid >> 8) + top + bottom
+                }
+            };
+            let v = sum.bitcast::<i16x8<_>>();
+            group.copy_from_slice(&v.as_slice()[..group.len()]); // splot-copy-ok: publish CfL lumaLeft samples
+        }
+    });
 }
 
 /// Writes the § 7.11.4 palette prediction `output`i` = colors[map`i`]` using caller-selected `backend`, returning the largest color index.
@@ -461,6 +521,68 @@ mod tests {
 
     fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
         IntraRectBlockSize::new(lw, lh).unwrap()
+    }
+
+    #[test]
+    fn cfl_left_pairs_match_scalar_taps_and_leave_guards() {
+        let backend = crate::test_backend();
+        let mut seed = 0x9d79_2053u32;
+        for height in [1, 2, 7, 8, 9, 15, 16, 17, 31, 32] {
+            for x in [2, 3, 14] {
+                let stride = x + 5;
+                let origin = stride + 3 + x;
+                for pattern in 0..4 {
+                    let luma: Vec<u8> = (0..origin + (2 * height - 1) * stride)
+                        .map(|i| match pattern {
+                            0 => 0,
+                            1 => 255,
+                            2 => {
+                                if i % 2 == 0 {
+                                    0
+                                } else {
+                                    255
+                                }
+                            }
+                            _ => {
+                                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                (seed >> 24) as u8
+                            }
+                        })
+                        .collect();
+                    let mut out = [[-1i16; 34]; 3];
+                    splot_core::with_simd!(backend, s => {
+                        cfl_left_420_u8::<3>(s, &luma, origin, stride, x == 2, &mut out[0]);
+                        assert_eq!(out[0], [-1; 34]);
+                        cfl_left_420_u8::<0>(s,&luma,origin,stride,x==2,&mut out[0][1..=height]);
+                        cfl_left_420_u8::<1>(s,&luma,origin,stride,x==2,&mut out[1][1..=height]);
+                        cfl_left_420_u8::<2>(s,&luma,origin,stride,x==2,&mut out[2][1..=height]);
+                    });
+                    for (f, got) in out.iter().enumerate() {
+                        assert_eq!(got[0], -1);
+                        assert!(got[height + 1..].iter().all(|&v| v == -1));
+                        for y in 0..height {
+                            let at = origin + 2 * y * stride - 2;
+                            let sample = |i: usize| i16::from(luma[i]);
+                            let a = sample(at);
+                            let b = sample(at + stride);
+                            let west = usize::from(x > 2);
+                            let sides = |p| sample(p - west) + sample(p + 1);
+                            let expected = match f {
+                                0 => 2 * (a + b + sample(at + 1) + sample(at + stride + 1)),
+                                1 => 2 * (a + b) + sides(at) + sides(at + stride),
+                                _ => {
+                                    4 * a
+                                        + sides(at)
+                                        + b
+                                        + sample(if y > 0 { at - stride } else { at })
+                                }
+                            };
+                            assert_eq!(got[1 + y], expected);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

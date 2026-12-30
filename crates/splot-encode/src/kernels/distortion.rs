@@ -1142,8 +1142,7 @@ pub(super) fn sad_row_scalar<T: ReconSample>(
     }
 }
 
-/// [`sad_row_scalar`] with 16 candidates per lane group in `u16` accumulators
-/// (8 for narrow rows), avoiding per-pixel widening.
+/// SADs at consecutive horizontal offsets, with at most 10 bits per sample.
 #[inline]
 pub(super) fn sad_row_simd<T: ReconSample>(
     src: &[T],
@@ -1209,7 +1208,9 @@ pub(crate) fn sad_row_with<T: ReconSample>(
         }
     }
     super::encode_simd!(backend, simd => {
-        if prefer_candidate_lanes::<T>(dims, out.len())
+        if word_offsets::<T>(dims, out.len()) {
+            sad_row_offsets(simd, (src, src_stride), (pred, pred_stride), dims, out);
+        } else if prefer_candidate_lanes::<T>(dims, out.len())
             && candidate_lanes_fit(pred, pred_stride, dims, out.len())
         {
             sad_row_candidates(simd, src, src_stride, pred, pred_stride, dims, out);
@@ -1375,6 +1376,49 @@ fn sad_tall_words<S: Simd>(
 
 const SAD_ROW_LANES: usize = 8;
 
+/// Block sides are powers of two. Each lane adds at most 64 differences of 1023.
+#[inline]
+fn word_offsets<T: ReconSample>(dims: BlockDims, count: usize) -> bool {
+    cfg!(target_arch = "aarch64")
+        && T::MAX_VALUE > 255
+        && count >= SAD_ROW_LANES
+        && dims.width() >= 8
+        && dims.width() * dims.height() <= 512
+}
+
+#[inline]
+fn sad_row_offsets<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, ss): (&[T], usize),
+    (pred, ps): (&[T], usize),
+    dims: BlockDims,
+    out: &mut [u32],
+) {
+    splot_core::in_scope!(simd, {
+        let (width, height) = (dims.width(), dims.height());
+        let src = window(src, ss, height, width);
+        for col in (0..out.len()).step_by(SAD_ROW_LANES) {
+            let first = col.min(out.len() - SAD_ROW_LANES);
+            let columns = width + SAD_ROW_LANES - 1;
+            let block = window(&pred[first..], ps, height, columns);
+            let mut sums = [u16x8::splat(simd, 0); SAD_ROW_LANES];
+            for y in 0..height {
+                let row = &block[y * ps..][..columns];
+                for (group, chunk) in src[y * ss..][..width].as_chunks::<8>().0.iter().enumerate() {
+                    let a = load8(simd, chunk);
+                    let offsets = &row[group * 8..][..8 + SAD_ROW_LANES - 1];
+                    for (offset, sum) in sums.iter_mut().enumerate() {
+                        let b = load8(simd, &offsets[offset..]);
+                        *sum += a.max(b) - a.min(b);
+                    }
+                }
+            }
+            out[first..first + SAD_ROW_LANES]
+                .copy_from_slice(&sums.map(|v| v.pairwise_widening_add().reduce_sum()));
+        }
+    });
+}
+
 #[inline]
 fn prefer_candidate_lanes<T: ReconSample>(dims: BlockDims, candidates: usize) -> bool {
     (dims.width() == 4 && candidates >= 5)
@@ -1409,6 +1453,7 @@ pub(super) fn register_sad_row<T: ReconSample>(
     use super::{EncoderKernels as _, ScalarKernels};
     use std::hint::black_box;
 
+    const WORDS: (&str, &str) = ("word-offsets", "encoder-sad-row-word-offsets");
     const LANES: (&str, &str) = ("candidates", "encoder-sad-row-candidates");
     const BLOCKS: (&str, &str) = ("by-block", "encoder-sad-row-by-block");
     let backend = crate::simd_backend();
@@ -1419,11 +1464,13 @@ pub(super) fn register_sad_row<T: ReconSample>(
     let offsets = T::u8_slice(src)
         .zip(T::u8_slice(pred))
         .is_some_and(|(src, pred)| {
-            let (backend, mut out) = (crate::simd_backend(), vec![0; count]);
+            let mut out = vec![0; count];
             super::motion::sad_offsets(backend, (src, stride), (pred, pred_stride), dims, &mut out)
         });
     let implementation = if offsets || dims == BlockDims::SQUARE_8 {
         Implementation::offset_row(offsets, count)
+    } else if word_offsets::<T>(dims, count) {
+        WORDS.1.into()
     } else {
         let id = if admitted && prefer_candidate_lanes::<T>(dims, count) {
             LANES.1
@@ -1452,6 +1499,9 @@ pub(super) fn register_sad_row<T: ReconSample>(
     });
     if admitted {
         super::encode_simd!(backend, token => {
+            if word_offsets::<T>(dims, count) {
+                case.bound(WORDS, &initial, |dst| sad_row_offsets(token, (black_box(src), stride), (black_box(pred), pred_stride), dims, &mut dst[..count]), scalar);
+            }
             case.bound(LANES, &initial, |dst| sad_row_candidates(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
             case.bound(BLOCKS, &initial, |dst| sad_row_by_block(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
         });

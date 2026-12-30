@@ -224,8 +224,8 @@ macro_rules! kernels {
                 let alone = alone(placements, W, frame);
                 let (Some(first), Some(second)) = (place(placements[0], geometry[0]), place(placements[1], geometry[1])) else {
                     if clamped_cell::<W>(t, &mut planes, (geometry, filter, forward), ([row, col], *placements, alone)) {
-                        for written in &mut written {
-                            written[index / 64 % 4] |= 1 << (index % 64);
+                        for (plane, bits) in planes.iter().zip(&mut written) {
+                            bits[index / 64 % 4] |= u64::from(plane.is_some()) << (index % 64);
                         }
                     }
                     continue;
@@ -342,11 +342,11 @@ macro_rules! kernels {
             horizontal: Option<&Taps>,
             vertical: Option<&Taps>,
         ) -> [int16x8_t; W] {
-            let Reads { top, first, last, columns: [start, _, high], .. } = *clamped;
+            let Reads { top, first, last, columns: [start, low, high], .. } = *clamped;
             let gather = {
                 let lanes = vaddq_s8(vdupq_n_s8(start as i8), i8x16::load_array(t, BYTE_LANES).into());
                 let high = vdupq_n_s8(high.min(15) as i8);
-                vreinterpretq_u8_s8(vminq_s8(vmaxq_s8(lanes, vdupq_n_s8(0)), high))
+                vreinterpretq_u8_s8(vminq_s8(vmaxq_s8(lanes, vdupq_n_s8(low as i8)), high))
             };
             let at = |row: usize| {
                 if C {

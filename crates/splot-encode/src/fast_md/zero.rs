@@ -7,7 +7,7 @@ use splot_recon::{ac_quantizer, dc_quantizer};
 
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, coefficient_scan, tx_log2};
 use crate::intra_frame::{SourceResidualCoder, plane_id};
-use crate::kernels::{Quantizer, limited_energy};
+use crate::kernels::{Quantizer, residual_energy_f32};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::Lambda;
 use crate::tile_writer::TileWriterError;
@@ -90,20 +90,21 @@ impl FastZeroCache {
     }
 
     /// Clears sparse inter blocks whose transform gain trails `lambda * rate`,
-    /// and then sets the last `eob`.
+    /// and then sets the last `eob`. TCQ levels have the coefficient error
+    /// `tcq_error` less the energy: they stay or go as a whole, because each
+    /// level sets the quantizer of the levels before it in the scan.
     pub(crate) fn drop_sparse_inter(
         &mut self,
         syntax: &IntraTileSyntax,
         tx: &TransformBlock,
         coeffs: &[i32],
         levels: &mut Vec<i32>,
-        (lossless, tcq_on, dc_quant, ac_quant, dq_denom): (bool, bool, u32, u32, u32),
+        (lossless, tcq_error, dc_quant, ac_quant, dq_denom): (bool, Option<i64>, u32, u32, u32),
     ) {
         if !self.is_enabled()
             || self.screen
             || levels.is_empty()
             || lossless
-            || tcq_on
             || !syntax.leaf_is_inter()
             || tx.ist != crate::encoder_syntax::Ist::default()
             || syntax.parity_hiding(tx).is_some()
@@ -131,8 +132,11 @@ impl FastZeroCache {
         let tail_mult = if self.non_ref { 14 } else { 8 };
         let eff_rate_q16 = lambda_q16.saturating_mul(tail_mult);
         let dq_sq = u64::from(dq_denom).saturating_mul(u64::from(dq_denom));
-        let mut new_eob = usize::from(levels[0] != 0);
-        for c in (1..eob).rev() {
+        let (mut new_eob, tail) = match tcq_error {
+            Some(_) => (eob, 1..1),
+            None => (usize::from(levels[0] != 0), 1..eob),
+        };
+        for c in tail.rev() {
             let pos = usize::from(scan[c]);
             let level = levels[pos];
             if level == 0 {
@@ -184,8 +188,13 @@ impl FastZeroCache {
         };
         let est_bits = 4 + 2 * nnz + pos_bits;
         let rate_sse_q16 = lambda_q16.saturating_mul(est_bits);
-        let sample_gain_num = (sum_gain_q0.max(0) as u64).saturating_mul(dq_sq);
+        let gain = tcq_error.map_or(sum_gain_q0, |error| -error);
+        let sample_gain_num = (gain.max(0) as u64).saturating_mul(dq_sq);
         if (sample_gain_num << 10) <= rate_sse_q16 {
+            #[cfg(test)]
+            if tcq_error.is_some() {
+                SPARSE_TCQ.set(SPARSE_TCQ.get() + 1);
+            }
             levels.clear();
             self.last_eob = Some(0);
         }
@@ -198,6 +207,8 @@ thread_local! {
     /// found (tests only).
     pub(crate) static EMPTY_BLOCKS: core::cell::Cell<(bool, usize)> =
         const { core::cell::Cell::new((true, 0)) };
+    /// The TCQ blocks that [`FastZeroCache::drop_sparse_inter`] cleared (tests only).
+    pub(crate) static SPARSE_TCQ: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 impl SourceResidualCoder<'_> {
@@ -228,7 +239,7 @@ impl SourceResidualCoder<'_> {
         let limit = Quantizer::empty_energy(dc.min(ac), dq_denom, rounding);
         let (block, _) = &mut **self.block.get_or_insert_default();
         let residual = &block.residual[..1 << (log2_w + log2_h)];
-        let [_, energy] = limited_energy(syntax.samples.backend(), residual, f32::INFINITY);
+        let energy = residual_energy_f32(syntax.samples.backend(), residual);
         block.empty = energy < limit;
         #[cfg(test)]
         EMPTY_BLOCKS.with(|cell| {
