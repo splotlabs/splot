@@ -317,14 +317,14 @@ pub(super) fn with_avx2_stage<R>(len: usize, f: impl FnOnce(&mut [__m256i]) -> R
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(super) fn drive_v<O: Out, const W: usize, const N: usize>(
+pub(super) fn drive_v<O: Out, const W: usize, const N: usize, const V: usize, const OFF: usize>(
     stage: &[__m256i],
-    head_len: usize,
     (col, h): (usize, usize),
     out: &mut O,
     mut ring: [__m256i; N],
     mut step: impl FnMut(&mut [__m256i; N], O::Row<'_>, __m256i, bool),
 ) {
+    let head_len = 2 * V - OFF;
     let (Some((head, tail)), Some((targets, last))) =
         (stage.split_at_checked(head_len), out.rows(col, W, h))
     else {
@@ -333,7 +333,9 @@ pub(super) fn drive_v<O: Out, const W: usize, const N: usize>(
     let Some((&last_next, body)) = tail.split_last() else {
         return;
     };
-    ring[..head_len].copy_from_slice(head); // splot-copy-ok: seed sliding AVX2 register ring
+    for (slot, &val) in ring.iter_mut().zip(head) {
+        *slot = val;
+    }
     for (&next, row) in body.iter().zip(targets) {
         step(&mut ring, row, next, true);
     }

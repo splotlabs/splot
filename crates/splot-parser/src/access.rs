@@ -7,6 +7,7 @@ use splot_core::headers::frame::{FrameHeaderCore, FrameHeaderParseStatus};
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
 use splot_core::span::ByteOffset;
 use splot_core::types::{ExtendedLayerId, GLOBAL_XLAYER_ID};
+use std::collections::BTreeMap;
 
 /// The random access process that applies to an extended layer (AV2 § 7.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,9 +67,11 @@ impl RandomAccess {
     /// Whether the temporal unit and the supplied sequence headers are sufficient to start
     /// decoding. `None` when the parser could not read all the references of the frames.
     pub fn is_sufficient(&self) -> Option<bool> {
-        (!self.missing.is_empty())
-            .then_some(false)
-            .or_else(|| self.complete.then_some(true))
+        match (self.missing.is_empty(), self.complete) {
+            (false, _) => Some(false),
+            (true, true) => Some(true),
+            (true, false) => None,
+        }
     }
 }
 
@@ -80,8 +83,8 @@ pub(crate) type LayerObject = (ExtendedLayerId, AccessDependency);
 pub(crate) struct UnitAccess {
     /// Walk each pair in reverse. The atlas is a leaf, so following the parent
     /// record can replace the pair without discarding a pending dependency.
-    sent: Vec<(LayerObject, [Option<LayerObject>; 2])>,
-    layers: Vec<(ExtendedLayerId, LayerAccess)>,
+    sent: BTreeMap<LayerObject, [Option<LayerObject>; 2]>,
+    layers: BTreeMap<ExtendedLayerId, LayerAccess>,
 }
 
 #[derive(Debug, Default)]
@@ -93,25 +96,24 @@ struct LayerAccess {
 
 impl UnitAccess {
     pub(crate) fn note_sent(&mut self, x: ExtendedLayerId, object: AccessDependency) {
-        self.sent.push(((x, object), [None; 2]));
+        self.sent.insert((x, object), [None; 2]);
     }
 
     pub(crate) fn note_record(&mut self, x: ExtendedLayerId, record: &LayerConfigurationRecord) {
         use AccessDependency::{AtlasSegment, LayerConfigurationRecord as Record};
         let (id, parent, atlas) = match record {
-            LayerConfigurationRecord::Global(i) => {
-                (i.global_config_record_id, None, i.global_atlas_id)
+            LayerConfigurationRecord::Global(info) => {
+                (info.global_config_record_id, None, info.global_atlas_id)
             }
-            LayerConfigurationRecord::Local(i) => (
-                i.local_id,
-                Some(i.global_id).filter(|&id| id != 0),
-                i.local_atlas_id,
-            ),
+            LayerConfigurationRecord::Local(info) => {
+                let parent = Some(info.global_id).filter(|&id| id != 0);
+                (info.local_id, parent, info.local_atlas_id)
+            }
             _ => return,
         };
         let parent = parent.map(|id| (GLOBAL_XLAYER_ID, Record(id)));
         let atlas = atlas.map(|id| (x, AtlasSegment(id)));
-        self.sent.push(((x, Record(id)), [parent, atlas]));
+        self.sent.insert((x, Record(id)), [parent, atlas]);
     }
 
     /// Adds the first OBU of a frame and the objects that it uses.
@@ -122,26 +124,25 @@ impl UnitAccess {
         used: [Option<AccessDependency>; 3],
         core: Option<&FrameHeaderCore>,
     ) {
-        let pos = self.layers.partition_point(|(xl, _)| *xl < x);
-        if self.layers.get(pos).is_none_or(|(xl, _)| *xl != x) {
-            self.layers.insert(pos, (x, LayerAccess::default()));
-        }
-        let layer = &mut self.layers[pos].1;
+        let layer = self.layers.entry(x).or_default();
         layer.kind = layer.kind.or(kind);
         layer.incomplete |= !core.is_some_and(is_complete);
-        let hdr = core.into_iter().flat_map(header_dependencies);
-        let mut pending = used.into_iter().flatten().chain(hdr).rev();
+        let direct = used.into_iter().flatten();
+        let mut pending = direct
+            .chain(core.into_iter().flat_map(header_dependencies))
+            .rev();
         let mut links = [].iter().rev().flatten().copied();
-        let sent = |k| self.sent.iter().rev().find(|e| e.0 == k);
-        while let Some((x, obj)) = links.next().or_else(|| pending.next().map(|o| (x, o))) {
-            let is_rec = matches!(obj, AccessDependency::LayerConfigurationRecord(_));
-            match sent((x, obj)).or_else(|| is_rec.then(|| sent((GLOBAL_XLAYER_ID, obj)))?) {
-                Some((_, uses)) if is_rec => links = uses.iter().rev().flatten().copied(),
-                None if !layer.missing.contains(&obj) => layer.missing.push(obj),
+        while let Some((x, object)) = links.next().or_else(|| pending.next().map(|o| (x, o))) {
+            let is_record = matches!(object, AccessDependency::LayerConfigurationRecord(_));
+            let sent = self.sent.get(&(x, object));
+            let global = || self.sent.get(&(GLOBAL_XLAYER_ID, object));
+            match sent.or_else(|| is_record.then(global)?) {
+                Some(uses) if is_record => links = uses.iter().rev().flatten().copied(),
+                None if !layer.missing.contains(&object) => layer.missing.push(object),
                 _ => {}
             }
         }
-        if let Some(id) = core.and_then(|c| u32::try_from(c.long_term_id?).ok()) {
+        if let Some(id) = core.and_then(|core| u32::try_from(core.long_term_id?).ok()) {
             self.note_sent(x, AccessDependency::LongTermFrame(id));
         }
     }
@@ -149,18 +150,17 @@ impl UnitAccess {
     /// Returns the evidence of a complete unit and clears it.
     pub(crate) fn take(&mut self, unit_offset: ByteOffset) -> Vec<RandomAccess> {
         self.sent.clear();
-        self.layers
-            .drain(..)
-            .filter_map(|(layer, a)| {
-                Some(RandomAccess {
-                    layer,
-                    kind: a.kind?,
-                    unit_offset,
-                    missing: a.missing,
-                    complete: !a.incomplete,
-                })
+        let layers = core::mem::take(&mut self.layers).into_iter();
+        let access = layers.filter_map(|(layer, access)| {
+            Some(RandomAccess {
+                layer,
+                kind: access.kind?,
+                unit_offset,
+                missing: access.missing,
+                complete: !access.incomplete,
             })
-            .collect()
+        });
+        access.collect()
     }
 }
 
@@ -177,9 +177,10 @@ fn header_dependencies(
 
 /// Whether the parser read the header up to its last reference to another object.
 pub(crate) const fn is_complete(core: &FrameHeaderCore) -> bool {
-    use FrameHeaderParseStatus as S;
     matches!(
         core.status,
-        S::IntraHeaderComplete | S::InterHeaderComplete | S::ShowExistingFrameComplete
+        FrameHeaderParseStatus::IntraHeaderComplete
+            | FrameHeaderParseStatus::InterHeaderComplete
+            | FrameHeaderParseStatus::ShowExistingFrameComplete
     )
 }

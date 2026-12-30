@@ -361,20 +361,18 @@ fn cell_core<const W: usize, const C: bool>(
         let (vw, mut lines) = (weights(vertical?), [zero; 15]);
         if h == 0 {
             fill_pairs(&mut lines[..rows - 1], w8)?;
+            by_taps!(v, |V| for y in 0..8 {
+                groups[y] = round::<3>(madds!(V, &vw, |p| lines[y + 2 * p]));
+            });
         } else {
             let hw = weights(horizontal?);
             by_taps!(h, |H| fill_pairs(&mut lines[..rows - 1], |r| Some(
                 round::<3>(sums_of(H, w16(r)?, &hw))
             )))?;
+            by_taps!(v, |V| for y in 0..8 {
+                groups[y] = round::<7>(interleave(madds!(V, &vw, |p| lines[y + 2 * p])));
+            });
         }
-        by_taps!(v, |V| for y in 0..8 {
-            let acc = madds!(V, &vw, |p| lines[y + 2 * p]);
-            groups[y] = if h == 0 {
-                round::<3>(acc)
-            } else {
-                round::<7>(interleave(acc))
-            };
-        });
         return Some(groups);
     }
     let pair_rows = |m: usize| Some(_mm256_set_m128i(raw8(2 * m + 1)?, raw8(2 * m)?));
@@ -399,23 +397,47 @@ fn cell_core<const W: usize, const C: bool>(
         return Some(groups);
     }
     let (vw, count, mut lines) = (weights(vertical?), v + 2, [zero; 4]);
-    let hw = horizontal.map(|taps| weights(taps));
-    let eval_row = |m: usize| {
-        let row = pair_rows(m)?;
-        Some(match hw {
-            Some(ref wts) if h > 0 => round::<3>(pairs_of(t, h, (row, row), wts)),
-            _ => w4(row),
-        })
-    };
-    let mut prev = eval_row(0)?;
-    for m in 1..count {
-        let cur = eval_row(m)?;
-        lines[m - 1] = pair(prev, _mm256_permute2x128_si256::<0x21>(prev, cur));
-        prev = cur;
+    macro_rules! pair4 {
+        ($eval:expr) => {{
+            let mut prev = $eval(0)?;
+            for m in 1..count {
+                let cur = $eval(m)?;
+                lines[m - 1] = pair(prev, _mm256_permute2x128_si256::<0x21>(prev, cur));
+                prev = cur;
+            }
+        }};
     }
-    for g in 0..2 {
-        let y = madds!(v, &vw, |p| lines[g + p]);
-        groups[g] = if h == 0 { round::<3>(y) } else { round::<7>(y) };
+    macro_rules! v4 {
+        ($sh:literal) => {
+            for g in 0..2 {
+                let y = if v == 1 {
+                    madds!(1, &vw, |p| lines[g + p])
+                } else {
+                    madds!(2, &vw, |p| lines[g + p])
+                };
+                groups[g] = round::<$sh>(y);
+            }
+        };
+    }
+    if h == 0 {
+        pair4!(|m| Some(w4(pair_rows(m)?)));
+        v4!(3);
+    } else {
+        let hw = weights(horizontal?);
+        macro_rules! h4 {
+            ($p:literal) => {
+                pair4!(|m| {
+                    let row = pair_rows(m)?;
+                    Some(round::<3>(pairs_of(t, $p, (row, row), &hw)))
+                })
+            };
+        }
+        if h == 1 {
+            h4!(1);
+        } else {
+            h4!(2);
+        }
+        v4!(7);
     }
     Some(groups)
 }

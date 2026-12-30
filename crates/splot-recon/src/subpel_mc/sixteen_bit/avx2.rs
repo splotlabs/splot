@@ -707,25 +707,18 @@ fn v_stage_16<O: WordOut, const V: usize>(
     out: &mut O,
 ) {
     let zero = _mm256_setzero_si256();
-    drive_v::<O, 16, 8>(
-        stage,
-        2 * V - 1,
-        span,
-        out,
-        [zero; 8],
-        |ring, row, next, shift| {
-            let tap = |k: usize| if k + 1 < 2 * V { ring[k] } else { next };
-            let lo = madds!(V, vw, |p| _mm256_unpacklo_epi16(tap(2 * p), tap(2 * p + 1)));
-            let hi = madds!(V, vw, |p| _mm256_unpackhi_epi16(tap(2 * p), tap(2 * p + 1)));
-            emit_16::<1024, 11, 7>(t, cfg, O::row(row), lo, hi);
-            if shift {
-                *ring = [
-                    ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], zero,
-                ];
-                ring[2 * V - 2] = next;
-            }
-        },
-    );
+    drive_v::<O, 16, 8, V, 1>(stage, span, out, [zero; 8], |ring, row, next, shift| {
+        let tap = |k: usize| if k + 1 < 2 * V { ring[k] } else { next };
+        let lo = madds!(V, vw, |p| _mm256_unpacklo_epi16(tap(2 * p), tap(2 * p + 1)));
+        let hi = madds!(V, vw, |p| _mm256_unpackhi_epi16(tap(2 * p), tap(2 * p + 1)));
+        emit_16::<1024, 11, 7>(t, cfg, O::row(row), lo, hi);
+        if shift {
+            *ring = [
+                ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], zero,
+            ];
+            ring[2 * V - 2] = next;
+        }
+    });
 }
 
 #[inline(never)]
@@ -739,25 +732,18 @@ fn v_stage_8<O: WordOut, const V: usize>(
     out: &mut O,
 ) {
     let zero = _mm256_setzero_si256();
-    drive_v::<O, 8, 6>(
-        stage,
-        2 * V - 2,
-        span,
-        out,
-        [zero; 6],
-        |ring, row, next, shift| {
-            let y = interleave(madds!(V, vw, |p| if p + 1 < V {
-                ring[2 * p]
-            } else {
-                next
-            }));
-            store(t, clip, (O::row(row), None), round::<11>(y), round::<7>(y));
-            if shift && V > 1 {
-                *ring = [ring[1], ring[2], ring[3], ring[4], ring[5], zero];
-                ring[2 * V - 3] = next;
-            }
-        },
-    );
+    drive_v::<O, 8, 6, V, 2>(stage, span, out, [zero; 6], |ring, row, next, shift| {
+        let y = interleave(madds!(V, vw, |p| if p + 1 < V {
+            ring[2 * p]
+        } else {
+            next
+        }));
+        store(t, clip, (O::row(row), None), round::<11>(y), round::<7>(y));
+        if shift && V > 1 {
+            *ring = [ring[1], ring[2], ring[3], ring[4], ring[5], zero];
+            ring[2 * V - 3] = next;
+        }
+    });
 }
 
 #[inline(never)]

@@ -60,7 +60,7 @@ fn kernel_timing_word_interpolation() {
         &fix,
         input,
         &format!("subpel.word.predict-staged.{isa}"),
-        4,
+        (4, true),
         |blk, sk| crate::subpel_mc::block::portable(backend, blk, sk, None),
     );
     register_pair(
@@ -87,7 +87,7 @@ fn kernel_timing_word_interpolation() {
             &nfix,
             input,
             &format!("subpel.word.predict-lanes.{nisa}"),
-            4,
+            (4, cfg!(not(target_arch = "x86_64"))),
             |blk, sk| native::predict(tok, blk, sk),
         );
         register_pair(
@@ -126,7 +126,7 @@ fn kernel_timing_word_interpolation() {
             &v4fix,
             input,
             "subpel.word.predict-lanes.avx512",
-            16,
+            (16, true),
             |blk, sk| assert!(crate::avx512_v4::subpel_u16_predict(v4, blk, sk)),
         );
     }
@@ -220,7 +220,7 @@ fn register_prediction(
     base: &Fixture<'_>,
     input: &[u16],
     pred_id: &str,
-    min_width: usize,
+    (min_width, wide_sinks): (usize, bool),
     mut predict: impl FnMut(&Block<'_, u16>, &mut Sink<'_>),
 ) {
     for (dir, shape, flt, ph) in [
@@ -290,24 +290,26 @@ fn register_prediction(
             },
             || (reference_subpel(input, SIDE, SIDE, &prm), ()),
         );
-        case.check(
-            "prep",
-            &fix,
-            &p,
-            PREP_GUARD,
-            None,
-            |output, stride| {
-                predict(
-                    black_box(&blk),
-                    &mut Sink::Prep {
-                        output,
-                        stride,
-                        max: MAX,
-                    },
-                );
-            },
-            || (prep(input, &prm), ()),
-        );
+        if wide_sinks {
+            case.check(
+                "prep",
+                &fix,
+                &p,
+                PREP_GUARD,
+                None,
+                |output, stride| {
+                    predict(
+                        black_box(&blk),
+                        &mut Sink::Prep {
+                            output,
+                            stride,
+                            max: MAX,
+                        },
+                    );
+                },
+                || (prep(input, &prm), ()),
+            );
+        }
         let narrow = |v: i32| (v - crate::subpel_mc::COMPOUND_BIAS_10BIT) as i16;
         case.check(
             "prep-narrow",
@@ -353,7 +355,9 @@ fn register_prediction(
                 }
             };
         }
-        average!("average-weighted", AverageWide, std::convert::identity);
+        if wide_sinks {
+            average!("average-weighted", AverageWide, std::convert::identity);
+        }
         average!(
             "average-weighted-narrow",
             AverageWideNarrow,

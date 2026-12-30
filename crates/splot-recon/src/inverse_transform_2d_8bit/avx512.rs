@@ -833,6 +833,23 @@ fn add_u16_16_v4(slot: &mut [u16; 16], res: __m256i, max: __m256i) {
 }
 
 #[inline]
+fn for_rows_v4<T, const N: usize>(
+    dst: &mut [T],
+    stride: usize,
+    h: usize,
+    mut f: impl FnMut(usize, &mut [T; N]),
+) {
+    for r in 0..h {
+        if let Some(slot) = dst
+            .get_mut(r * stride..)
+            .and_then(<[T]>::first_chunk_mut::<N>)
+        {
+            f(r, slot);
+        }
+    }
+}
+
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn add_tile_v4<T>(
     tile: &[i32; 512],
@@ -843,54 +860,15 @@ fn add_tile_v4<T>(
     add32: impl Fn(&mut [T; 32], __m512i),
     add16: impl Fn(&mut [T; 16], __m256i),
 ) {
-    for r in 0..h.min(32) {
-        let Some(row) = dst.get_mut(r * stride..) else {
-            continue;
-        };
-        if w == 32 {
-            if let Some(slot) = row.first_chunk_mut::<32>() {
-                add32(slot, load_i32x16_or_zero(tile, r * TILE_ROW));
-            }
-        } else if let Some(slot) = row.first_chunk_mut::<16>() {
-            add16(slot, load_i32x8_or_zero(tile, r * TILE_ROW));
-        }
+    if w == 32 {
+        for_rows_v4::<T, 32>(dst, stride, h.min(32), |r, s| {
+            add32(s, load_i32x16_or_zero(tile, r * TILE_ROW));
+        });
+    } else {
+        for_rows_v4::<T, 16>(dst, stride, h.min(32), |r, s| {
+            add16(s, load_i32x8_or_zero(tile, r * TILE_ROW));
+        });
     }
-}
-
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_tile_u8_v4(tile: &[i32; 512], w: usize, h: usize, dst: &mut [u8], stride: usize) {
-    add_tile_v4(
-        tile,
-        w,
-        h,
-        dst,
-        stride,
-        |s, r| add_u8_32_v4(s, r),
-        |s, r| add_u8_16_v4(s, r),
-    );
-}
-
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_tile_u16_v4(
-    tile: &[i32; 512],
-    w: usize,
-    h: usize,
-    dst: &mut [u16],
-    stride: usize,
-    max: i16,
-) {
-    let (m32, m16) = (_mm512_set1_epi16(max), _mm256_set1_epi16(max));
-    add_tile_v4(
-        tile,
-        w,
-        h,
-        dst,
-        stride,
-        |s, r| add_u16_32_v4(s, r, m32),
-        |s, r| add_u16_16_v4(s, r, m16),
-    );
 }
 
 #[inline]
@@ -938,7 +916,7 @@ fn add_low_dct_v4<T>(
     }
 }
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn add_low_dct_u8_v4(
     shape: &InverseTransformAdd,
@@ -950,7 +928,7 @@ fn add_low_dct_u8_v4(
     add_low_dct_v4(shape, pairs, mask, dst, stride, |s, r| add_u8_16_v4(s, r));
 }
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn add_low_dct_u16_v4(
     shape: &InverseTransformAdd,
@@ -976,21 +954,14 @@ fn add_flat_v4<T>(
     add32: impl Fn(&mut [T; 32]),
     add16: impl Fn(&mut [T; 16]),
 ) {
-    for r in 0..h {
-        let Some(row) = dst.get_mut(r * stride..) else {
-            continue;
-        };
-        if w == 32 {
-            if let Some(slot) = row.first_chunk_mut::<32>() {
-                add32(slot);
-            }
-        } else if let Some(slot) = row.first_chunk_mut::<16>() {
-            add16(slot);
-        }
+    if w == 32 {
+        for_rows_v4::<T, 32>(dst, stride, h, |_, s| add32(s));
+    } else {
+        for_rows_v4::<T, 16>(dst, stride, h, |_, s| add16(s));
     }
 }
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn add_flat_u8_v4(value: i32, w: usize, h: usize, dst: &mut [u8], stride: usize) {
     let (v32, v16) = (
@@ -1007,7 +978,7 @@ fn add_flat_u8_v4(value: i32, w: usize, h: usize, dst: &mut [u8], stride: usize)
     );
 }
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn add_flat_u16_v4(value: i32, w: usize, h: usize, dst: &mut [u16], stride: usize, max: i16) {
     let (v32, v16) = (
@@ -1640,7 +1611,15 @@ pub(crate) fn transform_u8_v4(
         return false;
     };
     cols_v4(shape, pairs, mask, tile);
-    add_tile_u8_v4(tile, w, h, dst, stride);
+    add_tile_v4(
+        tile,
+        w,
+        h,
+        dst,
+        stride,
+        |s, r| add_u8_32_v4(s, r),
+        |s, r| add_u8_16_v4(s, r),
+    );
     true
 }
 
@@ -1738,7 +1717,16 @@ pub(crate) fn transform_words_v4(
         }
         if let Some(tile) = staged.first_chunk_mut::<512>() {
             cols_v4(shape, pairs, mask, tile);
-            add_tile_u16_v4(tile, w, h, dst, stride, max);
+            let (m32, m16) = (_mm512_set1_epi16(max), _mm256_set1_epi16(max));
+            add_tile_v4(
+                tile,
+                w,
+                h,
+                dst,
+                stride,
+                |s, r| add_u16_32_v4(s, r, m32),
+                |s, r| add_u16_16_v4(s, r, m16),
+            );
             return true;
         }
     }
