@@ -872,7 +872,7 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 /// multiplier and for `explicit_ref_frame_map`.
 const DIP_ONE_TRIAL_GOLDEN: u64 = 12_495_291_130_525_317_373;
 
-/// TCQ off codes no TCQ syntax. Presets 5 to 7 turn TCQ on in all frames, the
+/// TCQ off codes no TCQ syntax. Presets 1 to 7 turn TCQ on in all frames, the
 /// others and the screen rows in key and base frames. The three fastest screen
 /// rows never use it.
 #[test]
@@ -889,8 +889,8 @@ fn tcq_frames_follow_the_preset() {
     assert!(!tq.enable_tcq && !tq.choose_tcq_per_frame);
     let base = Levels::by_frame([true, true, false, false]);
     let all = Levels::all(true);
-    assert!(PRESETS[5..8].iter().all(|params| params.tcq == all));
-    let natural = PRESETS[..5].iter().chain(&PRESETS[8..]);
+    assert!(PRESETS[1..8].iter().all(|params| params.tcq == all));
+    let natural = PRESETS[..1].iter().chain(&PRESETS[8..]);
     let mut base_rows = natural.chain(&SCREEN_PRESETS[..8]);
     assert!(base_rows.all(|params| params.tcq == base));
     assert!(
