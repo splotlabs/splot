@@ -766,11 +766,17 @@ fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: us
         return;
     }
     let mut halves = [[zero; ROWS]; 2];
-    for j in REACH - read..REACH + read {
+    for j in REACH - 2..REACH + 2 {
         (halves[0][j], halves[1][j]) = simd.split_i16x16(E::load16(simd, samples, j * stride));
     }
     if still(simd, &halves[0]) && still(simd, &halves[1]) {
         return;
+    }
+    for j in REACH - read..REACH - 2 {
+        (halves[0][j], halves[1][j]) = simd.split_i16x16(E::load16(simd, samples, j * stride));
+    }
+    for j in REACH + 2..REACH + read {
+        (halves[0][j], halves[1][j]) = simd.split_i16x16(E::load16(simd, samples, j * stride));
     }
     let sides = {
         #[inline(always)]
@@ -856,7 +862,12 @@ mod portable {
         while index < WIDTHS.len() {
             let width = WIDTHS[index];
             let scale = if start { width as i32 } else { 1 };
-            table[index] = (W_MULT[width - 1] * scale * 64) as i16;
+            let mul = if cfg!(target_arch = "aarch64") {
+                16
+            } else {
+                64
+            };
+            table[index] = (W_MULT[width - 1] * scale * mul) as i16;
             index += 1;
         }
         table
@@ -869,6 +880,11 @@ mod portable {
     #[cfg(any(test, not(target_arch = "aarch64")))]
     #[inline(always)]
     pub(super) fn ramp_step<S: Simd>(simd: S, delta: i16x8<S>, weight: i16x8<S>) -> i16x8<S> {
+        let weight = if cfg!(target_arch = "aarch64") {
+            weight << 2
+        } else {
+            weight
+        };
         let (low, high) = simd.widening_mul_i16x8(delta, weight);
         (simd.unzip_high_i16x8(low.bitcast(), high.bitcast()) + 1) >> 1
     }
@@ -1173,7 +1189,18 @@ mod portable {
                 #[inline(always)]
                 |x: i16x8<S>| {
                     let x = x.bitcast::<u16x8<S>>();
-                    ((x + simd.slide_u16x8::<4>(x, x) + 1) >> 1).bitcast::<i16x8<S>>()
+                    let slid = simd.slide_u16x8::<4>(x, x);
+                    #[cfg(target_arch = "aarch64")]
+                    if let Some(token) = simd.level().as_neon() {
+                        let out = super::neon::rhadd_u16(
+                            token,
+                            u16x8::from_slice(token, &x.to_array()),
+                            u16x8::from_slice(token, &slid.to_array()),
+                        )
+                        .to_array();
+                        return u16x8::from_slice(simd, &out).bitcast::<i16x8<S>>();
+                    }
+                    ((x + slid + 1) >> 1).bitcast::<i16x8<S>>()
                 }
             };
             let [index, pos, neg] = widths(
@@ -1268,7 +1295,7 @@ use neon::ramp_step;
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use fearless_simd::{Neon, SimdInto, i16x8};
+    use fearless_simd::{Neon, SimdInto, i16x8, u16x8};
 
     fearless_simd::kernel!(
         #[inline(always)]
@@ -1277,8 +1304,16 @@ mod neon {
             delta: i16x8<Neon>,
             weight: i16x8<Neon>,
         ) -> i16x8<Neon> {
-            use core::arch::aarch64::{vqdmulhq_s16, vrshrq_n_s16};
-            vrshrq_n_s16::<2>(vqdmulhq_s16(delta.into(), weight.into())).simd_into(token)
+            use core::arch::aarch64::vqrdmulhq_s16;
+            vqrdmulhq_s16(delta.into(), weight.into()).simd_into(token)
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline(always)]
+        pub(super) fn rhadd_u16(token: Neon, a: u16x8<Neon>, b: u16x8<Neon>) -> u16x8<Neon> {
+            use core::arch::aarch64::vrhaddq_u16;
+            vrhaddq_u16(a.into(), b.into()).simd_into(token)
         }
     );
 }

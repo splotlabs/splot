@@ -20,6 +20,9 @@ use crate::{IntraRectBlockSize, ReconError, Result};
 #[cfg(target_arch = "x86_64")]
 #[path = "intra_directional_lines/avx512.rs"]
 pub(crate) mod avx512;
+#[cfg(target_arch = "aarch64")]
+#[path = "intra_directional_lines/neon.rs"]
+mod neon;
 
 pub(crate) const PADDED_LEN: usize = 256;
 const MAX_SIDE: usize = 64;
@@ -173,7 +176,7 @@ impl LineSample for u8 {
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
         backend: SimdBackend,
         window: &[u8],
-        _filter: LineFilter,
+        filter: LineFilter,
         taps: [i8; 4],
         _max: u16,
         out: &mut [u8],
@@ -185,7 +188,14 @@ impl LineSample for u8 {
             crate::avx512_v4::directional_full_line_u8(v4, window, taps, out);
             return;
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        if let Some(token) = backend.neon_token() {
+            neon::filter_u8_neon(token, window, filter, taps, out);
+            return;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = filter;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = backend;
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = avx2 {
@@ -246,6 +256,24 @@ impl LineSample for u8 {
             );
             return true;
         }
+        #[cfg(target_arch = "aarch64")]
+        if len >= 16
+            && (count == 0 || (count - 1) * stride + len <= out.len())
+            && edge.end + len + OVER_READ <= PADDED_LEN
+            && let Some(token) = backend.neon_token()
+        {
+            neon::block_lines_u8_neon(
+                token,
+                &edge.samples,
+                edge.end,
+                (filter, step, mrl),
+                len,
+                count,
+                out,
+                stride,
+            );
+            return true;
+        }
         let _ = (backend, edge, filter, step, mrl, len, count, out, stride);
         false
     }
@@ -286,6 +314,16 @@ impl LineSample for u8 {
             && let Some(token) = simd.level().as_avx2()
         {
             transpose_tiles_u8_avx2(token, width, height, columns, output, stride);
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if width >= 8
+            && height >= 16
+            && width.is_multiple_of(8)
+            && height.is_multiple_of(16)
+            && let Some(token) = simd.level().as_neon()
+        {
+            neon::transpose_tiles_u8_neon(token, width, height, columns, output, stride);
             return;
         }
         transpose_tiles(simd, width, height, columns, output, stride);
@@ -372,6 +410,16 @@ impl LineSample for u16 {
             && let Some(token) = simd.level().as_avx2()
         {
             transpose_tiles_u16_avx2(token, width, height, columns, output, stride);
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if width >= 8
+            && height >= 8
+            && width.is_multiple_of(8)
+            && height.is_multiple_of(8)
+            && let Some(token) = simd.level().as_neon()
+        {
+            neon::transpose_tiles_u16_neon(token, width, height, columns, output, stride);
             return;
         }
         transpose_tiles_u16(simd, width, height, columns, output, stride);
@@ -530,6 +578,11 @@ fn store_short<P: Copy, const N: usize>(out: &mut [P], lanes: &[P; N]) {
 
 #[inline(always)]
 fn line_lanes_u16<S: Simd>(simd: S, window: &[u16], taps: [i8; 4], max: u16, out: &mut [u16]) {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(token) = simd.level().as_neon() {
+        neon::line_lanes_u16_neon(token, window, taps, max, out);
+        return;
+    }
     splot_core::in_scope!(simd, {
         let pair = {
             #[inline(always)]
@@ -596,6 +649,12 @@ fn small_lanes_u16<S: Simd>(
     filter: LineFilter,
     max: u16,
 ) -> [u16; 16] {
+    #[cfg(target_arch = "aarch64")]
+    if filter != LineFilter::Bilinear
+        && let Some(token) = simd.level().as_neon()
+    {
+        return neon::small_lanes_u16_idif_neon(token, lanes, max);
+    }
     splot_core::in_scope!(simd, {
         let load = {
             #[inline(always)]

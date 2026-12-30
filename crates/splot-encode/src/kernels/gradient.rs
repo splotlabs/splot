@@ -4,7 +4,7 @@
 //! The products of the horizontal and vertical gradients of a block, from
 //! which the change of its samples along any direction follows.
 
-use fearless_simd::{Simd, SimdBase as _, SimdInt as _, SimdIntWiden as _, i32x8, u16x16};
+use fearless_simd::{Simd, SimdBase as _, SimdInt as _, i32x8, u16x16};
 use splot_recon::ReconSample;
 
 use super::distortion::{load4x4, load8x2, rows4x4};
@@ -54,7 +54,7 @@ fn products<S: Simd, T: ReconSample>(
             let gx = at(2, 1) - at(0, 1);
             let gy = at(1, 0) - at(1, 2);
             for (sum, (a, b)) in sums.iter_mut().zip([(gx, gx), (gx, gy), (gy, gy)]) {
-                *sum += a.pairwise_dot_product(b);
+                *sum = super::distortion::add_products(*sum, a, b);
             }
         }
     }

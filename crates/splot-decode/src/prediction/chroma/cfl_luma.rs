@@ -150,7 +150,7 @@ static LANE_TAPS: [LaneTaps; 7] = {
 enum Luma420Rows<'a> {
     Rows,
     Pairs(&'a [u8]),
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     Narrow((&'a [u8; 16], &'a [u8])),
 }
 
@@ -219,7 +219,7 @@ impl<'a, const F: usize> Luma420Kernel<'a, F> {
         } else {
             Luma420Rows::Rows
         };
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let rows = if F == 2
             && width <= 8
             && !lane_left
@@ -246,7 +246,7 @@ impl<'a, const F: usize> Luma420Kernel<'a, F> {
         match self.rows {
             Luma420Rows::Rows => self.apply_rows(left, out),
             Luma420Rows::Pairs(rows) => self.apply_pairs(rows, left, out),
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             Luma420Rows::Narrow(source) => self.apply_narrow(source, left, out),
         }
     }
@@ -296,7 +296,7 @@ impl<'a, const F: usize> Luma420Kernel<'a, F> {
         true
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
     fn apply_narrow(
         self,
@@ -304,7 +304,16 @@ impl<'a, const F: usize> Luma420Kernel<'a, F> {
         left: Option<&mut [i16]>,
         out: &mut [i16],
     ) -> bool {
+        #[cfg(target_arch = "x86_64")]
         luma_420_narrow_f2(
+            self.token,
+            self.clamp_groups & 1 != 0,
+            source,
+            self.block,
+            out,
+        );
+        #[cfg(target_arch = "aarch64")]
+        neon::luma_420_narrow_f2(
             self.token,
             self.clamp_groups & 1 != 0,
             source,
@@ -339,7 +348,7 @@ pub(super) fn luma_420<const F: usize>(
 #[path = "cfl_luma_fixtures.rs"]
 mod fixtures;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn narrow_f2_source<'a>(
     luma: &'a [u8],
     block: &Luma420Block,
@@ -869,73 +878,167 @@ fearless_simd::kernel!(
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use core::arch::aarch64::{
-        int16x8_t, uint8x16_t, uint16x8_t, vabsq_s16, vaddq_s16, vcombine_u8, vdupq_n_s16,
-        vdupq_n_u16, veorq_s16, vget_low_u8, vgetq_lane_u16, vmaxq_s16, vminq_s16, vmlal_high_u8,
-        vmlal_u8, vqmovun_s16, vqrdmulhq_s16, vreinterpretq_s16_u16, vreinterpretq_u16_s16,
-        vshrq_n_s16, vsubq_s16, vuzp1q_u8, vuzp2q_u8,
+        int16x8_t, uint8x16_t, uint16x8_t, vabsq_s16, vaddq_s16, vaddq_u16, vandq_u16, vcombine_u8,
+        vdupq_n_s16, vdupq_n_u16, veorq_s16, vgetq_lane_u8, vgetq_lane_u16, vmaxq_s16, vminq_s16,
+        vpaddlq_u8, vqmovun_s16, vqrdmulhq_s16, vreinterpretq_s16_u16, vreinterpretq_u16_s16,
+        vreinterpretq_u16_u8, vsetq_lane_u8, vshlq_n_u16, vshrq_n_s16, vsubq_s16,
     };
     use fearless_simd::{Neon, Simd as _, SimdBase as _, SimdFrom as _, i16x8, u8x16, u16x8};
 
-    use super::{CFL_FILTERS_420, Luma420Block, tap_rows};
-
-    static WEIGHTS: [[[[[u8; 16]; 3]; 3]; 3]; 3] = {
-        let mut table = [[[[[0; 16]; 3]; 3]; 3]; 3];
-        let mut i = 0;
-        while i < 3 * 3 * 3 * 3 * 16 {
-            let (filter, variant, row) = (i / 432, i / 144 % 3, i / 48 % 3);
-            let (tap, lane) = (i / 16 % 3, i % 16);
-            let [left, centre, right] = CFL_FILTERS_420[filter][row];
-            let taps = if variant > 0 && lane == 8 * (variant - 1) {
-                [0, centre + left, right]
-            } else {
-                [left, centre, right]
-            };
-            table[filter][variant][row][tap][lane] = taps[tap] as u8;
-            i += 1;
-        }
-        table
-    };
+    use super::{Luma420Block, tap_rows};
 
     #[target_feature(enable = "neon")]
     #[inline]
-    fn taps<const F: usize, const WIDE: bool>(
+    fn row_121<const CLAMP0: bool>(token: Neon, row: &[u8; 17]) -> uint16x8_t {
+        let mut left: uint8x16_t = u8x16::from_slice(token, &row[..16]).into();
+        let right: uint8x16_t = u8x16::from_slice(token, &row[1..17]).into();
+        if CLAMP0 {
+            left = vsetq_lane_u8::<0>(vgetq_lane_u8::<0>(right), left);
+        }
+        vaddq_u16(vpaddlq_u8(left), vpaddlq_u8(right))
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn even_u16(v: uint8x16_t) -> uint16x8_t {
+        vandq_u16(vreinterpretq_u16_u8(v), vdupq_n_u16(0x00ff))
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn f2_mid<const CLAMP0: bool>(token: Neon, row: &[u8; 17]) -> uint16x8_t {
+        let mut left: uint8x16_t = u8x16::from_slice(token, &row[..16]).into();
+        let right: uint8x16_t = u8x16::from_slice(token, &row[1..17]).into();
+        if CLAMP0 {
+            left = vsetq_lane_u8::<0>(vgetq_lane_u8::<0>(right), left);
+        }
+        let mid121 = vaddq_u16(vpaddlq_u8(left), vpaddlq_u8(right));
+        vaddq_u16(mid121, vshlq_n_u16::<1>(even_u16(right)))
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn taps_narrow<const F: usize, const CLAMP0: bool>(
         token: Neon,
         luma: &[u8],
         at: [usize; 3],
-        weights: &[[[u8; 16]; 3]; 3],
-    ) -> [uint16x8_t; 2] {
-        let mut acc = [vdupq_n_u16(0); 2];
-        let columns = |start: usize| {
-            let low: uint8x16_t = u8x16::from_slice(token, &luma[start..start + 16]).into();
-            let high = if WIDE {
-                u8x16::from_slice(token, &luma[start + 16..start + 32]).into()
-            } else {
-                low
-            };
-            (vuzp1q_u8(low, high), vuzp2q_u8(low, high))
-        };
-        let mut add = |bytes: uint8x16_t, weights: &[u8; 16]| {
-            let weights: uint8x16_t = u8x16::from_slice(token, weights).into();
-            acc[0] = vmlal_u8(acc[0], vget_low_u8(bytes), vget_low_u8(weights));
-            if WIDE {
-                acc[1] = vmlal_high_u8(acc[1], bytes, weights);
+    ) -> uint16x8_t {
+        match F {
+            0 => {
+                let (Some(m), Some(b)) = (
+                    luma.get(at[1]..).and_then(<[u8]>::first_chunk::<16>),
+                    luma.get(at[2]..).and_then(<[u8]>::first_chunk::<16>),
+                ) else {
+                    return vdupq_n_u16(0);
+                };
+                let mid = vpaddlq_u8(u8x16::load_array_ref(token, m).into());
+                let bot = vpaddlq_u8(u8x16::load_array_ref(token, b).into());
+                vshlq_n_u16::<1>(vaddq_u16(mid, bot))
             }
-        };
-        for ((&at, [left, centre, right]), weights) in
-            at.iter().zip(CFL_FILTERS_420[F]).zip(weights)
-        {
-            if centre != 0 || right != 0 {
-                let (centres, rights) = columns(at);
-                add(centres, &weights[1]);
-                if right != 0 {
-                    add(rights, &weights[2]);
-                }
+            1 => {
+                let (Some(m), Some(b)) = (
+                    luma.get(at[1] - 1..).and_then(<[u8]>::first_chunk::<17>),
+                    luma.get(at[2] - 1..).and_then(<[u8]>::first_chunk::<17>),
+                ) else {
+                    return vdupq_n_u16(0);
+                };
+                vaddq_u16(row_121::<CLAMP0>(token, m), row_121::<CLAMP0>(token, b))
             }
-            if left != 0 {
-                add(columns(at - 1).0, &weights[0]);
+            _ => {
+                let (Some(t), Some(m), Some(b)) = (
+                    luma.get(at[0]..).and_then(<[u8]>::first_chunk::<16>),
+                    luma.get(at[1] - 1..).and_then(<[u8]>::first_chunk::<17>),
+                    luma.get(at[2]..).and_then(<[u8]>::first_chunk::<16>),
+                ) else {
+                    return vdupq_n_u16(0);
+                };
+                let top = even_u16(u8x16::load_array_ref(token, t).into());
+                let bot = even_u16(u8x16::load_array_ref(token, b).into());
+                vaddq_u16(vaddq_u16(top, bot), f2_mid::<CLAMP0>(token, m))
             }
         }
-        acc
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn taps_wide<const F: usize, const CLAMP_LO: bool, const CLAMP_HI: bool>(
+        token: Neon,
+        luma: &[u8],
+        at: [usize; 3],
+    ) -> [uint16x8_t; 2] {
+        match F {
+            0 => {
+                let (Some(m), Some(b)) = (
+                    luma.get(at[1]..).and_then(<[u8]>::first_chunk::<32>),
+                    luma.get(at[2]..).and_then(<[u8]>::first_chunk::<32>),
+                ) else {
+                    return [vdupq_n_u16(0); 2];
+                };
+                [
+                    vshlq_n_u16::<1>(vaddq_u16(
+                        vpaddlq_u8(u8x16::from_slice(token, &m[..16]).into()),
+                        vpaddlq_u8(u8x16::from_slice(token, &b[..16]).into()),
+                    )),
+                    vshlq_n_u16::<1>(vaddq_u16(
+                        vpaddlq_u8(u8x16::from_slice(token, &m[16..32]).into()),
+                        vpaddlq_u8(u8x16::from_slice(token, &b[16..32]).into()),
+                    )),
+                ]
+            }
+            1 => {
+                let (Some(m), Some(b)) = (
+                    luma.get(at[1] - 1..).and_then(<[u8]>::first_chunk::<33>),
+                    luma.get(at[2] - 1..).and_then(<[u8]>::first_chunk::<33>),
+                ) else {
+                    return [vdupq_n_u16(0); 2];
+                };
+                let (Some(m0), Some(m1), Some(b0), Some(b1)) = (
+                    m.first_chunk::<17>(),
+                    m.last_chunk::<17>(),
+                    b.first_chunk::<17>(),
+                    b.last_chunk::<17>(),
+                ) else {
+                    return [vdupq_n_u16(0); 2];
+                };
+                [
+                    vaddq_u16(
+                        row_121::<CLAMP_LO>(token, m0),
+                        row_121::<CLAMP_LO>(token, b0),
+                    ),
+                    vaddq_u16(
+                        row_121::<CLAMP_HI>(token, m1),
+                        row_121::<CLAMP_HI>(token, b1),
+                    ),
+                ]
+            }
+            _ => {
+                let (Some(t), Some(m), Some(b)) = (
+                    luma.get(at[0]..).and_then(<[u8]>::first_chunk::<32>),
+                    luma.get(at[1] - 1..).and_then(<[u8]>::first_chunk::<33>),
+                    luma.get(at[2]..).and_then(<[u8]>::first_chunk::<32>),
+                ) else {
+                    return [vdupq_n_u16(0); 2];
+                };
+                let (Some(m0), Some(m1)) = (m.first_chunk::<17>(), m.last_chunk::<17>()) else {
+                    return [vdupq_n_u16(0); 2];
+                };
+                let lo = vaddq_u16(
+                    vaddq_u16(
+                        even_u16(u8x16::from_slice(token, &t[..16]).into()),
+                        even_u16(u8x16::from_slice(token, &b[..16]).into()),
+                    ),
+                    f2_mid::<CLAMP_LO>(token, m0),
+                );
+                let hi = vaddq_u16(
+                    vaddq_u16(
+                        even_u16(u8x16::from_slice(token, &t[16..32]).into()),
+                        even_u16(u8x16::from_slice(token, &b[16..32]).into()),
+                    ),
+                    f2_mid::<CLAMP_HI>(token, m1),
+                );
+                [lo, hi]
+            }
+        }
     }
 
     #[target_feature(enable = "neon")]
@@ -980,30 +1083,54 @@ mod neon {
             left: Option<&mut [i16]>,
             out: &mut [i16],
         ) {
-            let mut left = left;
-            let weights = &WEIGHTS[F];
             let width = block.width;
-            let first = usize::from(clamp_groups & 1);
+            let first = clamp_groups & 1 != 0;
             let skip = usize::from(block.above.is_some());
-            for (r, out) in out.chunks_exact_mut(width).enumerate() {
-                let rows = tap_rows(&block, r);
-                if width > 8 {
+            if width > 8 {
+                for (r, out) in out.chunks_exact_mut(width).enumerate() {
+                    let rows = tap_rows(&block, r);
                     for g in (0..width).step_by(16) {
-                        let clamped = usize::from(clamp_groups >> (g / 16) & 1);
+                        let clamped = (clamp_groups >> (g / 16)) & 1 != 0;
                         let at = rows.map(|row| row + 2 * g);
-                        let acc = taps::<F, true>(token, luma, at, &weights[clamped]);
+                        let acc = if clamped {
+                            taps_wide::<F, true, false>(token, luma, at)
+                        } else {
+                            taps_wide::<F, false, false>(token, luma, at)
+                        };
                         store_row16(token, acc, &mut out[g..]);
                     }
-                } else if let Some(left) = left.as_deref_mut() {
-                    let at = rows.map(|row| row - 16);
-                    let [low, high] = taps::<F, true>(token, luma, at, &weights[2 * first]);
-                    if let Some(slot) = left.get_mut(r.wrapping_sub(skip)) {
-                        *slot = vgetq_lane_u16::<7>(low) as i16;
-                    }
-                    store_row8(token, high, out);
+                }
+            } else if let Some(left) = left {
+                macro_rules! run_left {
+                    ($clamp:literal) => {
+                        for (r, out) in out.chunks_exact_mut(width).enumerate() {
+                            let at = tap_rows(&block, r).map(|row| row - 16);
+                            let [low, high] = taps_wide::<F, false, $clamp>(token, luma, at);
+                            if let Some(slot) = left.get_mut(r.wrapping_sub(skip)) {
+                                *slot = vgetq_lane_u16::<7>(low) as i16;
+                            }
+                            store_row8(token, high, out);
+                        }
+                    };
+                }
+                if first {
+                    run_left!(true);
                 } else {
-                    let [low, _] = taps::<F, false>(token, luma, rows, &weights[first]);
-                    store_row8(token, low, out);
+                    run_left!(false);
+                }
+            } else {
+                macro_rules! run_narrow {
+                    ($clamp:literal) => {
+                        for (r, out) in out.chunks_exact_mut(width).enumerate() {
+                            let low = taps_narrow::<F, $clamp>(token, luma, tap_rows(&block, r));
+                            store_row8(token, low, out);
+                        }
+                    };
+                }
+                if first {
+                    run_narrow!(true);
+                } else {
+                    run_narrow!(false);
                 }
             }
         }
@@ -1023,19 +1150,80 @@ mod neon {
             if stride < 64 {
                 return;
             }
-            let weights = &WEIGHTS[F][2 * usize::from(clamp_groups & 1)];
             let skip = usize::from(block.above.is_some());
-            let mut rest = rows;
-            for (r, out) in out.chunks_exact_mut(block.width).enumerate() {
-                let Some((pair, tail)) = rest.split_at_checked(2 * stride) else {
+            macro_rules! run_pairs {
+                ($clamp:literal) => {
+                    let mut rest = rows;
+                    for (r, out) in out.chunks_exact_mut(block.width).enumerate() {
+                        let Some((pair, tail)) = rest.split_at_checked(2 * stride) else {
+                            return;
+                        };
+                        rest = tail;
+                        let [low, high] =
+                            taps_wide::<F, false, $clamp>(token, pair, [1, 1, stride + 1]);
+                        if let Some(slot) = left.get_mut(r.wrapping_sub(skip)) {
+                            *slot = vgetq_lane_u16::<7>(low) as i16;
+                        }
+                        store_row8(token, high, out);
+                    }
+                };
+            }
+            if clamp_groups & 1 != 0 {
+                run_pairs!(true);
+            } else {
+                run_pairs!(false);
+            }
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(in super::super) fn luma_420_narrow_f2(
+            token: Neon,
+            clamp_first: bool,
+            source: (&[u8; 16], &[u8]),
+            block: Luma420Block,
+            out: &mut [i16],
+        ) {
+            let (top, rows) = source;
+            let mut top = even_u16(u8x16::from_slice(token, top).into());
+            let stride = block.stride;
+            let skip = usize::from(block.above.is_some());
+            let mut y = block.luma_y;
+            for (r, (rows, out)) in rows
+                .chunks_exact(2 * stride)
+                .zip(out.chunks_exact_mut(block.width))
+                .enumerate()
+            {
+                let (mid, bottom) = rows.split_at(stride);
+                let (Some(mid), Some(bottom)) = (
+                    mid.first_chunk::<17>(),
+                    bottom.get(1..).and_then(<[u8]>::first_chunk::<16>),
+                ) else {
                     return;
                 };
-                rest = tail;
-                let [low, high] = taps::<F, true>(token, pair, [1, 1, stride + 1], weights);
-                if let Some(slot) = left.get_mut(r.wrapping_sub(skip)) {
-                    *slot = vgetq_lane_u16::<7>(low) as i16;
+                let mut left_v: uint8x16_t = u8x16::from_slice(token, &mid[..16]).into();
+                let right_v: uint8x16_t = u8x16::from_slice(token, &mid[1..]).into();
+                if clamp_first {
+                    left_v = vsetq_lane_u8::<0>(vgetq_lane_u8::<0>(right_v), left_v);
                 }
-                store_row8(token, high, out);
+                let mid_even = even_u16(right_v);
+                let side = vaddq_u16(
+                    vaddq_u16(vpaddlq_u8(left_v), vpaddlq_u8(right_v)),
+                    vshlq_n_u16::<1>(mid_even),
+                );
+                if r >= skip {
+                    if r != 0
+                        && (r == skip && block.clamp_row0 || block.periodic && y.is_multiple_of(64))
+                    {
+                        top = mid_even;
+                    }
+                    y += 2;
+                }
+                let bottom = even_u16(u8x16::from_slice(token, bottom).into());
+                let result = vaddq_u16(vaddq_u16(top, bottom), side);
+                top = bottom;
+                store_row8(token, result, out);
             }
         }
     );

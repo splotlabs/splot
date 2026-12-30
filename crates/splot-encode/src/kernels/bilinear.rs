@@ -177,6 +177,28 @@ fn average<S: Simd>(a: u16x16<S>, b: u16x16<S>) -> u16x16<S> {
     (a | b) - ((a ^ b) >> 1)
 }
 
+/// `(v + (1 << (SHIFT - 1))) >> SHIFT`, using NEON rounding right shift.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn round_shift<S: Simd, const SHIFT: i32>(v: u16x16<S>) -> u16x16<S> {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(t) = v.simd.level().as_neon() {
+        use core::arch::aarch64::{uint16x8_t, vrshrq_n_u16};
+        use fearless_simd::{SimdCombine as _, SimdInto as _, SimdSplit as _, u16x8};
+        fearless_simd::kernel!(
+            #[inline]
+            fn rshr_u16<const N: i32>(_t: Neon, x: uint16x8_t) -> uint16x8_t {
+                vrshrq_n_u16::<N>(x)
+            }
+        );
+        let (v0, v1) = v.split();
+        let lo: u16x8<S> = rshr_u16::<SHIFT>(t, v0.into()).simd_into(v.simd);
+        let hi: u16x8<S> = rshr_u16::<SHIFT>(t, v1.into()).simd_into(v.simd);
+        return lo.combine(hi);
+    }
+    (v + (1u16 << (SHIFT - 1))) >> (SHIFT as u32)
+}
+
 /// [`tap_packs`] for the phase `(xf, yf)` in eighths, not both zero. `below`
 /// is the offset of the sample below a prediction sample. With bounded strides
 /// the length of a window cannot overflow, so one check of it covers all its
@@ -209,14 +231,14 @@ fn interpolate<S: Simd, T: ReconSample>(
             let (wa, wb) = (splat(8 - xf - yf), splat(xf + yf));
             let blend = {
                 #[inline(always)]
-                |[a, b]: [_; 2]| (a * wa + b * wb + 4) >> 3
+                |[a, b]: [_; 2]| round_shift::<_, 3>(a * wa + b * wb)
             };
             tap_packs(simd, src, pred, dims, pair, blend, visit);
         }
         (4, 4) => {
             let blend = {
                 #[inline(always)]
-                |[a, b, c, d]: [_; 4]| (a + b + c + d + 2) >> 2
+                |[a, b, c, d]: [_; 4]| round_shift::<_, 2>(a + b + c + d)
             };
             tap_packs(simd, src, pred, dims, square, blend, visit);
         }
@@ -225,7 +247,7 @@ fn interpolate<S: Simd, T: ReconSample>(
             let [wa, wb, wc, wd] = weights.map(splat);
             let blend = {
                 #[inline(always)]
-                |[a, b, c, d]: [_; 4]| (a * wa + b * wb + c * wc + d * wd + 32) >> 6
+                |[a, b, c, d]: [_; 4]| round_shift::<_, 6>(a * wa + b * wb + c * wc + d * wd)
             };
             tap_packs(simd, src, pred, dims, square, blend, visit);
         }

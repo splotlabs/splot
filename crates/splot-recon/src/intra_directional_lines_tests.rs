@@ -127,13 +127,24 @@ fn lines<T: ReconSample + LineSample>((pol, res): (SimdPolicy, SimdBackend), dep
                         });
                     }
                 }
+                #[cfg(target_arch = "aarch64")]
+                if let Some(tok) = be.neon_token() {
+                    (out[0], out[len + 1]) = (guard as u8, guard as u8);
+                    for (dst, &wv) in out[1..=len].iter_mut().zip(exp) {
+                        *dst = (wv as u8) ^ 1;
+                    }
+                    let nsrc = KernelSource::NativeSimd("neon");
+                    reg!("neon", "directional.line.neon", nsrc, out, |buf| {
+                        super::neon::filter_u8_neon(tok, win, flt, taps, &mut buf[1..=len]);
+                    });
+                }
             } else {
                 let (win, out) = (
                     T::u16_slice(win).unwrap(),
                     T::u16_slice_mut(&mut out).unwrap(),
                 );
                 splot_core::with_simd!(be, simd => if idif {
-                    let source = if isa == "avx2" { KernelSource::NativeSimd(isa) } else { gsrc };
+                    let source = if matches!(isa, "avx2" | "neon") { KernelSource::NativeSimd(isa) } else { gsrc };
                     reg!("generic", &format!("directional.line-lanes.u16.{isa}"), source, out, |buf| line_lanes_u16(simd, win, taps, max, &mut buf[1..=len]));
                 } else {
                     let wts = bilinear_weights_u16(taps);

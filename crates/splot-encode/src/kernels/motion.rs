@@ -318,16 +318,22 @@ pub(crate) fn nine_sads<S: Simd>(
     block_sads(simd, source, reference, [0, 1, 2, 3, 4, 5, 6, 7, 8])
 }
 
-/// The fewest offsets that [`byte_offsets`] takes for bytes `width` samples wide.
-#[cfg(target_arch = "x86_64")]
+/// The fewest offsets that `byte_offsets` takes for bytes `width` samples wide.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 fn least_offsets(width: usize) -> usize {
-    if width == 4 { 13 } else { 9 }
+    if cfg!(target_arch = "aarch64") {
+        if width == 4 { 8 } else { 16 }
+    } else if width == 4 {
+        13
+    } else {
+        9
+    }
 }
 
 /// Pack two offsets into separate 16-byte SAD groups. For three to five
 /// offsets this costs less than crossing a target-feature boundary.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn short_4x4<S: Simd>(
@@ -407,7 +413,39 @@ pub(super) fn sad_offsets(
             true
         })
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        let size = (dims.width(), dims.height());
+        if size == (4, 4) && (3..=5).contains(&out.len()) {
+            if let Some(simd) = fearless_simd::Level::baseline().as_neon() {
+                return short_4x4(simd, src, refs, out);
+            }
+            return false;
+        }
+        if out.len() < least_offsets(size.0) {
+            return false;
+        }
+        super::encode_simd!(backend, simd => {
+            let Some(t) = simd.level().as_neon() else {
+                return false;
+            };
+            match size {
+                (4, 4) => byte_offsets_w4::<4>(t, src, refs, out),
+                (4, 8) => byte_offsets_w4::<8>(t, src, refs, out),
+                (4, 16) => byte_offsets_w4::<16>(t, src, refs, out),
+                (4, 32) => byte_offsets_w4::<32>(t, src, refs, out),
+                (8, 4) => byte_offsets_w8::<8, 4>(t, src, refs, out),
+                (8, 8) => byte_offsets_w8::<8, 8>(t, src, refs, out),
+                (8, 16) => byte_offsets_w8::<8, 16>(t, src, refs, out),
+                (16, 4) => byte_offsets_w8::<16, 4>(t, src, refs, out),
+                (16, 8) => byte_offsets_w8::<16, 8>(t, src, refs, out),
+                (32, 4) => byte_offsets_w8::<32, 4>(t, src, refs, out),
+                _ => return false,
+            }
+            true
+        })
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (backend, src, refs, dims, out);
         false
@@ -505,6 +543,153 @@ fearless_simd::kernel!(
     }
 );
 
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    /// Four-wide byte SADs across 16 consecutive horizontal offsets per pass
+    /// (or 8 for `8..=15` offsets). Each 16-byte register compares 4 offsets
+    /// simultaneously using `uabd.16b` and `uadalp.8h`.
+    #[inline]
+    fn byte_offsets_w4<const H: usize>(
+        t: Neon,
+        source: (&[u8], usize),
+        reference: (&[u8], usize),
+        out: &mut [u32],
+    ) {
+        use core::arch::aarch64::*;
+        use fearless_simd::SimdInto as _;
+        const { assert!(H <= 32 && H.is_multiple_of(4)) };
+        let ((src, ss), (refs, rs)) = (source, reference);
+        let src = window(src, ss, H, 4);
+        if out.len() >= 16 {
+            let last = out.len() - 16;
+            let mut x = 0;
+            loop {
+                let block = window(&refs[x..], rs, H, 19);
+                let mut acc = [vdupq_n_u16(0); 4];
+                for y in 0..H {
+                    let s = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes(
+                        src[y * ss..].as_chunks().0[0],
+                    )));
+                    let row = &block[y * rs..][..19];
+                    for (k, sum) in acc.iter_mut().enumerate() {
+                        let r = u8x16::load_array_ref(t, &row[k..].as_chunks().0[0]).into();
+                        *sum = vpadalq_u8(*sum, vabdq_u8(s, r));
+                    }
+                }
+                let [p0, p1, p2, p3] = acc.map(|a| vpaddlq_u16(a));
+                let t0 = vtrn1q_u32(p0, p1);
+                let t1 = vtrn2q_u32(p0, p1);
+                let t2 = vtrn1q_u32(p2, p3);
+                let t3 = vtrn2q_u32(p2, p3);
+                let [u0, u1, u2, u3] = [t0, t1, t2, t3].map(|v| vreinterpretq_u64_u32(v));
+                let outs: [u32x4<_>; 4] = [
+                    vreinterpretq_u32_u64(vtrn1q_u64(u0, u2)).simd_into(t),
+                    vreinterpretq_u32_u64(vtrn1q_u64(u1, u3)).simd_into(t),
+                    vreinterpretq_u32_u64(vtrn2q_u64(u0, u2)).simd_into(t),
+                    vreinterpretq_u32_u64(vtrn2q_u64(u1, u3)).simd_into(t),
+                ];
+                for (dst, v) in out[x..x + 16].as_chunks_mut::<4>().0.iter_mut().zip(outs) {
+                    v.store_array(dst);
+                }
+                if x == last {
+                    break;
+                }
+                x = (x + 16).min(last);
+            }
+            return;
+        }
+        let last = out.len() - 8;
+        let mut x = 0;
+        loop {
+            let block = window(&refs[x..], rs, H, 11);
+            let mut acc = [vdupq_n_u16(0); 4];
+            for y in (0..H).step_by(2) {
+                let s0 = u32::from_le_bytes(src[y * ss..].as_chunks().0[0]);
+                let s1 = u32::from_le_bytes(src[(y + 1) * ss..].as_chunks().0[0]);
+                let s = vreinterpretq_u8_u32(u32x4::load_array(t, [s0, s0, s1, s1]).into());
+                let r0 = &block[y * rs..][..11];
+                let r1 = &block[(y + 1) * rs..][..11];
+                for (k, sum) in acc.iter_mut().enumerate() {
+                    let lo = u64::from_le_bytes(r0[k..].as_chunks().0[0]);
+                    let hi = u64::from_le_bytes(r1[k..].as_chunks().0[0]);
+                    let r = vreinterpretq_u8_u64(u64x2::load_array(t, [lo, hi]).into());
+                    *sum = vpadalq_u8(*sum, vabdq_u8(s, r));
+                }
+            }
+            let [p0, p1, p2, p3] = acc.map(|a| {
+                let p = vpaddlq_u16(a);
+                vadd_u32(vget_low_u32(p), vget_high_u32(p))
+            });
+            let lo = vtrn1q_u32(vcombine_u32(p0, p2), vcombine_u32(p1, p3));
+            let hi = vtrn2q_u32(vcombine_u32(p0, p2), vcombine_u32(p1, p3));
+            let lo: u32x4<_> = lo.simd_into(t);
+            let hi: u32x4<_> = hi.simd_into(t);
+            lo.store_slice(&mut out[x..x + 4]);
+            hi.store_slice(&mut out[x + 4..x + 8]);
+            if x == last {
+                break;
+            }
+            x = last;
+        }
+    }
+);
+
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    /// Multi-offset byte SADs for blocks `W` in `{8, 16, 32}` wide: 16 offsets
+    /// per pass via duplicated 8-byte source rows when `out.len() >= 16`.
+    #[inline]
+    fn byte_offsets_w8<const W: usize, const H: usize>(
+        t: Neon,
+        source: (&[u8], usize),
+        reference: (&[u8], usize),
+        out: &mut [u32],
+    ) {
+        use core::arch::aarch64::*;
+        use fearless_simd::SimdInto as _;
+        const { assert!(W.is_multiple_of(8) && W * H <= 128) };
+        let ((src, ss), (refs, rs)) = (source, reference);
+        let cols = W / 8;
+        let src = window(src, ss, H, W);
+        let last = out.len() - 16;
+        let mut x = 0;
+        loop {
+            let block = window(&refs[x..], rs, H, W + 15);
+            let mut acc = [vdupq_n_u16(0); 8];
+            for y in 0..H {
+                for c in 0..cols {
+                    let s = vreinterpretq_u8_u64(vdupq_n_u64(u64::from_le_bytes(
+                        src[y * ss + c * 8..].as_chunks().0[0],
+                    )));
+                    let row = &block[y * rs + c * 8..][..23];
+                    for (k, sum) in acc.iter_mut().enumerate() {
+                        let r = u8x16::load_array_ref(t, &row[k..].as_chunks().0[0]).into();
+                        *sum = vpadalq_u8(*sum, vabdq_u8(s, r));
+                    }
+                }
+            }
+            let p = acc.map(|a| vpaddlq_u16(a));
+            let q01 = vpaddq_u32(p[0], p[1]);
+            let q23 = vpaddq_u32(p[2], p[3]);
+            let q45 = vpaddq_u32(p[4], p[5]);
+            let q67 = vpaddq_u32(p[6], p[7]);
+            let outs: [u32x4<_>; 4] = [
+                vuzp1q_u32(q01, q23).simd_into(t),
+                vuzp1q_u32(q45, q67).simd_into(t),
+                vuzp2q_u32(q01, q23).simd_into(t),
+                vuzp2q_u32(q45, q67).simd_into(t),
+            ];
+            for (dst, v) in out[x..x + 16].as_chunks_mut::<4>().0.iter_mut().zip(outs) {
+                v.store_array(dst);
+            }
+            if x == last {
+                break;
+            }
+            x = (x + 16).min(last);
+        }
+    }
+);
+
 /// `out[i]`: the wrapping sum of each 2x2 group of a `cols`-wide grid of
 /// `input`, for the `(cols / 2) x (rows / 2)` groups that `out` holds.
 #[cfg(test)]
@@ -576,6 +761,36 @@ impl<S: Simd> Grid<S> {
     #[inline(always)]
     pub(crate) fn keep_best(self, sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [Motion]) {
         let simd = self.simd;
+        #[cfg(target_arch = "aarch64")]
+        if let Some(t) = simd.level().as_neon() {
+            use core::arch::aarch64::{uint32x4_t, vceqq_u32, vdupq_n_u32, vminvq_u32, vornq_u32};
+            fearless_simd::kernel!(
+                #[inline]
+                fn min_u32(_t: Neon, s: uint32x4_t) -> u32 {
+                    vminvq_u32(s)
+                }
+            );
+            fearless_simd::kernel!(
+                #[inline]
+                fn first_min_lane(_t: Neon, s: uint32x4_t, min: u32, idx: uint32x4_t) -> i16 {
+                    let eq = vceqq_u32(s, vdupq_n_u32(min));
+                    vminvq_u32(vornq_u32(idx, eq)) as i16
+                }
+            );
+            let idx: uint32x4_t = u32x4::load_array(simd, [0, 1, 2, 3]).into();
+            for (sads, best) in sads.iter().zip(best.iter_mut()) {
+                let s: uint32x4_t = u32x4::load_array_ref(simd, sads).into();
+                let min = min_u32(t, s);
+                if min < best.sad {
+                    let lane = first_min_lane(t, s, min, idx);
+                    *best = Motion {
+                        sad: min,
+                        mv: [mv[0].wrapping_add(lane), mv[1]],
+                    };
+                }
+            }
+            return;
+        }
         for (sads, best) in sads.iter().zip(best.iter_mut()) {
             let sads = u32x4::load_array_ref(simd, sads);
             let select = || {

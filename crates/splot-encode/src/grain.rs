@@ -463,9 +463,12 @@ fn block_stats<S: fearless_simd::Simd, T: ReconSample>(
             let d = original.map_or(row, |s| load(s) - row);
             cols += row;
             noise += d;
-            power += d.pairwise_dot_product(d);
-            vertical +=
-                row.pairwise_dot_product(i16x16::splat(simd, (2 * y + 1) as i16 - h as i16));
+            power = crate::kernels::add_products(power, d, d);
+            vertical = crate::kernels::add_products(
+                vertical,
+                row,
+                i16x16::splat(simd, (2 * y + 1) as i16 - h as i16),
+            );
             let x = (d.rotate_elements_left::<1>() + d.rotate_elements_right::<1>() - (d + d))
                 & interior;
             dh += square(x);

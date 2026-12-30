@@ -17,6 +17,8 @@ use crate::{
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx512;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 
 const BLEND_WEIGHT_MAX: i32 = 32;
 
@@ -111,9 +113,9 @@ static NEAR: [[u16; LANE_LEN]; 5] = side_table(false, 0);
 
 static BLEND: [[[u16; LANE_LEN]; 5]; 3] = blend_table(0);
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static MULHRS_FAR: [[u16; LANE_LEN]; 5] = side_table(true, 13);
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static MULHRS_BLEND: [[[u16; LANE_LEN]; 5]; 3] = blend_table(9);
 
 const fn blend_table(fractional_bits: u32) -> [[[u16; LANE_LEN]; 5]; 3] {
@@ -145,7 +147,7 @@ const fn side_table(far: bool, fractional_bits: usize) -> [[u16; LANE_LEN]; 5] {
 
 type SmoothTables = [[&'static [u16; LANE_LEN]; 3]; 2];
 static SMOOTH_TABLES: [[SmoothTables; 5]; 5] = shape_tables(&FAR, &BLEND);
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static MULHRS_TABLES: [[SmoothTables; 5]; 5] = shape_tables(&MULHRS_FAR, &MULHRS_BLEND);
 
 const fn shape_tables(
@@ -389,6 +391,20 @@ fn predict_smooth_lanes(
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if let (Some(token), Some(above_slice)) = (backend.neon_token(), above.get(..size.width())) {
+        neon::predict_smooth_u16(
+            token,
+            size,
+            mode,
+            corners,
+            left,
+            above_slice,
+            output,
+            stride,
+        );
+        return;
+    }
     let mut top = [0; LANE_LEN];
     above_lanes(above, size.width(), &mut top);
     splot_core::with_simd!(backend, simd => {
@@ -528,6 +544,11 @@ fn predict_smooth_u8(
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = smooth_avx2_token::<u8>(backend) {
         return smooth_u8_avx2(token, block, left, above, output, stride);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(token) = backend.neon_token() {
+        neon::predict_smooth_u8(token, size, mode, corners, left, above, output, stride);
+        return;
     }
     let corners = corners.map(u16::from);
     splot_core::with_simd!(backend, simd => {

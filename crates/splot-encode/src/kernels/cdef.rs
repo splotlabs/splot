@@ -186,7 +186,7 @@ fn add_group<S: Simd>(
             for ((&primary, &secondary), &[low, high, twice]) in sums.zip(&limits[..pairs]) {
                 let sum = primary + secondary;
                 let step = ((sum + 8 + (sum >> 15)) >> 4).max(low).min(high);
-                change += simd.pairwise_dot_product_i16x16(step, step + twice);
+                change = super::distortion::add_products(change, step, step + twice);
             }
             changes[at][plane] += i64::from(change.reduce_sum());
         }

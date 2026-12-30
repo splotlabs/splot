@@ -440,16 +440,29 @@ fn classify_cells<S: Simd>(
         .zip(vertical.zip(anti_diag).zip(diag))
     {
         let mut sums = [i32x8::splat(simd, 0); 3];
-        for ((sum, lanes), (pair_weight, even_weight)) in sums
+        for (feature, ((sum, lanes), (pair_weight, even_weight))) in sums
             .iter_mut()
             .zip([vertical, anti_diag, diag])
             .zip(weights)
+            .enumerate()
         {
             let lanes = lanes.as_flattened().first_chunk::<18>()?;
             let pairs = u16x16::from_slice(simd, &lanes[..16]);
             let next = u16x16::from_slice(simd, &lanes[2..]);
-            *sum = simd.pairwise_dot_product_i16x16(pairs.bitcast(), pair_weight)
-                + simd.pairwise_dot_product_i16x16(next.bitcast(), even_weight);
+            #[cfg(target_arch = "aarch64")]
+            {
+                let _ = (pair_weight, even_weight);
+                let pair_sum = simd.pairwise_widening_add_u16x16(pairs);
+                let even_next = next.bitcast::<fearless_simd::u32x8<S>>() & 0xffff;
+                let total = (pair_sum + even_next).bitcast::<i32x8<S>>();
+                *sum = total * PC_WIENER_NORMALIZER[feature + 1];
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let _ = feature;
+                *sum = simd.pairwise_dot_product_i16x16(pairs.bitcast(), pair_weight)
+                    + simd.pairwise_dot_product_i16x16(next.bitcast(), even_weight);
+            }
         }
         finish_class_lanes(simd, sums, *skips, tables, bit_depth, cells);
     }
@@ -615,13 +628,28 @@ fn pooled_lanes<S: Simd, T: LumaSimdSource, const REACH: usize>(
     rows: [&[T; REACH]; 4],
     planes: [&mut [u16; 16]; 3],
 ) {
-    let ones = i16x16::splat(simd, 1);
-    let low = pooled_sums(simd, &rows, 0, ones);
-    let high = if REACH > 18 {
-        pooled_sums(simd, &rows, 16, ones)
-    } else {
-        low
+    let pair = |at: usize| -> [i32x8<S>; 3] {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let cut = |row: usize| rows[row].get(at..).unwrap_or_default();
+            let top = second_derivative_lanes(simd, cut(0), cut(1), cut(2));
+            let bottom = second_derivative_lanes(simd, cut(1), cut(2), cut(3));
+            [
+                simd.pairwise_widening_add_u16x16(top[0] + bottom[0])
+                    .bitcast(),
+                simd.pairwise_widening_add_u16x16(top[1] + bottom[1])
+                    .bitcast(),
+                simd.pairwise_widening_add_u16x16(top[2] + bottom[2])
+                    .bitcast(),
+            ]
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            pooled_sums(simd, &rows, at, i16x16::splat(simd, 1))
+        }
     };
+    let low = pair(0);
+    let high = if REACH > 18 { pair(16) } else { low };
     let [vertical, anti_diag, diag] = planes;
     let narrow = |feature: usize| -> u16x16<S> {
         simd.saturating_narrow_i32x8(low[feature], high[feature])

@@ -10,7 +10,7 @@ use crate::{IntraRectBlockSize, PlaneId, ReconSample, Result, error::ovf};
 use fearless_simd::{Simd, i32x4, prelude::*, u8x16, u16x8, u32x4};
 use splot_core::simd::SimdBackend;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Clone, Copy)]
 enum BawpByteRows {
     Four,
@@ -23,6 +23,26 @@ enum BawpKernel {
     Generic(SimdBackend),
     #[cfg(target_arch = "x86_64")]
     Avx2(fearless_simd::Avx2, BawpByteRows),
+    #[cfg(target_arch = "aarch64")]
+    Neon(fearless_simd::Neon, BawpByteRows),
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn apply_bawp_neon<T: ReconSample>(
+    token: fearless_simd::Neon,
+    kind: BawpByteRows,
+    rows: &mut [T],
+    (st, wid): (usize, usize),
+    (alpha, beta, max): (i16, i32, i32),
+) -> Result<()> {
+    if let Some(bytes) = T::u8_slice_mut(&mut *rows) {
+        bawp_u8_neon(token, bytes, st, (wid, kind), alpha, beta);
+        return Ok(());
+    }
+    let words = T::u16_slice_mut(rows).ok_or(crate::error::bad_depth::<T>(crate::BitDepth::Ten))?;
+    bawp_u16_neon(token, words, st, (wid, kind), alpha, beta, max as u16);
+    Ok(())
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -69,8 +89,33 @@ impl BawpKernel {
                 return Self::Avx2(tok, rows);
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        if let Some(tok) = be.neon_token() {
+            let rows = if T::MAX_VALUE == 255 && max == 255 {
+                match wid {
+                    4 => Some(BawpByteRows::Four),
+                    8 => Some(BawpByteRows::Eight),
+                    _ if wid.is_multiple_of(16) => Some(BawpByteRows::Wide),
+                    _ => None,
+                }
+            } else if T::MAX_VALUE > 255 && max <= 4095 {
+                match wid {
+                    4 => Some(BawpByteRows::Four),
+                    8 => Some(BawpByteRows::Eight),
+                    _ if wid.is_multiple_of(8) => Some(BawpByteRows::Wide),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(rows) = rows {
+                return Self::Neon(tok, rows);
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = (wid, hgt, max, T::MAX_VALUE);
+        #[cfg(target_arch = "aarch64")]
+        let _ = hgt;
         Self::Generic(be)
     }
 }
@@ -302,6 +347,11 @@ macro_rules! with_bawp_kernel {
             #[cfg(target_arch = "x86_64")]
             BawpKernel::Avx2(tok, kind) => {
                 let $apply = |rows: &mut [_], geom, params| apply_bawp_avx2(tok, kind, rows, geom, params);
+                $body
+            }
+            #[cfg(target_arch = "aarch64")]
+            BawpKernel::Neon(tok, kind) => {
+                let $apply = |rows: &mut [_], geom, params| apply_bawp_neon(tok, kind, rows, geom, params);
                 $body
             }
         }
@@ -655,6 +705,155 @@ fearless_simd::kernel!(
                         .0
                     {
                         *lanes = scale(u16x8::load_array_ref(tok, lanes).into());
+                    }
+                }
+            }
+        }
+    }
+);
+
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn bawp_u8_neon(
+        tok: Neon,
+        rows: &mut [u8],
+        st: usize,
+        geometry: (usize, BawpByteRows),
+        alpha: i16,
+        beta: i32,
+    ) {
+        use core::arch::aarch64::{
+            vcombine_u16, vcreate_u8, vdupq_n_s32, vget_high_u8, vget_lane_u64, vget_low_s16,
+            vget_low_u8, vmlal_high_n_s16, vmlal_n_s16, vmovl_u8, vqmovn_high_u16, vqmovn_u16,
+            vqmovun_s32, vreinterpret_u64_u8, vreinterpretq_s16_u16, vshrq_n_s32,
+        };
+        use fearless_simd::{SimdFrom, u8x16};
+        let (wid, kind) = geometry;
+        let beta_v = vdupq_n_s32(beta);
+        let scale8 = |src| {
+            let px = vreinterpretq_s16_u16(vmovl_u8(src));
+            let lo = vshrq_n_s32::<8>(vmlal_n_s16(beta_v, vget_low_s16(px), alpha));
+            let hi = vshrq_n_s32::<8>(vmlal_high_n_s16(beta_v, px, alpha));
+            vcombine_u16(vqmovun_s32(lo), vqmovun_s32(hi))
+        };
+        match kind {
+            BawpByteRows::Four => {
+                let mut rest = rows;
+                while let Some(r0) = rest.first_chunk::<4>().copied() {
+                    if let Some(r1) = rest.get(st..).and_then(<[u8]>::first_chunk::<4>).copied() {
+                        let packed = u64::from(u32::from_ne_bytes(r0))
+                            | (u64::from(u32::from_ne_bytes(r1)) << 32);
+                        let out = vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovn_u16(scale8(
+                            vcreate_u8(packed),
+                        ))));
+                        if let Some(d0) = rest.first_chunk_mut::<4>() {
+                            *d0 = (out as u32).to_ne_bytes();
+                        }
+                        if let Some(d1) = rest.get_mut(st..).and_then(<[u8]>::first_chunk_mut::<4>)
+                        {
+                            *d1 = ((out >> 32) as u32).to_ne_bytes();
+                        }
+                        rest = rest.get_mut(2 * st..).unwrap_or_default();
+                    } else {
+                        let out = vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovn_u16(scale8(
+                            vcreate_u8(u64::from(u32::from_ne_bytes(r0))),
+                        ))));
+                        if let Some(d0) = rest.first_chunk_mut::<4>() {
+                            *d0 = (out as u32).to_ne_bytes();
+                        }
+                        break;
+                    }
+                }
+            }
+            BawpByteRows::Eight => {
+                for line in rows.chunks_mut(st) {
+                    if let Some(lanes) = line.first_chunk_mut::<8>() {
+                        let src = vcreate_u8(u64::from_ne_bytes(*lanes));
+                        let out = vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovn_u16(scale8(src))));
+                        *lanes = out.to_ne_bytes();
+                    }
+                }
+            }
+            BawpByteRows::Wide => {
+                for line in rows.chunks_mut(st) {
+                    for lanes in line
+                        .get_mut(..wid)
+                        .unwrap_or_default()
+                        .as_chunks_mut::<16>()
+                        .0
+                    {
+                        let v = u8x16::load_array_ref(tok, lanes).into();
+                        let lo = vqmovn_u16(scale8(vget_low_u8(v)));
+                        let out = vqmovn_high_u16(lo, scale8(vget_high_u8(v)));
+                        u8x16::simd_from(tok, out).store_array(lanes);
+                    }
+                }
+            }
+        }
+    }
+);
+
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn bawp_u16_neon(
+        tok: Neon,
+        rows: &mut [u16],
+        st: usize,
+        geometry: (usize, BawpByteRows),
+        alpha: i16,
+        beta: i32,
+        max: u16,
+    ) {
+        use core::arch::aarch64::{
+            vcombine_u16, vcreate_s16, vdup_n_u16, vdupq_n_s32, vdupq_n_u16, vget_lane_u64,
+            vget_low_s16, vmin_u16, vminq_u16, vmlal_high_n_s16, vmlal_n_s16, vqmovun_s32,
+            vreinterpret_u64_u16, vreinterpretq_s16_u16, vshrq_n_s32,
+        };
+        use fearless_simd::{SimdFrom, u16x8};
+        let (wid, kind) = geometry;
+        let (beta_v, max_q, max_d) = (vdupq_n_s32(beta), vdupq_n_u16(max), vdup_n_u16(max));
+        let scale8 = |src: &[u16; 8]| {
+            let px = vreinterpretq_s16_u16(u16x8::load_array_ref(tok, src).into());
+            let lo = vshrq_n_s32::<8>(vmlal_n_s16(beta_v, vget_low_s16(px), alpha));
+            let hi = vshrq_n_s32::<8>(vmlal_high_n_s16(beta_v, px, alpha));
+            u16x8::simd_from(
+                tok,
+                vminq_u16(vcombine_u16(vqmovun_s32(lo), vqmovun_s32(hi)), max_q),
+            )
+        };
+        match kind {
+            BawpByteRows::Four => {
+                for line in rows.chunks_mut(st) {
+                    if let Some(lanes) = line.first_chunk_mut::<4>() {
+                        let packed = u64::from(lanes[0])
+                            | (u64::from(lanes[1]) << 16)
+                            | (u64::from(lanes[2]) << 32)
+                            | (u64::from(lanes[3]) << 48);
+                        let res = vshrq_n_s32::<8>(vmlal_n_s16(beta_v, vcreate_s16(packed), alpha));
+                        let out = vget_lane_u64::<0>(vreinterpret_u64_u16(vmin_u16(
+                            vqmovun_s32(res),
+                            max_d,
+                        )));
+                        *lanes = [
+                            out as u16,
+                            (out >> 16) as u16,
+                            (out >> 32) as u16,
+                            (out >> 48) as u16,
+                        ];
+                    }
+                }
+            }
+            BawpByteRows::Eight | BawpByteRows::Wide => {
+                for line in rows.chunks_mut(st) {
+                    for lanes in line
+                        .get_mut(..wid)
+                        .unwrap_or_default()
+                        .as_chunks_mut::<8>()
+                        .0
+                    {
+                        scale8(lanes).store_array(lanes);
                     }
                 }
             }
