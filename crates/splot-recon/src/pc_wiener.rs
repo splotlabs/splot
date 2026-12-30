@@ -338,7 +338,6 @@ fn classify_grid_from_cache<'g>(
         params,
         cell_cols,
         cell_rows,
-        true,
         tx_skip,
         &mut scratch.skip_sums,
     )?;
@@ -473,13 +472,6 @@ type SubclassLut = (
     Option<&'static [u8; PC_WIENER_LUT_CLASSES]>,
     [u8; PC_WIENER_LUT_INPUTS],
 );
-
-pub(super) fn check_tx_skip_cells(_run: PcWienerTxSkipRun, cells: &[u8]) -> Result<()> {
-    match cells.iter().position(|&value| value > 1) {
-        Some(_) => Err(crate::error::param_err("PC-Wiener tx_skip")),
-        None => Ok(()),
-    }
-}
 
 fn pooled_feature_columns(geo: &ClassifyGridGeometry) -> Result<[usize; 2]> {
     let linear_cols = if geo.feature_start_x > geo.block_end_plus_two {
