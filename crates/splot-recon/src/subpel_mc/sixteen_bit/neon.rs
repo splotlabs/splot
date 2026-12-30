@@ -326,32 +326,31 @@ fn cell<const W: usize, const H: usize, const V: usize, const C: bool>(
         Some(g) => vreinterpretq_s16_u8(vqtbl1q_u8(vreinterpretq_u8_s16(x), g[0])),
         None => x,
     };
-    let gather16 = |(a, b): (int16x8_t, int16x8_t)| match gather {
-        Some(g) => {
-            let table = uint8x16x2_t(vreinterpretq_u8_s16(a), vreinterpretq_u8_s16(b));
-            (
-                vreinterpretq_s16_u8(vqtbl2q_u8(table, g[0])),
-                vreinterpretq_s16_u8(vqtbl2q_u8(table, g[1])),
-            )
-        }
-        None => (a, b),
-    };
     let load8 = |at| {
         source
             .get(at..)
             .and_then(|r| row8(t, r))
             .unwrap_or(vdupq_n_s16(0))
     };
-    let load16 = |at| {
-        let z = vdupq_n_s16(0);
-        source.get(at..).and_then(|r| row16(t, r)).unwrap_or((z, z))
-    };
     if W == 8 {
-        let mut lines = [vdupq_n_s16(0); 15];
+        let z = vdupq_n_s16(0);
+        let mut lines = [z; 15];
+        let lead = rows - W;
         unroll!(row < rows, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14] => {
             if H > 0 {
-                let (a, b) = gather16(load16(at(row)));
-                let (low, high) = sums32::<H>(h_weights, |k| slide(a, b, k));
+                let src = source.get(at(row)..);
+                let (low, high) = if let Some(g) = gather {
+                    let (a, b) = src.and_then(|r| row16(t, r)).unwrap_or((z, z));
+                    let table = uint8x16x2_t(vreinterpretq_u8_s16(a), vreinterpretq_u8_s16(b));
+                    let [a, b] = g.map(|idx| vreinterpretq_s16_u8(vqtbl2q_u8(table, idx)));
+                    sums32::<H>(h_weights, |k| slide(a, b, k))
+                } else if let Some(line) = src.and_then(<[u16]>::first_chunk::<16>) {
+                    sums32::<H>(h_weights, |k| {
+                        vreinterpretq_s16_u16(u16x8::from_slice(t, &line[k..k + 8]).into())
+                    })
+                } else {
+                    (vdupq_n_s32(0), vdupq_n_s32(0))
+                };
                 if V > 0 {
                     lines[row] = vrshrn_high_n_s32::<3>(vrshrn_n_s32::<3>(low), high);
                 } else {
@@ -360,21 +359,16 @@ fn cell<const W: usize, const H: usize, const V: usize, const C: bool>(
             } else {
                 lines[row] = gather8(load8(at(row)));
             }
-        });
-        unroll!(row < 8, [0 1 2 3 4 5 6 7] => {
-            let x = lines[row];
-            let line = |k: usize| lines[row + k];
-            match (H, V) {
-                (0, 0) => groups[row] = (vshll_n_s16::<4>(vget_low_s16(x)), vshll_high_n_s16::<4>(x)),
-                (_, 0) => {}
-                (0, _) | (_, 1..) => {
-                    let (low, high) = sums32::<V>(v_weights, line);
-                    groups[row] = if H == 0 {
-                        (vrshrq_n_s32::<3>(low), vrshrq_n_s32::<3>(high))
-                    } else {
-                        (vrshrq_n_s32::<7>(low), vrshrq_n_s32::<7>(high))
-                    };
-                }
+            if V > 0 && let Some(y) = row.checked_sub(lead) {
+                let (low, high) = sums32::<V>(v_weights, |k| lines[y + k]);
+                groups[y] = if H == 0 {
+                    (vrshrq_n_s32::<3>(low), vrshrq_n_s32::<3>(high))
+                } else {
+                    (vrshrq_n_s32::<7>(low), vrshrq_n_s32::<7>(high))
+                };
+            } else if H == 0 && V == 0 {
+                let x = lines[row];
+                groups[row] = (vshll_n_s16::<4>(vget_low_s16(x)), vshll_high_n_s16::<4>(x));
             }
         });
         return groups;
