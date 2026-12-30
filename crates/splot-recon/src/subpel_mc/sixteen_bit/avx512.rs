@@ -48,9 +48,9 @@ fn clip_u16_v4(x: __m512i, max: __m512i) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn pair_v4<const H: usize>(previous: __m512i, next: __m512i) -> __m512i {
+fn pair_v4<const H_ON: bool>(previous: __m512i, next: __m512i) -> __m512i {
     let offsets = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    let stride = if H == 0 { 0x10001 } else { 0x20002 };
+    let stride = if !H_ON { 0x10001 } else { 0x20002 };
     let order = _mm512_add_epi32(
         _mm512_mullo_epi32(offsets, _mm512_set1_epi32(stride)),
         _mm512_set1_epi32(32 << 16),
@@ -60,11 +60,7 @@ fn pair_v4<const H: usize>(previous: __m512i, next: __m512i) -> __m512i {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn row_sums16_v4<const P: usize>(
-    row: &[u16],
-    weights: &[__m512i; 4],
-    reach: usize,
-) -> Option<__m512i> {
+fn row_sums16_v4(row: &[u16], weights: &[__m512i; 4], reach: usize, p: usize) -> Option<__m512i> {
     let distance = reach - 16;
     let chunk = row.get(..reach)?;
     let lo = load_u16x16(chunk.first_chunk()?);
@@ -79,8 +75,8 @@ fn row_sums16_v4<const P: usize>(
     );
     let pairs = _mm512_mullo_epi32(starts, _mm512_set1_epi32(0x10001));
     let mut sum = _mm512_setzero_si512();
-    for (p, &weight) in weights[..P].iter().enumerate() {
-        let offset = _mm512_set1_epi32((1 << 16) + p as i32 * 0x20002);
+    for (i, &weight) in weights[..p.min(4)].iter().enumerate() {
+        let offset = _mm512_set1_epi32((1 << 16) + i as i32 * 0x20002);
         let samples = _mm512_permutexvar_epi16(_mm512_add_epi32(pairs, offset), src);
         sum = _mm512_add_epi32(sum, _mm512_madd_epi16(samples, weight));
     }
@@ -184,17 +180,16 @@ fn bilinear32_v4<const H: bool, const V: usize>(
 
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
+fn strip16_v4<const H_ON: bool, const V_ON: bool>(
     block: &Block<'_, u16>,
     sink: &mut Sink<'_>,
+    h_pairs: usize,
+    v_pairs: usize,
 ) -> bool {
     let (w, h, stride) = (block.w, block.h, block.stride);
-    let reach = match (H, V) {
-        (0, _) => 16,
-        (4, 1..) => block.horizontal.map_or(16, |t| 15 + 2 * t.count),
-        _ => 15 + 2 * H,
-    };
-    let in_rows = if V > 0 { h + 2 * V - 1 } else { h };
+    let (hp, vp) = (h_pairs.min(4), v_pairs.min(4));
+    let reach = if H_ON { 15 + 2 * hp } else { 16 };
+    let in_rows = if V_ON { h + 2 * vp - 1 } else { h };
     if w < 16 || h == 0 || stride < reach {
         return false;
     }
@@ -225,7 +220,7 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
                 Sink::Prep { output, stride, .. } => {
                     store_i32x16_at(output, r * *stride + col, row);
                 }
-                Sink::PrepNarrow { output, stride } if !DIRECT => {
+                Sink::PrepNarrow { output, stride } => {
                     let biased = _mm512_cvtsepi32_epi16(_mm512_sub_epi32(row, bias));
                     if let Some(slot) = output
                         .get_mut(r * *stride + col..)
@@ -240,7 +235,7 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
                     output,
                     stride,
                     max,
-                } if !DIRECT => {
+                } => {
                     let first = load_i32x16_at(pred0, r * w + col);
                     let avg = average_v4(first, row, *forward);
                     store_u16x16_at(output, r * *stride + col, clipped(avg, *max));
@@ -251,7 +246,7 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
                     output,
                     stride,
                     max,
-                } if !DIRECT => {
+                } => {
                     let first = match pred0
                         .get(r * w + col..)
                         .and_then(<[i16]>::first_chunk::<16>)
@@ -269,13 +264,12 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
     let mut col = 0;
     while col < w {
         let c = col.min(w - 16);
-        if V == 0 {
+        if !V_ON {
             for r in 0..h {
                 let row = &src[r * stride + c..];
-                let Some(s) = row_sums16_v4::<H>(row, &h_weights, reach) else {
+                let Some(s) = row_sums16_v4(row, &h_weights, reach, hp) else {
                     return false;
                 };
-
                 let out = if want_values {
                     _mm512_srai_epi32::<7>(_mm512_add_epi32(s, put_bias))
                 } else {
@@ -286,10 +280,10 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
         } else {
             let mut ring = [_mm512_setzero_si512(); 8];
             let mut last = _mm512_setzero_si512();
-            for k in 0..(2 * V - 1) {
+            for k in 0..(2 * vp - 1) {
                 let row = &src[k * stride + c..];
-                let cur = if H > 0 {
-                    let Some(s) = row_sums16_v4::<H>(row, &h_weights, reach) else {
+                let cur = if H_ON {
+                    let Some(s) = row_sums16_v4(row, &h_weights, reach, hp) else {
                         return false;
                     };
                     round_v4::<3>(s)
@@ -300,14 +294,14 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
                     _mm512_castsi256_si512(load_u16x16(s))
                 };
                 if k > 0 {
-                    ring[k - 1] = pair_v4::<H>(last, cur);
+                    ring[k - 1] = pair_v4::<H_ON>(last, cur);
                 }
                 last = cur;
             }
             for r in 0..h {
-                let row = &src[(r + 2 * V - 1) * stride + c..];
-                let cur = if H > 0 {
-                    let Some(s) = row_sums16_v4::<H>(row, &h_weights, reach) else {
+                let row = &src[(r + 2 * vp - 1) * stride + c..];
+                let cur = if H_ON {
+                    let Some(s) = row_sums16_v4(row, &h_weights, reach, hp) else {
                         return false;
                     };
                     round_v4::<3>(s)
@@ -317,32 +311,29 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
                     };
                     _mm512_castsi256_si512(load_u16x16(s))
                 };
-                let next_pair = pair_v4::<H>(last, cur);
+                let next_pair = pair_v4::<H_ON>(last, cur);
                 last = cur;
                 let mut sum =
-                    _mm512_madd_epi16(if V == 1 { next_pair } else { ring[0] }, v_weights[0]);
-                for p in 1..V {
-                    let paired = if p + 1 < V { ring[2 * p] } else { next_pair };
+                    _mm512_madd_epi16(if vp == 1 { next_pair } else { ring[0] }, v_weights[0]);
+                for p in 1..vp {
+                    let paired = if p + 1 < vp { ring[2 * p] } else { next_pair };
                     sum = _mm512_add_epi32(sum, _mm512_madd_epi16(paired, v_weights[p]));
                 }
-
                 let out = if want_values {
-                    if H > 0 {
+                    if H_ON {
                         round_v4::<11>(sum)
                     } else {
                         round_v4::<7>(sum)
                     }
-                } else if H > 0 {
+                } else if H_ON {
                     round_v4::<7>(sum)
                 } else {
                     round_v4::<3>(sum)
                 };
                 write(r, c, out);
-                if V > 1 {
-                    ring = [
-                        ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], next_pair,
-                    ];
-                    ring[2 * V - 3] = next_pair;
+                if vp > 1 {
+                    ring.copy_within(1..2 * vp - 2, 0);
+                    ring[2 * vp - 3] = next_pair;
                 }
             }
         }
@@ -379,31 +370,13 @@ pub(crate) fn predict_v4(block: &Block<'_, u16>, sink: &mut Sink<'_>) -> bool {
     }
     let h = block.horizontal.map_or(0, |t| t.count);
     let v = block.vertical.map_or(0, |t| t.count);
-    if block.w < 16 {
+    if block.w < 16 || h > 4 || v > 4 {
         return false;
     }
-    let direct = matches!(sink, Sink::PutWide { .. } | Sink::Prep { .. });
-    match (h, v) {
-        (0, 1) if direct => strip16_v4::<0, 1, true>(block, sink),
-        (0, 1) => strip16_v4::<0, 1, false>(block, sink),
-        (0, 2) if direct => strip16_v4::<0, 2, true>(block, sink),
-        (0, 2) => strip16_v4::<0, 2, false>(block, sink),
-        (0, 3) if direct => strip16_v4::<0, 3, true>(block, sink),
-        (0, 3) => strip16_v4::<0, 3, false>(block, sink),
-        (0, 4) if direct => strip16_v4::<0, 4, true>(block, sink),
-        (0, 4) => strip16_v4::<0, 4, false>(block, sink),
-        (1, 0) => strip16_v4::<1, 0, false>(block, sink),
-        (2, 0) => strip16_v4::<2, 0, false>(block, sink),
-        (3, 0) => strip16_v4::<3, 0, false>(block, sink),
-        (4, 0) => strip16_v4::<4, 0, false>(block, sink),
-        (1, 1) if direct => strip16_v4::<1, 1, true>(block, sink),
-        (1, 1) => strip16_v4::<1, 1, false>(block, sink),
-        (2, 2) => strip16_v4::<2, 2, false>(block, sink),
-        (3, 3) => strip16_v4::<3, 3, false>(block, sink),
-        (_, 1) => strip16_v4::<4, 1, false>(block, sink),
-        (_, 2) => strip16_v4::<4, 2, false>(block, sink),
-        (_, 3) => strip16_v4::<4, 3, false>(block, sink),
-        (_, 4) => strip16_v4::<4, 4, false>(block, sink),
-        _ => false,
+    match (h > 0, v > 0) {
+        (false, true) => strip16_v4::<false, true>(block, sink, 0, v),
+        (true, false) => strip16_v4::<true, false>(block, sink, h, 0),
+        (true, true) => strip16_v4::<true, true>(block, sink, h, v),
+        (false, false) => false,
     }
 }
