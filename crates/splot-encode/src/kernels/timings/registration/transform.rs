@@ -18,8 +18,51 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], resi
     ist(depth, coefficients);
     quantize(depth, coefficients);
     trellis(depth, source, prediction);
+    fsc_magnitudes(depth, residual);
     residual_energy_f32(depth, residual);
     screen_energy(depth, residual);
+}
+
+fn fsc_magnitudes(depth: BitDepth, residual: &[i32]) {
+    use crate::kernels::rdoq::fsc::{SIDE, magnitude_grid};
+    let backend = crate::test_simd_backend();
+    for width in [4, 8, 16, 32] {
+        for height in [4, 8, 16, 32] {
+            let levels = &residual[..width * height];
+            let case = Workload::new(
+                depth,
+                &format!("fsc_magnitudes/{width}x{height}"),
+                "fsc-magnitudes",
+                format_args!(r#""width":{width},"height":{height},"blocks_per_call":1"#),
+                || fingerprint(levels.iter().copied().flat_map(i32::to_le_bytes)),
+            );
+            #[cfg(target_arch = "x86_64")]
+            let wide =
+                crate::kernels::rdoq::fsc::magnitude_token(backend, width, levels.len()).is_some();
+            #[cfg(not(target_arch = "x86_64"))]
+            let wide = false;
+            let isa = if wide { "avx512" } else { encoder_isa() };
+            case.entry(
+                Implementation::new("encoder-fsc-magnitudes", KernelSource::generic(isa)),
+                || [0u8; SIDE * SIDE],
+                |grid| {
+                    for (row, src) in grid
+                        .chunks_exact_mut(width + 1)
+                        .skip(1)
+                        .zip(levels.chunks_exact(width))
+                    {
+                        for (cell, level) in row[1..].iter_mut().zip(src) {
+                            *cell = level
+                                .unsigned_abs()
+                                .min(crate::encoder_syntax::FSC_MAX_LEVEL)
+                                as u8;
+                        }
+                    }
+                },
+                |grid| magnitude_grid(backend, width, black_box(levels), grid),
+            );
+        }
+    }
 }
 
 fn residual_energy_f32(depth: BitDepth, residual: &[i32]) {

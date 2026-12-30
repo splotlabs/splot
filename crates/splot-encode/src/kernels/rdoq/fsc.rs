@@ -16,6 +16,7 @@ use super::{Coded, RdoqBlock, golomb_bits, shape_error};
 use crate::encoder_syntax::{FSC_MAX_LEVEL, type_scan};
 use crate::kernels::{EncoderKernels, KernelError};
 use crate::rd::Bits;
+use fearless_simd::{Simd, SimdBase, SimdInt, SimdNarrow, i32x4, i32x8};
 use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::tile_payload::cdf::coeff_context::coeff_base_bob_ctx;
 
@@ -34,7 +35,7 @@ pub(crate) struct FscCosts {
 
 const MAX_LEVEL: u8 = FSC_MAX_LEVEL as u8;
 /// The largest side of a block, and the row and the column of zeros before it.
-const SIDE: usize = 33;
+pub(in crate::kernels) const SIDE: usize = 33;
 /// The `idtx_sign` context by the sum of the three signs around, for a level below 4 and for others.
 const SIGN_CONTEXTS: [[u8; 7]; 2] = [[6, 2, 2, 0, 1, 1, 5], [8, 4, 4, 0, 3, 3, 7]];
 
@@ -48,6 +49,81 @@ impl FscCosts {
         }
         let context = usize::from((left.min(5) + up.min(5)).min(6));
         base + self.br[context][usize::from(level.min(MAX_LEVEL) - 3)]
+    }
+}
+
+/// Pack complete rows. Saturation before taking the magnitude preserves even
+/// the capped value of `i32::MIN`, since `MAX_LEVEL` is less than 127.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn pack<const WIDTH: usize, S, I, W, B>(simd: S, levels: &[i32], grid: &mut [u8; SIDE * SIDE])
+where
+    S: Simd,
+    I: SimdNarrow<S, Element = i32, Narrowed = W>,
+    W: SimdNarrow<S, Element = i16, Narrowed = B>,
+    B: SimdInt<S, Element = i8>,
+{
+    let stride = WIDTH + 1;
+    let input = levels.chunks_exact(B::LEN);
+    let output = grid[stride..].chunks_exact_mut(stride * (B::LEN / WIDTH));
+    let cap = B::Unsigned::splat(simd, MAX_LEVEL);
+    for (dst, src) in output.zip(input) {
+        let load = |i: usize| I::from_slice(simd, &src[i * I::LEN..][..I::LEN]);
+        let lo = load(0).saturating_narrow(load(1));
+        let hi = load(2).saturating_narrow(load(3));
+        let cells = lo.saturating_narrow(hi).unsigned_abs().min(cap);
+        for (out, row) in dst
+            .chunks_exact_mut(stride)
+            .zip(cells.as_slice().chunks_exact(WIDTH))
+        {
+            out[1..].copy_from_slice(row);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(in crate::kernels) fn magnitude_token(
+    backend: SimdBackend,
+    width: usize,
+    count: usize,
+) -> Option<fearless_simd::Avx512> {
+    if width == 32 && count >= 32 * 16 {
+        backend.avx512_token()
+    } else {
+        None
+    }
+}
+
+/// Fill the FSC contexts for a validated 4, 8, 16 or 32 column scan. Keep the zero border.
+#[inline]
+pub(in crate::kernels) fn magnitude_grid(
+    backend: SimdBackend,
+    width: usize,
+    levels: &[i32],
+    grid: &mut [u8; SIDE * SIDE],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(s) = magnitude_token(backend, width, levels.len()) {
+        s.vectorize(
+            #[inline(always)]
+            || pack::<32, _, fearless_simd::i32x16<_>, _, _>(s, levels, grid),
+        );
+        return;
+    }
+    match width {
+        4 => {
+            splot_core::with_simd!(backend, simd => pack::<4, _, i32x4<_>, _, _>(simd, levels, grid));
+        }
+        8 => {
+            splot_core::with_simd!(backend, simd => pack::<8, _, i32x8<_>, _, _>(simd, levels, grid));
+        }
+        16 => {
+            splot_core::with_simd!(backend, simd => pack::<16, _, i32x8<_>, _, _>(simd, levels, grid));
+        }
+        _ => {
+            splot_core::with_simd!(backend, simd => pack::<32, _, i32x8<_>, _, _>(simd, levels, grid));
+        }
     }
 }
 
@@ -73,6 +149,9 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
 ) -> Result<(usize, Option<Coded>), KernelError> {
     let (width, height) = (1usize << block.log2_width, 1usize << block.log2_height);
     let scan = type_scan(width, height, block.tx_type).map_err(|_| shape_error(block))?;
+    if levels.len() != scan.len() {
+        return Err(shape_error(block));
+    }
     let quantizer = block.quantizer(128)?;
     let empty = end(0);
     if kernels.quantize(backend, &quantizer, coeffs, levels, dequant)? == 0 {
@@ -81,12 +160,7 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
     let stride = width + 1;
     let mut grid = [0u8; SIDE * SIDE];
     let mut signs = [0i8; SIDE * SIDE];
-    let rows = grid[stride..].chunks_exact_mut(stride);
-    for (row, levels) in rows.zip(levels.chunks_exact(width)) {
-        for (cell, level) in row[1..].iter_mut().zip(levels) {
-            *cell = level.unsigned_abs().min(FSC_MAX_LEVEL) as u8;
-        }
-    }
+    magnitude_grid(backend, width, levels, &mut grid);
     let price = |rate: i64, error: i64| {
         (i128::from(error) << 16) + i128::from(lambda_q8) * i128::from(rate)
     };
