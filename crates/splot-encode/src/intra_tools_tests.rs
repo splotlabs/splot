@@ -2084,7 +2084,7 @@ fn changed_page_stream(preset: u8) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
 /// `tx_eob_skip` 3 of the screen rows shows changes whose DCT levels are all 0.
 #[test]
 fn small_changes_of_a_still_text_page_are_shown() {
-    for preset in [7, 8, 9] {
+    for preset in [7, 8, 9, 10] {
         let (units, recons) = changed_page_stream(preset);
         assert_same_samples(&decode(&units.concat()), &recons.concat(), "text page");
         let luma = &recons.last().unwrap()[..PAGE_SIDE * PAGE_SIDE];
@@ -2103,10 +2103,13 @@ fn small_changes_of_a_still_text_page_are_shown() {
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_tx_eob_skip_frames_like_splot() {
     let avmdec = required_avm_decoder();
-    let (units, recons) = changed_page_stream(9);
-    let size = (PAGE_SIDE as u32, PAGE_SIDE as u32);
-    let avm = avm_decode(&avmdec, &units, size, BitDepth::Eight, "tx_eob_skip_3");
-    assert!(avm == recons.concat(), "tx_eob_skip_3: AVM output differs");
+    for preset in [9, 10] {
+        let (units, recons) = changed_page_stream(preset);
+        let size = (PAGE_SIDE as u32, PAGE_SIDE as u32);
+        let name = format!("tx_eob_skip_3_p{preset}");
+        let avm = avm_decode(&avmdec, &units, size, BitDepth::Eight, &name);
+        assert!(avm == recons.concat(), "{name}: AVM output differs");
+    }
     for level in [1u8, 2] {
         let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
             tx_type_depth: Levels::all(3),

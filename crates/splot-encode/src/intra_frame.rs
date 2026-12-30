@@ -1468,7 +1468,7 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// Reused level buffer so zero-EOB blocks allocate nothing.
     levels_buf: Vec<i32>,
     /// The buffer of a type that lost its search, for the levels of the next type.
-    lost_levels: Vec<i32>,
+    pub(crate) lost_levels: Vec<i32>,
     /// The rate and the error of the block quantized last, when RDOQ or the
     /// trellis finds them.
     pub(crate) coded: Option<Coded>,
@@ -1664,43 +1664,17 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         self.start_block(syntax, tx)?;
         let scalar = self.scalar;
         self.scalar |= plan.scalar_types;
-        let mut dct_cached = None;
+        let (mut dct_cached, mut idtx_cached) = (None, None);
         if plan.can_eob_skip() {
-            let dct_tx = TransformBlock {
-                tx_type: TxType::DctDct,
-                ..*tx
-            };
-            #[cfg(test)]
-            tx_choice::record_tx_evals(1);
-            let decision = self.code_type(syntax, &dct_tx)?;
-            let dct_eob = self.fast_zero_cache.take_last_eob();
-            if tx_choice::tx_eob_skip_accepts(
-                plan.eob_skip,
-                eob(syntax.samples.backend(), &dct_tx, &decision.levels)?,
-            ) {
-                #[cfg(test)]
-                tx_choice::record_eob_skip();
-                let identity = TransformBlock {
-                    tx_type: TxType::Idtx,
-                    ..*tx
-                };
-                if plan.eob_skip < 3
-                    || !plan.offered.contains(&TxType::Idtx)
-                    || !syntax.uses_fsc(&identity)
-                {
-                    self.scalar = scalar;
-                    if plan.scalar_types {
-                        return self.code_type(syntax, &dct_tx);
-                    }
-                    self.fast_zero_cache.set_last_eob(dct_eob);
-                    return Ok(decision);
+            match self.probe_eob_skip(syntax, tx, &mut plan, key, scalar)? {
+                tx_choice::EobProbe::Accept(decision) => return Ok(decision),
+                tx_choice::EobProbe::Search(dct, idtx) => {
+                    dct_cached = Some(dct);
+                    idtx_cached = idtx;
                 }
-                plan.offered = &[TxType::DctDct, TxType::Idtx];
-                plan.keep = plan.offered.len();
             }
-            dct_cached = Some((decision, dct_eob, self.coded));
         }
-        let energy = syntax.samples.whole_sse(tx)?;
+        let mut energy: Option<Option<u64>> = None;
         let mut best: Option<(u128, TransformDecision, Option<usize>)> = None;
         let ranked;
         let order = if plan.keep < plan.offered.len() {
@@ -1718,6 +1692,11 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             let tx = TransformBlock { tx_type, ..*tx };
             let (decision, cand_eob) = if tx_type == TxType::DctDct
                 && let Some((decision, eob, coded)) = dct_cached.take()
+            {
+                self.coded = coded;
+                (decision, eob)
+            } else if tx_type == TxType::Idtx
+                && let Some((decision, eob, coded)) = idtx_cached.take()
             {
                 self.coded = coded;
                 (decision, eob)
@@ -1758,7 +1737,15 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                     None
                 } else {
                     let limit = best.as_ref().map_or(u128::MAX, |&(cost, ..)| cost);
-                    coder.luma_cost(syntax, &coded, levels, (limit, energy))?
+                    let block_energy = if coder.coded.is_some() {
+                        match energy {
+                            Some(e) => e,
+                            None => *energy.insert(syntax.samples.whole_sse(&tx)?),
+                        }
+                    } else {
+                        None
+                    };
+                    coder.luma_cost(syntax, &coded, levels, (limit, block_energy))?
                 };
                 let lost = match cost {
                     Some(cost) => best.replace((cost, decision, cand_eob)).map(|(_, d, _)| d),
@@ -1918,7 +1905,7 @@ impl SourceResidualCoder<'_> {
     ) -> core::result::Result<(), TileWriterError> {
         self.rates.0.invalidate();
         let (block, _) = &mut **self.block.get_or_insert_default();
-        block.kind = None;
+        (block.kind, block.empty) = (None, false);
         syntax.samples.block_residual(tx, &mut block.residual)?;
         if self.fast_zero_cache.is_enabled() {
             self.find_empty(syntax, tx)?;
@@ -1927,7 +1914,7 @@ impl SourceResidualCoder<'_> {
     }
 
     /// The started block `tx` coded with its type and secondary transform.
-    fn code_type(
+    pub(crate) fn code_type(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
