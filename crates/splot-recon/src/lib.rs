@@ -222,7 +222,7 @@ pub use gdf_filter::{
 };
 pub use geometry::{OutputIndex, PlaneRect, PlaneSize};
 pub use intra::{
-    IntraDcEdges, IntraRectBlockSize, average_intra_predictions_strided_with,
+    IntraDcEdges, IntraRectBlockSize, average_intra_predictions_strided_with, cfl_left_420_u8,
     predict_intra_dc_rect_value, predict_intra_palette_into_with,
 };
 pub use intra_basic::{IntraPaethEdges, predict_intra_paeth_rect_into_with};
