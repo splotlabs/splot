@@ -273,7 +273,7 @@ fn path_cost(
         let is_lf = grid.is_low_frequency(row, col, 0);
         let quant = levels[pos].unsigned_abs();
         let index = tcq_index(state, quant).unwrap();
-        let q2 = if pos == 0 { b.dc_q2 } else { b.ac_q2 };
+        let q2 = b.q2(pos);
         let dq = dequant_coefficient(
             levels[pos].signum() * index as i32,
             q2,
@@ -385,6 +385,131 @@ fn brute_force(
     best
 }
 
+fn check_trellis(
+    rates: &mut impl CoeffRates,
+    b: &RdoqBlock<'_>,
+    coeffs: &[i32],
+    levels: &[i32],
+    lambda: u64,
+    (eob, coded): (usize, Option<super::Coded>),
+) {
+    let scan = type_scan(1 << b.log2_width, 1 << b.log2_height, b.tx_type).unwrap();
+    let end = scan
+        .iter()
+        .rposition(|&p| {
+            let pos = usize::from(p);
+            super::reaches_half_step(b, pos, coeffs[pos])
+        })
+        .map_or(0, |last| last + 1);
+    assert_eq!(
+        eob,
+        scan.iter()
+            .rposition(|&pos| levels[usize::from(pos)] != 0)
+            .map_or(0, |l| l + 1)
+    );
+    let found = path_cost(rates, b, coeffs, levels, lambda);
+    let without_rate = path_cost(rates, b, coeffs, levels, 0);
+    let energy: i64 = coeffs.iter().map(|&c| i64::from(c).pow(2)).sum();
+    let error = (without_rate >> 16) as i64 - energy;
+    assert_eq!(
+        coded,
+        (end > 0).then(|| (Bits((found - without_rate) / lambda), error))
+    );
+    let best = brute_force(rates, b, coeffs, end, lambda);
+    assert_eq!(found, best, "{coeffs:?} {levels:?}");
+}
+
+pub(in crate::kernels) fn register_trellis(bit_depth: BitDepth, residual: &[i32]) {
+    use crate::kernels::timings::{
+        kernel_timing::fingerprint,
+        registration::{Implementation, Workload},
+    };
+    use std::hint::black_box;
+
+    let idc = match bit_depth {
+        BitDepth::Eight => BitDepthIdc::Eight,
+        BitDepth::Ten => BitDepthIdc::Ten,
+    };
+    let backend = crate::test_simd_backend();
+    let block = tx(0, 0, TxType::DctDct);
+    let matrix = std::array::from_fn::<_, 16, _>(|i| 32 + i as u8);
+    let scan = type_scan(4, 4, TxType::DctDct).unwrap();
+    for (name, span, qm) in [
+        ("dc", 1, None),
+        ("short", 4, None),
+        ("mixed", 8, None),
+        ("matrix", 8, Some(matrix.as_slice())),
+    ] {
+        let b = RdoqBlock {
+            dc_q2: 300,
+            ac_q2: 320,
+            dq_denom: 2,
+            bit_depth,
+            log2_width: 2,
+            log2_height: 2,
+            plane: 0,
+            tx_type: TxType::DctDct,
+            qm,
+        };
+        let mut coeffs = [0i32; 16];
+        for &idx in &scan[..span] {
+            let i = usize::from(idx);
+            coeffs[i] = if residual[i] < 0 {
+                residual[i] - 64
+            } else {
+                residual[i] + 64
+            };
+        }
+        let case = Workload::new(
+            bit_depth,
+            &format!("tcq/4x4/{name}"),
+            "tcq",
+            format_args!(
+                r#""shape":[4,4],"scan_length":{span},"matrix":{},"dc_q2":300,"ac_q2":320,"dq_denom":2,"lambda":300,"blocks_per_call":1"#,
+                qm.is_some()
+            ),
+            || {
+                fingerprint(
+                    coeffs
+                        .into_iter()
+                        .flat_map(i32::to_le_bytes)
+                        .chain(qm.unwrap_or_default().iter().copied()),
+                )
+            },
+        );
+        case.checked(
+            "simd",
+            Implementation::from("encoder-tcq").production(),
+            || {
+                (
+                    tcq_syntax(idc),
+                    RowCaches::default(),
+                    TcqScratch::default(),
+                    [0i32; 16],
+                )
+            },
+            |(syntax, rows, scratch, levels)| {
+                let mut rates = CdfCoeffRates::new(syntax, &block, rows);
+                tcq(
+                    backend,
+                    black_box(&b),
+                    black_box(&coeffs),
+                    (&mut rates, scratch),
+                    300,
+                    levels,
+                )
+                .unwrap()
+            },
+            |_, (_, _, _, levels), result| {
+                let mut syntax = tcq_syntax(idc);
+                let mut rows = RowCaches::default();
+                let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
+                check_trellis(&mut rates, &b, &coeffs, levels, 300, result);
+            },
+        );
+    }
+}
+
 /// The trellis finds the cheapest path over its candidates, with every rate
 /// in the contexts of its own path, on blocks small enough to enumerate.
 #[test]
@@ -452,28 +577,7 @@ fn trellis_is_optimal_on_small_blocks() {
             &mut levels,
         )
         .unwrap();
-        let end = scan[..span]
-            .iter()
-            .rposition(|&pos| {
-                super::reaches_half_step(&b, usize::from(pos), coeffs[usize::from(pos)])
-            })
-            .map_or(0, |last| last + 1);
-        assert_eq!(
-            eob,
-            scan.iter()
-                .rposition(|&pos| levels[usize::from(pos)] != 0)
-                .map_or(0, |l| l + 1)
-        );
-        let found = path_cost(&mut rates, &b, &coeffs, &levels, lambda);
-        let without_rate = path_cost(&mut rates, &b, &coeffs, &levels, 0);
-        let energy: i64 = coeffs.iter().map(|&c| i64::from(c).pow(2)).sum();
-        let error = (without_rate >> 16) as i64 - energy;
-        assert_eq!(
-            coded,
-            (end > 0).then(|| (Bits((found - without_rate) / lambda), error))
-        );
-        let best = brute_force(&mut rates, &b, &coeffs, end, lambda);
-        assert_eq!(found, best, "case {case}: {coeffs:?} {levels:?}");
+        check_trellis(&mut rates, &b, &coeffs, &levels, lambda, (eob, coded));
     }
 }
 

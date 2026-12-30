@@ -19,6 +19,7 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], resi
     quantize(depth, coefficients);
     trellis(depth, source, prediction);
     fsc_magnitudes(depth, residual);
+    tcq::register_trellis(depth, residual);
     residual_energy_f32(depth, residual);
     screen_energy(depth, residual);
     palette_loss(depth, source);
