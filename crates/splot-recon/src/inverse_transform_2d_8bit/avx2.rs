@@ -289,9 +289,9 @@ fn pair_columns(t: Avx2, a: __m256i, b: __m256i, order: &[u8; 32]) -> __m256i {
     _mm256_shuffle_epi8(_mm256_packs_epi32(a, b), bytes(t, order))
 }
 
-const IDENTITY: u8 = 0;
-const SPLIT: u8 = 1;
-const DENSE: u8 = 2;
+pub(super) const IDENTITY: u8 = 0;
+pub(super) const SPLIT: u8 = 1;
+pub(super) const DENSE: u8 = 2;
 
 const PAIR: usize = 32;
 const TILE_ROW: usize = 16;
@@ -805,51 +805,18 @@ fn dct16(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 16] {
     dct_butterfly(&dct8(v, mask, rnd), v, mask, &ODD16)
 }
 
-const TILE: u8 = 0;
-const RESIDUAL: u8 = 1;
-const DIRECT: u8 = 2;
-
-struct Sinks<'a> {
+struct Put<'a> {
     tile: &'a mut [i32; 512],
-    residual: &'a mut [i32],
-    dst: (&'a mut [u8], usize),
-}
-
-struct Put<'a, const OUT: u8> {
-    tile: &'a mut [i32; 512],
-    residual: &'a mut [i32],
-    rows: [__m256i; 32],
     round: Round,
-    w: usize,
     c: usize,
 }
 
-impl<const OUT: u8> Put<'_, OUT> {
+impl Put<'_> {
     #[inline]
     #[target_feature(enable = "avx2")]
     fn rows(&mut self, t: Avx2, (a, b): (usize, usize), va: __m256i, vb: __m256i) {
-        let shift = |v| _mm256_sra_epi32(v, self.round.shift);
-        let (va, vb) = (shift(va), shift(vb));
-        if OUT == RESIDUAL {
-            let (low, high) = (_mm256_set1_epi32(-256), _mm256_set1_epi32(255));
-            for (row, v) in [(a, va), (b, vb)] {
-                let v = _mm256_min_epi32(_mm256_max_epi32(v, low), high);
-                if self.w == 4 {
-                    store4(t, self.residual, 4 * row, _mm256_castsi256_si128(v));
-                } else {
-                    store8(t, self.residual, row * self.w + 8 * self.c, v);
-                }
-            }
-            return;
-        }
-        if OUT == DIRECT {
-            for (r, v) in [(a, va), (b, vb)] {
-                if let Some(row) = self.rows.get_mut(r) {
-                    *row = v;
-                }
-            }
-            return;
-        }
+        let va = _mm256_sra_epi32(va, self.round.shift);
+        let vb = _mm256_sra_epi32(vb, self.round.shift);
         let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(va, vb));
         let at = |row: usize| row * TILE_ROW + 4 * self.c;
         store4(t, self.tile, at(a), _mm256_castsi256_si128(packed));
@@ -870,12 +837,12 @@ fn used_pairs(mask: u32, len: usize) -> usize {
     clippy::many_single_char_names,
     reason = "even half e, odd inputs v, kernel k and odd sum o, as in § 7.15.2.1"
 )]
-fn odd_rows<const H: usize, const P: usize, const OUT: u8, const U: usize>(
+fn odd_rows<const H: usize, const P: usize, const U: usize>(
     t: Avx2,
     e: &[__m256i; H],
     v: &[__m256i],
     k: &[[u32; H]; P],
-    put: &mut Put<'_, OUT>,
+    put: &mut Put<'_>,
 ) {
     for (n, &e) in e.iter().enumerate() {
         let o = v
@@ -894,27 +861,27 @@ fn odd_rows<const H: usize, const P: usize, const OUT: u8, const U: usize>(
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn odd_rows_used<const H: usize, const P: usize, const OUT: u8>(
+fn odd_rows_used<const H: usize, const P: usize>(
     t: Avx2,
     (e, v, used): (&[__m256i; H], &[__m256i], usize),
     k: &[[u32; H]; P],
-    put: &mut Put<'_, OUT>,
+    put: &mut Put<'_>,
 ) {
     match used {
-        0..=2 => odd_rows::<H, P, OUT, 2>(t, e, v, k, put),
-        3..=4 => odd_rows::<H, P, OUT, 4>(t, e, v, k, put),
-        _ => odd_rows::<H, P, OUT, 8>(t, e, v, k, put),
+        0..=2 => odd_rows::<H, P, 2>(t, e, v, k, put),
+        3..=4 => odd_rows::<H, P, 4>(t, e, v, k, put),
+        _ => odd_rows::<H, P, 8>(t, e, v, k, put),
     }
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn dense_rows<const M: usize, const HM: usize, const OUT: u8, const U: usize>(
+fn dense_rows<const M: usize, const HM: usize, const U: usize>(
     t: Avx2,
     v: &[__m256i; HM],
     k: &[[u32; M]; HM],
     rnd: __m256i,
-    put: &mut Put<'_, OUT>,
+    put: &mut Put<'_>,
 ) {
     for m in 0..HM {
         let dot = |n: usize| {
@@ -933,27 +900,19 @@ fn dense_rows<const M: usize, const HM: usize, const OUT: u8, const U: usize>(
     clippy::many_single_char_names,
     reason = "kernel k, column chunk c and output rows a and b, as in § 7.15.4.1"
 )]
-fn col_pass<const M: usize, const HM: usize, const KIND: u8, const OUT: u8, const W: usize>(
+fn col_pass<const M: usize, const HM: usize, const KIND: u8>(
     t: Avx2,
     (k, scale): (&[[u32; M]; HM], i32),
     pairs: &[i32; 16 * PAIR],
     (mask, shift, w): (u32, u32, usize),
-    Sinks {
-        tile,
-        residual,
-        dst: (dst, stride),
-    }: Sinks<'_>,
+    tile: &mut [i32; 512],
 ) {
-    let w = if W == 0 { w } else { W };
-    let mut put = Put::<OUT> {
+    let mut put = Put {
         tile,
-        residual,
-        rows: [_mm256_setzero_si256(); 32],
         round: Round::new(shift),
-        w,
         c: 0,
     };
-    for c in 0..(w / 8).clamp(1, if OUT == DIRECT { 1 } else { PAIR / 8 }) {
+    for c in 0..(w / 8).clamp(1, PAIR / 8) {
         put.c = c;
         let mut v = [_mm256_setzero_si256(); HM];
         for (q, v) in v.iter_mut().enumerate() {
@@ -961,27 +920,18 @@ fn col_pass<const M: usize, const HM: usize, const KIND: u8, const OUT: u8, cons
                 *v = load8(t, pairs, q * PAIR + 8 * c);
             }
         }
-        col_rows::<M, HM, KIND, OUT>(t, (k, scale), &v, mask, &mut put);
-    }
-    if OUT == DIRECT {
-        let rows = &put.rows;
-        let pair = |m: usize| _mm256_packs_epi32(rows[(2 * m) % 32], rows[(2 * m + 1) % 32]);
-        if w == 4 {
-            add_pairs::<4>(dst, (stride, M), pair);
-        } else {
-            add_pairs::<8>(dst, (stride, M), pair);
-        }
+        col_rows::<M, HM, KIND>(t, (k, scale), &v, mask, &mut put);
     }
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn col_rows<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
+fn col_rows<const M: usize, const HM: usize, const KIND: u8>(
     t: Avx2,
     (k, scale): (&[[u32; M]; HM], i32),
     v: &[__m256i; HM],
     mask: u32,
-    put: &mut Put<'_, OUT>,
+    put: &mut Put<'_>,
 ) {
     let round = put.round;
     match (KIND, M) {
@@ -1000,7 +950,7 @@ fn col_rows<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
             put.rows(t, (0, 3), e[0], e[3]);
             put.rows(t, (1, 2), e[1], e[2]);
         }
-        (SPLIT, 8) => odd_rows::<4, 2, OUT, 2>(
+        (SPLIT, 8) => odd_rows::<4, 2, 2>(
             t,
             &dct4(v, mask, round.rnd),
             v.get(2..4).unwrap_or_default(),
@@ -1028,10 +978,10 @@ fn col_rows<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
             put,
         ),
         _ => match used_pairs(mask, HM) {
-            0..=2 => dense_rows::<M, HM, OUT, 2>(t, v, k, round.rnd, put),
-            3..=4 => dense_rows::<M, HM, OUT, 4>(t, v, k, round.rnd, put),
-            5..=8 => dense_rows::<M, HM, OUT, 8>(t, v, k, round.rnd, put),
-            _ => dense_rows::<M, HM, OUT, 16>(t, v, k, round.rnd, put),
+            0..=2 => dense_rows::<M, HM, 2>(t, v, k, round.rnd, put),
+            3..=4 => dense_rows::<M, HM, 4>(t, v, k, round.rnd, put),
+            5..=8 => dense_rows::<M, HM, 8>(t, v, k, round.rnd, put),
+            _ => dense_rows::<M, HM, 16>(t, v, k, round.rnd, put),
         },
     }
 }
@@ -1177,13 +1127,64 @@ fn add_low_dct<T>(
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn add_tile<const W: usize>(t: Avx2, tile: &[i32; 512], h: usize, dst: &mut [u8], stride: usize) {
-    for r in 0..h.min(32) {
+    let rows = h.min(32);
+    if W <= 8 {
+        let Some((mut out, last)) = rows_mut(dst, 0, stride, W, rows) else {
+            return;
+        };
+        let mut last = Some(last);
+        for m in 0..rows / 2 {
+            let (Some(a), Some(b)) = (out.next(), out.next().or_else(|| last.take())) else {
+                return;
+            };
+            let ra = load4(t, tile, (2 * m) * TILE_ROW);
+            let rb = load4(t, tile, (2 * m + 1) * TILE_ROW);
+            if W == 8 {
+                let (Some(a), Some(b)) = (a.first_chunk_mut::<8>(), b.first_chunk_mut::<8>())
+                else {
+                    return;
+                };
+                let pred = _mm256_cvtepu8_epi16(_mm_set_epi64x(
+                    i64::from_le_bytes(*b),
+                    i64::from_le_bytes(*a),
+                ));
+                let sum = _mm256_adds_epi16(pred, _mm256_set_m128i(rb, ra));
+                let packed = _mm_packus_epi16(
+                    _mm256_castsi256_si128(sum),
+                    _mm256_extracti128_si256::<1>(sum),
+                );
+                *a = _mm_cvtsi128_si64(packed).to_le_bytes();
+                *b = _mm_extract_epi64::<1>(packed).to_le_bytes();
+            } else {
+                add_rows::<4>(a, b, _mm256_castsi128_si256(_mm_unpacklo_epi64(ra, rb)));
+            }
+        }
+        return;
+    }
+    for r in 0..rows {
         let at = r * stride;
         let Some(row) = dst.get_mut(at..at + W) else {
             return;
         };
         for (half, out) in row.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             add_16_pixels(t, out, load8(t, tile, r * TILE_ROW + 8 * half));
+        }
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn tile_to_residual(t: Avx2, tile: &[i32; 512], (w, h): (usize, usize), residual: &mut [i32]) {
+    let (low, high) = (_mm256_set1_epi32(-256), _mm256_set1_epi32(255));
+    for r in 0..h.min(32) {
+        for c in 0..(w / 8).clamp(1, PAIR / 8) {
+            let v = _mm256_cvtepi16_epi32(load4(t, tile, r * TILE_ROW + 4 * c));
+            let v = _mm256_min_epi32(_mm256_max_epi32(v, low), high);
+            if w == 4 {
+                store4(t, residual, 4 * r, _mm256_castsi256_si128(v));
+            } else {
+                store8(t, residual, r * w + 8 * c, v);
+            }
         }
     }
 }
@@ -1339,53 +1340,20 @@ fn rows_direct<const LEVEL: bool, const CHECK_SAT: bool>(
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn cols<const OUT: u8>(
+fn cols(
     t: Avx2,
     shape: &InverseTransformAdd,
     pairs: &[i32; 16 * PAIR],
     mask: u32,
-    sinks: Sinks<'_>,
+    tile: &mut [i32; 512],
 ) {
     let passes = (mask, u32::from(shape.col_shift), shape.w());
     macro_rules! pass {
         ($m:literal, $hm:literal, $kind:expr, $k:expr, $scale:expr) => {
-            match (OUT, shape.w_log2) {
-                (RESIDUAL, 2) => {
-                    col_pass::<$m, $hm, { $kind }, OUT, 4>(t, ($k, $scale), pairs, passes, sinks)
-                }
-                (RESIDUAL, 3) => {
-                    col_pass::<$m, $hm, { $kind }, OUT, 8>(t, ($k, $scale), pairs, passes, sinks)
-                }
-                (RESIDUAL, 4) => {
-                    col_pass::<$m, $hm, { $kind }, OUT, 16>(t, ($k, $scale), pairs, passes, sinks)
-                }
-                (RESIDUAL, _) => {
-                    col_pass::<$m, $hm, { $kind }, OUT, 32>(t, ($k, $scale), pairs, passes, sinks)
-                }
-                _ => col_pass::<$m, $hm, { $kind }, OUT, 0>(t, ($k, $scale), pairs, passes, sinks),
-            }
+            col_pass::<$m, $hm, { $kind }>(t, ($k, $scale), pairs, passes, tile)
         };
     }
-    match shape.passes.1 {
-        Pass::Identity4 => pass!(4, 2, IDENTITY, &DCT4, 128),
-        Pass::Identity8 => pass!(8, 4, IDENTITY, &DCT8, 181),
-        Pass::Identity16 => pass!(16, 8, IDENTITY, &DCT16, 256),
-        Pass::Identity32 => pass!(32, 16, IDENTITY, &DCT32, 362),
-        Pass::Dct4 => pass!(4, 2, SPLIT, &DCT4, 0),
-        Pass::Adst4 => pass!(4, 2, DENSE, &ADST4, 0),
-        Pass::Fdst4 => pass!(4, 2, DENSE, &FDST4, 0),
-        Pass::Dct8 => pass!(8, 4, SPLIT, &DCT8, 0),
-        Pass::Adst8 => pass!(8, 4, DENSE, &ADST8, 0),
-        Pass::Fdst8 => pass!(8, 4, DENSE, &FDST8, 0),
-        Pass::Ddtx8 => pass!(8, 4, DENSE, &DDTX8, 0),
-        Pass::Fddt8 => pass!(8, 4, DENSE, &FDDT8, 0),
-        Pass::Dct16 => pass!(16, 8, SPLIT, &DCT16, 0),
-        Pass::Adst16 => pass!(16, 8, DENSE, &ADST16, 0),
-        Pass::Fdst16 => pass!(16, 8, DENSE, &FDST16, 0),
-        Pass::Ddtx16 => pass!(16, 8, DENSE, &DDTX16, 0),
-        Pass::Fddt16 => pass!(16, 8, DENSE, &FDDT16, 0),
-        Pass::Dct32 => pass!(32, 16, SPLIT, &DCT32, 0),
-    }
+    dispatch_col_pass!(shape.passes.1, pass);
 }
 
 macro_rules! row_passes {
@@ -1455,34 +1423,23 @@ fearless_simd::kernel!(
             return;
         };
         let Some(residual) = residual else {
-            let mut sinks = Sinks {
-                tile,
-                residual: &mut [],
-                dst: (&mut [], 0),
-            };
-            if w <= 8 {
-                sinks.dst = (dst, stride);
-                cols::<DIRECT>(t, shape, pairs, mask, sinks);
-            } else if low_dct(shape, mask) {
+            if w > 8 && low_dct(shape, mask) {
                 add_low_dct(t, shape, pairs, mask, (dst, stride), |out, res| {
                     add_16_pixels(t, out, res);
                 });
             } else {
-                cols::<TILE>(t, shape, pairs, mask, sinks);
-                if w == 16 {
-                    add_tile::<16>(t, tile, h, dst, stride);
-                } else {
-                    add_tile::<32>(t, tile, h, dst, stride);
+                cols(t, shape, pairs, mask, tile);
+                match w {
+                    4 => add_tile::<4>(t, tile, h, dst, stride),
+                    8 => add_tile::<8>(t, tile, h, dst, stride),
+                    16 => add_tile::<16>(t, tile, h, dst, stride),
+                    _ => add_tile::<32>(t, tile, h, dst, stride),
                 }
             }
             return;
         };
-        let sinks = Sinks {
-            tile,
-            residual,
-            dst: (&mut [], 0),
-        };
-        cols::<RESIDUAL>(t, shape, pairs, mask, sinks);
+        cols(t, shape, pairs, mask, tile);
+        tile_to_residual(t, tile, (w, h), residual);
     }
 );
 
@@ -1534,12 +1491,7 @@ fearless_simd::kernel!(
             });
             return true;
         }
-        let sinks = Sinks {
-            tile,
-            residual: &mut [],
-            dst: (&mut [], 0),
-        };
-        cols::<TILE>(t, shape, pairs, mask, sinks);
+        cols(t, shape, pairs, mask, tile);
         add_block_words(t, (w, h.min(32)), (dst, stride), max, |r, c| {
             load8(t, tile, r * TILE_ROW + 8 * c)
         });

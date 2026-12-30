@@ -1,6 +1,6 @@
 30c36e44b75f2dea28fde5698f6c6cb24089f31e4134cd157094f66e3db29049  .cargo/config.toml (build settings)
 a9a3e09a88515f120ed24972ce7daba0612ebbe225ec235aadb015bbe4fc2dc8  Cargo.toml (workspace compiler settings)
-97dbf15b0cecb67c296c28ba7e3a7cc27c026dede36004fcbbf066cba7a377e5  Cargo.toml (release profile)
+db0fd2c5b88cd69f08d28947abd6e743b65ffab4b24a08bf6279ae7448ede2d0  Cargo.toml (release profile)
 88ed96735730e85bd6dc5bee1794ab1b4ee903054a81f39f2bb09bfa22a29262  rust-toolchain.toml (channel)
 61348cd4b991034541b429f68b4723bcf3d233e201a59b21859e2c35484c5b43  Cargo (locked product dependencies and features for x86_64-unknown-linux-gnu)
 61348cd4b991034541b429f68b4723bcf3d233e201a59b21859e2c35484c5b43  Cargo (locked product dependencies and features for aarch64-apple-darwin)

@@ -4,7 +4,40 @@
 //! Eight-bit unscaled § 7.13.3.18 interpolation in `x86-64-v4` AVX-512 lanes.
 
 use super::avx2::cell::Reads;
-use super::avx2::{LANE_SHUFFLES, SKIPPED, shapes};
+use super::avx2::{LANE_SHUFFLES, SKIPPED};
+
+macro_rules! shapes {
+    ($key:expr, 4, 4, $call:ident, $decline:expr) => {
+        match $key {
+            0 => $call!(0, 0),
+            1 => $call!(0, 1),
+            2 => $call!(0, 2),
+            3 => $call!(0, 3),
+            4 => $call!(0, 4),
+            5 => $call!(1, 0),
+            6 => $call!(1, 1),
+            7 => $call!(1, 2),
+            8 => $call!(1, 3),
+            9 => $call!(1, 4),
+            10 => $call!(2, 0),
+            11 => $call!(2, 1),
+            12 => $call!(2, 2),
+            13 => $call!(2, 3),
+            14 => $call!(2, 4),
+            15 => $call!(3, 0),
+            16 => $call!(3, 1),
+            17 => $call!(3, 2),
+            18 => $call!(3, 3),
+            19 => $call!(3, 4),
+            20 => $call!(4, 0),
+            21 => $call!(4, 1),
+            22 => $call!(4, 2),
+            23 => $call!(4, 3),
+            24 => $call!(4, 4),
+            _ => $decline,
+        }
+    };
+}
 use super::pairs;
 use crate::PlaneSlice;
 use crate::avx512_v4::{
@@ -646,34 +679,23 @@ fn window_origin8_v4(
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn alone8_v4(placements: &[CellPlacement; 2], frame: Option<(usize, usize)>) -> [u64; 2] {
-    let Some((fw, fh)) = frame else {
-        return [0; 2];
-    };
-    let s0 = placements[0].0;
-    let s1 = placements[1].0;
-    let (x0, y0) = (s0[0] >> 10, s0[1] >> 10);
-    let (x1, y1) = (s1[0] >> 10, s1[1] >> 10);
-    let o0 = x0 | y0 | (fw as i32 - 8 - x0) | (fh as i32 - 8 - y0);
-    let o1 = x1 | y1 | (fw as i32 - 8 - x1) | (fh as i32 - 8 - y1);
-    if (o0 | o1) >= 0 {
+    let Some((fw, fh)) = frame else { return [0; 2] };
+    let (fw, fh) = (fw as i32, fh as i32);
+    let coords = placements.map(|p| (p.0[0] >> 10, p.0[1] >> 10));
+    if coords
+        .iter()
+        .all(|&(x, y)| (x | y | (fw - 8 - x) | (fh - 8 - y)) >= 0)
+    {
         return [0; 2];
     }
-    let cols = 0x0101_0101_0101_0101u64;
-    let mut cov = [0u64; 2];
-    let mut r = 0;
-    while r < 2 {
-        let sx = placements[r].0[0] >> 10;
-        let sy = placements[r].0[1] >> 10;
-        let hx = (fw as i32 - sx).clamp(0, 8) as u32;
-        let lx = (-sx).clamp(0, 8) as u32;
-        let xmask = (((1u16 << hx) - 1) & !((1u16 << lx) - 1)) as u64;
-        let hy = (fh as i32 - sy).clamp(0, 8) as u32;
-        let ly = (-sy).clamp(0, 8) as u32;
-        let ymask = (((1u128 << (hy * 8)) - 1) & !((1u128 << (ly * 8)) - 1)) as u64;
-        cov[r] = (xmask * cols) & ymask;
-        r += 1;
-    }
-    [cov[0] & !cov[1], cov[1] & !cov[0]]
+    let [c0, c1] = coords.map(|(sx, sy)| {
+        let xmask =
+            (((1u16 << (fw - sx).clamp(0, 8)) - 1) & !((1u16 << (-sx).clamp(0, 8)) - 1)) as u64;
+        let ymask = (((1u128 << ((fh - sy).clamp(0, 8) * 8)) - 1)
+            & !((1u128 << ((-sy).clamp(0, 8) * 8)) - 1)) as u64;
+        (xmask * 0x0101_0101_0101_0101u64) & ymask
+    });
+    [c0 & !c1, c1 & !c0]
 }
 
 #[inline]

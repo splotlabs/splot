@@ -1210,12 +1210,14 @@ pub(super) fn write_middle_small<P: LineSample>(
         max,
     };
     match (size.width(), size.height()) {
-        (4, 4) => middle_small::<P, 4, 4>(backend, request, &edges, output, stride),
-        (4, 8) => middle_small::<P, 4, 8>(backend, request, &edges, output, stride),
-        (8, 4) => middle_small::<P, 8, 4>(backend, request, &edges, output, stride),
-        (8, 8) => middle_small::<P, 8, 8>(backend, request, &edges, output, stride),
-        (4, 16) => middle_small::<P, 4, 16>(backend, request, &edges, output, stride),
-        (16, 4) => middle_small::<P, 16, 4>(backend, request, &edges, output, stride),
+        (4 | 8 | 16, 4) | (4 | 8, 8) | (4, 16) => middle_small::<P>(
+            backend,
+            (size.width(), size.height()),
+            request,
+            &edges,
+            output,
+            stride,
+        ),
         _ => Err(ReconError::ArithmeticOverflow {
             context: "small middle directional block size",
         }),
@@ -1232,26 +1234,13 @@ struct MiddleRequest {
 }
 
 #[inline]
-fn put_line<P: Copy, const N: usize>(
-    lanes: &mut SmallLanes<P>,
-    window: &[P],
-    at: usize,
-    taps: [u16; 4],
-) {
+fn put_line<P: Copy>(lanes: &mut SmallLanes<P>, window: &[P], at: usize, n: usize, taps: [u16; 4]) {
     for (t, &tap) in taps.iter().enumerate() {
-        if let (Some(to), Some(from)) = (
-            lanes.taps[t]
-                .get_mut(at..)
-                .and_then(<[P]>::first_chunk_mut::<N>),
-            window.get(t..).and_then(<[P]>::first_chunk::<N>),
-        ) {
-            *to = *from;
+        if let (Some(to), Some(from)) = (lanes.taps[t].get_mut(at..at + n), window.get(t..t + n)) {
+            to.copy_from_slice(from); // splot-copy-ok: populate small directional SIMD tap lane
         }
-        if let Some(to) = lanes.weights[t]
-            .get_mut(at..)
-            .and_then(<[u16]>::first_chunk_mut::<N>)
-        {
-            *to = [tap; N];
+        if let Some(to) = lanes.weights[t].get_mut(at..at + n) {
+            to.fill(tap);
         }
     }
 }
@@ -1263,9 +1252,10 @@ fn small_window<P>(edge: &[P; SMALL_PADDED_LEN], first: i32) -> Option<&[P; 19]>
         .and_then(<[P]>::first_chunk::<19>)
 }
 
-#[inline]
-fn middle_small<P: LineSample, const W: usize, const H: usize>(
+#[inline(never)]
+fn middle_small<P: LineSample>(
     backend: SimdBackend,
+    (w, h): (usize, usize),
     request: MiddleRequest,
     [left, above]: &[[P; SMALL_PADDED_LEN]; 2],
     output: &mut [P],
@@ -1278,6 +1268,11 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
         front,
         max,
     } = request;
+    let w_log2 = w.trailing_zeros() as usize;
+    let h_log2 = h.trailing_zeros() as usize;
+    let w_mask = w - 1;
+    let rows_per_group = 16 >> w_log2;
+    let cols_per_group = 16 >> h_log2;
     let overflow = || ReconError::ArithmeticOverflow {
         context: "middle directional angle logical edge coverage",
     };
@@ -1288,12 +1283,13 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
             .taps(directional_shift(idx))
             .map_or([0, 128, 0, 0], |taps| taps.map(|tap| i16::from(tap) as u16))
     };
-    let mut left_runs = [0usize; H];
+    let mut left_runs_buf = [0usize; 16];
+    let left_runs = &mut left_runs_buf[..h];
     for (row, run) in left_runs.iter_mut().enumerate() {
         let above_idx = -(row as i32 + 1 + mrl) * dx;
         *run = usize::try_from(-1 - mrl - (above_idx >> 6))
             .unwrap_or(0)
-            .min(W);
+            .min(w);
     }
     let mut lanes = SmallLanes {
         taps: [[P::default(); 32]; 4],
@@ -1301,18 +1297,24 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
     };
     splot_core::with_simd!(backend, simd => {
         let mut above_values = [P::default(); 64];
-        for group in (0..H).step_by(16 / W.min(16)) {
-            for (row, &run) in left_runs.iter().enumerate().skip(group).take(16 / W) {
-                if run == W {
+        for group in (0..h).step_by(rows_per_group) {
+            for (row, &run) in left_runs.iter().enumerate().skip(group).take(rows_per_group) {
+                if run == w {
                     continue;
                 }
                 let above_idx = 64 * run as i32 - (row as i32 + 1 + mrl) * dx;
                 let from = small_window(above, (above_idx >> 6) + front).ok_or_else(overflow)?;
-                put_line::<P, W>(&mut lanes, from, (row - group) * W + run, taps(above_idx));
+                put_line::<P>(
+                    &mut lanes,
+                    from,
+                    ((row - group) << w_log2) + run,
+                    w,
+                    taps(above_idx),
+                );
             }
             let values = P::small_lanes(simd, &lanes, filter, max);
             if let Some(to) = above_values
-                .get_mut(group * W..)
+                .get_mut(group << w_log2..)
                 .and_then(<[P]>::first_chunk_mut::<16>)
             {
                 *to = values;
@@ -1320,21 +1322,22 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
         }
         let left_columns = left_runs.iter().copied().max().unwrap_or(0);
         let mut columns = [P::default(); 64 + COLUMN_SLACK];
-        for group in (0..left_columns).step_by(16 / H) {
-            for column in group..(group + 16 / H).min(left_columns) {
-                let first_row = left_runs.iter().position(|&run| run > column).unwrap_or(H);
+        for group in (0..left_columns).step_by(cols_per_group) {
+            for column in group..(group + cols_per_group).min(left_columns) {
+                let first_row = left_runs.iter().position(|&run| run > column).unwrap_or(h);
                 let left_idx = 64 * first_row as i32 - (column as i32 + 1 + mrl) * dy;
                 let from = small_window(left, (left_idx >> 6) + front).ok_or_else(overflow)?;
-                put_line::<P, H>(
+                put_line::<P>(
                     &mut lanes,
                     from,
-                    (column - group) * H + first_row,
+                    ((column - group) << h_log2) + first_row,
+                    h,
                     taps(left_idx),
                 );
             }
             let values = P::small_lanes(simd, &lanes, filter, max);
             if let Some(to) = columns
-                .get_mut(group * H..)
+                .get_mut(group << h_log2..)
                 .and_then(<[P]>::first_chunk_mut::<16>)
             {
                 *to = values;
@@ -1345,17 +1348,17 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
             P::transpose(
                 simd,
                 backend.without_avx512(),
-                W,
-                H,
+                w,
+                h,
                 &columns,
                 &mut left_values,
-                W,
+                w,
             );
         }
-        let along: [u16; 16] = core::array::from_fn(|lane| (lane % W) as u16);
-        for group in (0..W * H).step_by(16) {
+        let along: [u16; 16] = core::array::from_fn(|lane| (lane & w_mask) as u16);
+        for group in (0..(w << h_log2)).step_by(16) {
             let runs: [u16; 16] =
-                core::array::from_fn(|lane| left_runs[((group + lane) / W).min(H - 1)] as u16);
+                core::array::from_fn(|lane| left_runs[((group + lane) >> w_log2).min(h - 1)] as u16);
             let (Some(left), Some(above)) = (
                 left_values.get(group..).and_then(<[P]>::first_chunk::<16>),
                 above_values.get(group..).and_then(<[P]>::first_chunk::<16>),
@@ -1367,14 +1370,13 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
             } else {
                 select_left_simd(simd, left, above, &runs, &along)
             };
-            for row in 0..16 / W {
+            let base_row = group >> w_log2;
+            for row in 0..rows_per_group {
                 if let (Some(out), Some(from)) = (
-                    output
-                        .get_mut((group / W + row) * stride..)
-                        .and_then(<[P]>::first_chunk_mut::<W>),
-                    values.get(row * W..).and_then(<[P]>::first_chunk::<W>),
+                    output.get_mut((base_row + row) * stride..(base_row + row) * stride + w),
+                    values.get((row << w_log2)..(row << w_log2) + w),
                 ) {
-                    *out = *from;
+                    out.copy_from_slice(from); // splot-copy-ok: write small directional prediction row
                 }
             }
         }

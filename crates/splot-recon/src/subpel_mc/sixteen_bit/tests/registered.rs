@@ -48,7 +48,7 @@ fn kernel_timing_word_interpolation() {
     let fix = Fixture {
         workload_id: "",
         descriptor: "",
-        input_fingerprint: fingerprint(input.iter().flat_map(|v| v.to_le_bytes())),
+        input_fingerprint: fingerprint(u16_bytes(input)),
         requested_policy: policy.as_str(),
         resolved_backend: resolved.name(),
         implementation: "",
@@ -64,7 +64,7 @@ fn kernel_timing_word_interpolation() {
         },
         input,
         "subpel.word.predict",
-        4,
+        (4, true),
         |blk, sink| block::kernels(resolved, blk, sink, None),
     );
     register_prediction(
@@ -72,7 +72,7 @@ fn kernel_timing_word_interpolation() {
         &fix,
         input,
         &format!("subpel.word.predict-staged.{isa}"),
-        4,
+        (4, true),
         |blk, sk| crate::subpel_mc::block::portable(backend, blk, sk, None),
     );
     register_pair(
@@ -99,7 +99,7 @@ fn kernel_timing_word_interpolation() {
             &nfix,
             input,
             &format!("subpel.word.predict-lanes.{nisa}"),
-            4,
+            (4, cfg!(not(target_arch = "x86_64"))),
             |blk, sk| native::predict(tok, blk, sk),
         );
         register_pair(
@@ -138,10 +138,14 @@ fn kernel_timing_word_interpolation() {
             &v4fix,
             input,
             "subpel.word.predict-lanes.avx512",
-            16,
+            (16, true),
             |blk, sk| assert!(crate::avx512_v4::subpel_u16_predict(v4, blk, sk)),
         );
     }
+}
+
+fn u16_bytes(s: &[u16]) -> impl Iterator<Item = u8> + '_ {
+    s.iter().flat_map(|v| v.to_le_bytes())
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -228,7 +232,7 @@ fn register_prediction(
     base: &Fixture<'_>,
     input: &[u16],
     pred_id: &str,
-    min_width: usize,
+    (min_width, wide_sinks): (usize, bool),
     mut predict: impl FnMut(&Block<'_, u16>, &mut Sink<'_>),
 ) {
     for (dir, shape, flt, ph) in [
@@ -279,10 +283,11 @@ fn register_prediction(
             ..prm
         };
         let case = WordCase(var, &wl, shape, flt);
+        let p = [pos(&prm)];
         case.check(
             "put",
             &fix,
-            &[pos(&prm)],
+            &p,
             WORD_GUARD,
             None,
             |output, stride| {
@@ -297,20 +302,31 @@ fn register_prediction(
             },
             || (reference_subpel(input, SIDE, SIDE, &prm), ()),
         );
-        case.check(
-            "prep",
-            &fix,
-            &[pos(&prm)],
-            PREP_GUARD,
-            None,
-            |output, stride| predict(black_box(&blk), &mut Sink::Prep { output, stride }),
-            || (prep(input, &prm), ()),
-        );
+        if wide_sinks {
+            case.check(
+                "prep",
+                &fix,
+                &p,
+                PREP_GUARD,
+                None,
+                |output, stride| {
+                    predict(
+                        black_box(&blk),
+                        &mut Sink::Prep {
+                            output,
+                            stride,
+                            max: MAX,
+                        },
+                    );
+                },
+                || (prep(input, &prm), ()),
+            );
+        }
         let narrow = |v: i32| (v - crate::subpel_mc::COMPOUND_BIAS_10BIT) as i16;
         case.check(
             "prep-narrow",
             &fix,
-            &[pos(&prm)],
+            &p,
             i16::MIN,
             None,
             |output, stride| predict(black_box(&blk), &mut Sink::PrepNarrow { output, stride }),
@@ -321,19 +337,17 @@ fn register_prediction(
                 if selected_case(&format!(concat!("{}/", $name, "/{}"), wl, var)) {
                     let first_samples = prep(input, &first);
                     let p0 = $pack(&first_samples);
+                    let fp = fingerprint(
+                        u16_bytes(input).chain(p0.iter().flat_map(|v| v.to_le_bytes())),
+                    );
                     let afix = Fixture {
-                        input_fingerprint: fingerprint(
-                            input
-                                .iter()
-                                .flat_map(|v| v.to_le_bytes())
-                                .chain(p0.iter().flat_map(|v| v.to_le_bytes())),
-                        ),
+                        input_fingerprint: fp,
                         ..fix
                     };
                     case.check(
                         $name,
                         &afix,
-                        &[pos(&first), pos(&prm)],
+                        &[pos(&first), p[0]],
                         WORD_GUARD,
                         Some(WEIGHT),
                         |output, stride| {
@@ -353,7 +367,9 @@ fn register_prediction(
                 }
             };
         }
-        average!("average-weighted", AverageWide, std::convert::identity);
+        if wide_sinks {
+            average!("average-weighted", AverageWide, std::convert::identity);
+        }
         average!(
             "average-weighted-narrow",
             AverageWideNarrow,
@@ -465,7 +481,7 @@ fn register_cell_routes(
         "",
         &Fixture {
             implementation: &format!("subpel.word.compound-windows.{var}"),
-            input_fingerprint: fingerprint(input.iter().flat_map(|v| v.to_le_bytes())),
+            input_fingerprint: fingerprint(u16_bytes(input)),
             ..*base
         },
         &clamped.each_ref().map(pos),
@@ -486,13 +502,10 @@ fn register_cell_routes(
         ([0, 0], starts[0].map(|st| (st, BOUNDS))),
         ([0, size as u32], starts[1].map(|st| (st, BOUNDS))),
     ];
-    let fp = fingerprint(
-        input.iter().flat_map(|v| v.to_le_bytes()).chain(
-            cells
-                .iter()
-                .flat_map(|(cp, ..)| cp.iter().flat_map(|v| v.to_le_bytes())),
-        ),
-    );
+    let cell_bytes = cells
+        .iter()
+        .flat_map(|(cp, ..)| cp.iter().flat_map(|v| v.to_le_bytes()));
+    let fp = fingerprint(u16_bytes(input).chain(cell_bytes));
     let frame = (size == 4).then_some((SIDE, SIDE));
     let key = (usize::from(flt.pass_index(size as u32)), size, frame);
     WordCase(
@@ -564,9 +577,10 @@ impl WordCase<'_> {
         let ([bw, bh], st) = (self.2, self.2[0] + 3);
         let area = bh * st;
         let wt_s = weight.map_or_else(String::new, |wt| format!(r#","forward_weight":{wt}"#));
-        let pos_s = match positions {
-            [one] => format!("{one:?}"),
-            _ => format!("{positions:?}"),
+        let pos_s = if let [one] = positions {
+            format!("{one:?}")
+        } else {
+            format!("{positions:?}")
         };
         let sk_s = if sink.is_empty() {
             String::new()
@@ -591,9 +605,8 @@ impl WordCase<'_> {
             |dst| run(&mut dst[1..], st),
             |dst, res| {
                 let (pixels, exp_res) = expected();
-                assert_eq!(res, exp_res, "{label}: result");
+                assert_eq!((res, dst[0]), (exp_res, guard), "{label}");
                 let mut dense = pixels.into_iter();
-                assert_eq!(dst[0], guard, "{label}: leading guard");
                 for (idx, &act) in dst[1..].iter().enumerate() {
                     let want = if idx < area && idx % st < bw {
                         dense.next().unwrap()

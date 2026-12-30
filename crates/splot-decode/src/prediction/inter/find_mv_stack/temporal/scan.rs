@@ -205,7 +205,7 @@ pub(super) fn project_temporal_motion_field(
     backend: splot_core::simd::SimdBackend,
     lanes: &mut ChunkLanes,
     prepared: &TemporalProjectionSource,
-    source: &impl TemporalMotionRows,
+    source: &dyn TemporalMotionRows,
     rows: Range<usize>,
     (step, unit_size8): (usize, usize),
     trajectories: Option<(&mut TrajectoryBand<'_>, bool)>,
@@ -232,7 +232,7 @@ pub(super) fn project_temporal_motion_field(
 fn project_rows<S: Simd>(
     (tables, lanes): (&TargetTables<S>, &mut ChunkLanes),
     prepared: &TemporalProjectionSource,
-    source: &impl TemporalMotionRows,
+    source: &dyn TemporalMotionRows,
     rows: Range<usize>,
     geometry: LaneGeometry,
     mut trajectories: Option<&mut TrajectoryBand<'_>>,

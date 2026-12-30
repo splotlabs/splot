@@ -81,16 +81,24 @@ pub(super) trait Out {
     -> Option<(Self::Rows<'_>, Self::Row<'_>)>;
 }
 
+#[cfg(target_arch = "x86_64")]
+macro_rules! row_outs {
+    ($trait:ident, $row:ident; $($out:ty => |$p:pat_param| $val:expr;)*) => {
+        trait $trait: Out {
+            fn row<'r>(row: Self::Row<'r>) -> $row<'r> where Self: 'r;
+        }
+        $(impl $trait for $out {
+            #[inline(always)]
+            fn row<'r>($p: Self::Row<'r>) -> $row<'r> where Self: 'r { $val }
+        })*
+    };
+}
+#[cfg(target_arch = "x86_64")]
+pub(super) use row_outs;
+
 pub(super) struct Strided<'a, T, const PUT: bool> {
     pub(super) output: &'a mut [T],
     pub(super) stride: usize,
-}
-
-impl<'a, T, const PUT: bool> Strided<'a, T, PUT> {
-    #[inline(always)]
-    pub(super) const fn new(output: &'a mut [T], stride: usize) -> Self {
-        Self { output, stride }
-    }
 }
 
 pub(super) type Put<'a, T> = Strided<'a, T, true>;
@@ -123,25 +131,6 @@ pub(super) struct Average<'a, P, T> {
     pub(super) forward: i32,
     pub(super) output: &'a mut [T],
     pub(super) stride: usize,
-}
-
-impl<'a, P, T> Average<'a, P, T> {
-    #[inline(always)]
-    pub(super) const fn new(
-        pred0: &'a [P],
-        w: usize,
-        forward: i32,
-        output: &'a mut [T],
-        stride: usize,
-    ) -> Self {
-        Self {
-            pred0,
-            w,
-            forward,
-            output,
-            stride,
-        }
-    }
 }
 
 impl<P, T> Out for Average<'_, P, T> {
@@ -191,7 +180,7 @@ pub(super) fn strips<T, X: Copy, Y, O: Out, const V: usize>(
     if stride < reach {
         return;
     }
-    'strips: for col in (0..block.w).step_by(n).map(|col| col.min(block.w - n)) {
+    for col in (0..block.w).step_by(n).map(|col| col.min(block.w - n)) {
         let Some((head, source)) = block
             .source
             .get(block.origin + col..)
@@ -223,15 +212,10 @@ pub(super) fn strips<T, X: Copy, Y, O: Out, const V: usize>(
             ring[k] = values;
         });
         let (mut rows, mut final_row) = (source.zip(targets), Some((last, target)));
-        loop {
-            unroll!(phase < period, [0 1 2 3 4 5 6 7] => {
-                let Some((row, next_target)) = rows.next().or_else(|| final_row.take()) else {
-                    continue 'strips;
-                };
-                let Some(next) = line(row) else { return };
-                emit(next_target, vertical(phase, &ring, next));
-                ring[(phase + period - 1) % period] = next;
-            });
+        while let Some((row, next_target)) = rows.next().or_else(|| final_row.take()) {
+            let Some(next) = line(row) else { return };
+            emit(next_target, vertical(0, &ring, next));
+            ring = core::array::from_fn(|k| if k + 2 < period { ring[k + 1] } else { next });
         }
     }
 }
@@ -282,4 +266,76 @@ pub(super) fn pairs<T, X: Copy, Y, O: Out, const V: usize>(
         emit(a, b, vertical(&ring, next));
         ring = core::array::from_fn(|k| if k + 1 < V { ring[k + 1] } else { next });
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{__m256i, _mm256_setzero_si256};
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! by_taps {
+    ($n:expr, |$k:ident| $body:expr) => {
+        match $n {
+            1 => {
+                const $k: usize = 1;
+                $body
+            }
+            2 => {
+                const $k: usize = 2;
+                $body
+            }
+            3 => {
+                const $k: usize = 3;
+                $body
+            }
+            _ => {
+                const $k: usize = 4;
+                $body
+            }
+        }
+    };
+}
+#[cfg(target_arch = "x86_64")]
+pub(super) use by_taps;
+
+#[cfg(target_arch = "x86_64")]
+thread_local! {
+    static AVX2_STAGE: core::cell::RefCell<Vec<__m256i>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) fn with_avx2_stage<R>(len: usize, f: impl FnOnce(&mut [__m256i]) -> R) -> R {
+    AVX2_STAGE.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, _mm256_setzero_si256());
+        }
+        f(&mut buf[..len])
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) fn drive_v<O: Out, const W: usize, const N: usize>(
+    stage: &[__m256i],
+    head_len: usize,
+    (col, h): (usize, usize),
+    out: &mut O,
+    mut ring: [__m256i; N],
+    mut step: impl FnMut(&mut [__m256i; N], O::Row<'_>, __m256i, bool),
+) {
+    let (Some((head, tail)), Some((targets, last))) =
+        (stage.split_at_checked(head_len), out.rows(col, W, h))
+    else {
+        return;
+    };
+    let Some((&last_next, body)) = tail.split_last() else {
+        return;
+    };
+    ring[..head_len].copy_from_slice(head); // splot-copy-ok: seed sliding AVX2 register ring
+    for (&next, row) in body.iter().zip(targets) {
+        step(&mut ring, row, next, true);
+    }
+    step(&mut ring, last, last_next, false);
 }

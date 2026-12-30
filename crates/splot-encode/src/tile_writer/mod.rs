@@ -242,7 +242,7 @@ impl KeyFrameTileWriter {
     pub(crate) fn write_superblock(
         &mut self,
         decision: &SuperblockDecision,
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
     ) -> Result<()> {
         self.code_superblock(decision, coder, true)
     }
@@ -252,7 +252,7 @@ impl KeyFrameTileWriter {
     pub(crate) fn commit_superblock(
         &mut self,
         decision: &SuperblockDecision,
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
     ) -> Result<()> {
         self.code_superblock(decision, coder, false)
     }
@@ -279,7 +279,7 @@ impl KeyFrameTileWriter {
     fn code_superblock(
         &mut self,
         decision: &SuperblockDecision,
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
         write: bool,
     ) -> Result<()> {
         let root = self
@@ -299,7 +299,7 @@ impl KeyFrameTileWriter {
         &mut self,
         root: PartitionNode,
         decision: &SuperblockDecision,
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
         write: bool,
     ) -> Result<()> {
         if let Some(segment) = decision.segment {
@@ -332,7 +332,7 @@ impl KeyFrameTileWriter {
         root: PartitionNode,
         decision: &SuperblockDecision,
         mode: BruMode,
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
         write: bool,
     ) -> Result<()> {
         if write && self.bru_tile_active == Some(true) {
@@ -790,7 +790,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         &mut self,
         node: PartitionNode,
         tree: &PartitionTree,
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
     ) -> Result<()> {
         if !self.syntax.in_frame(node) {
             return Ok(());
@@ -910,7 +910,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         &mut self,
         leaf: &LeafBlock,
         choice: LeafChoice,
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
         planes: Range<usize>,
         blocks: &mut Vec<TransformBlock>,
     ) -> Result<()> {
@@ -938,7 +938,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         &mut self,
         leaf: &LeafBlock,
         choice: LeafChoice,
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
         planes: Range<usize>,
     ) -> Result<Vec<TransformBlock>> {
         if let Some(modes) = choice.inter {
@@ -1161,7 +1161,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         &mut self,
         leaf: &LeafBlock,
         (prediction, tx_partition): (InterPrediction, TxPartition),
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
     ) -> Result<Vec<TransformBlock>> {
         let mut blocks = Vec::with_capacity(8);
         self.write_inter_leaf_into(leaf, (prediction, tx_partition), coder, &mut blocks)?;
@@ -1172,7 +1172,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         &mut self,
         leaf: &LeafBlock,
         (prediction, tx_partition): (InterPrediction, TxPartition),
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
         blocks: &mut Vec<TransformBlock>,
     ) -> Result<()> {
         let prediction = snap_prediction(self.syntax, leaf, prediction)?;
@@ -1233,7 +1233,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         &mut self,
         leaf: &LeafBlock,
         (modes, tx_partition): (IntrabcModes, TxPartition),
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
     ) -> Result<Vec<TransformBlock>> {
         let mut blocks = self.syntax.plan_intrabc_leaf(leaf, modes, tx_partition)?;
         #[cfg(test)]
@@ -1300,7 +1300,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         &mut self,
         leaf: &LeafBlock,
         blocks: &mut [TransformBlock],
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
     ) -> Result<bool> {
         let mut levels = core::mem::take(&mut self.syntax.residual.levels);
         if levels.len() < blocks.len() {
@@ -1370,7 +1370,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
     /// the decoder would not read for the final U levels is recoded without.
     fn code_chroma_pair(
         &mut self,
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
         [u, v]: [&TransformBlock; 2],
     ) -> Result<[TransformDecision; 2]> {
         let mut decisions = coder.code_chroma_pair(self.syntax, [u, v])?;
@@ -1400,7 +1400,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
     /// Codes luma with a signaled or inferred type and chroma with the planned type.
     fn code_block_into(
         &mut self,
-        coder: &mut impl ResidualCoder,
+        coder: &mut dyn ResidualCoder,
         tx: &TransformBlock,
         out: &mut Vec<i32>,
     ) -> Result<(TxType, Ist, usize)> {
@@ -1694,7 +1694,7 @@ pub(crate) fn bracket_mv(
 /// `coder.code_into(tx, out)`, checked to use `tx.tx_type`.
 fn code_as_into(
     syntax: &mut IntraTileSyntax,
-    coder: &mut impl ResidualCoder,
+    coder: &mut dyn ResidualCoder,
     tx: &TransformBlock,
     out: &mut Vec<i32>,
 ) -> Result<(TxType, Ist, u8)> {

@@ -96,13 +96,13 @@ fearless_simd::kernel! {
     pub(super) fn predict(t: Neon, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
         let w = block.w;
         match sink {
-            Sink::PutWide { output, stride, max } => shapes(t, block, &mut Put::new(output, *stride), *max),
-            Sink::Prep { output, stride } => shapes(t, block, &mut Prep::new(output, *stride), 0),
-            Sink::PrepNarrow { output, stride } => shapes(t, block, &mut Prep::new(output, *stride), 0),
+            Sink::PutWide { output, stride, max } => shapes(t, block, &mut Put { output, stride: *stride }, *max),
+            Sink::Prep { output, stride, .. } => shapes(t, block, &mut Prep { output, stride: *stride }, 0),
+            Sink::PrepNarrow { output, stride } => shapes(t, block, &mut Prep { output, stride: *stride }, 0),
             Sink::AverageWide { pred0, forward, output, stride, max } =>
-                shapes(t, block, &mut Average::new(pred0, w, *forward, output, *stride), *max),
+                shapes(t, block, &mut Average { pred0, w, forward: *forward, output, stride: *stride }, *max),
             Sink::AverageWideNarrow { pred0, forward, output, stride, max } =>
-                shapes(t, block, &mut Average::new(pred0, w, *forward, output, *stride), *max),
+                shapes(t, block, &mut Average { pred0, w, forward: *forward, output, stride: *stride }, *max),
             Sink::Put { .. } | Sink::Average { .. } | Sink::AverageNarrow { .. } => {}
         }
     }

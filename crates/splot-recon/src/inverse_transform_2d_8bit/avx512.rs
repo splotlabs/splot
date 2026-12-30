@@ -10,7 +10,7 @@ use splot_tables::tables::transform_1d::{
     DCT_KERNEL32, DDTX_KERNEL8, DDTX_KERNEL16, FDST_KERNEL4, FDST_KERNEL8, FDST_KERNEL16,
 };
 
-use super::avx2::{Pass, low_dct, pairs_of};
+use super::avx2::{DENSE, IDENTITY, Pass, SPLIT, low_dct, pairs_of};
 use super::tables::{
     self, ADST4, ADST8, ADST16, DCT4, DCT8, DCT16, DCT16_SPLIT, DCT32, DCT32_EVEN, DCT32_ODD,
     DDTX8, DDTX16, FDDT8, FDDT16, FDST4, FDST8, FDST16, ODD4, ODD8, ODD16, ODD32, RowPairs,
@@ -24,15 +24,8 @@ use crate::avx512_v4::{
     store_i32x16_at, store_u8x16, store_u8x32, store_u16x16, store_u16x32,
 };
 
-const IDENTITY: u8 = 0;
-const SPLIT: u8 = 1;
-const DENSE: u8 = 2;
-
 const PAIR: usize = 32;
 const TILE_ROW: usize = 16;
-
-const TILE: u8 = 0;
-const RESIDUAL: u8 = 1;
 
 static DCT32_ODD_HI: [[i32; 8]; 16] = {
     let mut out = [[0i32; 8]; 16];
@@ -647,11 +640,9 @@ fn dct16_v4(v: &[__m512i], mask: u32, rnd: __m512i) -> [__m512i; 16] {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn put_col_rows_v4<const OUT: u8>(
+fn put_col_rows_v4(
     tile: &mut [i32; 512],
-    residual: &mut [i32],
     round: Round512,
-    w: usize,
     c: usize,
     (a, b): (usize, usize),
     va: __m512i,
@@ -659,21 +650,6 @@ fn put_col_rows_v4<const OUT: u8>(
 ) {
     let va = round.shift_only(va);
     let vb = round.shift_only(vb);
-    if OUT == RESIDUAL {
-        let low = _mm512_set1_epi32(-256);
-        let high = _mm512_set1_epi32(255);
-        store_i32x16_at(
-            residual,
-            a * w + 16 * c,
-            _mm512_min_epi32(_mm512_max_epi32(va, low), high),
-        );
-        store_i32x16_at(
-            residual,
-            b * w + 16 * c,
-            _mm512_min_epi32(_mm512_max_epi32(vb, low), high),
-        );
-        return;
-    }
     store_i32x8_at(tile, a * TILE_ROW + 8 * c, _mm512_cvtsepi32_epi16(va));
     store_i32x8_at(tile, b * TILE_ROW + 8 * c, _mm512_cvtsepi32_epi16(vb));
 }
@@ -688,18 +664,15 @@ fn used_pairs_v4(mask: u32, len: usize) -> usize {
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 #[expect(
-    clippy::too_many_arguments,
     clippy::many_single_char_names,
     reason = "even half e, odd inputs v, kernel k and odd sum o, as in § 7.15.2.1"
 )]
-fn odd_rows_v4<const H: usize, const P: usize, const OUT: u8, const U: usize>(
+fn odd_rows_v4<const H: usize, const P: usize, const U: usize>(
     e: &[__m512i; H],
     v: &[__m512i],
     k: &[[u32; H]; P],
     tile: &mut [i32; 512],
-    residual: &mut [i32],
     round: Round512,
-    w: usize,
     c: usize,
 ) {
     let lim = U.min(v.len()).min(P);
@@ -708,11 +681,9 @@ fn odd_rows_v4<const H: usize, const P: usize, const OUT: u8, const U: usize>(
         for p in 0..lim {
             o = madd_splat_v4(o, v[p], k[p][n]);
         }
-        put_col_rows_v4::<OUT>(
+        put_col_rows_v4(
             tile,
-            residual,
             round,
-            w,
             c,
             (n, 2 * H - 1 - n),
             _mm512_add_epi32(e[n], o),
@@ -723,13 +694,11 @@ fn odd_rows_v4<const H: usize, const P: usize, const OUT: u8, const U: usize>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn dense_rows_v4<const M: usize, const HM: usize, const OUT: u8, const U: usize>(
+fn dense_rows_v4<const M: usize, const HM: usize, const U: usize>(
     v: &[__m512i; HM],
     k: &[[u32; M]; HM],
     tile: &mut [i32; 512],
-    residual: &mut [i32],
     round: Round512,
-    w: usize,
     c: usize,
 ) {
     let lim = U.min(HM);
@@ -741,18 +710,17 @@ fn dense_rows_v4<const M: usize, const HM: usize, const OUT: u8, const U: usize>
             sa = madd_splat_v4(sa, vp, k[p][2 * m]);
             sb = madd_splat_v4(sb, vp, k[p][2 * m + 1]);
         }
-        put_col_rows_v4::<OUT>(tile, residual, round, w, c, (2 * m, 2 * m + 1), sa, sb);
+        put_col_rows_v4(tile, round, c, (2 * m, 2 * m + 1), sa, sb);
     }
 }
 
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn col_pass_v4<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
+fn col_pass_v4<const M: usize, const HM: usize, const KIND: u8>(
     (k, scale): (&[[u32; M]; HM], i32),
     pairs: &[i32; 16 * PAIR],
     (mask, shift, w): (u32, u32, usize),
     tile: &mut [i32; 512],
-    residual: &mut [i32],
 ) {
     let round = Round512::new(shift);
     let cols16 = (w / 16).clamp(1, 2);
@@ -766,11 +734,9 @@ fn col_pass_v4<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
         match (KIND, M) {
             (IDENTITY, _) => {
                 for q in 0..HM {
-                    put_col_rows_v4::<OUT>(
+                    put_col_rows_v4(
                         tile,
-                        residual,
                         round,
-                        w,
                         c,
                         (2 * q, 2 * q + 1),
                         madd_splat_v4(round.rnd, v[q], scale as u32),
@@ -780,60 +746,35 @@ fn col_pass_v4<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
             }
             (SPLIT, 4) => {
                 let e = dct4_v4(&v, mask, round.rnd);
-                put_col_rows_v4::<OUT>(tile, residual, round, w, c, (0, 3), e[0], e[3]);
-                put_col_rows_v4::<OUT>(tile, residual, round, w, c, (1, 2), e[1], e[2]);
+                put_col_rows_v4(tile, round, c, (0, 3), e[0], e[3]);
+                put_col_rows_v4(tile, round, c, (1, 2), e[1], e[2]);
             }
             (SPLIT, 8) => {
                 let e = dct4_v4(&v, mask, round.rnd);
-                odd_rows_v4::<4, 2, OUT, 2>(
-                    &e,
-                    v.get(2..4).unwrap_or_default(),
-                    &ODD8,
-                    tile,
-                    residual,
-                    round,
-                    w,
-                    c,
-                );
+                odd_rows_v4::<4, 2, 2>(&e, v.get(2..4).unwrap_or_default(), &ODD8, tile, round, c);
             }
             (SPLIT, 16) => {
                 let e = dct8_v4(&v, mask, round.rnd);
                 let odd_v = v.get(4..8).unwrap_or_default();
                 match used_pairs_v4(mask >> 4, 4) {
-                    0..=2 => {
-                        odd_rows_v4::<8, 4, OUT, 2>(&e, odd_v, &ODD16, tile, residual, round, w, c);
-                    }
-                    _ => {
-                        odd_rows_v4::<8, 4, OUT, 4>(&e, odd_v, &ODD16, tile, residual, round, w, c);
-                    }
+                    0..=2 => odd_rows_v4::<8, 4, 2>(&e, odd_v, &ODD16, tile, round, c),
+                    _ => odd_rows_v4::<8, 4, 4>(&e, odd_v, &ODD16, tile, round, c),
                 }
             }
             (SPLIT, _) => {
                 let e = dct16_v4(&v, mask, round.rnd);
                 let odd_v = v.get(8..16).unwrap_or_default();
                 match used_pairs_v4(mask >> 8, 8) {
-                    0..=2 => {
-                        odd_rows_v4::<16, 8, OUT, 2>(
-                            &e, odd_v, &ODD32, tile, residual, round, w, c,
-                        );
-                    }
-                    3..=4 => {
-                        odd_rows_v4::<16, 8, OUT, 4>(
-                            &e, odd_v, &ODD32, tile, residual, round, w, c,
-                        );
-                    }
-                    _ => {
-                        odd_rows_v4::<16, 8, OUT, 8>(
-                            &e, odd_v, &ODD32, tile, residual, round, w, c,
-                        );
-                    }
+                    0..=2 => odd_rows_v4::<16, 8, 2>(&e, odd_v, &ODD32, tile, round, c),
+                    3..=4 => odd_rows_v4::<16, 8, 4>(&e, odd_v, &ODD32, tile, round, c),
+                    _ => odd_rows_v4::<16, 8, 8>(&e, odd_v, &ODD32, tile, round, c),
                 }
             }
             _ => match used_pairs_v4(mask, HM) {
-                0..=2 => dense_rows_v4::<M, HM, OUT, 2>(&v, k, tile, residual, round, w, c),
-                3..=4 => dense_rows_v4::<M, HM, OUT, 4>(&v, k, tile, residual, round, w, c),
-                5..=8 => dense_rows_v4::<M, HM, OUT, 8>(&v, k, tile, residual, round, w, c),
-                _ => dense_rows_v4::<M, HM, OUT, 16>(&v, k, tile, residual, round, w, c),
+                0..=2 => dense_rows_v4::<M, HM, 2>(&v, k, tile, round, c),
+                3..=4 => dense_rows_v4::<M, HM, 4>(&v, k, tile, round, c),
+                5..=8 => dense_rows_v4::<M, HM, 8>(&v, k, tile, round, c),
+                _ => dense_rows_v4::<M, HM, 16>(&v, k, tile, round, c),
             },
         }
     }
@@ -841,156 +782,104 @@ fn col_pass_v4<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn cols_v4<const OUT: u8>(
+fn cols_v4(
     shape: &InverseTransformAdd,
     pairs: &[i32; 16 * PAIR],
     mask: u32,
     tile: &mut [i32; 512],
-    residual: &mut [i32],
 ) {
     let passes = (mask, u32::from(shape.col_shift), shape.w());
     macro_rules! pass {
         ($m:literal, $hm:literal, $kind:expr, $k:expr, $scale:expr) => {
-            col_pass_v4::<$m, $hm, { $kind }, OUT>(($k, $scale), pairs, passes, tile, residual)
+            col_pass_v4::<$m, $hm, { $kind }>(($k, $scale), pairs, passes, tile)
         };
     }
-    match shape.passes.1 {
-        Pass::Identity4 => pass!(4, 2, IDENTITY, &DCT4, 128),
-        Pass::Identity8 => pass!(8, 4, IDENTITY, &DCT8, 181),
-        Pass::Identity16 => pass!(16, 8, IDENTITY, &DCT16, 256),
-        Pass::Identity32 => pass!(32, 16, IDENTITY, &DCT32, 362),
-        Pass::Dct4 => pass!(4, 2, SPLIT, &DCT4, 0),
-        Pass::Adst4 => pass!(4, 2, DENSE, &ADST4, 0),
-        Pass::Fdst4 => pass!(4, 2, DENSE, &FDST4, 0),
-        Pass::Dct8 => pass!(8, 4, SPLIT, &DCT8, 0),
-        Pass::Adst8 => pass!(8, 4, DENSE, &ADST8, 0),
-        Pass::Fdst8 => pass!(8, 4, DENSE, &FDST8, 0),
-        Pass::Ddtx8 => pass!(8, 4, DENSE, &DDTX8, 0),
-        Pass::Fddt8 => pass!(8, 4, DENSE, &FDDT8, 0),
-        Pass::Dct16 => pass!(16, 8, SPLIT, &DCT16, 0),
-        Pass::Adst16 => pass!(16, 8, DENSE, &ADST16, 0),
-        Pass::Fdst16 => pass!(16, 8, DENSE, &FDST16, 0),
-        Pass::Ddtx16 => pass!(16, 8, DENSE, &DDTX16, 0),
-        Pass::Fddt16 => pass!(16, 8, DENSE, &FDDT16, 0),
-        Pass::Dct32 => pass!(32, 16, SPLIT, &DCT32, 0),
-    }
+    dispatch_col_pass!(shape.passes.1, pass);
 }
 
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_tile_u8_v4<const W: usize>(tile: &[i32; 512], h: usize, dst: &mut [u8], stride: usize) {
-    let zero = _mm512_setzero_si512();
-    let rows = h.min(32);
-    if W == 32 {
-        for r in 0..rows {
-            let res = load_i32x16_or_zero(tile, r * TILE_ROW);
-            if let Some(slot) = dst
-                .get_mut(r * stride..)
-                .and_then(<[u8]>::first_chunk_mut::<32>)
-            {
-                let pred = _mm512_cvtepu8_epi16(load_u8x32(slot));
-                let sum = _mm512_max_epi16(_mm512_adds_epi16(pred, res), zero);
-                store_u8x32(slot, _mm512_cvtusepi16_epi8(sum));
-            }
+macro_rules! impl_add_u8_v4 {
+    ($name:ident($n:literal, $vec:ty) => $load:ident, $store:ident, $cvt_in:ident, $add:ident, $max:ident, $zero:ident, $cvt_out:ident) => {
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+        fn $name(slot: &mut [u8; $n], res: $vec) {
+            let pred = $cvt_in($load(slot));
+            let sum = $max($add(pred, res), $zero());
+            $store(slot, $cvt_out(sum));
         }
-        return;
-    }
-    let pairs = rows / 2;
-    for pair in 0..pairs {
-        let r0 = 2 * pair;
-        let r1 = r0 + 1;
-        let res0 = load_i32x8_or_zero(tile, r0 * TILE_ROW);
-        let res1 = load_i32x8_or_zero(tile, r1 * TILE_ROW);
-        let res = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(res0), res1);
-        let (Some(p0), Some(p1)) = (
-            dst.get(r0 * stride..).and_then(<[u8]>::first_chunk::<16>),
-            dst.get(r1 * stride..).and_then(<[u8]>::first_chunk::<16>),
-        ) else {
-            return;
-        };
-        let pred = _mm512_cvtepu8_epi16(_mm256_set_m128i(load_u8x16(p1), load_u8x16(p0)));
-        let packed = _mm512_cvtusepi16_epi8(_mm512_max_epi16(_mm512_adds_epi16(pred, res), zero));
-        if let Some(slot) = dst
-            .get_mut(r0 * stride..)
-            .and_then(<[u8]>::first_chunk_mut::<16>)
-        {
-            store_u8x16(slot, _mm256_castsi256_si128(packed));
-        }
-        if let Some(slot) = dst
-            .get_mut(r1 * stride..)
-            .and_then(<[u8]>::first_chunk_mut::<16>)
-        {
-            store_u8x16(slot, _mm256_extracti128_si256::<1>(packed));
-        }
-    }
+    };
 }
 
-#[inline(never)]
+impl_add_u8_v4!(add_u8_32_v4(32, __m512i) => load_u8x32, store_u8x32, _mm512_cvtepu8_epi16, _mm512_adds_epi16, _mm512_max_epi16, _mm512_setzero_si512, _mm512_cvtusepi16_epi8);
+impl_add_u8_v4!(add_u8_16_v4(16, __m256i) => load_u8x16, store_u8x16, _mm256_cvtepu8_epi16, _mm256_adds_epi16, _mm256_max_epi16, _mm256_setzero_si256, _mm256_cvtusepi16_epi8);
+
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_tile_u16_v4<const W: usize>(
-    tile: &[i32; 512],
+fn add_u16_32_v4(slot: &mut [u16; 32], res: __m512i, max: __m512i) {
+    let pos = _mm512_max_epi16(
+        _mm512_adds_epi16(load_u16x32(slot), res),
+        _mm512_setzero_si512(),
+    );
+    store_u16x32(slot, _mm512_min_epi16(pos, max));
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn add_u16_16_v4(slot: &mut [u16; 16], res: __m256i, max: __m256i) {
+    let pos = _mm256_max_epi16(
+        _mm256_adds_epi16(load_u16x16(slot), res),
+        _mm256_setzero_si256(),
+    );
+    store_u16x16(slot, _mm256_min_epi16(pos, max));
+}
+
+#[inline]
+fn for_rows_v4<T, const N: usize>(
+    dst: &mut [T],
+    stride: usize,
     h: usize,
-    dst: &mut [u16],
-    stride: usize,
-    max: i16,
+    mut f: impl FnMut(usize, &mut [T; N]),
 ) {
-    let zero = _mm512_setzero_si512();
-    let max_v = _mm512_set1_epi16(max);
-    let rows = h.min(32);
-    if W == 32 {
-        for r in 0..rows {
-            let res = load_i32x16_or_zero(tile, r * TILE_ROW);
-            if let Some(slot) = dst
-                .get_mut(r * stride..)
-                .and_then(<[u16]>::first_chunk_mut::<32>)
-            {
-                let pred = load_u16x32(slot);
-                let sum =
-                    _mm512_min_epi16(_mm512_max_epi16(_mm512_adds_epi16(pred, res), zero), max_v);
-                store_u16x32(slot, sum);
-            }
-        }
-        return;
-    }
-    let pairs = rows / 2;
-    for pair in 0..pairs {
-        let r0 = 2 * pair;
-        let r1 = r0 + 1;
-        let res0 = load_i32x8_or_zero(tile, r0 * TILE_ROW);
-        let res1 = load_i32x8_or_zero(tile, r1 * TILE_ROW);
-        let res = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(res0), res1);
-        let (Some(p0), Some(p1)) = (
-            dst.get(r0 * stride..).and_then(<[u16]>::first_chunk::<16>),
-            dst.get(r1 * stride..).and_then(<[u16]>::first_chunk::<16>),
-        ) else {
-            return;
-        };
-        let pred =
-            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(load_u16x16(p0)), load_u16x16(p1));
-        let sum = _mm512_min_epi16(_mm512_max_epi16(_mm512_adds_epi16(pred, res), zero), max_v);
+    for r in 0..h {
         if let Some(slot) = dst
-            .get_mut(r0 * stride..)
-            .and_then(<[u16]>::first_chunk_mut::<16>)
+            .get_mut(r * stride..)
+            .and_then(<[T]>::first_chunk_mut::<N>)
         {
-            store_u16x16(slot, _mm512_castsi512_si256(sum));
-        }
-        if let Some(slot) = dst
-            .get_mut(r1 * stride..)
-            .and_then(<[u16]>::first_chunk_mut::<16>)
-        {
-            store_u16x16(slot, _mm512_extracti64x4_epi64::<1>(sum));
+            f(r, slot);
         }
     }
 }
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_low_dct_u8_v4(
+fn add_tile_v4<T>(
+    tile: &[i32; 512],
+    w: usize,
+    h: usize,
+    dst: &mut [T],
+    stride: usize,
+    add32: impl Fn(&mut [T; 32], __m512i),
+    add16: impl Fn(&mut [T; 16], __m256i),
+) {
+    if w == 32 {
+        for_rows_v4::<T, 32>(dst, stride, h.min(32), |r, s| {
+            add32(s, load_i32x16_or_zero(tile, r * TILE_ROW));
+        });
+    } else {
+        for_rows_v4::<T, 16>(dst, stride, h.min(32), |r, s| {
+            add16(s, load_i32x8_or_zero(tile, r * TILE_ROW));
+        });
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn add_low_dct_v4<T>(
     shape: &InverseTransformAdd,
     pairs: &[i32; 16 * PAIR],
     mask: u32,
-    dst: &mut [u8],
+    dst: &mut [T],
     stride: usize,
+    add16: impl Fn(&mut [T; 16], __m256i),
 ) {
     let (w, h) = (shape.w(), shape.h());
     let weights: &[[u32; 3]] = match h {
@@ -1000,164 +889,47 @@ fn add_low_dct_u8_v4(
     };
     let round = Round512::new(u32::from(shape.col_shift));
     let idx = [0, h / 4, h / 8];
-    let zero256 = _mm256_setzero_si256();
-    let cols16 = w / 16;
-    for c in 0..cols16 {
+    for c in 0..w / 16 {
         let col = 16 * c;
-        let base = if mask & (1 << idx[0]) != 0 {
-            load_i32x16_or_zero(pairs, idx[0] * PAIR + col)
-        } else {
-            _mm512_setzero_si512()
+        let load = |q: usize| {
+            if mask & (1 << q) != 0 {
+                load_i32x16_or_zero(pairs, q * PAIR + col)
+            } else {
+                _mm512_setzero_si512()
+            }
         };
-        let odd = if mask & (1 << idx[1]) != 0 {
-            load_i32x16_or_zero(pairs, idx[1] * PAIR + col)
-        } else {
-            _mm512_setzero_si512()
-        };
-        let even = if mask & (1 << idx[2]) != 0 {
-            load_i32x16_or_zero(pairs, idx[2] * PAIR + col)
-        } else {
-            _mm512_setzero_si512()
-        };
-        for r in 0..weights.len() {
-            let [k0, k1, k2] = weights[r];
-            let x = madd_splat_v4(round.rnd, base, k0);
-            let x = madd_splat_v4(x, odd, k1);
-            let res = _mm512_cvtsepi32_epi16(round.shift_only(madd_splat_v4(x, even, k2)));
+        let [base, odd, even] = idx.map(load);
+        for (r, &[k0, k1, k2]) in weights.iter().enumerate() {
+            let x = madd_splat_v4(
+                madd_splat_v4(madd_splat_v4(round.rnd, base, k0), odd, k1),
+                even,
+                k2,
+            );
+            let res = _mm512_cvtsepi32_epi16(round.shift_only(x));
             if let Some(slot) = dst
                 .get_mut(r * stride + col..)
-                .and_then(<[u8]>::first_chunk_mut::<16>)
+                .and_then(<[T]>::first_chunk_mut::<16>)
             {
-                let pred = _mm256_cvtepu8_epi16(load_u8x16(slot));
-                let sum = _mm256_max_epi16(_mm256_adds_epi16(pred, res), zero256);
-                store_u8x16(slot, _mm256_cvtusepi16_epi8(sum));
+                add16(slot, res);
             }
         }
     }
 }
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_low_dct_u16_v4(
-    shape: &InverseTransformAdd,
-    pairs: &[i32; 16 * PAIR],
-    mask: u32,
-    dst: &mut [u16],
+fn add_flat_v4<T>(
+    w: usize,
+    h: usize,
+    dst: &mut [T],
     stride: usize,
-    max: i16,
+    add32: impl Fn(&mut [T; 32]),
+    add16: impl Fn(&mut [T; 16]),
 ) {
-    let (w, h) = (shape.w(), shape.h());
-    let weights: &[[u32; 3]] = match h {
-        8 => &tables::LOW8,
-        16 => &tables::LOW16,
-        _ => &tables::LOW32,
-    };
-    let round = Round512::new(u32::from(shape.col_shift));
-    let idx = [0, h / 4, h / 8];
-    let zero256 = _mm256_setzero_si256();
-    let max_v = _mm256_set1_epi16(max);
-    let cols16 = w / 16;
-    for c in 0..cols16 {
-        let col = 16 * c;
-        let base = if mask & (1 << idx[0]) != 0 {
-            load_i32x16_or_zero(pairs, idx[0] * PAIR + col)
-        } else {
-            _mm512_setzero_si512()
-        };
-        let odd = if mask & (1 << idx[1]) != 0 {
-            load_i32x16_or_zero(pairs, idx[1] * PAIR + col)
-        } else {
-            _mm512_setzero_si512()
-        };
-        let even = if mask & (1 << idx[2]) != 0 {
-            load_i32x16_or_zero(pairs, idx[2] * PAIR + col)
-        } else {
-            _mm512_setzero_si512()
-        };
-        for r in 0..weights.len() {
-            let [k0, k1, k2] = weights[r];
-            let x = madd_splat_v4(round.rnd, base, k0);
-            let x = madd_splat_v4(x, odd, k1);
-            let res = _mm512_cvtsepi32_epi16(round.shift_only(madd_splat_v4(x, even, k2)));
-            if let Some(slot) = dst
-                .get_mut(r * stride + col..)
-                .and_then(<[u16]>::first_chunk_mut::<16>)
-            {
-                let pred = load_u16x16(slot);
-                let sum = _mm256_min_epi16(
-                    _mm256_max_epi16(_mm256_adds_epi16(pred, res), zero256),
-                    max_v,
-                );
-                store_u16x16(slot, sum);
-            }
-        }
-    }
-}
-
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_flat_u8_v4<const W: usize>(value: i32, h: usize, dst: &mut [u8], stride: usize) {
-    let val = _mm512_set1_epi16(value as i16);
-    let zero = _mm512_setzero_si512();
-    if W == 32 {
-        for r in 0..h {
-            if let Some(slot) = dst
-                .get_mut(r * stride..)
-                .and_then(<[u8]>::first_chunk_mut::<32>)
-            {
-                let pred = _mm512_cvtepu8_epi16(load_u8x32(slot));
-                let sum = _mm512_max_epi16(_mm512_adds_epi16(pred, val), zero);
-                store_u8x32(slot, _mm512_cvtusepi16_epi8(sum));
-            }
-        }
-        return;
-    }
-    let val256 = _mm256_set1_epi16(value as i16);
-    let zero256 = _mm256_setzero_si256();
-    for r in 0..h {
-        if let Some(slot) = dst
-            .get_mut(r * stride..)
-            .and_then(<[u8]>::first_chunk_mut::<16>)
-        {
-            let pred = _mm256_cvtepu8_epi16(load_u8x16(slot));
-            let sum = _mm256_max_epi16(_mm256_adds_epi16(pred, val256), zero256);
-            store_u8x16(slot, _mm256_cvtusepi16_epi8(sum));
-        }
-    }
-}
-
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_flat_u16_v4<const W: usize>(value: i32, h: usize, dst: &mut [u16], stride: usize, max: i16) {
-    if W == 32 {
-        let val = _mm512_set1_epi16(value as i16);
-        let zero = _mm512_setzero_si512();
-        let max_v = _mm512_set1_epi16(max);
-        for r in 0..h {
-            if let Some(slot) = dst
-                .get_mut(r * stride..)
-                .and_then(<[u16]>::first_chunk_mut::<32>)
-            {
-                let pred = load_u16x32(slot);
-                let sum =
-                    _mm512_min_epi16(_mm512_max_epi16(_mm512_adds_epi16(pred, val), zero), max_v);
-                store_u16x32(slot, sum);
-            }
-        }
-        return;
-    }
-    let val = _mm256_set1_epi16(value as i16);
-    let zero = _mm256_setzero_si256();
-    let max_v = _mm256_set1_epi16(max);
-    for r in 0..h {
-        if let Some(slot) = dst
-            .get_mut(r * stride..)
-            .and_then(<[u16]>::first_chunk_mut::<16>)
-        {
-            let pred = load_u16x16(slot);
-            let sum = _mm256_min_epi16(_mm256_max_epi16(_mm256_adds_epi16(pred, val), zero), max_v);
-            store_u16x16(slot, sum);
-        }
+    if w == 32 {
+        for_rows_v4::<T, 32>(dst, stride, h, |_, s| add32(s));
+    } else {
+        for_rows_v4::<T, 16>(dst, stride, h, |_, s| add16(s));
     }
 }
 
@@ -1202,6 +974,43 @@ fn load_i32_row_chunk(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn pair_halves_v4(a: __m512i, b: __m512i) -> [__m512i; 2] {
+    [
+        _mm512_inserti64x4::<1>(
+            _mm512_castsi256_si512(_mm512_castsi512_si256(a)),
+            _mm512_castsi512_si256(b),
+        ),
+        _mm512_inserti64x4::<1>(
+            _mm512_castsi256_si512(_mm512_extracti64x4_epi64::<1>(a)),
+            _mm512_extracti64x4_epi64::<1>(b),
+        ),
+    ]
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn store_pair_quads_v4(out_a: &mut [i32], mut out_b: Option<&mut [i32]>, qs: &[__m512i]) {
+    for (i, &q) in qs.iter().enumerate() {
+        store_i32x8_at(out_a, 8 * i, _mm512_castsi512_si256(q));
+        if let Some(b) = out_b.as_deref_mut() {
+            store_i32x8_at(b, 8 * i, _mm512_extracti64x4_epi64::<1>(q));
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn splat4_v4(gv: __m512i) -> [__m512i; 4] {
+    [
+        _mm512_shuffle_epi32::<0x00>(gv),
+        _mm512_shuffle_epi32::<0x55>(gv),
+        _mm512_shuffle_epi32::<0xAA>(gv),
+        _mm512_shuffle_epi32::<0xFF>(gv),
+    ]
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn dct32_row_pair_i32_v4(
     ra: [__m512i; 2],
     rb: [__m512i; 2],
@@ -1212,31 +1021,13 @@ fn dct32_row_pair_i32_v4(
     out_a: &mut [i32],
     out_b: Option<&mut [i32]>,
 ) {
-    let z = [
-        _mm512_inserti64x4::<1>(
-            _mm512_castsi256_si512(_mm512_castsi512_si256(ra[0])),
-            _mm512_castsi512_si256(rb[0]),
-        ),
-        _mm512_inserti64x4::<1>(
-            _mm512_castsi256_si512(_mm512_extracti64x4_epi64::<1>(ra[0])),
-            _mm512_extracti64x4_epi64::<1>(rb[0]),
-        ),
-        _mm512_inserti64x4::<1>(
-            _mm512_castsi256_si512(_mm512_castsi512_si256(ra[1])),
-            _mm512_castsi512_si256(rb[1]),
-        ),
-        _mm512_inserti64x4::<1>(
-            _mm512_castsi256_si512(_mm512_extracti64x4_epi64::<1>(ra[1])),
-            _mm512_extracti64x4_epi64::<1>(rb[1]),
-        ),
-    ];
+    let [z0, z1] = pair_halves_v4(ra[0], rb[0]);
+    let [z2, z3] = pair_halves_v4(ra[1], rb[1]);
+    let z = [z0, z1, z2, z3];
     let zero = _mm512_setzero_si512();
-    let mut ee = zero;
-    let mut eo = zero;
-    let mut oa = zero;
-    let mut ob = zero;
-    let groups = in_w / 4;
-    for g in 0..groups {
+    let (mut ee, mut eo, mut oa, mut ob) = (zero, zero, zero, zero);
+    let bcast = |row: &[i32]| _mm512_broadcast_i64x4(load_i32x8_or_zero(row, 0));
+    for g in 0..in_w / 4 {
         let zv = z[g / 2];
         let gv = if g % 2 == 0 {
             _mm512_shuffle_i64x2::<0xA0>(zv, zv)
@@ -1246,51 +1037,35 @@ fn dct32_row_pair_i32_v4(
         if _mm512_test_epi32_mask(gv, gv) == 0 {
             continue;
         }
-        let x0 = _mm512_shuffle_epi32::<0x00>(gv);
-        let x1 = _mm512_shuffle_epi32::<0x55>(gv);
-        let x2 = _mm512_shuffle_epi32::<0xAA>(gv);
-        let x3 = _mm512_shuffle_epi32::<0xFF>(gv);
+        let [x0, x1, x2, x3] = splat4_v4(gv);
         let k0 = 4 * g;
-        let ke = _mm512_broadcast_i64x4(load_i32x8_or_zero(&DCT_KERNEL32[k0], 0));
-        let ko = _mm512_broadcast_i64x4(load_i32x8_or_zero(&DCT_KERNEL32[k0 + 2], 0));
-        let ka0 = _mm512_broadcast_i64x4(load_i32x8_or_zero(&DCT_KERNEL32[k0 + 1], 0));
-        let kb0 = _mm512_broadcast_i64x4(load_i32x8_or_zero(&DCT32_ODD_HI[2 * g], 0));
-        let ka1 = _mm512_broadcast_i64x4(load_i32x8_or_zero(&DCT_KERNEL32[k0 + 3], 0));
-        let kb1 = _mm512_broadcast_i64x4(load_i32x8_or_zero(&DCT32_ODD_HI[2 * g + 1], 0));
-        ee = _mm512_add_epi32(ee, _mm512_mullo_epi32(x0, ke));
-        eo = _mm512_add_epi32(eo, _mm512_mullo_epi32(x2, ko));
+        ee = _mm512_add_epi32(ee, _mm512_mullo_epi32(x0, bcast(&DCT_KERNEL32[k0])));
+        eo = _mm512_add_epi32(eo, _mm512_mullo_epi32(x2, bcast(&DCT_KERNEL32[k0 + 2])));
         oa = _mm512_add_epi32(
             oa,
-            _mm512_add_epi32(_mm512_mullo_epi32(x1, ka0), _mm512_mullo_epi32(x3, ka1)),
+            _mm512_add_epi32(
+                _mm512_mullo_epi32(x1, bcast(&DCT_KERNEL32[k0 + 1])),
+                _mm512_mullo_epi32(x3, bcast(&DCT_KERNEL32[k0 + 3])),
+            ),
         );
         ob = _mm512_add_epi32(
             ob,
-            _mm512_add_epi32(_mm512_mullo_epi32(x1, kb0), _mm512_mullo_epi32(x3, kb1)),
+            _mm512_add_epi32(
+                _mm512_mullo_epi32(x1, bcast(&DCT32_ODD_HI[2 * g])),
+                _mm512_mullo_epi32(x3, bcast(&DCT32_ODD_HI[2 * g + 1])),
+            ),
         );
     }
     let rev = _mm512_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
-    let p = _mm512_add_epi32(ee, eo);
-    let m = _mm512_sub_epi32(ee, eo);
-    let q0 = clip_round_i32_v4(_mm512_add_epi32(p, oa), round, neg_b, pos_b);
-    let q1 = _mm512_permutexvar_epi32(
-        rev,
-        clip_round_i32_v4(_mm512_add_epi32(m, ob), round, neg_b, pos_b),
-    );
-    let q2 = clip_round_i32_v4(_mm512_sub_epi32(m, ob), round, neg_b, pos_b);
-    let q3 = _mm512_permutexvar_epi32(
-        rev,
-        clip_round_i32_v4(_mm512_sub_epi32(p, oa), round, neg_b, pos_b),
-    );
-    store_i32x8_at(out_a, 0, _mm512_castsi512_si256(q0));
-    store_i32x8_at(out_a, 8, _mm512_castsi512_si256(q1));
-    store_i32x8_at(out_a, 16, _mm512_castsi512_si256(q2));
-    store_i32x8_at(out_a, 24, _mm512_castsi512_si256(q3));
-    if let Some(out_b) = out_b {
-        store_i32x8_at(out_b, 0, _mm512_extracti64x4_epi64::<1>(q0));
-        store_i32x8_at(out_b, 8, _mm512_extracti64x4_epi64::<1>(q1));
-        store_i32x8_at(out_b, 16, _mm512_extracti64x4_epi64::<1>(q2));
-        store_i32x8_at(out_b, 24, _mm512_extracti64x4_epi64::<1>(q3));
-    }
+    let (p, m) = (_mm512_add_epi32(ee, eo), _mm512_sub_epi32(ee, eo));
+    let clip = |v| clip_round_i32_v4(v, round, neg_b, pos_b);
+    let qs = [
+        clip(_mm512_add_epi32(p, oa)),
+        _mm512_permutexvar_epi32(rev, clip(_mm512_add_epi32(m, ob))),
+        clip(_mm512_sub_epi32(m, ob)),
+        _mm512_permutexvar_epi32(rev, clip(_mm512_sub_epi32(p, oa))),
+    ];
+    store_pair_quads_v4(out_a, out_b, &qs);
 }
 
 #[inline]
@@ -1305,21 +1080,10 @@ fn dct16_row_pair_i32_v4(
     out_a: &mut [i32],
     out_b: Option<&mut [i32]>,
 ) {
-    let z = [
-        _mm512_inserti64x4::<1>(
-            _mm512_castsi256_si512(_mm512_castsi512_si256(ra)),
-            _mm512_castsi512_si256(rb),
-        ),
-        _mm512_inserti64x4::<1>(
-            _mm512_castsi256_si512(_mm512_extracti64x4_epi64::<1>(ra)),
-            _mm512_extracti64x4_epi64::<1>(rb),
-        ),
-    ];
-    let zero = _mm512_setzero_si512();
-    let mut even = zero;
-    let mut odd = zero;
-    let groups = in_w / 4;
-    for g in 0..groups {
+    let z = pair_halves_v4(ra, rb);
+    let (mut even, mut odd) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+    let bcast = |row: &[i32]| _mm512_broadcast_i64x4(load_i32x8_or_zero(row, 0));
+    for g in 0..in_w / 4 {
         let zv = z[g / 2];
         let gv = if g % 2 == 0 {
             _mm512_shuffle_i64x2::<0xA0>(zv, zv)
@@ -1329,22 +1093,21 @@ fn dct16_row_pair_i32_v4(
         if _mm512_test_epi32_mask(gv, gv) == 0 {
             continue;
         }
-        let x0 = _mm512_shuffle_epi32::<0x00>(gv);
-        let x1 = _mm512_shuffle_epi32::<0x55>(gv);
-        let x2 = _mm512_shuffle_epi32::<0xAA>(gv);
-        let x3 = _mm512_shuffle_epi32::<0xFF>(gv);
+        let [x0, x1, x2, x3] = splat4_v4(gv);
         let k0 = 4 * g;
-        let w0 = _mm512_broadcast_i64x4(load_i32x8_or_zero(&DCT_KERNEL16[k0], 0));
-        let w1 = _mm512_broadcast_i64x4(load_i32x8_or_zero(&DCT_KERNEL16[k0 + 1], 0));
-        let w2 = _mm512_broadcast_i64x4(load_i32x8_or_zero(&DCT_KERNEL16[k0 + 2], 0));
-        let w3 = _mm512_broadcast_i64x4(load_i32x8_or_zero(&DCT_KERNEL16[k0 + 3], 0));
         even = _mm512_add_epi32(
             even,
-            _mm512_add_epi32(_mm512_mullo_epi32(x0, w0), _mm512_mullo_epi32(x2, w2)),
+            _mm512_add_epi32(
+                _mm512_mullo_epi32(x0, bcast(&DCT_KERNEL16[k0])),
+                _mm512_mullo_epi32(x2, bcast(&DCT_KERNEL16[k0 + 2])),
+            ),
         );
         odd = _mm512_add_epi32(
             odd,
-            _mm512_add_epi32(_mm512_mullo_epi32(x1, w1), _mm512_mullo_epi32(x3, w3)),
+            _mm512_add_epi32(
+                _mm512_mullo_epi32(x1, bcast(&DCT_KERNEL16[k0 + 1])),
+                _mm512_mullo_epi32(x3, bcast(&DCT_KERNEL16[k0 + 3])),
+            ),
         );
     }
     let rev = _mm512_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
@@ -1353,12 +1116,7 @@ fn dct16_row_pair_i32_v4(
         rev,
         clip_round_i32_v4(_mm512_sub_epi32(even, odd), round, neg_b, pos_b),
     );
-    store_i32x8_at(out_a, 0, _mm512_castsi512_si256(q0));
-    store_i32x8_at(out_a, 8, _mm512_castsi512_si256(q1));
-    if let Some(out_b) = out_b {
-        store_i32x8_at(out_b, 0, _mm512_extracti64x4_epi64::<1>(q0));
-        store_i32x8_at(out_b, 8, _mm512_extracti64x4_epi64::<1>(q1));
-    }
+    store_pair_quads_v4(out_a, out_b, &[q0, q1]);
 }
 
 #[inline]
@@ -1373,8 +1131,7 @@ fn dense16_row_i32_v4(
     pos_b: __m512i,
 ) -> __m512i {
     let mut sum = _mm512_setzero_si512();
-    let groups = in_w / 4;
-    for g in 0..groups {
+    for g in 0..in_w / 4 {
         let gv = match g {
             0 => _mm512_shuffle_i64x2::<0x00>(x, x),
             1 => _mm512_shuffle_i64x2::<0x55>(x, x),
@@ -1384,15 +1141,9 @@ fn dense16_row_i32_v4(
         if _mm512_test_epi32_mask(gv, gv) == 0 {
             continue;
         }
-        let k0 = 4 * g;
-        let x0 = _mm512_shuffle_epi32::<0x00>(gv);
-        let x1 = _mm512_shuffle_epi32::<0x55>(gv);
-        let x2 = _mm512_shuffle_epi32::<0xAA>(gv);
-        let x3 = _mm512_shuffle_epi32::<0xFF>(gv);
-        sum = _mm512_add_epi32(sum, _mm512_mullo_epi32(x0, load_i32x16(&kernel[k0])));
-        sum = _mm512_add_epi32(sum, _mm512_mullo_epi32(x1, load_i32x16(&kernel[k0 + 1])));
-        sum = _mm512_add_epi32(sum, _mm512_mullo_epi32(x2, load_i32x16(&kernel[k0 + 2])));
-        sum = _mm512_add_epi32(sum, _mm512_mullo_epi32(x3, load_i32x16(&kernel[k0 + 3])));
+        for (i, xi) in splat4_v4(gv).into_iter().enumerate() {
+            sum = _mm512_add_epi32(sum, _mm512_mullo_epi32(xi, load_i32x16(&kernel[4 * g + i])));
+        }
     }
     let out = clip_round_i32_v4(sum, round, neg_b, pos_b);
     if rev_out {
@@ -1408,19 +1159,18 @@ fn dense16_row_i32_v4(
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn dct4_col_i32(v0: __m512i, v1: __m512i, v2: __m512i, v3: __m512i) -> [__m512i; 4] {
-    let c64 = _mm512_set1_epi32(64);
-    let a0 = _mm512_mullo_epi32(v0, c64);
-    let a2 = _mm512_mullo_epi32(v2, c64);
-    let e0 = _mm512_add_epi32(a0, a2);
-    let e1 = _mm512_sub_epi32(a0, a2);
-    let o0 = _mm512_add_epi32(
-        _mm512_mullo_epi32(v1, _mm512_set1_epi32(DCT_KERNEL4[1][0])),
-        _mm512_mullo_epi32(v3, _mm512_set1_epi32(DCT_KERNEL4[3][0])),
+    let (a0, a2) = (
+        _mm512_mullo_epi32(v0, _mm512_set1_epi32(64)),
+        _mm512_mullo_epi32(v2, _mm512_set1_epi32(64)),
     );
-    let o1 = _mm512_add_epi32(
-        _mm512_mullo_epi32(v1, _mm512_set1_epi32(DCT_KERNEL4[1][1])),
-        _mm512_mullo_epi32(v3, _mm512_set1_epi32(DCT_KERNEL4[3][1])),
-    );
+    let (e0, e1) = (_mm512_add_epi32(a0, a2), _mm512_sub_epi32(a0, a2));
+    let odd = |n: usize| {
+        _mm512_add_epi32(
+            _mm512_mullo_epi32(v1, _mm512_set1_epi32(DCT_KERNEL4[1][n])),
+            _mm512_mullo_epi32(v3, _mm512_set1_epi32(DCT_KERNEL4[3][n])),
+        )
+    };
+    let (o0, o1) = (odd(0), odd(1));
     [
         _mm512_add_epi32(e0, o0),
         _mm512_add_epi32(e1, o1),
@@ -1433,23 +1183,16 @@ fn dct4_col_i32(v0: __m512i, v1: __m512i, v2: __m512i, v3: __m512i) -> [__m512i;
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn dct8_col_i32(v: &[__m512i; 8]) -> [__m512i; 8] {
     let e = dct4_col_i32(v[0], v[2], v[4], v[6]);
-    let mut o = [_mm512_setzero_si512(); 4];
-    for n in 0..4 {
-        let mut s = _mm512_mullo_epi32(v[1], _mm512_set1_epi32(DCT_KERNEL8[1][n]));
-        s = _mm512_add_epi32(
-            s,
-            _mm512_mullo_epi32(v[3], _mm512_set1_epi32(DCT_KERNEL8[3][n])),
-        );
-        s = _mm512_add_epi32(
-            s,
-            _mm512_mullo_epi32(v[5], _mm512_set1_epi32(DCT_KERNEL8[5][n])),
-        );
-        s = _mm512_add_epi32(
-            s,
-            _mm512_mullo_epi32(v[7], _mm512_set1_epi32(DCT_KERNEL8[7][n])),
-        );
-        o[n] = s;
-    }
+    let o = core::array::from_fn(|n| {
+        [1, 3, 5, 7]
+            .into_iter()
+            .fold(_mm512_setzero_si512(), |s, k| {
+                _mm512_add_epi32(
+                    s,
+                    _mm512_mullo_epi32(v[k], _mm512_set1_epi32(DCT_KERNEL8[k][n])),
+                )
+            })
+    });
     butterfly_v4::<4, 8>(&e, &o)
 }
 
@@ -1584,153 +1327,75 @@ fn transform_i32_v4(
     };
     let row_round = Round512::new(u32::from(shape.row_shift));
     let rescale = shape.rescale;
+    let load = |row: usize, col_off: usize| {
+        load_i32_row_chunk(
+            coeffs,
+            row * in_w,
+            in_w,
+            col_off,
+            row == 0 && col_off == 0,
+            dq_in.as_ref(),
+            rescale,
+            neg_b,
+            pos_b,
+        )
+    };
+    let zero = _mm512_setzero_si512();
     match shape.passes.0 {
         Pass::Identity16 | Pass::Identity32 => {
             let scale = _mm512_set1_epi32(if w == 16 { 256 } else { 362 });
             for r in 0..coded {
                 for c in 0..(w / 16) {
-                    let x = load_i32_row_chunk(
-                        coeffs,
-                        r * in_w,
-                        in_w,
-                        16 * c,
-                        r == 0 && c == 0,
-                        dq_in.as_ref(),
-                        rescale,
+                    let y = clip_round_i32_v4(
+                        _mm512_mullo_epi32(load(r, 16 * c), scale),
+                        row_round,
                         neg_b,
                         pos_b,
                     );
-                    let y =
-                        clip_round_i32_v4(_mm512_mullo_epi32(x, scale), row_round, neg_b, pos_b);
                     store_i32x16_at(scratch, r * w + 16 * c, y);
                 }
             }
         }
         Pass::Dct32 => {
-            let mut r = 0;
-            while r < coded {
-                let ra0 = load_i32_row_chunk(
-                    coeffs,
-                    r * in_w,
-                    in_w,
-                    0,
-                    r == 0,
-                    dq_in.as_ref(),
-                    rescale,
-                    neg_b,
-                    pos_b,
-                );
-                let ra1 = load_i32_row_chunk(
-                    coeffs,
-                    r * in_w,
-                    in_w,
-                    16,
-                    false,
-                    dq_in.as_ref(),
-                    rescale,
-                    neg_b,
-                    pos_b,
-                );
-                if r + 1 < coded {
-                    let rb0 = load_i32_row_chunk(
-                        coeffs,
-                        (r + 1) * in_w,
-                        in_w,
-                        0,
-                        false,
-                        dq_in.as_ref(),
-                        rescale,
-                        neg_b,
-                        pos_b,
-                    );
-                    let rb1 = load_i32_row_chunk(
-                        coeffs,
-                        (r + 1) * in_w,
-                        in_w,
-                        16,
-                        false,
-                        dq_in.as_ref(),
-                        rescale,
-                        neg_b,
-                        pos_b,
-                    );
-                    let (left, right) = scratch.split_at_mut((r + 1) * 32);
-                    dct32_row_pair_i32_v4(
-                        [ra0, ra1],
-                        [rb0, rb1],
-                        in_w,
-                        row_round,
-                        neg_b,
-                        pos_b,
-                        &mut left[r * 32..r * 32 + 32],
-                        Some(&mut right[..32]),
-                    );
+            for r in (0..coded).step_by(2) {
+                let ra = [load(r, 0), load(r, 16)];
+                let rb = if r + 1 < coded {
+                    [load(r + 1, 0), load(r + 1, 16)]
                 } else {
-                    let zero = _mm512_setzero_si512();
-                    dct32_row_pair_i32_v4(
-                        [ra0, ra1],
-                        [zero, zero],
-                        in_w,
-                        row_round,
-                        neg_b,
-                        pos_b,
-                        &mut scratch[r * 32..r * 32 + 32],
-                        None,
-                    );
-                }
-                r += 2;
+                    [zero; 2]
+                };
+                let (left, right) = scratch.split_at_mut((r + 1) * 32);
+                let out_b = (r + 1 < coded).then(|| &mut right[..32]);
+                dct32_row_pair_i32_v4(
+                    ra,
+                    rb,
+                    in_w,
+                    row_round,
+                    neg_b,
+                    pos_b,
+                    &mut left[r * 32..r * 32 + 32],
+                    out_b,
+                );
             }
         }
         Pass::Dct16 => {
-            let mut r = 0;
-            while r < coded {
-                let ra = load_i32_row_chunk(
-                    coeffs,
-                    r * in_w,
+            for r in (0..coded).step_by(2) {
+                let (ra, rb) = (
+                    load(r, 0),
+                    if r + 1 < coded { load(r + 1, 0) } else { zero },
+                );
+                let (left, right) = scratch.split_at_mut((r + 1) * 16);
+                let out_b = (r + 1 < coded).then(|| &mut right[..16]);
+                dct16_row_pair_i32_v4(
+                    ra,
+                    rb,
                     in_w,
-                    0,
-                    r == 0,
-                    dq_in.as_ref(),
-                    rescale,
+                    row_round,
                     neg_b,
                     pos_b,
+                    &mut left[r * 16..r * 16 + 16],
+                    out_b,
                 );
-                if r + 1 < coded {
-                    let rb = load_i32_row_chunk(
-                        coeffs,
-                        (r + 1) * in_w,
-                        in_w,
-                        0,
-                        false,
-                        dq_in.as_ref(),
-                        rescale,
-                        neg_b,
-                        pos_b,
-                    );
-                    let (left, right) = scratch.split_at_mut((r + 1) * 16);
-                    dct16_row_pair_i32_v4(
-                        ra,
-                        rb,
-                        in_w,
-                        row_round,
-                        neg_b,
-                        pos_b,
-                        &mut left[r * 16..r * 16 + 16],
-                        Some(&mut right[..16]),
-                    );
-                } else {
-                    dct16_row_pair_i32_v4(
-                        ra,
-                        _mm512_setzero_si512(),
-                        in_w,
-                        row_round,
-                        neg_b,
-                        pos_b,
-                        &mut scratch[r * 16..r * 16 + 16],
-                        None,
-                    );
-                }
-                r += 2;
             }
         }
         Pass::Adst16 | Pass::Fdst16 | Pass::Ddtx16 | Pass::Fddt16 => {
@@ -1741,30 +1406,23 @@ fn transform_i32_v4(
                 _ => (&DDTX_KERNEL16, true),
             };
             for r in 0..coded {
-                let x = load_i32_row_chunk(
-                    coeffs,
-                    r * in_w,
-                    in_w,
-                    0,
-                    r == 0,
-                    dq_in.as_ref(),
-                    rescale,
-                    neg_b,
-                    pos_b,
-                );
-                let y = dense16_row_i32_v4(x, kernel, in_w, rev, row_round, neg_b, pos_b);
+                let y = dense16_row_i32_v4(load(r, 0), kernel, in_w, rev, row_round, neg_b, pos_b);
                 store_i32x16_at(scratch, r * 16, y);
             }
         }
         _ => return false,
     }
     let col_round = Round512::new(u32::from(shape.col_shift));
-    let cols16 = w / 16;
-    for c in 0..cols16 {
+    for c in 0..w / 16 {
         let col = 16 * c;
-        let mut v = [_mm512_setzero_si512(); 32];
+        let mut v = [zero; 32];
         for r in 0..coded {
             v[r] = load_i32x16_or_zero(scratch, r * w + col);
+        }
+        macro_rules! dense {
+            ($m:literal, $k:expr, $rev:expr) => {
+                dense_col_i32_v4::<$m>(&v, coded, $k, $rev, col, col_round, out)
+            };
         }
         match shape.passes.1 {
             Pass::Identity4 | Pass::Identity8 | Pass::Identity16 | Pass::Identity32 => {
@@ -1781,45 +1439,34 @@ fn transform_i32_v4(
                     out: res, w: rw, ..
                 } = out
                 {
-                    let zero = _mm512_setzero_si512();
                     for r in coded..h {
                         store_i32x16_at(res, r * *rw + col, zero);
                     }
                 }
             }
             Pass::Dct4 => {
-                let y = dct4_col_i32(v[0], v[1], v[2], v[3]);
-                for r in 0..4 {
-                    emit_i32_row(out, r, col, y[r], col_round);
+                for (r, y) in dct4_col_i32(v[0], v[1], v[2], v[3]).into_iter().enumerate() {
+                    emit_i32_row(out, r, col, y, col_round);
                 }
             }
             Pass::Dct8 => {
-                let v8 = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]];
-                let y = dct8_col_i32(&v8);
-                for r in 0..8 {
-                    emit_i32_row(out, r, col, y[r], col_round);
+                let v8 = core::array::from_fn(|i| v[i]);
+                for (r, y) in dct8_col_i32(&v8).into_iter().enumerate() {
+                    emit_i32_row(out, r, col, y, col_round);
                 }
             }
             Pass::Dct16 => {
-                let v16 = [
-                    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11],
-                    v[12], v[13], v[14], v[15],
-                ];
-                let y = dct16_col_i32(&v16, coded);
-                for r in 0..16 {
-                    emit_i32_row(out, r, col, y[r], col_round);
+                let v16 = core::array::from_fn(|i| v[i]);
+                for (r, y) in dct16_col_i32(&v16, coded).into_iter().enumerate() {
+                    emit_i32_row(out, r, col, y, col_round);
                 }
             }
             Pass::Dct32 => {
-                let ev = [
-                    v[0], v[2], v[4], v[6], v[8], v[10], v[12], v[14], v[16], v[18], v[20], v[22],
-                    v[24], v[26], v[28], v[30],
-                ];
+                let ev = core::array::from_fn(|i| v[2 * i]);
                 let e = dct16_col_i32(&ev, coded.div_ceil(2));
-                let odd_count = coded / 2;
                 for n in 0..16 {
-                    let mut o = _mm512_setzero_si512();
-                    for k in 0..odd_count {
+                    let mut o = zero;
+                    for k in 0..coded / 2 {
                         let idx = 2 * k + 1;
                         o = _mm512_add_epi32(
                             o,
@@ -1830,39 +1477,41 @@ fn transform_i32_v4(
                     emit_i32_row(out, 31 - n, col, _mm512_sub_epi32(e[n], o), col_round);
                 }
             }
-            Pass::Adst4 => {
-                dense_col_i32_v4::<4>(&v, coded, &ADST_KERNEL4, false, col, col_round, out);
-            }
-            Pass::Fdst4 => {
-                dense_col_i32_v4::<4>(&v, coded, &FDST_KERNEL4, false, col, col_round, out);
-            }
-            Pass::Adst8 => {
-                dense_col_i32_v4::<8>(&v, coded, &ADST_KERNEL8, false, col, col_round, out);
-            }
-            Pass::Fdst8 => {
-                dense_col_i32_v4::<8>(&v, coded, &FDST_KERNEL8, false, col, col_round, out);
-            }
-            Pass::Ddtx8 => {
-                dense_col_i32_v4::<8>(&v, coded, &DDTX_KERNEL8, false, col, col_round, out);
-            }
-            Pass::Fddt8 => {
-                dense_col_i32_v4::<8>(&v, coded, &DDTX_KERNEL8, true, col, col_round, out);
-            }
-            Pass::Adst16 => {
-                dense_col_i32_v4::<16>(&v, coded, &ADST_KERNEL16, false, col, col_round, out);
-            }
-            Pass::Fdst16 => {
-                dense_col_i32_v4::<16>(&v, coded, &FDST_KERNEL16, false, col, col_round, out);
-            }
-            Pass::Ddtx16 => {
-                dense_col_i32_v4::<16>(&v, coded, &DDTX_KERNEL16, false, col, col_round, out);
-            }
-            Pass::Fddt16 => {
-                dense_col_i32_v4::<16>(&v, coded, &DDTX_KERNEL16, true, col, col_round, out);
-            }
+            Pass::Adst4 => dense!(4, &ADST_KERNEL4, false),
+            Pass::Fdst4 => dense!(4, &FDST_KERNEL4, false),
+            Pass::Adst8 => dense!(8, &ADST_KERNEL8, false),
+            Pass::Fdst8 => dense!(8, &FDST_KERNEL8, false),
+            Pass::Ddtx8 => dense!(8, &DDTX_KERNEL8, false),
+            Pass::Fddt8 => dense!(8, &DDTX_KERNEL8, true),
+            Pass::Adst16 => dense!(16, &ADST_KERNEL16, false),
+            Pass::Fdst16 => dense!(16, &FDST_KERNEL16, false),
+            Pass::Ddtx16 => dense!(16, &DDTX_KERNEL16, false),
+            Pass::Fddt16 => dense!(16, &DDTX_KERNEL16, true),
         }
     }
     true
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn stage_and_rows_v4<const CHECK: bool>(
+    shape: &InverseTransformAdd,
+    dequant: Option<FlatDequant>,
+    coeffs: &[i32],
+    rows8: bool,
+    pairs: &mut [i32; 16 * PAIR],
+    staged: &mut [i32],
+) -> Option<u32> {
+    let coded = if rows8 {
+        let (n, fits) = stage_rows8_v4(coeffs, shape, staged);
+        (!CHECK || fits).then_some(n)
+    } else {
+        let input = Input512::new(dequant.as_ref().unwrap_or(&Input512::UNIT), shape.rescale);
+        let largest = stage_v4::<CHECK>(coeffs, input, staged);
+        (!CHECK || FlatDequant::inputs_fit(largest, dequant.as_ref()))
+            .then_some(coeffs.len() >> shape.w_log2)
+    }?;
+    rows_v4::<CHECK>(shape, staged, coded, pairs)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -1880,42 +1529,62 @@ pub(crate) fn transform_u8_v4(
         return false;
     }
     if !rows8 && let Some(value) = shape.flat_residual(coeffs, dequant, BitDepth::Eight) {
-        if w == 16 {
-            add_flat_u8_v4::<16>(value, h, dst, stride);
-        } else {
-            add_flat_u8_v4::<32>(value, h, dst, stride);
-        }
+        let (v32, v16) = (
+            _mm512_set1_epi16(value as i16),
+            _mm256_set1_epi16(value as i16),
+        );
+        add_flat_v4(
+            w,
+            h,
+            dst,
+            stride,
+            |s| add_u8_32_v4(s, v32),
+            |s| add_u8_16_v4(s, v16),
+        );
         return true;
     }
     let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
         return false;
     };
-    let mask = if rows8 {
-        let (coded, _) = stage_rows8_v4(coeffs, shape, staged);
-        rows_v4::<false>(shape, staged, coded, pairs).unwrap_or(0)
-    } else {
-        let input = Input512::new(dequant.as_ref().unwrap_or(&Input512::UNIT), shape.rescale);
-        let coded = coeffs.len() >> shape.w_log2;
-        stage_v4::<false>(coeffs, input, staged);
-        rows_v4::<false>(shape, staged, coded, pairs).unwrap_or(0)
-    };
+    let mask =
+        stage_and_rows_v4::<false>(shape, dequant, coeffs, rows8, pairs, staged).unwrap_or(0);
     if mask == 0 {
+        return true;
+    }
+    if low_dct(shape, mask) {
+        add_low_dct_v4(shape, pairs, mask, dst, stride, |s, r| add_u8_16_v4(s, r));
         return true;
     }
     let Some(tile) = staged.first_chunk_mut::<512>() else {
         return false;
     };
-    if low_dct(shape, mask) {
-        add_low_dct_u8_v4(shape, pairs, mask, dst, stride);
-        return true;
-    }
-    cols_v4::<TILE>(shape, pairs, mask, tile, &mut []);
-    if w == 16 {
-        add_tile_u8_v4::<16>(tile, h, dst, stride);
-    } else {
-        add_tile_u8_v4::<32>(tile, h, dst, stride);
-    }
+    cols_v4(shape, pairs, mask, tile);
+    add_tile_v4(
+        tile,
+        w,
+        h,
+        dst,
+        stride,
+        |s, r| add_u8_32_v4(s, r),
+        |s, r| add_u8_16_v4(s, r),
+    );
     true
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn tile_to_residual_v4(tile: &[i32; 512], (w, h): (usize, usize), residual: &mut [i32]) {
+    let (low, high) = (_mm512_set1_epi32(-256), _mm512_set1_epi32(255));
+    for r in 0..h.min(32) {
+        for c in 0..(w / 16).clamp(1, 2) {
+            let v = _mm512_cvtepi16_epi32(load_i32x8_or_zero(tile, r * TILE_ROW + 8 * c));
+            store_i32x16_at(
+                residual,
+                r * w + 16 * c,
+                _mm512_min_epi32(_mm512_max_epi32(v, low), high),
+            );
+        }
+    }
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -1933,18 +1602,16 @@ pub(crate) fn transform_residual_v4(
     }
     if let Some(value) = shape.flat_residual(coeffs, dequant, bit_depth) {
         let v = _mm512_set1_epi32(value);
-        let chunks = residual.len() / 16;
-        for i in 0..chunks {
+        for i in 0..residual.len() / 16 {
             store_i32x16_at(residual, 16 * i, v);
         }
         return true;
     }
     if bit_depth != BitDepth::Eight {
-        let bound = 1i32 << u32::from(bit_depth.bits());
         let mut out = I32Out::Residual {
             out: residual,
             w,
-            bound,
+            bound: 1i32 << u32::from(bit_depth.bits()),
         };
         return transform_i32_v4(shape, dequant, coeffs, false, bit_depth, &mut out, scratch);
     }
@@ -1954,10 +1621,8 @@ pub(crate) fn transform_residual_v4(
     let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
         return false;
     };
-    let input = Input512::new(dequant.as_ref().unwrap_or(&Input512::UNIT), shape.rescale);
-    let coded = coeffs.len() >> shape.w_log2;
-    stage_v4::<false>(coeffs, input, staged);
-    let mask = rows_v4::<false>(shape, staged, coded, pairs).unwrap_or(0);
+    let mask =
+        stage_and_rows_v4::<false>(shape, dequant, coeffs, false, pairs, staged).unwrap_or(0);
     if mask == 0 {
         residual.fill(0);
         return true;
@@ -1965,8 +1630,8 @@ pub(crate) fn transform_residual_v4(
     let Some(tile) = staged.first_chunk_mut::<512>() else {
         return false;
     };
-    cols_v4::<RESIDUAL>(shape, pairs, mask, tile, residual);
-    let _ = h;
+    cols_v4(shape, pairs, mask, tile);
+    tile_to_residual_v4(tile, (w, h), residual);
     true
 }
 
@@ -1985,42 +1650,47 @@ pub(crate) fn transform_words_v4(
     }
     let max = bit_depth.max_sample() as i16;
     if !rows8 && let Some(value) = shape.flat_residual(coeffs, dequant, bit_depth) {
-        if w == 16 {
-            add_flat_u16_v4::<16>(value, h, dst, stride, max);
-        } else {
-            add_flat_u16_v4::<32>(value, h, dst, stride, max);
-        }
+        let (v32, v16) = (
+            _mm512_set1_epi16(value as i16),
+            _mm256_set1_epi16(value as i16),
+        );
+        let (m32, m16) = (_mm512_set1_epi16(max), _mm256_set1_epi16(max));
+        add_flat_v4(
+            w,
+            h,
+            dst,
+            stride,
+            |s| add_u16_32_v4(s, v32, m32),
+            |s| add_u16_16_v4(s, v16, m16),
+        );
         return true;
     }
-    if let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() {
-        let coded = if rows8 {
-            let (n, fits) = stage_rows8_v4(coeffs, shape, staged);
-            fits.then_some(n)
-        } else {
-            let input = Input512::new(dequant.as_ref().unwrap_or(&Input512::UNIT), shape.rescale);
-            let largest = stage_v4::<true>(coeffs, input, staged);
-            FlatDequant::inputs_fit(largest, dequant.as_ref())
-                .then_some(coeffs.len() >> shape.w_log2)
-        };
-        if let Some(coded) = coded
-            && let Some(mask) = rows_v4::<true>(shape, staged, coded, pairs)
-        {
-            if mask == 0 {
-                return true;
-            }
-            if low_dct(shape, mask) {
-                add_low_dct_u16_v4(shape, pairs, mask, dst, stride, max);
-                return true;
-            }
-            if let Some(tile) = staged.first_chunk_mut::<512>() {
-                cols_v4::<TILE>(shape, pairs, mask, tile, &mut []);
-                if w == 16 {
-                    add_tile_u16_v4::<16>(tile, h, dst, stride, max);
-                } else {
-                    add_tile_u16_v4::<32>(tile, h, dst, stride, max);
-                }
-                return true;
-            }
+    if let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>()
+        && let Some(mask) = stage_and_rows_v4::<true>(shape, dequant, coeffs, rows8, pairs, staged)
+    {
+        if mask == 0 {
+            return true;
+        }
+        if low_dct(shape, mask) {
+            let m16 = _mm256_set1_epi16(max);
+            add_low_dct_v4(shape, pairs, mask, dst, stride, |s, r| {
+                add_u16_16_v4(s, r, m16);
+            });
+            return true;
+        }
+        if let Some(tile) = staged.first_chunk_mut::<512>() {
+            cols_v4(shape, pairs, mask, tile);
+            let (m32, m16) = (_mm512_set1_epi16(max), _mm256_set1_epi16(max));
+            add_tile_v4(
+                tile,
+                w,
+                h,
+                dst,
+                stride,
+                |s, r| add_u16_32_v4(s, r, m32),
+                |s, r| add_u16_16_v4(s, r, m16),
+            );
+            return true;
         }
     }
     let mut out = I32Out::Words {

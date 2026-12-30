@@ -284,7 +284,7 @@ fn ist_4x4_simd<S: Simd>(
     bound: i32,
 ) -> [i32; IST_4X4_WIDTH] {
     let mut sums = [i32x8::splat(simd, 0); IST_4X4_WIDTH / 8];
-    if let Some(pairs) = IST_4X4_PAIRS.get(kernel).and_then(|set| set.get(stx)) {
+    if let Some(pairs) = ist_4x4_pairs(kernel, stx) {
         accumulate_kernel_pairs(simd, pairs, coefs, wide, &mut sums);
     }
     let mut clipped = [0i32; IST_4X4_WIDTH];
@@ -393,10 +393,7 @@ fn transform_into_with(
     let coefs = coefs.get(..n.div_ceil(2) * 2).unwrap_or(&coefs[..]);
     let stx = sec_tx_type - 1;
     if large {
-        let kernel = IST_8X8_PACKED
-            .get(usize::from(transpose))
-            .and_then(|sets| sets.get(kernel))
-            .and_then(|set| set.get(stx));
+        let kernel = ist_8x8_packed(transpose, kernel, stx);
         #[cfg(target_arch = "x86_64")]
         if let Some(v4) = backend.avx512_v4() {
             crate::avx512_v4::ist_8x8(v4, kernel, coefs, wide, bound, (w, len), dequant);
@@ -455,22 +452,22 @@ pub(crate) struct IstKernel {
     pairs: [[i16; 2 * IST_8X8_WIDTH]; IST_8X8_HEIGHT / 2],
 }
 
-static IST_8X8_PACKED: [[[IstKernel; STX_TYPES - 1]; IST_SET_SIZE_8X8]; 2] = {
+const IST_8X8_STRIDE: usize = STX_TYPES - 1;
+const IST_8X8_PLANE: usize = IST_SET_SIZE_8X8 * IST_8X8_STRIDE;
+
+static IST_8X8_PACKED: std::sync::LazyLock<Box<[IstKernel]>> = std::sync::LazyLock::new(|| {
     const EMPTY: IstKernel = IstKernel {
         layout: IstRaster::TaperedRows,
         pairs: [[0i16; 2 * IST_8X8_WIDTH]; IST_8X8_HEIGHT / 2],
     };
-    let mut kernels = [[[EMPTY; STX_TYPES - 1]; IST_SET_SIZE_8X8]; 2];
-    let mut i = 0;
-    while i < 2 * IST_SET_SIZE_8X8 * (STX_TYPES - 1) {
-        let count = IST_SET_SIZE_8X8 * (STX_TYPES - 1);
-        let transpose = i / count;
-        let set = i % count / (STX_TYPES - 1);
-        let kind = i % (STX_TYPES - 1);
+    let mut kernels = vec![EMPTY; 2 * IST_8X8_PLANE].into_boxed_slice();
+    for (i, dst) in kernels.iter_mut().enumerate() {
+        let transpose = i / IST_8X8_PLANE;
+        let set = i % IST_8X8_PLANE / IST_8X8_STRIDE;
+        let kind = i % IST_8X8_STRIDE;
         let mut outputs = [0; IST_8X8_WIDTH];
-        let mut mask = 0;
-        let mut col = 0;
-        while col < outputs.len() {
+        let mut mask = 0u64;
+        for (col, out) in outputs.iter_mut().enumerate() {
             let mapped = STX_SCAN_MAP[set][kind][col];
             assert!(mapped >= 0 && (mapped as usize) < STX_SCAN_ORDER_8X8.len());
             let pos = STX_SCAN_ORDER_8X8[mapped as usize];
@@ -479,34 +476,35 @@ static IST_8X8_PACKED: [[[IstKernel; STX_TYPES - 1]; IST_SET_SIZE_8X8]; 2] = {
             } else {
                 (pos % 8) * 8 + pos / 8
             };
-            outputs[col] = pos;
+            *out = pos;
             mask |= 1u64 << pos;
-            col += 1;
         }
-        let layout = if mask == 0x0000_ffff_ffff_ffff {
+        dst.layout = if mask == 0x0000_ffff_ffff_ffff {
             IstRaster::SixRows
         } else if mask == 0x3f3f_3f3f_3f3f_3f3f {
             IstRaster::SixColumns
         } else {
-            assert!(mask == 0x030f_3f3f_7f7f_ffff);
+            assert_eq!(mask, 0x030f_3f3f_7f7f_ffff);
             IstRaster::TaperedRows
         };
-        kernels[transpose][set][kind].layout = layout;
-        col = 0;
-        while col < outputs.len() {
-            let rank = (mask & ((1u64 << outputs[col]) - 1)).count_ones() as usize;
-            let mut row = 0;
-            while row < IST_8X8_HEIGHT {
+        for (col, &pos) in outputs.iter().enumerate() {
+            let rank = (mask & ((1u64 << pos) - 1)).count_ones() as usize;
+            for row in 0..IST_8X8_HEIGHT {
                 let weight = IST_8X8_KERNEL[set][kind][row][col];
-                kernels[transpose][set][kind].pairs[row / 2][2 * rank + row % 2] = weight as i16;
-                row += 1;
+                dst.pairs[row / 2][2 * rank + row % 2] = i16::from(weight);
             }
-            col += 1;
         }
-        i += 1;
     }
     kernels
-};
+});
+
+#[inline]
+fn ist_8x8_packed(transpose: bool, set: usize, kind: usize) -> Option<&'static IstKernel> {
+    if set >= IST_SET_SIZE_8X8 || kind >= IST_8X8_STRIDE {
+        return None;
+    }
+    IST_8X8_PACKED.get(usize::from(transpose) * IST_8X8_PLANE + set * IST_8X8_STRIDE + kind)
+}
 
 fn raster_rows<S: Simd>(
     simd: S,
@@ -544,25 +542,31 @@ fn raster_rows<S: Simd>(
     }
 }
 
-static IST_4X4_PAIRS: [[[[i16; 2 * IST_4X4_WIDTH]; IST_4X4_HEIGHT / 2]; STX_TYPES - 1];
-    IST_SET_SIZE_4X4] = {
+type Ist4x4Pairs = [[i16; 2 * IST_4X4_WIDTH]; IST_4X4_HEIGHT / 2];
+
+static IST_4X4_PAIRS: std::sync::LazyLock<Box<[Ist4x4Pairs]>> = std::sync::LazyLock::new(|| {
     let mut out =
-        [[[[0i16; 2 * IST_4X4_WIDTH]; IST_4X4_HEIGHT / 2]; STX_TYPES - 1]; IST_SET_SIZE_4X4];
-    let stride = (STX_TYPES - 1) * IST_4X4_HEIGHT * IST_4X4_WIDTH;
-    let mut idx = 0;
-    while idx < IST_SET_SIZE_4X4 * stride {
-        let (set, rem) = (idx / stride, idx % stride);
-        let (kind, rem) = (
-            rem / (IST_4X4_HEIGHT * IST_4X4_WIDTH),
-            rem % (IST_4X4_HEIGHT * IST_4X4_WIDTH),
-        );
-        let (row, col) = (rem / IST_4X4_WIDTH, rem % IST_4X4_WIDTH);
-        out[set][kind][row / 2][2 * STX_SCAN_ORDER_4X4[col] + row % 2] =
-            IST_4X4_KERNEL[set][kind][row][col] as i16;
-        idx += 1;
+        vec![[[0i16; 2 * IST_4X4_WIDTH]; IST_4X4_HEIGHT / 2]; IST_SET_SIZE_4X4 * IST_8X8_STRIDE]
+            .into_boxed_slice();
+    for (idx, dst) in out.iter_mut().enumerate() {
+        let (set, kind) = (idx / IST_8X8_STRIDE, idx % IST_8X8_STRIDE);
+        for row in 0..IST_4X4_HEIGHT {
+            for col in 0..IST_4X4_WIDTH {
+                dst[row / 2][2 * STX_SCAN_ORDER_4X4[col] + row % 2] =
+                    i16::from(IST_4X4_KERNEL[set][kind][row][col]);
+            }
+        }
     }
     out
-};
+});
+
+#[inline]
+fn ist_4x4_pairs(set: usize, kind: usize) -> Option<&'static Ist4x4Pairs> {
+    if set >= IST_SET_SIZE_4X4 || kind >= IST_8X8_STRIDE {
+        return None;
+    }
+    IST_4X4_PAIRS.get(set * IST_8X8_STRIDE + kind)
+}
 
 #[inline]
 fn accumulate_kernel_pairs<S: Simd, const W2: usize, const N: usize>(
@@ -832,7 +836,7 @@ pub(crate) fn ist_4x4_v4(
     dequant: &mut [i32],
 ) {
     const TRANSPOSE_4X4: [i32; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
-    let sum = if let Some(pairs) = IST_4X4_PAIRS.get(kernel).and_then(|set| set.get(stx)) {
+    let sum = if let Some(pairs) = ist_4x4_pairs(kernel, stx) {
         if wide {
             ist_4x4_accum_v4::<true>(pairs, coefs)
         } else {
