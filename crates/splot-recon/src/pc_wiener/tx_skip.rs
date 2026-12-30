@@ -6,8 +6,7 @@
 use fearless_simd::{SimdBase, mask8x16, prelude::*, u8x16};
 
 use super::{
-    PC_WIENER_LEAD, PcWienerClassifyParams, PcWienerTxSkipRun, check_tx_skip_cells, coordinate_add,
-    usize_to_isize,
+    PC_WIENER_LEAD, PcWienerClassifyParams, PcWienerTxSkipRun, coordinate_add, usize_to_isize,
 };
 use crate::Result;
 use splot_core::simd::SimdBackend;
@@ -24,7 +23,6 @@ pub(super) fn window_sums<'b, 'g>(
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
-    split_blocks: bool,
     tx_skip: &mut dyn FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
     buffer: &'b mut Vec<u8>,
 ) -> Result<&'b [u8]> {
@@ -38,9 +36,7 @@ pub(super) fn window_sums<'b, 'g>(
     let col = (first - 1).clamp(lo, hi);
     let last = coordinate_add(first, bound(cell_cols)?, "PC-Wiener tx-skip x")?.clamp(lo, hi);
     let len = (last - col) as usize + 1;
-    let phase = (params.x & 3) as u8;
-    let left = u8::from(phase == 0);
-    let weights = [left, 5 - phase - left, phase + 1];
+    debug_assert_eq!(params.x & 3, 0);
     let stripe = [
         bound(params.luma_stripe_start_y)?,
         bound(params.luma_stripe_end_y)?,
@@ -61,50 +57,68 @@ pub(super) fn window_sums<'b, 'g>(
     buffer.resize(total, 0);
     let (clipped, rest) = buffer.split_at_mut(padded + LANES);
     let (column_sums, sums) = rest.split_at_mut(row_count * stride);
-    let pre = ((col - (first - 1)).max(0) as usize).min(padded);
+    let pre = usize::from(col == first);
     let take = len.min(padded - pre);
-    for (index, sums_row) in column_sums.chunks_exact_mut(stride).enumerate() {
-        let row = first_row + index;
-        let run = PcWienerTxSkipRun {
-            x: (4 * col as usize).max(params.block_start_x),
-            y: (4 * row).max(first_y),
-            row,
-            col: col as usize,
-            len,
-        };
-        let cells = tx_skip(run)?;
-        let cells = cells
-            .get(..len)
-            .ok_or(crate::error::len_err(len, cells.len()))?;
-        let exceeds = splot_core::with_simd!(backend, simd => {
-            replicate_run(simd, clipped, pre, &cells[..take]);
-            column_row(simd, clipped, sums_row, weights, split_blocks.then_some(first))
-        });
-        if exceeds {
-            check_tx_skip_cells(run, cells)?;
-        }
-    }
-    let (rows, row_stride, phase_y) = (
-        column_sums.as_chunks::<LANES>().0,
-        stride / LANES,
-        (y0 & 3) as usize,
-    );
+    let aligned = pre == 1 && len >= stride;
     splot_core::with_simd!(backend, simd => {
-        for (cell_row, out) in sums.as_chunks_mut::<LANES>().0.chunks_exact_mut(row_stride).enumerate() {
+        const IOTA: [u8; LANES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let last = u8x16::splat(simd, BLOCK_CELLS - 1);
+        let lanes = (u8x16::from_slice(simd, &IOTA) + u8x16::splat(simd, first as u8)) & last;
+        let edges = [lanes.simd_eq(u8x16::splat(simd, 0)), lanes.simd_eq(last)];
+        for (index, sums_row) in column_sums.chunks_exact_mut(stride).enumerate() {
+            let row = first_row + index;
+            let run = PcWienerTxSkipRun {
+                x: (4 * col as usize).max(params.block_start_x),
+                y: (4 * row).max(first_y),
+                row,
+                col: col as usize,
+                len,
+            };
+            let cells = tx_skip(run)?;
+            let cells = cells
+                .get(..len)
+                .ok_or(crate::error::len_err(len, cells.len()))?;
+            let exceeds = if aligned {
+                aligned_row(simd, cells, sums_row)
+            } else if pre == 1 && stride == LANES && matches!(len, 4 | 5 | 8 | 9) {
+                let mut padded = [cells[len - 1]; LANES];
+                if len >= 8 {
+                    padded[..8].copy_from_slice(&cells[..8]); // splot-copy-ok: assemble one edge-padded SIMD block
+                } else {
+                    padded[..4].copy_from_slice(&cells[..4]); // splot-copy-ok: assemble one edge-padded SIMD block
+                }
+                aligned_row(simd, &padded, sums_row)
+            } else {
+                replicate_run(simd, clipped, pre, &cells[..take]);
+                column_row(simd, clipped, sums_row, edges)
+            };
+            if exceeds {
+                return Err(crate::error::param_err("PC-Wiener tx_skip"));
+            }
+        }
+        let rows = column_sums.as_chunks::<LANES>().0;
+        let row_stride = stride / LANES;
+        for (cell_row, out) in sums
+            .as_chunks_mut::<LANES>()
+            .0
+            .chunks_exact_mut(row_stride)
+            .enumerate()
+        {
             let base = (y0 >> 2) - first_row as isize + cell_row as isize;
             let row = |offset: isize| {
                 let start = (base + offset).clamp(0, row_count as isize - 1) as usize * row_stride;
-                rows.get(start..start + row_stride).unwrap_or_default()
+                &rows[start..][..row_stride]
             };
             let triplet = [row(0), row(1), row(2)];
-            match phase_y {
+            match y0 & 3 {
                 0 => add_rows::<_, 4, 2, 0>(simd, triplet, out),
                 1 => add_rows::<_, 3, 3, 0>(simd, triplet, out),
                 2 => add_rows::<_, 2, 4, 0>(simd, triplet, out),
                 _ => add_rows::<_, 1, 4, 1>(simd, triplet, out),
             }
         }
-    });
+        Result::Ok(())
+    })?;
     Ok(sums)
 }
 
@@ -114,19 +128,10 @@ fn replicate_run<S: fearless_simd::Simd>(simd: S, clipped: &mut [u8], pre: usize
         return;
     };
     let end = pre + cells.len();
-    let Some((run, rest)) = clipped
-        .split_at_mut_checked(end)
-        .filter(|(run, _)| pre <= LANES && run.len() >= LANES)
-    else {
-        for (index, slot) in clipped.iter_mut().enumerate() {
-            *slot = cells
-                .get(index.saturating_sub(pre))
-                .copied()
-                .unwrap_or(last);
-        }
-        return;
-    };
-    u8x16::splat(simd, first).store_slice(&mut run[..LANES]);
+    if pre != 0 {
+        clipped[0] = first;
+    }
+    let (run, rest) = clipped.split_at_mut(end);
     if let Some(tail) = cells.last_chunk::<LANES>() {
         for (lanes, out) in cells
             .chunks_exact(LANES)
@@ -143,29 +148,33 @@ fn replicate_run<S: fearless_simd::Simd>(simd: S, clipped: &mut [u8], pre: usize
     }
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn aligned_row<S: fearless_simd::Simd>(simd: S, cells: &[u8], out_row: &mut [u8]) -> bool {
+    let mut any = u8x16::splat(simd, 0);
+    for (src, out) in cells
+        .chunks_exact(LANES)
+        .zip(out_row.chunks_exact_mut(LANES))
+    {
+        let center = u8x16::from_slice(simd, src);
+        let left = simd.slide_u8x16::<15>(simd.slide_u8x16::<1>(center, center), center);
+        let right = simd.slide_u8x16::<1>(center, simd.slide_u8x16::<15>(center, center));
+        any |= center;
+        (left + right + (center + center) + (center + center)).store_slice(out);
+    }
+    any.simd_gt(u8x16::splat(simd, 1)).to_bitmask() != 0
+}
+
 #[inline]
 fn column_row<S: fearless_simd::Simd>(
     simd: S,
     clipped: &[u8],
     sums: &mut [u8],
-    [left_weight, center_weight, right_weight]: [u8; 3],
-    split_first: Option<isize>,
+    [block_start, block_end]: [mask8x16<S>; 2],
 ) -> bool {
-    const IOTA: [u8; LANES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-    let none = mask8x16::splat(simd, false);
-    let (block_start, block_end) = if let Some(first) = split_first {
-        let last = u8x16::splat(simd, BLOCK_CELLS - 1);
-        let lanes = (u8x16::from_slice(simd, &IOTA) + u8x16::splat(simd, first as u8)) & last;
-        (lanes.simd_eq(u8x16::splat(simd, 0)), lanes.simd_eq(last))
-    } else {
-        (none, none)
-    };
-    let weigh = |cells: u8x16<S>, weight: u8| (u8x16::splat(simd, 0) - cells) & weight;
     let mut any = u8x16::splat(simd, 0);
     for (c0, out) in (0..).step_by(LANES).zip(sums.chunks_exact_mut(LANES)) {
-        let Some(window) = clipped.get(c0..c0 + LANES + 2) else {
-            return false;
-        };
+        let window = &clipped[c0..][..LANES + 2];
         let load = |offset: usize| u8x16::from_slice(simd, &window[offset..offset + LANES]);
         let center = load(1);
         let (left, right) = (
@@ -173,10 +182,9 @@ fn column_row<S: fearless_simd::Simd>(
             block_end.select(center, load(2)),
         );
         any |= left | center | right;
-        (weigh(left, left_weight) + weigh(center, center_weight) + weigh(right, right_weight))
-            .store_slice(out);
+        (left + right + (center + center) + (center + center)).store_slice(out);
     }
-    any.reduce_max() > 1
+    any.simd_gt(u8x16::splat(simd, 1)).to_bitmask() != 0
 }
 
 #[inline]
