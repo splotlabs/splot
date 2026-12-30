@@ -3,7 +3,9 @@
 
 //! AV2 § 7.13.6 MHCCP parameter derivation helpers.
 
-use fearless_simd::{Bytes as _, Select as _, Simd, SimdBase, i16x8, i32x8, u16x8};
+use fearless_simd::{
+    Bytes as _, Select as _, Simd, SimdBase, SimdIntWiden as _, i16x8, i32x8, u16x8,
+};
 use splot_core::simd::SimdBackend;
 
 use crate::{BitDepth, ReconSample};
@@ -47,10 +49,13 @@ fn gather_mhccp_sums<S: Simd, const N: usize>(
         let luma = [&edge.linear[..len], &edge.centre[..len]];
         for at in (0..len).step_by(8) {
             let n = (len - at).min(8);
-            let targets = targets.map(|samples| WideLanes::widen(simd, lanes8(samples, at)));
-            let [linear, centre] =
-                luma.map(|samples| WideLanes::widen(simd, lanes8(samples, at)) >> 3);
-            lanes.add(linear, centre, targets, n, bits);
+            let targets = targets.map(|samples| {
+                let v = u16x8::load_array(simd, lanes8(samples, at));
+                let (low, high) = simd.widen_u16x8(v);
+                simd.combine_u32x4(low, high).bitcast()
+            });
+            let [linear, centre] = luma.map(|samples| lanes8(samples, at));
+            lanes.add(luma_terms(simd, bits, &linear, &centre), targets, n);
         }
     }
     lanes.reduce_into(simd, &mut luma, &mut cross);
@@ -125,15 +130,7 @@ impl<S: Simd, const N: usize> LaneSums<S, N> {
     }
 
     #[inline]
-    fn add(
-        &mut self,
-        v0: i32x8<S>,
-        center: i32x8<S>,
-        targets: [i32x8<S>; N],
-        count: usize,
-        bits: u32,
-    ) {
-        let v1 = (center * center + (1i32 << (bits - 1))) >> bits;
+    fn add(&mut self, [v0, v1]: [i32x8<S>; 2], targets: [i32x8<S>; N], count: usize) {
         for (acc, term) in self
             .luma
             .iter_mut()
@@ -271,7 +268,7 @@ impl MhccpPredictor {
         }
     }
 
-    /// Predicts the block of centre luma `centre` (rows `width` wide: 4 or a multiple of 8) from its `v`0` luma `linear`, both in Q3, into `out`, row `r` at `out`r * stride..`; `false`, writing nothing, when `out` or `linear` is too short or the block shape is not one MHCCP codes.
+    /// Predicts chroma from Q3 luma `linear` and `centre` into `out` at `stride`. The width is 4 or a multiple of 8. Invalid shapes, short buffers and overlapping output rows return `false` without writes.
     #[must_use]
     pub fn predict_block_with<T: ReconSample>(
         &self,
@@ -295,24 +292,28 @@ impl MhccpPredictor {
         width: usize,
         outs: [(&mut [T], usize); N],
     ) -> bool {
-        let height = centre.len() / width.max(1);
-        if height == 0
-            || height * width != centre.len()
-            || !(width.is_multiple_of(8) || (width == 4 && height.is_multiple_of(2)))
-            || linear.len() < centre.len()
-            || outs
-                .iter()
-                .any(|(out, stride)| (height - 1) * stride + width > out.len())
-        {
+        let size = centre.len();
+        if size == 0 || !size.is_multiple_of(8) || size > linear.len() {
             return false;
         }
-        let wide = predictors.iter().any(|p| !p.narrow);
+        let last_row = match width {
+            4 => size / 4 - 1,
+            w if w != 0 && w.is_multiple_of(8) && size.is_multiple_of(w) => size / w - 1,
+            _ => return false,
+        };
+        if outs.iter().any(|(out, stride)| {
+            out.len() < width
+                || (last_row != 0
+                    && (*stride < width || last_row.saturating_mul(*stride) > out.len() - width))
+        }) {
+            return false;
+        }
         let strides = outs.each_ref().map(|out| out.1);
         let bits = predictors.first().map_or(8, |p| p.bits);
         macro_rules! run {
             ($slice_mut:ident) => {{
                 let outs = outs.map(|out| T::$slice_mut(out.0).unwrap_or_default());
-                if wide {
+                if predictors.iter().any(|p| !p.narrow) {
                     splot_core::with_simd!(backend, simd => predict_rows::<_, _, N, true>(simd, bits, predictors, linear, centre, width, outs, strides));
                 } else {
                     splot_core::with_simd!(backend, simd => predict_rows::<_, _, N, false>(simd, bits, predictors, linear, centre, width, outs, strides));
@@ -393,11 +394,6 @@ fn predict_rows<S: Simd, P: PredictedSample, const N: usize, const WIDE: bool>(
     mut outs: [&mut [P]; N],
     strides: [usize; N],
 ) {
-    let terms = |linear: &[i16; 8], centre: &[i16; 8]| {
-        let centre = <i16 as WideLanes>::widen(simd, *centre) >> 3;
-        let square = (centre * centre + (1i32 << (bits - 1))) >> bits;
-        [<i16 as WideLanes>::widen(simd, *linear) >> 3, square]
-    };
     let lanes = predictors.map(|predictor| PlaneLanes {
         params: [0, 1].map(|k| i32x8::splat(simd, predictor.params[k])),
         wide: (!predictor.narrow)
@@ -412,7 +408,7 @@ fn predict_rows<S: Simd, P: PredictedSample, const N: usize, const WIDE: bool>(
             .iter()
             .zip(centre.as_chunks::<8>().0);
         for (pair, (linear, centre)) in groups.enumerate() {
-            let terms = terms(linear, centre);
+            let terms = luma_terms(simd, bits, linear, centre);
             for ((lanes, out), stride) in lanes.iter().zip(&mut outs).zip(strides) {
                 let mut rows = [P::from_clipped(0); 8];
                 lanes.store8::<P, WIDE>(simd, &mut rows, terms);
@@ -431,7 +427,7 @@ fn predict_rows<S: Simd, P: PredictedSample, const N: usize, const WIDE: bool>(
             .iter()
             .zip(centre.as_chunks::<8>().0);
         for (group, (linear, centre)) in groups.enumerate() {
-            let terms = terms(linear, centre);
+            let terms = luma_terms(simd, bits, linear, centre);
             for ((lanes, out), stride) in lanes.iter().zip(&mut outs).zip(strides) {
                 let at = row * stride + 8 * group;
                 lanes.store8::<P, WIDE>(simd, &mut out[at..at + 8], terms);
@@ -478,31 +474,20 @@ impl PredictedSample for u16 {
 }
 
 #[inline]
-fn lanes8<L: WideLanes>(samples: &[L], start: usize) -> [L; 8] {
+fn lanes8<L: Copy + Default>(samples: &[L], start: usize) -> [L; 8] {
     let rest = samples.get(start..).unwrap_or_default();
     rest.first_chunk::<8>()
         .copied()
         .unwrap_or_else(|| crate::sample_range::zero_padded_group::<L, 8>(rest))
 }
 
-trait WideLanes: Copy + Default {
-    fn widen<S: Simd>(simd: S, lanes: [Self; 8]) -> i32x8<S>;
-}
-
-impl WideLanes for u16 {
-    #[inline]
-    fn widen<S: Simd>(simd: S, lanes: [Self; 8]) -> i32x8<S> {
-        let (low, high) = simd.widen_u16x8(u16x8::from_slice(simd, &lanes));
-        simd.combine_u32x4(low, high).bitcast()
-    }
-}
-
-impl WideLanes for i16 {
-    #[inline]
-    fn widen<S: Simd>(simd: S, lanes: [Self; 8]) -> i32x8<S> {
-        let (low, high) = simd.widen_i16x8(i16x8::from_slice(simd, &lanes));
-        simd.combine_i32x4(low, high)
-    }
+#[inline]
+fn luma_terms<S: Simd>(simd: S, bits: u32, linear: &[i16; 8], centre: &[i16; 8]) -> [i32x8<S>; 2] {
+    let centre = i16x8::load_array_ref(simd, centre) >> 3;
+    let (a, b) = centre.widening_mul(centre);
+    let square = (simd.combine_i32x4(a, b) + (1i32 << (bits - 1))) >> bits;
+    let (low, high) = simd.widen_i16x8(i16x8::load_array_ref(simd, linear) >> 3);
+    [simd.combine_i32x4(low, high), square]
 }
 
 /// Multiplies fixed-point values with adaptive down-shifting to avoid overflow: the shifted terms have at most 29 bits in all, so their product is exact in `i32`.
@@ -596,6 +581,191 @@ mod tests {
                 solve_mhccp(ata, [rhs], bd)[0]
             })
             .collect()
+    }
+
+    fn reference_prediction(params: [i32; 3], lin: i16, cen: i16, bits: u32) -> i32 {
+        let c0 = i32::from(cen >> 3);
+        let vec = [
+            i32::from(lin >> 3),
+            round2_i32(c0 * c0, bits),
+            1 << (bits - 1),
+        ];
+        (0..3)
+            .fold(0i32, |acc, ki| {
+                acc.saturating_add(mul_fixed32_adapt(params[ki], vec[ki], MHCCP_BITS))
+            })
+            .clamp(0, (1 << bits) - 1)
+    }
+
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_mhccp() {
+        time_mhccp::<u8>(BitDepth::Eight);
+        time_mhccp::<u16>(BitDepth::Ten);
+    }
+
+    fn time_mhccp<T: ReconSample>(depth: BitDepth) {
+        use crate::kernel_timing::{
+            Fixture, KernelSource, checked_case, fingerprint, selected_case,
+        };
+        use std::hint::black_box;
+        let (policy, be) = crate::kernel_backend::policy_and_backend();
+        let bits = u32::from(depth.bits());
+        let max = u32::from(depth.max_sample());
+        let mut seed = 0x5eed;
+        let [linear, centre] = [3, 3].map(|pat| {
+            (0..513)
+                .map(|k| q3(pat_val(&mut seed, pat, k, max), &mut seed))
+                .collect::<Vec<_>>()
+        });
+        let chroma: [Vec<u16>; 2] = [2, 3].map(|pat| {
+            (0..129)
+                .map(|k| pat_val(&mut seed, pat, k, max) as u16)
+                .collect()
+        });
+        let fix = Fixture {
+            workload_id: "",
+            descriptor: "",
+            input_fingerprint: 0,
+            requested_policy: policy.as_str(),
+            resolved_backend: be.name(),
+            implementation: "",
+            source: KernelSource::Composite,
+            production_dispatch: true,
+        };
+        let luma_hash = |n: usize| {
+            linear[1..=n]
+                .iter()
+                .chain(&centre[1..=n])
+                .flat_map(|x| x.to_le_bytes())
+        };
+        for lengths in [[4, 0], [0, 16], [7, 13], [16, 8], [32, 32], [62, 61]] {
+            let [top, left] = lengths;
+            let name = format!("recon/mhccp/{bits}/derive/{top}-{left}");
+            let label = format!("{name}/dispatch");
+            if !selected_case(&label) {
+                continue;
+            }
+            let [xx, yy] = [&linear, &centre].map(|v| [&v[1..=top], &v[1 + top..=top + left]]);
+            let edges = [0, 1].map(|i| MhccpEdge {
+                linear: xx[i],
+                centre: yy[i],
+            });
+            let planes = chroma
+                .each_ref()
+                .map(|p| [&p[1..=top], &p[top + 1..=top + left]]);
+            let expected = spec_params(edges.map(|e| (e.linear, e.centre)), &planes, depth);
+            let desc = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":{bits},"planes":2,"lengths":{lengths:?},"offset":1,"seed":24301}}"#
+            );
+            let hash = fingerprint(
+                luma_hash(top + left).chain(
+                    planes
+                        .iter()
+                        .flatten()
+                        .flat_map(|p| p.iter().flat_map(|x| x.to_le_bytes())),
+                ),
+            );
+            checked_case(
+                &label,
+                &Fixture {
+                    workload_id: &name,
+                    descriptor: &desc,
+                    input_fingerprint: hash,
+                    implementation: "mhccp.derive",
+                    ..fix
+                },
+                &mut (),
+                |()| derive_mhccp_params_with(be, black_box(edges), black_box(planes), depth),
+                |(), actual| assert_eq!(actual.as_slice(), expected),
+            );
+        }
+        let narrow = [70_000, -3_000, 40_000];
+        let wide = [1 << 22, -(1 << 21), 1 << 20];
+        for (width, height) in [(4, 4), (4, 8), (8, 4), (16, 8), (32, 16)] {
+            let n = width * height;
+            let (lin, cen) = (&linear[1..=n], &centre[1..=n]);
+            for (mode, first) in [("narrow", narrow), ("wide", wide)] {
+                let params = [first, [-262_143, 262_143, -1]];
+                let [one, two] = params.map(|v| MhccpPredictor::new(v, depth));
+                for count in [1, 2] {
+                    let name =
+                        format!("recon/mhccp/{bits}/predict/{width}x{height}/{mode}/{count}");
+                    let label = format!("{name}/dispatch");
+                    if !selected_case(&label) {
+                        continue;
+                    }
+                    let strides = [width + 3, width + 1];
+                    let desc = format!(
+                        r#"{{"version":1,"parity":true,"bit_depth":{bits},"planes":{count},"shape":[{width},{height}],"strides":{:?},"offset":1,"seed":24301,"params":{:?},"guard":165,"pixels_per_call":{}}}"#,
+                        &strides[..count],
+                        &params[..count],
+                        n * count
+                    );
+                    let hash = fingerprint(
+                        luma_hash(n).chain(
+                            params[..count]
+                                .iter()
+                                .flatten()
+                                .flat_map(|x| x.to_le_bytes()),
+                        ),
+                    );
+                    let guard = T::try_from_u16(165).unwrap();
+                    let mut out = strides.map(|st| vec![guard; 2 + (height - 1) * st + width]);
+                    checked_case(
+                        &label,
+                        &Fixture {
+                            workload_id: &name,
+                            descriptor: &desc,
+                            input_fingerprint: hash,
+                            implementation: "mhccp.predict",
+                            ..fix
+                        },
+                        &mut out,
+                        |[a, b]| {
+                            let (lin, cen) = (black_box(lin), black_box(cen));
+                            let (la, lb) = (a.len() - 1, b.len() - 1);
+                            if count == 1 {
+                                one.predict_block_with(
+                                    be,
+                                    lin,
+                                    cen,
+                                    width,
+                                    &mut a[1..la],
+                                    strides[0],
+                                )
+                            } else {
+                                MhccpPredictor::predict_planes_with(
+                                    be,
+                                    [&one, &two],
+                                    lin,
+                                    cen,
+                                    width,
+                                    [(&mut a[1..la], strides[0]), (&mut b[1..lb], strides[1])],
+                                )
+                            }
+                        },
+                        |actual, ok| {
+                            assert!(ok);
+                            for (i, buf) in actual.iter().enumerate() {
+                                let mut expected = vec![165; buf.len()];
+                                if i < count {
+                                    for at in 0..n {
+                                        expected[1 + (at / width) * strides[i] + at % width] =
+                                            reference_prediction(params[i], lin[at], cen[at], bits)
+                                                as u16;
+                                    }
+                                }
+                                assert!(
+                                    buf.iter().map(|v| v.to_u16()).eq(expected),
+                                    "{label}, plane {i}"
+                                );
+                            }
+                        },
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -706,19 +876,7 @@ mod tests {
                         ));
                         assert_eq!((&first, &second), (&out, &alone));
                         for idx in 0..len {
-                            let c0 = i32::from(cen[idx] >> 3);
-                            let vec = [
-                                i32::from(lin[idx] >> 3),
-                                round2_i32(c0 * c0, bits),
-                                1 << (bits - 1),
-                            ];
-                            let exp = (0..3)
-                                .fold(0i32, |acc, ki| {
-                                    acc.saturating_add(mul_fixed32_adapt(
-                                        params[ki], vec[ki], MHCCP_BITS,
-                                    ))
-                                })
-                                .clamp(0, max as i32);
+                            let exp = reference_prediction(params, lin[idx], cen[idx], bits);
                             let at = (idx / bw) * stride + idx % bw;
                             assert_eq!(i32::from(out[at]), exp);
                             if bits == 8 {
@@ -737,6 +895,9 @@ mod tests {
             (24, 24, 12, 64, 12),
             (15, 16, 4, 64, 4),
             (32, 32, 8, 31, 8),
+            (32, 32, 8, 64, 7),
+            (16, 16, 4, 64, 0),
+            (16, 16, 8, 64, usize::MAX),
         ] {
             assert!(!pred.predict_block_with(
                 backend,
@@ -747,6 +908,19 @@ mod tests {
                 st_w
             ));
         }
+        let mut other = [0; 64];
+        assert!(!MhccpPredictor::predict_planes_with(
+            backend,
+            [&pred; 2],
+            &luma,
+            &luma,
+            8,
+            [(&mut out, 8), (&mut other, 7)]
+        ));
+        assert_eq!(other, [0; 64]);
         assert_eq!(out, [0; 64]);
+        assert!(pred.predict_block_with(backend, &luma, &luma[..8], 8, &mut out, 0));
+        assert_eq!(&out[..8], &[128; 8]);
+        assert_eq!(&out[8..], &[0; 56]);
     }
 }
