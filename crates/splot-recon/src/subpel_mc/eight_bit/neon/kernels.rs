@@ -224,8 +224,8 @@ macro_rules! kernels {
                 let alone = alone(placements, W, frame);
                 let (Some(first), Some(second)) = (place(placements[0], geometry[0]), place(placements[1], geometry[1])) else {
                     if clamped_cell::<W>(t, &mut planes, (geometry, filter, forward), ([row, col], *placements, alone)) {
-                        for written in &mut written {
-                            written[index / 64 % 4] |= 1 << (index % 64);
+                        for (plane, bits) in planes.iter().zip(&mut written) {
+                            bits[index / 64 % 4] |= u64::from(plane.is_some()) << (index % 64);
                         }
                     }
                     continue;
