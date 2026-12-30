@@ -485,6 +485,18 @@ pub(crate) fn average_residual(
     })
 }
 
+/// Squared error in the same floating-point order as [`limited_energy`], for the empty-block test.
+pub(crate) fn residual_energy_f32(backend: SimdBackend, residual: &[i32]) -> f32 {
+    super::encode_simd!(Some(backend), simd => {
+        let mut sums = f32x8::splat(simd, 0.0);
+        for chunk in residual.as_chunks::<LANES>().0 {
+            let error = f32x8::float_from(i32x8::load_array_ref(simd, chunk));
+            sums += error * error;
+        }
+        sums.to_array().into_iter().sum()
+    })
+}
+
 /// The sums of `min(c * c, limit)` and of `c * c` over the `coeffs`, whose
 /// length is a multiple of eight.
 pub(crate) fn limited_energy(backend: SimdBackend, coeffs: &[i32], limit: f32) -> [f32; 2] {
