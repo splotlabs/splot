@@ -18,7 +18,37 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], resi
     ist(depth, coefficients);
     quantize(depth, coefficients);
     trellis(depth, source, prediction);
+    residual_energy_f32(depth, residual);
     screen_energy(depth, residual);
+}
+
+fn residual_energy_f32(depth: BitDepth, residual: &[i32]) {
+    let backend = crate::test_simd_backend();
+    for n in [16, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
+        let values = &residual[..n];
+        let case = Workload::new(
+            depth,
+            &format!("residual_energy_f32/{n}"),
+            "residual-energy-f32",
+            format_args!(r#""samples":{n},"blocks_per_call":1"#),
+            || fingerprint(values.iter().copied().flat_map(i32::to_le_bytes)),
+        );
+        case.entry(
+            Implementation::new(
+                "encoder-residual-energy-f32",
+                KernelSource::generic(encoder_isa()),
+            ),
+            || (),
+            |()| {
+                let mut sums = [0.0f32; 8];
+                for (i, &v) in values.iter().enumerate() {
+                    sums[i % 8] += v as f32 * v as f32;
+                }
+                sums.iter().sum::<f32>().to_bits()
+            },
+            |()| crate::kernels::residual_energy_f32(backend, black_box(values)).to_bits(),
+        );
+    }
 }
 
 fn forward(depth: BitDepth, residual: &[i32]) {
