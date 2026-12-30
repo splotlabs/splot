@@ -71,6 +71,16 @@ pub(crate) fn known_eob(
     known.map_or_else(|| eob(backend, tx, levels), Ok)
 }
 
+/// The number of positions that the FSC syntax of `tx` codes for `levels`: those from the
+/// first nonzero one in scan order.
+pub(crate) fn coded_fsc_levels(tx: &TransformBlock, levels: &[i32]) -> Result<usize> {
+    let scan = coefficient_scan(tx)?;
+    let zeros = scan
+        .iter()
+        .take_while(|&&pos| levels[usize::from(pos)] == 0);
+    Ok(scan.len() - zeros.count())
+}
+
 /// Sends the coefficient syntax of `tx` with row-major adjusted `levels`, coded
 /// with `tx.tx_type`, to `sink`, without recording contexts.
 #[inline]
@@ -343,16 +353,16 @@ fn code_fsc_coeffs(
 ) -> Result<CodedCoeffs> {
     let scan = coefficient_scan(tx)?;
     let seg_eob = scan.len();
-    let bob = scan.iter().position(|&pos| levels[usize::from(pos)] != 0);
+    let coded_eob = coded_fsc_levels(tx, levels)?;
     write_symbol(
         symbols,
         syntax.txb_skip_cdf(tx, eob_u_nonzero)?,
-        usize::from(bob.is_none()),
+        usize::from(coded_eob == 0),
     )?;
-    let Some(bob) = bob else {
+    if coded_eob == 0 {
         return Ok(CodedCoeffs::default());
-    };
-    let coded_eob = seg_eob - bob;
+    }
+    let bob = seg_eob - coded_eob;
     write_eob(syntax, symbols, tx, coded_eob)?;
     syntax.code_luma_tx_type(tx, coded_eob, |cdf, value| {
         write_symbol(symbols, cdf, value)
