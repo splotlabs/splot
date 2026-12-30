@@ -24,6 +24,7 @@ use crate::stats::FrameStats;
 pub(crate) mod allocator;
 pub(crate) mod contract;
 pub(crate) mod ledger;
+pub(crate) mod predictor;
 pub(crate) mod qsearch;
 pub(crate) mod reservoir;
 use allocator::{AllocatorError, clock_total_u128};
@@ -31,6 +32,9 @@ use allocator::{AllocatorError, clock_total_u128};
 pub(crate) use contract::BufferConstraint;
 pub(crate) use contract::{RateGoal, RateRequest, StreamExtent};
 pub(crate) use ledger::{ClockReconciliation, Ledger};
+use predictor::{
+    KALMAN_P0_Q16, KALMAN_R_OBS_Q16, exp2_q16, kalman_log_update, log2_q8, screen_divisor,
+};
 pub(crate) use reservoir::Reservoir;
 
 /// The kind of frame the encoder will code.
@@ -298,10 +302,10 @@ fn step(qindex: u16, bit_depth: BitDepth) -> u64 {
 /// At the complexity floor only the cost of modes and vectors is known.
 #[inline(never)]
 fn divisor(qindex: u16, info: &FramePlanInfo, screen: bool) -> u64 {
-    let step = step(qindex, info.bit_depth);
     if screen {
-        return (step << 16).isqrt();
+        return screen_divisor(qindex, info.bit_depth);
     }
+    let step = step(qindex, info.bit_depth);
     if class(info) != CLASSES - 1 || info.complexity <= info.min_complexity {
         return step;
     }
@@ -413,6 +417,10 @@ pub struct Vbr {
     drift_limits: (i64, i64),
     /// The models of natural and of screen content.
     model_q8: [[[Option<u64>; 2]; CLASSES]; 2],
+    /// Kalman posterior variance per `[screen][class][flat]` bucket in Q16.
+    kalman_var_q16: [[[u32; 2]; CLASSES]; 2],
+    /// Smoothed shared natural inter log-offset in Q8 (`[detail, flat]`) for hierarchical warm-starts.
+    shared_inter_offset_q8: [Option<i64>; 2],
     is_screen: bool,
     /// Detailed inter residuals in all planned frames of the screen key's group.
     screen_motion: bool,
@@ -482,6 +490,8 @@ impl Vbr {
             horizon,
             drift_limits,
             model_q8: [[[None; 2]; CLASSES]; 2],
+            kalman_var_q16: [[[KALMAN_P0_Q16; 2]; CLASSES]; 2],
+            shared_inter_offset_q8: [None; 2],
             is_screen: false,
             screen_motion: false,
             opening_complexity: 0,
@@ -604,12 +614,17 @@ impl Vbr {
                 i128::try_from(max_window).unwrap_or(i128::MAX)
             };
             let tail_tolerance = window_target
-                .saturating_mul(3)
-                .max(self.target_range(0, total_frames) / 50);
-            let tail_floor = if window.len() <= 2
+                .saturating_mul(4)
+                .max(self.target_range(0, total_frames) / 25);
+            let floor_bits = if window.len() <= 2 {
+                min_window
+            } else {
+                (window.len() as u128 * 256).min(min_window)
+            };
+            let tail_floor = if window.len() <= 8
                 && free_bits >= -i128::try_from(tail_tolerance).unwrap_or(i128::MAX)
             {
-                i128::try_from(min_window).unwrap_or(i128::MAX)
+                i128::try_from(floor_bits).unwrap_or(i128::MAX)
             } else {
                 0
             };
@@ -703,10 +718,16 @@ impl Vbr {
     }
 
     /// The coefficient of a class of natural frames before its first frame. An inter
-    /// layer takes the error of the initial value in the layer below: the two errors
-    /// have the same cause, the content.
+    /// layer takes the shared hierarchical inter log-offset when learned, falling back
+    /// to the layer below when uninitialized.
     fn initial_model(&self, class: usize, is_flat: bool, depth: u8) -> u64 {
         let initial = INITIAL_MODEL_Q8[class];
+        if class >= 1
+            && let Some(off_q8) = self.shared_inter_offset_q8[usize::from(is_flat)]
+        {
+            let scaled = (u128::from(initial << depth) * u128::from(exp2_q16(off_q8))) >> 16;
+            return u64::try_from(scaled).unwrap_or(u64::MAX).max(1);
+        }
         let lower = (1..class).rev().find_map(|lower| {
             let [detail, flat] = self.model_q8[0][lower];
             Some((lower, flat.filter(|_| is_flat).or(detail)?))
@@ -737,13 +758,15 @@ impl Vbr {
         }
         let screen = self.screen_model(&frame);
         let reference = self.base_reference.filter(|_| !screen);
+        let pred_bits = self.predict_from(reference, &frame, stats.qp);
         if frame.layer == 0 {
             self.base_reference = Some(stats.qp);
         }
+        let cls = class(&frame);
         let div = u128::from(divisor(stats.qp, &frame, screen));
-        let weight = u128::from(stats.bits) * div;
         let flat = is_flat(&frame);
         if screen {
+            let weight = u128::from(stats.bits) * div;
             if frame.frame_type == FrameType::Key || !flat {
                 self.screen_ref_qp = stats.qp;
             } else if stats.qp < self.screen_ref_qp {
@@ -768,10 +791,34 @@ impl Vbr {
             }
         }
         let complexity = coded_complexity(&frame, stats.qp, reference);
-        let observed = (weight << 8) / u128::from(complexity);
-        let model = &mut self.model_q8[usize::from(screen)][class(&frame)][usize::from(flat)];
-        let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
-        *model = Some(u64::try_from(blended).unwrap_or(u64::MAX));
+        let observed = ((u128::from(stats.bits) * div) << 8) / u128::from(complexity);
+        let model = &mut self.model_q8[usize::from(screen)][cls][usize::from(flat)];
+        let var = &mut self.kalman_var_q16[usize::from(screen)][cls][usize::from(flat)];
+        let has_shared =
+            !screen && cls >= 1 && self.shared_inter_offset_q8[usize::from(flat)].is_some();
+        let k_new = if screen {
+            let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
+            u64::try_from(blended).unwrap_or(u64::MAX).max(1)
+        } else if let Some(k_old) = *model {
+            kalman_log_update(k_old, var, stats.bits, pred_bits)
+        } else {
+            *var = if has_shared {
+                KALMAN_P0_Q16 / 2
+            } else {
+                KALMAN_R_OBS_Q16 as u32
+            };
+            u64::try_from(observed).unwrap_or(u64::MAX).max(1)
+        };
+        *model = Some(k_new);
+        if !screen && cls >= 1 {
+            let prior = INITIAL_MODEL_Q8[cls] << (frame.bit_depth.bits() - 8);
+            let bucket_off_q8 = log2_q8(k_new.max(1)) - log2_q8(prior);
+            let shared = &mut self.shared_inter_offset_q8[usize::from(flat)];
+            *shared = Some(match *shared {
+                Some(prev) => (7 * prev + 3 * bucket_off_q8) / 10,
+                None => bucket_off_q8,
+            });
+        }
         Some(frame)
     }
 
@@ -1135,7 +1182,7 @@ impl Vbr {
             let Some(wb_key) = win_bits(b).filter(|&bits| all_flat || bits <= win_budget) else {
                 return false;
             };
-            let d = u128::from(divisor(b, first, true)).max(1);
+            let d = u128::from(screen_divisor(b, first.bit_depth)).max(1);
             let future_bits = future.saturating_mul(avg_inter / d + key_reserve_w / d);
             u128::from(wb_key).saturating_add(future_bits) <= proj_budget
         });
@@ -1209,10 +1256,19 @@ impl RateController for Vbr {
             if first.scene_cut {
                 self.base_reference = None;
                 self.model_q8[usize::from(first.is_screen)] = [[None; 2]; CLASSES];
+                self.kalman_var_q16[usize::from(first.is_screen)] = [[KALMAN_P0_Q16; 2]; CLASSES];
                 self.screen_ref_qp = u16::MAX;
                 if first.is_screen {
                     self.screen_inter_weight = 0;
                     self.screen_inter_count = 0;
+                } else {
+                    self.shared_inter_offset_q8 = [None; 2];
+                }
+            } else {
+                for slot in &mut self.kalman_var_q16[usize::from(first.is_screen)] {
+                    for v in slot {
+                        *v = (*v).max(KALMAN_P0_Q16 / 2);
+                    }
                 }
             }
             self.screen_repeated_rows = first.is_screen && first.repeated_rows;
@@ -1778,13 +1834,6 @@ impl RateController for Cbr {
         self.add_to_last(bits);
         self.vbr.update_repeat(bits, display_index);
     }
-}
-
-/// `log2(x)` in Q8, linear between powers of two; `0` for `x <= 1`.
-fn log2_q8(x: u64) -> i64 {
-    let k = x.max(1).ilog2();
-    let mantissa = if k >= 8 { x >> (k - 8) } else { x << (8 - k) };
-    i64::from(k) * 256 + (mantissa & 0xff) as i64
 }
 
 /// Retries of one frame that [`recode_qindex`] aims freely; each later retry rises
