@@ -99,7 +99,6 @@ fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitD
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_pc_wiener() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.without_avx512();
     let base = Fixture {
         workload_id: "",
         descriptor: "",
@@ -114,8 +113,13 @@ fn kernel_timing_pc_wiener() {
         (16usize, 16usize),
         (32, 32),
         (64, 64),
+        (128, 8),
+        (128, 56),
         (128, 64),
+        (256, 8),
+        (256, 56),
         (256, 64),
+        (512, 56),
         (512, 64),
     ] {
         const GUARD: u8 = u8::MAX;
@@ -135,7 +139,15 @@ fn kernel_timing_pc_wiener() {
         let skip: Vec<u8> = (0..skip_stride * skip_stride)
             .map(|idx| ((idx & 1) as u8) ^ u8::from((idx / skip_stride) % 3 == 1))
             .collect();
-        let (stride, isa) = (tx_skip::sums_stride(cells), backend.kind().as_str());
+        let stride = tx_skip::sums_stride(cells);
+        let backend = resolved.without_avx512();
+        #[cfg(target_arch = "x86_64")]
+        let backend = if tx_skip::wide_rows_token(resolved, stride, rows).is_some() {
+            resolved
+        } else {
+            backend
+        };
+        let isa = backend.kind().as_str();
         let fixture = Fixture {
             workload_id: &label,
             descriptor: &format!(
@@ -319,22 +331,25 @@ fn skip_sums_match_clipped_and_aligned_grids() {
         for bit in &mut grid {
             *bit &= 1;
         }
-        for cells in [1, 4, 7, 16, 17, 32, 64, 128] {
+        for (cells, rows) in [1, 4, 7, 16, 17, 32, 48, 64, 96, 128]
+            .into_iter()
+            .flat_map(|cells| [2, 3, 14, ROWS].map(|rows| (cells, rows)))
+        {
             for (x, y) in [(0, 0), (4, 1), (60, 2), (64, 3), (64, 0)] {
                 let params = PcWienerClassifyParams {
                     x: x as isize,
                     y: y as isize,
                     block_start_x: x & !63,
                     block_end_x: x + 4 * cells - 1,
-                    luma_stripe_end_y: y + 4 * ROWS - 1,
-                    tile_end_y: y + 4 * ROWS - 1,
-                    ..classify_params(4 * cells, 4 * ROWS, BitDepth::Eight, 110)
+                    luma_stripe_end_y: y + 4 * rows - 1,
+                    tile_end_y: y + 4 * rows - 1,
+                    ..classify_params(4 * cells, 4 * rows, BitDepth::Eight, 110)
                 };
                 let sums = tx_skip::window_sums(
                     backend,
                     &params,
                     cells,
-                    ROWS,
+                    rows,
                     &mut |run| Ok(skip_run(&grid, STRIDE, run)),
                     &mut scratch,
                 )

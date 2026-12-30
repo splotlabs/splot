@@ -186,7 +186,9 @@ where
         scratch,
         subclasses,
         output,
-        &mut tx_skip,
+        &mut |buffer| {
+            tx_skip::window_sums(backend, params, cell_cols, cell_rows, &mut tx_skip, buffer)
+        },
     );
     if let Err(error) = result {
         output.clear();
@@ -282,7 +284,7 @@ fn padded_source_region<'a, T: ReconSample>(
     Ok((sliced, region_col))
 }
 
-fn classify_grid_from_cache<'g>(
+fn classify_grid_from_cache(
     backend: SimdBackend,
     params: &PcWienerClassifyParams,
     cell_cols: usize,
@@ -292,7 +294,7 @@ fn classify_grid_from_cache<'g>(
     scratch: &mut PcWienerClassifyScratch,
     subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
     output: &mut Vec<u8>,
-    tx_skip: &mut dyn FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
+    skip_windows: &mut dyn FnMut(&mut Vec<u8>) -> Result<&[u8]>,
 ) -> Result<()> {
     let cached = |lut: &SubclassLut| lut.0.is_some_and(|key| core::ptr::eq(key, subclasses));
     if !cached(&scratch.luts[usize::from(scratch.recent_lut)]) {
@@ -333,14 +335,7 @@ fn classify_grid_from_cache<'g>(
     }) {
         return Err(bounds_err("PC-Wiener block span"));
     }
-    let skip_sums = tx_skip::window_sums(
-        backend,
-        params,
-        cell_cols,
-        cell_rows,
-        tx_skip,
-        &mut scratch.skip_sums,
-    )?;
+    let skip_sums = skip_windows(&mut scratch.skip_sums)?;
     let skip_stride = tx_skip::sums_stride(cell_cols);
     let plan = PooledPlan::new(geo.feature_width / 2, pooled_feature_columns(geo)?);
     let plane_width = 16 * (cell_cols.div_ceil(8) + 1);
