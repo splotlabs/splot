@@ -56,6 +56,18 @@ fn kernel_timing_word_interpolation() {
         production_dispatch: false,
     };
     register_prediction(
+        "dispatch",
+        &Fixture {
+            source: KernelSource::Composite,
+            production_dispatch: true,
+            ..fix
+        },
+        input,
+        "subpel.word.predict",
+        4,
+        |blk, sink| block::kernels(resolved, blk, sink, None),
+    );
+    register_prediction(
         "shared",
         &fix,
         input,
