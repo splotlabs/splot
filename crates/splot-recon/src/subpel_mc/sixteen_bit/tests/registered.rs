@@ -217,6 +217,18 @@ fn register_prediction(
         ("vertical", [8, 8], EightTap, [0, 640]),
         ("horizontal", [16, 8], EightTapSmooth, [320, 0]),
         ("vertical", [16, 8], EightTap, [0, 640]),
+        ("horizontal-bilinear", [4, 8], Bilinear, [320, 0]),
+        ("horizontal-bilinear", [8, 8], Bilinear, [320, 0]),
+        ("horizontal", [8, 8], EightTap, [320, 0]),
+        ("horizontal-sharp", [8, 8], EightTapSharp, [320, 0]),
+        ("vertical-bilinear", [4, 8], Bilinear, [0, 640]),
+        ("vertical", [4, 4], EightTap, [0, 640]),
+        ("vertical", [4, 8], EightTap, [0, 640]),
+        ("vertical-sharp", [4, 8], EightTapSharp, [0, 640]),
+        ("vertical-bilinear", [8, 8], Bilinear, [0, 640]),
+        ("vertical-smooth", [8, 8], EightTapSmooth, [0, 640]),
+        ("vertical-sharp", [8, 8], EightTapSharp, [0, 640]),
+        ("bilinear", [4, 8], Bilinear, [384, 640]),
         ("two-pass", [4, 4], EightTap, [320, 640]),
         ("two-pass", [4, 8], EightTap, [320, 640]),
         ("two-pass", [8, 4], EightTap, [320, 640]),
@@ -275,38 +287,59 @@ fn register_prediction(
             |output, stride| predict(black_box(&blk), &mut Sink::Prep { output, stride }),
             || (prep(input, &prm), ()),
         );
-        if selected_case(&format!("{wl}/average-weighted/{var}")) {
-            let p0 = prep(input, &first);
-            let afix = Fixture {
-                input_fingerprint: fingerprint(
-                    input
-                        .iter()
-                        .flat_map(|v| v.to_le_bytes())
-                        .chain(p0.iter().flat_map(|v| v.to_le_bytes())),
-                ),
-                ..fix
-            };
-            case.check(
-                "average-weighted",
-                &afix,
-                &[pos(&first), pos(&prm)],
-                WORD_GUARD,
-                Some(WEIGHT),
-                |output, stride| {
-                    predict(
-                        black_box(&blk),
-                        &mut Sink::AverageWide {
-                            pred0: black_box(&p0),
-                            forward: i32::from(WEIGHT),
-                            output,
-                            stride,
-                            max: MAX,
+        let narrow = |v: i32| (v - crate::subpel_mc::COMPOUND_BIAS_10BIT) as i16;
+        case.check(
+            "prep-narrow",
+            &fix,
+            &[pos(&prm)],
+            i16::MIN,
+            None,
+            |output, stride| predict(black_box(&blk), &mut Sink::PrepNarrow { output, stride }),
+            || (prep(input, &prm).into_iter().map(narrow).collect(), ()),
+        );
+        macro_rules! average {
+            ($name:literal, $sink:ident, $pack:expr) => {
+                if selected_case(&format!(concat!("{}/", $name, "/{}"), wl, var)) {
+                    let first_samples = prep(input, &first);
+                    let p0 = $pack(&first_samples);
+                    let afix = Fixture {
+                        input_fingerprint: fingerprint(
+                            input
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .chain(p0.iter().flat_map(|v| v.to_le_bytes())),
+                        ),
+                        ..fix
+                    };
+                    case.check(
+                        $name,
+                        &afix,
+                        &[pos(&first), pos(&prm)],
+                        WORD_GUARD,
+                        Some(WEIGHT),
+                        |output, stride| {
+                            predict(
+                                black_box(&blk),
+                                &mut Sink::$sink {
+                                    pred0: black_box(&p0),
+                                    forward: i32::from(WEIGHT),
+                                    output,
+                                    stride,
+                                    max: MAX,
+                                },
+                            )
                         },
+                        || (blend(first_samples.iter().copied(), prep(input, &prm)), ()),
                     );
-                },
-                || (blend(p0.iter().copied(), prep(input, &prm)), ()),
-            );
+                }
+            };
         }
+        average!("average-weighted", AverageWide, std::convert::identity);
+        average!(
+            "average-weighted-narrow",
+            AverageWideNarrow,
+            |p: &[i32]| p.iter().copied().map(narrow).collect::<Vec<_>>()
+        );
     }
 }
 
