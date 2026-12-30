@@ -1228,6 +1228,7 @@ impl Encoder {
                 grid: (cols, rows, self.lookahead.block_luma()),
                 strength: self.row.tpl_delta_q,
                 xpsnr_aq: self.row.xpsnr_aq,
+                is_screen: self.lookahead.is_screen,
                 frames: self.block_importance.clone(),
             });
         }

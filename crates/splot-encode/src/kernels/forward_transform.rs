@@ -904,29 +904,53 @@ fn transpose8<S: Simd>(rows: [i32x8<S>; 8]) -> [i32x8<S>; 8] {
     )
 }
 
-/// Register-resident square 2D forward transform for 4x4 and 8x8 blocks with a
-/// symmetric row matrix.
+/// Register-resident square transform for a 4×4 block.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn forward_square_in_reg<S: Simd, V: Lanes<S>, const N: usize>(
-    simd: S,
-    tx: &ForwardTransform2d,
-    input: &[i32],
-    coeffs: &mut [i32],
-    transpose: fn([V; N]) -> [V; N],
-) {
-    let mut rows = transpose(lanes_from_fn(
+fn forward_four<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], coeffs: &mut [i32]) {
+    let mut rows = transpose4(lanes_from_fn(
         #[inline(always)]
-        |r| V::from_slice(simd, &input[r * N..r * N + N]),
+        |r| i32x4::from_slice(simd, &input[r * 4..r * 4 + 4]),
     ));
-    let mut mid = [V::splat(simd, 0); N];
-    transform_in_scope::<S, V>(tx.row, &mut rows, &mut mid, tx.row_shift, true);
-    let mut cols = transpose(mid);
-    let mut out = [V::splat(simd, 0); N];
-    transform_in_scope::<S, V>(tx.col, &mut cols, &mut out, tx.col_shift, false);
-    for (dst, v) in coeffs.chunks_exact_mut(N).zip(out) {
+    let mut mid = [i32x4::splat(simd, 0); 4];
+    transform_in_scope::<S, i32x4<S>>(tx.row, &mut rows, &mut mid, tx.row_shift, false);
+    let mut cols = transpose4(mid);
+    let mut out = [i32x4::splat(simd, 0); 4];
+    transform_in_scope::<S, i32x4<S>>(tx.col, &mut cols, &mut out, tx.col_shift, false);
+    for (dst, v) in coeffs.chunks_exact_mut(4).zip(out) {
         v.store_slice(dst);
     }
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn pass_eight<S: Simd, const NARROW: bool>(
+    simd: S,
+    matrix: &ForwardMatrix,
+    mut values: [i32x8<S>; 8],
+    shift: Shift,
+) -> [i32x8<S>; 8] {
+    if let MatrixPlan::Symmetric { weights } = &matrix.plan {
+        return dct8::<S, _, NARROW>(&values, (weights, 0), shift);
+    }
+    let mut out = [i32x8::splat(simd, 0); 8];
+    transform_in_scope::<S, _>(matrix, &mut values, &mut out, shift, NARROW);
+    out
+}
+
+#[inline(never)]
+fn forward_eight<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], coeffs: &mut [i32]) {
+    splot_core::in_scope!(simd, {
+        let rows = transpose8(lanes_from_fn(
+            #[inline(always)]
+            |r| i32x8::from_slice(simd, &input[r * 8..r * 8 + 8]),
+        ));
+        let mid = pass_eight::<S, PAIRS>(simd, tx.row, rows, tx.row_shift);
+        let out = pass_eight::<S, false>(simd, tx.col, transpose8(mid), tx.col_shift);
+        for (dst, v) in coeffs.chunks_exact_mut(8).zip(out) {
+            v.store_slice(dst);
+        }
+    });
 }
 
 /// The lanes of one 1D pass: one row or column of the block in each lane.
@@ -1249,17 +1273,17 @@ fn forward_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], coef
         }
         return;
     }
+    if w == 4 && h == 4 && !matches!(tx.row.plan, MatrixPlan::Diagonal(_)) {
+        return forward_four(simd, tx, input, coeffs);
+    }
     let by_rows = match tx.row.plan {
         MatrixPlan::Symmetric { .. } => true,
         MatrixPlan::Dense { .. } => PAIRS && w > 4 && h > 4,
         MatrixPlan::Diagonal(_) => false,
     };
     if by_rows {
-        if w == 4 && h == 4 {
-            return forward_square_in_reg::<S, i32x4<S>, 4>(simd, tx, input, coeffs, transpose4);
-        }
         if w == 8 && h == 8 {
-            return forward_square_in_reg::<S, i32x8<S>, 8>(simd, tx, input, coeffs, transpose8);
+            return forward_eight(simd, tx, input, coeffs);
         }
         if let MatrixPlan::Diagonal(scale) = tx.col.plan {
             return if h == 4 {

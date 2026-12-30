@@ -516,8 +516,11 @@ impl Vbr {
         }
     }
 
-    /// Allocates bits in proportion to the `first_pass` sizes. Frames past
-    /// the end use the mean budget. All frames use it if the sum is zero.
+    /// Allocates the target budget across `first_pass` using weights damped
+    /// toward the pass mean: zero-size frames receive weight zero, and positive
+    /// frames average their size with the mean (`mean = (sum / len).max(1)`).
+    /// Empty or uniform `first_pass` slices use one-pass uniform allocation,
+    /// and frames past the end use the mean budget.
     #[inline(never)]
     #[must_use]
     pub fn with_first_pass(mut self, first_pass: &[u64]) -> Self {
@@ -528,7 +531,18 @@ impl Vbr {
             .is_some_and(|(&first, rest)| rest.iter().any(|&bits| bits != first));
         if differential {
             let target = clock_total_u128(first_pass.len() as u64, self.bps, self.frame_rate);
-            let weights: Vec<u128> = first_pass.iter().map(|&bits| u128::from(bits)).collect();
+            let total: u128 = first_pass.iter().map(|&bits| u128::from(bits)).sum();
+            let mean_fp = (total / first_pass.len() as u128).max(1);
+            let weights: Vec<u128> = first_pass
+                .iter()
+                .map(|&bits| {
+                    if bits == 0 {
+                        0
+                    } else {
+                        (u128::from(bits).saturating_add(mean_fp) >> 1).max(1)
+                    }
+                })
+                .collect();
             let durations = vec![1u128; first_pass.len()];
             let floors = vec![0u128; first_pass.len()];
             let caps = vec![u128::from(MAX_FRAME_BITS); first_pass.len()];

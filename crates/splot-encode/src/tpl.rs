@@ -158,6 +158,7 @@ pub(crate) struct BlockImportance {
     pub(crate) strength: u8,
     /// The `xpsnr_aq` strength in percent.
     pub(crate) xpsnr_aq: u8,
+    pub(crate) is_screen: bool,
     /// [`TplFrame::block_importance`] by display index.
     pub(crate) frames: BTreeMap<u64, Vec<BlockLog>>,
 }
@@ -171,6 +172,7 @@ impl BlockImportance {
             grid: self.grid,
             strength: if plan.layer == 0 { self.strength } else { 0 },
             xpsnr_aq: self.xpsnr_aq,
+            is_screen: self.is_screen,
         })
     }
 }
@@ -384,12 +386,13 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                 grid: (cols, rows, lookahead.block_luma()),
                 strength: 0,
                 xpsnr_aq: options.xpsnr_aq,
+                is_screen: lookahead.is_screen,
             };
             TplFrame {
                 display_index: frame.display_index,
                 complexity,
                 moved_complexity: if options.xpsnr_aq > 0 && !passed.importance.is_empty() {
-                    importance.moved_complexity(&passed.costs, lookahead.is_screen)
+                    importance.moved_complexity(&passed.costs)
                 } else {
                     complexity
                 },
@@ -643,45 +646,20 @@ pub(crate) fn quant_of(lambda_log2: i32) -> (i16, i16) {
     (offset as i16, lambda as i16)
 }
 
-/// Aligns per-superblock `(offset, lambda_log2)` tuples onto the `delta_q_res`
-/// step grid (`step = 1 << delta_q_res`) matching sequential differential
-/// coding, clearing `lambda_log2` whenever the final offset is `0`. Returns
-/// `false` if every superblock snaps to `0`.
-pub(crate) fn snap_delta_q_grid(quant: &mut [(i16, i16)], delta_q_res: u8) -> bool {
+/// Rounds each qindex offset to the `delta_q_res` steps from the one before it, as
+/// `delta_q_abs` codes them; half a step stays. The lambda, whose move costs no bits,
+/// follows a rounded offset unless `keeps_lambda`.
+fn snap_delta_q_grid(quant: &mut [(i16, i16)], delta_q_res: u8, keeps_lambda: bool) {
     let step = 1i16 << delta_q_res;
-    let half_step = step >> 1;
-    if quant.iter().all(|&(offset, _)| offset.abs() <= half_step) {
-        return false;
+    let mut coded = 0i16;
+    for (offset, lambda_log2) in quant {
+        let diff = *offset - coded;
+        coded += (diff + diff.signum() * ((step - 1) / 2)) / step * step;
+        if !keeps_lambda && (coded == 0 || coded != *offset) {
+            *lambda_log2 = quant_of(i32::from(coded) * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i32).1;
+        }
+        *offset = coded;
     }
-    if step > 1 {
-        let mut coded = 0i16;
-        for sb_quant in quant.iter_mut() {
-            let diff = sb_quant.0 - coded;
-            let steps = if diff.abs() <= half_step {
-                0
-            } else if diff > 0 {
-                (diff + half_step - 1) / step
-            } else {
-                -(((-diff) + half_step - 1) / step)
-            };
-            coded += steps * step;
-            if coded == 0 {
-                *sb_quant = (0, 0);
-            } else if coded != sb_quant.0 {
-                *sb_quant = quant_of(i32::from(coded) * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i32);
-            }
-        }
-        if quant.iter().all(|&(offset, _)| offset == 0) {
-            return false;
-        }
-    } else {
-        for sb_quant in quant.iter_mut() {
-            if sb_quant.0 == 0 {
-                *sb_quant = (0, 0);
-            }
-        }
-    }
-    true
 }
 
 /// The lambda move in Q8 octaves of each source-activity segment
@@ -1227,10 +1205,25 @@ mod tests {
         assert_eq!(post_key, [Some(16), Some(9), None, None]);
     }
 
+    /// Offsets move by whole steps from the one before. A lambda stays or follows them.
     #[test]
-    fn snap_delta_q_grid_clears_zero_offset_lambda_at_step_one() {
-        let mut quant = vec![(0, 12), (-1, -18), (0, -9)];
-        assert!(snap_delta_q_grid(&mut quant, 0));
-        assert_eq!(quant, vec![(0, 0), (-1, -18), (0, 0)]);
+    fn offsets_snap_to_the_steps() {
+        let snapped = |offsets: [i16; 5], res| {
+            let quant = offsets.map(|offset| (offset, 7));
+            let [mut kept, mut follows] = [quant; 2];
+            snap_delta_q_grid(&mut kept, res, true);
+            snap_delta_q_grid(&mut follows, res, false);
+            assert_eq!(kept.map(|(_, lambda)| lambda), [7; 5]);
+            for ((was, _), (offset, lambda)) in quant.into_iter().zip(follows) {
+                let moved = quant_of(i32::from(offset) * 256 / 12).1;
+                let stays = offset != 0 && offset == was;
+                assert_eq!(lambda, if stays { 7 } else { moved });
+            }
+            assert_eq!(kept.map(|q| q.0), follows.map(|q| q.0));
+            kept.map(|(offset, _)| offset)
+        };
+        assert_eq!(snapped([0, -1, 0, 5, 4], 0), [0, -1, 0, 5, 4]);
+        assert_eq!(snapped([2, 3, 2, -1, -2], 2), [0, 4, 4, 0, 0]);
+        assert_eq!(snapped([-3, -6, -7, 9, 6], 2), [-4, -4, -8, 8, 8]);
     }
 }
