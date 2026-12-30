@@ -25,6 +25,10 @@ pub(crate) enum Sink<'a> {
     Prep {
         output: &'a mut [i32],
         stride: usize,
+        #[cfg_attr(
+            not(target_arch = "x86_64"),
+            expect(dead_code, reason = "x86_64 narrow_sink")
+        )]
         max: u16,
     },
     PrepNarrow {

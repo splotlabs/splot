@@ -18,29 +18,30 @@ pub(super) fn predict(t: Avx2, block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bo
 }
 
 #[inline]
-fn admits_put_cell(block: &Block<'_, u8>) -> bool {
-    let size = block.w;
-    let filtered = block.horizontal.is_some() || block.vertical.is_some();
-    let narrow = size == 4 && block.horizontal.is_some_and(|taps| taps.count > 2);
-    block.h == size && (size == 4 || size == 8) && filtered && !narrow
+fn admits_put_cell(b: &Block<'_, u8>) -> bool {
+    let ok = (b.horizontal.is_some() || b.vertical.is_some())
+        && (b.w != 4 || b.horizontal.is_none_or(|t| t.count <= 2));
+    b.h == b.w && matches!(b.w, 4 | 8) && ok
 }
 
-pub(in crate::subpel_mc) fn put(
-    t: Avx2,
-    block: &Block<'_, u8>,
-    output: &mut [u8],
-    stride: usize,
-) -> bool {
-    if admits_put_cell(block) && cell::put(t, block, block.w, output, stride) {
-        return true;
-    }
-    fits(block)
-        .then(|| put_on(t, block, output, stride))
-        .is_some()
+macro_rules! declare_byte_put {
+    ($($variant:literal => { id: $id:literal, isa: $isa:literal, features: [$($f:literal),+ $(,)?], constraints: $c:literal, admits: $admits:expr, call: $call:expr $(,)? }),+ $(,)?) => {
+        pub(in crate::subpel_mc) fn put(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
+            $(if ($admits)(block) && ($call)(t, block, output, stride) { return true; })+
+            false
+        }
+        #[cfg(test)]
+        pub(in crate::subpel_mc) const BYTE_PUT_KERNELS: &[tests::BytePutEntry] = &[$(tests::BytePutEntry { variant: $variant, id: $id, isa: $isa, admits: $admits, call: $call }),+];
+    };
+}
+
+declare_byte_put! {
+    "cell" => { id: "subpel.byte-put.cell.avx2", isa: "avx2", features: ["avx2"], constraints: "4x4|8x8 filtered; w=4 requires h_taps<=2; cell may decline", admits: admits_put_cell, call: |t, b, o, s| cell::put(t, b, b.w, o, s) },
+    "strips" => { id: "subpel.byte-put.strips.avx2", isa: "avx2", features: ["avx2"], constraints: "w>=16 or (even h and (w==4 or w>=8))", admits: fits, call: |t, b, o, s| { put_on(t, b, o, s); true } },
 }
 
 #[cfg(test)]
-pub(in crate::subpel_mc) use tests::{BYTE_PUT_KERNELS, selected_byte_put};
+pub(in crate::subpel_mc) use tests::selected_byte_put;
 
 pub(super) fn put_pair(
     t: Avx2,
@@ -931,26 +932,6 @@ mod tests {
         pub(in crate::subpel_mc) admits: fn(&Block<'_, u8>) -> bool,
         pub(in crate::subpel_mc) call: fn(Avx2, &Block<'_, u8>, &mut [u8], usize) -> bool,
     }
-
-    pub(in crate::subpel_mc) const BYTE_PUT_KERNELS: &[BytePutEntry] = &[
-        BytePutEntry {
-            variant: "cell",
-            id: "subpel.byte-put.cell.avx2",
-            isa: "avx2",
-            admits: admits_put_cell,
-            call: |t, b, o, s| cell::put(t, b, b.w, o, s),
-        },
-        BytePutEntry {
-            variant: "strips",
-            id: "subpel.byte-put.strips.avx2",
-            isa: "avx2",
-            admits: fits,
-            call: |t, b, o, s| {
-                put_on(t, b, o, s);
-                true
-            },
-        },
-    ];
 
     pub(in crate::subpel_mc) fn selected_byte_put(
         t: Avx2,
