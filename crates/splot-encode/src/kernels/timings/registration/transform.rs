@@ -21,6 +21,7 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], resi
     fsc_magnitudes(depth, residual);
     tcq::register_trellis(depth, residual);
     residual_energy_f32(depth, residual);
+    limited_energy(depth, residual);
     screen_energy(depth, residual);
     palette_loss(depth, source);
 }
@@ -214,6 +215,39 @@ fn lossless(depth: BitDepth, source: &[u16]) {
                 )
                 .unwrap();
                 assert_eq!(restored, input, "{label}, inverse round trip");
+            },
+        );
+    }
+}
+
+fn limited_energy(depth: BitDepth, residual: &[i32]) {
+    let backend = crate::test_simd_backend();
+    let limit = 16_384.125f32;
+    for n in [8, 16, 24, 32, 56, 64, 72, 80, 128, 256, 512, 1024] {
+        let values = &residual[..n];
+        let case = Workload::new(
+            depth,
+            &format!("limited_energy/{n}"),
+            "limited-energy",
+            format_args!(r#""coefficients":{n},"limit":{limit},"blocks_per_call":1"#),
+            || fingerprint(values.iter().copied().flat_map(i32::to_le_bytes)),
+        );
+        case.entry(
+            "encoder-limited-energy",
+            || (),
+            |()| {
+                let mut capped = [0.0f32; 8];
+                let mut total = [0.0f32; 8];
+                for (i, &coeff) in values.iter().enumerate() {
+                    let square = coeff as f32 * coeff as f32;
+                    capped[i % 8] += square.min(limit);
+                    total[i % 8] += square;
+                }
+                [capped, total].map(|lanes| lanes.iter().sum::<f32>().to_bits())
+            },
+            |()| {
+                crate::kernels::limited_energy(backend, black_box(values), black_box(limit))
+                    .map(f32::to_bits)
             },
         );
     }
