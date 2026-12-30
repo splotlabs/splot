@@ -300,8 +300,8 @@ impl Drop for Ending<'_> {
 
 /// Searches the shape `above` from `start`, once more each time that another search changed what
 /// this one read.
-async fn search_again<'a, S: SharesShapes<'a>>(
-    trial: &mut S,
+async fn search_again<'a>(
+    trial: &mut dyn SharesShapes<'a>,
     (above, shared, link): (&Above, &Arc<SharedSearch>, &Arc<Link>),
     (workers, preset): (&TrialWorkers<'a>, &PresetParams),
     start: &SyntaxSnapshot,
@@ -372,7 +372,7 @@ async fn search_again<'a, S: SharesShapes<'a>>(
 
 /// A search that shares its shapes with other threads.
 pub(crate) trait SharesShapes<'b>:
-    PartitionSearch<Node = PartitionNode, Saved = SyntaxSnapshot, Error = TileWriterError>
+    PartitionSearch<Node = PartitionNode, Saved = SyntaxSnapshot, Error = TileWriterError> + Send
 {
     fn parts(&mut self) -> ShapeParts<'_, 'b>;
 }
@@ -901,7 +901,7 @@ impl<'b> ShapeParts<'_, 'b> {
     }
 }
 
-impl<'b, T: SharesShapes<'b>> ShapeHooks for T {
+impl<'b, T: SharesShapes<'b> + ?Sized> ShapeHooks for T {
     fn fork(
         &mut self,
         node: PartitionNode,

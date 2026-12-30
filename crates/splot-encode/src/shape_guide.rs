@@ -136,7 +136,7 @@ impl TrialCoder<'_, '_> {
         let mut helped = share(self);
         if let Some(first) = first {
             if helped.is_some() && self.sdp_roots(root).is_none() {
-                let shapes = candidates(self, root, preset, true)?;
+                let shapes = candidates(self as &dyn SharesShapes<'_>, root, preset, true)?;
                 let start = self.save(root, None)?;
                 self.parts().begin(root, shapes, &start)?;
             }
@@ -148,7 +148,14 @@ impl TrialCoder<'_, '_> {
                 helped = share(self);
             }
         }
-        let search = search_guided_with_memo(self, root, preset, lambda, levels, memo);
+        let search = search_guided_with_memo(
+            self as &mut dyn SharesShapes<'_>,
+            root,
+            preset,
+            lambda,
+            levels,
+            memo,
+        );
         run_search(helped.as_ref(), search)
     }
 }

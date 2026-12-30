@@ -315,7 +315,14 @@ fn staged_search(
     let mut parts = trial.parts();
     let helped = parts.share_search(inputs.preset, (lambda, levels.as_ref()), limits);
     let (preset, levels) = (inputs.preset, levels.as_ref());
-    let search = search_guided_with_memo(&mut trial, root, preset, lambda, levels, &mut memo);
+    let search = search_guided_with_memo(
+        &mut trial as &mut dyn SharesShapes<'_>,
+        root,
+        preset,
+        lambda,
+        levels,
+        &mut memo,
+    );
     let result = run_search(helped.as_ref(), search);
     trial.parts().end_tasks();
     coder.first_pass = first_pass;

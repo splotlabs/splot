@@ -305,7 +305,7 @@ pub(crate) fn alone<T>(search: impl Future<Output = T>) -> T {
 /// # Errors
 /// Returns the coder's errors.
 #[cfg(test)]
-pub(crate) fn search_partition<S: ShapeHooks>(
+pub(crate) fn search_partition<S: ShapeHooks + ?Sized>(
     coder: &mut S,
     node: S::Node,
     preset: &PresetParams,
@@ -320,7 +320,7 @@ pub(crate) fn search_partition<S: ShapeHooks>(
 /// # Errors
 /// Returns the coder's errors.
 #[cfg(test)]
-pub(crate) fn search_guided<S: ShapeHooks>(
+pub(crate) fn search_guided<S: ShapeHooks + ?Sized>(
     coder: &mut S,
     node: S::Node,
     preset: &PresetParams,
@@ -337,7 +337,7 @@ pub(crate) fn search_guided<S: ShapeHooks>(
 ///
 /// # Errors
 /// Returns the coder's errors.
-pub(crate) async fn search_guided_with_memo<S: ShapeHooks>(
+pub(crate) async fn search_guided_with_memo<S: ShapeHooks + ?Sized>(
     coder: &mut S,
     node: S::Node,
     preset: &PresetParams,
@@ -365,7 +365,7 @@ pub(crate) async fn search_guided_with_memo<S: ShapeHooks>(
 /// # Errors
 /// Returns the coder's errors.
 #[cfg(test)]
-pub(crate) fn search_visits<S: ShapeHooks>(
+pub(crate) fn search_visits<S: ShapeHooks + ?Sized>(
     coder: &mut S,
     node: S::Node,
     preset: &PresetParams,
@@ -606,7 +606,7 @@ pub(crate) const REGION_CHILD: usize = 8;
 pub(crate) const CHROMA_TREE: usize = 15;
 
 /// Whether `spent` in the node is under `bound` and under the costs that other threads found.
-fn affords<S: ShapeHooks>(coder: &mut S, bound: Option<u128>, spent: u128) -> bool {
+fn affords<S: ShapeHooks + ?Sized>(coder: &mut S, bound: Option<u128>, spent: u128) -> bool {
     bound.is_none_or(|bound| spent < bound) && coder.affords(spent)
 }
 
@@ -619,7 +619,7 @@ pub(crate) fn lower(a: Option<u128>, b: Option<u128>) -> Option<u128> {
 }
 
 /// Searches `node`; with `merge`, as one leaf that tries those choices.
-async fn search<S: ShapeHooks>(
+async fn search<S: ShapeHooks + ?Sized>(
     coder: &mut S,
     node: S::Node,
     preset: &PresetParams,
@@ -979,7 +979,7 @@ async fn search<S: ShapeHooks>(
 
 /// Searches `node`, the child `at.1` of the shape `at.0`, which costs `at.2` without it and the
 /// children after it. Only a search that can wait for another thread needs its state on the heap.
-async fn search_child<S: ShapeHooks>(
+async fn search_child<S: ShapeHooks + ?Sized>(
     coder: &mut S,
     at: (usize, usize, u128),
     node: S::Node,
@@ -1003,7 +1003,7 @@ async fn search_child<S: ShapeHooks>(
 
 /// Searches the shape `partition` of `node` with the nodes `children` under `bound`; `halves` are
 /// the choices that its two leaves try.
-pub(crate) async fn search_split<S: ShapeHooks>(
+pub(crate) async fn search_split<S: ShapeHooks + ?Sized>(
     coder: &mut S,
     (node, partition, children): (S::Node, Partition, &[S::Node]),
     (preset, lambda): (&PresetParams, Lambda),
@@ -1074,7 +1074,7 @@ pub(crate) async fn search_split<S: ShapeHooks>(
 /// and an `INTRA_REGION` coded from `start` with the luma children searched
 /// as the shared children are, under `bound`; leaves the coder in the state
 /// of the result. `split` when the node codes no `region_type`.
-async fn better_region<S: ShapeHooks>(
+async fn better_region<S: ShapeHooks + ?Sized>(
     coder: &mut S,
     (node, partition): (S::Node, Partition),
     (preset, lambda): (&PresetParams, Lambda),
@@ -1164,7 +1164,7 @@ fn first_leaf(tree: &PartitionTree) -> Option<LeafChoice> {
 
 /// Codes `node` as a leaf with the cheaper of `choices` into the live state;
 /// `None` when it can code neither.
-fn merge_leaf<S: PartitionSearch>(
+fn merge_leaf<S: PartitionSearch + ?Sized>(
     coder: &mut S,
     node: S::Node,
     lambda: Lambda,
@@ -1203,7 +1203,7 @@ fn cheap(cost: RdCost, (w, h): (u32, u32), lambda: Lambda, level: u8) -> bool {
 /// Codes `tree` at `node` into the live state, partition symbols before the
 /// children as the bitstream orders them, each leaf with `leaf`, which may
 /// change its choice; returns the cost.
-pub(crate) fn recode<S: PartitionSearch>(
+pub(crate) fn recode<S: PartitionSearch + ?Sized>(
     coder: &mut S,
     node: S::Node,
     tree: &mut PartitionTree,
@@ -1325,7 +1325,7 @@ fn quadtree_split<N>(candidates: &Candidates<N>, (w, h): (u32, u32)) -> Option<P
 /// finalized without normal window checks.
 #[cold]
 #[inline(never)]
-fn filter_fast_candidates<S: PartitionSearch>(
+fn filter_fast_candidates<S: PartitionSearch + ?Sized>(
     coder: &S,
     node: S::Node,
     levels: &Levels,
@@ -1658,7 +1658,7 @@ pub(crate) type Candidates<N> = Vec<(Partition, Vec<N>)>;
 /// The codable partitions of `node` inside the preset's block limits, `NONE`
 /// first and `SPLIT` second, with their children; extended shapes only when
 /// `extended`.
-pub(crate) fn candidates<S: PartitionSearch>(
+pub(crate) fn candidates<S: PartitionSearch + ?Sized>(
     coder: &S,
     node: S::Node,
     preset: &PresetParams,
