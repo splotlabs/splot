@@ -501,6 +501,19 @@ pub(crate) fn limited_energy(backend: SimdBackend, coeffs: &[i32], limit: f32) -
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn screen_energy_token(
+    backend: SimdBackend,
+    len: usize,
+) -> Option<fearless_simd::Avx512> {
+    if len >= 64 && len.is_multiple_of(16) {
+        backend.avx512_token()
+    } else {
+        None
+    }
+}
+
 /// Level cost and scaled energy over complete groups of eight samples or coefficients.
 pub(crate) fn screen_energy(
     backend: SimdBackend,
@@ -509,10 +522,7 @@ pub(crate) fn screen_energy(
     price: [f32; 2],
 ) -> [f32; 2] {
     #[cfg(target_arch = "x86_64")]
-    if values.len() >= 64
-        && values.len().is_multiple_of(16)
-        && let Some(simd) = backend.avx512_token()
-    {
+    if let Some(simd) = screen_energy_token(backend, values.len()) {
         return simd.vectorize(
             #[inline(always)]
             || {
