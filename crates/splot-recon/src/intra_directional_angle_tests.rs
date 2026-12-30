@@ -452,3 +452,158 @@ fn directional_avx512_matches_avx2_across_block_shapes() {
         }
     }
 }
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_directional_blocks() {
+    block_cases::<u8>(B8);
+    block_cases::<u16>(B10);
+}
+
+fn block_cases<T: ReconSample>(bd: BitDepth) {
+    use crate::kernel_timing::{Fixture, KernelSource, fingerprint, selected_case};
+    use std::hint::black_box;
+
+    let (policy, be) = crate::kernel_backend::policy_and_backend();
+    let (bits, max, guard) = (bd.bits(), bd.max_sample(), 165u16);
+    for &(lw, lh) in &[
+        (2, 2),
+        (2, 3),
+        (3, 2),
+        (3, 3),
+        (2, 4),
+        (4, 2),
+        (4, 4),
+        (5, 4),
+        (6, 4),
+        (4, 5),
+        (4, 6),
+    ] {
+        let sz = rect(lw, lh);
+        let (w, h) = (sz.width(), sz.height());
+        let st = w + 3;
+        let middle = w <= 16 && h <= 16;
+        let angles = if middle { [113, 135] } else { [67, 203] };
+        for degrees in angles {
+            for (filter, idif, mrl) in [("bilinear", false, 0), ("idif", true, 0), ("mrl", true, 2)]
+            {
+                if !middle && mrl != 0 {
+                    continue;
+                }
+                let wl = format!("recon/directional-block/{bits}bit/{w}x{h}/{degrees}/{filter}");
+                let label = format!("{wl}/dispatch");
+                if !selected_case(&label) {
+                    continue;
+                }
+                let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+                let cvt = |v: &[u16]| {
+                    v.iter()
+                        .map(|&x| T::try_from_u16(x).unwrap())
+                        .collect::<Vec<_>>()
+                };
+                let desc = format!(
+                    r#"{{"version":1,"parity":true,"bit_depth":{bits},"shape":[{w},{h}],"angle":{degrees},"idif":{idif},"mrl":{mrl},"stride":{st},"output_offset":1,"guard":{guard},"pixels_per_call":{}}}"#,
+                    w * h
+                );
+                let imp = format!("directional.block.{}.{}", T::TYPE_NAME, be.name());
+                let fixture = |edges: &[&[u16]]| Fixture {
+                    workload_id: &wl,
+                    descriptor: &desc,
+                    input_fingerprint: fingerprint(
+                        edges
+                            .iter()
+                            .flat_map(|edge| edge.iter().copied())
+                            .flat_map(u16::to_le_bytes),
+                    ),
+                    requested_policy: policy.as_str(),
+                    resolved_backend: be.name(),
+                    implementation: &imp,
+                    source: KernelSource::Composite,
+                    production_dispatch: true,
+                };
+                if middle {
+                    let angle = IntraMiddleDirectionalAngle::try_from_p_angle(degrees).unwrap();
+                    let extra = if idif { mrl + 4 } else { 1 };
+                    let left = fill_edge(h + extra, max, 3, &mut seed);
+                    let above = fill_edge(w + extra, max, if mrl == 0 { 3 } else { 2 }, &mut seed);
+                    let (l, a) = (cvt(&left), cvt(&above));
+                    let want = middle_oracle(bd, sz, angle, &left, &above, idif, mrl);
+                    directional_case::<T>(
+                        &label,
+                        &fixture(&[&left, &above]),
+                        (w, h, st, guard),
+                        &want,
+                        |buf| {
+                            let (l, a) = black_box((&l[..], &a[..]));
+                            if idif {
+                                mid_idif(be, bd, sz, angle, MidIe::both(l, a), mrl, buf, st)
+                            } else {
+                                mid_p(be, bd, sz, angle, MidE::both(l, a), buf, st)
+                            }
+                        },
+                    );
+                } else {
+                    let angle = IntraDirectionalAngle::try_from_p_angle(degrees).unwrap();
+                    let edge = fill_edge(w + h + 4 * usize::from(idif), max, 3, &mut seed);
+                    let samples = cvt(&edge);
+                    let want = one_sided_oracle(bd, sz, angle, &edge, idif, mrl);
+                    directional_case::<T>(
+                        &label,
+                        &fixture(&[&edge]),
+                        (w, h, st, guard),
+                        &want,
+                        |buf| {
+                            let edge = black_box(&samples[..]);
+                            if idif {
+                                let edges = if angle.uses_above_edge() {
+                                    OneIe::above(edge)
+                                } else {
+                                    OneIe::left(edge)
+                                };
+                                one_idif(be, bd, sz, angle, edges, mrl, buf, st)
+                            } else {
+                                let edges = if angle.uses_above_edge() {
+                                    OneE::above(edge)
+                                } else {
+                                    OneE::left(edge)
+                                };
+                                one_p(be, bd, sz, angle, edges, buf, st)
+                            }
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+fn directional_case<T: ReconSample>(
+    label: &str,
+    fixture: &crate::kernel_timing::Fixture<'_>,
+    (w, h, st, guard): (usize, usize, usize, u16),
+    want: &[u16],
+    mut run: impl FnMut(&mut [T]) -> Result<()>,
+) {
+    use crate::kernel_timing::checked_case;
+    let mut out = vec![T::try_from_u16(guard).unwrap(); 1 + st * h];
+    for (dst, samples) in out[1..].chunks_exact_mut(st).zip(want.chunks_exact(w)) {
+        for (v, &x) in dst.iter_mut().zip(samples) {
+            *v = T::try_from_u16(x ^ 1).unwrap();
+        }
+    }
+    checked_case(
+        label,
+        fixture,
+        &mut out[..],
+        |buf| run(&mut buf[1..]),
+        |buf, result| {
+            result.unwrap();
+            assert_eq!(buf[0].to_u16(), guard);
+            check_rows(&buf[1..], want, w, h, st);
+            assert!(
+                buf[1..]
+                    .chunks_exact(st)
+                    .all(|row| row[w..].iter().all(|v| v.to_u16() == guard))
+            );
+        },
+    );
+}
