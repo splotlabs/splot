@@ -524,7 +524,7 @@ pub(crate) fn moments8x8<S: Simd, T: ReconSample>(
     for y in (0..8).step_by(2) {
         let v = load8x2(simd, &block[y * stride..], stride).cast_signed();
         sum += v.pairwise_widening_add();
-        squares += products(v, v);
+        squares = add_products(squares, v, v);
     }
     (sum.reduce_sum() as u64, squares.reduce_sum() as u64)
 }
@@ -630,22 +630,71 @@ pub(crate) fn luma_values<T: ReconSample>(
     });
 }
 
-/// Lanes that add up to the sum of the products of `a` and `b`. Each lane holds
-/// two of them.
+/// Accumulates the lane-wise products of `a` and `b` into `acc`. Each lane of
+/// `acc` receives two products, matching the lane dynamic range of
+/// `pairwise_dot_product` while lowering to four `smlal`/`smlal2` instructions
+/// on AArch64 NEON.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-pub(super) fn products<S: Simd>(a: i16x16<S>, b: i16x16<S>) -> i32x8<S> {
-    if cfg!(target_arch = "aarch64") {
-        let (lo, hi) = a.widening_mul(b);
-        return lo + hi;
+pub(crate) fn add_products<S: Simd>(acc: i32x8<S>, a: i16x16<S>, b: i16x16<S>) -> i32x8<S> {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(t) = acc.simd.level().as_neon() {
+        use core::arch::aarch64::{int16x8_t, int32x4_t, vget_low_s16, vmlal_high_s16, vmlal_s16};
+        use fearless_simd::SimdInto as _;
+        fearless_simd::kernel!(
+            #[inline]
+            fn smlal_pair(
+                _t: Neon,
+                acc: [int32x4_t; 2],
+                a: [int16x8_t; 2],
+                b: [int16x8_t; 2],
+            ) -> [int32x4_t; 2] {
+                let lo = vmlal_s16(acc[0], vget_low_s16(a[0]), vget_low_s16(b[0]));
+                let hi = vmlal_high_s16(acc[1], a[0], b[0]);
+                let lo = vmlal_s16(lo, vget_low_s16(a[1]), vget_low_s16(b[1]));
+                let hi = vmlal_high_s16(hi, a[1], b[1]);
+                [lo, hi]
+            }
+        );
+        let ((acc0, acc1), (a0, a1), (b0, b1)) = (acc.split(), a.split(), b.split());
+        let [lo, hi] = smlal_pair(
+            t,
+            [acc0.into(), acc1.into()],
+            [a0.into(), a1.into()],
+            [b0.into(), b1.into()],
+        );
+        let lo: i32x4<S> = lo.simd_into(acc.simd);
+        let hi: i32x4<S> = hi.simd_into(acc.simd);
+        return lo.combine(hi);
     }
-    a.pairwise_dot_product(b)
+    acc + a.pairwise_dot_product(b)
 }
 
-#[inline]
-pub(super) fn square_pairs<S: Simd>(a: u16x16<S>, b: u16x16<S>) -> u32x8<S> {
+/// Accumulates the lane-wise products of eight `i16` lanes into four `i32` lanes.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn add_products8<S: Simd>(acc: i32x4<S>, a: i16x8<S>, b: i16x8<S>) -> i32x4<S> {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(t) = acc.simd.level().as_neon() {
+        use core::arch::aarch64::{int16x8_t, int32x4_t, vget_low_s16, vmlal_high_s16, vmlal_s16};
+        use fearless_simd::SimdInto as _;
+        fearless_simd::kernel!(
+            #[inline]
+            fn smlal_one(_t: Neon, acc: int32x4_t, a: int16x8_t, b: int16x8_t) -> int32x4_t {
+                let acc = vmlal_s16(acc, vget_low_s16(a), vget_low_s16(b));
+                vmlal_high_s16(acc, a, b)
+            }
+        );
+        return smlal_one(t, acc.into(), a.into(), b.into()).simd_into(acc.simd);
+    }
+    acc + a.pairwise_dot_product(b)
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(super) fn add_square_pairs<S: Simd>(acc: u32x8<S>, a: u16x16<S>, b: u16x16<S>) -> u32x8<S> {
     let d = (a - b).cast_signed();
-    products(d, d).cast_unsigned()
+    add_products(acc.cast_signed(), d, d).cast_unsigned()
 }
 
 #[inline]
@@ -757,7 +806,7 @@ fn error_moments<'a, S: Simd, T: ReconSample, const DC: bool>(
                 b,
                 #[inline(always)]
                 |a, b| {
-                    sq += square_pairs(a, b);
+                    sq = add_square_pairs(sq, a, b);
                     if DC {
                         sum += (a - b).cast_signed().pairwise_widening_add();
                     }
@@ -790,7 +839,7 @@ pub(crate) fn copy_moments<T: ReconSample>(
             packs(simd, (a, stride), (b, stride), dims, #[inline(always)] |pairs| {
                 for &[a, b] in pairs {
                     sum += (a - b).cast_signed().pairwise_widening_add();
-                    sq += square_pairs(a, b);
+                    sq = add_square_pairs(sq, a, b);
                 }
             });
             (i64::from(sum.reduce_sum()), sum_pairs(sq))
@@ -928,7 +977,7 @@ pub(crate) fn sse_block<S: Simd, T: ReconSample>(
             #[inline(always)]
             |pairs| {
                 for (sum, &[a, b]) in sums.iter_mut().zip(pairs) {
-                    *sum += square_pairs(a, b);
+                    *sum = add_square_pairs(*sum, a, b);
                 }
             },
         );
@@ -956,19 +1005,20 @@ pub(super) fn residual_sse_scalar<T: ReconSample>(
         .sum()
 }
 
-/// The [`square_pairs`] of `a` and `b` plus the residual `lo` and `hi`. A sum
-/// that saturates `i16` is past `max` too.
+/// Adds squared differences of `a` and `b` plus the residual `lo` and `hi` into
+/// `acc`. A sum that saturates `i16` is past `max` too.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn changed_square_pairs<S: Simd>(
+fn add_changed_square_pairs<S: Simd>(
     simd: S,
+    acc: u32x8<S>,
     (a, b): (u16x16<S>, u16x16<S>),
     [lo, hi]: [i32x8<S>; 2],
     max: i16x16<S>,
 ) -> u32x8<S> {
     let sum = b.cast_signed().saturating_add(lo.saturating_narrow(hi));
     let sample = sum.max(i16x16::splat(simd, 0)).min(max);
-    square_pairs(a, sample.cast_unsigned())
+    add_square_pairs(acc, a, sample.cast_unsigned())
 }
 
 /// [`residual_sse_scalar`] in 16 lanes.
@@ -990,7 +1040,7 @@ pub(super) fn residual_sse_simd<T: ReconSample>(
                 for &[a, b] in pairs {
                     if let (Some(lo), Some(hi)) = (groups.next(), groups.next()) {
                         let residual = [lo, hi].map(|group| i32x8::load_array_ref(simd, group));
-                        acc += changed_square_pairs(simd, (a, b), residual, max);
+                        acc = add_changed_square_pairs(simd, acc, (a, b), residual, max);
                     }
                 }
             });
@@ -1002,7 +1052,7 @@ pub(super) fn residual_sse_simd<T: ReconSample>(
                     let (group, rest) = residual.split_at(residual.len().min(16));
                     let lo = &group[..group.len().saturating_sub(8)];
                     let group = [lo, group].map(|group| load_last_i32x8(simd, group));
-                    acc += changed_square_pairs(simd, (a, b), group, max);
+                    acc = add_changed_square_pairs(simd, acc, (a, b), group, max);
                     residual = rest;
                 });
             }
@@ -1923,8 +1973,8 @@ fn intra_satds<S: Simd>(
         splot_core::in_scope!(simd, {
             let diff = sums - (edge.cast_signed() << 3);
             let pairs = hadamard_pair::<_, _, 8>(diff, sums, SimdBase::interleave);
-            let signs = i16x8::load_array(simd, [2, 2, 2, 2, -2, -2, -2, -2]);
-            (total + pairs.pairwise_dot_product(signs).reduce_sum()) as u32
+            let (lo, hi) = pairs.widen();
+            (total + 2 * (lo - hi).reduce_sum()) as u32
         })
     };
     let sum = i32::from(rows[0].cast_unsigned().reduce_sum());
