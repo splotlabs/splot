@@ -144,6 +144,7 @@ fn ext_segment_stream_mode(
         grid: (17, 13, 16),
         strength: 0,
         xpsnr_aq: 100,
+        is_screen: false,
         frames: (0..queued as u64).map(|at| (at, logs.clone())).collect(),
     });
     while let Some(len) = planner.next_len(queued, true) {

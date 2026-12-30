@@ -61,6 +61,11 @@ impl DeltaQ {
 }
 
 impl IntraTileSyntax {
+    /// Whether the frame has `delta_q_present`.
+    pub(crate) const fn codes_delta_q(&self) -> bool {
+        self.delta_q.res.is_some()
+    }
+
     /// The qindex of the blocks of the current superblock (§ 7.14.1 `get_qindex`).
     #[must_use]
     pub const fn qindex(&self) -> u32 {

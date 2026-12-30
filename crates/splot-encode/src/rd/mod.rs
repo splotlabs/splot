@@ -70,7 +70,7 @@ const INTERVAL_LOG2: u32 = 12;
 /// `floor(1024 * log2(x))` for `x >= 1`, by repeated squaring of the mantissa.
 const fn log2_q10(x: u32) -> u32 {
     let int = x.ilog2();
-    let mut mantissa = (x as u64) << (30 - int);
+    let mut mantissa = ((x as u64) << 30) >> int;
     let mut frac = 0;
     let mut bit = 0;
     while bit < 10 {
