@@ -109,6 +109,7 @@ impl Case {
                 seq_tiles: None,
                 disable_loopfilters_across_tiles: false,
                 plane_delta_q: [0; 3],
+                base_uv_delta_q: 0,
                 short_refresh: false,
                 masked_compound: false,
                 cwp: false,

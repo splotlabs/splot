@@ -491,10 +491,16 @@ fn tcq_streams_decode_to_the_encoder_recon_on_any_thread_count() {
                 .collect();
             let name = format!("preset {preset} {bit_depth:?} {chroma:?}");
             let headers = crate::test_support::coded_frame_headers(&units);
-            let mut quantizers = headers
-                .iter()
-                .filter_map(|(_, core)| core.quantization_params);
-            assert!(quantizers.all(|q| q.base_q_idx == 60 + u32::from(TCQ_QINDEX_OFFSET)));
+            // Luma of a key frame and chroma keep the planned step.
+            let coder = IntraFrameCoder::with_preset(&config, params).unwrap();
+            let chroma_base = coder.sequence.base_uv_ac_delta_q();
+            for (_, core) in &headers {
+                let key = core.frame_type == Some(splot_core::headers::frame::FrameType::Key);
+                let luma = 60 + i32::from(TCQ_QINDEX_OFFSET) * i32::from(!key);
+                let q = core.quantization_params.unwrap();
+                let coded = [0, q.delta_q_u_ac + chroma_base].map(|d| q.base_q_idx as i32 + d);
+                assert_eq!(coded, [luma, 60], "{name}");
+            }
             assert_eq!(headers.len(), coded.len(), "{name}");
             assert_same_samples(&decode(&units), &expected, &name);
             each_case([2], |threads| {

@@ -66,11 +66,30 @@ use crate::user_qm;
 use crate::wavefront;
 
 /// The steps that a frame with TCQ adds to `base_q_idx` at the same lambda
-/// where [`PresetParams::tcq_own_step`] is on: TCQ has a lower distortion than
-/// a scalar quantizer of the same step.
+/// where [`tcq_own_step`] is on: TCQ has a lower distortion than a scalar
+/// quantizer of the same step.
 const TCQ_QINDEX_OFFSET: u16 = 2;
 /// The trellis multiplier of the other frames in percent of the RDOQ one.
 const TCQ_LAMBDA_PERCENT: u64 = 80;
+
+/// Whether the frames of `kind` with TCQ code their own quantizer step. A key
+/// frame keeps the planned step: all later frames predict from it, and a still
+/// clip never recovers the luma and chroma quality that a larger step costs.
+fn tcq_own_step(preset: &PresetParams, kind: FrameKind) -> bool {
+    preset.tcq_own_step() && kind != FrameKind::Key
+}
+
+/// The chroma delta of all frames, which takes [`TCQ_QINDEX_OFFSET`] back: TCQ
+/// codes luma only, so a larger chroma step has no lower distortion that pays
+/// for it. A frame without the offset codes the opposite delta.
+fn tcq_base_uv_delta_q(preset: &PresetParams, single_picture: bool) -> i8 {
+    if preset.tcq_own_step() && !single_picture {
+        -(TCQ_QINDEX_OFFSET as i8)
+    } else {
+        0
+    }
+}
+
 /// Quantizer deadzone in Q8 (`128` rounds to nearest).
 pub(crate) const DEADZONE_ROUNDING_Q8: u32 = 96;
 
@@ -287,6 +306,7 @@ impl IntraFrameCoder {
                 disable_loopfilters_across_tiles: config.disable_loopfilters_across_tiles,
                 short_refresh: preset.short_refresh,
                 plane_delta_q: preset.plane_delta_q(),
+                base_uv_delta_q: tcq_base_uv_delta_q(preset, config.single_picture),
                 tcq: preset.tcq.values().contains(&true),
                 film_grain: config.film_grain_enabled(),
                 bru: config.bru,
@@ -822,7 +842,7 @@ impl IntraFrameCoder {
             !self.window.steady_frames.contains(&plan.display_index) && !post_restricted_switch;
         let nominal = qindex;
         let tcq = tools.0.allow_tcq || (single && self.params.tools.tcq);
-        let offset = if tcq && qp > 0 && self.preset.tcq_own_step() {
+        let offset = if tcq && qp > 0 && tcq_own_step(&self.preset, context.frame) {
             TCQ_QINDEX_OFFSET.min(crate::rate_control::max_qindex(self.bit_depth) - qp)
         } else {
             0
@@ -834,7 +854,10 @@ impl IntraFrameCoder {
         if qindex == 0 {
             tools.0.tx_mode = splot_core::headers::frame::TxMode::Only4x4;
         }
-        tools.0.plane_delta_q = self.preset.plane_delta_q();
+        let [y, u, v] = self.preset.plane_delta_q();
+        let uv = tcq_base_uv_delta_q(&self.preset, single) + offset as i8;
+        let [u, v] = [u, v].map(|delta| (delta - uv).min(63)); // the largest su(7)
+        tools.0.plane_delta_q = [y, u, v];
         tools.0.multi_frame_header = self.multi_frame_header;
         let max_size = (self.params.width, self.params.height);
         tools.0.frame_size = crate::resize::frame_size_override(source, max_size);
@@ -1998,15 +2021,24 @@ impl SourceResidualCoder<'_> {
         (tcq_on, params, eob): (bool, &DequantBlockParams, Option<usize>),
     ) {
         self.fast_zero_cache.set_last_eob(eob);
+        let tcq_error = match self.coded {
+            Some((_, error)) if tcq_on => Some(error),
+            None if tcq_on => return,
+            _ => None,
+        };
         let q = (
             self.lossless,
-            tcq_on,
+            tcq_error,
             params.dc_quant,
             params.ac_quant,
-            params.dq_denom,
+            params.dq_denom >> u32::from(tcq_on),
         );
+        let zero = out.is_empty();
         self.fast_zero_cache
             .drop_sparse_inter(syntax, tx, coeffs, out, q);
+        if out.is_empty() && !zero {
+            self.coded = None;
+        }
     }
 
     /// Codes plain `u` and `v` and their rotated CCTX candidates from a single
@@ -2142,7 +2174,7 @@ impl SourceResidualCoder<'_> {
         let mut user_4x4 = [0u8; 16];
         let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let mut lambda_q8 = self.coeff_lambda_q8(tx)?;
-        if !self.preset.tcq_own_step() {
+        if !tcq_own_step(self.preset, self.context.frame) {
             lambda_q8 = lambda_q8 * TCQ_LAMBDA_PERCENT / 100;
         }
         out.resize(coeffs.len(), 0);

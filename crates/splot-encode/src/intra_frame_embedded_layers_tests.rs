@@ -637,10 +637,13 @@ fn embedded_layer_enhancement_qindex_tracks_base_recode() {
                 panic!("{label} TU {tu}: expected (ML0, ML1) pair, got {pair:?}");
             };
             assert_eq!(pkt.stats.len(), 2, "{label} TU {tu}");
-            // Every frame has TCQ, whose step is not in the planned quantizer.
+            // Every frame has TCQ, whose step is not in the planned quantizer
+            // and not in the key frame.
             let coded = [ml0_q, ml1_q];
             let [ml0_q, ml1_q] = [0, 1].map(|layer| pkt.stats[layer].qp);
-            let with_tcq = [ml0_q, ml1_q].map(|q| (q + TCQ_QINDEX_OFFSET).min(255));
+            let step = |key| if key { 0 } else { TCQ_QINDEX_OFFSET };
+            let with_tcq =
+                [(ml0_q, tu == 0), (ml1_q, false)].map(|(q, key)| (q + step(key)).min(255));
             assert_eq!(coded, with_tcq, "{label} TU {tu}");
             let ml0_tries = &by_layer[&(tu as u64, 0)];
             let ml1_tries = &by_layer[&(tu as u64, 1)];

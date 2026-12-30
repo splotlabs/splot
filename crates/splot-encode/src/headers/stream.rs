@@ -339,6 +339,10 @@ pub struct EncoderToolFlags {
     /// `y_dc_delta_q_enabled`, a non-zero chroma value codes the chroma
     /// enables, and `u != v` codes `separate_uv_delta_q`.
     pub plane_delta_q: [i8; 3],
+    /// `BaseUVDcDeltaQ` and `BaseUVAcDeltaQ` (§ 5.4.8) in `-23..=8`: the chroma
+    /// delta of all frames, to which each frame adds its own. A non-zero value
+    /// codes the chroma enables.
+    pub base_uv_delta_q: i8,
     /// `enable_short_refresh_frame_flags` (§ 5.4.6): inter frames code
     /// `has_refresh_frame_flags` and `frame_to_refresh`.
     pub short_refresh: bool,
@@ -1172,8 +1176,8 @@ fn write_inter_config(w: &mut BitWriter, tools: EncoderToolFlags) -> Result<(), 
     w.write_flag(tools.short_refresh) // enable_short_refresh_frame_flags
 }
 
-/// § 5.4.8 with zero `Base*DeltaQ` and the frame delta enables of
-/// [`EncoderToolFlags::plane_delta_q`].
+/// § 5.4.8 with a zero `BaseYDcDeltaQ`, the chroma base of
+/// [`EncoderToolFlags::base_uv_delta_q`] and the frame delta enables.
 fn write_transform_quant_entropy_config(
     w: &mut BitWriter,
     tools: EncoderToolFlags,
@@ -1209,7 +1213,8 @@ fn write_transform_quant_entropy_config(
         }
     }
     let [y, u, v] = tools.plane_delta_q.map(|delta| delta != 0);
-    let uv = !monochrome && (u || v);
+    let uv = !monochrome && (u || v || tools.base_uv_delta_q != 0);
+    let base_uv = ZERO_BASE_DELTA_Q.saturating_add_signed(tools.base_uv_delta_q.into());
     if !monochrome {
         w.write_flag(tools.plane_delta_q[1] != tools.plane_delta_q[2])?; // separate_uv_delta_q
     }
@@ -1220,10 +1225,10 @@ fn write_transform_quant_entropy_config(
     }
     if !monochrome {
         if y {
-            w.write_bits(ZERO_BASE_DELTA_Q, 5)?; // base_uv_dc_delta_q
+            w.write_bits(base_uv, 5)?; // base_uv_dc_delta_q
             w.write_flag(uv)?; // uv_dc_delta_q_enabled
         }
-        w.write_bits(ZERO_BASE_DELTA_Q, 5)?; // base_uv_ac_delta_q
+        w.write_bits(base_uv, 5)?; // base_uv_ac_delta_q
         w.write_flag(uv)?; // uv_ac_delta_q_enabled
     }
     Ok(())
