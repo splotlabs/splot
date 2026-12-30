@@ -1208,7 +1208,9 @@ pub(crate) fn sad_row_with<T: ReconSample>(
         }
     }
     super::encode_simd!(backend, simd => {
-        if word_offsets::<T>(dims, out.len()) {
+        if four_offsets::<T>(dims, out.len()) {
+            sad_row_four(simd, (src, src_stride), (pred, pred_stride), dims.height(), out);
+        } else if word_offsets::<T>(dims, out.len()) {
             sad_row_offsets(simd, (src, src_stride), (pred, pred_stride), dims, out);
         } else if prefer_candidate_lanes::<T>(dims, out.len())
             && candidate_lanes_fit(pred, pred_stride, dims, out.len())
@@ -1378,6 +1380,54 @@ const SAD_ROW_LANES: usize = 8;
 
 /// Block sides are powers of two. Each lane adds at most 64 differences of 1023.
 #[inline]
+fn four_offsets<T: ReconSample>(dims: BlockDims, count: usize) -> bool {
+    cfg!(target_arch = "aarch64")
+        && T::MAX_VALUE > 255
+        && dims.width() == 4
+        && dims.height() <= 64
+        && count >= 16
+}
+
+#[inline(never)]
+fn sad_row_four<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, ss): (&[T], usize),
+    (pred, ps): (&[T], usize),
+    height: usize,
+    out: &mut [u32],
+) {
+    splot_core::in_scope!(simd, {
+        let src = window(src, ss, height, 4);
+        for col in (0..out.len()).step_by(16) {
+            let first = col.min(out.len() - 16);
+            let block = window(&pred[first..], ps, height, 19);
+            let mut sums = [u16x8::splat(simd, 0); SAD_ROW_LANES];
+            for y in 0..height {
+                let s = src[y * ss..].as_chunks::<4>().0[0];
+                let a = load8(simd, [s, s].as_flattened());
+                let row = &block[y * ps..][..19];
+                for (i, group) in sums.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    for (j, sum) in group.iter_mut().enumerate() {
+                        let b = load8(simd, &row[8 * i + j..]);
+                        *sum += a.max(b) - a.min(b);
+                    }
+                }
+            }
+            let dst = out[first..first + 16].as_chunks_mut::<8>().0;
+            for (group, slot) in sums.as_chunks::<4>().0.iter().zip(dst) {
+                let [a, b, c, d] = group.map(u16x8::pairwise_widening_add);
+                let pair = |x: u32x4<S>, y| {
+                    let (lo, hi) = x.deinterleave(y);
+                    lo + hi
+                };
+                let (lo, hi) = pair(a, b).deinterleave(pair(c, d));
+                lo.combine(hi).store_array(slot);
+            }
+        }
+    });
+}
+
+#[inline]
 fn word_offsets<T: ReconSample>(dims: BlockDims, count: usize) -> bool {
     cfg!(target_arch = "aarch64")
         && T::MAX_VALUE > 255
@@ -1453,6 +1503,7 @@ pub(super) fn register_sad_row<T: ReconSample>(
     use super::{EncoderKernels as _, ScalarKernels};
     use std::hint::black_box;
 
+    const FOUR: (&str, &str) = ("word-offsets", "encoder-sad-row-four-offsets");
     const WORDS: (&str, &str) = ("word-offsets", "encoder-sad-row-word-offsets");
     const LANES: (&str, &str) = ("candidates", "encoder-sad-row-candidates");
     const BLOCKS: (&str, &str) = ("by-block", "encoder-sad-row-by-block");
@@ -1469,6 +1520,8 @@ pub(super) fn register_sad_row<T: ReconSample>(
         });
     let implementation = if offsets || dims == BlockDims::SQUARE_8 {
         Implementation::offset_row(offsets, count)
+    } else if four_offsets::<T>(dims, count) {
+        FOUR.1.into()
     } else if word_offsets::<T>(dims, count) {
         WORDS.1.into()
     } else {
@@ -1499,7 +1552,9 @@ pub(super) fn register_sad_row<T: ReconSample>(
     });
     if admitted {
         super::encode_simd!(backend, token => {
-            if word_offsets::<T>(dims, count) {
+            if four_offsets::<T>(dims, count) {
+                case.bound(FOUR, &initial, |dst| sad_row_four(token, (black_box(src), stride), (black_box(pred), pred_stride), dims.height(), &mut dst[..count]), scalar);
+            } else if word_offsets::<T>(dims, count) {
                 case.bound(WORDS, &initial, |dst| sad_row_offsets(token, (black_box(src), stride), (black_box(pred), pred_stride), dims, &mut dst[..count]), scalar);
             }
             case.bound(LANES, &initial, |dst| sad_row_candidates(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
