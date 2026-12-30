@@ -2054,6 +2054,39 @@ mod tests {
                 }
             }
         }
+        let token = backend.avx512_v4().unwrap();
+        for (lw, lh) in [(4, 3), (4, 4), (5, 4), (5, 5)] {
+            let shape = InverseTransformAdd::new(0, lw, lh, false).unwrap();
+            let (w, stride) = (shape.w(), shape.w() + 5);
+            let prediction = vec![511u16; stride * (shape.h() - 1) + w];
+            for index in [0, 7, 8, 55, 63] {
+                let mut packed = core::array::from_fn::<_, 64, _>(|i| (i as i32 * 61) % 521 - 260);
+                packed[index] = if index % 2 == 0 { 65_535 } else { -65_536 };
+                let mut rows = vec![0; w * 8];
+                for (src, row) in packed.chunks_exact(8).zip(rows.chunks_exact_mut(w)) {
+                    row[..8].copy_from_slice(src); // splot-copy-ok: unpack test rows for the oracle
+                }
+                let (mut got, mut want) = (prediction.clone(), prediction.clone());
+                assert!(crate::avx512_v4::itx_words(
+                    token,
+                    shape,
+                    None,
+                    &packed,
+                    true,
+                    (&mut got, stride, BitDepth::Ten),
+                    &mut s_v4[0],
+                ));
+                assert!(shape.add_with(
+                    fallback,
+                    &rows,
+                    (None, BitDepth::Ten),
+                    &mut want,
+                    stride,
+                    &mut s_ref,
+                ));
+                assert_eq!(got, want, "packed {lw}x{lh} at {index}");
+            }
+        }
         for (lw, lh, lens) in [
             (4u32, 4u32, &[5usize, 15, 21][..]),
             (5, 5, &[7, 24, 35, 50][..]),

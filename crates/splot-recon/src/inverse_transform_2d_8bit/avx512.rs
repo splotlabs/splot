@@ -1180,17 +1180,13 @@ fn load_i32_row_chunk(
     neg_b: __m512i,
     pos_b: __m512i,
 ) -> __m512i {
-    let mut v = if col_off >= in_w {
+    if col_off >= in_w {
         return _mm512_setzero_si512();
-    } else if in_w - col_off >= 16 && coeffs.len().saturating_sub(base + col_off) >= 16 {
-        load_i32x16_or_zero(coeffs, base + col_off)
+    }
+    let mut v = if in_w == 8 {
+        _mm512_zextsi256_si512(load_i32x8_or_zero(coeffs, base))
     } else {
-        let mut buf = [0i32; 16];
-        let avail = (in_w - col_off).min(coeffs.len().saturating_sub(base + col_off));
-        for i in 0..avail {
-            buf[i] = coeffs[base + col_off + i];
-        }
-        load_i32x16(&buf)
+        load_i32x16_or_zero(coeffs, base + col_off)
     };
     if let Some(dq) = dequant {
         let q = if is_dc { dq.dc } else { dq.ac };
@@ -1564,7 +1560,10 @@ fn transform_i32_v4(
         return false;
     }
     let in_w = if rows8 { 8 } else { w };
-    let coded = coeffs.len().div_ceil(in_w).min(h);
+    if !coeffs.len().is_multiple_of(in_w) {
+        return false;
+    }
+    let coded = (coeffs.len() / in_w).min(h);
     if coded == 0 {
         if let I32Out::Residual { out, .. } = out {
             out.fill(0);

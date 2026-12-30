@@ -301,6 +301,36 @@ fearless_simd::kernel!(
     }
 );
 
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn ibp_dc_mulhrs_neon(
+        token: Neon,
+        dc: u16x16<fearless_simd::Neon>,
+        edge: u16x16<fearless_simd::Neon>,
+        inverse: u16x16<fearless_simd::Neon>,
+    ) -> u16x16<fearless_simd::Neon> {
+        use core::arch::aarch64::{
+            vaddq_s16, vqrdmulhq_s16, vreinterpretq_s16_u16, vreinterpretq_u16_s16, vshlq_n_s16,
+            vsubq_s16,
+        };
+        use fearless_simd::{SimdCombine, SimdFrom, SimdSplit, u16x8};
+        let (dc0, dc1) = dc.split();
+        let (e0, e1) = edge.split();
+        let (i0, i1) = inverse.split();
+        let half = |d: u16x8<fearless_simd::Neon>,
+                    e: u16x8<fearless_simd::Neon>,
+                    inv: u16x8<fearless_simd::Neon>| {
+            let d = vreinterpretq_s16_u16(d.into());
+            let e = vreinterpretq_s16_u16(e.into());
+            let inv = vreinterpretq_s16_u16(inv.into());
+            let delta = vqrdmulhq_s16(vsubq_s16(e, d), vshlq_n_s16::<8>(inv));
+            u16x8::simd_from(token, vreinterpretq_u16_s16(vaddq_s16(d, delta)))
+        };
+        half(dc0, e0, i0).combine(half(dc1, e1, i1))
+    }
+);
+
 #[inline]
 fn ibp_dc_lanes<S: Simd>(
     simd: S,
@@ -314,6 +344,19 @@ fn ibp_dc_lanes<S: Simd>(
         let (dc_a, edge_a, inv_a): ([u16; 16], [u16; 16], [u16; 16]) =
             (dc.into(), edge.into(), inverse.into());
         let out: [u16; 16] = ibp_dc_mulhrs_avx2(
+            token,
+            u16x16::from_slice(token, &dc_a),
+            u16x16::from_slice(token, &edge_a),
+            u16x16::from_slice(token, &inv_a),
+        )
+        .into();
+        return u16x16::from_slice(simd, &out);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if wide && let Some(token) = simd.level().as_neon() {
+        let (dc_a, edge_a, inv_a): ([u16; 16], [u16; 16], [u16; 16]) =
+            (dc.into(), edge.into(), inverse.into());
+        let out: [u16; 16] = ibp_dc_mulhrs_neon(
             token,
             u16x16::from_slice(token, &dc_a),
             u16x16::from_slice(token, &edge_a),

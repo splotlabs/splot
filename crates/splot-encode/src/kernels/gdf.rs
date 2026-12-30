@@ -11,7 +11,7 @@
 use fearless_simd::{Simd, SimdBase as _, SimdInt as _, i16x16, u16x16, u32x8};
 use splot_recon::ReconSample;
 
-use super::distortion::{SSE_BATCH, square_pairs, sum_pairs};
+use super::distortion::{SSE_BATCH, add_square_pairs, sum_pairs};
 use super::{fresh_lanes, load_last_i16x16, load_last16};
 
 const LANES: usize = 16;
@@ -114,13 +114,13 @@ fn add_scales<S: Simd>(
     err: i16x16<S>,
     (shift, max): (u32, u16),
 ) {
-    acc[0] += square_pairs(lr, src);
+    acc[0] = add_square_pairs(acc[0], lr, src);
     let (lr, half) = (lr.cast_signed(), (1i16 << shift) >> 1);
     let mut value = (err >> 15) + half;
     for acc in &mut acc[1..] {
         value = value.saturating_add(err);
         let sample = (lr + (value >> shift)).max(0).min(max as i16);
-        *acc += square_pairs(sample.cast_unsigned(), src);
+        *acc = add_square_pairs(*acc, sample.cast_unsigned(), src);
     }
 }
 

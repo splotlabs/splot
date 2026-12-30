@@ -15,7 +15,7 @@ use fearless_simd::{
 use splot_core::simd::SimdBackend;
 use splot_recon::{ReconSample, SummedSample as _};
 
-use super::distortion::{packs, products};
+use super::distortion::{add_products, packs};
 use super::{BlockDims, lanes32, last_group, store_last};
 
 /// `38` of the § 7.13.3.28 difference weight.
@@ -113,10 +113,10 @@ fn terms_kernel<S: Simd, T: ReconSample>(
                 let (d, e) = ((s - p1).cast_signed(), (p0 - p1).cast_signed());
                 let r = (s - s.max(p0.min(p1)).min(p0.max(p1))).cast_signed();
                 let (de, ee) = (d.widening_mul(e), e.widening_mul(e));
-                sums[0] += products(d, d);
+                sums[0] = add_products(sums[0], d, d);
                 sums[1] += de.0 + de.1;
                 sums[2] += ee.0 + ee.1;
-                sums[3] += products(r, r);
+                sums[3] = add_products(sums[3], r, r);
                 de.0.combine(de.1).store_array(de_out);
                 ee.0.combine(ee.1).store_array(ee_out);
             }
@@ -205,8 +205,8 @@ fn moments<S: Simd>(
             let m = u8::lanes(simd, m).cast_signed();
             let [de, ee] = terms(8 * batch + i);
             for (sum, (m, term)) in sums.iter_mut().zip([(m, de), (m, ee), (m * m, ee)]) {
-                sum[0] += products(m, term.low);
-                sum[1] += products(m, term.high);
+                sum[0] = add_products(sum[0], m, term.low);
+                sum[1] = add_products(sum[1], m, term.high);
             }
         }
         for (total, [low, high]) in total.iter_mut().zip(sums) {

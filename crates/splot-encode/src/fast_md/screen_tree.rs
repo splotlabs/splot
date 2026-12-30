@@ -76,8 +76,8 @@ struct Palettes {
 struct Node {
     cost: f32,
     partition: Partition,
-    /// The reference whose moved samples give the block its cost as one leaf.
-    moved: Option<usize>,
+    /// The reference whose samples give the block its cost as one leaf.
+    reference: Option<usize>,
 }
 
 /// The cheapest luma tree of halves of a 64x64 superblock.
@@ -102,13 +102,13 @@ impl ScreenTree {
         found.map_or(Partition::None, |found| found.partition)
     }
 
-    /// The mask with the reference whose moved samples let the tree keep `rect`
-    /// whole. The leaf has to search it: another reference can have a lower SAD
-    /// where only a line of text is wrong.
-    pub(crate) fn moved_reference(&self, rect: LumaRect) -> u16 {
+    /// The mask with the reference whose samples let the tree keep `rect` whole.
+    /// The leaf has to search it: another reference can have a lower SAD where
+    /// only a line of text is wrong, or at a vector that is no candidate.
+    pub(crate) fn reference(&self, rect: LumaRect) -> u16 {
         let node = self.nodes.get(self.slot(rect)).copied().flatten();
         node.filter(|node| node.partition == Partition::None)
-            .and_then(|node| 1u16.checked_shl(node.moved? as u32))
+            .and_then(|node| 1u16.checked_shl(node.reference? as u32))
             .unwrap_or(0)
     }
 
@@ -194,7 +194,7 @@ impl Search<'_> {
         let mut best = Node {
             cost: f32::MAX,
             partition: Partition::None,
-            moved: None,
+            reference: None,
         };
         let mut exact = false;
         if fits && w.max(h) <= self.pass.max_side {
@@ -255,7 +255,7 @@ impl Search<'_> {
                 self.tree.nodes[slot] = Some(Node {
                     cost: cost / 2.0,
                     partition: second,
-                    moved: None,
+                    reference: None,
                 });
             }
         }
@@ -269,11 +269,11 @@ impl Search<'_> {
         let mut best = Node {
             cost: f32::MAX,
             partition: Partition::None,
-            moved: None,
+            reference: None,
         };
         if let Some(zero) = motion.readable(STILL, rect) {
             let (cost, exact) = self.residual(rect, Some((motion, zero)))?;
-            best.cost = cost + ZERO_COST;
+            (best.cost, best.reference) = (cost + ZERO_COST, Some(0));
             if exact {
                 return Ok((best, true));
             }
@@ -281,7 +281,7 @@ impl Search<'_> {
         if let Some((moved, _)) = motion.open_loop_vectors(rect, 0) {
             let cost = MOVED_COST + self.residual(rect, Some((motion, moved)))?.0;
             if cost < best.cost {
-                (best.cost, best.moved) = (cost, Some(moved.0));
+                (best.cost, best.reference) = (cost, Some(moved.0));
             }
         }
         if best.cost > MOVED_COST + PARTITION_COST
@@ -290,7 +290,7 @@ impl Search<'_> {
         {
             let (cost, exact) = self.residual(rect, Some((motion, moved)))?;
             if MOVED_COST + cost < best.cost {
-                (best.cost, best.moved) = (MOVED_COST + cost, Some(0));
+                (best.cost, best.reference) = (MOVED_COST + cost, Some(0));
             }
             if exact {
                 return Ok((best, true));
@@ -298,7 +298,7 @@ impl Search<'_> {
         }
         let intra = INTER_FRAME_COST + self.leaf(rect)?;
         if intra < best.cost {
-            (best.cost, best.moved) = (intra, None);
+            (best.cost, best.reference) = (intra, None);
         }
         Ok((best, false))
     }

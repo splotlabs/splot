@@ -33,6 +33,8 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
         group_end: u64::MAX,
         window_extent: StreamExtent::Unknown,
         conserved_budget: None,
+        scene_cut: false,
+        queue_boundary: false,
     }
 }
 
@@ -52,7 +54,10 @@ fn a_key_ahead_shares_its_cost_with_its_group() {
         vbr.base
     };
     assert!(base(128, &[]) < base(16, &[]));
-    assert_eq!(base(128, &[1; 16]), base(16, &[1; 16]));
+    assert_eq!(base(128, &[1; 16]), base(128, &[]));
+    let mut key_weighted = [1u64; 16];
+    key_weighted[8] = 20;
+    assert_eq!(base(128, &key_weighted), base(16, &key_weighted));
 }
 
 #[test]
@@ -1643,9 +1648,15 @@ fn low_delay_bitrate_modes_plan_whole_cycles() {
         initial_ms: 250,
     };
     let source = |config: &Config, index| frame(config, index, 2 * index as usize, 0);
-    for (mode, first_pass) in [(vbr, vec![]), (cbr, vec![]), (vbr, vec![2000; 30])] {
+    let mut diff_fp = vec![2000; 30];
+    diff_fp[0] = 4000;
+    for (mode, first_pass, has_cycles) in [
+        (vbr, vec![], true),
+        (cbr, vec![], true),
+        (vbr, vec![2000; 30], true),
+        (vbr, diff_fp, false),
+    ] {
         config.rate_control = mode;
-        let has_cycles = first_pass.is_empty();
         config.first_pass = first_pass;
         let stream = encode_config(&config, source);
         let qps: Vec<u16> = stream.stats.iter().map(|stats| stats.qp).collect();
@@ -1700,6 +1711,22 @@ fn a_retry_that_wastes_the_room_is_followed_by_a_finer_one() {
     let cliff = |q| if q < 150 { 40_000 } else { 100 };
     assert_eq!(fit(sizes.clone(), 120, cliff).last().unwrap().1, 100);
     assert_eq!(fit(sizes, 160, cliff), [(160, 100)]);
+}
+
+/// The sizes of a frame at preset 2 where a coarser retry took more bits: the next retry
+/// went to `MaxQ` and stayed there with 1992 bits.
+#[test]
+fn a_retry_sent_to_the_maximum_by_noise_is_followed_by_a_finer_one() {
+    let depth = BitDepth::Eight;
+    let sizes = 216_628..=433_256;
+    let bits = |q| match q {
+        96 => 438_536,
+        97 => 479_128,
+        _ => 480_040 * step(92, depth) / step(q, depth),
+    };
+    let tries = fit(sizes.clone(), 92, bits);
+    assert_eq!(tries[3].0, max_qindex(depth), "{tries:?}");
+    assert!(sizes.contains(&tries.last().unwrap().1), "{tries:?}");
 }
 
 /// Bits that fall slower than `1 / step`, that rise between two tries, that
@@ -1769,27 +1796,42 @@ fn vbr_limits_a_frame_to_what_it_can_repay() {
         is_screen: true,
         ..window[2]
     };
-    assert_eq!(vbr.frame_limit(&screen), None);
+    assert_eq!(vbr.frame_limit(&screen), Some(4 * 10_000));
+    let repeated = FramePlanInfo {
+        repeated_rows: true,
+        ..screen
+    };
+    assert_eq!(vbr.frame_limit(&repeated), None);
 }
 
-/// A key frame of screen content may take the 96 frame budgets that its plan
-/// allows, and a later one up to twice as many after frames that saved bits.
+/// A key frame of flat screen content may take up to 96 frame budgets, while
+/// unlearned Wave-1 screen inters keep a bounded limit; later keys keep headroom
+/// after savings and repeated-row scrolling inters remain unlimited.
 #[test]
 fn vbr_limits_a_screen_key_to_its_plan() {
     let mut vbr = Vbr::new(300, (30, 1)).unwrap();
     let window = |start: u64| {
         let screen = |i| FramePlanInfo {
             is_screen: true,
+            complexity: 100,
             ..plan(i, FrameType::Inter, 0)
         };
         let mut window: Vec<_> = (start..start + 8).map(screen).collect();
         window[0].frame_type = FrameType::Key;
+        window[0].complexity = 2_000;
         window
     };
     let first = window(0);
     vbr.plan_window(&first);
     assert_eq!(vbr.frame_limit(&first[0]), Some(96 * 10_000));
-    assert_eq!(vbr.frame_limit(&first[1]), None);
+    assert_eq!(vbr.frame_limit(&first[1]), Some(4 * 10_000));
+    assert_eq!(
+        vbr.frame_limit(&FramePlanInfo {
+            repeated_rows: true,
+            ..first[1]
+        }),
+        None
+    );
     for (i, info) in first.iter().enumerate() {
         let qindex = vbr.frame_qp(info);
         vbr.update(&stats(i as u64, qindex, 100));
@@ -2050,7 +2092,7 @@ fn rate_request_maps_all_modes_and_constraints() {
     assert_eq!(req.goal, RateGoal::Average { bitrate_kbps: 412 });
     assert_eq!(req.buffer, None);
     assert_eq!(req.extent, StreamExtent::Hint(130));
-    assert!(!req.evidence.has_first_pass_energy);
+    assert!(!req.evidence.has_differential_first_pass);
     assert!(req.has_target_bitrate());
     assert!(!req.is_unconstrained_quality());
     assert_eq!(req.max_bitrate_kbps(), Some(412));
@@ -2058,12 +2100,17 @@ fn rate_request_maps_all_modes_and_constraints() {
     let mut vbr_2p = vbr_1p.clone();
     vbr_2p.first_pass = vec![0, 1_200, 800];
     let req = RateRequest::from_config(&vbr_2p);
-    assert!(req.evidence.has_first_pass_energy);
+    assert!(req.evidence.has_differential_first_pass);
+
+    let mut vbr_uniform = vbr_1p.clone();
+    vbr_uniform.first_pass = vec![5_000, 5_000];
+    let req = RateRequest::from_config(&vbr_uniform);
+    assert!(!req.evidence.has_differential_first_pass);
 
     let mut vbr_zero = vbr_1p;
     vbr_zero.first_pass = vec![0, 0];
     let req = RateRequest::from_config(&vbr_zero);
-    assert!(!req.evidence.has_first_pass_energy);
+    assert!(!req.evidence.has_differential_first_pass);
 
     for (padding, low_delay, expected_delay) in [(false, false, 57), (true, true, 0)] {
         let mut cbr = base.clone();
@@ -2145,8 +2192,6 @@ fn stream_extent_separates_hint_from_verified_length() {
 /// [`Ledger`] overlap, sibling replacement, and reservation cancellation.
 #[test]
 fn ledger_overlap_and_sibling() {
-    use crate::rate_control::ledger::Ledger;
-
     let mut book = Ledger::new(1_000_000);
     for token in [1, 2, 3] {
         book.admit(token, 250_000, 0, true).unwrap();
@@ -2164,7 +2209,7 @@ fn ledger_overlap_and_sibling() {
 /// on strict commit, and rejects duplicate commits.
 #[test]
 fn ledger_retries_and_future_floor() {
-    use crate::rate_control::ledger::{Ledger, LedgerError};
+    use crate::rate_control::ledger::LedgerError;
 
     let mut book = Ledger::new(1_000);
     book.admit(0, 500, 350, true).unwrap();
@@ -2199,8 +2244,6 @@ fn ledger_retries_and_future_floor() {
 /// [`Ledger`] preserves signed overdraw without unsigned wrap or clamping.
 #[test]
 fn ledger_signed_overdraw() {
-    use crate::rate_control::ledger::Ledger;
-
     let mut book = Ledger::new(100);
     book.admit(0, 100, 0, true).unwrap();
     book.attempt(0, 128, true, false, 0).unwrap();
@@ -2211,8 +2254,6 @@ fn ledger_signed_overdraw() {
 /// Worker completion order does not alter coding-order [`Ledger`] commits or balance.
 #[test]
 fn ledger_completion_order() {
-    use crate::rate_control::ledger::Ledger;
-
     let permutations = [
         [0usize, 1, 2],
         [0, 2, 1],
@@ -2440,7 +2481,15 @@ fn coding_and_output_clocks_reconcile_to_ivf_payload() {
 
 #[path = "rate_control_allocator_tests.rs"]
 mod allocator_tests;
+#[path = "rate_control_firstpass_tests.rs"]
+mod firstpass_tests;
+#[path = "rate_control_lookahead_tests.rs"]
+mod lookahead_tests;
+#[path = "rate_control_opening_tests.rs"]
+mod opening_tests;
 #[path = "rate_control_padding_tests.rs"]
 mod padding;
+#[path = "rate_control_qsearch_tests.rs"]
+mod qsearch_tests;
 #[path = "rate_control_reservoir_tests.rs"]
 mod reservoir_tests;

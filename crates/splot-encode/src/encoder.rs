@@ -1041,6 +1041,7 @@ impl Encoder {
         let window = self.planner.window().max(min_frames);
         let mut remaining = self.pending.len().min(window);
         let mut plan = Vec::new();
+        let mut cuts = Vec::new();
         let (mut planned, mut steps_count) = (0, 0usize);
         let dynamic = self.row.dynamic_mini_gop;
         let plans_bits =
@@ -1062,6 +1063,10 @@ impl Encoder {
                 len = planner.len_off_flash(len);
             }
             steps_count += usize::from(!planner.starts_scene());
+            let next_at = planner.next_display();
+            if planner.is_scene_cut(next_at) {
+                cuts.push(next_at);
+            }
             let added = planner.plan(len)?;
             plan.extend(added.into_iter().filter_map(|step| match step {
                 GopStep::Code(frame) if frame.mlayer == EmbeddedLayerId::BASE => Some(frame),
@@ -1084,8 +1089,13 @@ impl Encoder {
                 self.rc_request.extent
             };
         let conserved_budget = self.sync_ledger_extent(window_extent);
-        let group_end = if ended {
-            planner.next_display()
+        let plan_end = planner.next_display();
+        let queue_boundary = window_extent
+            .verified_total()
+            .map_or(!(flushed && drained), |total| plan_end < total);
+        let end_of_group = planner.window_ends_at_scene() || (flushed && drained);
+        let group_end = if end_of_group {
+            plan_end
         } else {
             let key = planner.window_key();
             let cap = window_extent
@@ -1207,6 +1217,8 @@ impl Encoder {
                     },
                     window_extent,
                     conserved_budget,
+                    scene_cut: frame.is_intra() && cuts.contains(&frame.display_index),
+                    queue_boundary,
                 }
             })
             .collect();
@@ -1502,7 +1514,7 @@ impl Encoder {
     }
 
     /// The qindex that the frame offsets apply to.
-    fn base_qindex_estimate(&self) -> u16 {
+    pub(crate) fn base_qindex_estimate(&self) -> u16 {
         let previous = self.rate_control.window_base_qindex().or(self.last_qindex);
         let depth = self.config.bit_depth;
         let max = max_qindex(depth);
@@ -1514,9 +1526,7 @@ impl Encoder {
                 Crf { crf }.base_qindex(depth)
             }
             (_, _, Some(base)) => base.min(max),
-            (RateGoal::Average { .. }, _, None)
-                if screen && !self.rc_request.evidence.has_first_pass_energy =>
-            {
+            (RateGoal::Average { .. }, _, None) if screen => {
                 let eight = max_qindex(BitDepth::Eight);
                 max - eight + eight / 2
             }
@@ -1529,11 +1539,16 @@ impl Encoder {
     fn record(&mut self, plan: &GopFrame, stats: &FrameStats) -> Result<()> {
         self.frames_coded += 1;
         let is_base = plan.mlayer == EmbeddedLayerId::BASE;
-        self.ledger
-            .attempt(plan.frame_index, stats.bits as i128, true, false, 0)
-            .map_err(|_| Error::Unsupported {
-                what: "inconsistent rate-control commit accounting",
-            })?;
+        if self.rc_request.is_unconstrained_quality() {
+            self.ledger
+                .record_unreserved(plan.frame_index, stats.bits as i128);
+        } else {
+            self.ledger
+                .attempt(plan.frame_index, stats.bits as i128, true, false, 0)
+                .map_err(|_| Error::Unsupported {
+                    what: "inconsistent rate-control commit accounting",
+                })?;
+        }
         self.clock.record_coded(is_base, stats.bits);
         if !self.clock.matches_ledger(&self.ledger) {
             return Err(Error::Unsupported {
@@ -1707,7 +1722,7 @@ fn row_setups(
             backend,
         )?;
         setup.lookahead.is_screen = is_screen;
-        let plans_frames_alone = rc.custom_controller || rc.evidence.has_first_pass_energy;
+        let plans_frames_alone = rc.custom_controller || rc.evidence.has_differential_first_pass;
         if is_screen || rc.has_target_bitrate() && plans_frames_alone {
             setup.planner = setup.planner.with_low_delay_hierarchy(false);
         }

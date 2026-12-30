@@ -13,7 +13,7 @@
 //! batch is full, and then each signal multiplies the ones after it with all
 //! sums in registers.
 
-use fearless_simd::{Simd, SimdBase as _, SimdInt as _, SimdIntWiden as _, i16x16, i32x8, u16x16};
+use fearless_simd::{Simd, SimdBase as _, SimdInt as _, i16x16, i32x8, u16x16};
 use splot_recon::{ReconSample, WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_Y_PAIRS};
 
 use super::distortion::load4x4;
@@ -174,7 +174,7 @@ impl<const N: usize, const REACH: usize, const ROWS: usize> WienerAccumulator<N,
                     let signal = i16x16::load_array_ref(simd, &cell[i]);
                     for ahead in 0..REACH {
                         let other = i16x16::load_array_ref(simd, &cell[i + ahead]);
-                        lanes[ahead] += signal.pairwise_dot_product(other);
+                        lanes[ahead] = super::distortion::add_products(lanes[ahead], signal, other);
                     }
                 }
                 for (sum, lanes) in sums.iter_mut().zip(lanes) {
