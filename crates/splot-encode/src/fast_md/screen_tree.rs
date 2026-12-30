@@ -14,7 +14,6 @@ use super::*;
 use crate::encoder_syntax::{LumaRect, PALETTE_COLORS};
 use crate::intrabc::BvSearch;
 use crate::motion_search::WholeVector;
-use crate::palette::nearest;
 
 /// The rate of `NONE` or of one halving in 1/256 bit. This and the next two are
 /// means over the 27498 luma leaves of key frames that a search of all halves
@@ -330,6 +329,7 @@ impl Search<'_> {
     /// palette is priced only when it can win at the rate of a smaller one.
     fn palette(&mut self, rect: LumaRect, limit: f32, palettes: &Palettes) -> Costed<f32> {
         let unit = sample_unit(self.pass.lambda);
+        let backend = self.pass.syntax.samples.backend();
         let search = &mut self.pass.buffers.palette;
         let distinct = search.count_rect(&self.pass.syntax.samples, rect)?;
         if !(2..=palettes.values).contains(&distinct) {
@@ -345,15 +345,19 @@ impl Search<'_> {
             let Some(palette) = search.palette(size) else {
                 continue;
             };
-            let values = search.values().iter();
-            let loss: f32 = values
-                .map(|&(count, value)| {
-                    let distance = f32::from(nearest(palette.colors(), value).1);
-                    count as f32 * self.levels.cost(distance * distance * unit)
-                })
-                .sum();
+            let loss = if size == distinct {
+                0.0
+            } else {
+                crate::kernels::palette_loss(
+                    backend,
+                    search.values(),
+                    palette.colors(),
+                    unit,
+                    [self.levels.level, self.levels.step_log2],
+                )
+            };
             if loss + rate < best {
-                let map = search.map_counted(self.pass.syntax.samples.backend(), &palette);
+                let map = search.map_counted(backend, &palette);
                 let bits = self
                     .pass
                     .syntax
@@ -415,6 +419,7 @@ impl LevelPrice {
         }
     }
 
+    #[cfg(test)]
     /// The cost of a coefficient or a sample whose energy costs `energy`: the
     /// energy, or a level of one step and two bits for each doubling, as an
     /// exponential Golomb code has.
@@ -437,6 +442,54 @@ mod tests {
     use crate::padded_source::Source;
     use crate::preset::SCREEN_PRESETS;
     use crate::{Config, SourceFrame};
+
+    #[test]
+    fn palette_loss_is_bit_exact_on_partial_groups() {
+        let backend = crate::test_simd_backend();
+        for depth in [8, 10] {
+            let mask = (1u16 << depth) - 1;
+            let mut state = 0x9aca_1373u32;
+            let data: [(u32, u16); 80] = core::array::from_fn(|i| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let value = match i % 5 {
+                    0 => 0,
+                    1 => mask,
+                    _ => (state >> 16) as u16 & mask,
+                };
+                (1 + (state & 1023), value)
+            });
+            let colors = [0, 1, mask / 4, mask / 2, mask / 2, mask - 2, mask - 1, mask];
+            for k in 2..=8 {
+                let colors = &colors[..k];
+                for n in k..=64 {
+                    let offset = (n + k) % 16;
+                    let values = &data[offset..][..n];
+                    for (scale, unit) in [
+                        (INTRA_SCREEN_LAMBDA_PCT, 16_777_216.0 / 373_876.0),
+                        (INTER_LAMBDA_PCT, 65536.0 / 217.0),
+                        (100, 1.0 / 256.0),
+                    ] {
+                        let price = LevelPrice::new(scale);
+                        let expected: f32 = values
+                            .iter()
+                            .map(|&(count, value)| {
+                                let distance = f32::from(crate::palette::nearest(colors, value).1);
+                                count as f32 * price.cost(distance * distance * unit)
+                            })
+                            .sum();
+                        let actual = crate::kernels::palette_loss(
+                            backend,
+                            values,
+                            colors,
+                            unit,
+                            [price.level, price.step_log2],
+                        );
+                        assert_eq!(actual.to_bits(), expected.to_bits(), "{depth} {k} {n}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn level_prices_preserve_the_order_of_each_sum() {
