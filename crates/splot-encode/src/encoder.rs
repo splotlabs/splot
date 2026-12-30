@@ -1260,6 +1260,7 @@ impl Encoder {
         let Some(&first) = window.first().filter(|first| first.layer == 0) else {
             return Ok(());
         };
+        planner.hide_beyond_window();
         let mut cycle = window.to_vec();
         while goes_on && cycle.len() < LOW_DELAY_CYCLE {
             let steps = planner.plan(1)?;
