@@ -69,12 +69,9 @@ macro_rules! kernel_or {
             }
         }
         #[cfg(target_arch = "aarch64")]
-        if let Some(t) = $backend.neon_token() {
-            if neon::$f(t, $($arg),*) {
-                return;
-            }
-        }
-        $fallback
+        neon::$f($backend, $($arg),*);
+        #[cfg(not(target_arch = "aarch64"))]
+        { $fallback }
     }};
 }
 
@@ -452,11 +449,14 @@ fn compound_windows_base(
         return avx2::cell::compound_windows(t, views, windows, bounds, forward, output, stride);
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(t) = backend.neon_token() {
-        return neon::compound_windows(t, views, windows, bounds, forward, output, stride);
+    {
+        neon::compound_windows(backend, views, windows, bounds, forward, output, stride)
     }
-    let clip = (forward, u16::from(u8::MAX));
-    block::copied(backend, views, windows, bounds, clip, output, stride)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let clip = (forward, u16::from(u8::MAX));
+        block::copied(backend, views, windows, bounds, clip, output, stride)
+    }
 }
 
 pub(super) fn compound_windows(
@@ -507,9 +507,12 @@ pub(super) fn program(
         return avx2::cell::program(t, planes, shape, cells, clip);
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(t) = backend.neon_token() {
-        return neon::program(t, planes, shape, cells, clip);
+    {
+        neon::program(backend, planes, shape, cells, clip)
     }
-    let _ = (backend, planes, shape, cells, clip);
-    [[0; 4]; 2]
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (backend, planes, shape, cells, clip);
+        [[0; 4]; 2]
+    }
 }

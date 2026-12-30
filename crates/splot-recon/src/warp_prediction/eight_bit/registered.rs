@@ -45,9 +45,7 @@ fn kernel_timing_byte_warp_section() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     let backend = resolved.without_avx512();
     #[cfg(target_arch = "aarch64")]
-    let Some(token) = backend.neon_token() else {
-        return;
-    };
+    let token = backend.token();
     #[cfg(target_arch = "x86_64")]
     let Some(token) = backend.avx2_token() else {
         return;
@@ -86,6 +84,8 @@ fn kernel_timing_byte_warp_section() {
         |()| {
             native::section(
                 token,
+                #[cfg(target_arch = "aarch64")]
+                backend,
                 black_box(&window),
                 black_box(shear),
                 black_box(phases),
@@ -109,9 +109,7 @@ fn kernel_timing_byte_warp_put_row() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     let backend = resolved.without_avx512();
     #[cfg(target_arch = "aarch64")]
-    let Some(token) = backend.neon_token() else {
-        return;
-    };
+    let token = backend.token();
     #[cfg(target_arch = "x86_64")]
     let Some(token) = backend.avx2_token() else {
         return;
@@ -168,7 +166,16 @@ fn kernel_timing_byte_warp_put_row() {
             &label,
             &fixture,
             &mut output,
-            |output| native::put_row(token, black_box(&reference), placed, &mut output[1..]),
+            |output| {
+                native::put_row(
+                    token,
+                    #[cfg(target_arch = "aarch64")]
+                    backend,
+                    black_box(&reference),
+                    placed,
+                    &mut output[1..],
+                )
+            },
             |output, written| {
                 assert_eq!(written, mask);
                 assert_eq!(output, &expected);
