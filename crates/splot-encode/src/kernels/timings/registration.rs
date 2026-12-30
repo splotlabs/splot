@@ -477,6 +477,9 @@ fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
 fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
     let backend = crate::simd_backend();
     let sample_bytes = size_of::<T>();
+    let row = |dims, count, ss, ps| {
+        sad_row(depth, (source, ss), (prediction, ps), dims, count);
+    };
     for (name, width, height, stride, offset) in [
         ("4", 4, 4, 9, 0),
         ("8", 8, 8, 13, 0),
@@ -567,13 +570,7 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
                 &[16]
             };
             for &count in counts {
-                sad_row(
-                    depth,
-                    (source, stride),
-                    (prediction, stride + 16),
-                    dims,
-                    count,
-                );
+                row(dims, count, stride, stride + 16);
             }
         }
     }
@@ -612,15 +609,34 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
         (16, 8),
         (32, 4),
     ] {
-        sad_row(
-            depth,
-            (source, width + 5),
-            (prediction, width + 21),
+        row(
             BlockDims::new(width, height).unwrap(),
             16,
+            width + 5,
+            width + 21,
         );
     }
     if depth == BitDepth::Ten {
+        for (w, h, count) in [
+            (8, 4, 8),
+            (8, 4, 57),
+            (8, 4, 65),
+            (8, 16, 65),
+            (16, 4, 9),
+            (16, 4, 65),
+            (16, 8, 65),
+            (16, 16, 33),
+            (16, 16, 65),
+            (16, 32, 65),
+            (32, 4, 65),
+            (32, 16, 17),
+            (32, 16, 49),
+            (32, 16, 65),
+            (64, 8, 65),
+            (16, 64, 16),
+        ] {
+            row(BlockDims::new(w, h).unwrap(), count, w + 3, w + count + 7);
+        }
         for (height, count) in [
             (8, 17),
             (32, 33),
@@ -635,12 +651,11 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
             (16, 65),
             (32, 65),
         ] {
-            sad_row(
-                depth,
-                (source, 9),
-                (prediction, if height > 64 { 40 } else { 96 }),
+            row(
                 BlockDims::new(4, height).unwrap(),
                 count,
+                9,
+                if height > 64 { 40 } else { 96 },
             );
         }
     }
@@ -655,13 +670,7 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
         (33, 368, 368),
         (65, 368, 368),
     ] {
-        sad_row(
-            depth,
-            (source, stride),
-            (prediction, pred_stride),
-            dims,
-            count,
-        );
+        row(dims, count, stride, pred_stride);
     }
 }
 
