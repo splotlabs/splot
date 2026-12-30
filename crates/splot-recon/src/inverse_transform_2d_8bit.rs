@@ -20,6 +20,32 @@ use crate::secondary_transform::{
 use crate::{BitDepth, ReconSample};
 
 #[cfg(target_arch = "x86_64")]
+macro_rules! dispatch_col_pass {
+    ($pass:expr, $call:ident) => {
+        match $pass {
+            Pass::Identity4 => $call!(4, 2, IDENTITY, &DCT4, 128),
+            Pass::Identity8 => $call!(8, 4, IDENTITY, &DCT8, 181),
+            Pass::Identity16 => $call!(16, 8, IDENTITY, &DCT16, 256),
+            Pass::Identity32 => $call!(32, 16, IDENTITY, &DCT32, 362),
+            Pass::Dct4 => $call!(4, 2, SPLIT, &DCT4, 0),
+            Pass::Adst4 => $call!(4, 2, DENSE, &ADST4, 0),
+            Pass::Fdst4 => $call!(4, 2, DENSE, &FDST4, 0),
+            Pass::Dct8 => $call!(8, 4, SPLIT, &DCT8, 0),
+            Pass::Adst8 => $call!(8, 4, DENSE, &ADST8, 0),
+            Pass::Fdst8 => $call!(8, 4, DENSE, &FDST8, 0),
+            Pass::Ddtx8 => $call!(8, 4, DENSE, &DDTX8, 0),
+            Pass::Fddt8 => $call!(8, 4, DENSE, &FDDT8, 0),
+            Pass::Dct16 => $call!(16, 8, SPLIT, &DCT16, 0),
+            Pass::Adst16 => $call!(16, 8, DENSE, &ADST16, 0),
+            Pass::Fdst16 => $call!(16, 8, DENSE, &FDST16, 0),
+            Pass::Ddtx16 => $call!(16, 8, DENSE, &DDTX16, 0),
+            Pass::Fddt16 => $call!(16, 8, DENSE, &FDDT16, 0),
+            Pass::Dct32 => $call!(32, 16, SPLIT, &DCT32, 0),
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
 mod avx2;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx512;

@@ -107,62 +107,47 @@ pub(super) const fn scan_shape_offset(wi: usize, hi: usize) -> usize {
     (w - 4) * 60 + w * (h - 4)
 }
 
-static GRID_SCANS: [[u32; GRID_SCAN_LEN]; 3] = {
+struct GridScanTables {
+    scans: Box<[u32]>,
+    extents: Box<[u16]>,
+}
+
+static GRID_TABLES: std::sync::LazyLock<GridScanTables> = std::sync::LazyLock::new(|| {
     let classes = [
         TransformClass::TwoD,
         TransformClass::Horizontal,
         TransformClass::Vertical,
     ];
-    let (mut out, mut class) = ([[0; GRID_SCAN_LEN]; 3], 0);
-    while class < 3 {
-        let mut wi = 0;
-        while wi < SCAN_DIMS {
-            let mut hi = 0;
-            while hi < SCAN_DIMS {
-                let (base, wl, mut c) = (scan_shape_offset(wi, hi), wi + 2, 0);
-                while c < (4 << wi) * (4 << hi) {
-                    let pos = coefficient_scan_position(wi, hi, classes[class], c) as usize;
-                    let (row, col) = (pos >> wl, pos & ((1 << wl) - 1));
+    let mut scans = vec![0u32; 3 * GRID_SCAN_LEN].into_boxed_slice();
+    let mut extents = vec![0u16; 3 * GRID_SCAN_LEN].into_boxed_slice();
+    for (class, &tc) in classes.iter().enumerate() {
+        let class_base = class * GRID_SCAN_LEN;
+        for wi in 0..SCAN_DIMS {
+            let wl = wi + 2;
+            let mask = (1usize << wl) - 1;
+            for hi in 0..SCAN_DIMS {
+                let base = class_base + scan_shape_offset(wi, hi);
+                let mut extent = 0u16;
+                for c in 0..(4 << wi) * (4 << hi) {
+                    let pos = coefficient_scan_position(wi, hi, tc, c) as usize;
+                    let (row, col) = (pos >> wl, pos & mask);
                     let grid = row * LEVEL_STRIDE + col;
-                    out[class][base + c] = (grid
+                    let entry = (grid
                         | (ctx_class(row, col) << CTX_CLASS_SHIFT)
                         | ((pos >> 2) << 13)
                         | (c << 22)) as u32;
-                    c += 1;
-                }
-                hi += 1;
-            }
-            wi += 1;
-        }
-        class += 1;
-    }
-    out
-};
-
-static GRID_EXTENTS: [[u16; GRID_SCAN_LEN]; 3] = {
-    let (mut out, mut class) = ([[0; GRID_SCAN_LEN]; 3], 0);
-    while class < 3 {
-        let mut wi = 0;
-        while wi < SCAN_DIMS {
-            let mut hi = 0;
-            while hi < SCAN_DIMS {
-                let (base, mut c, mut extent) = (scan_shape_offset(wi, hi), 0, 0);
-                while c < (4 << wi) * (4 << hi) {
-                    let pos = entry_pos(GRID_SCANS[class][base + c]) as u16;
-                    if pos >= extent {
-                        extent = pos + 1;
+                    scans[base + c] = entry;
+                    let p = entry_pos(entry) as u16;
+                    if p >= extent {
+                        extent = p + 1;
                     }
-                    out[class][base + c] = extent;
-                    c += 1;
+                    extents[base + c] = extent;
                 }
-                hi += 1;
             }
-            wi += 1;
         }
-        class += 1;
     }
-    out
-};
+    GridScanTables { scans, extents }
+});
 
 #[expect(
     clippy::inline_always,
@@ -174,8 +159,9 @@ pub(crate) fn scan_extent(class: TransformClass, tx: &TxGeometry, eob: usize) ->
     if eob == 0 || eob > len {
         return len;
     }
-    GRID_EXTENTS[tx_class_index(class)]
-        .get(usize::from(tx.scan_offset) + eob - 1)
+    GRID_TABLES
+        .extents
+        .get(tx_class_index(class) * GRID_SCAN_LEN + usize::from(tx.scan_offset) + eob - 1)
         .map_or(len, |&extent| usize::from(extent))
 }
 
@@ -191,8 +177,9 @@ pub(super) fn grid_scan(
     if eob > len {
         return Err(E::ScanWalkEobOutOfRange { eob, scan_len: len });
     }
-    let start = usize::from(tx.scan_offset);
-    Ok(GRID_SCANS[tx_class_index(class)]
+    let start = tx_class_index(class) * GRID_SCAN_LEN + usize::from(tx.scan_offset);
+    Ok(GRID_TABLES
+        .scans
         .get(start..start + eob)
         .unwrap_or_default())
 }

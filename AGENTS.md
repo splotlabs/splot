@@ -140,6 +140,13 @@ reserved space without changing sizes or existing offsets.
   [crates/splot-recon/AGENTS.md](crates/splot-recon/AGENTS.md) and
   [crates/splot-decode/AGENTS.md](crates/splot-decode/AGENTS.md) for SIMD and
   runtime rules.
+- Binary size is gated by `check-binary-size` (`tests/perf/binary-size.toml`)
+  for `splot` and `libsplot_capi.so` (`x86-64-v3` and portable `x86-64`). Box
+  cold/large error or enum payloads so `Result<T, E>` stays small, initialize
+  large derived tables (>16 KiB) lazily (`OnceLock`) or store compact base
+  forms instead of pre-expanded `.rodata`, outline cold error paths with
+  `#[cold] #[inline(never)]`, and reserve `#[inline(always)]` for measured hot
+  inner loops.
 - Testing priority: parser unit tests, property/fuzz no-panic coverage,
   `inspect` snapshots, conformance vectors, then AVM differential tests. When a
   shared default changes, test affected callers through normal entry points.

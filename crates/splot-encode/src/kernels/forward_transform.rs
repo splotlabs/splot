@@ -1323,17 +1323,34 @@ fn wide_dct<S: Simd, const W: usize, const H: usize>(
 #[inline]
 fn with_vec_pair<S: Simd, V: Lanes<S>>(simd: S, len: usize, f: impl FnOnce(&mut [V], &mut [V])) {
     let z = V::splat(simd, 0);
-    match len {
-        4 => f(&mut [z; 4], &mut [z; 4]),
-        8 => f(&mut [z; 8], &mut [z; 8]),
-        16 => f(&mut [z; 16], &mut [z; 16]),
-        _ => f(&mut [z; MAX_DIM][..len], &mut [z; MAX_DIM][..len]),
-    }
+    let (mut a4, mut b4);
+    let (mut a8, mut b8);
+    let (mut a16, mut b16);
+    let (mut a32, mut b32);
+    let (a, b): (&mut [V], &mut [V]) = match len {
+        4 => {
+            (a4, b4) = ([z; 4], [z; 4]);
+            (&mut a4, &mut b4)
+        }
+        8 => {
+            (a8, b8) = ([z; 8], [z; 8]);
+            (&mut a8, &mut b8)
+        }
+        16 => {
+            (a16, b16) = ([z; 16], [z; 16]);
+            (&mut a16, &mut b16)
+        }
+        _ => {
+            (a32, b32) = ([z; MAX_DIM], [z; MAX_DIM]);
+            (&mut a32[..len], &mut b32[..len])
+        }
+    };
+    f(a, b);
 }
 
 /// Transforms each row of `input` into `out`. A `scale` is the diagonal column
 /// matrix, applied at once.
-#[inline]
+#[inline(never)]
 fn row_pass<S: Simd, V: Lanes<S>>(
     simd: S,
     tx: &ForwardTransform2d,
@@ -1392,7 +1409,7 @@ fn column_pass<S: Simd, V: Lanes<S>>(
 }
 
 /// [`column_pass`] over the row-major `input`.
-#[inline]
+#[inline(never)]
 fn column_pass_of<S: Simd, V: Lanes<S>>(
     simd: S,
     tx: &ForwardTransform2d,
@@ -1484,7 +1501,7 @@ fn forward_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], coef
 
 /// Both passes over each `L`-column strip for diagonal or dense row matrices,
 /// followed by the verified 1D column plan on the `h` row vectors.
-#[inline]
+#[inline(never)]
 fn forward_lanes<S: Simd, V: Lanes<S>>(
     simd: S,
     tx: &ForwardTransform2d,

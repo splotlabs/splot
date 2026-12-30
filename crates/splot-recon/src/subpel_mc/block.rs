@@ -25,6 +25,11 @@ pub(crate) enum Sink<'a> {
     Prep {
         output: &'a mut [i32],
         stride: usize,
+        #[cfg_attr(
+            not(target_arch = "x86_64"),
+            expect(dead_code, reason = "x86_64 narrow_sink")
+        )]
+        max: u16,
     },
     PrepNarrow {
         output: &'a mut [i16],
@@ -81,7 +86,7 @@ impl Sink<'_> {
         let (out_len, stride, pred_ok) = match self {
             Self::Put { output, stride } => (output.len(), *stride, true),
             Self::PutWide { output, stride, .. } => (output.len(), *stride, true),
-            Self::Prep { output, stride } => (output.len(), *stride, true),
+            Self::Prep { output, stride, .. } => (output.len(), *stride, true),
             Self::PrepNarrow { output, stride } => (output.len(), *stride, true),
             Self::AverageNarrow {
                 pred0,
@@ -1130,6 +1135,7 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
             &mut Sink::Prep {
                 output: pred0,
                 stride: w,
+                max,
             },
             None,
         );

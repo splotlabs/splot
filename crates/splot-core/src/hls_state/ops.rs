@@ -7,7 +7,6 @@ use crate::headers::operating_point_set::{OperatingPointSet, OpsMlayerInfo, OpsM
 pub use crate::headers::sequence::layer_dependency::compute_decode_tlayer_masks;
 use crate::headers::sequence::{MLayerDependencyMap, TLayerDependencyMap};
 use crate::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
-use std::collections::BTreeMap;
 /// Maximum valid `ops_id` (`0..=15`).
 pub const MAX_OPS_ID: u8 = 15;
 /// Maximum valid operating point index (`0..=6`).
@@ -81,19 +80,19 @@ pub_structs! {
 }
 /// Collects all explicitly signalled `ops_mlayer_info()` entries of `ops`.
 pub fn ops_explicit_entries(ops: &OperatingPointSet) -> Vec<OpsExplicitEntry> {
-    let mut entries = Vec::new();
-    for payload in &ops.payloads {
-        for entry in &payload.xlayer_entries {
-            if let OpsMlayerSource::Explicit(info) = &entry.mlayer {
-                entries.push(OpsExplicitEntry {
-                    payload_index: payload.index,
-                    xlayer_id: entry.xlayer_id,
+    ops.payloads
+        .iter()
+        .flat_map(|p| {
+            p.xlayer_entries.iter().filter_map(|e| match &e.mlayer {
+                OpsMlayerSource::Explicit(info) => Some(OpsExplicitEntry {
+                    payload_index: p.index,
+                    xlayer_id: e.xlayer_id,
                     info: info.clone(),
-                });
-            }
-        }
-    }
-    entries
+                }),
+                _ => None,
+            })
+        })
+        .collect()
 }
 /// Validates locally checkable § 6.10 OPS semantics.
 ///
@@ -160,20 +159,29 @@ pub fn validate_ops_semantics(
 /// Active operating point set store implementing § 6.10.1 reset/update and generation tracking.
 #[derive(Debug, Clone)]
 pub struct OpsStore<T> {
-    by_xlayer: BTreeMap<ExtendedLayerId, BTreeMap<u8, T>>,
+    records: Vec<(ExtendedLayerId, u8, T)>,
     global_reset_generation: u64,
-    local_reset_generation: BTreeMap<ExtendedLayerId, u64>,
-    targeted_reset_generation: BTreeMap<(ExtendedLayerId, u8), u64>,
+    local_reset_generation: Vec<(ExtendedLayerId, u64)>,
+    targeted_reset_generation: Vec<((ExtendedLayerId, u8), u64)>,
 }
 impl<T> Default for OpsStore<T> {
     fn default() -> Self {
         Self {
-            by_xlayer: BTreeMap::new(),
+            records: Vec::new(),
             global_reset_generation: 0,
-            local_reset_generation: BTreeMap::new(),
-            targeted_reset_generation: BTreeMap::new(),
+            local_reset_generation: Vec::new(),
+            targeted_reset_generation: Vec::new(),
         }
     }
+}
+fn bump_gen<K: Eq>(entries: &mut Vec<(K, u64)>, key: K) {
+    match entries.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, n)) => *n += 1,
+        None => entries.push((key, 1)),
+    }
+}
+fn lookup_gen<K: Copy + Eq>(entries: &[(K, u64)], key: K) -> u64 {
+    entries.iter().find(|(k, _)| *k == key).map_or(0, |e| e.1)
 }
 impl<T> OpsStore<T> {
     /// Applies one § 6.10.1 reset/define operation for `(xlayer, ops_id)`.
@@ -187,60 +195,50 @@ impl<T> OpsStore<T> {
         if reset_flag {
             if xlayer.is_global() {
                 self.global_reset_generation += 1;
-                self.by_xlayer.clear();
+                self.records.clear();
             } else {
-                *self.local_reset_generation.entry(xlayer).or_default() += 1;
-                self.by_xlayer.remove(&xlayer);
+                bump_gen(&mut self.local_reset_generation, xlayer);
+                self.records.retain(|(xl, _, _)| *xl != xlayer);
             }
         }
         if let Some(rec) = record {
-            self.by_xlayer
-                .entry(xlayer)
-                .or_default()
-                .insert(ops_id, rec);
-        } else if !reset_flag {
-            *self
-                .targeted_reset_generation
-                .entry((xlayer, ops_id))
-                .or_default() += 1;
-            if self.by_xlayer.get_mut(&xlayer).is_some_and(|m| {
-                m.remove(&ops_id);
-                m.is_empty()
-            }) {
-                self.by_xlayer.remove(&xlayer);
+            let pos = self
+                .records
+                .partition_point(|r| (r.0, r.1) < (xlayer, ops_id));
+            match self.records.get_mut(pos) {
+                Some(slot) if (slot.0, slot.1) == (xlayer, ops_id) => slot.2 = rec,
+                _ => self.records.insert(pos, (xlayer, ops_id, rec)),
             }
+        } else if !reset_flag {
+            bump_gen(&mut self.targeted_reset_generation, (xlayer, ops_id));
+            self.records.retain(|r| (r.0, r.1) != (xlayer, ops_id));
         }
     }
     /// Clears all stored sets without advancing reset generations.
     pub fn clear(&mut self) {
-        self.by_xlayer.clear();
+        self.records.clear();
     }
     /// Looks up the active record for `(xlayer, ops_id)`.
     pub fn get(&self, xlayer: ExtendedLayerId, ops_id: u8) -> Option<&T> {
-        self.by_xlayer.get(&xlayer).and_then(|m| m.get(&ops_id))
+        self.records
+            .iter()
+            .find(|r| (r.0, r.1) == (xlayer, ops_id))
+            .map(|r| &r.2)
     }
     /// Iterates active records in `xlayer`.
     pub fn records_for(&self, xlayer: ExtendedLayerId) -> impl Iterator<Item = &T> {
-        self.by_xlayer
-            .get(&xlayer)
-            .into_iter()
-            .flat_map(BTreeMap::values)
+        self.records
+            .iter()
+            .filter(move |r| r.0 == xlayer)
+            .map(|r| &r.2)
     }
     /// Effective § 6.10.1 reset generation (global + layer local) for `xlayer`.
     pub fn effective_reset_generation(&self, xlayer: ExtendedLayerId) -> u64 {
-        self.global_reset_generation
-            + self
-                .local_reset_generation
-                .get(&xlayer)
-                .copied()
-                .unwrap_or(0)
+        self.global_reset_generation + lookup_gen(&self.local_reset_generation, xlayer)
     }
     /// Current § 6.10.1 targeted-reset generation for `(xlayer, ops_id)`.
     pub fn targeted_reset_generation(&self, xlayer: ExtendedLayerId, ops_id: u8) -> u64 {
-        self.targeted_reset_generation
-            .get(&(xlayer, ops_id))
-            .copied()
-            .unwrap_or(0)
+        lookup_gen(&self.targeted_reset_generation, (xlayer, ops_id))
     }
 }
 /// Converts an explicit [`OpsMlayerInfo`] into per-embedded-layer 4-bit temporal masks.
