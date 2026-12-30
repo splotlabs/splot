@@ -554,32 +554,40 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
             }
             out
         };
+        let verify = |(yo, uo, vo): &SegmentOutput<T>, wrote: bool| {
+            assert!(wrote);
+            let (ey, eu, ev) = reference_segment(words.each_ref().map(Vec::as_slice), &st, blocks);
+            assert!(
+                yo.iter().map(|&val| val.to_u16()).eq(ey)
+                    && uo.iter().map(|&val| val.to_u16()).eq(eu)
+                    && vo.iter().map(|&val| val.to_u16()).eq(ev)
+            );
+        };
         macro_rules! register {
             ($simd:ident, $quads:expr, $bounds:expr, $name:literal, $isa:expr, $source:expr) => {{
-                let mut out = verify_init();
-                let alias = (mask == "all" && selected_route(backend, $name)).then(|| {
-                    match (depth, PACKED, spread) {
-                        (8, true, _) => format!("recon/cdef_segment_bytes/32x8/{depth}bit"),
-                        (10, false, 127 | 255) => {
-                            format!("recon/cdef_segment_rebased/10bit/spread{spread}/32x8")
-                        }
-                        _ => format!("recon/cdef_segment/32x8/{depth}bit"),
+                let selected = selected_route(backend, $name);
+                let alias = (mask == "all" && selected).then(|| match (depth, PACKED, spread) {
+                    (8, true, _) => format!("recon/cdef_segment_bytes/32x8/{depth}bit"),
+                    (10, false, 127 | 255) => {
+                        format!("recon/cdef_segment_rebased/10bit/spread{spread}/32x8")
                     }
+                    _ => format!("recon/cdef_segment/32x8/{depth}bit"),
                 });
+                let fixture = Fixture {
+                    workload_id: &workload,
+                    descriptor: &descriptor,
+                    input_fingerprint: hash,
+                    requested_policy: policy.as_str(),
+                    resolved_backend: resolved.name(),
+                    implementation: &format!("cdef.segment.{}.{packing}.{}", $name, $isa),
+                    source: $source,
+                    production_dispatch: false,
+                };
                 checked_alias(
                     &format!("{workload}/{}", $name),
                     alias,
-                    &Fixture {
-                        workload_id: &workload,
-                        descriptor: &descriptor,
-                        input_fingerprint: hash,
-                        requested_policy: policy.as_str(),
-                        resolved_backend: resolved.name(),
-                        implementation: &format!("cdef.segment.{}.{packing}.{}", $name, $isa),
-                        source: $source,
-                        production_dispatch: false,
-                    },
-                    &mut out,
+                    &fixture,
+                    &mut verify_init(),
                     |(yo, uo, vo)| {
                         segment_with(
                             $simd,
@@ -591,17 +599,29 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
                             ((yo, 40), Some((&pair, [(uo, 20), (vo, 20)]))),
                         )
                     },
-                    |(yo, uo, vo), wrote| {
-                        assert!(wrote);
-                        let (ey, eu, ev) =
-                            reference_segment(words.each_ref().map(Vec::as_slice), &st, blocks);
-                        assert!(
-                            yo.iter().map(|&val| val.to_u16()).eq(ey)
-                                && uo.iter().map(|&val| val.to_u16()).eq(eu)
-                                && vo.iter().map(|&val| val.to_u16()).eq(ev)
-                        );
-                    },
+                    verify,
                 );
+                if selected {
+                    crate::kernel_timing::checked_case(
+                        &format!("{workload}/dispatch"),
+                        &Fixture {
+                            production_dispatch: true,
+                            ..fixture
+                        },
+                        &mut verify_init(),
+                        |(yo, uo, vo)| {
+                            cdef_filter_segment_with(
+                                resolved,
+                                &segment,
+                                &unit,
+                                blocks,
+                                [true; 3],
+                                ((yo, 40), Some((&pair, [(uo, 20), (vo, 20)]))),
+                            )
+                        },
+                        verify,
+                    );
+                }
             }};
         }
         time_segment_routes!(backend, register);

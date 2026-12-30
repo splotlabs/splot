@@ -530,6 +530,7 @@ fn measure_rows<S: Simd>(simd: S, target: impl RowPairs<S>, selection: (SimdPoli
             (1024, "", "full-range"),
             (400, "/range-400", "mid-range"),
             (160, "/range-160", "narrow-range"),
+            (24, "/range-24", "low-contrast"),
             (0, "/flat", "flat"),
         ] {
             let samples = test_source(depth, range);
@@ -543,12 +544,8 @@ fn measure_rows<S: Simd>(simd: S, target: impl RowPairs<S>, selection: (SimdPoli
                     let classes = indices.map(|ci| (381 << 2) | ci);
                     if cls == "uniform" && table.is_empty() && range == 0 {
                         let qp_idx = (0..GDF_ALPHA[0].len())
-                            .find(|&qp| {
-                                GdfSymParams::new(&GdfRunConfig {
-                                    qp_idx: qp,
-                                    ..block
-                                })
-                                .keeps_flat()
+                            .find(|&qp_idx| {
+                                GdfSymParams::new(&GdfRunConfig { qp_idx, ..block }).keeps_flat()
                             })
                             .unwrap();
                         let label = format!("gdf/target/{depth:?}/flat-keep/16x2");
