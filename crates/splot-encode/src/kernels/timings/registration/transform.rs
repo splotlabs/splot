@@ -18,6 +18,7 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], resi
     ist(depth, coefficients);
     quantize(depth, coefficients);
     trellis(depth, source, prediction);
+    screen_energy(depth, residual);
 }
 
 fn forward(depth: BitDepth, residual: &[i32]) {
@@ -121,6 +122,51 @@ fn lossless(depth: BitDepth, source: &[u16]) {
                 )
                 .unwrap();
                 assert_eq!(restored, input, "{label}, inverse round trip");
+            },
+        );
+    }
+}
+
+fn screen_energy(depth: BitDepth, residual: &[i32]) {
+    let backend = crate::test_simd_backend();
+    let (level, step, unit) = (1385.0f32, 11.114f32, 16_777_216.0f32 / 373_876.0);
+    for n in [16, 32, 64, 128, 256, 512, 1024, 4096] {
+        let values = &residual[..n];
+        let case = Workload::new(
+            depth,
+            &format!("screen_energy/{n}"),
+            "screen-energy",
+            format_args!(
+                r#""coefficients":{n},"level":{level},"step_log2":{step},"unit":{unit},"blocks_per_call":1"#
+            ),
+            || fingerprint(values.iter().copied().flat_map(i32::to_le_bytes)),
+        );
+        let isa = if n >= 64 && backend.name() == "avx512" {
+            "avx512"
+        } else {
+            encoder_isa()
+        };
+        case.entry(
+            Implementation::new("encoder-screen-energy", KernelSource::generic(isa)),
+            || (),
+            |()| {
+                let mut sums = [[0.0f32; 8]; 2];
+                for (i, &value) in values.iter().enumerate() {
+                    let energy = value as f32 * value as f32 * unit;
+                    let log2 = energy.to_bits() as i32 as f32 / 8_388_608.0 - 127.0;
+                    sums[0][i % 8] += energy.min(level + 256.0 * (log2 - step).max(0.0));
+                    sums[1][i % 8] += energy;
+                }
+                sums.map(|lanes| lanes.iter().sum::<f32>().to_bits())
+            },
+            |()| {
+                crate::kernels::screen_energy(
+                    backend,
+                    black_box(values),
+                    black_box(unit),
+                    black_box([level, step]),
+                )
+                .map(f32::to_bits)
             },
         );
     }

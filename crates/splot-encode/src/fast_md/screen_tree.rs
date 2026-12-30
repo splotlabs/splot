@@ -376,7 +376,11 @@ impl Search<'_> {
         vector: Option<(&MotionSearch, WholeVector)>,
     ) -> Costed<(f32, bool)> {
         let (lambda, levels) = (self.pass.lambda, self.levels);
-        let price = |coeffs: &[i32], size| levels.sums(coeffs, coefficient_unit(lambda, size));
+        let backend = self.pass.syntax.samples.backend();
+        let sums = |values: &[i32], unit| {
+            crate::kernels::screen_energy(backend, values, unit, [levels.level, levels.step_log2])
+        };
+        let price = |coeffs: &[i32], size| sums(coeffs, coefficient_unit(lambda, size));
         let single = vector.map(|(motion, vector)| (motion, (vector, None)));
         let cost = self.pass.residual_cost(rect, single, price)?;
         let superblock = rect.2.max(rect.3) == MAX_SIDE;
@@ -384,7 +388,7 @@ impl Search<'_> {
             return Ok((cost, vector.is_some()));
         }
         let residual = &self.pass.buffers.residual[..rect.2 * rect.3];
-        let [level, energy] = levels.sums(residual, sample_unit(lambda));
+        let [level, energy] = sums(residual, sample_unit(lambda));
         Ok(if superblock {
             (cost, energy <= WHOLE_COST)
         } else {
@@ -417,20 +421,6 @@ impl LevelPrice {
     fn cost(self, energy: f32) -> f32 {
         energy.min(self.level + 256.0 * (log2(energy) - self.step_log2).max(0.0))
     }
-
-    /// The sums over `values` of [`Self::cost`] and of the energy, in units of
-    /// `unit`.
-    fn sums(self, values: &[i32], unit: f32) -> [f32; 2] {
-        let mut sums = [[0.0; 8]; 2];
-        for chunk in values.as_chunks::<8>().0 {
-            let energy = chunk.map(|value| value as f32 * value as f32 * unit);
-            for lane in 0..8 {
-                sums[0][lane] += self.cost(energy[lane]);
-                sums[1][lane] += energy[lane];
-            }
-        }
-        sums.map(|lanes| lanes.iter().sum())
-    }
 }
 
 /// The base-2 logarithm from the bits of `value`, at most 0.09 too low.
@@ -447,6 +437,80 @@ mod tests {
     use crate::padded_source::Source;
     use crate::preset::SCREEN_PRESETS;
     use crate::{Config, SourceFrame};
+
+    #[test]
+    fn level_prices_preserve_the_order_of_each_sum() {
+        let backend = crate::test_simd_backend();
+        let mut state = 0xa79d_13c5u32;
+        let mut data = vec![0i32; 4096 + 16];
+        for depth in [8, 10] {
+            let max = (1 << depth) - 1;
+            for pattern in 0..5 {
+                for (i, v) in data.iter_mut().enumerate() {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    *v = match pattern {
+                        0 => 0,
+                        1 => max,
+                        2 => {
+                            if i % 2 == 0 {
+                                max
+                            } else {
+                                -max
+                            }
+                        }
+                        3 => (state as i32) % (max + 1),
+                        _ => state as i32 >> 12,
+                    };
+                }
+                for scale in [INTRA_SCREEN_LAMBDA_PCT, INTER_LAMBDA_PCT, 100] {
+                    let price = LevelPrice::new(scale);
+                    for (n, offset) in [
+                        (8, 0),
+                        (16, 7),
+                        (24, 9),
+                        (32, 1),
+                        (48, 4),
+                        (64, 3),
+                        (80, 15),
+                        (128, 8),
+                        (256, 0),
+                        (512, 11),
+                        (1024, 5),
+                        (4096, 2),
+                    ] {
+                        let values = &data[offset..offset + n];
+                        for unit in [
+                            1.0 / 256.0,
+                            65536.0 / 217.0,
+                            16_777_216.0 / 373_876.0,
+                            16_777_216.0,
+                        ] {
+                            let mut sums = [[0.0f32; 8]; 2];
+                            for (i, &value) in values.iter().enumerate() {
+                                let energy = value as f32 * value as f32 * unit;
+                                sums[0][i % 8] += price.cost(energy);
+                                sums[1][i % 8] += energy;
+                            }
+                            let expected = sums.map(|lanes| lanes.iter().sum::<f32>().to_bits());
+                            assert_eq!(
+                                crate::kernels::screen_energy(
+                                    backend,
+                                    values,
+                                    unit,
+                                    [price.level, price.step_log2]
+                                )
+                                .map(f32::to_bits),
+                                expected,
+                                "{depth} {pattern} {scale} {n} {unit}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     const SIDE: usize = 64;
     const WIDTH: usize = 2 * SIDE;
