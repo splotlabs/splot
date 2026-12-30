@@ -342,11 +342,11 @@ macro_rules! kernels {
             horizontal: Option<&Taps>,
             vertical: Option<&Taps>,
         ) -> [int16x8_t; W] {
-            let Reads { top, first, last, columns: [start, _, high], .. } = *clamped;
+            let Reads { top, first, last, columns: [start, low, high], .. } = *clamped;
             let gather = {
                 let lanes = vaddq_s8(vdupq_n_s8(start as i8), i8x16::load_array(t, BYTE_LANES).into());
                 let high = vdupq_n_s8(high.min(15) as i8);
-                vreinterpretq_u8_s8(vminq_s8(vmaxq_s8(lanes, vdupq_n_s8(0)), high))
+                vreinterpretq_u8_s8(vminq_s8(vmaxq_s8(lanes, vdupq_n_s8(low as i8)), high))
             };
             let at = |row: usize| {
                 if C {

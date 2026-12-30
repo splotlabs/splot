@@ -98,14 +98,21 @@ fn kernel_timing_word_interpolation() {
             |blks, out, st, _| native::compound_cell(tok, blks, CLIP, out, st),
         );
         for &case in CELL_CASES {
-            register_cell_routes(
-                nisa,
-                case,
-                &nfix,
-                &padded,
-                |vs, ws, out, st| native::compound_windows(tok, vs, ws, [BOUNDS; 2], CLIP, out, st),
-                |pls, sh, cells| native::program(tok, pls, sh, cells, CLIP),
-            );
+            let register = |samples: &[u16]| {
+                register_cell_routes(
+                    nisa,
+                    case,
+                    &nfix,
+                    samples,
+                    |vs, ws, out, st| {
+                        native::compound_windows(tok, vs, ws, [BOUNDS; 2], CLIP, out, st)
+                    },
+                    |pls, sh, cells| native::program(tok, pls, sh, cells, CLIP),
+                );
+            };
+            register(&padded);
+            #[cfg(target_arch = "aarch64")]
+            register(input);
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -408,7 +415,8 @@ fn register_cell_routes(
     mut window: impl FnMut([&PlaneSlice<'_, u16>; 2], &[Window; 2], &mut [u16], usize) -> bool,
     mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], &Shape, &[Cell]) -> Written,
 ) {
-    let with_interior = matches!(ph, "fractional" | "sharp");
+    let tight = input.len() == SIDE * SIDE;
+    let with_interior = !tight && matches!(ph, "fractional" | "sharp");
     let input = if with_interior {
         &input[..SIDE * SIDE]
     } else {
@@ -434,6 +442,9 @@ fn register_cell_routes(
         with_interior
     );
     let mut label = format!("subpel/10/{size}x{size}/word-compound-windows/clamped");
+    if tight {
+        label.push_str("-tight");
+    }
     if ph != "fractional" {
         label.push('-');
         label.push_str(ph);
