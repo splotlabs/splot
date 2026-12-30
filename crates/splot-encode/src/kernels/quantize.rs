@@ -501,6 +501,114 @@ pub(crate) fn limited_energy(backend: SimdBackend, coeffs: &[i32], limit: f32) -
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn screen_energy_token(
+    backend: SimdBackend,
+    len: usize,
+) -> Option<fearless_simd::Avx512> {
+    if len >= 64 && len.is_multiple_of(16) {
+        backend.avx512_token()
+    } else {
+        None
+    }
+}
+
+/// Level cost and scaled energy over complete groups of eight samples or coefficients.
+pub(crate) fn screen_energy(
+    backend: SimdBackend,
+    values: &[i32],
+    unit: f32,
+    price: [f32; 2],
+) -> [f32; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = screen_energy_token(backend, values.len()) {
+        return simd.vectorize(
+            #[inline(always)]
+            || {
+                let chunks = values.as_chunks::<16>().0;
+                if let Some(chunks) = chunks.as_array::<4>() {
+                    return screen_pairs(simd, chunks, unit, price);
+                }
+                screen_pairs(simd, chunks, unit, price)
+            },
+        );
+    }
+    super::encode_simd!(Some(backend), simd => {
+        let mut sums = [f32x8::splat(simd, 0.0); 2];
+        for chunk in values.as_chunks::<8>().0 {
+            let vector = i32x8::load_array_ref(simd, chunk);
+            let [cost, energy]: [f32x8<_>; 2] = screen_terms(vector, unit, price);
+            sums[0] += cost;
+            sums[1] += energy;
+        }
+        let [cost, energy] = sums;
+        let first = simd.zip_low_f32x8(cost, energy);
+        let second = simd.zip_high_f32x8(cost, energy);
+        ordered_totals(simd, (first, second))
+    })
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn screen_terms<S, I, F>(input: I, unit: f32, [level, step_log2]: [f32; 2]) -> [F; 2]
+where
+    S: Simd,
+    I: SimdInt<S, Element = i32>,
+    F: SimdFloat<S, Element = f32, ByteVector = I::ByteVector> + SimdCvtFloat<I>,
+{
+    let value = F::float_from(input);
+    let energy = value * value * unit;
+
+    let bits = F::float_from(energy.bitcast::<I>());
+    let scaled_log = bits * (1.0 / 32_768.0) - 127.0 * 256.0;
+    let rate = (scaled_log - step_log2 * 256.0).max(0.0) + level;
+    [energy.min(rate), energy]
+}
+
+#[inline(always)]
+fn ordered_totals<S: Simd>(simd: S, (first, second): (f32x8<S>, f32x8<S>)) -> [f32; 2] {
+    use fearless_simd::SimdSplit as _;
+    let (a, b) = first.split();
+    let (c, d) = second.split();
+    let flip = {
+        #[inline(always)]
+        |v| simd.slide_f32x4::<2>(v, v)
+    };
+    let sums = a + flip(a) + b + flip(b) + c + flip(c) + d + flip(d);
+    let [cost, energy, _, _] = sums.to_array();
+    [cost, energy]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn screen_pairs<S: Simd>(simd: S, chunks: &[[i32; 16]], unit: f32, price: [f32; 2]) -> [f32; 2] {
+    use fearless_simd::{SimdSplit as _, f32x16, i32x16};
+    let terms = {
+        #[inline(always)]
+        |chunk: &[i32; 16]| {
+            let input = i32x16::load_array_ref(simd, chunk);
+            let [cost, energy]: [f32x16<_>; 2] = screen_terms(input, unit, price);
+            [
+                simd.zip_low_f32x16(cost, energy),
+                simd.zip_high_f32x16(cost, energy),
+            ]
+        }
+    };
+    let Some((chunk, rest)) = chunks.split_first() else {
+        return [0.0; 2];
+    };
+    let [first, second] = terms(chunk);
+    let mut sums = first + second;
+
+    for chunk in rest {
+        let [first, second] = terms(chunk);
+        sums += first;
+        sums += second;
+    }
+    ordered_totals(simd, sums.split())
+}
+
 /// The count of nonzero levels and, with `ERROR`, the squared error.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
