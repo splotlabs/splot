@@ -120,10 +120,11 @@ fn horizontal_u8_v4<const SHARED: bool>(
     let first = key(sx4.wrapping_sub(7 * beta).wrapping_sub(4 * alpha));
     let (mut keys_near, mut keys_far) = dual_row_keys(first, col_step, row_step);
     let mut source_at = window.column;
+    let even_odd = &**EVEN_ODD;
     let mut pairs = [_mm512_setzero_si512(); 7];
     let mut prev = _mm512_setzero_si512();
     for j in 0..8 {
-        let (taps_a, taps_b) = filters_v4::<SHARED>(&EVEN_ODD, keys_near, keys_far);
+        let (taps_a, taps_b) = filters_v4::<SHARED>(even_odd, keys_near, keys_far);
         keys_near = _mm256_add_epi32(keys_near, step2);
         keys_far = _mm256_add_epi32(keys_far, step2);
         let s0 = load_row_u8_v4(window.rows, source_at);
@@ -175,9 +176,10 @@ fn vertical_v4<const SHARED: bool>(
     let round = _mm512_set1_epi32(1 << (round1 + 7));
     let first = key(sy4.wrapping_sub(4 * delta).wrapping_sub(4 * gamma));
     let (mut keys_near, mut keys_far) = dual_row_keys(first, col_step, row_step);
+    let natural = &**NATURAL;
     let mut out = [_mm512_setzero_si512(); 4];
     for r in 0..4 {
-        let (near, far) = filters_v4::<SHARED>(&NATURAL, keys_near, keys_far);
+        let (near, far) = filters_v4::<SHARED>(natural, keys_near, keys_far);
         keys_near = _mm256_add_epi32(keys_near, step2);
         keys_far = _mm256_add_epi32(keys_far, step2);
         let w = unpack_natural_weights_v4(near, far);

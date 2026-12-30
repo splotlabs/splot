@@ -549,12 +549,7 @@ fn translated_pc_wiener(m: usize, j: usize) -> i16 {
     let Some(&fi) = SHUFFLED_INDEX.get(m) else {
         return 0;
     };
-    let coeff = PC_WIENER_FILTERS
-        .first()
-        .and_then(|f| f.get(fi))
-        .and_then(|f| f.get(j))
-        .copied()
-        .unwrap_or(0);
+    let coeff = i32::from(PC_WIENER_FILTERS[0].get(fi).map_or(0, |f| f[j]));
     let min = i32::from(WIENER_NS_TAPS_MIN[0][j]);
     coeff.clamp(min, min + (1i32 << WIENER_NS_TAPS_K[0][j]) - 1) as i16
 }

@@ -485,56 +485,37 @@ fn window_range<S: Simd>(
 const LINEAR_RANGE: u16 = 255;
 const ROUGH: u16 = u16::MAX;
 
-static GDF_INTRA_ERROR_I8: [[i8; 4096]; 6] = {
-    let mut table = [[0; 4096]; 6];
-    let mut index = 0;
-    while index < 6 * 4096 {
-        let value = GDF_INTRA_ERROR[index / 4096][index % 4096];
-        assert!(value == value as i8 as i32);
-        table[index / 4096][index % 4096] = value as i8;
-        index += 1;
-    }
-    table
-};
-
-static GDF_INTER_ERROR_I8: [[[i8; 1024]; 6]; 5] = {
-    let mut table = [[[0; 1024]; 6]; 5];
-    let mut index = 0;
-    while index < 5 * 6 * 1000 {
-        let (reference, qp, entry) = (index / 6000, index / 1000 % 6, index % 1000);
-        let value = GDF_INTER_ERROR[reference][qp][entry];
-        assert!(value == value as i8 as i32);
-        table[reference][qp][entry] = value as i8;
-        index += 1;
-    }
-    table
-};
-
 fn fill_error_table<S: Simd>(simd: S, block: &GdfRunConfig, table: &mut Vec<i8>) -> Option<()> {
     table.resize(1 << 16, 0);
-    for (entries, errors) in table
-        .as_chunks_mut::<16>()
-        .0
-        .iter_mut()
-        .zip(error_table(block)?.as_chunks::<16>().0)
-    {
+    let src = error_table(block)?;
+    let (chunks, tail) = src.as_chunks::<16>();
+    let step = |errors: &[i8; 16], dst: &mut [i8; 16]| {
         let (low, high) = simd.widen_i8x16(i8x16::from_slice(simd, errors));
         let (low, high) = simd.split_i16x16(residuals(simd.combine_i16x8(low, high), block));
-        simd.saturating_narrow_i16x8(low, high).store_slice(entries);
+        simd.saturating_narrow_i16x8(low, high).store_slice(dst);
+    };
+    for (entries, errors) in table.as_chunks_mut::<16>().0.iter_mut().zip(chunks) {
+        step(errors, entries);
+    }
+    if !tail.is_empty() {
+        let (mut pad, mut out) = ([0i8; 16], [0i8; 16]);
+        pad[..tail.len()].copy_from_slice(tail); // splot-copy-ok: pad 8-byte GDF inter tail for SIMD widening
+        step(&pad, &mut out);
+        table[chunks.len() * 16..src.len()].copy_from_slice(&out[..tail.len()]); // splot-copy-ok: store 8-byte GDF inter tail
     }
     Some(())
 }
 
 fn error_table(block: &GdfRunConfig) -> Option<&'static [i8]> {
     if block.ref_dst_idx == GDF_INTRA_REF_DST {
-        GDF_INTRA_ERROR_I8
+        GDF_INTRA_ERROR
             .get(block.qp_idx)
             .map(<[i8; 4096]>::as_slice)
     } else {
-        GDF_INTER_ERROR_I8
+        GDF_INTER_ERROR
             .get(block.ref_dst_idx - 1)?
             .get(block.qp_idx)
-            .map(<[i8; 1024]>::as_slice)
+            .map(<[i8; 1000]>::as_slice)
     }
 }
 
@@ -604,9 +585,9 @@ const ZERO_LIMITS: [[ZeroLimits; 6]; 6] = {
         let mut pos = 0;
         while pos < radix * radix * radix {
             let error = if r == GDF_INTRA_REF_DST {
-                GDF_INTRA_ERROR_I8[q][pos]
+                GDF_INTRA_ERROR[q][pos]
             } else {
-                GDF_INTER_ERROR_I8[r - 1][q][pos]
+                GDF_INTER_ERROR[r - 1][q][pos]
             };
             if error != 0 {
                 let (a, b, c) = (

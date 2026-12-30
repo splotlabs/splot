@@ -3,6 +3,8 @@
 
 //! Data-driven intra prediction primitive.
 
+use std::sync::LazyLock;
+
 use crate::error::ovf;
 use crate::intra_dc_math::{
     IntraLaneSample, load_lanes, store_lanes, validate_intra_edge_samples, validate_output_shape,
@@ -173,41 +175,26 @@ fn dip_averages<S: Simd, T: ReconSample>(simd: S, samples: &[T], log2_len: u8) -
     simd.relaxed_narrow_u32x4(a, b).into()
 }
 
-static DIP_ROW_WEIGHTS: [[[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2] =
-    dip_row_weights();
+type DipRowWeights = [[[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2];
 
-const DIP_FEATURE_PAIRS: usize = DIP_FEATURE_COUNT.div_ceil(2);
-
-#[expect(clippy::large_stack_arrays, reason = "evaluated at compile time")]
-const fn dip_row_weights() -> [[[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2]
-{
-    let mut table = [[[[[0i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2];
-    let mut idx = 0;
-    while idx < 2 * DIP_MODE_COUNT * DIP_GRID_SIDE * DIP_GRID_SIDE {
-        let (tr, rem) = (
-            idx / (DIP_MODE_COUNT * DIP_GRID_SIDE * DIP_GRID_SIDE),
-            idx % (DIP_MODE_COUNT * DIP_GRID_SIDE * DIP_GRID_SIDE),
-        );
-        let (mode, cell) = (
-            rem / (DIP_GRID_SIDE * DIP_GRID_SIDE),
-            rem % (DIP_GRID_SIDE * DIP_GRID_SIDE),
-        );
-        let (iy, gx) = (cell / DIP_GRID_SIDE, cell % DIP_GRID_SIDE);
-        let src = if tr == 1 {
-            gx * DIP_GRID_SIDE + iy
-        } else {
-            cell
-        };
-        let weights = &splot_tables::tables::loop_restoration::DIP_WEIGHTS[mode][src];
-        let mut feat = 0;
-        while feat < DIP_FEATURE_COUNT {
-            table[tr][mode][iy][feat / 2][2 * gx + feat % 2] = weights[feat] as i16;
-            feat += 1;
+static DIP_ROW_WEIGHTS: LazyLock<Box<DipRowWeights>> = LazyLock::new(|| {
+    let mut table =
+        Box::new([[[[[0i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2]);
+    for idx in 0..2 * DIP_MODE_COUNT * DIP_GRID_SIDE * DIP_GRID_SIDE {
+        let (tr, mode) = (idx / (DIP_MODE_COUNT * 64), (idx / 64) % DIP_MODE_COUNT);
+        let (iy, gx) = ((idx / 8) % 8, idx % 8);
+        let src = if tr == 1 { gx * 8 + iy } else { idx % 64 };
+        for (f, &w) in splot_tables::tables::loop_restoration::DIP_WEIGHTS[mode][src]
+            .iter()
+            .enumerate()
+        {
+            table[tr][mode][iy][f / 2][2 * gx + f % 2] = w;
         }
-        idx += 1;
     }
     table
-}
+});
+
+const DIP_FEATURE_PAIRS: usize = DIP_FEATURE_COUNT.div_ceil(2);
 
 type DipInputs<'a, P> = (
     &'a [u32; DIP_FEATURE_PAIRS],

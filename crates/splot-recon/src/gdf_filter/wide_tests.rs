@@ -485,7 +485,7 @@ fn tile_case<T: ReconSample>(depth: BitDepth, width: usize, cold: bool) {
                         assert_eq!(scratch.table.len(), 1 << 16);
                         for (idx, &val) in scratch.table.iter().enumerate() {
                             let res = round2_signed_i32(
-                                errs.get(idx).copied().unwrap_or(0) * block.pix_scale,
+                                i32::from(errs.get(idx).copied().unwrap_or(0)) * block.pix_scale,
                                 12 - u32::from(depth.bits()),
                             );
                             assert_eq!(i32::from(val), res, "{lbl} residual table entry {idx}");

@@ -7,22 +7,27 @@ use fearless_simd::{i16x32, prelude::*, u8x64, u16x16};
 use splot_core::simd::lanes_from_fn;
 
 use super::{
-    INTER_ROUND0, ProjectedCenter, WARP_FILTER_CENTER, WARPEDDIFF_PREC_BITS, WarpShear,
-    column_weights, eight_bit::NATURAL, uniform_weights, warp_taps,
+    INTER_ROUND0, ProjectedCenter, WARP_FILTER_CENTER, WARPED_TAPS, WARPEDDIFF_PREC_BITS,
+    WarpShear, WarpedTaps, column_weights, eight_bit::NATURAL, uniform_weights, warp_taps,
 };
 
 #[inline(always)]
-fn weights<S: Simd>(simd: S, phase: i32, step: i32) -> [i16x32<S>; 4] {
+fn weights<S: Simd>(
+    simd: S,
+    (taps, natural): (&WarpedTaps, &[u8]),
+    phase: i32,
+    step: i32,
+) -> [i16x32<S>; 4] {
     let row = if step == 0 {
-        uniform_weights(simd, phase)
+        uniform_weights(simd, taps, phase)
     } else if step.unsigned_abs() <= 1 << WARPEDDIFF_PREC_BITS {
-        return adjacent_phases(simd, phase, step);
+        return adjacent_phases(simd, natural, phase, step);
     } else {
         column_weights(
             simd,
             lanes_from_fn(
                 #[inline(always)]
-                |i| warp_taps(simd, phase + step * (i as i32 - 4)),
+                |i| warp_taps(simd, taps, phase + step * (i as i32 - 4)),
             ),
         )
     };
@@ -36,11 +41,11 @@ fn weights<S: Simd>(simd: S, phase: i32, step: i32) -> [i16x32<S>; 4] {
 /// 64-byte load. Each tap index is duplicated in both bytes of a word
 /// so the arithmetic shift sign-extends the selected byte.
 #[inline(always)]
-fn adjacent_phases<S: Simd>(simd: S, phase: i32, step: i32) -> [i16x32<S>; 4] {
+fn adjacent_phases<S: Simd>(simd: S, natural: &[u8], phase: i32, step: i32) -> [i16x32<S>; 4] {
     const BITS: u32 = WARPEDDIFF_PREC_BITS;
     let bias = phase + (1 << (BITS - 1)) + (WARP_FILTER_CENTER << BITS);
     let first = (bias + (-4 * step).min(3 * step)) >> BITS;
-    let rows = u8x64::from_slice(simd, &NATURAL.as_flattened()[8 * first as usize..][..64]);
+    let rows = u8x64::from_slice(simd, &natural[8 * first as usize..][..64]);
     let start = (bias - (first << BITS)) as i16;
     let col = i16x32::load_array(
         simd,
@@ -94,9 +99,10 @@ pub(super) fn section(
     shear: &WarpShear,
     round: u32,
 ) -> [[i32; 8]; 8] {
+    let tables = (&**WARPED_TAPS, NATURAL.as_flattened());
     wide.vectorize(
         #[inline(always)]
-        || filter(wide, samples, stride, center, shear, round),
+        || filter(wide, samples, stride, center, shear, round, tables),
     )
 }
 
@@ -108,13 +114,14 @@ fn filter<S: Simd>(
     center: &ProjectedCenter,
     shear: &WarpShear,
     round: u32,
+    tables: (&WarpedTaps, &[u8]),
 ) -> [[i32; 8]; 8] {
     let row = {
         #[inline(always)]
         |i: usize| u16x16::from_slice(simd, &samples[i * stride..][..16]).cast_signed()
     };
-    let taps = weights(simd, center.sx4, shear.alpha);
-    let vertical = weights(simd, center.sy4, shear.gamma);
+    let taps = weights(simd, tables, center.sx4, shear.alpha);
+    let vertical = weights(simd, tables, center.sy4, shear.gamma);
     let horizontal = {
         #[inline(always)]
         |y: usize| {

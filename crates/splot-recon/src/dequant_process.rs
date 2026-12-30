@@ -3,7 +3,7 @@
 
 //! AV2 § 7.14.4 dequantization process.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use fearless_simd::{
     Bytes as _, Select as _, Simd, SimdBase as _, SimdInt as _, i32x8, u8x16, u32x8, u64x2,
@@ -78,6 +78,70 @@ pub struct QmDequant {
     pub user: Option<QmUserPlane>,
 }
 
+const QM_SQ: [(usize, usize); 3] = [(4, 0), (8, 16), (32, 336)];
+const QM_RECT: [(usize, usize, usize, usize); 3] = [
+    (4, 8, 1360, 1392),
+    (16, 32, 1680, 2192),
+    (4, 32, 3344, 3472),
+];
+
+static COMPACT_QM: [[[u8; 1246]; 2]; 15] = {
+    let (mut out, mut lp) = ([[[0u8; 1246]; 2]; 15], 0);
+    while lp < 30 {
+        let (src, dst) = (&QUANTIZER_MATRIX[lp / 2][lp % 2], &mut out[lp / 2][lp % 2]);
+        let (mut p, mut k) = (0, 0);
+        while k < 3 {
+            let ((n, off), (rw, rh, roff, _)) = (QM_SQ[k], QM_RECT[k]);
+            let (mut x, mut i) = (0, 0);
+            while x < n * n {
+                if x % n >= x / n {
+                    (dst[p], p) = (src[off + x], p + 1);
+                }
+                x += 1;
+            }
+            while i < rw * rh {
+                (dst[p], p, i) = (src[roff + i], p + 1, i + 1);
+            }
+            k += 1;
+        }
+        lp += 1;
+    }
+    out
+};
+
+static EXPANDED_QM: LazyLock<Box<[[[u8; 3600]; 2]; 15]>> = LazyLock::new(|| {
+    let mut out = Box::new([[[0u8; 3600]; 2]; 15]);
+    for (dst, src) in out
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(COMPACT_QM.as_flattened())
+    {
+        let mut it = src.iter().copied();
+        for ((n, off), (w, h, o1, o2)) in QM_SQ.into_iter().zip(QM_RECT) {
+            for y in 0..n {
+                for (x, v) in (y..n).zip(&mut it) {
+                    (dst[off + y * n + x], dst[off + x * n + y]) = (v, v);
+                }
+            }
+            for (i, v) in (0..w * h).zip(&mut it) {
+                (dst[o1 + i], dst[o2 + (i % w) * h + i / w]) = (v, v);
+            }
+        }
+        for (w, h, sw, sx, sy, so, o1, o2) in [
+            (16, 16, 32, 2, 2, 336, 80, 80),
+            (8, 16, 16, 2, 2, 1680, 1424, 1552),
+            (4, 16, 4, 1, 2, 3344, 2704, 2768),
+            (8, 32, 16, 2, 1, 1680, 2832, 3088),
+        ] {
+            for i in 0..w * h {
+                let v = dst[so + (i / w) * sy * sw + (i % w) * sx];
+                (dst[o1 + i], dst[o2 + (i % w) * h + i / w]) = (v, v);
+            }
+        }
+    }
+    out
+});
+
 impl QmDequant {
     /// The built-in `Quantizer_Matrix` weights of the first `len` raster coefficients of the block, `None` for a user matrix or a region the table does not cover.
     #[must_use]
@@ -85,7 +149,7 @@ impl QmDequant {
         if self.user.is_some() {
             return None;
         }
-        QUANTIZER_MATRIX.get(self.seg_level)?[usize::from(self.plane_is_chroma)]
+        EXPANDED_QM.get(self.seg_level)?[usize::from(self.plane_is_chroma)]
             .get(self.qm_offset..self.qm_offset.checked_add(len)?)
     }
 }
@@ -140,11 +204,7 @@ pub(crate) fn qm_weighted_lanes_v4(
     q: core::arch::x86_64::__m512i,
     m: core::arch::x86_64::__m512i,
 ) -> core::arch::x86_64::__m512i {
-    use core::arch::x86_64::{
-        _mm512_add_epi32, _mm512_and_si512, _mm512_cmplt_epu32_mask, _mm512_cmpneq_epu32_mask,
-        _mm512_mask_blend_epi32, _mm512_mullo_epi32, _mm512_set1_epi32, _mm512_setzero_si512,
-        _mm512_slli_epi32, _mm512_srli_epi32,
-    };
+    use core::arch::x86_64::*;
     let high = _mm512_mullo_epi32(_mm512_srli_epi32::<16>(q), m);
     let low_base = _mm512_mullo_epi32(_mm512_and_si512(q, _mm512_set1_epi32(0xFFFF)), m);
     let low = _mm512_srli_epi32::<{ QM_WEIGHT_SHIFT }>(_mm512_add_epi32(
@@ -169,11 +229,7 @@ pub(crate) fn dequant_lanes_v4(
     total_shift: core::arch::x86_64::__m128i,
     bound: i32,
 ) -> core::arch::x86_64::__m512i {
-    use core::arch::x86_64::{
-        _mm512_abs_epi32, _mm512_add_epi32, _mm512_and_si512, _mm512_cmplt_epi32_mask,
-        _mm512_mask_sub_epi32, _mm512_max_epi32, _mm512_min_epi32, _mm512_mullo_epi32,
-        _mm512_set1_epi32, _mm512_setzero_si512, _mm512_srl_epi32,
-    };
+    use core::arch::x86_64::*;
     let zero = _mm512_setzero_si512();
     let mag = _mm512_abs_epi32(coeff);
     let prod = _mm512_and_si512(_mm512_mullo_epi32(mag, q2), _mm512_set1_epi32(0x00FF_FFFF));
@@ -197,33 +253,15 @@ pub(crate) fn dequant_block_v4(
     quant: &[i32],
     out: &mut [i32],
 ) {
-    use core::arch::x86_64::{
-        _mm_cvtsi32_si128, _mm512_cvtepu8_epi32, _mm512_set1_epi32, _mm512_setzero_si512,
-    };
+    use crate::avx512_v4::{load_i32x16, load_u8x16, store_i32x16};
+    use core::arch::x86_64::*;
     let denom_shift = params.dq_denom.max(1).trailing_zeros();
     let total_shift = _mm_cvtsi32_si128((QUANT_TABLE_BITS + denom_shift) as i32);
     let bound = 1i32 << (7 + u32::from(params.bit_depth.bits()));
     let ac = params.ac_quant as i32;
-    let first_arr = [
-        params.dc_quant as i32,
-        ac,
-        ac,
-        ac,
-        ac,
-        ac,
-        ac,
-        ac,
-        ac,
-        ac,
-        ac,
-        ac,
-        ac,
-        ac,
-        ac,
-        ac,
-    ];
-    let first_base = crate::avx512_v4::load_i32x16(&first_arr);
-    let ac_base = _mm512_set1_epi32(ac);
+    let mut first_arr = [ac; 16];
+    first_arr[0] = params.dc_quant as i32;
+    let (first_base, ac_base) = (load_i32x16(&first_arr), _mm512_set1_epi32(ac));
     let qlen = quant.len().min(out.len()).min(qm_weights.len());
     let (Some(q_in), Some(w_in), Some(o_in)) = (
         quant.get(..qlen),
@@ -232,51 +270,41 @@ pub(crate) fn dequant_block_v4(
     ) else {
         return;
     };
+    let step = |base, q: &[i32; 16], w: &[u8; 16], dst: &mut [i32; 16]| {
+        let q2 = qm_weighted_lanes_v4(base, _mm512_cvtepu8_epi32(load_u8x16(w)));
+        store_i32x16(
+            dst,
+            dequant_lanes_v4(load_i32x16(q), q2, total_shift, bound),
+        );
+    };
     let (qchunks, qtail) = q_in.as_chunks::<16>();
-    let (wchunks, _) = w_in.as_chunks::<16>();
-    let (ochunks, _) = o_in.as_chunks_mut::<16>();
-    let n = qchunks.len().min(wchunks.len()).min(ochunks.len());
-    for g in 0..n {
-        let base = if g == 0 { first_base } else { ac_base };
-        let q2 = qm_weighted_lanes_v4(
-            base,
-            _mm512_cvtepu8_epi32(crate::avx512_v4::load_u8x16(&wchunks[g])),
-        );
-        let coeff = crate::avx512_v4::load_i32x16(&qchunks[g]);
-        crate::avx512_v4::store_i32x16(
-            &mut ochunks[g],
-            dequant_lanes_v4(coeff, q2, total_shift, bound),
-        );
+    for (g, ((q, w), dst)) in qchunks
+        .iter()
+        .zip(w_in.as_chunks().0)
+        .zip(o_in.as_chunks_mut().0)
+        .enumerate()
+    {
+        step(if g == 0 { first_base } else { ac_base }, q, w, dst);
     }
     if !qtail.is_empty()
-        && let (Some(qsrc), Some(wsrc), Some(odst)) = (
-            q_in.last_chunk::<16>(),
-            w_in.last_chunk::<16>(),
-            o_in.last_chunk_mut::<16>(),
-        )
+        && let (Some(q), Some(w), Some(d)) =
+            (q_in.last_chunk(), w_in.last_chunk(), o_in.last_chunk_mut())
     {
-        let coeff = crate::avx512_v4::load_i32x16(qsrc);
-        let q2 = qm_weighted_lanes_v4(
-            ac_base,
-            _mm512_cvtepu8_epi32(crate::avx512_v4::load_u8x16(wsrc)),
-        );
-        crate::avx512_v4::store_i32x16(odst, dequant_lanes_v4(coeff, q2, total_shift, bound));
+        step(ac_base, q, w, d);
     }
     let rem_zero = out.len().saturating_sub(qlen);
     if rem_zero > 0 {
         debug_assert!(rem_zero < MAX_DEQUANT_DIM);
         let zero = _mm512_setzero_si512();
         if let Some(first) = out.get_mut(qlen..).and_then(<[i32]>::first_chunk_mut::<16>) {
-            crate::avx512_v4::store_i32x16(first, zero);
+            store_i32x16(first, zero);
         }
         let ztail = rem_zero & 15;
         if ztail > 0
             && let Some(last) = out.last_chunk_mut::<16>()
         {
             let keep = u16::MAX << (16 - ztail);
-            let prev = crate::avx512_v4::load_i32x16(last);
-            let masked = core::arch::x86_64::_mm512_mask_mov_epi32(prev, keep, zero);
-            crate::avx512_v4::store_i32x16(last, masked);
+            store_i32x16(last, _mm512_mask_mov_epi32(load_i32x16(last), keep, zero));
         }
     }
 }
@@ -290,9 +318,7 @@ fn dequant_block_prefix(
     if !matches!(tx_width, 4 | 8 | 16 | 32) || !matches!(tx_height, 4 | 8 | 16 | 32) {
         return Err(param_err("InvalidDequantBlockShape"));
     }
-    debug_assert!(tx_width <= MAX_DEQUANT_DIM && tx_height <= MAX_DEQUANT_DIM);
-    let expected = tx_width * tx_height;
-    if quant_len > expected || out_len != expected {
+    if quant_len > tx_width * tx_height || out_len != tx_width * tx_height {
         return Err(len_err(0, 0));
     }
     if !params.dq_denom.max(1).is_power_of_two() {
@@ -313,39 +339,26 @@ fn dequantize_groups<S: Simd>(
     let (groups, tail) = quant.as_chunks::<8>();
     let (out_groups, out_half) = out.as_chunks_mut::<8>();
     let (coded, rest) = out_groups.split_at_mut(groups.len());
+    let dq = |q, q2| dequant_lanes(simd, i32x8::load_array(simd, q), q2, denom_shift, bound).into();
     if params.qm.is_none() {
         if let (Some((out0, out_rest)), Some((q0, q_rest))) =
             (coded.split_first_mut(), groups.split_first())
         {
             let ac = params.ac_quant;
-            let first_q = u32x8::load_array(simd, [params.dc_quant, ac, ac, ac, ac, ac, ac, ac]);
-            *out0 = dequant_lanes(
-                simd,
-                i32x8::load_array(simd, *q0),
-                first_q,
-                denom_shift,
-                bound,
-            )
-            .into();
+            *out0 = dq(
+                *q0,
+                u32x8::load_array(simd, [params.dc_quant, ac, ac, ac, ac, ac, ac, ac]),
+            );
             if !out_rest.is_empty() {
                 let ac_q = u32x8::splat(simd, ac);
                 for (out, &quant) in out_rest.iter_mut().zip(q_rest) {
-                    *out = dequant_lanes(
-                        simd,
-                        i32x8::load_array(simd, quant),
-                        ac_q,
-                        denom_shift,
-                        bound,
-                    )
-                    .into();
+                    *out = dq(quant, ac_q);
                 }
             }
         }
     } else {
         for (group, (out, &quant)) in coded.iter_mut().zip(groups).enumerate() {
-            let v = i32x8::load_array(simd, quant);
-            let q2 = group_quantizers(simd, params, group, 8)?;
-            *out = dequant_lanes(simd, v, q2, denom_shift, bound).into();
+            *out = dq(quant, group_quantizers(simd, params, group, 8)?);
         }
     }
     let last = if tail.is_empty() {
@@ -427,15 +440,9 @@ fn qm_weights<S: Simd>(
         return Ok(simd.combine_u32x4(low, high).bitcast());
     }
     let mut weights = [0i32; 8];
-    let (tx_width, tx_height) = (params.tx_width, params.tx_height);
-    for (index, weight) in (start..).zip(&mut weights[..len]) {
-        *weight = quantization_matrix_weight(
-            qm,
-            index / tx_width,
-            index % tx_width,
-            tx_width,
-            tx_height,
-        )?;
+    let (tw, th) = (params.tx_width, params.tx_height);
+    for (i, w) in (start..).zip(&mut weights[..len]) {
+        *w = quantization_matrix_weight(qm, i / tw, i % tw, tw, th)?;
     }
     Ok(i32x8::load_array(simd, weights))
 }
@@ -465,8 +472,8 @@ pub(crate) fn dequant_lanes<S: Simd>(
     let sign = coeff >> (i32::BITS - 1);
     let magnitude = coeff.unsigned_abs();
     let product = (magnitude * q2) & 0x00FF_FFFF;
-    let shift = QUANT_TABLE_BITS;
-    let scaled: i32x8<S> = ((product + (1 << (shift - 1))) >> (shift + denom_shift)).bitcast();
+    let scaled: i32x8<S> =
+        ((product + (1 << (QUANT_TABLE_BITS - 1))) >> (QUANT_TABLE_BITS + denom_shift)).bitcast();
     let signed = (scaled ^ sign) - sign;
     signed
         .max(i32x8::splat(simd, -bound))
@@ -500,7 +507,7 @@ fn quantization_matrix_weight(
             .saturating_add(col);
         (row < tx_height && col < tx_width)
             .then(|| {
-                QUANTIZER_MATRIX.get(qm.seg_level)?[usize::from(qm.plane_is_chroma)]
+                EXPANDED_QM.get(qm.seg_level)?[usize::from(qm.plane_is_chroma)]
                     .get(pos)
                     .copied()
             })
@@ -609,23 +616,20 @@ mod tests {
             out.as_slice(),
             reference_dequantize(&qp, &[1; 16]).unwrap().as_slice()
         );
+        assert_eq!(**EXPANDED_QM, QUANTIZER_MATRIX);
+        let qm_c = QmDequant {
+            plane_is_chroma: true,
+            ..qm.clone()
+        };
         assert_eq!(
-            quantization_matrix_weight(&qm, 0, 0, 4, 4).unwrap(),
-            i32::from(QUANTIZER_MATRIX[0][0][0])
-        );
-        assert_eq!(
-            quantization_matrix_weight(
-                &QmDequant {
-                    plane_is_chroma: true,
-                    ..qm.clone()
-                },
-                0,
-                0,
-                4,
-                4
+            (
+                quantization_matrix_weight(&qm, 0, 0, 4, 4).unwrap(),
+                quantization_matrix_weight(&qm_c, 0, 0, 4, 4).unwrap(),
+            ),
+            (
+                i32::from(QUANTIZER_MATRIX[0][0][0]),
+                i32::from(QUANTIZER_MATRIX[0][1][0]),
             )
-            .unwrap(),
-            i32::from(QUANTIZER_MATRIX[0][1][0])
         );
         let bad_qm = QmDequant {
             seg_level: 99,

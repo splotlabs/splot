@@ -28,9 +28,9 @@ pub(super) static PC_WIENER_CLASSES: std::sync::LazyLock<Vec<[LaneClass; PC_WIEN
                 set.map(|coeffs| {
                     let mut weights = [0; 16];
                     for (weight, &coeff) in weights.iter_mut().zip(&coeffs[..12]) {
-                        *weight = coeff as i16;
+                        *weight = coeff;
                     }
-                    (weights, (coeffs[12] + (1 << PC_WIENER_PREC_BITS)) as i16)
+                    (weights, coeffs[12] + (1 << PC_WIENER_PREC_BITS))
                 })
             })
             .collect()
