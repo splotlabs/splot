@@ -2189,6 +2189,8 @@ fn stream_extent_separates_hint_from_verified_length() {
     }
 }
 
+#[path = "rate_control_allocation_tests.rs"]
+mod allocation_tests;
 #[path = "rate_control_allocator_tests.rs"]
 mod allocator_tests;
 #[path = "rate_control_firstpass_tests.rs"]

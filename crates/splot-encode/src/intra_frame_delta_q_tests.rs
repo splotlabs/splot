@@ -353,6 +353,7 @@ fn xpsnr_aq_weights_each_block_once() {
         grid: (13, 9, 16),
         strength: 100,
         xpsnr_aq: 100,
+        is_screen: false,
         frames: [(plan.display_index, logs.collect())].into(),
     };
     let mut coder = IntraFrameCoder::new(&config).unwrap();
@@ -441,6 +442,7 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
             grid,
             strength,
             xpsnr_aq: 0,
+            is_screen: false,
             frames: [(plan.display_index, logs.clone())].into(),
         });
         let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1));
@@ -449,6 +451,7 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
             grid,
             strength,
             xpsnr_aq: 0,
+            is_screen: false,
         };
         let model = importance.superblock_quant((4, 3, 64));
         let snaps_to_zero = model.iter().all(|&(offset, _)| offset.abs() <= half_step);
@@ -626,6 +629,7 @@ fn sub_half_step_offsets_snap_lambda_to_zero_under_step_two() {
         grid,
         strength: 100,
         xpsnr_aq: 0,
+        is_screen: false,
         frames: [(plan.display_index, logs)].into(),
     });
     let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1));

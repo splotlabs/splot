@@ -117,7 +117,7 @@ pub(crate) fn resolve_superblock_quant(
     let (offset, mut lambda_log2) = sb_quant.map_or((0, 0), |(o, l)| (o, i32::from(l)));
     let mut block_qindex = qindex;
     let mut target = None;
-    if sb_quant.is_some() {
+    if sb_quant.is_some() && syntax.codes_delta_q() {
         let mut want = qindex.saturating_add_signed(i32::from(offset));
         if wavefront {
             let step = 1 << preset.delta_q_res;
