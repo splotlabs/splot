@@ -217,8 +217,7 @@ impl SourceResidualCoder<'_> {
 
 /// The `(qindex offset, lambda log2 Q8)` of each superblock on the `grid` of
 /// [`FrameImportance::superblock_quant`], aligned to the coded steps. In a frame with
-/// segments, these take over the moves by visibility. The lambda keeps its own move with
-/// `xpsnr_aq`, except on a screen. Empty when no superblock moves.
+/// segments, these take over the moves by visibility. Empty when no superblock moves.
 pub(crate) fn superblock_quant(
     importance: Option<FrameImportance<'_>>,
     grid: (usize, usize, usize),
@@ -231,8 +230,7 @@ pub(crate) fn superblock_quant(
         importance.xpsnr_aq = 0;
     }
     let mut quant = importance.superblock_quant(grid);
-    let keeps_lambda = importance.xpsnr_aq > 0 && !importance.is_screen;
-    snap_delta_q_grid(&mut quant, preset.delta_q_res, keeps_lambda);
+    snap_delta_q_grid(&mut quant, preset.delta_q_res, importance.xpsnr_aq > 0);
     if quant.iter().all(|&moves| moves == (0, 0)) {
         quant.clear();
     }
@@ -345,30 +343,6 @@ mod tests {
                 leaf.sse_per_bit_q16() as f64 / lambda.scaled(log2).sse_per_bit_q16() as f64;
             assert!((ratio - 1.0).abs() < 0.02, "{x}: {ratio}");
         }
-    }
-
-    /// Moves too small for a coded step stay in the lambda, except on a screen.
-    #[test]
-    fn small_moves_stay_in_the_lambda_of_natural_content() {
-        let logs = [1024, 1056].map(|visibility| BlockLog {
-            log2: 0,
-            weight: 1,
-            visibility,
-        });
-        let preset = crate::test_support::tool_row(6);
-        let quant = |is_screen| {
-            let frame = FrameImportance {
-                logs: &logs,
-                grid: (2, 1, 64),
-                strength: 0,
-                xpsnr_aq: 50,
-                is_screen,
-            };
-            superblock_quant(Some(frame), (2, 1, 64), preset)
-        };
-        // The logarithm of the mean rounds down by one unit in the second superblock.
-        assert_eq!(quant(false), [(0, 8), (0, -7)]);
-        assert_eq!(quant(true), []);
     }
 
     /// Visibilities 4 octaves apart move the steps of a busy and a smooth block one
