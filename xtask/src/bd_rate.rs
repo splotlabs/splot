@@ -74,6 +74,13 @@ const NEON: Clip = (
 const SCREEN: Clip = ("Screen-1080p", "SceneComposition_1.y4m", CRF, HD_KBPS);
 const SCROLL: Clip = ("Scroll-720p", "", CRF, [750, 1500, 2500, 4000, 6000]);
 const SCROLL_FRAMES: usize = 96;
+const LONG: Clip = (
+    "Long-352x288",
+    "synthetic-long.y4m",
+    CRF,
+    [60, 120, 200, 320, 480],
+);
+const LONG_FRAMES: usize = 260;
 
 type Clips = &'static [(Clip, usize)];
 /// Clips with their frame counts for each preset. The clips have 130 frames, more than the 120 of
@@ -108,7 +115,7 @@ const MODES: [(&str, &str); 3] = [
     ("cbr", "--rc cbr --bitrate"),
 ];
 /// Rows of one preset: name, preset index, `splot encode` flags and clips.
-const EXTRA: [(&str, u8, &str, Clips); 4] = [
+const EXTRA: [(&str, u8, &str, Clips); 7] = [
     (
         "two-pass-p8",
         8,
@@ -116,6 +123,18 @@ const EXTRA: [(&str, u8, &str, Clips); 4] = [
         PRESETS[8],
     ),
     ("screen-p9", 9, "--preset 9 --crf", &[(SCREEN, 130)]),
+    (
+        "screen-vbr-p8",
+        8,
+        "--preset 8 --content screen --rc vbr --bitrate",
+        &[(SCREEN, 130)],
+    ),
+    (
+        "screen-two-pass-p8",
+        8,
+        "--preset 8 --content screen --rc vbr --two-pass --bitrate",
+        &[(SCREEN, 130)],
+    ),
     (
         "screen-vbr-p10",
         10,
@@ -127,6 +146,12 @@ const EXTRA: [(&str, u8, &str, Clips); 4] = [
         10,
         "--preset 10 --content screen --rc vbr --two-pass --bitrate",
         &[(SCROLL, SCROLL_FRAMES)],
+    ),
+    (
+        "long-vbr-p6",
+        6,
+        "--preset 6 --rc vbr --bitrate",
+        &[(LONG, LONG_FRAMES)],
     ),
 ];
 
@@ -569,6 +594,13 @@ fn measure(
         if files.remove(SCROLL.1) {
             write_bytes(&scroll, scroll_y4m())?;
         }
+        let long = work.join("long.y4m");
+        if files.remove(LONG.1) {
+            write_bytes(
+                &long,
+                crate::encode_perf::synthetic_y4m(352, 288, LONG_FRAMES),
+            )?;
+        }
         if !files.is_empty() {
             perf::fetch_streams(root, "aom-ctc", &clips, files)?;
         }
@@ -578,6 +610,8 @@ fn measure(
             |(row, clip, frames, point, side, bin), threads| {
                 let source = if clip == SCROLL {
                     scroll.clone()
+                } else if clip == LONG {
+                    long.clone()
                 } else {
                     clips.join(clip.1)
                 };
@@ -1255,6 +1289,7 @@ mod tests {
             let (accept, pct) = accept.split_once(" +").unwrap_or((accept, "0.6"));
             let accepts = [(accept.to_owned(), pct.parse().unwrap(), String::new())];
             let (lines, detail) = judge(&rows, &curves, &accepts).unwrap();
+            assert!(detail.contains("screen-two-pass-p8 | Screen-1080p | head |"));
             assert!(detail.contains("screen-two-pass-p10 | Scroll-720p | head |"));
             assert!(detail.contains("two-pass-p8 | Johnny-720p | head |"));
             lines
