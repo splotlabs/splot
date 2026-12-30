@@ -500,6 +500,26 @@ pub(crate) fn residual_energy_f32(backend: SimdBackend, residual: &[i32]) -> f32
 /// The sums of `min(c * c, limit)` and of `c * c` over the `coeffs`, whose
 /// length is a multiple of eight.
 pub(crate) fn limited_energy(backend: SimdBackend, coeffs: &[i32], limit: f32) -> [f32; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = wide_energy_token(backend, coeffs.len()) {
+        return simd.vectorize(
+            #[inline(always)]
+            || {
+                let limit = fearless_simd::f32x16::splat(simd, limit);
+                let terms = {
+                    #[inline(always)]
+                    |input| {
+                        let value = fearless_simd::f32x16::float_from(input);
+                        let energy = value * value;
+                        [energy.min(limit), energy]
+                    }
+                };
+                let chunks = coeffs.as_chunks::<16>().0;
+
+                energy_pairs(simd, chunks, terms)
+            },
+        );
+    }
     super::encode_simd!(Some(backend), simd => {
         let limit = f32x8::splat(simd, limit);
         let mut sums = [f32x8::splat(simd, 0.0); 2];
@@ -509,16 +529,13 @@ pub(crate) fn limited_energy(backend: SimdBackend, coeffs: &[i32], limit: f32) -
             sums[0] += energy.min(limit);
             sums[1] += energy;
         }
-        sums.map(|sum| <[f32; LANES]>::from(sum).iter().sum())
+        sum_energy(simd, sums)
     })
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-pub(super) fn screen_energy_token(
-    backend: SimdBackend,
-    len: usize,
-) -> Option<fearless_simd::Avx512> {
+pub(super) fn wide_energy_token(backend: SimdBackend, len: usize) -> Option<fearless_simd::Avx512> {
     if len >= 64 && len.is_multiple_of(16) {
         backend.avx512_token()
     } else {
@@ -534,15 +551,19 @@ pub(crate) fn screen_energy(
     price: [f32; 2],
 ) -> [f32; 2] {
     #[cfg(target_arch = "x86_64")]
-    if let Some(simd) = screen_energy_token(backend, values.len()) {
+    if let Some(simd) = wide_energy_token(backend, values.len()) {
         return simd.vectorize(
             #[inline(always)]
             || {
+                let terms = {
+                    #[inline(always)]
+                    |input| screen_terms(input, unit, price)
+                };
                 let chunks = values.as_chunks::<16>().0;
                 if let Some(chunks) = chunks.as_array::<4>() {
-                    return screen_pairs(simd, chunks, unit, price);
+                    return energy_pairs(simd, chunks, terms);
                 }
-                screen_pairs(simd, chunks, unit, price)
+                energy_pairs(simd, chunks, terms)
             },
         );
     }
@@ -554,10 +575,7 @@ pub(crate) fn screen_energy(
             sums[0] += cost;
             sums[1] += energy;
         }
-        let [cost, energy] = sums;
-        let first = simd.zip_low_f32x8(cost, energy);
-        let second = simd.zip_high_f32x8(cost, energy);
-        ordered_totals(simd, (first, second))
+        sum_energy(simd, sums)
     })
 }
 
@@ -578,6 +596,13 @@ where
     [energy.min(rate), energy]
 }
 
+#[inline]
+fn sum_energy<S: Simd>(simd: S, [cost, energy]: [f32x8<S>; 2]) -> [f32; 2] {
+    let first = simd.zip_low_f32x8(cost, energy);
+    let second = simd.zip_high_f32x8(cost, energy);
+    ordered_totals(simd, (first, second))
+}
+
 #[inline(always)]
 fn ordered_totals<S: Simd>(simd: S, (first, second): (f32x8<S>, f32x8<S>)) -> [f32; 2] {
     use fearless_simd::SimdSplit as _;
@@ -594,13 +619,17 @@ fn ordered_totals<S: Simd>(simd: S, (first, second): (f32x8<S>, f32x8<S>)) -> [f
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn screen_pairs<S: Simd>(simd: S, chunks: &[[i32; 16]], unit: f32, price: [f32; 2]) -> [f32; 2] {
-    use fearless_simd::{SimdSplit as _, f32x16, i32x16};
+fn energy_pairs<S: Simd>(
+    simd: S,
+    chunks: &[[i32; 16]],
+    evaluate: impl Fn(fearless_simd::i32x16<S>) -> [fearless_simd::f32x16<S>; 2],
+) -> [f32; 2] {
+    use fearless_simd::{SimdSplit as _, i32x16};
     let terms = {
         #[inline(always)]
         |chunk: &[i32; 16]| {
             let input = i32x16::load_array_ref(simd, chunk);
-            let [cost, energy]: [f32x16<_>; 2] = screen_terms(input, unit, price);
+            let [cost, energy] = evaluate(input);
             [
                 simd.zip_low_f32x16(cost, energy),
                 simd.zip_high_f32x16(cost, energy),
