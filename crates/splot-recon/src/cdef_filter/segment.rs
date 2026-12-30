@@ -26,25 +26,19 @@ const PAIR_SEGMENT_AREA: usize = 8 * (CDEF_SEGMENT_BLOCKS - 1) + CDEF_PAIR_SEGME
 const PAIR_ROWS: usize = 4 + 2 * TAP_REACH;
 const PAIR_SPAN: usize = CDEF_PAIR_SEGMENT_STRIDE / 2;
 
-enum LumaSamples {
+#[derive(Default)]
+enum Samples<const W16: usize, const W8: usize> {
+    #[default]
     Empty,
-    U16([u16; LUMA_SEGMENT_AREA]),
-    U8([u8; LUMA_BYTES_AREA]),
+    U16([u16; W16]),
+    U8([u8; W8]),
 }
 
 /// The tap rows of one luma row segment of `CDEF_SEGMENT_BLOCKS` 8x8 blocks, 16-bit samples at `CDEF_SEGMENT_STRIDE` lanes per row or 8-bit samples in one window per block, and the least and greatest sample of each block's 12x12 window.
+#[derive(Default)]
 pub struct CdefLumaSegment {
-    samples: LumaSamples,
+    samples: Samples<LUMA_SEGMENT_AREA, LUMA_BYTES_AREA>,
     ranges: [[u16; 2]; CDEF_SEGMENT_BLOCKS],
-}
-
-impl Default for CdefLumaSegment {
-    fn default() -> Self {
-        Self {
-            samples: LumaSamples::Empty,
-            ranges: [[0; 2]; CDEF_SEGMENT_BLOCKS],
-        }
-    }
 }
 
 macro_rules! run_gather {
@@ -61,28 +55,28 @@ macro_rules! run_gather {
     }};
 }
 
-macro_rules! luma_gather {
-    ($name:ident, $sample:ty, $variant:ident, $area:ident, $kernel:ident) => {
-        /// Gathers the tap rows of one luma segment using `backend`.
-        #[inline]
+macro_rules! segment_gather {
+    ($doc:literal, $attr:meta, $name:ident, $input:ty, $variant:ident, $area:ident, $fallback:expr, |$be:ident, $inp:ident, $w:ident, $st:ident, $buf:ident, $org:ident| $run:expr) => {
+        #[doc = $doc]
+        #[$attr]
         pub fn $name(
             &mut self,
-            backend: SimdBackend,
-            samples: &[$sample],
-            width: usize,
-            stride: usize,
-            origin: (usize, usize),
+            $be: SimdBackend,
+            $inp: $input,
+            $w: usize,
+            $st: usize,
+            $org: (usize, usize),
         ) -> bool {
-            if !matches!(self.samples, LumaSamples::$variant(_)) {
-                self.samples = LumaSamples::$variant([0; $area]);
+            if !matches!(self.samples, Samples::$variant(_)) {
+                self.samples = Samples::$variant([0; $area]);
             }
-            let LumaSamples::$variant(buf) = &mut self.samples else {
+            let Samples::$variant($buf) = &mut self.samples else {
                 return false;
             };
-            let ranges = run_gather!(backend, $kernel(samples, width, stride, buf, origin));
-            self.ranges = ranges.unwrap_or([[0, u16::MAX]; CDEF_SEGMENT_BLOCKS]);
+            let ranges = $run;
+            self.ranges = ranges.unwrap_or($fallback);
             if ranges.is_none() {
-                self.samples = LumaSamples::Empty;
+                self.samples = Samples::Empty;
                 return false;
             }
             true
@@ -96,19 +90,41 @@ fn segment_chunk<T, const N: usize>(slice: &[T], step: usize, block: usize) -> O
 }
 
 impl CdefLumaSegment {
-    luma_gather!(gather_with, u16, U16, LUMA_SEGMENT_AREA, gather_luma_with);
-    luma_gather!(
+    segment_gather!(
+        "Gathers the tap rows of one luma segment using `backend`.",
+        inline,
+        gather_with,
+        &[u16],
+        U16,
+        LUMA_SEGMENT_AREA,
+        [[0, u16::MAX]; CDEF_SEGMENT_BLOCKS],
+        |backend, samples, width, stride, buf, origin| {
+            run_gather!(
+                backend,
+                gather_luma_with(samples, width, stride, buf, origin)
+            )
+        }
+    );
+    segment_gather!(
+        "Gathers the 8-bit tap rows of one luma segment using `backend`.",
+        inline,
         gather_bytes_with,
-        u8,
+        &[u8],
         U8,
         LUMA_BYTES_AREA,
-        gather_luma_bytes_with
+        [[0, u16::MAX]; CDEF_SEGMENT_BLOCKS],
+        |backend, samples, width, stride, buf, origin| {
+            run_gather!(
+                backend,
+                gather_luma_bytes_with(samples, width, stride, buf, origin)
+            )
+        }
     );
 
     #[inline]
     fn block_bytes(&self, block: usize) -> Option<&[u8; LUMA_PADDED_BYTES]> {
         match &self.samples {
-            LumaSamples::U8(bytes) => segment_chunk(bytes, LUMA_BYTE_BLOCK, block),
+            Samples::U8(bytes) => segment_chunk(bytes, LUMA_BYTE_BLOCK, block),
             _ => None,
         }
     }
@@ -117,7 +133,7 @@ impl CdefLumaSegment {
     #[inline]
     pub fn block(&self, block: usize) -> Option<&[u16; CDEF_SEGMENT_BLOCK_AREA]> {
         match &self.samples {
-            LumaSamples::U16(pad) => segment_chunk(pad, 8, block),
+            Samples::U16(pad) => segment_chunk(pad, 8, block),
             _ => None,
         }
     }
@@ -129,80 +145,43 @@ impl CdefLumaSegment {
     }
 }
 
-enum PairSamples {
-    Empty,
-    U16([u16; PAIR_SEGMENT_AREA]),
-    U8([u8; PAIR_BYTES_AREA]),
-}
-
 /// The tap rows of one row segment of both chroma planes, interleaved as for `cdef_filter_block_chroma_pair_with`, 16-bit samples at `CDEF_PAIR_SEGMENT_STRIDE` lanes per row or 8-bit samples in one window per block, and for each 4x4 block the larger of its two planes' window ranges (greatest minus least sample).
+#[derive(Default)]
 pub struct CdefPairSegment {
-    samples: PairSamples,
+    samples: Samples<PAIR_SEGMENT_AREA, PAIR_BYTES_AREA>,
     ranges: [u16; CDEF_SEGMENT_BLOCKS],
 }
 
-impl Default for CdefPairSegment {
-    fn default() -> Self {
-        Self {
-            samples: PairSamples::Empty,
-            ranges: [0; CDEF_SEGMENT_BLOCKS],
-        }
-    }
-}
-
-macro_rules! pair_gather {
-    ($attr:meta, $name:ident, $sample:ty, $variant:ident, $area:ident, $kernel:ident) => {
-        /// Gathers the U and V `planes` using `backend`.
-        #[$attr]
-        pub fn $name(
-            &mut self,
-            backend: SimdBackend,
-            planes: [&[$sample]; 2],
-            width: usize,
-            stride: usize,
-            origin: (usize, usize),
-        ) -> bool {
-            if !matches!(self.samples, PairSamples::$variant(_)) {
-                self.samples = PairSamples::$variant([0; $area]);
-            }
-            let PairSamples::$variant(buf) = &mut self.samples else {
-                return false;
-            };
-            let ranges = splot_core::with_simd!(backend, simd =>
-                $kernel(simd, planes, width, stride, buf, origin)
-            );
-            self.ranges = ranges.unwrap_or([u16::MAX; CDEF_SEGMENT_BLOCKS]);
-            if ranges.is_none() {
-                self.samples = PairSamples::Empty;
-                return false;
-            }
-            true
-        }
-    };
-}
-
 impl CdefPairSegment {
-    pair_gather!(
+    segment_gather!(
+        "Gathers the U and V `planes` using `backend`.",
         inline,
         gather_with,
-        u16,
+        [&[u16]; 2],
         U16,
         PAIR_SEGMENT_AREA,
-        gather_pair_with
+        [u16::MAX; CDEF_SEGMENT_BLOCKS],
+        |backend, planes, width, stride, buf, origin| {
+            splot_core::with_simd!(backend, simd => gather_pair_with(simd, planes, width, stride, buf, origin))
+        }
     );
-    pair_gather!(
+    segment_gather!(
+        "Gathers the 8-bit U and V `planes` using `backend`.",
         inline(never),
         gather_bytes_with,
-        u8,
+        [&[u8]; 2],
         U8,
         PAIR_BYTES_AREA,
-        gather_pair_bytes_with
+        [u16::MAX; CDEF_SEGMENT_BLOCKS],
+        |backend, planes, width, stride, buf, origin| {
+            splot_core::with_simd!(backend, simd => gather_pair_bytes_with(simd, planes, width, stride, buf, origin))
+        }
     );
 
     #[inline]
     fn block_bytes(&self, block: usize) -> Option<&[u8; PAIR_PADDED_BYTES]> {
         match &self.samples {
-            PairSamples::U8(bytes) => segment_chunk(bytes, PAIR_BYTE_BLOCK, block),
+            Samples::U8(bytes) => segment_chunk(bytes, PAIR_BYTE_BLOCK, block),
             _ => None,
         }
     }
@@ -211,7 +190,7 @@ impl CdefPairSegment {
     #[inline]
     pub fn block(&self, block: usize) -> Option<&[u16; CDEF_PAIR_SEGMENT_BLOCK_AREA]> {
         match &self.samples {
-            PairSamples::U16(pad) => segment_chunk(pad, 8, block),
+            Samples::U16(pad) => segment_chunk(pad, 8, block),
             _ => None,
         }
     }

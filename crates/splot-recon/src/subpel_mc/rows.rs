@@ -81,6 +81,21 @@ pub(super) trait Out {
     -> Option<(Self::Rows<'_>, Self::Row<'_>)>;
 }
 
+#[cfg(target_arch = "x86_64")]
+macro_rules! row_outs {
+    ($trait:ident, $row:ident; $($out:ty => |$p:pat_param| $val:expr;)*) => {
+        trait $trait: Out {
+            fn row<'r>(row: Self::Row<'r>) -> $row<'r> where Self: 'r;
+        }
+        $(impl $trait for $out {
+            #[inline(always)]
+            fn row<'r>($p: Self::Row<'r>) -> $row<'r> where Self: 'r { $val }
+        })*
+    };
+}
+#[cfg(target_arch = "x86_64")]
+pub(super) use row_outs;
+
 pub(super) struct Strided<'a, T, const PUT: bool> {
     pub(super) output: &'a mut [T],
     pub(super) stride: usize,
@@ -254,41 +269,47 @@ pub(super) fn pairs<T, X: Copy, Y, O: Out, const V: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{__m256i, _mm256_setzero_si256};
+
+#[cfg(target_arch = "x86_64")]
 macro_rules! by_taps {
-    ($n:expr, |$k:ident| $body:expr) => {{
-        macro_rules! arm {
-            ($v:literal) => {{
-                const $k: usize = $v;
-                $body
-            }};
-        }
+    ($n:expr, |$k:ident| $body:expr) => {
         match $n {
-            1 => arm!(1),
-            2 => arm!(2),
-            3 => arm!(3),
-            _ => arm!(4),
+            1 => {
+                const $k: usize = 1;
+                $body
+            }
+            2 => {
+                const $k: usize = 2;
+                $body
+            }
+            3 => {
+                const $k: usize = 3;
+                $body
+            }
+            _ => {
+                const $k: usize = 4;
+                $body
+            }
         }
-    }};
+    };
 }
 #[cfg(target_arch = "x86_64")]
 pub(super) use by_taps;
 
 #[cfg(target_arch = "x86_64")]
 thread_local! {
-    static AVX2_STAGE: core::cell::RefCell<Vec<core::arch::x86_64::__m256i>> = const { core::cell::RefCell::new(Vec::new()) };
+    static AVX2_STAGE: core::cell::RefCell<Vec<__m256i>> = const { core::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(super) fn with_avx2_stage<R>(
-    len: usize,
-    f: impl FnOnce(&mut [core::arch::x86_64::__m256i]) -> R,
-) -> R {
+pub(super) fn with_avx2_stage<R>(len: usize, f: impl FnOnce(&mut [__m256i]) -> R) -> R {
     AVX2_STAGE.with(|cell| {
         let mut buf = cell.borrow_mut();
         if buf.len() < len {
-            buf.resize(len, core::arch::x86_64::_mm256_setzero_si256());
+            buf.resize(len, _mm256_setzero_si256());
         }
         f(&mut buf[..len])
     })
@@ -297,17 +318,12 @@ pub(super) fn with_avx2_stage<R>(
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(super) fn drive_v<O: Out, const W: usize, const N: usize>(
-    stage: &[core::arch::x86_64::__m256i],
+    stage: &[__m256i],
     head_len: usize,
     (col, h): (usize, usize),
     out: &mut O,
-    mut ring: [core::arch::x86_64::__m256i; N],
-    mut step: impl FnMut(
-        &mut [core::arch::x86_64::__m256i; N],
-        O::Row<'_>,
-        core::arch::x86_64::__m256i,
-        bool,
-    ),
+    mut ring: [__m256i; N],
+    mut step: impl FnMut(&mut [__m256i; N], O::Row<'_>, __m256i, bool),
 ) {
     let (Some((head, tail)), Some((targets, last))) =
         (stage.split_at_checked(head_len), out.rows(col, W, h))

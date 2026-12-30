@@ -6,7 +6,9 @@
 #![expect(clippy::inline_always, reason = "measured word-lane row helpers")]
 
 use super::super::block::{Block, Sink, Taps};
-use super::super::rows::{self, Average, Out, Prep, Put, by_taps, drive_v, with_avx2_stage};
+use super::super::rows::{
+    self, Average, Out, Prep, Put, by_taps, drive_v, row_outs, with_avx2_stage,
+};
 pub(super) use cells::{compound_cell, compound_windows, program};
 
 pub(super) mod cells;
@@ -27,22 +29,7 @@ enum Row<'r> {
     Avg(&'r [i16], &'r mut [u16]),
 }
 
-trait WordOut: Out {
-    fn row<'r>(row: Self::Row<'r>) -> Row<'r>
-    where
-        Self: 'r;
-}
-
-macro_rules! word_outs {
-    ($($ty:ty => |$p:pat_param| $e:expr;)*) => {$(
-        impl WordOut for $ty {
-            #[inline(always)]
-            fn row<'r>($p: Self::Row<'r>) -> Row<'r> where Self: 'r { $e }
-        }
-    )*};
-}
-
-word_outs! {
+row_outs! { WordOut, Row;
     Put<'_, u16> => |r| Row::Put(r);
     Prep<'_, i16> => |r| Row::Prep(r);
     Average<'_, i16, u16> => |(p0, d)| Row::Avg(p0, d);
@@ -521,13 +508,14 @@ fn bilinear<O: WordOut, const H: bool, const V: usize>(
     };
     let line = |r: &[u16]| {
         let a = load(r, 0)?;
-        if !H {
-            return Some(a);
-        }
-        Some(_mm256_add_epi16(
-            _mm256_mullo_epi16(a, h0),
-            _mm256_mullo_epi16(load(r, 1)?, h1),
-        ))
+        Some(if H {
+            _mm256_add_epi16(
+                _mm256_mullo_epi16(a, h0),
+                _mm256_mullo_epi16(load(r, 1)?, h1),
+            )
+        } else {
+            a
+        })
     };
     let vert = |ph: usize, ring: &[__m256i; 8], next: __m256i| {
         if V == 0 {
@@ -828,13 +816,11 @@ fn two_pass<O: WordOut>(
         let cfg = (_mm256_set1_epi16(max as i16), aw);
         with_avx2_stage(bh + 2 * vc - 1, |stg| {
             for col in (0..bw).step_by(16).map(|c| c.min(bw - 16)) {
-                let Some(src) = blk.source.get(blk.origin + col..) else {
-                    return;
-                };
-                if !by_taps!(hc, |H| h_stage_16::<H>(t, src, st, &hw, stg)) {
-                    return;
+                if let Some(src) = blk.source.get(blk.origin + col..)
+                    && by_taps!(hc, |H| h_stage_16::<H>(t, src, st, &hw, stg))
+                {
+                    by_taps!(vc, |V| v_stage_16::<O, V>(t, stg, &vw, cfg, (col, bh), out));
                 }
-                by_taps!(vc, |V| v_stage_16::<O, V>(t, stg, &vw, cfg, (col, bh), out));
             }
         });
         return;
@@ -853,13 +839,11 @@ fn two_pass<O: WordOut>(
     }
     with_avx2_stage(bh + 2 * vc - 2, |stg| {
         for col in (0..bw).step_by(8).map(|c| c.min(bw - 8)) {
-            let Some(src) = blk.source.get(blk.origin + col..) else {
-                return;
-            };
-            if !by_taps!(hc, |H| h_stage_8::<H>(t, src, st, &hw, stg)) {
-                return;
+            if let Some(src) = blk.source.get(blk.origin + col..)
+                && by_taps!(hc, |H| h_stage_8::<H>(t, src, st, &hw, stg))
+            {
+                by_taps!(vc, |V| v_stage_8::<O, V>(t, stg, &vw, clip, (col, bh), out));
             }
-            by_taps!(vc, |V| v_stage_8::<O, V>(t, stg, &vw, clip, (col, bh), out));
         }
     });
 }

@@ -61,23 +61,21 @@ fn predict_u16(be: SimdBackend, b: &Block<'_, u16>, s: &mut Sink<'_>) {
         return;
     }
     #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = be.avx512_v4()
+        && b.w >= 16
+        && crate::avx512_v4::subpel_u16_predict(v4, b, s)
+    {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     if be.avx2_token().is_some() && matches!(s, Sink::Prep { .. } | Sink::AverageWide { .. }) {
-        let narrow = matches!(
-            s,
-            Sink::Prep { stride, max, .. } if *max <= 1023 && *stride == b.w
-        ) || matches!(s, Sink::AverageWide { max, .. } if *max <= 1023);
+        let narrow = matches!(s, Sink::Prep { stride, max, .. } if *max <= 1023 && *stride == b.w)
+            || matches!(s, Sink::AverageWide { max, .. } if *max <= 1023);
         if narrow {
             narrow_sink(be, b, s);
         } else {
             block::portable(be, b, s, None);
         }
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = be.avx512_v4()
-        && b.w >= 16
-        && crate::avx512_v4::subpel_u16_predict(v4, b, s)
-    {
         return;
     }
     dispatch!(be, predict(b, s), block::portable(be, b, s, None));
@@ -91,32 +89,31 @@ fn narrow_sink(be: SimdBackend, b: &Block<'_, u16>, s: &mut Sink<'_>) {
         if let (Some(d), Some(s)) = (dst.last_chunk_mut(), src.last_chunk()) {
             f(d, s);
         }
-        dst.as_chunks_mut::<8>()
+        for (d, s) in dst
+            .as_chunks_mut::<8>()
             .0
             .iter_mut()
             .zip(src.as_chunks::<8>().0)
-            .for_each(|(d, s)| f(d, s));
+        {
+            f(d, s);
+        }
     }
     super::with_compound_pred0_narrow(b.w * b.h, |narrow| match s {
         Sink::Prep { output, .. } => {
-            predict_u16(
-                be,
-                b,
-                &mut Sink::PrepNarrow {
-                    output: &mut *narrow,
-                    stride: b.w,
-                },
-            );
-            let Some(out) = output.get_mut(..narrow.len()) else {
-                return;
+            let mut sub = Sink::PrepNarrow {
+                output: &mut *narrow,
+                stride: b.w,
             };
-            splot_core::with_simd!(be, simd => splot_core::in_scope!(simd, {
-                let bias = i32x8::splat(simd, super::COMPOUND_BIAS_10BIT);
-                map8(out, narrow, |d, s| {
-                    let (lo, hi) = simd.widen_i16x8(i16x8::load_array_ref(simd, s));
-                    (simd.combine_i32x4(lo, hi) + bias).store_array(d);
-                });
-            }));
+            predict_u16(be, b, &mut sub);
+            if let Some(out) = output.get_mut(..narrow.len()) {
+                splot_core::with_simd!(be, simd => splot_core::in_scope!(simd, {
+                    let bias = i32x8::splat(simd, super::COMPOUND_BIAS_10BIT);
+                    map8(out, narrow, |d, s| {
+                        let (lo, hi) = simd.widen_i16x8(i16x8::load_array_ref(simd, s));
+                        (simd.combine_i32x4(lo, hi) + bias).store_array(d);
+                    });
+                }));
+            }
         }
         Sink::AverageWide {
             pred0,
@@ -135,17 +132,14 @@ fn narrow_sink(be: SimdBackend, b: &Block<'_, u16>, s: &mut Sink<'_>) {
                     lo.narrow(hi).store_array(d);
                 });
             }));
-            predict_u16(
-                be,
-                b,
-                &mut Sink::AverageWideNarrow {
-                    pred0: narrow,
-                    forward: *forward,
-                    output,
-                    stride: *stride,
-                    max: *max,
-                },
-            );
+            let mut sub = Sink::AverageWideNarrow {
+                pred0: narrow,
+                forward: *forward,
+                output,
+                stride: *stride,
+                max: *max,
+            };
+            predict_u16(be, b, &mut sub);
         }
         _ => {}
     });

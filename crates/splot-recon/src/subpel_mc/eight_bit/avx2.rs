@@ -4,7 +4,9 @@
 //! The eight-bit unscaled § 7.13.3.18 interpolation of `super` in AVX2 lanes.
 
 use super::super::block::{Block, Sink, Taps};
-use super::super::rows::{self, Average, Out, Prep, Put, by_taps, drive_v, with_avx2_stage};
+use super::super::rows::{
+    self, Average, Out, Prep, Put, by_taps, drive_v, row_outs, with_avx2_stage,
+};
 use super::pairs;
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, u8x16, u8x32};
@@ -406,48 +408,41 @@ fn strip_block<O: LaneOut>(t: Avx2, block: &Block<'_, u8>, (hc, vc): (usize, usi
         let (bw, bh, st) = (block.w, block.h, block.stride);
         with_avx2_stage(bh + 2 * vc - 1, |stg| {
             for col in (0..bw).step_by(16).map(|c| c.min(bw - 16)) {
-                let Some(src) = block.source.get(block.origin + col..) else {
-                    return;
-                };
-                if !by_taps!(hc, |H| h_stage_16::<H>(t, src, st, &filter, stg)) {
-                    return;
+                if let Some(src) = block.source.get(block.origin + col..)
+                    && by_taps!(hc, |H| h_stage_16::<H>(t, src, st, &filter, stg))
+                {
+                    by_taps!(vc, |V| v_stage_16::<O, V>(t, stg, &words, (col, bh), out));
                 }
-                by_taps!(vc, |V| v_stage_16::<O, V>(t, stg, &words, (col, bh), out));
             }
         });
         return;
     }
     if vc == 0 {
         if hc == 0 {
-            let line = |row: &[u8]| Some(_mm256_cvtepu8_epi16(load16(t, row.first_chunk::<16>()?)));
-            let vert = |_: usize, _: &[__m256i; 8], next| {
-                if put {
-                    next
-                } else {
-                    _mm256_slli_epi16::<4>(next)
-                }
-            };
+            let line = |r: &[u8]| Some(_mm256_cvtepu8_epi16(load16(t, r.first_chunk::<16>()?)));
+            let vert =
+                |_: usize, _: &[__m256i; 8], x| if put { x } else { _mm256_slli_epi16::<4>(x) };
             rows::strips::<u8, _, _, O, 0>(block, out, (16, 16), zero, line, vert, emit);
-            return;
+        } else {
+            by_taps!(hc, |H| {
+                let filter = Horizontal::new::<16, H>(t, block.horizontal.unwrap_or(&SKIPPED));
+                let line = |r: &[u8]| {
+                    let lo = load16(t, r.first_chunk::<16>()?);
+                    let hi = load16(t, r.get(8..)?.first_chunk::<16>()?);
+                    Some(horizontal_value::<0>(
+                        put,
+                        filter.sums::<H>(_mm256_set_m128i(hi, lo)),
+                    ))
+                };
+                rows::strips::<u8, _, _, O, 0>(block, out, (16, 24), zero, line, |_, _, x| x, emit);
+            });
         }
-        by_taps!(hc, |H| {
-            let filter = Horizontal::new::<16, H>(t, block.horizontal.unwrap_or(&SKIPPED));
-            let line = |row: &[u8]| {
-                let lo = load16(t, row.first_chunk::<16>()?);
-                let hi = load16(t, row.get(8..)?.first_chunk::<16>()?);
-                Some(horizontal_value::<0>(
-                    put,
-                    filter.sums::<H>(_mm256_set_m128i(hi, lo)),
-                ))
-            };
-            rows::strips::<u8, _, _, O, 0>(block, out, (16, 24), zero, line, |_, _, x| x, emit);
-        });
         return;
     }
     by_taps!(vc, |V| {
         let (bytes, _) = weights::<V>(block.vertical);
-        let line = |row: &[u8]| {
-            let low = load16(t, row.first_chunk::<16>()?);
+        let line = |r: &[u8]| {
+            let low = load16(t, r.first_chunk::<16>()?);
             Some(_mm256_permute4x64_epi64::<0b01_01_00_00>(
                 _mm256_castsi128_si256(low),
             ))
@@ -605,21 +600,26 @@ fn v_stage_pair<const C: usize, O: LaneOut, const V: usize>(
 }
 
 macro_rules! by_pair_h {
-    ($c:expr, $n:expr, |$h:ident| $body:expr) => {{
-        macro_rules! arm {
-            ($v:literal) => {{
-                const $h: usize = $v;
-                $body
-            }};
-        }
+    ($c:expr, $n:expr, |$h:ident| $body:expr) => {
         match $n {
-            1 => arm!(1),
-            2 => arm!(2),
-            3 if $c == 8 => arm!(3),
-            _ if $c == 8 => arm!(4),
-            _ => arm!(2),
+            1 => {
+                const $h: usize = 1;
+                $body
+            }
+            3 if $c == 8 => {
+                const $h: usize = 3;
+                $body
+            }
+            4 if $c == 8 => {
+                const $h: usize = 4;
+                $body
+            }
+            _ => {
+                const $h: usize = 2;
+                $body
+            }
         }
-    }};
+    };
 }
 use by_pair_h;
 
@@ -719,22 +719,7 @@ enum Row<'r> {
     AverageNarrow(&'r [i16], &'r mut [u8]),
 }
 
-trait LaneOut: Out {
-    fn row<'r>(row: Self::Row<'r>) -> Row<'r>
-    where
-        Self: 'r;
-}
-
-macro_rules! lane_outs {
-    ($($out:ty => |$row:pat_param| $val:expr;)*) => {$(
-        impl LaneOut for $out {
-            #[inline(always)]
-            fn row<'r>($row: Self::Row<'r>) -> Row<'r> where Self: 'r { $val }
-        }
-    )*};
-}
-
-lane_outs! {
+row_outs! { LaneOut, Row;
     Put<'_, u8> => |row| Row::Bytes(row);
     Prep<'_, i16> => |row| Row::Narrow(row);
     Average<'_, i16, u8> => |(first, row)| Row::AverageNarrow(first, row);
