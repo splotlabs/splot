@@ -322,6 +322,11 @@ fn pack<S: Simd>(simd: S, [a, b]: [i32x16<S>; 2], max_sample: u16) -> [u16x16<S>
     [part(a0, b0), part(a1, b1)]
 }
 
+#[inline]
+pub(super) fn fits_narrow(width: usize, height: usize) -> bool {
+    (9..16).contains(&width) && height >= 2 || width == 8 && height >= 4
+}
+
 /// Use 32 outputs when both group sizes cover the same padded width.
 /// Otherwise pack two rows of 16, overlapping the final pair on odd heights.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -335,10 +340,31 @@ pub(super) fn wide<S: Simd, T: ReconSample, O: ChromaOutputSample>(
     max_sample: u16,
 ) -> bool {
     let width = params.width;
+    debug_assert!(width >= 16 && params.height >= 2);
     if width >= 32 && width.next_multiple_of(32) == width.next_multiple_of(16) {
-        filter::<_, _, _, 36>(simd, output, params, chroma, luma, max_sample)
+        filter::<_, _, _, 36, false, 1>(simd, output, params, chroma, luma, max_sample)
     } else {
-        filter::<_, _, _, 20>(simd, output, params, chroma, luma, max_sample)
+        filter::<_, _, _, 20, false, 1>(simd, output, params, chroma, luma, max_sample)
+    }
+    .is_some()
+}
+
+/// Stack four rows of eight or two rows of overlapping eight-sample spans.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(super) fn narrow<S: Simd, T: ReconSample, O: ChromaOutputSample>(
+    simd: S,
+    output: &mut [O],
+    params: &WienerNsChromaFilter<'_>,
+    chroma: &[&[T]],
+    luma: &[&[u16]],
+    max_sample: u16,
+) -> bool {
+    debug_assert!(fits_narrow(params.width, params.height));
+    if params.width == 8 {
+        filter::<_, _, _, 12, true, 2>(simd, output, params, chroma, luma, max_sample)
+    } else {
+        filter::<_, _, _, 12, false, 2>(simd, output, params, chroma, luma, max_sample)
     }
     .is_some()
 }
@@ -346,7 +372,7 @@ pub(super) fn wide<S: Simd, T: ReconSample, O: ChromaOutputSample>(
 #[inline(always)]
 fn group<'a, T, const N: usize>(rows: &[&'a [T]], x: usize) -> Option<[&'a [T; N]; 6]> {
     let [row0, row1, row2, row3, row4] = five_rows(rows, x)?;
-    let row5 = if N == 20 {
+    let row5 = if N <= 20 {
         rows.get(5)?.get(x..)?.first_chunk()?
     } else {
         row4
@@ -355,14 +381,36 @@ fn group<'a, T, const N: usize>(rows: &[&'a [T]], x: usize) -> Option<[&'a [T; N
 }
 
 #[inline(always)]
-fn tap<S: Simd, T: ReconSample, const REACH: usize>(
+fn tap<S: Simd, T: ReconSample, const REACH: usize, const FOUR_ROWS: bool, const WINDOWS: usize>(
     simd: S,
-    src: &[&[T; REACH]; 6],
+    src: &[[&[T; REACH]; 6]; WINDOWS],
     dy: isize,
     dx: isize,
 ) -> Option<i16x32<S>> {
     const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
     let (row, col) = (R.wrapping_add_signed(dy), R.wrapping_add_signed(dx));
+    if WINDOWS == 2 {
+        let read = {
+            #[inline(always)]
+            |i: usize, j: usize| {
+                let a = *src[i][j][col..].first_chunk::<8>()?;
+                let b = if FOUR_ROWS {
+                    *src[i][j + 1][col..].first_chunk::<8>()?
+                } else {
+                    *src[1][j][col..].first_chunk::<8>()?
+                };
+                Some(T::lanes(simd, [a, b].as_flattened().try_into().ok()?))
+            }
+        };
+        let lo = read(0, row)?;
+        let hi = if FOUR_ROWS {
+            read(1, row)?
+        } else {
+            read(0, row + 1)?
+        };
+        return Some(lo.combine(hi).cast_signed());
+    }
+    let src = &src[0];
     let lo = T::lanes(simd, src[row][col..].first_chunk()?);
     let hi = if REACH == 20 {
         &src[row + 1][col..]
@@ -374,7 +422,14 @@ fn tap<S: Simd, T: ReconSample, const REACH: usize>(
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn filter<S: Simd, T: ReconSample, O: ChromaOutputSample, const REACH: usize>(
+fn filter<
+    S: Simd,
+    T: ReconSample,
+    O: ChromaOutputSample,
+    const REACH: usize,
+    const FOUR_ROWS: bool,
+    const WINDOWS: usize,
+>(
     simd: S,
     output: &mut [O],
     params: &WienerNsChromaFilter<'_>,
@@ -382,13 +437,27 @@ fn filter<S: Simd, T: ReconSample, O: ChromaOutputSample, const REACH: usize>(
     luma: &[&[u16]],
     max_sample: u16,
 ) -> Option<()> {
-    let step = REACH - 2 * WIENER_NS_CHROMA_TAP_RADIUS;
+    let step = if REACH == 12 {
+        params.width
+    } else {
+        REACH - 2 * WIENER_NS_CHROMA_TAP_RADIUS
+    };
     let pairs = avx2::broadcast_pairs(simd, params.coeffs, |word| {
         i32x16::splat(simd, word).bitcast::<i16x32<S>>()
     })?;
     let width = params.width;
-    let down = usize::from(step == 16);
-    let pitch = if step == 16 { params.output_stride } else { 16 };
+    let down = if FOUR_ROWS {
+        3
+    } else {
+        usize::from(step <= 16)
+    };
+    let pitch = if FOUR_ROWS {
+        2 * params.output_stride
+    } else if step <= 16 {
+        params.output_stride
+    } else {
+        16
+    };
     for y in (0..params.height).step_by(1 + down) {
         let r = y.min(params.height - 1 - down);
         let row = output
@@ -396,13 +465,26 @@ fn filter<S: Simd, T: ReconSample, O: ChromaOutputSample, const REACH: usize>(
             .get_mut(..down * params.output_stride + width)?;
         let mut x = 0;
         while x < width {
-            x = x.min(width.checked_sub(step)?);
-            let src = group::<_, REACH>(&chroma[r..], x)?;
-            let ys = if pairs.luma_pairs == 0 {
-                [&[0; REACH]; 6]
+            if WINDOWS == 1 {
+                x = x.min(width.checked_sub(step)?);
+            }
+            let mut src = [group::<_, REACH>(&chroma[r..], x)?; WINDOWS];
+            let mut ys = if pairs.luma_pairs == 0 {
+                [[&[0; REACH]; 6]; WINDOWS]
             } else {
-                group::<_, REACH>(&luma[r..], x)?
+                [group::<_, REACH>(&luma[r..], x)?; WINDOWS]
             };
+            if WINDOWS == 2 {
+                let (r2, x2) = if FOUR_ROWS {
+                    (r + 2, 0)
+                } else {
+                    (r, width - 8)
+                };
+                src[1] = group::<_, REACH>(&chroma[r2..], x2)?;
+                if pairs.luma_pairs != 0 {
+                    ys[1] = group::<_, REACH>(&luma[r2..], x2)?;
+                }
+            }
             let mut sum = [i32x16::splat(simd, 1 << (WIENER_NS_PREC_BITS - 1)); 2];
             let mut add = {
                 #[inline(always)]
@@ -412,11 +494,18 @@ fn filter<S: Simd, T: ReconSample, O: ChromaOutputSample, const REACH: usize>(
                     sum[1] += simd.pairwise_dot_product_i16x32(hi, weight);
                 }
             };
-            add(tap(simd, &src, 0, 0)?, tap(simd, &ys, 0, 0)?, pairs.center);
+            add(
+                tap::<_, _, _, FOUR_ROWS, _>(simd, &src, 0, 0)?,
+                tap::<_, _, _, FOUR_ROWS, _>(simd, &ys, 0, 0)?,
+                pairs.center,
+            );
             let both = {
                 #[inline(always)]
                 |(dy, dx, _): (isize, isize, usize)| {
-                    Some(tap(simd, &src, dy, dx)? + tap(simd, &src, -dy, -dx)?)
+                    Some(
+                        tap::<_, _, _, FOUR_ROWS, _>(simd, &src, dy, dx)?
+                            + tap::<_, _, _, FOUR_ROWS, _>(simd, &src, -dy, -dx)?,
+                    )
                 }
             };
             for (&[a, b], &weight) in WIENER_NS_CONFIG_UV_PAIRS
@@ -432,8 +521,8 @@ fn filter<S: Simd, T: ReconSample, O: ChromaOutputSample, const REACH: usize>(
                 |j: usize| {
                     let [(ay, ax, _), (by, bx, _)] = WIENER_NS_CONFIG_UV.as_chunks().0[j];
                     add(
-                        tap(simd, &ys, ay, ax)?,
-                        tap(simd, &ys, by, bx)?,
+                        tap::<_, _, _, FOUR_ROWS, _>(simd, &ys, ay, ax)?,
+                        tap::<_, _, _, FOUR_ROWS, _>(simd, &ys, by, bx)?,
                         pairs.weights[3 + j],
                     );
                     Some(())
@@ -450,7 +539,25 @@ fn filter<S: Simd, T: ReconSample, O: ChromaOutputSample, const REACH: usize>(
                 }
             }
             for (k, value) in pack(simd, sum, max_sample).into_iter().enumerate() {
-                O::write_lanes16(simd, row[x + k * pitch..].first_chunk_mut()?, value.into());
+                if REACH == 12 {
+                    let (first, last) = simd.split_u16x16(value);
+                    let other = if FOUR_ROWS {
+                        params.output_stride
+                    } else {
+                        width - 8
+                    };
+                    O::write_lanes8(simd, row[k * pitch..].first_chunk_mut()?, first.into());
+                    O::write_lanes8(
+                        simd,
+                        row[k * pitch + other..].first_chunk_mut()?,
+                        last.into(),
+                    );
+                } else {
+                    O::write_lanes16(simd, row[x + k * pitch..].first_chunk_mut()?, value.into());
+                }
+            }
+            if WINDOWS == 2 {
+                break;
             }
             x += step;
         }

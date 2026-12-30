@@ -113,7 +113,7 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
             ]
         }))
         .chain(
-            [(13, 7), (16, 16), (17, 9), (32, 32)]
+            [(8, 4), (8, 7), (9, 2), (13, 7), (16, 16), (17, 9), (32, 32)]
                 .map(|(w, h)| (w, h, "_bound", 1, 1, 4, 0, true, "bound")),
         );
     for (w, h, name, sx, sy, origin, ds, reads_luma, work) in cases {
@@ -258,14 +258,19 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
                 true
             }));
             #[cfg(target_arch = "x86_64")]
-            if w >= 16
-                && h >= 2
+            if (w >= 16 && h >= 2 || avx512::fits_narrow(w, h))
                 && let Some(t) = backend.avx512_token()
             {
                 register!("wide", "avx512", KernelSource::generic("avx512"), |out| {
                     t.vectorize(
                         #[inline(always)]
-                        || avx512::wide(t, out, &params, &crows, &luma_rows, max),
+                        || {
+                            if w >= 16 {
+                                avx512::wide(t, out, &params, &crows, &luma_rows, max)
+                            } else {
+                                avx512::narrow(t, out, &params, &crows, &luma_rows, max)
+                            }
+                        },
                     )
                 });
             }
@@ -333,7 +338,11 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 (4, 65),
                 (7, 5),
                 (8, 1),
+                (8, 3),
+                (8, 4),
                 (8, 7),
+                (8, 65),
+                (9, 2),
                 (9, 65),
                 (12, 4),
                 (13, 3),
