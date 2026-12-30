@@ -220,6 +220,20 @@ fn lossless(depth: BitDepth, source: &[u16]) {
     }
 }
 
+fn energy_implementation(
+    id: &str,
+    backend: splot_core::simd::SimdBackend,
+    n: usize,
+) -> Implementation<'_> {
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::quantize::wide_energy_token(backend, n).is_some() {
+        return Implementation::wide_generic(id);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (backend, n);
+    Implementation::from(id)
+}
+
 fn limited_energy(depth: BitDepth, residual: &[i32]) {
     let backend = crate::test_simd_backend();
     let limit = 16_384.125f32;
@@ -233,7 +247,7 @@ fn limited_energy(depth: BitDepth, residual: &[i32]) {
             || fingerprint(values.iter().copied().flat_map(i32::to_le_bytes)),
         );
         case.entry(
-            "encoder-limited-energy",
+            energy_implementation("encoder-limited-energy", backend, n),
             || (),
             |()| {
                 let mut capped = [0.0f32; 8];
@@ -267,17 +281,8 @@ fn screen_energy(depth: BitDepth, residual: &[i32]) {
             ),
             || fingerprint(values.iter().copied().flat_map(i32::to_le_bytes)),
         );
-        let id = "encoder-screen-energy";
-        let implementation = Implementation::from(id);
-        #[cfg(target_arch = "x86_64")]
-        let implementation = if crate::kernels::quantize::screen_energy_token(backend, n).is_some()
-        {
-            Implementation::wide_generic(id)
-        } else {
-            implementation
-        };
         case.entry(
-            implementation,
+            energy_implementation("encoder-screen-energy", backend, n),
             || (),
             |()| {
                 let mut sums = [[0.0f32; 8]; 2];
