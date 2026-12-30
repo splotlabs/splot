@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::table::ranges;
+use splot_recon::BitDepth;
+
 use super::{Levels, PresetError, PresetIntegerRange, PresetParams};
 
 impl PresetParams {
@@ -76,6 +78,16 @@ impl PresetParams {
     /// lowers the luma quality that all other frames predict from.
     pub(crate) fn tcq_own_step(&self) -> bool {
         self.tcq.values().iter().all(|&on| on)
+    }
+
+    /// The steps that a frame with TCQ adds to `base_q_idx` at the same lambda:
+    /// TCQ has a lower distortion than a scalar quantizer of the same step.
+    pub(crate) fn tcq_qindex_offset(&self, bit_depth: BitDepth) -> u16 {
+        match bit_depth {
+            _ if !self.tcq_own_step() => 0,
+            BitDepth::Eight => 2,
+            BitDepth::Ten => 4,
+        }
     }
 
     /// `[y_dc_delta_q, u_delta_q, v_delta_q]`, the plane quantizer deltas of every frame.

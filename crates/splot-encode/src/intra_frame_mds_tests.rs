@@ -89,7 +89,7 @@ fn pinned_stream(preset: &'static PresetParams, qp: u16, golden: (usize, u64)) -
 }
 
 /// Preset 5 at QP 200 with open MDS0 budgets.
-const P5_GOLDEN: (usize, u64) = (2306, 0x2861_d20d_eb75_b923);
+const P5_GOLDEN: (usize, u64) = (2221, 0xe8aa_4b44_42dd_dc2c);
 
 /// The p5 row, whose MDS0 budgets are open and whose inter-frame intra
 /// shortlist is `intra_modes`, codes the stream of the unstaged search

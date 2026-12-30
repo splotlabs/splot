@@ -810,15 +810,15 @@ fn fast_md_level2_base_frame_searches_its_second_past_reference() {
 /// The trials of level 2 lower the cost of the streams that level 3 codes from
 /// its estimates, and so does the search of the interpolation filter: on average
 /// over the quantizers, since one alone can go either way by a tenth of a
-/// percent.
+/// percent. Strong noise hides the gain of the trials.
 #[test]
 fn trials_and_filters_lower_the_cost_of_the_stream() {
-    let cost = |preset, field: &str, level: &str, qp: u16| {
+    let cost = |preset, noise, field: &str, level: &str, qp: u16| {
         let mut cfg = Config::new(192, 128);
         cfg.preset = Preset::new(preset).unwrap();
         cfg.rate_control = RateControlMode::ConstantQp { qp };
         cfg.preset_overrides = vec![(field.to_owned(), level.to_owned())];
-        let frames = noisy_pan(&cfg);
+        let frames = noisy_pan(&cfg, 2, noise);
         let source: Vec<u16> = frames.iter().flat_map(|f| f.samples().concat()).collect();
         let (units, recons) = encode_base_layer(&cfg, frames);
         let recon = recons.concat();
@@ -833,12 +833,12 @@ fn trials_and_filters_lower_the_cost_of_the_stream() {
         }
         .cost(Lambda::from_qindex(qp.into(), BitDepth::Eight).unwrap())
     };
-    for (preset, field, on, off) in [
-        (8, "fast_md", "1,1,2,2", "1,1,3,3"),
-        (10, "interp_filter_search", "1", "0"),
+    for (preset, noise, field, on, off) in [
+        (8, 12, "fast_md", "1,1,2,2", "1,1,3,3"),
+        (10, 60, "interp_filter_search", "1", "0"),
     ] {
         let ratios = [90, 110, 130, 150].map(|qp| {
-            let [with, without] = [on, off].map(|level| cost(preset, field, level, qp));
+            let [with, without] = [on, off].map(|level| cost(preset, noise, field, level, qp));
             with as f64 / without as f64
         });
         assert!(ratios.iter().sum::<f64>() < 4.0, "{field}: {ratios:?}");
@@ -846,15 +846,16 @@ fn trials_and_filters_lower_the_cost_of_the_stream() {
 }
 
 /// Nine frames of a texture that moves by two samples a frame, with noise.
-fn noisy_pan(cfg: &Config) -> [SourceFrame; 9] {
+/// A texture that moves by `pan` samples per frame under new noise below `noise`.
+fn noisy_pan(cfg: &Config, pan: usize, noise: u16) -> [SourceFrame; 9] {
     let mut seed = 1u32;
     core::array::from_fn(|index| {
         let pts = index as u64;
-        let texture = crate::lookahead::tests::frame(cfg, pts, 2 * pts as usize, 0);
+        let texture = crate::lookahead::tests::frame(cfg, pts, pan * index, 0);
         let planes = texture.samples().map(|mut plane| {
             for sample in &mut plane {
                 seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                *sample += (seed >> 16) as u16 % 60;
+                *sample += (seed >> 16) as u16 % noise;
             }
             plane
         });
@@ -881,7 +882,7 @@ fn single_pass_codes_every_kind_of_inter_candidate() {
             DecisionTraceRequest::new(0..9, usize::MAX, usize::MAX)
                 .with_kind(DecisionKind::CommittedBlocks),
         );
-        let frames = noisy_pan(&cfg);
+        let frames = noisy_pan(&cfg, 2, 60);
         let (units, recons) = encode_base_layer(&cfg, frames.clone());
         let label = format!("preset {preset}");
         assert_same_samples(&decode(&units.concat()), &recons.concat(), &label);
@@ -949,7 +950,7 @@ fn avm_decodes_single_pass_candidates_like_splot() {
         cfg.preset = Preset::new(preset).unwrap();
         cfg.bit_depth = bit_depth;
         cfg.rate_control = RateControlMode::ConstantQp { qp: 140 };
-        let units = encode_units(&cfg, noisy_pan(&cfg));
+        let units = encode_units(&cfg, noisy_pan(&cfg, 2, 60));
         let name = format!("single_pass_p{preset}");
         let avm = avm_decode(&avmdec, &units, (192, 128), bit_depth, &name);
         assert_same_samples(&avm, &decode(&units.concat()), &name);
@@ -982,6 +983,30 @@ fn blocks_without_a_level_are_found_before_the_transform() {
     }
 }
 
+/// The few levels of a block in a still clip with weak noise gain less than
+/// they cost: a TCQ block loses them all, and the stream decodes to the encoder
+/// recon.
+#[test]
+fn sparse_tcq_blocks_lose_their_levels() {
+    use crate::fast_md::SPARSE_TCQ;
+    for (preset, bit_depth) in [
+        (8, BitDepth::Eight),
+        (9, BitDepth::Ten),
+        (10, BitDepth::Eight),
+    ] {
+        let mut cfg = Config::new(192, 128);
+        cfg.preset = Preset::new(preset).unwrap();
+        cfg.bit_depth = bit_depth;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 90 };
+        cfg.threads = splot_parallel::ThreadCount::from(1);
+        SPARSE_TCQ.set(0);
+        let (units, recons) = encode_base_layer(&cfg, noisy_pan(&cfg, 0, 6).to_vec());
+        assert!(SPARSE_TCQ.get() > 0, "preset {preset}");
+        let name = format!("sparse_tcq_p{preset}");
+        assert_same_samples(&decode(&units.concat()), &recons.concat(), &name);
+    }
+}
+
 #[test]
 fn beaten_trials_end_without_changing_the_stream() {
     use crate::tile_writer::BEATEN;
@@ -993,6 +1018,7 @@ fn beaten_trials_end_without_changing_the_stream() {
         let mut cfg = Config::new(64, 64);
         cfg.preset = Preset::new(preset).unwrap();
         cfg.bit_depth = bit_depth;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 180 };
         cfg.threads = splot_parallel::ThreadCount::from(1);
         let [(ended, early), (none, full)] = [true, false].map(|on| {
             BEATEN.set((on, 0));

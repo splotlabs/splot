@@ -142,7 +142,7 @@ struct EncodeArgs {
     cbr_padding: bool,
     /// Fixed quantizer for every frame; the limit is 255 for 8-bit input.
     ///
-    /// This is base_q_idx of AV2; frames with trellis-coded quantization code up to 2 steps more. The quality changes with the content; --crf is better for normal use.
+    /// This is base_q_idx of AV2; frames with trellis-coded quantization code up to 2 steps more, or 4 with 10 bits. The quality changes with the content; --crf is better for normal use.
     #[arg(long, value_name = "1-303", value_parser = value_parser!(u16).range(1..=303), help_heading = RATE)]
     qp: Option<u16>,
     /// The decoded video is equal to the input.

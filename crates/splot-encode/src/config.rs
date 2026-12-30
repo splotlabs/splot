@@ -174,7 +174,7 @@ pub enum RateControlMode {
     ConstantQp {
         /// The frame-header `base_q_idx`, `1..=255` at 8 bits and `1..=303` at
         /// 10 bits (`MaxQ`, § 6.4.1 Table 6.3); `0` codes every frame lossless.
-        /// A frame with trellis-coded quantization codes up to 2 steps more.
+        /// A frame with trellis-coded quantization codes up to 2 steps more, or 4 with 10 bits.
         qp: u16,
     },
     /// Constant quality with lookahead offsets; see [`crate::Crf`].
