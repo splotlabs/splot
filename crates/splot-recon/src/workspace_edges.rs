@@ -41,39 +41,39 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     ) -> Result<()> {
         (edges.left_len, edges.above_len) = (0, 0);
         let rc = self.clamp_rect_to_storage(nom)?;
-        for (above, out, out_len) in [
-            (false, &mut edges.left, &mut edges.left_len),
-            (true, &mut edges.above, &mut edges.above_len),
-        ] {
-            let (avail, nom_len) = if above {
-                (nom.y() > 0, nom.width())
-            } else {
-                (nom.x() > 0, nom.height())
+        let capacity = || ovf("workspace intra edge inline capacity");
+        if nom.x() > 0 {
+            let out = edges.left.get_mut(..nom.height()).ok_or_else(capacity)?;
+            let (stride, last) = (self.stride_samples(), rc.height() - 1);
+            let col = self.band_row(rc.y(), rc.height())? * stride + rc.x() - 1;
+            let rows = &self.samples[col..];
+            let rows = &rows[..=last * stride];
+            let (words, []) = out.as_chunks_mut::<4>() else {
+                return Err(capacity());
             };
-            if !avail {
-                continue;
-            }
-            if nom_len > EDGE_CAP {
-                return Err(ovf("workspace intra edge inline capacity"));
-            }
-            let actual = if above {
-                let range = self.row_range(rc.y() - 1, rc.x(), rc.width())?;
-                // splot-copy-ok: materialize bounded above-edge scratch for intra prediction
-                out[..rc.width()].copy_from_slice(&self.samples[range]);
-                rc.width()
-            } else {
-                let st = self.stride_samples();
-                let col = self.band_row(rc.y(), rc.height())? * st + rc.x() - 1;
-                for (idx, slot) in out[..rc.height()].iter_mut().enumerate() {
-                    *slot = self.samples[col + idx * st];
+            if rc.height() == nom.height() {
+                for (i, word) in words.iter_mut().enumerate() {
+                    let start = 4 * i * stride;
+                    *word = splot_core::simd::lanes_from_fn(|k| rows[start + k * stride]);
                 }
-                rc.height()
-            };
-            if actual < nom_len {
-                let fill = out[actual - 1];
-                out[actual..nom_len].fill(fill);
+            } else {
+                for (i, word) in words.iter_mut().enumerate() {
+                    let start = i * 4;
+                    *word =
+                        splot_core::simd::lanes_from_fn(|k| rows[(start + k).min(last) * stride]);
+                }
             }
-            *out_len = nom_len;
+            edges.left_len = nom.height();
+        }
+        if nom.y() > 0 {
+            let w = nom.width();
+            let dst = edges.above.get_mut(..w).ok_or_else(capacity)?;
+            let (top, pad) = dst.split_at_mut(rc.width());
+            let range = self.row_range(rc.y() - 1, rc.x(), rc.width())?;
+            // splot-copy-ok: materialize bounded above-edge scratch for intra prediction
+            top.copy_from_slice(&self.samples[range]);
+            pad.fill(top[rc.width() - 1]);
+            edges.above_len = w;
         }
         Ok(())
     }
