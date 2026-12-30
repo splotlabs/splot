@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! Rate-distortion optimized quantization of a block that codes its levels
+//! with FSC (§ 5.20.7.27).
+//!
+//! These levels follow each other in scan order from the first nonzero one, in the
+//! contexts of the samples to the left and above. So one pass in that order knows
+//! the contexts of each level. It keeps the cheapest of the nearest level, one less,
+//! and 0, by `J = D * 2^16 + lambda_q8 * R` with the units of [`super::rdoq`], where
+//! `R` has the rate of the right and the lower sample with their nearest levels.
+//! Zeros before the first level cost nothing, so the pass also finds the cheapest
+//! place to start.
+
+use super::{Coded, RdoqBlock, golomb_bits, shape_error};
+use crate::encoder_syntax::{FSC_MAX_LEVEL, type_scan};
+use crate::kernels::{EncoderKernels, KernelError};
+use crate::rd::Bits;
+use splot_core::simd::SimdBackend;
+use splot_decode::codec_shared::tile_payload::cdf::coeff_context::coeff_base_bob_ctx;
+
+/// The costs of the FSC symbols of one block in 1/256 bit.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FscCosts {
+    /// `coeff_base_idtx` by context.
+    pub(crate) base: [[u32; 4]; 7],
+    /// `coeff_br_idtx` by context.
+    pub(crate) br: [[u32; 4]; 7],
+    /// `coeff_base_bob` by context.
+    pub(crate) first: [[u32; 3]; 3],
+    /// `idtx_sign` by context.
+    pub(crate) sign: [[u32; 2]; 9],
+}
+
+const MAX_LEVEL: u8 = FSC_MAX_LEVEL as u8;
+/// The largest side of a block, and the row and the column of zeros before it.
+const SIDE: usize = 33;
+/// The `idtx_sign` context by the sum of the three signs around, for a level below 4 and for others.
+const SIGN_CONTEXTS: [[u8; 7]; 2] = [[6, 2, 2, 0, 1, 1, 5], [8, 4, 4, 0, 3, 3, 7]];
+
+impl FscCosts {
+    /// The cost of `level` between the levels `left` and `up`, without its sign and its remainder.
+    #[inline]
+    fn level(&self, level: u8, left: u8, up: u8) -> u32 {
+        let base = self.base[usize::from(left.min(3) + up.min(3))][usize::from(level.min(3))];
+        if level < 3 {
+            return base;
+        }
+        let context = usize::from((left.min(5) + up.min(5)).min(6));
+        base + self.br[context][usize::from(level.min(MAX_LEVEL) - 3)]
+    }
+}
+
+/// The sums over the scan positions before one.
+#[derive(Clone, Copy, Default)]
+struct Sums {
+    rate: u64,
+    error: i64,
+    levels: usize,
+}
+
+/// Writes the levels of `coeffs` into `levels` and returns how many are not zero and, when no
+/// context of the writer has a level that the start drops, their rate and error as [`Coded`].
+/// `end` gives the rate of the number of coded positions, 0 for an empty block.
+pub(crate) fn rdoq_fsc<K: EncoderKernels>(
+    (kernels, backend): (&K, SimdBackend),
+    block: &RdoqBlock<'_>,
+    coeffs: &[i32],
+    costs: &FscCosts,
+    mut end: impl FnMut(usize) -> u32,
+    lambda_q8: u64,
+    (levels, dequant): (&mut [i32], &mut [i32]),
+) -> Result<(usize, Option<Coded>), KernelError> {
+    let (width, height) = (1usize << block.log2_width, 1usize << block.log2_height);
+    let scan = type_scan(width, height, block.tx_type).map_err(|_| shape_error(block))?;
+    let quantizer = block.quantizer(128)?;
+    let empty = end(0);
+    if kernels.quantize(backend, &quantizer, coeffs, levels, dequant)? == 0 {
+        return Ok((0, Some((Bits(u64::from(empty)), 0))));
+    }
+    let stride = width + 1;
+    let mut grid = [0u8; SIDE * SIDE];
+    let mut signs = [0i8; SIDE * SIDE];
+    let rows = grid[stride..].chunks_exact_mut(stride);
+    for (row, levels) in rows.zip(levels.chunks_exact(width)) {
+        for (cell, level) in row[1..].iter_mut().zip(levels) {
+            *cell = level.unsigned_abs().min(FSC_MAX_LEVEL) as u8;
+        }
+    }
+    let price = |rate: i64, error: i64| {
+        (i128::from(error) << 16) + i128::from(lambda_q8) * i128::from(rate)
+    };
+    let mut sums = Sums::default();
+    let mut remainder = 0u32;
+    let mut start: Option<(i128, usize, i64, Sums)> = None;
+    let leading = scan.iter().position(|&pos| levels[usize::from(pos)] != 0);
+    for (c, &pos) in scan.iter().enumerate().skip(leading.unwrap_or(scan.len())) {
+        let pos = usize::from(pos);
+        let at = pos + (pos >> block.log2_width) + stride + 1;
+        let (left, up) = (grid[at - 1], grid[at - stride]);
+        let nearest = levels[pos].unsigned_abs();
+        if nearest == 0 {
+            sums.rate += u64::from(costs.base[usize::from(left.min(3) + up.min(3))][0]);
+            continue;
+        }
+        let has_right = (pos + 1) & (width - 1) != 0;
+        let around = [
+            has_right.then(|| (grid[at + 1], grid[at + 1 - stride])),
+            (pos + width < scan.len()).then(|| (grid[at + stride], grid[at + stride - 1])),
+        ];
+        let sum = signs[at - 1] + signs[at - stride] + signs[at - stride - 1];
+        let negative = levels[pos] < 0;
+        let magnitude = i64::from(coeffs[pos].unsigned_abs());
+        let candidate = |level: u32| {
+            let own = level.min(FSC_MAX_LEVEL) as u8;
+            let mut rate = costs.level(own, left, up);
+            let (mut next, mut error) = (remainder, 0);
+            if level > 0 {
+                let context = SIGN_CONTEXTS[usize::from(level > 3)][(sum + 3) as usize];
+                rate += costs.sign[usize::from(context)][usize::from(negative)];
+                if level >= FSC_MAX_LEVEL {
+                    let rest = level - FSC_MAX_LEVEL;
+                    rate += golomb_bits(rest, remainder);
+                    next = (rest + remainder) >> 1;
+                }
+                let sample = i64::from(if level == nearest {
+                    dequant[pos].unsigned_abs()
+                } else {
+                    quantizer.dequant_at(pos, level as i32).unsigned_abs()
+                });
+                error = sample * (sample - 2 * magnitude);
+            }
+            let mut both = rate;
+            if let Some((right, above)) = around[0] {
+                both += costs.level(right, own, above);
+            }
+            if let Some((below, before)) = around[1] {
+                both += costs.level(below, before, own);
+            }
+            (price(i64::from(both), error), level, rate, error, next)
+        };
+        let mut best = candidate(nearest);
+        for level in [Some(nearest - 1), (nearest == 2).then_some(0)]
+            .into_iter()
+            .flatten()
+        {
+            let other = candidate(level);
+            if other.0 < best.0 {
+                best = other;
+            }
+        }
+        let (_, level, rate, error, next) = best;
+        remainder = next;
+        if level != nearest {
+            grid[at] = level.min(FSC_MAX_LEVEL) as u8;
+            levels[pos] = if negative {
+                -(level as i32)
+            } else {
+                level as i32
+            };
+        }
+        if level > 0 {
+            signs[at] = if negative { -1 } else { 1 };
+            let symbol = level.min(3) as usize;
+            let context = usize::from(left.min(3) + up.min(3));
+            let first = i64::from(costs.first[coeff_base_bob_ctx(c, scan.len())][symbol - 1])
+                - i64::from(costs.base[context][symbol]);
+            let least = start.map_or(i128::MAX, |start| start.0);
+            let before = price(first - sums.rate as i64, -sums.error);
+            if before < least {
+                let own = first + i64::from(end(scan.len() - c));
+                let here = price(own - sums.rate as i64, -sums.error);
+                if here < least {
+                    start = Some((here, c, own, sums));
+                }
+            }
+            sums.levels += 1;
+        }
+        sums.rate += u64::from(rate);
+        sums.error += error;
+    }
+    let total = price(sums.rate as i64, sums.error);
+    let start = start.filter(|start| total + start.0 < price(i64::from(empty), 0));
+    let Some((_, first, own, before)) = start else {
+        levels.fill(0);
+        return Ok((0, Some((Bits(u64::from(empty)), 0))));
+    };
+    if before.levels > 0 {
+        for &pos in &scan[..first] {
+            levels[usize::from(pos)] = 0;
+        }
+    }
+    let rate = (sums.rate - before.rate).saturating_add_signed(own);
+    let coded = (Bits(rate), sums.error - before.error);
+    Ok((
+        sums.levels - before.levels,
+        (before.levels == 0).then_some(coded),
+    ))
+}

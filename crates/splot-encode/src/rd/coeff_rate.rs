@@ -4,22 +4,26 @@
 //! Rates of the § 5.20.7.27 `coeffs()` syntax, priced by running the writer's
 //! own walk into a [`RateSink`], and the CDF-backed RDOQ rate model.
 
-use crate::encoder_syntax::{IntraTileSyntax, TCQ_STATES, TransformBlock, tcq_quantizer};
+use crate::encoder_syntax::{
+    IntraTileSyntax, TCQ_STATES, TransformBlock, fsc_tx_size_ctx, tcq_quantizer,
+};
 use crate::symbol_encoder::{SymbolSink, adapt_cdf_u16, adapt_cdf_u16_arity, adapt_row4};
 use crate::write::WriteResult;
 use splot_core::symbol::{Symbol, row_word};
-use splot_decode::codec_shared::tile_payload::cdf::CoeffBaseRow;
 use splot_decode::codec_shared::tile_payload::cdf::coeff_context::{
     CoeffBaseSelection, coeff_base_eob_ctx,
 };
+use splot_decode::codec_shared::tile_payload::cdf::{CoeffBaseRow, CoeffCdfRows, CoeffCdfSelector};
 use splot_decode::codec_shared::tile_payload::coeff_loop::tx_class_index;
 use splot_decode::codec_shared::tile_payload::general_intra_residual::txb_skip_tx_size_ctx;
 
 use super::{
     Bits, fill_row_costs_n, row_costs, symbol_cost, symbol_cost_n, symbol_cost_row4, unary_cost,
 };
-use crate::kernels::rdoq::{BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, LevelContext, RdoqBlock};
-use crate::tile_writer::coeffs::{adjusted_log2, code_coeffs, write_symbol};
+use crate::kernels::rdoq::{
+    BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, FscCosts, LevelContext, RdoqBlock,
+};
+use crate::tile_writer::coeffs::{adjusted_log2, code_coeffs, coded_fsc_levels, write_symbol};
 use crate::tile_writer::{Result, TileWriterError};
 
 /// A [`SymbolSink`] that sums the rate of the syntax it receives.
@@ -145,19 +149,24 @@ pub(crate) fn block_rate(
     }
 }
 
-/// [`block_rate`] of a luma block with `eob` whose syntax without the type costs
-/// `untyped`.
+/// [`block_rate`] of a luma block with `levels`, which end at `eob`, whose syntax
+/// without the type costs `untyped`.
 ///
 /// # Errors
 /// Returns the facade errors of the type rows.
 pub(crate) fn typed_rate(
     syntax: &mut IntraTileSyntax,
     tx: &TransformBlock,
-    eob: usize,
+    (levels, eob): (&[i32], usize),
     untyped: Bits,
 ) -> Result<Bits> {
     let mut sink = RateSink::frozen();
     if eob > 0 {
+        let eob = if syntax.uses_fsc(tx) {
+            coded_fsc_levels(tx, levels)?
+        } else {
+            eob
+        };
         syntax.without_cdf_journal(|syntax| {
             syntax.code_luma_tx_type(tx, eob, |cdf, value| write_symbol(&mut sink, cdf, value))
         })?;
@@ -207,6 +216,7 @@ pub(crate) struct RowCaches {
     block: Option<(usize, usize, usize, usize)>,
     eob: Option<Result<EobRateCache>>,
     dc_signs: Option<[u32; 2]>,
+    fsc: Option<FscCosts>,
     /// By [`base_index`] or, for `coeff_base_eob`, from [`EOB_ROWS`] on.
     base: [RowCosts<BASE_SYMBOLS>; 1 << u8::BITS],
     /// By [`br_index`].
@@ -265,6 +275,7 @@ impl Default for RowCaches {
             block: None,
             eob: None,
             dc_signs: None,
+            fsc: None,
             base: [RowCosts::UNPRICED; 1 << u8::BITS],
             br: [RowCosts::UNPRICED; BR_ROWS],
             base_bands: [BandCosts([[0; BAND_LANES]; 2 * BASE_SYMBOLS]); BASE_BANDS.len()],
@@ -327,6 +338,7 @@ impl<'a> CdfCoeffRates<'a> {
             rows.generation += 1;
             rows.eob = None;
             rows.dc_signs = None;
+            rows.fsc = None;
             rows.block = block;
             rows.base_bands.iter_mut().for_each(|band| band.clear(2));
             rows.br_bands.iter_mut().for_each(|band| band.clear(1));
@@ -483,6 +495,27 @@ impl<'a> CdfCoeffRates<'a> {
         &self.rows.br[index].costs
     }
 
+    /// The costs of the levels of an FSC block.
+    pub(crate) fn fsc(&mut self) -> Result<FscCosts> {
+        if let Some(costs) = &self.rows.fsc {
+            return Ok(costs.clone());
+        }
+        let tx_size_ctx = fsc_tx_size_ctx(self.tx.tx_size)?;
+        let rows = self.syntax.coeff_rows_to_price();
+        let mut costs = FscCosts::default();
+        for (ctx, (base, br)) in costs.base.iter_mut().zip(&mut costs.br).enumerate() {
+            *base = fsc_row_costs(rows, CoeffCdfSelector::BaseIdtx { tx_size_ctx, ctx })?;
+            *br = fsc_row_costs(rows, CoeffCdfSelector::BrIdtx { tx_size_ctx, ctx })?;
+        }
+        for (ctx, first) in costs.first.iter_mut().enumerate() {
+            *first = fsc_row_costs(rows, CoeffCdfSelector::BaseBob { tx_size_ctx, ctx })?;
+        }
+        for (ctx, sign) in costs.sign.iter_mut().enumerate() {
+            *sign = fsc_row_costs(rows, CoeffCdfSelector::IdtxSign { tx_size_ctx, ctx })?;
+        }
+        Ok(self.rows.fsc.insert(costs).clone())
+    }
+
     /// The mean cost of the two signs at scan index 0.
     pub(crate) fn dc_sign(&mut self) -> u32 {
         let [plus, minus] = self.dc_signs();
@@ -514,6 +547,20 @@ fn sign_costs(row: crate::encoder_syntax::Result<Option<&mut [u16]>>) -> [u32; 2
         Ok(None) => [BIT; 2],
         Err(_) => [MAX_QUERY_RATE as u32; 2],
     }
+}
+
+/// The costs of the `N` symbols of an FSC row.
+fn fsc_row_costs<const N: usize>(
+    rows: &mut CoeffCdfRows,
+    selector: CoeffCdfSelector,
+) -> Result<[u32; N]> {
+    const MAX: u32 = MAX_QUERY_RATE as u32;
+    let row = rows
+        .row_mut(selector)
+        .map_err(|_| TileWriterError::Unsupported("FSC coefficient row"))?;
+    let mut costs = [MAX; N];
+    fill_row_costs_n::<N>(row, &mut costs, MAX);
+    Ok(costs)
 }
 
 fn clamp(bits: Bits) -> u32 {
