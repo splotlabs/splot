@@ -6,12 +6,11 @@ use crate::kernel_backend::policy_and_backend;
 use crate::kernel_timing::{
     Fixture, KernelSource, fingerprint, measure_case, selected_case, verify_case,
 };
+use splot_core::simd::SimdPolicy;
 use std::hint::black_box;
 
 const SEED: u32 = 0x475d_f021;
 const INSET: usize = 8;
-const ROW_STRIDE: usize = 16 + 2 * GDF_READ_RADIUS;
-const SOURCE_LEN: usize = ROW_STRIDE * (2 + 2 * GDF_READ_RADIUS);
 const ROW_OUTPUT: usize = 2 * (16 + 2 * INSET);
 const TILE_WIDTH: usize = 64;
 const TILE_HEIGHT: usize = 8;
@@ -124,7 +123,8 @@ fn check_output<T: ReconSample>(actual: &[T], expected: &[u16], label: &str, imp
     }
 }
 
-fn challenge(samples: &mut [u16], max: u16, pat: &str) {
+fn challenge(samples: &mut [u16], depth: BitDepth, pat: &str) {
+    let max = depth.max_sample();
     let (mut state, last) = (SEED, samples.len() - 1);
     for (idx, sample) in samples.iter_mut().enumerate() {
         *sample = match pat {
@@ -147,19 +147,21 @@ fn challenge(samples: &mut [u16], max: u16, pat: &str) {
                 }
             }
             _ => unreachable!(),
-        };
+        } << (10 - depth.bits());
     }
 }
 
-fn test_source(max_sample: u16, case: usize) -> Aligned<[u16; SOURCE_LEN]> {
-    Aligned(core::array::from_fn(|idx| match case {
-        1 => max_sample,
-        3 => ((idx * 73 + idx / ROW_STRIDE * 29) % (usize::from(max_sample) + 1)) as u16,
-        _ => {
-            let depth = usize::from(max_sample) + 1;
-            let spread = [9, 100, 256, 400, depth * 5 / 32, depth * 25 / 64][case - 4].min(depth);
-            (usize::from(max_sample) / 3 + (idx * 73 + idx / ROW_STRIDE * 29) % spread) as u16
-        }
+fn test_source(depth: BitDepth, range: usize) -> Aligned<[u16; TILE_SPAN]> {
+    let shift = 10 - depth.bits();
+    let spread = range >> shift;
+    Aligned(core::array::from_fn(|i| {
+        let value = if spread == 0 {
+            depth.max_sample()
+        } else {
+            let position = (i % TILE_STRIDE) * 73 + (i / TILE_STRIDE) * 29;
+            ((usize::from(depth.max_sample()) + 1 - spread) / 3 + position % spread) as u16
+        };
+        value << shift
     }))
 }
 
@@ -250,48 +252,40 @@ fn descriptor<T: ReconSample>(
     )
 }
 
-fn row_window(samples: &[u16; SOURCE_LEN]) -> [&[u16; 28]; WINDOW_ROWS] {
-    core::array::from_fn(|row| {
-        samples[(row + 1) * ROW_STRIDE + 1..][..28]
-            .try_into()
-            .unwrap()
-    })
-}
-
-fn measure_row<const RESET: bool>(
-    block: &GdfRunConfig,
-    classes: &[i32; 8],
-    samples: &Aligned<[u16; SOURCE_LEN]>,
+fn measure_row<S: Simd, const RESET: bool>(
+    (simd, pairs): (S, impl RowPairs<S>),
+    (policy, resolved): (SimdPolicy, SimdBackend),
+    (block, classes, samples): (&GdfRunConfig, &[i32; 8], &Aligned<[u16; TILE_SPAN]>),
     (pat, cls): (&str, &str),
-    (label, workload, target): (&str, &str, bool),
+    (label, workload): (&str, &str),
 ) {
     if !selected_case(label) {
         return;
     }
-    let (policy, resolved) = policy_and_backend();
-    with_bound_rows(resolved.without_avx512(), target, |name, kind, kernel| {
-        let imp = if RESET { "copy-only" } else { name };
-        let params = GdfSymParams::new(block);
-        let initial = initial_output::<u16, ROW_OUTPUT>(block);
-        let mut output = Aligned(initial.0);
-        let run = |win: &[&[u16; 28]; WINDOW_ROWS], out: &mut [u16; ROW_OUTPUT]| {
+    let params = GdfSymParams::new(block);
+    let initial = initial_output::<u16, ROW_OUTPUT>(block);
+    let mut output = Aligned(initial.0);
+    splot_core::in_scope!(simd, {
+        let mut table = Vec::new();
+        fill_error_table(simd, block, &mut table).unwrap();
+        let table = table.first_chunk().unwrap();
+        let (name, kind) = pairs.registration(resolved.without_avx512().kind());
+        let imp = if RESET { "copy-only" } else { &name };
+        let run = |win: &[u16; TILE_SPAN], out: &mut [u16; ROW_OUTPUT]| {
             out.copy_from_slice(black_box(&initial.0)); // splot-copy-ok: kernel timing fixture reset
             if !RESET {
-                let (top, bot) = out.split_at_mut(ROW_OUTPUT / 2);
-                kernel(
-                    black_box(win),
-                    [
-                        (&mut top[INSET..INSET + 16]).try_into().unwrap(),
-                        (&mut bot[INSET..INSET + 16]).try_into().unwrap(),
-                    ],
-                    black_box(classes),
-                    block,
-                    &params,
-                );
+                let mut errs = [[0i8; 16]; 2];
+                let [e0, e1] = &mut errs;
+                let window = TiledWindow(black_box(win));
+                let sink = ErrorRows([e0, e1], table);
+                let lanes = i32x8::from_slice(simd, black_box(classes));
+                pairs.rows(simd, &window, sink, lanes, (block, &params));
+                for (err, row) in errs.iter().zip(out.chunks_exact_mut(block.base_stride)) {
+                    add_residuals(simd, err, &mut row[INSET..INSET + 16], block);
+                }
             }
             black_box(out);
         };
-        let win = row_window(&samples.0);
         let desc = descriptor::<u16>(
             if RESET {
                 "reset-output"
@@ -299,8 +293,12 @@ fn measure_row<const RESET: bool>(
                 "gdf-sym-rows"
             },
             block,
-            (ROW_STRIDE, ROW_STRIDE + 1),
-            (pat, cls, "copy guarded u16 output per call"),
+            (TILE_STRIDE, 0),
+            (
+                pat,
+                cls,
+                "copy guarded u16 output per call, reuse staged input and residual table",
+            ),
         );
         let fixture = Fixture {
             workload_id: workload,
@@ -323,31 +321,32 @@ fn measure_row<const RESET: bool>(
             let mut src = Aligned(samples.0);
             for pat_name in ["measured", "random", "extreme", "boundary"] {
                 if pat_name != "measured" {
-                    challenge(&mut src.0, block.bit_depth.max_sample(), pat_name);
+                    challenge(&mut src.0, block.bit_depth, pat_name);
                 }
                 let expected = if RESET {
                     initial.0.to_vec() // splot-copy-ok: reset-only expected baseline
                 } else {
                     scalar_rows(
                         &src.0,
-                        ROW_STRIDE,
-                        (GDF_READ_RADIUS, GDF_READ_RADIUS),
+                        TILE_STRIDE,
+                        (TAP_REACH, TAP_REACH),
                         classes,
                         block,
                         &initial.0,
                     )
                 };
-                let win = row_window(&src.0);
                 output.0.fill(u16::MAX);
                 for _ in 0..2 {
-                    run(&win, &mut output.0);
+                    run(&src.0, &mut output.0);
                     check_output(&output.0, &expected, label, imp, pat_name);
                 }
             }
         }) {
             return;
         }
-        measure_case(label, &fixture, || run(&win, black_box(&mut output.0)));
+        measure_case(label, &fixture, || {
+            run(&samples.0, black_box(&mut output.0));
+        });
     });
 }
 
@@ -380,6 +379,9 @@ fn scratch_bytes(scratch: &ClassScratch) -> impl Iterator<Item = u8> + '_ {
 }
 
 fn tile_case<T: ReconSample>(depth: BitDepth, width: usize, cold: bool) {
+    fn target_name<S: Simd>(_: S, rows: impl RowPairs<S>, backend: SimdBackend) -> String {
+        rows.registration(backend.kind()).0
+    }
     let suffix = if cold { "/init-table" } else { "" };
     let (label, reset_label) = (
         format!("gdf/filter-run/{depth:?}/{width}x8{suffix}"),
@@ -391,7 +393,7 @@ fn tile_case<T: ReconSample>(depth: BitDepth, width: usize, cold: bool) {
     let block = test_block(width, TILE_HEIGHT, TILE_WIDTH + 2 * INSET, depth, 1, 2);
     let params = RunParams::new(&block);
     let tile = Aligned::<[u16; TILE_INPUT]>(core::array::from_fn(|i| {
-        (i * 73 + 37) as u16 & depth.max_sample()
+        ((i * 73 + 37) as u16 & depth.max_sample()) << (10 - depth.bits())
     }));
     let initial = initial_output::<T, TILE_OUTPUT>(&block);
     let mut output = Aligned(initial.0);
@@ -401,122 +403,116 @@ fn tile_case<T: ReconSample>(depth: BitDepth, width: usize, cold: bool) {
         ..Default::default()
     };
     let (policy, resolved) = policy_and_backend();
+    let backend = resolved.without_avx512();
     let run = |src: &[u16], out: &mut [T], sc: &mut ClassScratch| {
         out.copy_from_slice(black_box(&initial.0)); // splot-copy-ok: kernel timing fixture reset
         if cold {
             sc.table_key = None;
         }
         let mut gdf_out = GdfOut::of(black_box(out))?;
-        filter_tile(
-            resolved.without_avx512(),
-            black_box(src),
-            (&block, &params),
-            &mut gdf_out,
-            sc,
-        )
+        filter_tile(backend, black_box(src), (&block, &params), &mut gdf_out, sc)
     };
     run(&tile.0, &mut output.0, &mut scratch).unwrap();
+    let rows = splot_core::with_simd!(backend, simd => target_name(simd, TARGET_ROWS, backend));
     for reset_only in [false, true] {
         let lbl = if reset_only { &reset_label } else { &label };
         if (reset_only && cold) || !selected_case(lbl) {
             continue;
         }
-        with_bound_rows(resolved.without_avx512(), true, |rows, _, _| {
-            let name = format!("gdf.filter-run.{rows}");
-            let imp = if reset_only { "copy-only" } else { &name };
-            let state = format!(
-                "copy guarded {} output per call, {}",
-                T::TYPE_NAME,
-                if cold {
-                    "invalidate and rebuild preallocated table per call"
-                } else {
-                    "reuse warm scratch"
-                }
-            );
-            let desc = descriptor::<T>(
-                if reset_only {
-                    "reset-filter-run"
-                } else {
-                    "filter-run"
-                },
-                &block,
-                (TILE_STRIDE, 0),
-                ("linear-modulo", "from band gradients", &state),
-            );
+        let name = format!("gdf.filter-run.{rows}");
+        let imp = if reset_only { "copy-only" } else { &name };
+        let state = format!(
+            "copy guarded {} output per call, {}",
+            T::TYPE_NAME,
             if cold {
-                scratch.table_key = None;
+                "invalidate and rebuild preallocated table per call"
+            } else {
+                "reuse warm scratch"
             }
-            let fixture = Fixture {
-                workload_id: lbl,
-                descriptor: &desc,
-                input_fingerprint: fingerprint(
-                    tile.0
-                        .iter()
-                        .flat_map(|v| v.to_le_bytes())
-                        .chain(initial.0.iter().flat_map(|v| v.to_u16().to_le_bytes()))
-                        .chain(scratch_bytes(&scratch)),
-                ),
-                implementation: imp,
-                source: if reset_only {
-                    KernelSource::Control
-                } else {
-                    KernelSource::Composite
-                },
-                requested_policy: policy.as_str(),
-                resolved_backend: resolved.name(),
-                production_dispatch: !reset_only,
-            };
-            if verify_case(lbl, &fixture, || {
-                let mut samples = Aligned(tile.0);
-                for pat in ["measured", "random", "extreme", "boundary"] {
-                    if pat != "measured" {
-                        challenge(&mut samples.0, depth.max_sample(), pat);
-                    }
-                    if reset_only {
-                        output.0.fill(T::default());
-                        output.0.copy_from_slice(&initial.0); // splot-copy-ok: reset-only verify
-                        let expected: Vec<_> = initial.0.iter().map(|v| v.to_u16()).collect();
-                        check_output(&output.0, &expected, lbl, imp, pat);
-                    } else {
-                        let expected = tile_expected(&samples.0, &block, &initial.0);
-                        let errs = &GDF_INTER_ERROR[block.ref_dst_idx - 1][block.qp_idx];
-                        if cold {
-                            scratch.table[..errs.len()].fill(i8::MIN);
-                        }
-                        run(&samples.0, &mut output.0, &mut scratch).unwrap();
-                        if cold {
-                            assert_eq!(scratch.table.len(), 1 << 16);
-                            for (idx, &val) in scratch.table.iter().enumerate() {
-                                let res = round2_signed_i32(
-                                    errs.get(idx).copied().unwrap_or(0) * block.pix_scale,
-                                    12 - u32::from(depth.bits()),
-                                );
-                                assert_eq!(i32::from(val), res, "{lbl} residual table entry {idx}");
-                            }
-                            assert_eq!(
-                                scratch.table_key,
-                                Some((block.ref_dst_idx, block.qp_idx, block.pix_scale, depth))
-                            );
-                        }
-                        let prev: Vec<_> = scratch_bytes(&scratch).collect();
-                        for _ in 0..2 {
-                            run(&samples.0, &mut output.0, &mut scratch).unwrap();
-                            check_output(&output.0, &expected, lbl, imp, pat);
-                            assert!(scratch_bytes(&scratch).eq(prev.iter().copied()));
-                        }
-                    }
+        );
+        let desc = descriptor::<T>(
+            if reset_only {
+                "reset-filter-run"
+            } else {
+                "filter-run"
+            },
+            &block,
+            (TILE_STRIDE, 0),
+            ("linear-modulo", "from band gradients", &state),
+        );
+        if cold {
+            scratch.table_key = None;
+        }
+        let fixture = Fixture {
+            workload_id: lbl,
+            descriptor: &desc,
+            input_fingerprint: fingerprint(
+                tile.0
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .chain(initial.0.iter().flat_map(|v| v.to_u16().to_le_bytes()))
+                    .chain(scratch_bytes(&scratch)),
+            ),
+            implementation: imp,
+            source: if reset_only {
+                KernelSource::Control
+            } else {
+                KernelSource::Composite
+            },
+            requested_policy: policy.as_str(),
+            resolved_backend: resolved.name(),
+            production_dispatch: !reset_only,
+        };
+        if verify_case(lbl, &fixture, || {
+            let mut samples = Aligned(tile.0);
+            for pat in ["measured", "random", "extreme", "boundary"] {
+                if pat != "measured" {
+                    challenge(&mut samples.0, depth, pat);
                 }
-            }) {
-                return;
-            }
-            measure_case(lbl, &fixture, || {
                 if reset_only {
-                    output.0.copy_from_slice(black_box(&initial.0)); // splot-copy-ok: reset-only timing
-                    black_box(&mut output.0);
+                    output.0.fill(T::default());
+                    output.0.copy_from_slice(&initial.0); // splot-copy-ok: reset-only verify
+                    let expected: Vec<_> = initial.0.iter().map(|v| v.to_u16()).collect();
+                    check_output(&output.0, &expected, lbl, imp, pat);
                 } else {
-                    black_box(run(&tile.0, &mut output.0, &mut scratch));
+                    let expected = tile_expected(&samples.0, &block, &initial.0);
+                    let errs = &GDF_INTER_ERROR[block.ref_dst_idx - 1][block.qp_idx];
+                    if cold {
+                        scratch.table[..errs.len()].fill(i8::MIN);
+                    }
+                    run(&samples.0, &mut output.0, &mut scratch).unwrap();
+                    if cold {
+                        assert_eq!(scratch.table.len(), 1 << 16);
+                        for (idx, &val) in scratch.table.iter().enumerate() {
+                            let res = round2_signed_i32(
+                                errs.get(idx).copied().unwrap_or(0) * block.pix_scale,
+                                12 - u32::from(depth.bits()),
+                            );
+                            assert_eq!(i32::from(val), res, "{lbl} residual table entry {idx}");
+                        }
+                        assert_eq!(
+                            scratch.table_key,
+                            Some((block.ref_dst_idx, block.qp_idx, block.pix_scale, depth))
+                        );
+                    }
+                    let prev: Vec<_> = scratch_bytes(&scratch).collect();
+                    for _ in 0..2 {
+                        run(&samples.0, &mut output.0, &mut scratch).unwrap();
+                        check_output(&output.0, &expected, lbl, imp, pat);
+                        assert!(scratch_bytes(&scratch).eq(prev.iter().copied()));
+                    }
                 }
-            });
+            }
+        }) {
+            continue;
+        }
+        measure_case(lbl, &fixture, || {
+            if reset_only {
+                output.0.copy_from_slice(black_box(&initial.0)); // splot-copy-ok: reset-only timing
+                black_box(&mut output.0);
+            } else {
+                black_box(run(&tile.0, &mut output.0, &mut scratch));
+            }
         });
     }
 }
@@ -524,21 +520,28 @@ fn tile_case<T: ReconSample>(depth: BitDepth, width: usize, cold: bool) {
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_gdf() {
+    let selection = policy_and_backend();
+    splot_core::with_simd!(selection.1.without_avx512(), simd => measure_rows(simd, TARGET_ROWS, selection));
+}
+
+fn measure_rows<S: Simd>(simd: S, target: impl RowPairs<S>, selection: (SimdPolicy, SimdBackend)) {
     for depth in [BitDepth::Eight, BitDepth::Ten] {
-        for (case, spread, pat) in [
-            (3, "", "full-range"),
-            (9, "/range-400", "mid-range"),
-            (8, "/range-160", "narrow-range"),
-            (1, "/flat", "flat"),
+        for (range, spread, pat) in [
+            (1024, "", "full-range"),
+            (400, "/range-400", "mid-range"),
+            (160, "/range-160", "narrow-range"),
+            (0, "/flat", "flat"),
         ] {
-            let samples = test_source(depth.max_sample(), case);
-            for (table, (ref_idx, qp_idx)) in [("", (1, 2)), ("/table-2-5", (2, 5))] {
+            let samples = test_source(depth, range);
+            for (table, (ref_idx, qp_idx)) in
+                [("", (1, 2)), ("/table-2-5", (2, 5)), ("/intra", (0, 0))]
+            {
                 let block = test_block(16, 2, 16 + 2 * INSET, depth, ref_idx, qp_idx);
                 for (cls, indices) in [("uniform", [0i32; 8]), ("mixed", [0, 1, 2, 3, 3, 2, 1, 0])]
                 {
                     let suffix = format!("{cls}/{depth:?}/16x2{table}{spread}");
                     let classes = indices.map(|ci| (381 << 2) | ci);
-                    if cls == "uniform" && table.is_empty() && case == 1 {
+                    if cls == "uniform" && table.is_empty() && range == 0 {
                         let qp_idx = (0..GDF_ALPHA[0].len())
                             .find(|&qp| {
                                 GdfSymParams::new(&GdfRunConfig {
@@ -549,34 +552,38 @@ fn kernel_timing_gdf() {
                             })
                             .unwrap();
                         let label = format!("gdf/target/{depth:?}/flat-keep/16x2");
-                        measure_row::<false>(
-                            &GdfRunConfig { qp_idx, ..block },
-                            &[0; 8],
-                            &samples,
+                        measure_row::<_, false>(
+                            (simd, target),
+                            selection,
+                            (&GdfRunConfig { qp_idx, ..block }, &[0; 8], &samples),
                             ("flat-zero-gradient", cls),
-                            (&label, &label, true),
+                            (&label, &label),
                         );
                     }
-                    for name in ["target", "portable", "reset"] {
-                        let label = format!("gdf/{name}/{suffix}");
-                        if name == "reset" {
-                            measure_row::<true>(
-                                &block,
-                                &classes,
-                                &samples,
-                                (pat, cls),
-                                (&label, &label, false),
-                            );
-                        } else {
-                            measure_row::<false>(
-                                &block,
-                                &classes,
-                                &samples,
-                                (pat, cls),
-                                (&label, &format!("gdf/{suffix}"), name == "target"),
-                            );
-                        }
-                    }
+                    let input = (&block, &classes, &samples);
+                    let workload = format!("gdf/{suffix}");
+                    measure_row::<_, false>(
+                        (simd, target),
+                        selection,
+                        input,
+                        (pat, cls),
+                        (&format!("gdf/target/{suffix}"), &workload),
+                    );
+                    measure_row::<_, false>(
+                        (simd, inlane::InLane::<false>),
+                        selection,
+                        input,
+                        (pat, cls),
+                        (&format!("gdf/portable/{suffix}"), &workload),
+                    );
+                    let reset = format!("gdf/reset/{suffix}");
+                    measure_row::<_, true>(
+                        (simd, target),
+                        selection,
+                        input,
+                        (pat, cls),
+                        (&reset, &reset),
+                    );
                 }
             }
         }
