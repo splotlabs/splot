@@ -10,6 +10,7 @@ use core::num::NonZeroU32;
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::SourcePlanes;
 use crate::gop::{GopPlanner, GopStep};
 use crate::lookahead::Lookahead;
 use splot_core::headers::frame::{GmType, REFS_PER_FRAME};
@@ -237,17 +238,50 @@ fn estimated_stream_frames(
     core::mem::take(&mut *seen)
 }
 
-/// With `global_motion = 1`, `warp = 1` codes warp in no frame of a pan and
-/// `warp = 2` in each, for leaves with a residual. Both code warp leaves in
-/// frames that zoom and turn.
+/// [`super::warp::zooming_frame`] in three of eight 16x16 blocks. Each other
+/// block has its own vector, so no model fits half of the picture.
+fn scattered_zoom_frame(config: &Config, index: u32) -> SourceFrame {
+    let [zoom, start] = [index, 0].map(|index| super::warp::zooming_frame(config, index));
+    let [mut planes, still] = [zoom, start].map(|frame| match frame.planes() {
+        SourcePlanes::Eight(planes) => planes.map(|(plane, _)| plane.to_vec()),
+        SourcePlanes::Ten(_) => unreachable!("the test codes 8 bits"),
+    });
+    let (width, height) = (config.width as usize, config.height as usize);
+    for (at, sample) in planes[0].iter_mut().enumerate() {
+        let (x, y) = (at % width, at / width);
+        let block = x / 16 * 3 + y / 16 * 5;
+        if block % 8 > 2 {
+            let step = |k: usize| (block * k % 7) * index as usize;
+            *sample = still[0][(y + step(3)) % height * width + (x + step(2)) % width];
+        }
+    }
+    let planes = planes.map(|plane| plane.into_iter().map(u16::from).collect());
+    SourceFrame::new(config, u64::from(index), planes).unwrap()
+}
+
+/// `warp = 1` codes warp in no frame of a pan and `warp = 2` in each, for
+/// leaves with a residual. Both code warp leaves in frames that zoom and turn,
+/// at both levels of `global_motion` and also where level 2 has no model.
 #[test]
 fn warp_follows_the_content() {
-    for (level, turns) in [("1", false), ("1", true), ("2", false), ("2", true)] {
-        let source = [parallax_pan_frame, super::warp::zooming_frame][usize::from(turns)];
+    type Source = fn(&Config, u32) -> SourceFrame;
+    let (pan, zoom): (Source, Source) = (parallax_pan_frame, super::warp::zooming_frame);
+    for (global, level, source, turns) in [
+        (1, "1", pan, false),
+        (1, "1", zoom, true),
+        (1, "2", pan, false),
+        (1, "2", zoom, true),
+        (2, "1", zoom, true),
+        (2, "1", scattered_zoom_frame, true),
+    ] {
         let case = (160, 96, 6, 120);
-        let stream = estimated_stream_frames(case, (1, false), 1, &[("warp", level)], source);
+        let extra = [("warp", level)];
+        let stream = estimated_stream_frames(case, (global, false), 1, &extra, source);
         let frames = &stream.warp_frames;
-        let name = format!("warp {level}, turns {turns}: {frames:?}");
+        let name = format!(
+            "level {global}, warp {level}, turns {turns}: {frames:?} {:?}",
+            stream.counts
+        );
         assert!(!frames.is_empty(), "{name}");
         assert_eq!(
             frames.iter().any(|&(on, _)| on),

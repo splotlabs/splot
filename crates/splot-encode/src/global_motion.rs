@@ -130,20 +130,22 @@ pub(crate) fn estimate(
         }
     }
     let lookahead = &*lookahead;
+    let frame = ((cols * block) as f64, (rows * block) as f64);
     let found = lookahead.map(new_pairs, |(display, reference)| {
+        let motion = lookahead.motion_blocks_only(display, reference)?;
+        let intra = lookahead.intra(display)?;
+        let seed = display ^ reference.rotate_left(32);
         let model = crate::global_motion_search::estimate(
             lookahead.backend?,
             (sources(display)?, sources(reference)?),
-            (
-                &lookahead.motion_blocks_only(display, reference)?,
-                lookahead.intra(display)?,
-            ),
+            (&motion, intra),
             ((cols, rows), block),
             sad_per_bit,
-            display ^ reference.rotate_left(32),
-        )?;
-        let (model, turns) = (Some(model), true);
-        Some(((display, reference), PairMotion { model, turns }))
+            seed,
+        );
+        let turns = fit(pairs(&motion, intra, (cols, rows), block), frame, seed)
+            .is_some_and(|pair| pair.turns);
+        (model.is_some() || turns).then_some(((display, reference), PairMotion { model, turns }))
     });
     models.extend(found.into_iter().flatten());
     models
