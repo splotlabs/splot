@@ -7,6 +7,7 @@ use super::super::avx2 as native;
 use super::super::neon as native;
 use super::super::*;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
+use crate::subpel_mc::InterpolationFilter::{Bilinear, EightTap, EightTapSharp, EightTapSmooth};
 use crate::subpel_mc::tests::{
     blend_compound_average_weighted_sample, full_pel_params, reference_subpel,
     reference_subpel_compound,
@@ -16,6 +17,7 @@ use crate::{BitDepth, SubpelPredictParams};
 use std::{fmt::Debug, hint::black_box};
 
 const SIDE: usize = 64;
+const WINDOW_TAIL: usize = 16;
 const DEPTH: BitDepth = BitDepth::Ten;
 const MAX: u16 = DEPTH.max_sample();
 const WORD_GUARD: u16 = u16::MAX;
@@ -31,12 +33,10 @@ const CLIP: (i32, u16) = (WEIGHT as i32, MAX);
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_word_interpolation() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let (backend, isa) = (
-        resolved.without_avx512(),
-        resolved.without_avx512().kind().as_str(),
-    );
+    let backend = resolved.without_avx512();
+    let isa = backend.name();
     let mut seed = SEED;
-    let input: [u16; SIDE * SIDE] = std::array::from_fn(|i| {
+    let padded: [u16; SIDE * SIDE + WINDOW_TAIL] = std::array::from_fn(|i| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         match i % 17 {
             0 => 0,
@@ -44,6 +44,7 @@ fn kernel_timing_word_interpolation() {
             _ => ((seed >> 16) as u16) & MAX,
         }
     });
+    let input = &padded[..SIDE * SIDE];
     let fix = Fixture {
         workload_id: "",
         descriptor: "",
@@ -57,7 +58,7 @@ fn kernel_timing_word_interpolation() {
     register_prediction(
         "shared",
         &fix,
-        &input,
+        input,
         &format!("subpel.word.predict-staged.{isa}"),
         4,
         |blk, sk| crate::subpel_mc::block::portable(backend, blk, sk, None),
@@ -65,7 +66,7 @@ fn kernel_timing_word_interpolation() {
     register_pair(
         "shared",
         &fix,
-        &input,
+        input,
         &format!("subpel.word.compound-u16.{isa}"),
         |blks, out, st, stg| {
             portable::compound_u16(backend, blks, i32::from(WEIGHT), MAX, stg, out, st);
@@ -84,7 +85,7 @@ fn kernel_timing_word_interpolation() {
         register_prediction(
             nisa,
             &nfix,
-            &input,
+            input,
             &format!("subpel.word.predict-lanes.{nisa}"),
             4,
             |blk, sk| native::predict(tok, blk, sk),
@@ -92,16 +93,16 @@ fn kernel_timing_word_interpolation() {
         register_pair(
             nisa,
             &nfix,
-            &input,
+            input,
             &format!("subpel.word.compound-cell.{nisa}"),
             |blks, out, st, _| native::compound_cell(tok, blks, CLIP, out, st),
         );
-        for size in [4, 8] {
+        for &case in CELL_CASES {
             register_cell_routes(
                 nisa,
-                size,
+                case,
                 &nfix,
-                &input,
+                &padded,
                 |vs, ws, out, st| native::compound_windows(tok, vs, ws, [BOUNDS; 2], CLIP, out, st),
                 |pls, sh, cells| native::program(tok, pls, sh, cells, CLIP),
             );
@@ -116,12 +117,16 @@ fn kernel_timing_word_interpolation() {
         register_prediction(
             "avx512",
             &v4fix,
-            &input,
+            input,
             "subpel.word.predict-lanes.avx512",
             16,
             |blk, sk| assert!(crate::avx512_v4::subpel_u16_predict(v4, blk, sk)),
         );
     }
+}
+
+fn pos(prm: &SubpelPredictParams) -> [i32; 2] {
+    [prm.start_x, prm.start_y]
 }
 
 fn params(
@@ -137,7 +142,7 @@ fn params(
 
 fn block<'a>(input: &'a [u16], prm: &SubpelPredictParams) -> Block<'a, u16> {
     let lim = SIDE as i32 - 1;
-    let win = Window::new(prm.interp, prm.w, prm.h, [prm.start_x, prm.start_y]);
+    let win = Window::new(prm.interp, prm.w, prm.h, pos(prm));
     let org = win
         .origin([SIDE, SIDE, SIDE, input.len()], [0, 0, lim, lim])
         .unwrap();
@@ -163,14 +168,22 @@ fn register_prediction(
     min_width: usize,
     mut predict: impl FnMut(&Block<'_, u16>, &mut Sink<'_>),
 ) {
-    use InterpolationFilter::{Bilinear, EightTap, EightTapSharp, EightTapSmooth};
-    let pos = |prm: &SubpelPredictParams| [prm.start_x, prm.start_y];
     for (dir, shape, flt, ph) in [
         ("horizontal", [4, 8], EightTapSmooth, [320, 0]),
         ("vertical", [8, 8], EightTap, [0, 640]),
         ("horizontal", [16, 8], EightTapSmooth, [320, 0]),
         ("vertical", [16, 8], EightTap, [0, 640]),
+        ("two-pass", [4, 4], EightTap, [320, 640]),
+        ("two-pass", [4, 8], EightTap, [320, 640]),
+        ("two-pass", [8, 4], EightTap, [320, 640]),
+        ("two-pass", [8, 8], EightTap, [320, 640]),
+        ("two-pass", [16, 8], EightTap, [320, 640]),
         ("two-pass", [16, 16], EightTapSharp, [320, 640]),
+        ("smooth", [8, 8], EightTapSmooth, [320, 640]),
+        ("smooth", [8, 16], EightTapSmooth, [320, 512]),
+        ("sharp", [4, 8], EightTapSharp, [320, 640]),
+        ("sharp", [8, 8], EightTapSharp, [320, 640]),
+        ("sharp", [32, 32], EightTapSharp, [320, 640]),
         ("bilinear", [32, 16], Bilinear, [384, 640]),
     ] {
         if shape[0] < min_width {
@@ -253,6 +266,26 @@ fn register_prediction(
     }
 }
 
+const FRACTIONAL: [[i32; 2]; 2] = [[320, 640], [192, 384]];
+type CellCase = (&'static str, usize, InterpolationFilter, [[i32; 2]; 2]);
+const CELL_CASES: &[CellCase] = &[
+    ("integer", 4, EightTap, [[0, 0]; 2]),
+    ("integer", 8, EightTap, [[0, 0]; 2]),
+    ("fractional", 4, EightTap, FRACTIONAL),
+    ("fractional", 8, EightTap, FRACTIONAL),
+    ("sharp", 8, EightTapSharp, FRACTIONAL),
+    ("smooth", 8, EightTapSmooth, [[320, 640], [192, 512]]),
+    ("horizontal", 4, EightTap, [[320, 0], [192, 0]]),
+    ("vertical", 4, EightTap, [[0, 640], [0, 384]]),
+    ("horizontal", 8, EightTapSharp, [[320, 0], [192, 0]]),
+    ("vertical", 8, EightTapSharp, [[0, 640], [0, 384]]),
+    ("vertical-regular", 8, EightTap, [[0, 640], [0, 384]]),
+    ("short", 8, EightTapSmooth, [[320, 0], [0, 384]]),
+    ("mixed", 8, EightTapSmooth, [[64, 640], [192, 64]]),
+    ("bilinear", 4, Bilinear, [[320, 640], [0, 384]]),
+    ("bilinear", 8, Bilinear, [[320, 640], [0, 384]]),
+];
+
 fn register_pair(
     var: &str,
     base: &Fixture<'_>,
@@ -260,13 +293,8 @@ fn register_pair(
     pair_id: &str,
     mut pair: impl FnMut([&Block<'_, u16>; 2], &mut [u16], usize, &mut [i16]),
 ) {
-    let pos = |prm: &SubpelPredictParams| [prm.start_x, prm.start_y];
-    for (ph, size, offs) in [
-        ("integer", 8, [[0, 0]; 2]),
-        ("fractional", 4, [[320, 640], [192, 384]]),
-        ("fractional", 8, [[320, 640], [192, 384]]),
-    ] {
-        let (flt, shape) = (InterpolationFilter::EightTap, [size; 2]);
+    for &(ph, size, flt, offs) in CELL_CASES {
+        let shape = [size; 2];
         let (lhs, rhs) = (
             params(flt, shape, [12, 12], offs[0]),
             params(flt, shape, [16, 20], offs[1]),
@@ -297,43 +325,47 @@ fn register_pair(
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn register_cell_routes(
     var: &str,
-    size: usize,
+    (ph, size, flt, [a, b]): CellCase,
     base: &Fixture<'_>,
     input: &[u16],
     mut window: impl FnMut([&PlaneSlice<'_, u16>; 2], &[Window; 2], &mut [u16], usize) -> bool,
     mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], &Shape, &[Cell]) -> Written,
 ) {
-    let (flt, pos) = (
-        InterpolationFilter::EightTap,
-        |prm: &SubpelPredictParams| [prm.start_x, prm.start_y],
-    );
-    let clamped = [
-        params(flt, [size; 2], [-2, 12], [320, 640]),
-        params(flt, [size; 2], [16, 20], [192, 384]),
-    ];
-    let interior = [
-        params(flt, [size; 2], [8, 12], [576, 384]),
-        params(flt, [size; 2], [16, 20], [128, 512]),
-    ];
-    let view = PlaneSlice::from_contiguous(input, SIDE, SIDE).unwrap();
-    let wins = clamped.map(|prm| Window::new(flt, size, size, pos(&prm)));
-    assert!(
-        wins[0].origin(view.geometry(), BOUNDS).is_none()
-            && wins[1].origin(view.geometry(), BOUNDS).is_some()
-    );
+    let with_interior = matches!(ph, "fractional" | "sharp");
+    let input = if with_interior {
+        &input[..SIDE * SIDE]
+    } else {
+        input
+    };
+    let view = PlaneSlice::from_strided(input, SIDE, SIDE, SIDE).unwrap();
     let samples = |[lhs, rhs]: &[SubpelPredictParams; 2]| {
         blend(prep(input, lhs).into_iter(), prep(input, rhs))
     };
-    WordCase(
-        var,
-        &format!("subpel/10/{size}x{size}/word-compound-windows/clamped"),
-        [size; 2],
-        flt,
-    )
-    .check(
+    let rhs = if with_interior {
+        [16, 20]
+    } else {
+        [SIDE as i32 - 2; 2]
+    };
+    let clamped = [
+        params(flt, [size; 2], [-2, 12], a),
+        params(flt, [size; 2], rhs, b),
+    ];
+    let wins = clamped.map(|prm| Window::new(flt, size, size, pos(&prm)));
+    assert!(wins[0].origin(view.geometry(), BOUNDS).is_none());
+    assert_eq!(
+        wins[1].origin(view.geometry(), BOUNDS).is_some(),
+        with_interior
+    );
+    let mut label = format!("subpel/10/{size}x{size}/word-compound-windows/clamped");
+    if ph != "fractional" {
+        label.push('-');
+        label.push_str(ph);
+    }
+    WordCase(var, &label, [size; 2], flt).check(
         "",
         &Fixture {
             implementation: &format!("subpel.word.compound-windows.{var}"),
+            input_fingerprint: fingerprint(input.iter().flat_map(|v| v.to_le_bytes())),
             ..*base
         },
         &clamped.each_ref().map(pos),
@@ -342,6 +374,13 @@ fn register_cell_routes(
         |out, st| window([&view; 2], black_box(&wins), out, st),
         || (samples(&clamped), true),
     );
+    if !with_interior {
+        return;
+    }
+    let interior = [
+        params(flt, [size; 2], [8, 12], [576, 384]),
+        params(flt, [size; 2], [16, 20], [128, 512]),
+    ];
     let starts = [clamped, interior].map(|pr| pr.each_ref().map(pos));
     let cells = [
         ([0, 0], starts[0].map(|st| (st, BOUNDS))),
@@ -360,6 +399,8 @@ fn register_cell_routes(
         var,
         if frame.is_some() {
             "subpel/10/8x4/word-compound-program/two-cells-masked"
+        } else if flt == EightTapSharp {
+            "subpel/10/16x8/word-compound-program/two-cells-sharp"
         } else {
             "subpel/10/16x8/word-compound-program/two-cells"
         },
@@ -414,13 +455,8 @@ impl WordCase<'_> {
         mut run: impl FnMut(&mut [O], usize) -> R,
         expected: impl FnOnce() -> (Vec<O>, R),
     ) {
-        let wl_buf;
-        let wl = if sink.is_empty() {
-            self.1
-        } else {
-            wl_buf = format!("{}/{sink}", self.1);
-            &wl_buf
-        };
+        let with_sink = (!sink.is_empty()).then(|| format!("{}/{sink}", self.1));
+        let wl = with_sink.as_deref().unwrap_or(self.1);
         let label = format!("{wl}/{}", self.0);
         if !selected_case(&label) {
             return;
