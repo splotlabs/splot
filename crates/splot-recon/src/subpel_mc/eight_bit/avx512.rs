@@ -77,16 +77,6 @@ fn weights_v4(p: usize, taps: Option<&Taps>) -> ([__m512i; 4], [__m512i; 4]) {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn horizontal_value_v4(v: usize, put: bool, sums: __m512i) -> __m512i {
-    if v == 0 && put {
-        _mm512_srai_epi16::<6>(_mm512_add_epi16(sums, _mm512_set1_epi16(34)))
-    } else {
-        _mm512_mulhrs_epi16(sums, _mm512_set1_epi16(1 << 13))
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn round_pack_v4<const S1: u32>(low: __m512i, high: __m512i) -> __m512i {
     let packed = _mm512_packs_epi32(_mm512_srai_epi32::<S1>(low), _mm512_srai_epi32::<S1>(high));
     _mm512_mulhrs_epi16(packed, _mm512_set1_epi16(1 << 14))
@@ -141,7 +131,12 @@ fn load_strip32(
     let hi = load_u8x32(chunk[8..].first_chunk::<32>()?);
     let z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
     let bytes = _mm512_shuffle_i64x2::<0xD8>(z, z);
-    Some(horizontal_value_v4(v, put, filter.sums(h, bytes)))
+    let sums = filter.sums(h, bytes);
+    Some(if v == 0 && put {
+        _mm512_srai_epi16::<6>(_mm512_add_epi16(sums, _mm512_set1_epi16(34)))
+    } else {
+        _mm512_mulhrs_epi16(sums, _mm512_set1_epi16(1 << 13))
+    })
 }
 
 #[inline]
@@ -501,7 +496,7 @@ fn predict_cell8<const C: bool>(
             raw
         };
         lines[group] = if hc > 0 {
-            horizontal_value_v4(vc, false, filter.sums(hc, bytes))
+            _mm512_mulhrs_epi16(filter.sums(hc, bytes), _mm512_set1_epi16(1 << 13))
         } else {
             _mm512_unpacklo_epi8(bytes, zero)
         };

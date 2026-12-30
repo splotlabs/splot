@@ -10,7 +10,7 @@ use splot_tables::tables::transform_1d::{
     DCT_KERNEL32, DDTX_KERNEL8, DDTX_KERNEL16, FDST_KERNEL4, FDST_KERNEL8, FDST_KERNEL16,
 };
 
-use super::avx2::{Pass, low_dct, pairs_of};
+use super::avx2::{DENSE, IDENTITY, Pass, SPLIT, low_dct, pairs_of};
 use super::tables::{
     self, ADST4, ADST8, ADST16, DCT4, DCT8, DCT16, DCT16_SPLIT, DCT32, DCT32_EVEN, DCT32_ODD,
     DDTX8, DDTX16, FDDT8, FDDT16, FDST4, FDST8, FDST16, ODD4, ODD8, ODD16, ODD32, RowPairs,
@@ -23,10 +23,6 @@ use crate::avx512_v4::{
     load_u8x16, load_u8x32, load_u16x16, load_u16x32, load_u32x8, load_u32x16, store_i32x8_at,
     store_i32x16_at, store_u8x16, store_u8x32, store_u16x16, store_u16x32,
 };
-
-const IDENTITY: u8 = 0;
-const SPLIT: u8 = 1;
-const DENSE: u8 = 2;
 
 const PAIR: usize = 32;
 const TILE_ROW: usize = 16;
@@ -798,43 +794,23 @@ fn cols_v4(
             col_pass_v4::<$m, $hm, { $kind }>(($k, $scale), pairs, passes, tile)
         };
     }
-    match shape.passes.1 {
-        Pass::Identity4 => pass!(4, 2, IDENTITY, &DCT4, 128),
-        Pass::Identity8 => pass!(8, 4, IDENTITY, &DCT8, 181),
-        Pass::Identity16 => pass!(16, 8, IDENTITY, &DCT16, 256),
-        Pass::Identity32 => pass!(32, 16, IDENTITY, &DCT32, 362),
-        Pass::Dct4 => pass!(4, 2, SPLIT, &DCT4, 0),
-        Pass::Adst4 => pass!(4, 2, DENSE, &ADST4, 0),
-        Pass::Fdst4 => pass!(4, 2, DENSE, &FDST4, 0),
-        Pass::Dct8 => pass!(8, 4, SPLIT, &DCT8, 0),
-        Pass::Adst8 => pass!(8, 4, DENSE, &ADST8, 0),
-        Pass::Fdst8 => pass!(8, 4, DENSE, &FDST8, 0),
-        Pass::Ddtx8 => pass!(8, 4, DENSE, &DDTX8, 0),
-        Pass::Fddt8 => pass!(8, 4, DENSE, &FDDT8, 0),
-        Pass::Dct16 => pass!(16, 8, SPLIT, &DCT16, 0),
-        Pass::Adst16 => pass!(16, 8, DENSE, &ADST16, 0),
-        Pass::Fdst16 => pass!(16, 8, DENSE, &FDST16, 0),
-        Pass::Ddtx16 => pass!(16, 8, DENSE, &DDTX16, 0),
-        Pass::Fddt16 => pass!(16, 8, DENSE, &FDDT16, 0),
-        Pass::Dct32 => pass!(32, 16, SPLIT, &DCT32, 0),
-    }
+    dispatch_col_pass!(shape.passes.1, pass);
 }
 
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_u8_32_v4(slot: &mut [u8; 32], res: __m512i) {
-    let pred = _mm512_cvtepu8_epi16(load_u8x32(slot));
-    let sum = _mm512_max_epi16(_mm512_adds_epi16(pred, res), _mm512_setzero_si512());
-    store_u8x32(slot, _mm512_cvtusepi16_epi8(sum));
+macro_rules! impl_add_u8_v4 {
+    ($name:ident($n:literal, $vec:ty) => $load:ident, $store:ident, $cvt_in:ident, $add:ident, $max:ident, $zero:ident, $cvt_out:ident) => {
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+        fn $name(slot: &mut [u8; $n], res: $vec) {
+            let pred = $cvt_in($load(slot));
+            let sum = $max($add(pred, res), $zero());
+            $store(slot, $cvt_out(sum));
+        }
+    };
 }
 
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_u8_16_v4(slot: &mut [u8; 16], res: __m256i) {
-    let pred = _mm256_cvtepu8_epi16(load_u8x16(slot));
-    let sum = _mm256_max_epi16(_mm256_adds_epi16(pred, res), _mm256_setzero_si256());
-    store_u8x16(slot, _mm256_cvtusepi16_epi8(sum));
-}
+impl_add_u8_v4!(add_u8_32_v4(32, __m512i) => load_u8x32, store_u8x32, _mm512_cvtepu8_epi16, _mm512_adds_epi16, _mm512_max_epi16, _mm512_setzero_si512, _mm512_cvtusepi16_epi8);
+impl_add_u8_v4!(add_u8_16_v4(16, __m256i) => load_u8x16, store_u8x16, _mm256_cvtepu8_epi16, _mm256_adds_epi16, _mm256_max_epi16, _mm256_setzero_si256, _mm256_cvtusepi16_epi8);
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]

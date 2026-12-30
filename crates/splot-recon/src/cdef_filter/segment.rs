@@ -90,6 +90,11 @@ macro_rules! luma_gather {
     };
 }
 
+#[inline]
+fn segment_chunk<T, const N: usize>(slice: &[T], step: usize, block: usize) -> Option<&[T; N]> {
+    (block < CDEF_SEGMENT_BLOCKS).then(|| slice.get(step * block..)?.first_chunk())?
+}
+
 impl CdefLumaSegment {
     luma_gather!(gather_with, u16, U16, LUMA_SEGMENT_AREA, gather_luma_with);
     luma_gather!(
@@ -102,20 +107,19 @@ impl CdefLumaSegment {
 
     #[inline]
     fn block_bytes(&self, block: usize) -> Option<&[u8; LUMA_PADDED_BYTES]> {
-        let LumaSamples::U8(bytes) = &self.samples else {
-            return None;
-        };
-        (block < CDEF_SEGMENT_BLOCKS)
-            .then(|| bytes.get(LUMA_BYTE_BLOCK * block..)?.first_chunk())?
+        match &self.samples {
+            LumaSamples::U8(bytes) => segment_chunk(bytes, LUMA_BYTE_BLOCK, block),
+            _ => None,
+        }
     }
 
     /// The gathered 16-bit samples from the first tap-reach lane of block `block` on, or `None` when `block` is not below `CDEF_SEGMENT_BLOCKS` or no 16-bit gather succeeded.
     #[inline]
     pub fn block(&self, block: usize) -> Option<&[u16; CDEF_SEGMENT_BLOCK_AREA]> {
-        let LumaSamples::U16(pad) = &self.samples else {
-            return None;
-        };
-        (block < CDEF_SEGMENT_BLOCKS).then(|| pad.get(8 * block..)?.first_chunk())?
+        match &self.samples {
+            LumaSamples::U16(pad) => segment_chunk(pad, 8, block),
+            _ => None,
+        }
     }
 
     /// The least and greatest sample of block `block`'s window.
@@ -197,20 +201,19 @@ impl CdefPairSegment {
 
     #[inline]
     fn block_bytes(&self, block: usize) -> Option<&[u8; PAIR_PADDED_BYTES]> {
-        let PairSamples::U8(bytes) = &self.samples else {
-            return None;
-        };
-        (block < CDEF_SEGMENT_BLOCKS)
-            .then(|| bytes.get(PAIR_BYTE_BLOCK * block..)?.first_chunk())?
+        match &self.samples {
+            PairSamples::U8(bytes) => segment_chunk(bytes, PAIR_BYTE_BLOCK, block),
+            _ => None,
+        }
     }
 
     /// `CdefLumaSegment::block` for the interleaved chroma pair.
     #[inline]
     pub fn block(&self, block: usize) -> Option<&[u16; CDEF_PAIR_SEGMENT_BLOCK_AREA]> {
-        let PairSamples::U16(pad) = &self.samples else {
-            return None;
-        };
-        (block < CDEF_SEGMENT_BLOCKS).then(|| pad.get(8 * block..)?.first_chunk())?
+        match &self.samples {
+            PairSamples::U16(pad) => segment_chunk(pad, 8, block),
+            _ => None,
+        }
     }
 
     /// The larger of block `block`'s two plane window ranges.

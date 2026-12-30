@@ -289,9 +289,9 @@ fn pair_columns(t: Avx2, a: __m256i, b: __m256i, order: &[u8; 32]) -> __m256i {
     _mm256_shuffle_epi8(_mm256_packs_epi32(a, b), bytes(t, order))
 }
 
-const IDENTITY: u8 = 0;
-const SPLIT: u8 = 1;
-const DENSE: u8 = 2;
+pub(super) const IDENTITY: u8 = 0;
+pub(super) const SPLIT: u8 = 1;
+pub(super) const DENSE: u8 = 2;
 
 const PAIR: usize = 32;
 const TILE_ROW: usize = 16;
@@ -1353,26 +1353,7 @@ fn cols(
             col_pass::<$m, $hm, { $kind }>(t, ($k, $scale), pairs, passes, tile)
         };
     }
-    match shape.passes.1 {
-        Pass::Identity4 => pass!(4, 2, IDENTITY, &DCT4, 128),
-        Pass::Identity8 => pass!(8, 4, IDENTITY, &DCT8, 181),
-        Pass::Identity16 => pass!(16, 8, IDENTITY, &DCT16, 256),
-        Pass::Identity32 => pass!(32, 16, IDENTITY, &DCT32, 362),
-        Pass::Dct4 => pass!(4, 2, SPLIT, &DCT4, 0),
-        Pass::Adst4 => pass!(4, 2, DENSE, &ADST4, 0),
-        Pass::Fdst4 => pass!(4, 2, DENSE, &FDST4, 0),
-        Pass::Dct8 => pass!(8, 4, SPLIT, &DCT8, 0),
-        Pass::Adst8 => pass!(8, 4, DENSE, &ADST8, 0),
-        Pass::Fdst8 => pass!(8, 4, DENSE, &FDST8, 0),
-        Pass::Ddtx8 => pass!(8, 4, DENSE, &DDTX8, 0),
-        Pass::Fddt8 => pass!(8, 4, DENSE, &FDDT8, 0),
-        Pass::Dct16 => pass!(16, 8, SPLIT, &DCT16, 0),
-        Pass::Adst16 => pass!(16, 8, DENSE, &ADST16, 0),
-        Pass::Fdst16 => pass!(16, 8, DENSE, &FDST16, 0),
-        Pass::Ddtx16 => pass!(16, 8, DENSE, &DDTX16, 0),
-        Pass::Fddt16 => pass!(16, 8, DENSE, &FDDT16, 0),
-        Pass::Dct32 => pass!(32, 16, SPLIT, &DCT32, 0),
-    }
+    dispatch_col_pass!(shape.passes.1, pass);
 }
 
 macro_rules! row_passes {
