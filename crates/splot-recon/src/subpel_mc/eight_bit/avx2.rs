@@ -557,7 +557,7 @@ fn v_stage_16<O: LaneOut, const V: usize>(
         return;
     };
     let mut ring = [zero; 8];
-    ring[..2 * V - 1].copy_from_slice(head);
+    ring[..2 * V - 1].copy_from_slice(head); // splot-copy-ok: seed sliding AVX2 register ring
     macro_rules! step {
         ($row:expr, $next:expr) => {{
             let tap = |k: usize| if k + 1 < 2 * V { ring[k] } else { $next };
@@ -757,7 +757,7 @@ fn v_stage_pair<const C: usize, O: LaneOut, const V: usize>(
     };
     let mut target = Some(target);
     let mut ring = [zero; 4];
-    ring[..V].copy_from_slice(head);
+    ring[..V].copy_from_slice(head); // splot-copy-ok: seed sliding AVX2 register ring
     for &next in tail {
         let (Some(a), Some(b)) = (targets.next(), targets.next().or_else(|| target.take())) else {
             return;

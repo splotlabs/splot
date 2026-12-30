@@ -766,7 +766,7 @@ fn drive_v<O: WordOut, const W: usize, const N: usize>(
     let Some((targets, last)) = out.rows(col, W, h) else {
         return;
     };
-    ring[..head_len].copy_from_slice(head);
+    ring[..head_len].copy_from_slice(head); // splot-copy-ok: seed sliding AVX2 register ring
     for (&next, row) in body.iter().zip(targets) {
         step(&mut ring, O::row(row), next, true);
     }

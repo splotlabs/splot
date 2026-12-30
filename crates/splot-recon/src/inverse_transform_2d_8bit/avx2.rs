@@ -933,7 +933,7 @@ fn dense_rows<const M: usize, const HM: usize, const OUT: u8, const U: usize>(
     clippy::many_single_char_names,
     reason = "kernel k, column chunk c and output rows a and b, as in § 7.15.4.1"
 )]
-fn col_pass<const M: usize, const HM: usize, const KIND: u8, const OUT: u8, const W: usize>(
+fn col_pass<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
     t: Avx2,
     (k, scale): (&[[u32; M]; HM], i32),
     pairs: &[i32; 16 * PAIR],
@@ -944,7 +944,6 @@ fn col_pass<const M: usize, const HM: usize, const KIND: u8, const OUT: u8, cons
         dst: (dst, stride),
     }: Sinks<'_>,
 ) {
-    let w = if W == 0 { w } else { W };
     let mut put = Put::<OUT> {
         tile,
         residual,
@@ -1349,21 +1348,7 @@ fn cols<const OUT: u8>(
     let passes = (mask, u32::from(shape.col_shift), shape.w());
     macro_rules! pass {
         ($m:literal, $hm:literal, $kind:expr, $k:expr, $scale:expr) => {
-            match (OUT, shape.w_log2) {
-                (RESIDUAL, 2) => {
-                    col_pass::<$m, $hm, { $kind }, OUT, 4>(t, ($k, $scale), pairs, passes, sinks)
-                }
-                (RESIDUAL, 3) => {
-                    col_pass::<$m, $hm, { $kind }, OUT, 8>(t, ($k, $scale), pairs, passes, sinks)
-                }
-                (RESIDUAL, 4) => {
-                    col_pass::<$m, $hm, { $kind }, OUT, 16>(t, ($k, $scale), pairs, passes, sinks)
-                }
-                (RESIDUAL, _) => {
-                    col_pass::<$m, $hm, { $kind }, OUT, 32>(t, ($k, $scale), pairs, passes, sinks)
-                }
-                _ => col_pass::<$m, $hm, { $kind }, OUT, 0>(t, ($k, $scale), pairs, passes, sinks),
-            }
+            col_pass::<$m, $hm, { $kind }, OUT>(t, ($k, $scale), pairs, passes, sinks)
         };
     }
     match shape.passes.1 {
