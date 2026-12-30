@@ -876,26 +876,9 @@ fn filter_chroma_padded_simd<O: ChromaOutputSample, T: ReconSample + LumaSimdSou
     {
         return;
     }
-    if params.width >= 16
+    #[cfg(target_arch = "x86_64")]
+    if params.width >= 8
         && filter_chroma_block(backend, output, params, chroma, luma_ds, max_sample)
-    {
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if avx512::fits_narrow(params.width, params.height)
-        && let Some(s) = backend.avx512_token()
-        && s.vectorize(
-            #[inline(always)]
-            || avx512::narrow(s, output, params, chroma, luma_ds, max_sample),
-        )
-    {
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if let Some(token) = backend.avx2_token()
-        && (8..16).contains(&params.width)
-        && params.height > 1
-        && filter_chroma_avx2::<_, _, true>(token, output, params, chroma, luma_ds, max_sample)
     {
         return;
     }
@@ -904,6 +887,7 @@ fn filter_chroma_padded_simd<O: ChromaOutputSample, T: ReconSample + LumaSimdSou
     });
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn filter_chroma_block<O: ChromaOutputSample, T: ReconSample + LumaSimdSource>(
     backend: SimdBackend,
@@ -913,21 +897,33 @@ fn filter_chroma_block<O: ChromaOutputSample, T: ReconSample + LumaSimdSource>(
     luma: &[&[u16]],
     max_sample: u16,
 ) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    if params.height >= 2
-        && let Some(t) = backend.avx512_token()
+    if let Some(t) = backend.avx512_token()
+        && params.height > 1
     {
-        return t.vectorize(
-            #[inline(always)]
-            || avx512::wide(t, output, params, chroma, luma, max_sample),
-        );
+        if params.width >= 16 {
+            return t.vectorize(
+                #[inline(always)]
+                || avx512::wide(t, output, params, chroma, luma, max_sample),
+            );
+        }
+        if avx512::fits_narrow(params.width, params.height)
+            && t.vectorize(
+                #[inline(always)]
+                || avx512::narrow(t, output, params, chroma, luma, max_sample),
+            )
+        {
+            return true;
+        }
     }
-    #[cfg(target_arch = "x86_64")]
-    if let Some(t) = backend.avx2_token() {
-        return filter_chroma_avx2::<_, _, false>(t, output, params, chroma, luma, max_sample);
+    let Some(t) = backend.avx2_token() else {
+        return false;
+    };
+    if params.width >= 16 {
+        filter_chroma_avx2::<_, _, false>(t, output, params, chroma, luma, max_sample)
+    } else {
+        params.height > 1
+            && filter_chroma_avx2::<_, _, true>(t, output, params, chroma, luma, max_sample)
     }
-    let _ = (backend, output, params, chroma, luma, max_sample);
-    false
 }
 
 #[cfg(target_arch = "aarch64")]
