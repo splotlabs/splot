@@ -131,6 +131,7 @@ pub(super) fn compound_u16_simd<S: Simd>(
         &mut Sink::Prep {
             output: &mut pred0,
             stride: w,
+            max,
         },
         stage,
     );
@@ -894,7 +895,7 @@ fn emit<S: Simd>(
             count,
             clip(low, high, i32::from(*max)),
         ),
-        Sink::Prep { output, stride } => store(output, row * *stride + col, count, pair()),
+        Sink::Prep { output, stride, .. } => store(output, row * *stride + col, count, pair()),
         Sink::PrepNarrow { output, stride } => {
             let b = i32x4::splat(simd, bias);
             store(

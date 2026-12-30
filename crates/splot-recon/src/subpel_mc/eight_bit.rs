@@ -103,7 +103,7 @@ pub(super) fn predict<T: ReconSample>(
         Sink::Put { .. } | Sink::PrepNarrow { .. } | Sink::AverageNarrow { .. } => {
             predict_u8(backend, &block, sink);
         }
-        Sink::Prep { output, stride } if *stride == block.w => {
+        Sink::Prep { output, stride, .. } if *stride == block.w => {
             prep_wide(backend, &block, output);
         }
         _ => return false,

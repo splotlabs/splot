@@ -657,7 +657,7 @@ fn check_byte_lanes_with(be: SimdBackend) {
                             exp
                         }};
                     }
-                    eq_sink!(0i32, |output| block::Sink::Prep { output, stride: bw });
+                    eq_sink!(0i32, |o| block::Sink::prep(o, bw, 255));
                     eq_sink!(0i16, |output| block::Sink::PrepNarrow {
                         output,
                         stride: os

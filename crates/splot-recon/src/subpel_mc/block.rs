@@ -25,6 +25,7 @@ pub(crate) enum Sink<'a> {
     Prep {
         output: &'a mut [i32],
         stride: usize,
+        max: u16,
     },
     PrepNarrow {
         output: &'a mut [i16],
@@ -64,6 +65,17 @@ pub(super) fn blend(pred0: i32, pred1: i32, forward: i32, max: i32) -> i32 {
     crate::math::round2_i32(forward * pred0 + (16 - forward) * pred1, 4 + post_round).clamp(0, max)
 }
 
+#[cfg(test)]
+impl<'a> Sink<'a> {
+    pub(super) const fn prep(output: &'a mut [i32], stride: usize, max: u16) -> Self {
+        Self::Prep {
+            output,
+            stride,
+            max,
+        }
+    }
+}
+
 impl Sink<'_> {
     pub(super) const fn is_put(&self) -> bool {
         matches!(self, Self::Put { .. } | Self::PutWide { .. })
@@ -81,7 +93,7 @@ impl Sink<'_> {
         let (out_len, stride, pred_ok) = match self {
             Self::Put { output, stride } => (output.len(), *stride, true),
             Self::PutWide { output, stride, .. } => (output.len(), *stride, true),
-            Self::Prep { output, stride } => (output.len(), *stride, true),
+            Self::Prep { output, stride, .. } => (output.len(), *stride, true),
             Self::PrepNarrow { output, stride } => (output.len(), *stride, true),
             Self::AverageNarrow {
                 pred0,
@@ -1130,6 +1142,7 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
             &mut Sink::Prep {
                 output: pred0,
                 stride: w,
+                max,
             },
             None,
         );

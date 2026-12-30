@@ -215,7 +215,7 @@ fn register_prediction(
             &[pos(&prm)],
             PREP_GUARD,
             None,
-            |output, stride| predict(black_box(&blk), &mut Sink::Prep { output, stride }),
+            |o, s| predict(black_box(&blk), &mut Sink::prep(o, s, MAX)),
             || (prep(input, &prm), ()),
         );
         if selected_case(&format!("{wl}/average-weighted/{var}")) {

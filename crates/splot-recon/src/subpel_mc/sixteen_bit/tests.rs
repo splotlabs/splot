@@ -95,7 +95,7 @@ fn check_word_lanes(be: splot_core::simd::SimdBackend) {
                         stride: st,
                         max
                     });
-                    let p0 = eq_sink!(i32::MIN, |output| Sink::Prep { output, stride: st });
+                    let p0 = eq_sink!(i32::MIN, |o| Sink::prep(o, st, max));
                     assert!(!super::predict(
                         be,
                         &blk,

@@ -97,7 +97,7 @@ fearless_simd::kernel! {
         let w = block.w;
         match sink {
             Sink::PutWide { output, stride, max } => shapes(t, block, &mut Put::new(output, *stride), *max),
-            Sink::Prep { output, stride } => shapes(t, block, &mut Prep::new(output, *stride), 0),
+            Sink::Prep { output, stride, .. } => shapes(t, block, &mut Prep::new(output, *stride), 0),
             Sink::PrepNarrow { output, stride } => shapes(t, block, &mut Prep::new(output, *stride), 0),
             Sink::AverageWide { pred0, forward, output, stride, max } =>
                 shapes(t, block, &mut Average::new(pred0, w, *forward, output, *stride), *max),

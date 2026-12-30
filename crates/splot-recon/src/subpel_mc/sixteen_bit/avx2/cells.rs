@@ -10,7 +10,7 @@ use super::super::super::cell::{
 };
 use super::super::super::rows;
 use super::{
-    average, interleave, load8, madds, pair, pairs_of, round, store_u16, sums_of, weights,
+    average, by_taps, interleave, load8, madds, pair, pairs_of, round, store_u16, sums_of, weights,
 };
 use crate::PlaneSlice;
 use core::arch::x86_64::*;
@@ -54,8 +54,7 @@ pub(in crate::subpel_mc::sixteen_bit) fn place<const W: usize>(
     if usize::from(window.w) != W || !small(window.horizontal) || !small(window.vertical) {
         return None;
     }
-    let taps = (window.horizontal, window.vertical);
-    let [stride, width, rows, len] = geometry;
+    let (taps, [stride, width, rows, len]) = ((window.horizontal, window.vertical), geometry);
     if let Some(base) = window.origin(geometry, bounds) {
         return Some((Reads::in_place(base, stride), false, taps.0, taps.1));
     }
@@ -66,10 +65,11 @@ pub(in crate::subpel_mc::sixteen_bit) fn place<const W: usize>(
         return None;
     }
     let column = window.column.max(first_x).min(last_x);
-    let end = (last as usize)
+    if (last as usize)
         .checked_mul(stride)?
-        .checked_add(column as usize + 16)?;
-    if end > len {
+        .checked_add(column as usize + 16)?
+        > len
+    {
         return None;
     }
     let reads = Reads {
@@ -92,9 +92,13 @@ fearless_simd::kernel!(
         output: &mut [u16],
         stride: usize,
     ) {
-        let [a, b] = blocks.map(|block| {
-            let reads = Reads::in_place(block.origin, block.stride);
-            (reads, false, block.horizontal, block.vertical)
+        let [a, b] = blocks.map(|b| {
+            (
+                Reads::in_place(b.origin, b.stride),
+                false,
+                b.horizontal,
+                b.vertical,
+            )
         });
         let sources = [blocks[0].source, blocks[1].source];
         if blocks[0].w == 4 {
@@ -168,16 +172,12 @@ fn run_program<const W: usize>(
     let geometry = [views[0].geometry(), views[1].geometry()];
     for (index, &([row, col], ref placements)) in cells.iter().enumerate() {
         let alone = alone(placements, W, frame);
-        let window = |(start, bounds): CellPlacement, geometry: Geometry| {
-            place::<W>(
-                &Window::of_filters([filter; 2], W, W, start),
-                geometry,
-                bounds,
-            )
+        let win = |(s, b): CellPlacement, g: Geometry| {
+            place::<W>(&Window::of_filters([filter; 2], W, W, s), g, b)
         };
         let (Some(a), Some(b)) = (
-            window(placements[0], geometry[0]),
-            window(placements[1], geometry[1]),
+            win(placements[0], geometry[0]),
+            win(placements[1], geometry[1]),
         ) else {
             continue;
         };
@@ -185,12 +185,17 @@ fn run_program<const W: usize>(
             let Some((views, output, stride)) = plane else {
                 continue;
             };
-            let at = row as usize * *stride + col as usize;
-            let Some(output) = output.get_mut(at..) else {
+            let Some(output) = output.get_mut(row as usize * *stride + col as usize..) else {
                 continue;
             };
-            let sources = [views[0].samples(), views[1].samples()];
-            if store_cell::<W>(t, sources, ([&a, &b], alone), clip, output, *stride) {
+            if store_cell::<W>(
+                t,
+                [views[0].samples(), views[1].samples()],
+                ([&a, &b], alone),
+                clip,
+                output,
+                *stride,
+            ) {
                 written[index / 64 % 4] |= 1 << (index % 64);
             }
         }
@@ -208,17 +213,24 @@ fearless_simd::kernel!(
         stride: usize,
     ) -> bool {
         let (([a, b], alone), (forward, max)) = (inputs, clip);
-        let span = (W - 1).checked_mul(stride);
         if stride < W
-            || span.is_none_or(|span| output.len().checked_sub(W).is_none_or(|room| span > room))
+            || (W - 1)
+                .checked_mul(stride)
+                .is_none_or(|s| output.len().checked_sub(W).is_none_or(|r| s > r))
         {
             return false;
         }
-        let still = |placed: &Placed| !placed.1 && placed.2.is_none() && placed.3.is_none();
+        let still = |p: &Placed| !p.1 && p.2.is_none() && p.3.is_none();
         if still(a) && still(b) && alone == [0; 2] && (0..=16).contains(&forward) {
-            let sources = [(sources[0], a.0.stride), (sources[1], b.0.stride)];
-            let origins = [a.0.base, b.0.base];
-            fullpel_simd(t, sources, origins, W, (forward, max), output, stride);
+            fullpel_simd(
+                t,
+                [(sources[0], a.0.stride), (sources[1], b.0.stride)],
+                [a.0.base, b.0.base],
+                W,
+                (forward, max),
+                output,
+                stride,
+            );
             return true;
         }
         let (Some(first), Some(second)) = (
@@ -233,7 +245,7 @@ fearless_simd::kernel!(
         };
         let mut rows = rows.chain(core::iter::once(last));
         let max = _mm_set1_epi16(max as i16);
-        let average = |a, b| {
+        let blend = |a, b| {
             let x = average(a, b, forward);
             _mm_min_epu16(
                 _mm_packus_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x)),
@@ -241,193 +253,224 @@ fearless_simd::kernel!(
             )
         };
         for (&a, &b) in first.iter().zip(&second).take(if W == 4 { 2 } else { 8 }) {
-            let Some(row) = rows.next() else {
-                return false;
-            };
-            let next = if W == 4 { rows.next() } else { None };
-            store_u16(t, row, next, average(a, b));
+            let Some(row) = rows.next() else { return false };
+            store_u16(t, row, if W == 4 { rows.next() } else { None }, blend(a, b));
         }
         true
     }
 );
 
-macro_rules! by_pairs {
-    ($h:expr, $v:expr, $c:expr, $w:literal, $common:literal, $args:tt, [$($hh:literal $vv:literal),*]) => {
-        #[allow(unreachable_patterns, reason = "the inline key is listed again")]
-        match ($h, $v, $c) {
-            ($common, $common, false) => cell::<$w, $common, $common, false> $args,
-            $(($hh, $vv, false) => cell_out::<$w, $hh, $vv, false> $args,)*
-            $(($hh, $vv, true) => cell_out::<$w, $hh, $vv, true> $args,)*
-            _ => None,
-        }
-    };
-}
-
 #[inline]
 #[target_feature(enable = "avx2")]
 fn cell_of<const W: usize>(t: Avx2, source: &[u16], placed: &Placed) -> Option<[__m256i; 8]> {
     let &(ref reads, clamped, horizontal, vertical) = placed;
-    let pairs = |taps: Option<&Taps>| taps.map_or(0, |taps| taps.count);
-    let (h, v) = (pairs(horizontal), pairs(vertical));
-    if W == 4 {
-        by_pairs!(h, v, clamped, 4, 2, (t, source, reads, (horizontal, vertical)), [0 0, 0 1, 0 2, 1 0, 1 1, 1 2, 2 0, 2 1, 2 2])
+    if clamped {
+        cell_core::<W, true>(t, source, reads, (horizontal, vertical))
     } else {
-        by_pairs!(h, v, clamped, 8, 4, (t, source, reads, (horizontal, vertical)),
-            [0 0, 0 1, 0 2, 0 3, 0 4, 1 0, 1 1, 1 2, 1 3, 1 4, 2 0, 2 1, 2 2, 2 3, 2 4,
-             3 0, 3 1, 3 2, 3 3, 3 4, 4 0, 4 1, 4 2, 4 3, 4 4])
+        cell_core::<W, false>(t, source, reads, (horizontal, vertical))
     }
 }
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn cell_out<const W: usize, const H: usize, const V: usize, const C: bool>(
+fn cell_core<const W: usize, const C: bool>(
     t: Avx2,
     source: &[u16],
     reads: &Reads,
-    taps: (Option<&Taps>, Option<&Taps>),
+    (horizontal, vertical): (Option<&Taps>, Option<&Taps>),
 ) -> Option<[__m256i; 8]> {
-    cell::<W, H, V, C>(t, source, reads, taps)
+    let lim = if W == 4 { 2 } else { 4 };
+    let (h, v) = (
+        horizontal.map_or(0, |x| x.count.min(lim)),
+        vertical.map_or(0, |x| x.count.min(lim)),
+    );
+    let rows = if v > 0 { W + 2 * v - 1 } else { W };
+    let (window, stride) = if C {
+        (source, reads.stride)
+    } else {
+        let s = u32::try_from(reads.stride).ok()? as usize;
+        (source.get(reads.base..)?.get(..(rows - 1) * s + 16)?, s)
+    };
+    let zero = _mm256_setzero_si256();
+    let (pattern, upper) = if C { gather(reads) } else { (zero, zero) };
+    let at = |r: usize| {
+        if C {
+            reads.base
+                + reads
+                    .top
+                    .saturating_add(r as i32)
+                    .clamp(reads.first, reads.last) as usize
+                    * stride
+        } else {
+            r.min(rows - 1) * stride
+        }
+    };
+    let raw8 = |r: usize| {
+        let x = load8(t, window.get(at(r)..)?, 0)?;
+        Some(if C {
+            _mm_shuffle_epi8(x, _mm256_castsi256_si128(pattern))
+        } else {
+            x
+        })
+    };
+    let mut groups = [zero; 8];
+    if W == 8 {
+        let w8 = |r: usize| Some(_mm256_cvtepu16_epi32(raw8(r)?));
+        let w16 = |r: usize| {
+            let row = window.get(at(r)..)?.first_chunk::<16>()?;
+            if !C {
+                return Some((load8(t, row, 0)?, load8(t, row, 1)?, load8(t, row, 8)?));
+            }
+            let row = _mm256_set_m128i(load8(t, row, 8)?, load8(t, row, 0)?);
+            let row = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(_mm256_permute2x128_si256::<0x00>(row, row), pattern),
+                _mm256_shuffle_epi8(_mm256_permute2x128_si256::<0x11>(row, row), pattern),
+                upper,
+            );
+            let (lo, hi) = (
+                _mm256_castsi256_si128(row),
+                _mm256_extracti128_si256::<1>(row),
+            );
+            Some((lo, _mm_alignr_epi8::<2>(hi, lo), hi))
+        };
+        if v == 0 {
+            if h == 0 {
+                for y in 0..8 {
+                    groups[y] = _mm256_slli_epi32::<4>(w8(y)?);
+                }
+            } else {
+                let hw = weights(horizontal?);
+                by_taps!(h, |H| for y in 0..8 {
+                    groups[y] = round::<3>(interleave(sums_of(H, w16(y)?, &hw)));
+                });
+            }
+            return Some(groups);
+        }
+        let (vw, mut lines) = (weights(vertical?), [zero; 15]);
+        if h == 0 {
+            let mut prev = w8(0)?;
+            for r in 0..rows - 1 {
+                let cur = w8(r + 1)?;
+                lines[r] = pair(prev, cur);
+                prev = cur;
+            }
+            by_taps!(v, |V| for y in 0..8 {
+                groups[y] = round::<3>(madds!(V, &vw, |p| lines[y + 2 * p]));
+            });
+            return Some(groups);
+        }
+        let hw = weights(horizontal?);
+        by_taps!(h, |H| {
+            let mut prev = round::<3>(sums_of(H, w16(0)?, &hw));
+            for r in 0..rows - 1 {
+                let cur = round::<3>(sums_of(H, w16(r + 1)?, &hw));
+                lines[r] = pair(prev, cur);
+                prev = cur;
+            }
+        });
+        by_taps!(v, |V| for y in 0..8 {
+            groups[y] = round::<7>(interleave(madds!(V, &vw, |p| lines[y + 2 * p])));
+        });
+        return Some(groups);
+    }
+    let pair_rows = |m: usize| Some(_mm256_set_m128i(raw8(2 * m + 1)?, raw8(2 * m)?));
+    let w4 = |r: __m256i| {
+        _mm256_cvtepu16_epi32(_mm_unpacklo_epi64(
+            _mm256_castsi256_si128(r),
+            _mm256_extracti128_si256::<1>(r),
+        ))
+    };
+    let wts2 = |taps: &Taps| {
+        [
+            _mm256_set1_epi32(taps.full[0]),
+            _mm256_set1_epi32(taps.full[1]),
+            zero,
+            zero,
+        ]
+    };
+    if v == 0 {
+        if h == 0 {
+            for m in 0..2 {
+                groups[m] = _mm256_slli_epi32::<4>(w4(pair_rows(m)?));
+            }
+        } else {
+            let hw = wts2(horizontal?);
+            for m in 0..2 {
+                let r = pair_rows(m)?;
+                groups[m] = round::<3>(if h == 1 {
+                    pairs_of(t, 1, (r, r), &hw)
+                } else {
+                    pairs_of(t, 2, (r, r), &hw)
+                });
+            }
+        }
+        return Some(groups);
+    }
+    let (vw, count, mut lines) = (wts2(vertical?), v + 2, [zero; 4]);
+    macro_rules! pair_h {
+        ($eval:expr) => {{
+            let mut prev = $eval(0)?;
+            for m in 1..count {
+                let cur = $eval(m)?;
+                lines[m - 1] = pair(prev, _mm256_permute2x128_si256::<0x21>(prev, cur));
+                prev = cur;
+            }
+        }};
+    }
+    if h == 0 {
+        pair_h!(|m| Some(w4(pair_rows(m)?)));
+        for g in 0..2 {
+            groups[g] = round::<3>(if v == 1 {
+                madds!(1, &vw, |p| lines[g + p])
+            } else {
+                madds!(2, &vw, |p| lines[g + p])
+            });
+        }
+        return Some(groups);
+    }
+    let hw = wts2(horizontal?);
+    if h == 1 {
+        pair_h!(|m| {
+            let r = pair_rows(m)?;
+            Some(round::<3>(pairs_of(t, 1, (r, r), &hw)))
+        });
+    } else {
+        pair_h!(|m| {
+            let r = pair_rows(m)?;
+            Some(round::<3>(pairs_of(t, 2, (r, r), &hw)))
+        });
+    }
+    for g in 0..2 {
+        groups[g] = round::<7>(if v == 1 {
+            madds!(1, &vw, |p| lines[g + p])
+        } else {
+            madds!(2, &vw, |p| lines[g + p])
+        });
+    }
+    Some(groups)
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn gather(reads: &Reads) -> (__m256i, __m256i) {
     let lanes = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    let index = _mm256_add_epi16(lanes, _mm256_set1_epi16(reads.start));
-    let index = _mm256_min_epi16(
-        _mm256_max_epi16(index, _mm256_setzero_si256()),
+    let words = _mm256_min_epi16(
+        _mm256_max_epi16(
+            _mm256_add_epi16(lanes, _mm256_set1_epi16(reads.start)),
+            _mm256_setzero_si256(),
+        ),
         _mm256_set1_epi16(reads.high),
     );
-    let low = _mm256_and_si256(index, _mm256_set1_epi16(7));
-    let pattern = _mm256_add_epi16(
-        _mm256_mullo_epi16(low, _mm256_set1_epi16(0x202)),
-        _mm256_set1_epi16(0x100),
+    let upper = _mm256_cmpgt_epi16(words, _mm256_set1_epi16(7));
+    let low = _mm256_add_epi16(
+        _mm256_and_si256(words, _mm256_set1_epi16(7)),
+        _mm256_and_si256(words, _mm256_set1_epi16(7)),
     );
-    (pattern, _mm256_cmpgt_epi16(index, _mm256_set1_epi16(7)))
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn cell<const W: usize, const H: usize, const V: usize, const C: bool>(
-    t: Avx2,
-    source: &[u16],
-    reads: &Reads,
-    (horizontal, vertical): (Option<&Taps>, Option<&Taps>),
-) -> Option<[__m256i; 8]> {
-    let zero = _mm256_setzero_si256();
-    let h_weights = horizontal.map_or([zero; 4], |taps| weights(taps));
-    let v_weights = vertical.map_or([zero; 4], |taps| weights(taps));
-    let rows = if V > 0 { W + 2 * V - 1 } else { W };
-    let stride = if C {
-        reads.stride
-    } else {
-        u32::try_from(reads.stride).ok()? as usize
-    };
-    let window = if C {
-        source
-    } else {
-        source.get(reads.base..)?.get(..(rows - 1) * stride + 16)?
-    };
-    let at = |r: usize| {
-        if C {
-            let row = reads
-                .top
-                .saturating_add(r as i32)
-                .max(reads.first)
-                .min(reads.last);
-            reads.base + row as usize * stride
-        } else {
-            r.min(rows - 1) * stride
-        }
-    };
-    let (pattern, upper) = if C { gather(reads) } else { (zero, zero) };
-    let narrow = |x: __m128i| {
-        if C {
-            _mm_shuffle_epi8(x, _mm256_castsi256_si128(pattern))
-        } else {
-            x
-        }
-    };
-    let words8 = {
-        #[inline(always)]
-        |r: usize| Some(narrow(load8(t, window.get(at(r)..)?, 0)?))
-    };
-    let words16 = |r: usize| {
-        let row = window.get(at(r)..)?.first_chunk::<16>()?;
-        if !C {
-            return Some((load8(t, row, 0)?, load8(t, row, 1)?, load8(t, row, 8)?));
-        }
-        let row = _mm256_set_m128i(load8(t, row, 8)?, load8(t, row, 0)?);
-        let from = |lane| _mm256_shuffle_epi8(lane, pattern);
-        let row = _mm256_blendv_epi8(
-            from(_mm256_permute2x128_si256::<0x00>(row, row)),
-            from(_mm256_permute2x128_si256::<0x11>(row, row)),
-            upper,
-        );
-        let (low, high) = (
-            _mm256_castsi256_si128(row),
-            _mm256_extracti128_si256::<1>(row),
-        );
-        Some((low, _mm_alignr_epi8::<2>(high, low), high))
-    };
-    let finish = {
-        #[inline(always)]
-        |x: __m256i| match (H, V) {
-            (0, 0) => _mm256_slli_epi32::<4>(x),
-            (_, 0) | (0, _) => round::<3>(x),
-            _ => round::<7>(x),
-        }
-    };
-    let mut groups = [zero; 8];
-    let mut lines = [zero; 16];
-    if W == 8 {
-        unroll!(r < rows, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14] => {
-            let line = if H > 0 {
-                sums_of::<H>(words16(r)?, &h_weights)
-            } else {
-                _mm256_cvtepu16_epi32(words8(r)?)
-            };
-            if V == 0 {
-                let line = if H > 0 { interleave(line) } else { line };
-                groups[r] = finish(line);
-            } else {
-                let line = if H > 0 { round::<3>(line) } else { line };
-                lines[r + 1] = line;
-                lines[r] = pair(lines[r], line);
-                if r + 1 >= 2 * V {
-                    let y = r + 1 - 2 * V;
-                    let sum = madds!(V, &v_weights, |p| lines[y + 2 * p + 1]);
-                    groups[y] = finish(if H > 0 { interleave(sum) } else { sum });
-                }
-            }
-        });
-        return Some(groups);
-    }
-    unroll!(m < if V == 0 { 2 } else { V + 2 }, [0 1 2 3] => {
-        let rows = _mm256_set_m128i(words8(2 * m + 1)?, words8(2 * m)?);
-        let line = if H > 0 {
-            pairs_of::<H>(t, (rows, rows), &h_weights)
-        } else {
-            _mm256_cvtepu16_epi32(_mm_unpacklo_epi64(
-                _mm256_castsi256_si128(rows),
-                _mm256_extracti128_si256::<1>(rows),
-            ))
-        };
-        if V == 0 {
-            if m < 2 {
-                groups[m] = finish(line);
-            }
-        } else {
-            let line = if H > 0 { round::<3>(line) } else { line };
-            if m > 0 {
-                lines[m - 1] = pair(lines[m - 1], _mm256_permute2x128_si256::<0x21>(lines[m - 1], line));
-            }
-            lines[m] = line;
-            if m >= V && m - V < 2 {
-                let g = m - V;
-                groups[g] = finish(madds!(V, &v_weights, |p| lines[g + p]));
-            }
-        }
-    });
-    Some(groups)
+    (
+        _mm256_or_si256(
+            low,
+            _mm256_slli_epi16::<8>(_mm256_add_epi16(low, _mm256_set1_epi16(1))),
+        ),
+        upper,
+    )
 }
