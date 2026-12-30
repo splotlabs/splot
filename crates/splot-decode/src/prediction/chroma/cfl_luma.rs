@@ -3,7 +3,7 @@
 
 //! The AV2 § 7.13.5 4:2:0 8-bit CfL luma `L` of a whole block in one AVX2 or NEON pass: `pmaddubsw` pairs the centre and right taps of each luma row, and the left tap where the filter has one.
 
-use super::cfl::{CFL_FILTERS_420, gathered_q3};
+use super::cfl::CFL_FILTERS_420;
 #[cfg(target_arch = "aarch64")]
 pub(super) use neon::{cfl_predict_pair_u8, cfl_predict_pair_u16, cfl_predict_u8, cfl_predict_u16};
 
@@ -327,7 +327,14 @@ impl<'a, const F: usize> Luma420Kernel<'a, F> {
     #[inline]
     fn finish_left(self, left: Option<&mut [i16]>) {
         if let Some(left) = left.filter(|_| !self.lane_left) {
-            left_420(self.token, self.luma, &self.block, CFL_FILTERS_420[F], left);
+            splot_recon::cfl_left_420_u8::<F>(
+                self.token,
+                self.luma,
+                self.block.origin,
+                self.block.stride,
+                self.block.luma_x == 2,
+                left,
+            );
         }
     }
 }
@@ -421,35 +428,6 @@ fearless_simd::kernel!(
         }
     }
 );
-
-fn left_420(
-    token: impl fearless_simd::Simd,
-    luma: &[u8],
-    block: &Luma420Block,
-    weights: [[i32; 3]; 3],
-    left: &mut [i16],
-) {
-    let first = usize::from(block.above.is_some());
-    let clamp_left = usize::from(block.luma_x != 2);
-    for (g, group) in left.chunks_mut(8).enumerate() {
-        let mut taps = [[[0u16; 8]; 3]; 3];
-        for lane in 0..group.len() {
-            let r = first + 8 * g + lane;
-            let [_, mid, bottom] = tap_rows(block, r);
-            let top = if r == first { mid } else { mid - block.stride };
-            for ((taps, row), weights) in taps.iter_mut().zip([top, mid, bottom]).zip(weights) {
-                let cols = [row - 2 - clamp_left, row - 2, row - 1];
-                for ((tap, col), weight) in taps.iter_mut().zip(cols).zip(weights) {
-                    if weight != 0 {
-                        tap[lane] = luma[col].into();
-                    }
-                }
-            }
-        }
-        let lanes = gathered_q3(token, &taps, weights);
-        group.copy_from_slice(&lanes[..group.len()]); // splot-copy-ok: publish CfL lumaLeft samples
-    }
-}
 
 macro_rules! luma_420_rows {
     ($name:ident, $filter:literal) => {

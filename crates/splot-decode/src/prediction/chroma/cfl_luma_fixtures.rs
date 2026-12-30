@@ -15,11 +15,20 @@ fn run<const F: usize>((policy, resolved): (SimdPolicy, SimdBackend), luma: &[u8
         return;
     };
     let isa = backend.kind().as_str();
-    let (x, y) = ORIGIN;
-    let height = 8;
-    let origin = y * STRIDE + x;
-    let above = Some([origin - 3 * STRIDE, origin - 2 * STRIDE, origin - STRIDE]);
-    for (width, with_left) in [(4, false), (8, false), (4, true), (8, true), (16, false)] {
+    let (regular, y) = ORIGIN;
+    for (width, height, x, with_left) in [
+        (4, 8, regular, false),
+        (8, 8, regular, false),
+        (4, 8, regular, true),
+        (8, 8, regular, true),
+        (16, 8, regular, false),
+        (16, 8, regular, true),
+        (32, 16, regular, true),
+        (16, 15, 2, true),
+        (5, 7, 2, true),
+    ] {
+        let origin = y * STRIDE + x;
+        let above = Some([origin - 3 * STRIDE, origin - 2 * STRIDE, origin - STRIDE]);
         let block = Luma420Block {
             origin,
             stride: STRIDE,
@@ -66,7 +75,7 @@ fn run<const F: usize>((policy, resolved): (SimdPolicy, SimdBackend), luma: &[u8
         }
         if with_left {
             for row in 0..height {
-                reference[1][row + 1] = sample(x - 2, y + 2 * row, row == 0, false);
+                reference[1][row + 1] = sample(x - 2, y + 2 * row, row == 0, x == 2);
             }
         }
         macro_rules! measure {
