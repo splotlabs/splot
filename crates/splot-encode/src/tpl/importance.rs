@@ -289,6 +289,25 @@ mod tests {
         assert_eq!(empty.superblock_quant((1, 1, 64)), [(0, 0)]);
     }
 
+    /// The strongest weights put the mean of a superblock at `2^32`, the largest argument of
+    /// `log2_q8`: its visibility ends at 12 octaves, where one block reaches the bound.
+    #[test]
+    fn the_visibility_of_a_superblock_is_bounded_at_the_strongest_weights() {
+        let logs = [3072, 3584, 4095, 3072].map(|visibility| BlockLog {
+            log2: 0,
+            weight: 1,
+            visibility,
+        });
+        let frame = FrameImportance {
+            logs: &logs,
+            grid: (2, 2, 16),
+            strength: 0,
+            xpsnr_aq: 200,
+            is_screen: false,
+        };
+        assert_eq!(frame.superblock_sums((0, 0, 32, 32)).visibility, (3072, 1));
+    }
+
     /// A smooth block, which costs no bits, does not move the step of the busy blocks in
     /// its superblock, except on a screen, and each leaf keeps the lambda of its own blocks.
     #[test]
