@@ -491,10 +491,11 @@ fn tcq_streams_decode_to_the_encoder_recon_on_any_thread_count() {
                 .collect();
             let name = format!("preset {preset} {bit_depth:?} {chroma:?}");
             let headers = crate::test_support::coded_frame_headers(&units);
+            let steps = if bit_depth == BitDepth::Ten { 4 } else { 2 };
             let mut quantizers = headers
                 .iter()
                 .filter_map(|(_, core)| core.quantization_params);
-            assert!(quantizers.all(|q| q.base_q_idx == 60 + u32::from(TCQ_QINDEX_OFFSET)));
+            assert!(quantizers.all(|q| q.base_q_idx == 60 + steps), "{name}");
             assert_eq!(headers.len(), coded.len(), "{name}");
             assert_same_samples(&decode(&units), &expected, &name);
             each_case([2], |threads| {
@@ -872,9 +873,8 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 /// multiplier and for `explicit_ref_frame_map`.
 const DIP_ONE_TRIAL_GOLDEN: u64 = 12_495_291_130_525_317_373;
 
-/// TCQ off codes no TCQ syntax. Presets 1 to 7 turn TCQ on in all frames, the
-/// others and the screen rows in key and base frames. The three fastest screen
-/// rows never use it.
+/// TCQ off codes no TCQ syntax. Natural content uses TCQ in all frames, screen
+/// content in key and base frames. The three fastest screen rows never use it.
 #[test]
 fn tcq_frames_follow_the_preset() {
     let config = config(16, 16, BitDepth::Eight, 6, 60);
@@ -889,10 +889,8 @@ fn tcq_frames_follow_the_preset() {
     assert!(!tq.enable_tcq && !tq.choose_tcq_per_frame);
     let base = Levels::by_frame([true, true, false, false]);
     let all = Levels::all(true);
-    assert!(PRESETS[1..8].iter().all(|params| params.tcq == all));
-    let natural = PRESETS[..1].iter().chain(&PRESETS[8..]);
-    let mut base_rows = natural.chain(&SCREEN_PRESETS[..8]);
-    assert!(base_rows.all(|params| params.tcq == base));
+    assert!(PRESETS.iter().all(|params| params.tcq == all));
+    assert!(SCREEN_PRESETS[..8].iter().all(|params| params.tcq == base));
     assert!(
         SCREEN_PRESETS[8..]
             .iter()

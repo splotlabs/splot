@@ -247,8 +247,8 @@ preset_table! {
         tcq:                   frames([
                                [ true; 11],
                                [ true; 11],
-                               [false,  true,  true,  true,  true,  true,  true,  true, false, false, false],
-                               [false,  true,  true,  true,  true,  true,  true,  true, false, false, false]]),
+                               [ true; 11],
+                               [ true; 11]]),
         "Run the quantization trellis in each leaf's final trial during partition search."
         tcq_search_trellis:    [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Run the quantization trellis during luma transform search and before the chroma search."
