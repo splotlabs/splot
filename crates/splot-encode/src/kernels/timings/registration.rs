@@ -65,7 +65,14 @@ impl<'a> Implementation<'a> {
     pub(in crate::kernels) fn offset_row(native: bool, count: usize) -> Self {
         let name = "encoder-sad-row-offsets";
         if native && (3..=5).contains(&count) {
-            Self::new(name, KernelSource::NativeSimd("sse2"))
+            Self::new(
+                name,
+                KernelSource::NativeSimd(if cfg!(target_arch = "aarch64") {
+                    "neon"
+                } else {
+                    "sse2"
+                }),
+            )
         } else if native {
             Self::new(
                 name,
