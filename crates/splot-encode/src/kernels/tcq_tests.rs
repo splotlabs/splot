@@ -424,6 +424,7 @@ pub(in crate::kernels) fn register_trellis(bit_depth: BitDepth, residual: &[i32]
         kernel_timing::fingerprint,
         registration::{Implementation, Workload},
     };
+    use splot_core::tables::conversion::{TX_HEIGHT_LOG2, TX_WIDTH_LOG2};
     use std::hint::black_box;
 
     let idc = match bit_depth {
@@ -431,27 +432,37 @@ pub(in crate::kernels) fn register_trellis(bit_depth: BitDepth, residual: &[i32]
         BitDepth::Ten => BitDepthIdc::Ten,
     };
     let backend = crate::test_simd_backend();
-    let block = tx(0, 0, TxType::DctDct);
-    let matrix = std::array::from_fn::<_, 16, _>(|i| 32 + i as u8);
-    let scan = type_scan(4, 4, TxType::DctDct).unwrap();
-    for (name, span, qm) in [
-        ("dc", 1, None),
-        ("short", 4, None),
-        ("mixed", 8, None),
-        ("matrix", 8, Some(matrix.as_slice())),
+    let matrix = std::array::from_fn::<_, 64, _>(|i| 32 + i as u8);
+    for (size, name, span) in [
+        (0, "zero", 0),
+        (0, "dc", 1),
+        (0, "short", 4),
+        (0, "mixed", 8),
+        (0, "matrix", 8),
+        (1, "mixed", 8),
+        (5, "mixed", 8),
+        (6, "mixed", 8),
+        (6, "matrix", 8),
+        (13, "mixed", 8),
+        (14, "mixed", 8),
     ] {
+        let block = tx(0, size, TxType::DctDct);
+        let (log2_width, log2_height) = (TX_WIDTH_LOG2[size] as u32, TX_HEIGHT_LOG2[size] as u32);
+        let (w, h) = (1 << log2_width, 1 << log2_height);
+        let scan = type_scan(w, h, TxType::DctDct).unwrap();
+        let qm = (name == "matrix").then_some(&matrix[..w * h]);
         let b = RdoqBlock {
             dc_q2: 300,
             ac_q2: 320,
             dq_denom: 2,
             bit_depth,
-            log2_width: 2,
-            log2_height: 2,
+            log2_width,
+            log2_height,
             plane: 0,
             tx_type: TxType::DctDct,
             qm,
         };
-        let mut coeffs = [0i32; 16];
+        let mut coeffs = vec![0i32; w * h];
         for &idx in &scan[..span] {
             let i = usize::from(idx);
             coeffs[i] = if residual[i] < 0 {
@@ -462,16 +473,17 @@ pub(in crate::kernels) fn register_trellis(bit_depth: BitDepth, residual: &[i32]
         }
         let case = Workload::new(
             bit_depth,
-            &format!("tcq/4x4/{name}"),
+            &format!("tcq/{w}x{h}/{name}"),
             "tcq",
             format_args!(
-                r#""shape":[4,4],"scan_length":{span},"matrix":{},"dc_q2":300,"ac_q2":320,"dq_denom":2,"lambda":300,"blocks_per_call":1"#,
+                r#""shape":[{w},{h}],"scan_length":{span},"matrix":{},"dc_q2":300,"ac_q2":320,"dq_denom":2,"lambda":300,"blocks_per_call":1"#,
                 qm.is_some()
             ),
             || {
                 fingerprint(
                     coeffs
-                        .into_iter()
+                        .iter()
+                        .copied()
                         .flat_map(i32::to_le_bytes)
                         .chain(qm.unwrap_or_default().iter().copied()),
                 )
@@ -485,7 +497,7 @@ pub(in crate::kernels) fn register_trellis(bit_depth: BitDepth, residual: &[i32]
                     tcq_syntax(idc),
                     RowCaches::default(),
                     TcqScratch::default(),
-                    [0i32; 16],
+                    vec![0i32; w * h],
                 )
             },
             |(syntax, rows, scratch, levels)| {
