@@ -31,9 +31,6 @@ const DENSE: u8 = 2;
 const PAIR: usize = 32;
 const TILE_ROW: usize = 16;
 
-const TILE: u8 = 0;
-const RESIDUAL: u8 = 1;
-
 static DCT32_ODD_HI: [[i32; 8]; 16] = {
     let mut out = [[0i32; 8]; 16];
     let mut s = 0;
@@ -647,11 +644,9 @@ fn dct16_v4(v: &[__m512i], mask: u32, rnd: __m512i) -> [__m512i; 16] {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn put_col_rows_v4<const OUT: u8>(
+fn put_col_rows_v4(
     tile: &mut [i32; 512],
-    residual: &mut [i32],
     round: Round512,
-    w: usize,
     c: usize,
     (a, b): (usize, usize),
     va: __m512i,
@@ -659,21 +654,6 @@ fn put_col_rows_v4<const OUT: u8>(
 ) {
     let va = round.shift_only(va);
     let vb = round.shift_only(vb);
-    if OUT == RESIDUAL {
-        let low = _mm512_set1_epi32(-256);
-        let high = _mm512_set1_epi32(255);
-        store_i32x16_at(
-            residual,
-            a * w + 16 * c,
-            _mm512_min_epi32(_mm512_max_epi32(va, low), high),
-        );
-        store_i32x16_at(
-            residual,
-            b * w + 16 * c,
-            _mm512_min_epi32(_mm512_max_epi32(vb, low), high),
-        );
-        return;
-    }
     store_i32x8_at(tile, a * TILE_ROW + 8 * c, _mm512_cvtsepi32_epi16(va));
     store_i32x8_at(tile, b * TILE_ROW + 8 * c, _mm512_cvtsepi32_epi16(vb));
 }
@@ -688,18 +668,15 @@ fn used_pairs_v4(mask: u32, len: usize) -> usize {
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 #[expect(
-    clippy::too_many_arguments,
     clippy::many_single_char_names,
     reason = "even half e, odd inputs v, kernel k and odd sum o, as in § 7.15.2.1"
 )]
-fn odd_rows_v4<const H: usize, const P: usize, const OUT: u8, const U: usize>(
+fn odd_rows_v4<const H: usize, const P: usize, const U: usize>(
     e: &[__m512i; H],
     v: &[__m512i],
     k: &[[u32; H]; P],
     tile: &mut [i32; 512],
-    residual: &mut [i32],
     round: Round512,
-    w: usize,
     c: usize,
 ) {
     let lim = U.min(v.len()).min(P);
@@ -708,11 +685,9 @@ fn odd_rows_v4<const H: usize, const P: usize, const OUT: u8, const U: usize>(
         for p in 0..lim {
             o = madd_splat_v4(o, v[p], k[p][n]);
         }
-        put_col_rows_v4::<OUT>(
+        put_col_rows_v4(
             tile,
-            residual,
             round,
-            w,
             c,
             (n, 2 * H - 1 - n),
             _mm512_add_epi32(e[n], o),
@@ -723,13 +698,11 @@ fn odd_rows_v4<const H: usize, const P: usize, const OUT: u8, const U: usize>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn dense_rows_v4<const M: usize, const HM: usize, const OUT: u8, const U: usize>(
+fn dense_rows_v4<const M: usize, const HM: usize, const U: usize>(
     v: &[__m512i; HM],
     k: &[[u32; M]; HM],
     tile: &mut [i32; 512],
-    residual: &mut [i32],
     round: Round512,
-    w: usize,
     c: usize,
 ) {
     let lim = U.min(HM);
@@ -741,18 +714,17 @@ fn dense_rows_v4<const M: usize, const HM: usize, const OUT: u8, const U: usize>
             sa = madd_splat_v4(sa, vp, k[p][2 * m]);
             sb = madd_splat_v4(sb, vp, k[p][2 * m + 1]);
         }
-        put_col_rows_v4::<OUT>(tile, residual, round, w, c, (2 * m, 2 * m + 1), sa, sb);
+        put_col_rows_v4(tile, round, c, (2 * m, 2 * m + 1), sa, sb);
     }
 }
 
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn col_pass_v4<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
+fn col_pass_v4<const M: usize, const HM: usize, const KIND: u8>(
     (k, scale): (&[[u32; M]; HM], i32),
     pairs: &[i32; 16 * PAIR],
     (mask, shift, w): (u32, u32, usize),
     tile: &mut [i32; 512],
-    residual: &mut [i32],
 ) {
     let round = Round512::new(shift);
     let cols16 = (w / 16).clamp(1, 2);
@@ -766,11 +738,9 @@ fn col_pass_v4<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
         match (KIND, M) {
             (IDENTITY, _) => {
                 for q in 0..HM {
-                    put_col_rows_v4::<OUT>(
+                    put_col_rows_v4(
                         tile,
-                        residual,
                         round,
-                        w,
                         c,
                         (2 * q, 2 * q + 1),
                         madd_splat_v4(round.rnd, v[q], scale as u32),
@@ -780,60 +750,35 @@ fn col_pass_v4<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
             }
             (SPLIT, 4) => {
                 let e = dct4_v4(&v, mask, round.rnd);
-                put_col_rows_v4::<OUT>(tile, residual, round, w, c, (0, 3), e[0], e[3]);
-                put_col_rows_v4::<OUT>(tile, residual, round, w, c, (1, 2), e[1], e[2]);
+                put_col_rows_v4(tile, round, c, (0, 3), e[0], e[3]);
+                put_col_rows_v4(tile, round, c, (1, 2), e[1], e[2]);
             }
             (SPLIT, 8) => {
                 let e = dct4_v4(&v, mask, round.rnd);
-                odd_rows_v4::<4, 2, OUT, 2>(
-                    &e,
-                    v.get(2..4).unwrap_or_default(),
-                    &ODD8,
-                    tile,
-                    residual,
-                    round,
-                    w,
-                    c,
-                );
+                odd_rows_v4::<4, 2, 2>(&e, v.get(2..4).unwrap_or_default(), &ODD8, tile, round, c);
             }
             (SPLIT, 16) => {
                 let e = dct8_v4(&v, mask, round.rnd);
                 let odd_v = v.get(4..8).unwrap_or_default();
                 match used_pairs_v4(mask >> 4, 4) {
-                    0..=2 => {
-                        odd_rows_v4::<8, 4, OUT, 2>(&e, odd_v, &ODD16, tile, residual, round, w, c);
-                    }
-                    _ => {
-                        odd_rows_v4::<8, 4, OUT, 4>(&e, odd_v, &ODD16, tile, residual, round, w, c);
-                    }
+                    0..=2 => odd_rows_v4::<8, 4, 2>(&e, odd_v, &ODD16, tile, round, c),
+                    _ => odd_rows_v4::<8, 4, 4>(&e, odd_v, &ODD16, tile, round, c),
                 }
             }
             (SPLIT, _) => {
                 let e = dct16_v4(&v, mask, round.rnd);
                 let odd_v = v.get(8..16).unwrap_or_default();
                 match used_pairs_v4(mask >> 8, 8) {
-                    0..=2 => {
-                        odd_rows_v4::<16, 8, OUT, 2>(
-                            &e, odd_v, &ODD32, tile, residual, round, w, c,
-                        );
-                    }
-                    3..=4 => {
-                        odd_rows_v4::<16, 8, OUT, 4>(
-                            &e, odd_v, &ODD32, tile, residual, round, w, c,
-                        );
-                    }
-                    _ => {
-                        odd_rows_v4::<16, 8, OUT, 8>(
-                            &e, odd_v, &ODD32, tile, residual, round, w, c,
-                        );
-                    }
+                    0..=2 => odd_rows_v4::<16, 8, 2>(&e, odd_v, &ODD32, tile, round, c),
+                    3..=4 => odd_rows_v4::<16, 8, 4>(&e, odd_v, &ODD32, tile, round, c),
+                    _ => odd_rows_v4::<16, 8, 8>(&e, odd_v, &ODD32, tile, round, c),
                 }
             }
             _ => match used_pairs_v4(mask, HM) {
-                0..=2 => dense_rows_v4::<M, HM, OUT, 2>(&v, k, tile, residual, round, w, c),
-                3..=4 => dense_rows_v4::<M, HM, OUT, 4>(&v, k, tile, residual, round, w, c),
-                5..=8 => dense_rows_v4::<M, HM, OUT, 8>(&v, k, tile, residual, round, w, c),
-                _ => dense_rows_v4::<M, HM, OUT, 16>(&v, k, tile, residual, round, w, c),
+                0..=2 => dense_rows_v4::<M, HM, 2>(&v, k, tile, round, c),
+                3..=4 => dense_rows_v4::<M, HM, 4>(&v, k, tile, round, c),
+                5..=8 => dense_rows_v4::<M, HM, 8>(&v, k, tile, round, c),
+                _ => dense_rows_v4::<M, HM, 16>(&v, k, tile, round, c),
             },
         }
     }
@@ -841,17 +786,16 @@ fn col_pass_v4<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn cols_v4<const OUT: u8>(
+fn cols_v4(
     shape: &InverseTransformAdd,
     pairs: &[i32; 16 * PAIR],
     mask: u32,
     tile: &mut [i32; 512],
-    residual: &mut [i32],
 ) {
     let passes = (mask, u32::from(shape.col_shift), shape.w());
     macro_rules! pass {
         ($m:literal, $hm:literal, $kind:expr, $k:expr, $scale:expr) => {
-            col_pass_v4::<$m, $hm, { $kind }, OUT>(($k, $scale), pairs, passes, tile, residual)
+            col_pass_v4::<$m, $hm, { $kind }>(($k, $scale), pairs, passes, tile)
         };
     }
     match shape.passes.1 {
@@ -1909,13 +1853,29 @@ pub(crate) fn transform_u8_v4(
         add_low_dct_u8_v4(shape, pairs, mask, dst, stride);
         return true;
     }
-    cols_v4::<TILE>(shape, pairs, mask, tile, &mut []);
+    cols_v4(shape, pairs, mask, tile);
     if w == 16 {
         add_tile_u8_v4::<16>(tile, h, dst, stride);
     } else {
         add_tile_u8_v4::<32>(tile, h, dst, stride);
     }
     true
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn tile_to_residual_v4(tile: &[i32; 512], (w, h): (usize, usize), residual: &mut [i32]) {
+    let (low, high) = (_mm512_set1_epi32(-256), _mm512_set1_epi32(255));
+    for r in 0..h.min(32) {
+        for c in 0..(w / 16).clamp(1, 2) {
+            let v = _mm512_cvtepi16_epi32(load_i32x8_or_zero(tile, r * TILE_ROW + 8 * c));
+            store_i32x16_at(
+                residual,
+                r * w + 16 * c,
+                _mm512_min_epi32(_mm512_max_epi32(v, low), high),
+            );
+        }
+    }
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -1965,8 +1925,8 @@ pub(crate) fn transform_residual_v4(
     let Some(tile) = staged.first_chunk_mut::<512>() else {
         return false;
     };
-    cols_v4::<RESIDUAL>(shape, pairs, mask, tile, residual);
-    let _ = h;
+    cols_v4(shape, pairs, mask, tile);
+    tile_to_residual_v4(tile, (w, h), residual);
     true
 }
 
@@ -2013,7 +1973,7 @@ pub(crate) fn transform_words_v4(
                 return true;
             }
             if let Some(tile) = staged.first_chunk_mut::<512>() {
-                cols_v4::<TILE>(shape, pairs, mask, tile, &mut []);
+                cols_v4(shape, pairs, mask, tile);
                 if w == 16 {
                     add_tile_u16_v4::<16>(tile, h, dst, stride, max);
                 } else {
