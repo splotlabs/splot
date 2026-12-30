@@ -25,7 +25,7 @@
 //! that level's symbols in the writer's contexts.
 
 mod eob;
-mod fsc;
+pub(super) mod fsc;
 
 pub(crate) use eob::{coded_len, ranks_2d, raster_end, scan_end, short_end};
 pub(crate) use fsc::{FscCosts, rdoq_fsc};
