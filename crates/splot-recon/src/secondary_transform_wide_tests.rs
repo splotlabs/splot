@@ -51,7 +51,7 @@ fn wide_secondary_sums_match_the_8_lane_sums() {
         return;
     };
     let sums = WideKernels::of(v4).ist_8x8_sums;
-    for kernel in IST_8X8_PACKED.iter().flatten().flatten() {
+    for kernel in IST_8X8_PACKED.iter() {
         for wide in [false, true] {
             for (count, seed) in [2, 8, 12, 16, 20, 24, 32].into_iter().zip(1..) {
                 let coefs = coefs(count, wide, seed);
@@ -103,7 +103,7 @@ fn wide_secondary_sums_match_the_8_lane_sums() {
 
 impl crate::wide_kernels::catalog::RegisteredFixture for crate::wide_kernels::IstSumsFn {
     fn cases(row: &crate::wide_kernels::catalog::Row, entry: Option<Self>) {
-        let pairs = &IST_8X8_PACKED[0][0][0].pairs;
+        let pairs = &IST_8X8_PACKED[0].pairs;
         for wide in [false, true] {
             for count in [2, 8, 16, 24, 32] {
                 let coefs = coefs(count, wide, 1);

@@ -204,14 +204,9 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
     if src.len() < (in_rows - 1) * stride + (w - 16) + reach {
         return false;
     }
-    let h_weights = match block.horizontal {
-        Some(taps) => weights_v4(taps),
-        None => [_mm512_setzero_si512(); 4],
-    };
-    let v_weights = match block.vertical {
-        Some(taps) => weights_v4(taps),
-        None => [_mm512_setzero_si512(); 4],
-    };
+    let zero = _mm512_setzero_si512();
+    let h_weights = block.horizontal.map_or([zero; 4], |t| weights_v4(t));
+    let v_weights = block.vertical.map_or([zero; 4], |t| weights_v4(t));
     let put_bias = _mm512_set1_epi32(68);
     let want_values = matches!(sink, Sink::PutWide { .. });
     let mut write = {
@@ -227,7 +222,7 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
                 } => {
                     store_u16x16_at(output, r * *stride + col, clipped(row, *max));
                 }
-                Sink::Prep { output, stride } => {
+                Sink::Prep { output, stride, .. } => {
                     store_i32x16_at(output, r * *stride + col, row);
                 }
                 Sink::PrepNarrow { output, stride } if !DIRECT => {
@@ -366,22 +361,9 @@ pub(crate) fn predict_v4(block: &Block<'_, u16>, sink: &mut Sink<'_>) -> bool {
         && block.w >= 32
         && block.stride > 32
     {
-        let (h_ok, hv) = match block.horizontal {
-            Some(t) => match eighths(t) {
-                Some(x) => (true, Some(x)),
-                None => (false, None),
-            },
-            None => (true, None),
-        };
-        let (v_ok, vv) = match block.vertical {
-            Some(t) => match eighths(t) {
-                Some(x) => (true, Some(x)),
-                None => (false, None),
-            },
-            None => (true, None),
-        };
-        if h_ok && v_ok {
-            match (hv, vv) {
+        let (h, v) = (block.horizontal.map(eighths), block.vertical.map(eighths));
+        if h.is_none_or(|x| x.is_some()) && v.is_none_or(|x| x.is_some()) {
+            match (h.flatten(), v.flatten()) {
                 (Some(hv), Some(vv)) => {
                     return bilinear32_v4::<true, 1>(block, (hv, vv), output, *stride, *max);
                 }

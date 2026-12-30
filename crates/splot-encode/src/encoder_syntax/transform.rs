@@ -440,6 +440,7 @@ impl IntraTileSyntax {
 
     /// The symbols that select `partition` for `leaf`, inverting
     /// `read_luma_tx_partition_type`; `None` when `leaf` cannot code it.
+    #[inline(never)]
     fn tx_partition_steps(
         &self,
         leaf: &LeafBlock,

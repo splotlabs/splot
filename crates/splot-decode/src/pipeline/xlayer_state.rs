@@ -3,7 +3,6 @@
 
 //! Per-extended-layer decode state and global high-level syntax coordination.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use splot_core::annexb::ObuEnvelope;
@@ -307,7 +306,7 @@ impl XLayerTable {
             for (xl, ids) in local_ids.iter_mut().enumerate() {
                 *ids = self.layer_atlases(ExtendedLayerId::from_bits(xl as u8)).map_or(0, |a| a.local_ids);
             }
-            let (mut global_assoc, mut staged_mfhs) = (BTreeMap::new(), BTreeMap::new());
+            let (mut global_assoc, mut staged_mfhs) = (Vec::new(), Vec::new());
             for env in obus {
                 let xl = usize::from(env.header.extended_layer_id.get());
                 match env.header.obu_type {
@@ -320,20 +319,23 @@ impl XLayerTable {
                         let seq = parse_sequence(*env)?;
                         let id = seq.general.seq_lcr_id.get();
                         let is_glob = id != 0 && local_ids[xl] & (1 << id) == 0 && global_maps[usize::from(id)] & (1 << xl) != 0;
-                        global_assoc.insert((xl, seq.general.seq_header_id), is_glob.then_some(env.offset));
+                        let key = (xl, seq.general.seq_header_id);
+                        let val = is_glob.then_some(env.offset);
+                        if let Some((_, slot)) = global_assoc.iter_mut().find(|(k, _)| *k == key) { *slot = val; } else { global_assoc.push((key, val)); }
                     }
                     ObuType::MultiFrameHeader if !env.header.extended_layer_id.is_global() => {
                         let (id, seq) = mfh_sequence_association(*env)?;
-                        staged_mfhs.insert((xl, id), seq);
+                        let key = (xl, id);
+                        if let Some((_, slot)) = staged_mfhs.iter_mut().find(|(k, _)| *k == key) { *slot = seq; } else { staged_mfhs.push((key, seq)); }
                     }
                     ObuType::ClosedLoopKey | ObuType::OpenLoopKey if !env.header.extended_layer_id.is_global() => {
                         if env.payload.first().is_some_and(|b| b & 0x80 == 0) { continue; }
                         let pref = key_frame_activation(*env)?;
                         let seq_id = pref.referenced_sequence_header_id
-                            .or_else(|| staged_mfhs.get(&(xl, pref.cur_mfh_id)).copied())
+                            .or_else(|| staged_mfhs.iter().find(|(k, _)| *k == (xl, pref.cur_mfh_id)).map(|(_, v)| *v))
                             .or_else(|| self.available_mfh_sequence(env.header.extended_layer_id, pref.cur_mfh_id));
                         if let Some(seq_id) = seq_id {
-                            match global_assoc.get(&(xl, seq_id)) {
+                            match global_assoc.iter().find(|(k, _)| *k == (xl, seq_id)).map(|(_, v)| v) {
                                 Some(Some(off)) => return Ok(Some(*off)),
                                 Some(None) => {}
                                 None => {

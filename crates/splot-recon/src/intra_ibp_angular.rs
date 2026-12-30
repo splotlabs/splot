@@ -32,32 +32,28 @@ fn weight_angle(p_angle: u16) -> Result<u16> {
 type IbpWeights = [[u16; IBP_WEIGHT_SIZE]; IBP_WEIGHT_SIZE];
 const ANGLES: usize = (ZONE_1_MAX - IBP_WEIGHT_MIN_ANGLE) as usize;
 
-static IBP_WEIGHT_TABLES: [[IbpWeights; 2]; ANGLES] = {
-    let mut tables = [[[[0; IBP_WEIGHT_SIZE]; IBP_WEIGHT_SIZE]; 2]; ANGLES];
-    let mut angle = 0;
-    while angle < ANGLES {
-        let dy = DR_INTRA_DERIVATIVE[ANGLES - angle] as u64;
-        let mut row = 0;
-        while row < IBP_WEIGHT_SIZE {
-            let mut col = 0;
-            while col < IBP_WEIGHT_SIZE {
-                let y = (col + 1) as u64 * dy;
-                let dist = (row + 1) as u64 * 64 + y;
-                if let Some(den) = NonZeroU64::new(dist) {
-                    let (shift, scale) = reciprocal(den);
-                    let w = round2_unsigned(y * scale as u64, (shift - DIV_LUT_BITS) as u32);
-                    assert!(w <= 128);
-                    tables[angle][0][row][col] = w as u16;
-                    tables[angle][1][col][row] = w as u16;
+static IBP_WEIGHT_TABLES: std::sync::LazyLock<Box<[[IbpWeights; 2]]>> =
+    std::sync::LazyLock::new(|| {
+        let mut tables =
+            vec![[[[0; IBP_WEIGHT_SIZE]; IBP_WEIGHT_SIZE]; 2]; ANGLES].into_boxed_slice();
+        for (angle, pair) in tables.iter_mut().enumerate() {
+            let dy = DR_INTRA_DERIVATIVE[ANGLES - angle] as u64;
+            for row in 0..IBP_WEIGHT_SIZE {
+                for col in 0..IBP_WEIGHT_SIZE {
+                    let y = (col + 1) as u64 * dy;
+                    let dist = (row + 1) as u64 * 64 + y;
+                    if let Some(den) = NonZeroU64::new(dist) {
+                        let (shift, scale) = reciprocal(den);
+                        let w = round2_unsigned(y * scale as u64, (shift - DIV_LUT_BITS) as u32);
+                        assert!(w <= 128);
+                        pair[0][row][col] = w as u16;
+                        pair[1][col][row] = w as u16;
+                    }
                 }
-                col += 1;
             }
-            row += 1;
         }
-        angle += 1;
-    }
-    tables
-};
+        tables
+    });
 
 fn ibp_weight_table(p_angle: u16) -> Result<&'static [IbpWeights; 2]> {
     IBP_WEIGHT_TABLES

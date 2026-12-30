@@ -282,6 +282,7 @@ pub fn subpel_predict_block_compound_intermediate_into_with<
         Ok(output) => Sink::Prep {
             output,
             stride: output_stride,
+            max: params.bit_depth.max_sample(),
         },
         Err(output) => {
             narrow_admitted(reference, params)?;

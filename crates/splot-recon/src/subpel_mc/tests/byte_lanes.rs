@@ -12,16 +12,10 @@ const CELL_DST_STRIDE: usize = 11;
 const CELL_ORIGINS: [usize; 2] = [CELL_SRC_STRIDE + 1, 2 * CELL_SRC_STRIDE];
 
 fn pat_u8(len: usize, width: usize, kind: usize) -> Vec<u8> {
-    match kind {
-        0 => vec![0; len],
-        1 => vec![u8::MAX; len],
-        2 => (0..len)
-            .map(|i| u8::MAX * u8::from((i % width + i / width).is_multiple_of(2)))
-            .collect(),
-        _ => (0..len)
-            .map(|i| ((i * 73 + i / width * 29 + kind * 17) % 256) as u8)
-            .collect(),
-    }
+    pat_u16(len, width, u8::MAX as u16, kind)
+        .into_iter()
+        .map(|v| v as u8)
+        .collect()
 }
 
 fn check_area_sad(planes: [&[u8]; 2], stride: usize, offset: usize, size: [usize; 2]) {
@@ -515,18 +509,22 @@ fn byte_lanes_and_register_cells_match_oracles() {
     check_reg::<u16>(BitDepth::Ten);
 }
 
+fn pat_u16(len: usize, width: usize, max: u16, kind: usize) -> Vec<u16> {
+    match kind {
+        0 => vec![0; len],
+        1 => vec![max; len],
+        2 => (0..len)
+            .map(|i| max * u16::from((i % width + i / width).is_multiple_of(2)))
+            .collect(),
+        _ => (0..len)
+            .map(|i| ((i * 73 + i / width * 29 + kind * 17) % (usize::from(max) + 1)) as u16)
+            .collect(),
+    }
+}
+
 fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
     let (rw, rh, max) = (48usize, 40usize, bd.max_sample());
-    let texs = [
-        vec![0u16; rw * rh],
-        vec![max; rw * rh],
-        (0..rw * rh)
-            .map(|i| max * u16::from((i % rw + i / rw).is_multiple_of(2)))
-            .collect(),
-        (0..rw * rh)
-            .map(|i| ((i * 73 + i / rw * 29) % (usize::from(max) + 1)) as u16)
-            .collect(),
-    ];
+    let texs = [0, 1, 2, 3].map(|k| pat_u16(rw * rh, rw, max, k));
     for tex in &texs {
         let src: Vec<T> = tex.iter().map(|&v| T::try_from_u16(v).unwrap()).collect();
         let view = PlaneSlice::from_contiguous(&src, rw, rh).unwrap();
@@ -670,7 +668,11 @@ fn check_byte_lanes_with(be: SimdBackend) {
                             exp
                         }};
                     }
-                    eq_sink!(0i32, |output| block::Sink::Prep { output, stride: bw });
+                    eq_sink!(0i32, |output| block::Sink::Prep {
+                        output,
+                        stride: bw,
+                        max: 255
+                    });
                     eq_sink!(0i16, |output| block::Sink::PrepNarrow {
                         output,
                         stride: os
@@ -695,16 +697,15 @@ fn check_byte_lanes_with(be: SimdBackend) {
                         .collect();
                     let pred0_n: Vec<i16> = pred0.iter().map(|&v| v as i16).collect();
                     for fwd in [0, 8, 5, 16] {
-                        let mut a0 = vec![9u8; os * bh];
-                        run(
-                            false,
-                            &mut block::Sink::Average {
-                                pred0: &pred0,
-                                forward: fwd,
-                                output: &mut a0,
-                                stride: os,
-                            },
-                        );
+                        let (mut a0, mut f0, mut f1) =
+                            (vec![9u8; os * bh], vec![3u8; os * bh], vec![3u8; os * bh]);
+                        let mut avg = block::Sink::Average {
+                            pred0: &pred0,
+                            forward: fwd,
+                            output: &mut a0,
+                            stride: os,
+                        };
+                        run(false, &mut avg);
                         let an = eq_sink!(9u8, |output| block::Sink::AverageNarrow {
                             pred0: &pred0_n,
                             forward: fwd,
@@ -712,32 +713,19 @@ fn check_byte_lanes_with(be: SimdBackend) {
                             stride: os
                         });
                         assert_eq!(a0, an);
-                        let (mut f0, mut f1, mut first, mut ostg) = (
-                            vec![3u8; os * bh],
-                            vec![3u8; os * bh],
-                            vec![0i16; bw * bh],
-                            vec![0i16; 4096],
-                        );
-                        portable::predict(
-                            be,
-                            &blk,
-                            &mut block::Sink::PrepNarrow {
-                                output: &mut first,
-                                stride: bw,
-                            },
-                            &mut ostg,
-                        );
-                        portable::predict(
-                            be,
-                            &oth,
-                            &mut block::Sink::AverageNarrow {
-                                pred0: &first,
-                                forward: fwd,
-                                output: &mut f0,
-                                stride: os,
-                            },
-                            &mut ostg,
-                        );
+                        let (mut first, mut ostg) = (vec![0i16; bw * bh], vec![0i16; 4096]);
+                        let mut prep_s = block::Sink::PrepNarrow {
+                            output: &mut first,
+                            stride: bw,
+                        };
+                        portable::predict(be, &blk, &mut prep_s, &mut ostg);
+                        let mut avg_n = block::Sink::AverageNarrow {
+                            pred0: &first,
+                            forward: fwd,
+                            output: &mut f0,
+                            stride: os,
+                        };
+                        portable::predict(be, &oth, &mut avg_n, &mut ostg);
                         eight_bit::compound(be, [&blk, &oth], fwd, &mut f1, os);
                         assert_eq!(f0, f1);
                     }

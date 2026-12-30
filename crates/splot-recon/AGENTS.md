@@ -12,6 +12,8 @@ Read the repository root [AGENTS.md](../../AGENTS.md) together with this file.
 - **Arch specializations require proof**: add AVX2 (`x86-64-v3`), NEON (`aarch64`), or Ice Lake AVX-512 versions (using safe `core::arch` intrinsics) only when `scripts/kernel-suite.py` or DynamoRIO proves a win over the generic kernel without regressing either 8-bit or 10-bit.
 - **Zero runtime scalar sample loops**: never add scalar sample-processing code at runtime — not as a fallback, and not for tails, borders, odd widths, or rare modes. Cover edge widths with padded loads and masked or overlapping stores. Scalar sample loops belong only in `#[cfg(test)]` as correctness oracles.
 - **Startup-only SIMD selection**: never probe CPU features or run `fearless_simd::dispatch!` inside kernels; accept `SimdBackend` or an explicit token from startup (`cargo xtask check-simd-policy`).
+- **Avoid combinatorial monomorphization**: never multiply const generics (`width × h_taps × v_taps × Sink`, transform `size × kind × width`, etc.) into dozens of full-kernel clones. Keep hot inner loops specialized only on dimensions proven by benchmarks, and share unified outer/sink/tail dispatch via runtime branches or narrow enums.
+- **Protect L1i, `.rodata`, and scratch footprints**: reserve `#[inline(always)]` for small, measured hot inner loops and isolate large bit-depth/mode dispatch bodies with `#[inline(never)]`; compute large derived mask/weight tables lazily (`OnceLock`) or store compact base forms instead of pre-expanded `.rodata`; store mutually exclusive 8-bit/16-bit scratch buffers in tagged enums (`U8`/`U16`) rather than holding both simultaneously.
 
 ## Storage, Views, and Verification
 

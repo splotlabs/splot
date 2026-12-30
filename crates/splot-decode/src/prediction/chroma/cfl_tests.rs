@@ -123,8 +123,8 @@ mod prediction_fixtures {
     use super::{ReconSample, cfl_predict, cfl_predict_rows};
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     use super::{
-        cfl_native_token_pair, cfl_native_token_single, cfl_predict_pair_u8, cfl_predict_pair_u16,
-        cfl_predict_u8, cfl_predict_u16,
+        cfl_native_token, cfl_predict_pair_u8, cfl_predict_pair_u16, cfl_predict_u8,
+        cfl_predict_u16,
     };
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     use splot_core::simd::{SimdBackend, SimdPolicy};
@@ -173,7 +173,7 @@ mod prediction_fixtures {
                 let fp = |desc: &str| fingerprint(desc.bytes().chain(luma.iter().flat_map(|x| x.to_le_bytes())));
 
                 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                let selected = cfl_native_token_single::<T>(backend, models[0], luma.len());
+                let selected = cfl_native_token::<T>(backend, &[models[0]], luma.len().is_multiple_of(16));
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 let selected: Option<()> = None;
                 let workload = format!("cfl/single/{max}/{shape}");
@@ -209,7 +209,7 @@ mod prediction_fixtures {
                 if selected.is_some() { single(&format!("{workload}/rows"), false); }
 
                 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                let selected_pair = cfl_native_token_pair::<T>(backend, models).filter(|_| width > 0 && luma.len().is_multiple_of(16) && (height.max(1) - 1) * stride + width <= len - 2);
+                let selected_pair = cfl_native_token::<T>(backend, &models, true).filter(|_| width > 0 && luma.len().is_multiple_of(16) && (height.max(1) - 1) * stride + width <= len - 2);
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 let selected_pair: Option<()> = None;
                 let workload = format!("cfl/pair/{max}/{shape}");
@@ -222,7 +222,7 @@ mod prediction_fixtures {
                     let ([mut u, mut v], want) = (initial.clone(), reference.each_ref().map(Vec::as_slice));
                     if !use_native {
                         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                        let native_tokens = models.map(|m| cfl_native_token_single::<T>(backend, m, luma.len()));
+                        let native_tokens = models.map(|m| cfl_native_token::<T>(backend, &[m], luma.len().is_multiple_of(16)));
                         splot_core::with_simd!(backend, simd => {
                             if let (Some(u), Some(v)) = (T::u16_slice_mut(&mut u), T::u16_slice_mut(&mut v)) {
                                 check(label, &fixture, [u, v], want, |[u, v]| {
@@ -288,24 +288,19 @@ mod gather_fixtures {
                     if format != PixelFormat::Yuv420 && !suffix.is_empty() { continue; }
                     let block = cfl_block(x, y, w, h, 16, depth);
                     for filter in 0..3 {
-                        match (format, filter) {
-                            (PixelFormat::Yuv420, 0) => gather::<T, 0>(sel, &frame, block, filter, suffix),
-                            (PixelFormat::Yuv420, 1) => gather::<T, 1>(sel, &frame, block, filter, suffix),
-                            (PixelFormat::Yuv420, 2) => gather::<T, 2>(sel, &frame, block, filter, suffix),
-                            _ => gather::<T, RUNTIME_WEIGHTS>(sel, &frame, block, filter, suffix),
-                        }
+                        gather::<T>(sel, &frame, block, filter, suffix);
                     }
                 }
             }
         }
-        fn gather<T: ReconSample + CflLaneSample, const F: usize>((_, resolved): (SimdPolicy, SimdBackend), frame: &CurrentFrameWorkspace<T>, block: CflBlock, filter: usize, suffix: &str) {
+        fn gather<T: ReconSample + CflLaneSample>((_, resolved): (SimdPolicy, SimdBackend), frame: &CurrentFrameWorkspace<T>, block: CflBlock, filter: usize, suffix: &str) {
             let CflBlock { x, y, width, height, bit_depth, .. } = block;
             let format = frame.info().pixel_format();
             let label = format!("cfl/luma/{bit_depth:?}/{format:?}/filter{filter}{suffix}");
             if !crate::kernel_timing::selected_case(&label) { return; }
             let plane = frame.plane(PlaneId::Y).unwrap();
             let input = plane.samples();
-            let luma = CflLuma::<T, F>::from_plane(format, plane, input, filter).unwrap();
+            let luma = CflLuma::from_plane(format, plane, input, filter).unwrap();
             let (above, left, coeffs) = (y > 0, x > 0, zero_block());
             let planes = [(PlaneId::U, coeffs.view(&[]), NeighbourAvailability::new(above, left, 0, 0))];
             let len = width * (height + 1) + 8;
