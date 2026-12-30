@@ -21,6 +21,7 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], resi
     fsc_magnitudes(depth, residual);
     residual_energy_f32(depth, residual);
     screen_energy(depth, residual);
+    palette_loss(depth, source);
 }
 
 fn fsc_magnitudes(depth: BitDepth, residual: &[i32]) {
@@ -246,6 +247,84 @@ fn screen_energy(depth: BitDepth, residual: &[i32]) {
                     black_box([level, step]),
                 )
                 .map(f32::to_bits)
+            },
+        );
+    }
+}
+
+fn palette_loss(depth: BitDepth, source: &[u16]) {
+    let backend = crate::test_simd_backend();
+    let (level, step, unit) = (1385.0f32, 11.114f32, 16_777_216.0f32 / 373_876.0);
+    let values: [(u32, u16); 64] =
+        core::array::from_fn(|i| (1 + u32::from(source[i + 64] % 31), source[i]));
+    #[cfg(target_arch = "x86_64")]
+    let wide = backend.avx512_token().is_some();
+    #[cfg(not(target_arch = "x86_64"))]
+    let wide = false;
+    for (n, k) in [
+        (3, 2),
+        (7, 4),
+        (9, 8),
+        (15, 8),
+        (16, 8),
+        (17, 8),
+        (31, 8),
+        (32, 8),
+        (63, 8),
+        (64, 8),
+    ] {
+        let values = &values[..n];
+        let mut palette: [u16; 8] = core::array::from_fn(|i| source[i + 128]);
+        let colors = &mut palette[..k];
+        colors.sort_unstable();
+        let colors = &*colors;
+        let case = Workload::new(
+            depth,
+            &format!("palette_loss/{n}/{k}"),
+            "palette-loss",
+            format_args!(
+                r#""values":{n},"colors":{k},"level":{level},"step_log2":{step},"unit":{unit},"blocks_per_call":1"#
+            ),
+            || {
+                fingerprint(
+                    values
+                        .iter()
+                        .flat_map(|&(count, value)| {
+                            count.to_le_bytes().into_iter().chain(value.to_le_bytes())
+                        })
+                        .chain(colors.iter().flat_map(|v| v.to_le_bytes())),
+                )
+            },
+        );
+        let isa = if n > 8 && wide {
+            "avx512"
+        } else {
+            encoder_isa()
+        };
+        case.entry(
+            Implementation::new("encoder-palette-loss", KernelSource::generic(isa)),
+            || (),
+            |()| {
+                values
+                    .iter()
+                    .map(|&(count, value)| {
+                        let distance = f32::from(crate::palette::nearest(colors, value).1);
+                        let energy = distance * distance * unit;
+                        let log2 = energy.to_bits() as i32 as f32 / 8_388_608.0 - 127.0;
+                        count as f32 * energy.min(level + 256.0 * (log2 - step).max(0.0))
+                    })
+                    .sum::<f32>()
+                    .to_bits()
+            },
+            |()| {
+                crate::kernels::palette_loss(
+                    backend,
+                    black_box(values),
+                    black_box(colors),
+                    black_box(unit),
+                    black_box([level, step]),
+                )
+                .to_bits()
             },
         );
     }
