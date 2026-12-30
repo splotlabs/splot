@@ -107,6 +107,12 @@ fn forward(depth: BitDepth, residual: &[i32]) {
         ("forward_transform_2d/8x8/adst-dct", 3, 3, adst, "adst"),
         ("forward_transform_2d/8x16/adst-dct", 3, 4, adst, "adst"),
         ("forward_transform_2d/32x32", 5, 5, dct, "dct"),
+        ("forward_transform_2d/16x32", 4, 5, dct, "dct"),
+        ("forward_transform_2d/32x16", 5, 4, dct, "dct"),
+        ("forward_transform_2d/16x64/paired", 4, 6, dct, "dct"),
+        ("forward_transform_2d/32x64/paired", 5, 6, dct, "dct"),
+        ("forward_transform_2d/64x16/paired", 6, 4, dct, "dct"),
+        ("forward_transform_2d/64x32/paired", 6, 5, dct, "dct"),
         ("forward_transform_2d/64x64/paired", 6, 6, dct, "dct"),
     ] {
         let tx = ForwardTransform2d::new(w, h, row, dct, depth).unwrap();
@@ -150,9 +156,18 @@ fn forward(depth: BitDepth, residual: &[i32]) {
             }
             initial()
         };
+        #[cfg(target_arch = "x86_64")]
+        let wide = tx.wide_token(backend).is_some();
+        #[cfg(not(target_arch = "x86_64"))]
+        let wide = false;
         let implementation =
-            if tx.pairs_samples() && width == 64 && crate::test_simd_backend().name() == "avx512" {
+            if tx.pairs_samples() && (wide || width == 64 && backend.name() == "avx512") {
                 Implementation::new(id, KernelSource::Composite)
+            } else if wide {
+                Implementation::new(
+                    "encoder-forward-sixteen-lane",
+                    KernelSource::generic("avx512"),
+                )
             } else {
                 id.into()
             };
