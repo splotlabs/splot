@@ -7,7 +7,24 @@ use super::super::block::{Block, Sink, Taps};
 use super::super::rows::{self, Average, Out, Prep, Put};
 use super::pairs;
 use core::arch::x86_64::*;
+use core::cell::RefCell;
 use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, u8x16, u8x32};
+
+thread_local! {
+    static STAGE8: RefCell<Vec<__m256i>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn with_stage8<R>(len: usize, f: impl FnOnce(&mut [__m256i]) -> R) -> R {
+    STAGE8.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, _mm256_setzero_si256());
+        }
+        f(&mut buf[..len])
+    })
+}
 
 pub(in crate::subpel_mc) fn fits<T>(block: &Block<'_, T>) -> bool {
     block.w >= 16 || (block.h.is_multiple_of(2) && (block.w == 4 || block.w >= 8))
@@ -247,27 +264,29 @@ impl RowStart for u32 {
     }
 }
 
-macro_rules! shapes {
-    ($key:expr, $max_h:expr, $max_v:expr, $call:ident, $decline:expr) => {
-        shapes!(@ $key, $max_h, $max_v, $call, $decline, [
-            0 0 0, 1 0 1, 2 0 2, 3 0 3, 4 0 4, 5 1 0, 6 1 1, 7 1 2, 8 1 3, 9 1 4,
-            10 2 0, 11 2 1, 12 2 2, 13 2 3, 14 2 4, 15 3 0, 16 3 1, 17 3 2, 18 3 3,
-            19 3 4, 20 4 0, 21 4 1, 22 4 2, 23 4 3, 24 4 4
-        ])
-    };
-    (@ $key:expr, $max_h:expr, $max_v:expr, $call:ident, $decline:expr,
-        [$($k:literal $h:literal $v:literal),*]) => {
-        {
-            let fits = |h, v| h <= $max_h && v <= $max_v;
-            match $key {
-                $($k if fits($h, $v) => $call!($h, $v),)*
-                _ => $decline,
+macro_rules! by_taps {
+    ($n:expr, |$k:ident| $body:expr) => {
+        match $n {
+            1 => {
+                const $k: usize = 1;
+                $body
+            }
+            2 => {
+                const $k: usize = 2;
+                $body
+            }
+            3 => {
+                const $k: usize = 3;
+                $body
+            }
+            _ => {
+                const $k: usize = 4;
+                $body
             }
         }
     };
 }
 
-pub(super) use shapes;
 pub(in crate::subpel_mc) mod cell;
 
 fearless_simd::kernel! {
@@ -353,19 +372,10 @@ still_average!(
 #[inline]
 #[target_feature(enable = "avx2")]
 fn strips<O: LaneOut>(t: Avx2, block: &Block<'_, u8>, out: &mut O) {
-    let key = 5 * pairs(block.horizontal) + pairs(block.vertical);
-    macro_rules! narrow {
-        ($h:literal, $v:literal) => {
-            pair_block::<$h, $v, 4, O>(t, block, out)
-        };
-    }
-    macro_rules! strip {
-        ($h:literal, $v:literal) => {
-            strip_block::<$h, $v, O>(t, block, out)
-        };
-    }
+    let (hc, vc) = (pairs(block.horizontal), pairs(block.vertical));
     match block.w {
-        4 => shapes!(key, 2, 4, narrow, ()),
+        4 if hc <= 2 => pair_block::<4, O>(t, block, (hc, vc), out),
+        4 => {}
         w if w < 16 => {
             let last = w - 8;
             for col in (0..=last).step_by(last.max(1)) {
@@ -374,15 +384,10 @@ fn strips<O: LaneOut>(t: Avx2, block: &Block<'_, u8>, out: &mut O) {
                     w: 8,
                     ..*block
                 };
-                macro_rules! eight {
-                    ($h:literal, $v:literal) => {
-                        pair_block::<$h, $v, 8, Cols<'_, O>>(t, &part, &mut Cols(out, col))
-                    };
-                }
-                shapes!(key, 4, 4, eight, ());
+                pair_block::<8, Cols<'_, O>>(t, &part, (hc, vc), &mut Cols(out, col));
             }
         }
-        _ => shapes!(key, 4, 4, strip, ()),
+        _ => strip_block::<O>(t, block, (hc, vc), out),
     }
 }
 
@@ -498,46 +503,149 @@ fn horizontal_value<const V: usize>(put: bool, sums: __m256i) -> __m256i {
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn strip_block<const H: usize, const V: usize, O: LaneOut>(
+fn h_stage_16<const H: usize>(
     t: Avx2,
-    block: &Block<'_, u8>,
+    src: &[u8],
+    st: usize,
+    filter: &Horizontal,
+    dst: &mut [__m256i],
+) -> bool {
+    let Some((last_slot, slots)) = dst.split_last_mut() else {
+        return false;
+    };
+    let span = slots.len() * st;
+    if st < 24 {
+        return false;
+    }
+    let Some((body, last)) = src.get(..span + 24).and_then(|w| w.split_at_checked(span)) else {
+        return false;
+    };
+    let eval = |row: &[u8]| -> Option<__m256i> {
+        let lo = load16(t, row.first_chunk::<16>()?);
+        let hi = load16(t, row.get(8..)?.first_chunk::<16>()?);
+        Some(horizontal_value::<1>(
+            false,
+            filter.sums::<H>(_mm256_set_m128i(hi, lo)),
+        ))
+    };
+    for (row, slot) in body.chunks_exact(st).zip(slots) {
+        let Some(v) = eval(row) else { return false };
+        *slot = v;
+    }
+    let Some(v) = eval(last) else { return false };
+    *last_slot = v;
+    true
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn v_stage_16<O: LaneOut, const V: usize>(
+    t: Avx2,
+    stage: &[__m256i],
+    words: &[__m256i; 4],
+    (col, bh): (usize, usize),
     out: &mut O,
 ) {
-    let reach = if H > 0 { 24 } else { 16 };
-    let filter = Horizontal::new::<16, H>(t, block.horizontal.unwrap_or(&SKIPPED));
-    let (bytes, words) = weights::<V>(block.vertical);
-    let (put, forward) = (O::PUT, out.forward());
-    let line = |row: &[u8]| -> Option<__m256i> {
-        let low = load16(t, row.first_chunk::<16>()?);
-        if H == 0 {
-            return Some(if V == 0 {
-                _mm256_cvtepu8_epi16(low)
-            } else {
-                _mm256_permute4x64_epi64::<0b01_01_00_00>(_mm256_castsi128_si256(low))
-            });
-        }
-        let high = load16(t, row.get(8..)?.first_chunk::<16>()?);
-        let sums = filter.sums::<H>(_mm256_set_m128i(high, low));
-        Some(horizontal_value::<V>(put, sums))
+    let Some((head, tail)) = stage.split_at_checked(2 * V - 1) else {
+        return;
     };
-    let vertical = |phase: usize, ring: &[__m256i; 8], next: __m256i| -> __m256i {
-        let tap = |k: usize| {
-            if k + 1 < 2 * V {
-                ring[(phase + k) % (2 * V)]
-            } else {
-                next
-            }
-        };
-        match (H, V) {
-            (_, 0) if H > 0 || put => next,
-            (0, 0) => _mm256_slli_epi16::<4>(next),
-            (0, _) => byte_value::<V>(put, &bytes, tap),
-            _ => word_value::<H, V>(put, &words, tap),
-        }
+    let Some((&last_next, body)) = tail.split_last() else {
+        return;
     };
+    let (forward, zero) = (out.forward(), _mm256_setzero_si256());
+    let Some((targets, last)) = out.rows(col, 16, bh) else {
+        return;
+    };
+    let mut ring = [zero; 8];
+    ring[..2 * V - 1].copy_from_slice(head);
+    macro_rules! step {
+        ($row:expr, $next:expr) => {{
+            let tap = |k: usize| if k + 1 < 2 * V { ring[k] } else { $next };
+            let vals = word_value::<1, V>(O::PUT, words, tap);
+            store16(t, O::row($row), vals, forward);
+        }};
+    }
+    for (&next, row) in body.iter().zip(targets) {
+        step!(row, next);
+        ring = [
+            ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], zero,
+        ];
+        ring[2 * V - 2] = next;
+    }
+    step!(last, last_next);
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn strip_block<O: LaneOut>(t: Avx2, block: &Block<'_, u8>, (hc, vc): (usize, usize), out: &mut O) {
+    let (put, forward, zero) = (O::PUT, out.forward(), _mm256_setzero_si256());
     let emit = |row: O::Row<'_>, values: __m256i| store16(t, O::row(row), values, forward);
-    let zero = _mm256_setzero_si256();
-    rows::strips::<u8, _, _, O, V>(block, out, (16, reach), zero, line, vertical, emit);
+    if hc > 0 && vc > 0 {
+        let words = weights::<4>(block.vertical).1;
+        let filter = by_taps!(hc, |H| Horizontal::new::<16, H>(
+            t,
+            block.horizontal.unwrap_or(&SKIPPED)
+        ));
+        let (bw, bh, st) = (block.w, block.h, block.stride);
+        with_stage8(bh + 2 * vc - 1, |stg| {
+            for col in (0..bw).step_by(16).map(|c| c.min(bw - 16)) {
+                let Some(src) = block.source.get(block.origin + col..) else {
+                    return;
+                };
+                if !by_taps!(hc, |H| h_stage_16::<H>(t, src, st, &filter, stg)) {
+                    return;
+                }
+                by_taps!(vc, |V| v_stage_16::<O, V>(t, stg, &words, (col, bh), out));
+            }
+        });
+        return;
+    }
+    if vc == 0 {
+        if hc == 0 {
+            let line = |row: &[u8]| Some(_mm256_cvtepu8_epi16(load16(t, row.first_chunk::<16>()?)));
+            let vert = |_: usize, _: &[__m256i; 8], next| {
+                if put {
+                    next
+                } else {
+                    _mm256_slli_epi16::<4>(next)
+                }
+            };
+            rows::strips::<u8, _, _, O, 0>(block, out, (16, 16), zero, line, vert, emit);
+            return;
+        }
+        by_taps!(hc, |H| {
+            let filter = Horizontal::new::<16, H>(t, block.horizontal.unwrap_or(&SKIPPED));
+            let line = |row: &[u8]| {
+                let lo = load16(t, row.first_chunk::<16>()?);
+                let hi = load16(t, row.get(8..)?.first_chunk::<16>()?);
+                Some(horizontal_value::<0>(
+                    put,
+                    filter.sums::<H>(_mm256_set_m128i(hi, lo)),
+                ))
+            };
+            rows::strips::<u8, _, _, O, 0>(block, out, (16, 24), zero, line, |_, _, x| x, emit);
+        });
+        return;
+    }
+    by_taps!(vc, |V| {
+        let (bytes, _) = weights::<V>(block.vertical);
+        let line = |row: &[u8]| {
+            let low = load16(t, row.first_chunk::<16>()?);
+            Some(_mm256_permute4x64_epi64::<0b01_01_00_00>(
+                _mm256_castsi128_si256(low),
+            ))
+        };
+        let vert = |ph: usize, ring: &[__m256i; 8], next| {
+            byte_value::<V>(put, &bytes, |k| {
+                if k + 1 < 2 * V {
+                    ring[(ph + k) % (2 * V)]
+                } else {
+                    next
+                }
+            })
+        };
+        rows::strips::<u8, _, _, O, V>(block, out, (16, 16), zero, line, vert, emit);
+    });
 }
 
 macro_rules! store_pair {
@@ -587,39 +695,73 @@ macro_rules! store_pair {
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn pair_block<const H: usize, const V: usize, const C: usize, O: LaneOut>(
+fn h_stage_pair<const C: usize, const H: usize>(
     t: Avx2,
     block: &Block<'_, u8>,
-    out: &mut O,
-) {
-    let filter = Horizontal::new::<C, H>(t, block.horizontal.unwrap_or(&SKIPPED));
-    let (bytes, words) = weights::<V>(block.vertical);
-    let forward = out.forward();
-    let word = |row: &[u8]| Some(i64::from_le_bytes(*row.first_chunk::<8>()?));
-    let line = |a: &[u8], b: &[u8]| -> Option<__m256i> {
-        let rows = if C == 8 {
-            if H == 0 && V == 0 {
-                return Some(_mm256_cvtepu8_epi16(_mm_set_epi64x(word(b)?, word(a)?)));
-            }
+    filter: &Horizontal,
+    dst: &mut [__m256i],
+) -> bool {
+    let st = block.stride;
+    if st < 2 * C || dst.is_empty() {
+        return false;
+    }
+    let Some(span) = rows::span(2 * st, dst.len()) else {
+        return false;
+    };
+    let Some((source, last)) = rows::rows(block.source, block.origin, span, 2 * C) else {
+        return false;
+    };
+    let Some((last_slot, slots)) = dst.split_last_mut() else {
+        return false;
+    };
+    let eval = |a: &[u8], b: &[u8]| -> Option<__m256i> {
+        let raw = if C == 8 {
             _mm256_set_m128i(
                 load16(t, b.first_chunk::<16>()?),
                 load16(t, a.first_chunk::<16>()?),
             )
         } else {
-            if H == 0 {
-                let word = |row: &[u8]| Some(i32::from_le_bytes(*row.first_chunk::<4>()?));
-                let bytes = _mm_set_epi32(0, 0, word(b)?, word(a)?);
-                return Some(_mm256_castsi128_si256(_mm_cvtepu8_epi16(bytes)));
-            }
+            let word = |row: &[u8]| Some(i64::from_le_bytes(*row.first_chunk::<8>()?));
             _mm256_castsi128_si256(_mm_set_epi64x(word(b)?, word(a)?))
         };
-        if H == 0 {
-            return Some(rows);
-        }
-        let sums = filter.sums::<H>(rows);
-        Some(horizontal_value::<V>(O::PUT, sums))
+        Some(horizontal_value::<1>(false, filter.sums::<H>(raw)))
     };
-    let vertical = |ring: &[__m256i; 4], next: __m256i| -> __m256i {
+    for (pair_row, slot) in source.zip(slots) {
+        let Some(v) = pair_row.get(st..).and_then(|b| eval(pair_row, b)) else {
+            return false;
+        };
+        *slot = v;
+    }
+    let Some(v) = eval(last, last) else {
+        return false;
+    };
+    *last_slot = v;
+    true
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn v_stage_pair<const C: usize, O: LaneOut, const V: usize>(
+    t: Avx2,
+    stage: &[__m256i],
+    words: &[__m256i; 4],
+    bh: usize,
+    out: &mut O,
+) {
+    let Some((head, tail)) = stage.split_at_checked(V) else {
+        return;
+    };
+    let (forward, zero) = (out.forward(), _mm256_setzero_si256());
+    let Some((mut targets, target)) = out.rows(0, 4, bh) else {
+        return;
+    };
+    let mut target = Some(target);
+    let mut ring = [zero; 4];
+    ring[..V].copy_from_slice(head);
+    for &next in tail {
+        let (Some(a), Some(b)) = (targets.next(), targets.next().or_else(|| target.take())) else {
+            return;
+        };
         let pair = |k: usize| if k < V { ring[k] } else { next };
         let tap = |k: usize| {
             if k.is_multiple_of(2) {
@@ -630,18 +772,136 @@ fn pair_block<const H: usize, const V: usize, const C: usize, O: LaneOut>(
                 _mm256_alignr_epi8::<8>(pair(k / 2 + 1), pair(k / 2))
             }
         };
-        match (H, V) {
-            (_, 0) if H > 0 || O::PUT => next,
-            (0, 0) => _mm256_slli_epi16::<4>(next),
-            (0, _) if C == 8 => byte_value::<V>(O::PUT, &bytes, tap),
-            _ => word_value::<H, V>(O::PUT, &words, tap),
-        }
-    };
+        let vals = word_value::<1, V>(O::PUT, words, tap);
+        store_pair!(t, C, O::row(a), O::row(b), vals, forward);
+        ring = [ring[1], ring[2], ring[3], zero];
+        ring[V - 1] = next;
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn pair_block<const C: usize, O: LaneOut>(
+    t: Avx2,
+    block: &Block<'_, u8>,
+    (hc, vc): (usize, usize),
+    out: &mut O,
+) {
+    let (forward, zero) = (out.forward(), _mm256_setzero_si256());
+    if hc > 0 && vc > 0 {
+        let words = weights::<4>(block.vertical).1;
+        let filter = by_taps!(hc, |H| Horizontal::new::<C, H>(
+            t,
+            block.horizontal.unwrap_or(&SKIPPED)
+        ));
+        with_stage8(block.h / 2 + vc, |stg| {
+            let ok = match hc {
+                1 => h_stage_pair::<C, 1>(t, block, &filter, stg),
+                2 => h_stage_pair::<C, 2>(t, block, &filter, stg),
+                3 if C == 8 => h_stage_pair::<C, 3>(t, block, &filter, stg),
+                _ if C == 8 => h_stage_pair::<C, 4>(t, block, &filter, stg),
+                _ => h_stage_pair::<C, 2>(t, block, &filter, stg),
+            };
+            if ok {
+                by_taps!(vc, |V| v_stage_pair::<C, O, V>(
+                    t, stg, &words, block.h, out
+                ));
+            }
+        });
+        return;
+    }
+    let word8 = |row: &[u8]| Some(i64::from_le_bytes(*row.first_chunk::<8>()?));
     let emit = |a: O::Row<'_>, b: O::Row<'_>, values: __m256i| {
         store_pair!(t, C, O::row(a), O::row(b), values, forward);
     };
-    let zero = _mm256_setzero_si256();
-    rows::pairs::<u8, _, _, O, V>(block, out, 2 * C, zero, line, vertical, emit);
+    if vc == 0 {
+        if hc == 0 {
+            let line = |a: &[u8], b: &[u8]| -> Option<__m256i> {
+                if C == 8 {
+                    Some(_mm256_cvtepu8_epi16(_mm_set_epi64x(word8(b)?, word8(a)?)))
+                } else {
+                    let w4 = |row: &[u8]| Some(i32::from_le_bytes(*row.first_chunk::<4>()?));
+                    Some(_mm256_castsi128_si256(_mm_cvtepu8_epi16(_mm_set_epi32(
+                        0,
+                        0,
+                        w4(b)?,
+                        w4(a)?,
+                    ))))
+                }
+            };
+            let vert = |_: &[__m256i; 4], next| {
+                if O::PUT {
+                    next
+                } else {
+                    _mm256_slli_epi16::<4>(next)
+                }
+            };
+            rows::pairs::<u8, _, _, O, 0>(block, out, 2 * C, zero, line, vert, emit);
+            return;
+        }
+        macro_rules! run_h {
+            ($h:literal) => {{
+                let filter = Horizontal::new::<C, $h>(t, block.horizontal.unwrap_or(&SKIPPED));
+                let line = |a: &[u8], b: &[u8]| -> Option<__m256i> {
+                    let rows = if C == 8 {
+                        _mm256_set_m128i(
+                            load16(t, b.first_chunk::<16>()?),
+                            load16(t, a.first_chunk::<16>()?),
+                        )
+                    } else {
+                        _mm256_castsi128_si256(_mm_set_epi64x(word8(b)?, word8(a)?))
+                    };
+                    Some(horizontal_value::<0>(O::PUT, filter.sums::<$h>(rows)))
+                };
+                rows::pairs::<u8, _, _, O, 0>(block, out, 2 * C, zero, line, |_, x| x, emit);
+            }};
+        }
+        match hc {
+            1 => run_h!(1),
+            2 => run_h!(2),
+            3 if C == 8 => run_h!(3),
+            _ if C == 8 => run_h!(4),
+            _ => run_h!(2),
+        }
+        return;
+    }
+    by_taps!(vc, |V| {
+        let (bytes, words) = weights::<V>(block.vertical);
+        let line = |a: &[u8], b: &[u8]| -> Option<__m256i> {
+            if C == 8 {
+                Some(_mm256_set_m128i(
+                    load16(t, b.first_chunk::<16>()?),
+                    load16(t, a.first_chunk::<16>()?),
+                ))
+            } else {
+                let w4 = |row: &[u8]| Some(i32::from_le_bytes(*row.first_chunk::<4>()?));
+                Some(_mm256_castsi128_si256(_mm_cvtepu8_epi16(_mm_set_epi32(
+                    0,
+                    0,
+                    w4(b)?,
+                    w4(a)?,
+                ))))
+            }
+        };
+        let vert = |ring: &[__m256i; 4], next: __m256i| -> __m256i {
+            let pair = |k: usize| if k < V { ring[k] } else { next };
+            let tap = |k: usize| {
+                if k.is_multiple_of(2) {
+                    pair(k / 2)
+                } else if C == 8 {
+                    _mm256_permute2x128_si256::<0x21>(pair(k / 2), pair(k / 2 + 1))
+                } else {
+                    _mm256_alignr_epi8::<8>(pair(k / 2 + 1), pair(k / 2))
+                }
+            };
+            if C == 8 {
+                byte_value::<V>(O::PUT, &bytes, tap)
+            } else {
+                word_value::<0, V>(O::PUT, &words, tap)
+            }
+        };
+        rows::pairs::<u8, _, _, O, V>(block, out, 2 * C, zero, line, vert, emit);
+    });
 }
 
 enum Row<'r> {
