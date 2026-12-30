@@ -345,19 +345,13 @@ pub(crate) fn read_lossless_tx_size(
         size_group: lossless_tx_size_group(bs),
         is_inter: usize::from(is_inter),
     };
-    Ok(
-        if read_symbol(
-            wu.cdf_mut().tile_cdfs_mut(),
-            symbols,
-            sel,
-            "lossless_tx_size",
-        )? != 0
-        {
-            lossless_max_tx_size(bs)
-        } else {
-            TX_4X4
-        },
-    )
+    let cdfs = wu.cdf_mut().tile_cdfs_mut();
+    let use_max = read_symbol(cdfs, symbols, sel, "lossless_tx_size")? != 0;
+    Ok(if use_max {
+        lossless_max_tx_size(bs)
+    } else {
+        TX_4X4
+    })
 }
 
 fn read_palette_colors_y(
@@ -368,11 +362,8 @@ fn read_palette_colors_y(
     size: usize,
     bd: u32,
 ) -> Res<[u16; PALETTE_MAX_SIZE]> {
-    let ((cache, cache_len), mut colors, mut idx) = (
-        edges.palette_cache(br, bc),
-        [0u16; PALETTE_MAX_SIZE],
-        0usize,
-    );
+    let (cache, cache_len) = edges.palette_cache(br, bc);
+    let (mut colors, mut idx) = ([0u16; PALETTE_MAX_SIZE], 0usize);
     for &cached in cache.iter().take(cache_len) {
         if idx >= size {
             break;
@@ -390,10 +381,8 @@ fn read_palette_colors_y(
             let max_s = (1u32 << bd) - 1;
             let mut range = max_s.saturating_sub(u32::from(colors[idx - 1]));
             while idx < size {
-                let (delta, prev) = (
-                    read_lit(symbols, bits, "intra_palette_delta")? + 1,
-                    u32::from(colors[idx - 1]),
-                );
+                let delta = read_lit(symbols, bits, "intra_palette_delta")? + 1;
+                let prev = u32::from(colors[idx - 1]);
                 let val = prev.saturating_add(delta).min(max_s);
                 colors[idx] = val as u16;
                 range = range.saturating_sub(val.saturating_sub(prev));
@@ -402,7 +391,13 @@ fn read_palette_colors_y(
             }
         }
     }
-    colors[..size].sort_unstable();
+    for i in 1..size {
+        let mut j = i;
+        while j > 0 && colors[j] < colors[j - 1] {
+            colors.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     Ok(colors)
 }
 

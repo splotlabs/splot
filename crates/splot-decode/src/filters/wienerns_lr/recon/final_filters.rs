@@ -353,9 +353,10 @@ def_fns! {
         }
         Ok(filtered)
     };
+    pub(crate) fn sort_lr_source_blocks(blocks: &mut [WienerNsLrSourceBlock]) => blocks.sort_unstable_by_key(|b| (b.plane, b.y, b.x));
     pub(crate) fn lr_source_blocks_by_plane(mut blocks: Vec<WienerNsLrSourceBlock>) -> (Vec<WienerNsLrSourceBlock>, [usize; 2]) => {
         blocks.retain(|b| b.plane < 3);
-        blocks.sort_unstable_by_key(|b| (b.plane, b.y, b.x));
+        sort_lr_source_blocks(&mut blocks);
         let (y_end, u_end) = (blocks.partition_point(|b| b.plane < 1), blocks.partition_point(|b| b.plane < 2));
         (blocks, [y_end, u_end])
     };
