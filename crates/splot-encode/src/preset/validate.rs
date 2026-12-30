@@ -94,18 +94,31 @@ impl PresetParams {
         }
     }
 
-    /// The chroma delta of all frames, which takes half of [`Self::tcq_qindex_offset`]
-    /// back: TCQ codes luma only, so a larger chroma step has no lower distortion
-    /// that pays for it. All of it back would cost luma more than chroma gains.
+    /// The steps of the TCQ `offset` of a frame that chroma takes. TCQ codes luma
+    /// only, so no lower distortion pays for a larger chroma step, and chroma takes
+    /// half of it. The rows that favor chroma with `chroma_lambda_pct` keep 2 steps:
+    /// with less, luma loses more there than chroma gains.
+    fn tcq_chroma_steps(&self, offset: u16) -> u16 {
+        if self.chroma_lambda_pct < 80 {
+            offset.min(2)
+        } else {
+            offset / 2
+        }
+    }
+
+    /// The chroma delta of all frames, which takes the steps of
+    /// [`Self::tcq_qindex_offset`] back that chroma does not take.
     pub(crate) fn base_uv_delta_q(&self, bit_depth: BitDepth) -> i8 {
-        -(self.tcq_qindex_offset(bit_depth) as i8 / 2)
+        let offset = self.tcq_qindex_offset(bit_depth);
+        -((offset - self.tcq_chroma_steps(offset)) as i8)
     }
 
     /// The plane quantizer deltas of a frame that adds `tcq_offset` to `base_q_idx`,
-    /// of which chroma takes half.
+    /// of which chroma takes [`Self::tcq_chroma_steps`].
     pub(crate) fn frame_delta_q(&self, bit_depth: BitDepth, tcq_offset: u16) -> [i8; 3] {
         let [y, u, v] = self.plane_delta_q();
-        let uv = self.base_uv_delta_q(bit_depth) + (tcq_offset - tcq_offset / 2) as i8;
+        let back = tcq_offset - self.tcq_chroma_steps(tcq_offset);
+        let uv = self.base_uv_delta_q(bit_depth) + back as i8;
         let [u, v] = [u, v].map(|delta| (delta - uv).min(MAX_FRAME_DELTA_Q));
         [y, u, v]
     }
