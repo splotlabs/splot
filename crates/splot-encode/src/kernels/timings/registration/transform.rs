@@ -130,6 +130,10 @@ fn lossless(depth: BitDepth, source: &[u16]) {
 fn screen_energy(depth: BitDepth, residual: &[i32]) {
     let backend = crate::test_simd_backend();
     let (level, step, unit) = (1385.0f32, 11.114f32, 16_777_216.0f32 / 373_876.0);
+    #[cfg(target_arch = "x86_64")]
+    let wide = backend.avx512_token().is_some();
+    #[cfg(not(target_arch = "x86_64"))]
+    let wide = false;
     for n in [16, 32, 64, 128, 256, 512, 1024, 4096] {
         let values = &residual[..n];
         let case = Workload::new(
@@ -141,7 +145,7 @@ fn screen_energy(depth: BitDepth, residual: &[i32]) {
             ),
             || fingerprint(values.iter().copied().flat_map(i32::to_le_bytes)),
         );
-        let isa = if n >= 64 && backend.name() == "avx512" {
+        let isa = if n >= 64 && wide {
             "avx512"
         } else {
             encoder_isa()
