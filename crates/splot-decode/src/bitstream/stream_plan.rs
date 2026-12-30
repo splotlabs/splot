@@ -117,13 +117,17 @@ pub_structs! {
     }
     /// Source, container, or runtime bitstream issue observed while decoding.
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct DecodeSourceIssue {
+    pub struct DecodeSourceIssue { inner: Box<DecodeSourceIssueInner> }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct DecodeSourceIssueInner {
         kind: DecodeSourceIssueKind, rule_id: Option<&'static str>, spec_section: Option<&'static str>,
         offset: Option<ByteOffset>, frame_index: Option<usize>, message: String,
     }
     /// Unsupported structure metadata for stream traversal.
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct DecodeUnsupportedStructure {
+    pub struct DecodeUnsupportedStructure { inner: Box<DecodeUnsupportedStructureInner> }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct DecodeUnsupportedStructureInner {
         reason: DecodeUnsupportedReason, obu_type: ObuType, offset: ByteOffset,
         spec_section: &'static str, message: &'static str,
     }
@@ -330,39 +334,41 @@ impl DecodePlannedObu {
 }
 
 macro_rules! issue_ctors {
-    ($($name:ident => $kind:ident;)*) => {$(pub(crate) const fn $name(offset: ByteOffset, spec: &'static str, msg: String) -> Self { Self::new(DecodeSourceIssueKind::$kind, None, Some(spec), Some(offset), None, msg) })*};
-    (framed $($name:ident => $kind:ident;)*) => {$(pub(crate) const fn $name(offset: ByteOffset, frame: Option<usize>, spec: &'static str, msg: String) -> Self { Self::new(DecodeSourceIssueKind::$kind, None, Some(spec), Some(offset), frame, msg) })*};
+    ($($name:ident => $kind:ident;)*) => {$(#[cold] #[inline(never)] pub(crate) fn $name(offset: ByteOffset, spec: &'static str, msg: String) -> Self { Self::new(DecodeSourceIssueKind::$kind, None, Some(spec), Some(offset), None, msg) })*};
+    (framed $($name:ident => $kind:ident;)*) => {$(#[cold] #[inline(never)] pub(crate) fn $name(offset: ByteOffset, frame: Option<usize>, spec: &'static str, msg: String) -> Self { Self::new(DecodeSourceIssueKind::$kind, None, Some(spec), Some(offset), frame, msg) })*};
 }
 
 impl DecodeSourceIssue {
     fn_items! {
-        pub(crate) const fn new(kind: DecodeSourceIssueKind, rule_id: Option<&'static str>, spec_section: Option<&'static str>, offset: Option<ByteOffset>, frame_index: Option<usize>, message: String) -> Self => Self { kind, rule_id, spec_section, offset, frame_index, message };
+        #[cold] #[inline(never)]
+        pub(crate) fn new(kind: DecodeSourceIssueKind, rule_id: Option<&'static str>, spec_section: Option<&'static str>, offset: Option<ByteOffset>, frame_index: Option<usize>, message: String) -> Self => Self { inner: Box::new(DecodeSourceIssueInner { kind, rule_id, spec_section, offset, frame_index, message }) };
     }
     issue_ctors! { sequence_header_parse => SequenceHeaderParseError; sequence_header_conformance => SequenceHeaderConformanceError; obu_payload_parse => ObuPayloadParseError; tile_payload => TilePayloadParseError; }
     issue_ctors! { framed frame_header_conformance => FrameHeaderConformanceError; frame_unit_conformance => FrameUnitConformanceError; }
     pub_getters! {
-        "Source issue category." #[must_use] const fn kind(&self) -> DecodeSourceIssueKind => self.kind;
-        "Source parser rule id, when the parser exposes one." #[must_use] const fn rule_id(&self) -> Option<&'static str> => self.rule_id;
-        "AV2 section associated with the issue, when known." #[must_use] const fn spec_section(&self) -> Option<&'static str> => self.spec_section;
-        "Source byte offset, when known." #[must_use] const fn offset(&self) -> Option<ByteOffset> => self.offset;
-        "IVF frame index, when the issue is frame-local." #[must_use] const fn frame_index(&self) -> Option<usize> => self.frame_index;
-        "Human-readable source parser message." #[must_use] fn message(&self) -> &str => &self.message;
+        "Source issue category." #[must_use] fn kind(&self) -> DecodeSourceIssueKind => self.inner.kind;
+        "Source parser rule id, when the parser exposes one." #[must_use] fn rule_id(&self) -> Option<&'static str> => self.inner.rule_id;
+        "AV2 section associated with the issue, when known." #[must_use] fn spec_section(&self) -> Option<&'static str> => self.inner.spec_section;
+        "Source byte offset, when known." #[must_use] fn offset(&self) -> Option<ByteOffset> => self.inner.offset;
+        "IVF frame index, when the issue is frame-local." #[must_use] fn frame_index(&self) -> Option<usize> => self.inner.frame_index;
+        "Human-readable source parser message." #[must_use] fn message(&self) -> &str => &self.inner.message;
     }
 }
 
 impl fmt::Display for DecodeSourceIssue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match (self.rule_id, self.offset, self.frame_index) {
+        let i = &*self.inner;
+        match (i.rule_id, i.offset, i.frame_index) {
             (Some(r), Some(o), Some(fi)) => write!(
                 f,
                 "{:?} ({r}) in IVF frame {fi} at byte {o}: {}",
-                self.kind, self.message
+                i.kind, i.message
             ),
             (Some(r), Some(o), None) => {
-                write!(f, "{:?} ({r}) at byte {o}: {}", self.kind, self.message)
+                write!(f, "{:?} ({r}) at byte {o}: {}", i.kind, i.message)
             }
-            (_, _, Some(fi)) => write!(f, "{:?} in IVF frame {fi}: {}", self.kind, self.message),
-            _ => write!(f, "{:?}: {}", self.kind, self.message),
+            (_, _, Some(fi)) => write!(f, "{:?} in IVF frame {fi}: {}", i.kind, i.message),
+            _ => write!(f, "{:?}: {}", i.kind, i.message),
         }
     }
 }
@@ -394,14 +400,33 @@ macro_rules! impl_display_as_str {
 impl_display_as_str!(DecodeSourceIssueKind, DecodeUnsupportedReason);
 
 impl DecodeUnsupportedStructure {
+    #[cold]
+    #[inline(never)]
+    fn new(
+        reason: DecodeUnsupportedReason,
+        obu_type: ObuType,
+        offset: ByteOffset,
+        spec_section: &'static str,
+        message: &'static str,
+    ) -> Self {
+        Self {
+            inner: Box::new(DecodeUnsupportedStructureInner {
+                reason,
+                obu_type,
+                offset,
+                spec_section,
+                message,
+            }),
+        }
+    }
     pub_getters! {
         "Stable decoder diagnostic rule id for diagnostic adaptation." #[must_use] const fn rule_id(&self) -> &'static str => UNSUPPORTED_FEATURE_RULE_ID;
         "Feature ID that owns this unsupported result." #[must_use] const fn feature_id(&self) -> &'static str => DECODE_STREAM_STATE_FEATURE_ID;
-        "Stable unsupported reason." #[must_use] const fn reason(&self) -> DecodeUnsupportedReason => self.reason;
-        "OBU type that triggered the unsupported result." #[must_use] const fn obu_type(&self) -> ObuType => self.obu_type;
-        "OBU byte offset that triggered the unsupported result." #[must_use] const fn offset(&self) -> ByteOffset => self.offset;
-        "AV2 spec section associated with the unsupported result." #[must_use] const fn spec_section(&self) -> &'static str => self.spec_section;
-        "Human-readable unsupported result." #[must_use] const fn message(&self) -> &'static str => self.message;
+        "Stable unsupported reason." #[must_use] fn reason(&self) -> DecodeUnsupportedReason => self.inner.reason;
+        "OBU type that triggered the unsupported result." #[must_use] fn obu_type(&self) -> ObuType => self.inner.obu_type;
+        "OBU byte offset that triggered the unsupported result." #[must_use] fn offset(&self) -> ByteOffset => self.inner.offset;
+        "AV2 spec section associated with the unsupported result." #[must_use] fn spec_section(&self) -> &'static str => self.inner.spec_section;
+        "Human-readable unsupported result." #[must_use] fn message(&self) -> &'static str => self.inner.message;
     }
 }
 
@@ -410,10 +435,10 @@ impl fmt::Display for DecodeUnsupportedStructure {
         write!(
             f,
             "{} at byte {} for {}: {}",
-            self.reason,
-            self.offset,
-            self.obu_type.spec_name(),
-            self.message
+            self.inner.reason,
+            self.inner.offset,
+            self.inner.obu_type.spec_name(),
+            self.inner.message
         )
     }
 }
@@ -451,7 +476,7 @@ fn_items! {
     fn is_frame_candidate(env: ObuEnvelope<'_>, layer_filter: &mut ActiveLayerFilter) -> Result<bool> => {
         let (h, ty) = (env.header, env.header.obu_type);
         if ty.is_reserved() { return Ok(false); }
-        let bad = |spec_section, message| Err(DecodeError::UnsupportedStructure { unsupported: DecodeUnsupportedStructure { reason: DecodeUnsupportedReason::InvalidLayerScope, obu_type: ty, offset: env.offset, spec_section, message } });
+        let bad = |spec_section, message| Err(DecodeError::UnsupportedStructure { unsupported: DecodeUnsupportedStructure::new(DecodeUnsupportedReason::InvalidLayerScope, ty, env.offset, spec_section, message) });
         if ty.requires_global_xlayer() && h.extended_layer_id != GLOBAL_XLAYER_ID { return bad("6.2.2", "this OBU type must use the AV2 global extended layer id"); }
         if h.extended_layer_id == GLOBAL_XLAYER_ID && !ty.permits_global_xlayer() { return bad("6.2.2", "this OBU type is not permitted to use the AV2 global extended layer id"); }
         if ty == ObuType::Msdo && (h.temporal_layer_id != TemporalLayerId::BASE || h.embedded_layer_id != EmbeddedLayerId::BASE) { return bad("6.6", "OBU_MSDO must use obu_tlayer_id == 0 and obu_mlayer_id == 0"); }
