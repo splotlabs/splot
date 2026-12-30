@@ -69,6 +69,8 @@ use crate::wavefront;
 /// where [`tcq_own_step`] is on: TCQ has a lower distortion than a scalar
 /// quantizer of the same step.
 const TCQ_QINDEX_OFFSET: u16 = 2;
+/// The largest `delta_q` of a frame, an `su(7)` (§ 5.18.6.3).
+const MAX_FRAME_DELTA_Q: i8 = 63;
 /// The trellis multiplier of the other frames in percent of the RDOQ one.
 const TCQ_LAMBDA_PERCENT: u64 = 80;
 
@@ -856,7 +858,7 @@ impl IntraFrameCoder {
         }
         let [y, u, v] = self.preset.plane_delta_q();
         let uv = tcq_base_uv_delta_q(&self.preset, single) + offset as i8;
-        let [u, v] = [u, v].map(|delta| (delta - uv).min(63)); // the largest su(7)
+        let [u, v] = [u, v].map(|delta| (delta - uv).min(MAX_FRAME_DELTA_Q));
         tools.0.plane_delta_q = [y, u, v];
         tools.0.multi_frame_header = self.multi_frame_header;
         let max_size = (self.params.width, self.params.height);
