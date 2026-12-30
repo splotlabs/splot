@@ -148,7 +148,17 @@ pub fn subpel_predict_bilinear_u8_with<T: ReconSample>(
     true
 }
 
-/// Predicts a bilinear block of `size`, `w` a multiple of 8 and `h` even, at `phases` in 1/16 samples from the first sample and stride of its area, which is a column and a row larger, into `output` at `stride` using caller-selected `backend`. Returns `false` without writing for another size or if a sample is missing.
+#[inline]
+fn bilinear_output_fits([w, h]: [usize; 2], len: usize, stride: usize) -> bool {
+    w != 0
+        && w.is_multiple_of(8)
+        && h != 0
+        && h.is_multiple_of(2)
+        && stride >= w
+        && (h - 1).saturating_mul(stride).saturating_add(w) <= len
+}
+
+/// Predicts a bilinear block from an area with one extra row and column. The width is a multiple of eight and the height is even. Each phase is in sixteenths of a sample. Invalid dimensions, strides, phases or short buffers return `false` without writes.
 #[must_use]
 #[inline]
 pub fn bilinear_area_with<T: ReconSample>(
@@ -159,16 +169,12 @@ pub fn bilinear_area_with<T: ReconSample>(
     output: &mut [u16],
     stride: usize,
 ) -> bool {
-    let last_load = if T::u8_slice(&[]).is_some() { 8 } else { 1 };
-    let end = h * samples_stride + w + last_load;
-    if w == 0
-        || !w.is_multiple_of(8)
-        || h == 0
-        || !h.is_multiple_of(2)
-        || stride < w
-        || output.len() < (h - 1) * stride + w
-        || samples.len() < end
-        || u32::try_from(end).is_err()
+    let last = h.saturating_mul(samples_stride).saturating_add(w);
+    if !bilinear_output_fits(size, output.len(), stride)
+        || samples_stride <= w
+        || phases.into_iter().any(|phase| phase >= 16)
+        || samples.len() <= last
+        || u32::try_from(last + 1).is_err()
     {
         return false;
     }
@@ -193,7 +199,9 @@ fn block<T: ReconSample>(
     stride: usize,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if let (Some(t), Some(samples)) = (backend.avx2_token(), T::u8_slice(samples)) {
+    if let (Some(t), Some(samples)) = (backend.avx2_token(), T::u8_slice(samples))
+        && samples.len() >= geometry.0[0] + geometry.0[1] * geometry.1[1] + geometry.1[0] + 8
+    {
         return avx2::block(t, samples, geometry, phases, output, stride);
     }
     splot_core::with_simd!(backend, simd => {
@@ -218,34 +226,28 @@ pub(super) fn prepare_bilinear_u8<'a, T: ReconSample>(
     let view = view.as_u8()?;
     if params.interp != InterpolationFilter::Bilinear
         || (params.step_x, params.step_y) != (1 << SCALE_SUBPEL_BITS, 1 << SCALE_SUBPEL_BITS)
-        || w == 0
-        || !w.is_multiple_of(8)
-        || h == 0
-        || !h.is_multiple_of(2)
-        || stride < w
-        || output.len() < (h - 1) * stride + w
+        || !bilinear_output_fits([w, h], output.len(), stride)
     {
         return None;
     }
-    if x0 >= params.first_x.max(0)
+    let right = x0.checked_add(i32::try_from(w + 1).ok()?)?;
+    let bottom = y0.checked_add(i32::try_from(h + 1).ok()?)?;
+    let (backing, st, origin) = if x0 >= params.first_x.max(0)
         && y0 >= params.first_y.max(0)
-        && x0 + w as i32 <= params.last_x.min(view.width() as i32 - 1)
-        && y0 + h as i32 <= params.last_y.min(view.readable_rows() as i32 - 1)
+        && right - 1 <= params.last_x.min(view.width() as i32 - 1)
+        && bottom - 1 <= params.last_y.min(view.readable_rows() as i32 - 1)
     {
-        let origin = y0 as usize * view.stride_samples() + x0 as usize;
-        let last_load = origin + h * view.stride_samples() + w + 8;
-        if last_load <= view.samples().len() && u32::try_from(last_load).is_ok() {
-            return Some((
-                view.samples(),
-                ([origin, view.stride_samples()], [w, h]),
-                phases(params),
-            ));
-        }
-    }
-    let (backing, stride_samples, origin) =
-        view.direct_padded_border_window(x0, y0, w + 1, h + 1, w + 8, params.bounds())?;
-    u32::try_from(origin + h * stride_samples + w + 8).ok()?;
-    Some((backing, ([origin, stride_samples], [w, h]), phases(params)))
+        let st = view.stride_samples();
+        (view.samples(), st, y0 as usize * st + x0 as usize)
+    } else {
+        view.direct_padded_border_window(x0, y0, w + 1, h + 1, w + 1, params.bounds())?
+    };
+    let end = origin + h * st + w + 1;
+    (end <= backing.len() && u32::try_from(end).is_ok()).then_some((
+        backing,
+        ([origin, st], [w, h]),
+        phases(params),
+    ))
 }
 
 /// The § 7.13.3.6 search positions `(dy, dx)` in `Refinemv_Neighbors` order.
@@ -768,7 +770,7 @@ pub(super) mod avx2 {
 }
 
 pub(super) mod generic {
-    use crate::subpel_mc::tip_overlap::bilinear_blend_rows;
+    use crate::subpel_mc::tip_overlap::{bilinear_blend_rows, sample_lanes};
     use crate::{BitDepth, ReconSample};
     use fearless_simd::{
         Simd, i16x8, i16x16, prelude::*, u8x16, u16x8, u16x16, u32x4, u32x8, u64x2,
@@ -868,26 +870,23 @@ pub(super) mod generic {
         stride: usize,
     ) {
         splot_core::in_scope!(simd, {
-            let weights = (
-                u8x16::splat(simd, 16 - h_phase),
-                u8x16::splat(simd, h_phase),
-            );
             for column in (0..w).step_by(8) {
                 let horizontal = |row: usize| {
                     splot_core::in_scope!(simd, {
                         let at = origin + column + row * source_stride;
-                        if let Some(source) = T::u8_slice(source) {
-                            let bytes = load(simd, source, at);
-                            return bytes.widening_mul(weights.0).0
-                                + bytes.slide::<1>(bytes).widening_mul(weights.1).0;
-                        }
-                        let words = T::u16_slice(source).and_then(|s| s.get(at..at + 9));
-                        let lanes = |tap: usize| {
-                            words
-                                .and_then(|w| w.get(tap..)?.first_chunk())
-                                .map_or(u16x8::splat(simd, 0), |l| u16x8::load_array_ref(simd, l))
+                        let Some(line) = source.get(at..).and_then(<[T]>::first_chunk::<9>) else {
+                            return u16x8::splat(simd, 0);
                         };
-                        lanes(0) * (16 - u16::from(h_phase)) + lanes(1) * u16::from(h_phase)
+                        if let Some(bytes) = T::u8_slice(line) {
+                            let product = |k: usize, weight| {
+                                let part = bytes[k..].as_chunks::<8>().0[0];
+                                let lanes = u8x16::from_slice(simd, [part, [0; 8]].as_flattened());
+                                lanes.widening_mul(u8x16::splat(simd, weight)).0
+                            };
+                            return product(0, 16 - h_phase) + product(1, h_phase);
+                        }
+                        let get = |tap| sample_lanes(simd, line, tap);
+                        get(0) * (16 - u16::from(h_phase)) + get(1) * u16::from(h_phase)
                     })
                 };
                 let mut top = horizontal(0);

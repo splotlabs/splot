@@ -177,7 +177,7 @@ fearless_simd::kernel! {
 }
 
 #[inline(always)]
-fn sample_lanes<S: Simd, T: ReconSample>(simd: S, line: &[T], col: usize) -> u16x8<S> {
+pub(super) fn sample_lanes<S: Simd, T: ReconSample>(simd: S, line: &[T], col: usize) -> u16x8<S> {
     use crate::intra_dc_math::IntraLaneSample;
     if let Some(words) = T::u16_slice(line).and_then(|row| row.get(col..)?.first_chunk()) {
         return u16::load8(simd, words);
