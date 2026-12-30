@@ -69,6 +69,10 @@ fn area_sad_matches_scalar_and_rejects_missing_samples() {
 
 #[test]
 fn search_windows_sads_and_bilinear_u8_match_scalar() {
+    host_backends().for_each(|be| {
+        check_bilinear_areas::<u8>(be, BitDepth::Eight, None);
+        check_bilinear_areas::<u16>(be, BitDepth::Ten, None);
+    });
     let (be, rw, rh) = (crate::test_backend(), 72usize, 64usize);
     let bp = |px: i32, py: i32, ph: i32, [bw, bh]: [usize; 2], pad: i32| SubpelPredictParams {
         start_x: (px << 10) + ((ph % 16) << 6),
@@ -179,6 +183,139 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             &mut [0; 64],
             8
         ));
+    }
+}
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_bilinear_area() {
+    let (policy, be) = crate::kernel_backend::policy_and_backend();
+    check_bilinear_areas::<u8>(be, BitDepth::Eight, Some(policy.as_str()));
+    check_bilinear_areas::<u16>(be, BitDepth::Ten, Some(policy.as_str()));
+}
+
+fn check_bilinear_areas<T: ReconSample>(be: SimdBackend, depth: BitDepth, policy: Option<&str>) {
+    let bits = depth.bits();
+    for (w, h, phase) in [
+        (8, 2, [0, 0]),
+        (8, 8, [7, 11]),
+        (8, 16, [15, 0]),
+        (16, 8, [0, 3]),
+        (16, 16, [4, 12]),
+        (24, 6, [15, 15]),
+        (32, 16, [1, 1]),
+    ] {
+        for pad in [0, 7] {
+            let name = format!("subpel/{bits}/{w}x{h}/bilinear-area/pad-{pad}");
+            let label = format!("{name}/dispatch");
+            if policy.is_some() && !selected_case(&label) {
+                continue;
+            }
+            let (pitch, step) = (w + 1 + pad, w + 3);
+            let mut rnd = 251;
+            let source: Vec<T> = (0..=(h + 1) * pitch)
+                .map(|i| {
+                    let v = match i % 7 {
+                        0 => 0,
+                        1 => depth.max_sample(),
+                        _ => crate::lcg_next(&mut rnd) as u16 & depth.max_sample(),
+                    };
+                    T::try_from_u16(v).unwrap()
+                })
+                .collect();
+            let src = &source[1..];
+            let mut dst = vec![0xbabe; 2 + (h - 1) * step + w];
+            let end = dst.len() - 1;
+            let run = |out: &mut [u16]| {
+                bilinear_area_with(
+                    be,
+                    (black_box(src), pitch),
+                    [w, h],
+                    black_box(phase),
+                    &mut out[1..end],
+                    step,
+                )
+            };
+            let check = |out: &[u16], ok: bool| {
+                assert!(ok);
+                let [dx, dy] = phase.map(u32::from);
+                for (i, &sample) in out.iter().enumerate() {
+                    let at = i.wrapping_sub(1);
+                    let (x, y) = (at % step, at / step);
+                    let want = if i == 0 || i == end || x >= w {
+                        0xbabe
+                    } else {
+                        let get = |x: usize, y: usize| u32::from(src[y * pitch + x].to_u16());
+                        let row = |y| get(x, y) * (16 - dx) + get(x + 1, y) * dx;
+                        ((row(y) * (16 - dy) + row(y + 1) * dy + 128) >> 8) as u16
+                    };
+                    assert_eq!(sample, want, "{label} at {i}");
+                }
+            };
+            let Some(requested_policy) = policy else {
+                for (pixels, st, ph, out_stride) in [
+                    (&src[..h * pitch + w], pitch, phase, step),
+                    (src, w, phase, step),
+                    (src, usize::MAX, phase, step),
+                    (src, pitch, [16, 0], step),
+                    (src, pitch, [0, 16], step),
+                    (src, pitch, phase, w - 1),
+                    (src, pitch, phase, usize::MAX),
+                ] {
+                    assert!(!bilinear_area_with(
+                        be,
+                        (pixels, st),
+                        [w, h],
+                        ph,
+                        &mut dst[1..end],
+                        out_stride
+                    ));
+                    assert!(dst.iter().all(|&x| x == 0xbabe));
+                }
+                let ok = run(&mut dst);
+                check(&dst, ok);
+                if pad == 0 && bits == 8 {
+                    let plane = PlaneSlice::from_contiguous(src, pitch, h + 1).unwrap();
+                    let p = SubpelPredictParams {
+                        start_x: i32::from(phase[0]) << 6,
+                        start_y: i32::from(phase[1]) << 6,
+                        ..full_pel_params(
+                            InterpolationFilter::Bilinear,
+                            w,
+                            h,
+                            0,
+                            0,
+                            pitch as i32,
+                            h as i32 + 1,
+                        )
+                    };
+                    dst.fill(0xbabe);
+                    let ok =
+                        subpel_predict_bilinear_u8_with(be, &plane, &p, &mut dst[1..end], step);
+                    check(&dst, ok);
+                }
+                continue;
+            };
+            let desc = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":{bits},"shape":[{w},{h}],"strides":[{pitch},{step}],"source_origin":1,"destination_offset":1,"guard":47806,"phases":{phase:?},"padding":{pad},"pixels_per_call":{}}}"#,
+                w * h
+            );
+            let fix = Fixture {
+                workload_id: &name,
+                descriptor: &desc,
+                input_fingerprint: fingerprint(
+                    source
+                        .iter()
+                        .flat_map(|x| x.to_u16().to_le_bytes().into_iter().take(size_of::<T>())),
+                ),
+                requested_policy,
+                resolved_backend: be.name(),
+                implementation: "subpel.bilinear-area",
+                source: KernelSource::Composite,
+                production_dispatch: true,
+            };
+            checked_case(&label, &fix, &mut dst[..], run, check);
+        }
     }
 }
 
