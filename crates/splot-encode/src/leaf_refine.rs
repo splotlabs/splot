@@ -192,7 +192,7 @@ impl TrialCoder<'_, '_> {
         {
             ranked.retain(|&(other, _)| other <= cost * margin / 100);
         }
-        ranked.sort_by_key(|&(cost, _)| cost);
+        crate::sort_small_by_key(&mut ranked, |&(cost, _)| cost);
         for (_, choice) in ranked.into_iter().take(keep) {
             if choice == best.choice {
                 continue;

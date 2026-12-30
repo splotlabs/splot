@@ -101,8 +101,8 @@ impl SourceResidualCoder<'_> {
         tx_choice::record_tx_evals(types.len());
         let mut ranked = self.model_ranking(syntax, tx, types)?;
         let (best, rest) = ranked.split_at_mut(keep);
-        best.sort_unstable_by_key(|&(_, index)| index);
-        rest.sort_unstable_by_key(|&(_, index)| index);
+        crate::sort_small_by_key(best, |&(_, index)| index);
+        crate::sort_small_by_key(rest, |&(_, index)| index);
         let mut ordered = splot_core::tile::InlineVec::empty(TxType::DctDct);
         for &(_, index) in &ranked {
             ordered
@@ -141,7 +141,7 @@ impl SourceResidualCoder<'_> {
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
         self.block = Some(buffers);
         found?;
-        ranked.sort_unstable();
+        crate::sort_small(&mut ranked);
         Ok(ranked)
     }
 
@@ -264,7 +264,7 @@ impl SourceResidualCoder<'_> {
                 }
             }
         }
-        ranked.sort_by_key(|&(excess, _)| core::cmp::Reverse(excess));
+        crate::sort_small_by_key(&mut ranked, |&(excess, _)| core::cmp::Reverse(excess));
         Ok(ranked)
     }
 

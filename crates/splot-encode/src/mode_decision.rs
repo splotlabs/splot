@@ -367,9 +367,9 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
                 ranked.push((cost, index));
             }
             self.estimate = false;
-            ranked.sort_unstable();
+            crate::sort_small(&mut ranked);
             ranked.truncate(2);
-            ranked.sort_unstable_by_key(|&(_, index)| index);
+            crate::sort_small_by_key(&mut ranked, |&(_, index)| index);
             ranked
                 .into_iter()
                 .map(|(_, index)| candidates[index])
@@ -436,7 +436,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
         let costs = self.trial_costs(leaf, &candidates, &planes, start, true)?;
         let mut ranked: Vec<(u128, usize)> = costs.into_iter().zip(0..).collect();
-        ranked.sort_unstable();
+        crate::sort_small(&mut ranked);
         #[cfg(test)]
         MDS1_PRUNED.set(MDS1_PRUNED.get() + ranked.len() - keep);
         ranked.truncate(keep);
@@ -444,7 +444,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             let kept = ranked.iter().map(|&(_, index)| index);
             trace.settle(traced, kept, (ModeOutcome::Advanced, ModeOutcome::Pruned));
         }
-        ranked.sort_unstable_by_key(|&(_, index)| index);
+        crate::sort_small_by_key(&mut ranked, |&(_, index)| index);
         Ok(ranked
             .into_iter()
             .map(|(_, index)| candidates[index])
@@ -671,7 +671,7 @@ impl<'a> TrialCoder<'a, '_> {
                 push(modes.mv, modes);
             }
         }
-        bases.sort_by_key(|&(cost, ..)| cost);
+        crate::sort_small_by_key(&mut bases, |&(cost, ..)| cost);
         let interintra_base = bases.first().map(|&(.., modes)| modes);
         let mut choices: Vec<LeafChoice> = out.into_iter().map(|(_, choice)| choice).collect();
         if let (Some(motion), Some(base), true) =
@@ -1307,7 +1307,7 @@ impl<'a> TrialCoder<'a, '_> {
             }
         }
         let keep = usize::from(self.preset.compound_candidates);
-        ranked.sort_by_key(|&(cost, ..)| cost);
+        crate::sort_small_by_key(&mut ranked, |&(cost, ..)| cost);
         ranked.truncate(keep * PRICED_COMPOUND_SHARE);
         let mut priced = Vec::with_capacity(ranked.len());
         let dims = leaf.dimensions()?;
@@ -1337,7 +1337,7 @@ impl<'a> TrialCoder<'a, '_> {
             }
             priced.push((cost, trial, typed));
         }
-        priced.sort_by_key(|&(cost, ..)| cost);
+        crate::sort_small_by_key(&mut priced, |&(cost, ..)| cost);
         priced.truncate(keep);
         let mut out = Vec::with_capacity(priced.len());
         for (_, trial, typed) in priced {
@@ -1665,7 +1665,7 @@ impl<'a> TrialCoder<'a, '_> {
             scores[ref_frame] = best;
         }
         let mut ranked = scores;
-        ranked[..count].sort_unstable();
+        crate::sort_small(&mut ranked[..count]);
         let (first, second) = (ranked[0], ranked[1]);
         let bound = u128::from(first) * (16 + u128::from(margin));
         let mut mask = 0u16;
@@ -1799,7 +1799,7 @@ fn scaled_cost(cost: u64, best: i64, average: i64) -> u64 {
 /// Sorts `ranked` by the SATD, lowest first; ties keep their order. Each
 /// closure given to a sort makes a copy of the sort, so all callers share one.
 fn sort_by_satd(ranked: &mut [(u64, IntraModes)]) {
-    ranked.sort_by_key(|&(satd, _)| satd);
+    crate::sort_small_by_key(ranked, |&(satd, _)| satd);
 }
 
 /// The [`CandidateClass`] of `prediction`.

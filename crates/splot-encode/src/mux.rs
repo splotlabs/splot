@@ -183,7 +183,7 @@ pub fn mux_streams(streams: &[MuxStream<'_>], options: &MuxOptions) -> Result<Ve
     }
 
     let mut ordered: Vec<MuxStream<'_>> = streams.to_vec();
-    ordered.sort_by_key(|s| s.xlayer);
+    crate::sort_small_by_key(&mut ordered, |s| s.xlayer);
 
     let mut parsed = Vec::with_capacity(ordered.len());
     parsed.push(parse_sub_stream(&ordered[0], *options)?);

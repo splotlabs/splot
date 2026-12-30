@@ -1709,7 +1709,7 @@ pub(crate) fn candidates<S: PartitionSearch + ?Sized>(
 /// Puts `NONE` first, then `SPLIT`, then `halves_long_side`. Not generic over
 /// the coder, so the coders share one copy of the sort.
 fn order_candidates<N>(candidates: &mut Candidates<N>, halves_long_side: Partition) {
-    candidates.sort_by_key(|&(partition, _)| match partition {
+    crate::sort_small_by_key(candidates, |&(partition, _)| match partition {
         Partition::None => 0,
         Partition::Split => 1,
         _ if partition == halves_long_side => 2,

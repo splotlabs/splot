@@ -41,7 +41,7 @@ impl StageLimits {
     pub(crate) fn survivors(self, scored: &[Option<(CandidateClass, u64)>]) -> Vec<bool> {
         let first = |entry: Option<(_, u64)>| entry.map_or(0, |(_, cost)| u128::from(cost) + 1);
         let mut order: Vec<(u128, usize)> = scored.iter().copied().map(first).zip(0..).collect();
-        order.sort_unstable();
+        crate::sort_small(&mut order);
         let mut kept = [0u8; 3];
         let mut out = vec![false; scored.len()];
         for &(_, i) in &order {

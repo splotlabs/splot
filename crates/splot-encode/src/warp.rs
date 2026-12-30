@@ -122,7 +122,7 @@ pub(crate) fn search(
         }
     }
     let mut scored = scorer.scored;
-    scored.sort_by_key(|&(cost, ..)| cost);
+    crate::sort_small_by_key(&mut scored, |&(cost, ..)| cost);
     let mut out: Vec<(u64, u64, InterPrediction)> = Vec::new();
     for (cost, satd, modes) in scored.into_iter().filter(|&(cost, ..)| cost < beat) {
         let prediction = InterPrediction::Warp(modes);

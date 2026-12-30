@@ -1665,7 +1665,7 @@ fn rank_trial(
     let slot = same.unwrap_or(TRIALS - 1);
     if candidate.0 < cost(&ranked[slot]) {
         ranked[slot] = Some(candidate);
-        ranked.sort_by_key(cost);
+        crate::sort_small_by_key(ranked, cost);
     }
 }
 

@@ -2064,7 +2064,7 @@ impl SourceResidualCoder<'_> {
         for (index, &rotation) in CCTX_MTX.iter().enumerate() {
             ranked[index] = (energy(rotation), index);
         }
-        ranked.sort_unstable();
+        crate::sort_small(&mut ranked);
         let keep = usize::from(self.preset.cctx_candidates.max(1));
         if keep == 1 && ranked[0].0 >= i128::from(uu.min(vv)) << 16 {
             return Ok((plain, Vec::new()));
