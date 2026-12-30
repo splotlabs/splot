@@ -1187,9 +1187,7 @@ pub(crate) fn sad_row_with<T: ReconSample>(
         && let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
     {
         #[cfg(target_arch = "x86_64")]
-        if let Some(simd) =
-            sad_words_token(backend, src_stride, pred_stride, dims.height(), out.len())
-        {
+        if let Some(simd) = sad_words_token(backend, src_stride, pred_stride, out.len()) {
             return sad_row_words16(
                 simd,
                 (src, src_stride),
@@ -1222,17 +1220,18 @@ pub(crate) fn sad_row_with<T: ReconSample>(
 }
 
 #[cfg(target_arch = "x86_64")]
+const SAD_WORD_ROWS: usize = u16::MAX as usize / (2 * 1023);
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn sad_words_token(
     backend: Option<SimdBackend>,
     ss: usize,
     ps: usize,
-    height: usize,
     count: usize,
 ) -> Option<fearless_simd::Avx512> {
-    const MAX_ROWS: usize = u16::MAX as usize / (2 * 1023);
     let token = backend?.avx512_token()?;
-    if height <= MAX_ROWS && (4..=1 << 24).contains(&ss) && (count + 3..=1 << 24).contains(&ps) {
+    if (4..=1 << 24).contains(&ss) && (count + 3..=1 << 24).contains(&ps) {
         Some(token)
     } else {
         None
@@ -1307,6 +1306,9 @@ fn sad_row_words16<S: Simd>(
     height: usize,
     out: &mut [u32],
 ) {
+    if height > SAD_WORD_ROWS {
+        return sad_tall_words(simd, src, (pred, ps), height, out);
+    }
     simd.vectorize(
         #[inline(always)]
         move || {
@@ -1325,6 +1327,47 @@ fn sad_row_words16<S: Simd>(
                     &mut out[col..col + 16],
                     [0],
                 );
+            }
+        },
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn sad_tall_words<S: Simd>(
+    simd: S,
+    src: (&[u16], usize),
+    (pred, ps): (&[u16], usize),
+    height: usize,
+    out: &mut [u32],
+) {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            use fearless_simd::u32x16;
+            let (src, ss) = src;
+            for col in (0..out.len()).step_by(16) {
+                let col = col.min(out.len() - 16);
+                let part = {
+                    #[inline(always)]
+                    |start: usize| {
+                        let mut chunk = [0; 16];
+                        sad_word_groups::<_, 19, 1>(
+                            simd,
+                            (&src[start * ss..], ss),
+                            (&pred[start * ps + col..], ps),
+                            SAD_WORD_ROWS,
+                            &mut chunk,
+                            [0],
+                        );
+                        u32x16::load_array_ref(simd, &chunk)
+                    }
+                };
+                let mut total = part(0);
+                for start in (SAD_WORD_ROWS..height).step_by(SAD_WORD_ROWS) {
+                    total += part(start);
+                }
+                total.store_slice(&mut out[col..col + 16]);
             }
         },
     );
@@ -1389,8 +1432,7 @@ pub(super) fn register_sad_row<T: ReconSample>(
         };
         let words = dims.width() == 4 && count >= 16 && T::u16_slice(src).is_some();
         #[cfg(target_arch = "x86_64")]
-        let wide =
-            words && sad_words_token(backend, stride, pred_stride, dims.height(), count).is_some();
+        let wide = words && sad_words_token(backend, stride, pred_stride, count).is_some();
         #[cfg(not(target_arch = "x86_64"))]
         let wide = false;
         if wide {
