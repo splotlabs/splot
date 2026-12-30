@@ -50,10 +50,14 @@ pub(super) fn checked_add<T: ReconSample>(
 }
 
 fn scalar_residual(tx: Transform8, coefs: &[i32]) -> Vec<i32> {
+    block_residual(tx, coefs, (tx.w, tx.h))
+}
+
+fn block_residual(tx: Transform8, coefs: &[i32], (w, h): (usize, usize)) -> Vec<i32> {
     let mut out = vec![0; tx.w * tx.h];
     let prm = InverseTransform2d {
-        log2_width: tx.w.ilog2(),
-        log2_height: tx.h.ilog2(),
+        log2_width: w.ilog2(),
+        log2_height: h.ilog2(),
         lossless: false,
         row_type: tx.row,
         col_type: tx.col,
@@ -62,7 +66,13 @@ fn scalar_residual(tx: Transform8, coefs: &[i32]) -> Vec<i32> {
         bit_depth: tx.bit_depth,
     };
     reference_transform_2d(&prm, coefs, &mut out);
-    out
+    if (w, h) == (tx.w, tx.h) {
+        return out;
+    }
+    let (sx, sy) = (w / tx.w, h / tx.h);
+    (0..w * h)
+        .map(|i| out[i / w / sy * tx.w + i % w / sx])
+        .collect()
 }
 
 #[test]
@@ -506,12 +516,13 @@ fn add_workload<T: ReconSample>(
         size_of::<T>(),
         bw * bh
     );
-    let fix = mk_fix(
+    let mut fix = mk_fix(
         (&wl, &desc, imp),
         add_fingerprint(coefs, &init, bound_res.as_slice()),
         src,
         (pol.as_str(), res.name()),
     );
+    fix.production_dispatch = matches!(src, KernelSource::Composite);
     let mut scr = [[0; 1024]; 2];
     checked_add(
         &label,
@@ -519,7 +530,7 @@ fn add_workload<T: ReconSample>(
         &init,
         (bw, st, depth.max_sample()),
         |dst| run_fn(black_box(coefs), dst, &mut scr),
-        || scalar_residual(tx, coefs),
+        || block_residual(tx, coefs, (bw, bh)),
     );
 }
 
@@ -580,6 +591,67 @@ fn kernel_timing_neon_small_flat_add() {
                 );
                 true
             },
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_scaled_add() {
+    fn register<T: ReconSample>(be: SimdBackend, work: AddWork<'_>) {
+        let (shape, bd, _, _, _, st) = work;
+        let tx = shape.transform8(None, bd);
+        let generic = KernelSource::generic(be.kind().as_str());
+        add_workload::<T>(
+            "shared",
+            work,
+            ("transform.run-add.neon", generic),
+            |q, d, s| shape.run_add(be, tx, (q, shape.adj_w(), false), d, st, s),
+        );
+        add_workload::<T>(
+            "dispatch",
+            work,
+            ("transform.add-scaled", KernelSource::Composite),
+            |q, d, s| shape.add_with(be, q, (None, bd), d, st, s),
+        );
+    }
+    let (_, be) = crate::kernel_backend::policy_and_backend();
+    let Some(t) = be.neon_token() else { return };
+    let ns = KernelSource::NativeSimd("neon");
+    for (lw, lh) in [
+        (6, 2),
+        (2, 6),
+        (6, 3),
+        (3, 6),
+        (6, 4),
+        (4, 6),
+        (6, 5),
+        (5, 6),
+        (6, 6),
+    ] {
+        let shape = *InverseTransformAdd::new(0, lw, lh, false).unwrap();
+        let st = shape.w() + 3;
+        let n = shape.adj_w() * shape.adj_h();
+        let coefs: Vec<_> = (0..n).map(|i| (i * 43 % 251) as i32 - 125).collect();
+        let work = |bd| (shape, bd, "scaled-add", coefs.as_slice(), None, st);
+        let (byte, word) = (BitDepth::Eight, BitDepth::Ten);
+        register::<u8>(be, work(byte));
+        register::<u16>(be, work(word));
+        add_workload(
+            "neon",
+            work(byte),
+            ("transform.neon.add-scaled", ns),
+            |q, d, s| {
+                neon::add_scaled(t, shape, (q, None), (d, st), s);
+                true
+            },
+        );
+        add_workload(
+            "neon",
+            work(word),
+            ("transform.neon.add-scaled-words", ns),
+            |q, d, s| neon::add_scaled_words(t, shape, (q, None), (d, st, word), s).is_ok(),
         );
     }
 }
