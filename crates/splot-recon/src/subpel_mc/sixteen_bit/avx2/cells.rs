@@ -274,7 +274,7 @@ fn cell_common<const W: usize>(
         _mm256_setzero_si256(),
     );
     let stride = u32::try_from(reads.stride).ok()? as usize;
-    let rows = if W == 8 { 15 } else { 8 };
+    let rows = if W == 8 { 15 } else { 7 };
     let window = source.get(reads.base..)?.get(..(rows - 1) * stride + 16)?;
     let (mut groups, mut lines) = ([zero; 8], [zero; 16]);
     if W == 8 {
@@ -293,7 +293,7 @@ fn cell_common<const W: usize>(
     }
     macro_rules! step4 { ($($m:literal)*) => { $(
         let r0 = load8(t, window.get((2 * $m) * stride..)?, 0)?;
-        let r1 = load8(t, window.get((2 * $m + 1) * stride..)?, 0)?;
+        let r1 = load8(t, window.get((2 * $m + 1).min(6) * stride..)?, 0)?;
         let pair_r = _mm256_set_m128i(r1, r0);
         let line = round::<3>(pairs_of(t, 2, (pair_r, pair_r), &hw));
         if $m > 0 {
