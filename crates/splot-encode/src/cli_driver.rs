@@ -16,7 +16,7 @@ use crate::{
     BitDepth, ChromaSamplePosition, Config, ContentClass, ContentLightLevel, CroppingWindow,
     Encoder, FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION,
     MasteringDisplay, Packet, Preset, PresetParams, ProfileIdc, Progress, RateControlMode,
-    ThreadCount, Tier, TileLayout, Tune,
+    SourceFrame, SourcePlanes, ThreadCount, Tier, TileLayout, Tune,
 };
 
 /// The preset overrides of `--low-delay`.
@@ -132,7 +132,7 @@ pub enum EncodeEvent<'a> {
 #[cold]
 #[inline(never)]
 pub fn parse_sequence_change(value: &str) -> Result<(u64, u32, u32), String> {
-    let invalid = || format!("`{value}` is not FRAME:WxH");
+    let invalid = || invalid_arg(value, "FRAME:WxH");
     let (frame, dims) = value.split_once(':').ok_or_else(invalid)?;
     let (width, height) = dims.split_once('x').ok_or_else(invalid)?;
     let frame: u64 = frame.parse().map_err(|_| invalid())?;
@@ -169,7 +169,7 @@ pub fn parse_tiles(value: &str) -> Result<TileLayout, String> {
     };
     let (cols, rows) = value
         .split_once('x')
-        .ok_or_else(|| format!("`{value}` is not auto or COLSxROWS"))?;
+        .ok_or_else(|| invalid_arg(value, "auto or COLSxROWS"))?;
     Ok(TileLayout::Uniform {
         cols_log2: log2(cols)?,
         rows_log2: log2(rows)?,
@@ -184,7 +184,7 @@ pub fn parse_sar(value: &str) -> Result<(u32, u32), String> {
     value
         .split_once(':')
         .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)))
-        .ok_or_else(|| format!("`{value}` is not W:H"))
+        .ok_or_else(|| invalid_arg(value, "W:H"))
 }
 
 /// Parses `--crop L,R,T,B`.
@@ -192,7 +192,7 @@ pub fn parse_sar(value: &str) -> Result<(u32, u32), String> {
 /// # Errors
 /// Returns an error message when the value is not `L,R,T,B`.
 pub fn parse_crop(value: &str) -> Result<CroppingWindow, String> {
-    let invalid = || format!("`{value}` is not L,R,T,B");
+    let invalid = || invalid_arg(value, "L,R,T,B");
     let mut parts = value.split(',');
     let (Some(l), Some(r), Some(t), Some(b), None) = (
         parts.next(),
@@ -217,7 +217,10 @@ pub fn parse_crop(value: &str) -> Result<CroppingWindow, String> {
 /// Returns an error message when the value does not match SMPTE ST 2086 integer notation.
 pub fn parse_mastering_display(value: &str) -> Result<MasteringDisplay, String> {
     let invalid = || {
-        format!("`{value}` is not G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min), in that order, in integers")
+        invalid_arg(
+            value,
+            "G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min), in that order, in integers",
+        )
     };
     let mut rest = value;
     let mut pair = |name: &str| {
@@ -264,7 +267,7 @@ pub fn parse_content_light(value: &str) -> Result<ContentLightLevel, String> {
                 max_fall: fall.parse().ok()?,
             })
         })
-        .ok_or_else(|| format!("`{value}` is not CLL,FALL"))
+        .ok_or_else(|| invalid_arg(value, "CLL,FALL"))
 }
 
 /// Parses `--preset-set FIELD=VALUE`.
@@ -274,7 +277,7 @@ pub fn parse_content_light(value: &str) -> Result<ContentLightLevel, String> {
 pub fn parse_preset_set(value: &str) -> Result<(String, String), String> {
     let (field, value) = value
         .split_once('=')
-        .ok_or_else(|| format!("`{value}` is not FIELD=VALUE"))?;
+        .ok_or_else(|| invalid_arg(value, "FIELD=VALUE"))?;
     if !PresetParams::FIELDS.contains(&field) {
         return Err(format!(
             "no preset field `{field}`; `splot encode presets` lists the fields"
@@ -294,7 +297,7 @@ pub fn parse_level(value: &str) -> Result<Option<LevelIdx>, String> {
         _ => LEVEL_NAMES
             .iter()
             .position(|&name| name == value)
-            .ok_or_else(|| format!("`{value}` is not auto, max or a level from 2.0 to 8.3"))?
+            .ok_or_else(|| invalid_arg(value, "auto, max or a level from 2.0 to 8.3"))?
             as u8,
     };
     Ok(Some(LevelIdx::from_bits(index)))
@@ -338,11 +341,55 @@ impl CliEncodeRequest {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn invalid_arg(value: &str, expected: &str) -> String {
+    format!("`{value}` is not {expected}")
+}
+
+fn ctx_msg<T, E: std::fmt::Display>(res: Result<T, E>, msg: &str) -> Result<T, String> {
+    match res {
+        Ok(value) => Ok(value),
+        Err(err) => Err(fmt_ctx(msg, &err)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn write_stats(stdout: &mut io::StdoutLock<'_>, stats: &[crate::FrameStats]) -> io::Result<()> {
+    for s in stats {
+        writeln!(
+            stdout,
+            "{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+            s.frame_index,
+            s.pts,
+            s.qp,
+            s.bits,
+            s.psnr_y,
+            s.psnr_u,
+            s.psnr_v,
+            s.xpsnr_y,
+            s.xpsnr_u,
+            s.xpsnr_v
+        )?;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn fmt_ctx(msg: &str, err: &dyn std::fmt::Display) -> String {
+    format!("{msg}: {err}")
+}
+
 fn ctx<T, E: std::fmt::Display>(
     res: Result<T, E>,
     msg: impl FnOnce() -> String,
 ) -> Result<T, String> {
-    res.map_err(|e| format!("{}: {e}", msg()))
+    match res {
+        Ok(value) => Ok(value),
+        Err(err) => Err(fmt_ctx(&msg(), &err)),
+    }
 }
 
 #[cold]
@@ -391,6 +438,8 @@ enum PendingOutput {
 }
 
 impl PendingOutput {
+    #[cold]
+    #[inline(never)]
     fn open(&mut self, req: &CliEncodeRequest, input: Option<&Metadata>) -> io::Result<File> {
         let path = &req.output;
         if path.as_os_str() == "-" {
@@ -483,6 +532,8 @@ impl PendingOutput {
         Err(io::Error::other("no free temporary output name"))
     }
 
+    #[cold]
+    #[inline(never)]
     fn publish(self, encoded: &mut File) -> io::Result<()> {
         let mut output = match self {
             Self::Stream => return Ok(()),
@@ -496,14 +547,9 @@ impl PendingOutput {
     }
 }
 
-/// Runs the `splot encode` CLI driver and reports its progress to `on_event`.
-///
-/// # Errors
-/// Returns a formatted diagnostic string on invalid arguments, I/O errors, or encoder failures.
-pub fn run(
-    req: &CliEncodeRequest,
-    on_event: &mut dyn FnMut(EncodeEvent<'_>),
-) -> Result<(), String> {
+#[cold]
+#[inline(never)]
+fn validate_request(req: &CliEncodeRequest) -> Result<(), String> {
     let denoise_active = req.denoise_noise_level.is_some_and(|level| level > 0);
     if req.lossless && denoise_active {
         return Err("--lossless cannot be used with --denoise-noise-level > 0".to_owned());
@@ -536,6 +582,32 @@ pub fn run(
             return Err("--two-pass cannot be used with --sequence-change".to_owned());
         }
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn open_input_reader(
+    file: Option<&File>,
+) -> Result<Y4mReader<BufReader<Box<dyn Read + '_>>>, String> {
+    let input: Box<dyn Read + '_> = match file {
+        Some(file) => Box::new(file),
+        None => Box::new(io::stdin().lock()),
+    };
+    ctx_msg(
+        Y4mReader::new(BufReader::new(input)),
+        "failed to read Y4M input",
+    )
+}
+
+/// Runs the `splot encode` CLI driver and reports its progress to `on_event`.
+///
+/// # Errors
+/// Returns a formatted diagnostic string on invalid arguments, I/O errors, or encoder failures.
+pub fn run(
+    req: &CliEncodeRequest,
+    on_event: &mut dyn FnMut(EncodeEvent<'_>),
+) -> Result<(), String> {
+    validate_request(req)?;
     let mut input_info = None;
     let file = if req.input.as_os_str() == "-" {
         None
@@ -552,32 +624,22 @@ pub fn run(
         let file = ctx(options.open(&req.input), || {
             format!("failed to open input file: {}", req.input.display())
         })?;
-        input_info = Some(ctx(file.metadata(), || {
-            "failed to inspect input file".to_owned()
-        })?);
+        input_info = Some(ctx_msg(file.metadata(), "failed to inspect input file")?);
         Some(file)
     };
     let analysis_input = if req.two_pass {
         let Some(mut input) = file.as_ref() else {
             return Err("--two-pass needs a seekable input file".to_owned());
         };
-        ctx(input.stream_position(), || {
-            "--two-pass needs a seekable input file".to_owned()
-        })?;
+        ctx_msg(
+            input.stream_position(),
+            "--two-pass needs a seekable input file",
+        )?;
         Some(input)
     } else {
         None
     };
-    let input_reader = || {
-        let input: Box<dyn Read + '_> = match &file {
-            Some(file) => Box::new(file),
-            None => Box::new(io::stdin().lock()),
-        };
-        ctx(Y4mReader::new(BufReader::new(input)), || {
-            "failed to read Y4M input".to_owned()
-        })
-    };
-    let mut reader = input_reader()?;
+    let mut reader = open_input_reader(file.as_ref())?;
     let header = *reader.header();
     let mut config = y4m_config(&header)?;
     config.content = header.content_description();
@@ -692,26 +754,26 @@ pub fn run(
     config.frame_count_hint = extent.verified_total();
     let mut setup = config.clone();
     let mut verified_extent = extent;
+    let mut pass_hashes = Vec::new();
     if let Some(mut input) = analysis_input {
-        ctx(config.validate(), || {
-            "failed to create the encoder".to_owned()
-        })?;
-        setup.first_pass = first_pass(&mut reader, &config, limit, on_event)?;
+        ctx_msg(config.validate(), "failed to create the encoder")?;
+        let (weights, hashes) = first_pass(&mut reader, &config, limit, on_event)?;
+        setup.first_pass = weights;
+        pass_hashes = hashes;
         let accepted = setup.first_pass.len() as u64;
         setup.frame_count_hint = Some(accepted);
         verified_extent = StreamExtent::Verified(accepted);
-        ctx(input.rewind(), || {
-            "failed to rewind the two-pass input".to_owned()
-        })?;
-        reader = input_reader()?;
+        ctx_msg(input.rewind(), "failed to rewind the two-pass input")?;
+        reader = open_input_reader(file.as_ref())?;
         if reader.header() != &header {
             return Err("the Y4M header changed between passes".to_owned());
         }
     }
     let accepted = setup.first_pass.len() as u64;
-    let mut encoder = ctx(Encoder::new_with_extent(setup, verified_extent), || {
-        "failed to create the encoder".to_owned()
-    })?;
+    let mut encoder = ctx_msg(
+        Encoder::new_with_extent(setup, verified_extent),
+        "failed to create the encoder",
+    )?;
     on_event(EncodeEvent::Pass {
         analysis: false,
         config: encoder.config(),
@@ -749,32 +811,14 @@ pub fn run(
         .map_err(|e| e.to_string())?;
         on_event(EncodeEvent::Packet(packet));
         if req.stats {
-            for s in &packet.stats {
-                writeln!(
-                    stdout,
-                    "{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
-                    s.frame_index,
-                    s.pts,
-                    s.qp,
-                    s.bits,
-                    s.psnr_y,
-                    s.psnr_u,
-                    s.psnr_v,
-                    s.xpsnr_y,
-                    s.xpsnr_u,
-                    s.xpsnr_v
-                )
-                .map_err(|e| e.to_string())?;
-            }
+            write_stats(&mut stdout, &packet.stats).map_err(|e| e.to_string())?;
         }
         Ok(())
     };
     let mut next_change = 0usize;
     let mut frames_read = 0u64;
     for pts in 0..limit {
-        let frame = ctx(reader.read_source(&config, pts), || {
-            "failed to read Y4M input".to_owned()
-        })?;
+        let frame = ctx_msg(reader.read_source(&config, pts), "failed to read Y4M input")?;
         if req.two_pass && frame.is_some() != (pts < accepted) {
             return Err(format!(
                 "the two passes read different frame counts (first pass {accepted}, mismatch at index {pts})"
@@ -790,15 +834,21 @@ pub fn run(
             let mut next = config.clone();
             next.width = width;
             next.height = height;
-            let packets = ctx(encoder.reconfigure(next), || {
-                "failed to reconfigure the encoder for --sequence-change".to_owned()
-            })?;
+            let packets = ctx_msg(
+                encoder.reconfigure(next),
+                "failed to reconfigure the encoder for --sequence-change",
+            )?;
             for packet in packets {
                 emit_packet(&packet)?;
             }
             next_change += 1;
         }
         let frame = frame.map_err(|e| e.to_string())?;
+        if req.two_pass && pass_hashes.get(pts as usize) != Some(&frame_fingerprint(&frame)) {
+            return Err(format!(
+                "the Y4M input changed between passes at index {pts}"
+            ));
+        }
         let active = encoder.config();
         let frame = if active.width == header.width && active.height == header.height {
             frame
@@ -843,15 +893,54 @@ pub(crate) const fn input_stream_extent(file_frames: Option<u64>, limit: u64) ->
     }
 }
 
+#[inline(never)]
+pub(crate) fn frame_fingerprint(frame: &SourceFrame) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut step = |word: u64| hash = (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    match frame.planes() {
+        SourcePlanes::Eight(planes) => {
+            for (samples, stride) in planes {
+                step(stride as u64);
+                step(samples.len() as u64);
+                let (words, tail) = samples.as_chunks::<8>();
+                for word in words {
+                    step(u64::from_le_bytes(*word));
+                }
+                for &sample in tail {
+                    step(u64::from(sample));
+                }
+            }
+        }
+        SourcePlanes::Ten(planes) => {
+            for (samples, stride) in planes {
+                step(stride as u64);
+                step(samples.len() as u64);
+                let (words, tail) = samples.as_chunks::<4>();
+                for &[a, b, c, d] in words {
+                    step(
+                        u64::from(a)
+                            | (u64::from(b) << 16)
+                            | (u64::from(c) << 32)
+                            | (u64::from(d) << 48),
+                    );
+                }
+                for &sample in tail {
+                    step(u64::from(sample));
+                }
+            }
+        }
+    }
+    hash
+}
+
 fn first_pass(
     reader: &mut Y4mReader<BufReader<Box<dyn Read + '_>>>,
     config: &Config,
     limit: u64,
     on_event: &mut dyn FnMut(EncodeEvent<'_>),
-) -> Result<Vec<u64>, String> {
-    let mut first = ctx(FirstPass::new(config), || {
-        "failed to create the first pass".to_owned()
-    })?;
+) -> Result<(Vec<u64>, Vec<u64>), String> {
+    let mut first = ctx_msg(FirstPass::new(config), "failed to create the first pass")?;
+    let mut hashes = Vec::new();
     on_event(EncodeEvent::Pass {
         analysis: true,
         config,
@@ -859,17 +948,15 @@ fn first_pass(
         progress: first.progress(),
     });
     for pts in 0..limit {
-        let Some(frame) = ctx(reader.read_source(config, pts), || {
-            "failed to read Y4M input".to_owned()
-        })?
+        let Some(frame) = ctx_msg(reader.read_source(config, pts), "failed to read Y4M input")?
         else {
             break;
         };
-        first
-            .send_frame(frame.map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+        let frame = frame.map_err(|e| e.to_string())?;
+        hashes.push(frame_fingerprint(&frame));
+        first.send_frame(frame).map_err(|e| e.to_string())?;
     }
-    first.finish().map_err(|e| e.to_string())
+    Ok((first.finish().map_err(|e| e.to_string())?, hashes))
 }
 
 /// Opens a Y4M file with the reader type of [`run`], so that the binary has the

@@ -1513,7 +1513,7 @@ impl Encoder {
     }
 
     /// The qindex that the frame offsets apply to.
-    fn base_qindex_estimate(&self) -> u16 {
+    pub(crate) fn base_qindex_estimate(&self) -> u16 {
         let previous = self.rate_control.window_base_qindex().or(self.last_qindex);
         let depth = self.config.bit_depth;
         let max = max_qindex(depth);
@@ -1525,9 +1525,7 @@ impl Encoder {
                 Crf { crf }.base_qindex(depth)
             }
             (_, _, Some(base)) => base.min(max),
-            (RateGoal::Average { .. }, _, None)
-                if screen && !self.rc_request.evidence.has_first_pass_energy =>
-            {
+            (RateGoal::Average { .. }, _, None) if screen => {
                 let eight = max_qindex(BitDepth::Eight);
                 max - eight + eight / 2
             }
@@ -1723,7 +1721,7 @@ fn row_setups(
             backend,
         )?;
         setup.lookahead.is_screen = is_screen;
-        let plans_frames_alone = rc.custom_controller || rc.evidence.has_first_pass_energy;
+        let plans_frames_alone = rc.custom_controller || rc.evidence.has_differential_first_pass;
         if is_screen || rc.has_target_bitrate() && plans_frames_alone {
             setup.planner = setup.planner.with_low_delay_hierarchy(false);
         }

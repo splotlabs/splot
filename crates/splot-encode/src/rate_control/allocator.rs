@@ -3,7 +3,7 @@
 
 //! Exact rational clock and integer budget conservation allocator.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 
 /// Wide 256-bit unsigned integer for overflow-free rational rate arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,6 +72,7 @@ impl U256 {
         }
     }
 
+    #[inline(never)]
     fn div_rem(self, den: Self) -> (Self, Self) {
         if self < den {
             return (Self::ZERO, self);
@@ -114,6 +115,7 @@ pub(crate) enum AllocatorError {
 
 /// Exact total target bits for `ticks` display intervals at `(bps, fps_num, fps_den)`
 /// rounded half-up: `(2 * ticks * bps * fps_den + fps_num) / (2 * fps_num)`.
+#[inline(never)]
 pub(crate) fn clock_total_u128(ticks: u64, bps: u64, (fps_num, fps_den): (u32, u32)) -> u128 {
     if ticks == 0 || bps == 0 || fps_num == 0 || fps_den == 0 {
         return 0;
@@ -145,6 +147,7 @@ pub(crate) fn clock_interval(index: u64, bps: u64, frame_rate: (u32, u32)) -> u6
 
 /// Integer weighted filling above `floors` capped at `caps`. Returns `(grants, surplus)`
 /// conserving `sum(grants) + surplus == bits`.
+#[inline(never)]
 pub(crate) fn allocate(
     bits: i128,
     weights: &[u128],
@@ -226,13 +229,43 @@ pub(crate) fn allocate(
             grants[i] += q;
             slack -= q;
         }
-        shares.sort_by_key(|&(i, _, r)| (Reverse(r), i));
-        for &(i, _, _) in shares.iter().take(slack as usize) {
-            grants[i] += 1;
+        let mut end = shares.len();
+        for idx in (0..end / 2).rev() {
+            sift_down(&mut shares, idx);
+        }
+        while slack > 0 && end > 0 {
+            end -= 1;
+            shares.swap(0, end);
+            grants[shares[end].0] += 1;
             slack -= 1;
+            sift_down(&mut shares[..end], 0);
         }
         break;
     }
 
     Ok((grants, slack))
+}
+
+fn share_better(a: &(usize, u128, U256), b: &(usize, u128, U256)) -> bool {
+    a.2 > b.2 || (a.2 == b.2 && a.0 < b.0)
+}
+
+fn sift_down(items: &mut [(usize, u128, U256)], mut root: usize) {
+    loop {
+        let left = root * 2 + 1;
+        if left >= items.len() {
+            break;
+        }
+        let right = left + 1;
+        let best = if right < items.len() && share_better(&items[right], &items[left]) {
+            right
+        } else {
+            left
+        };
+        if !share_better(&items[best], &items[root]) {
+            break;
+        }
+        items.swap(root, best);
+        root = best;
+    }
 }
