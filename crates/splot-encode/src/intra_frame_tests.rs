@@ -494,11 +494,10 @@ fn tcq_streams_decode_to_the_encoder_recon_on_any_thread_count() {
             let coder = IntraFrameCoder::with_preset(&config, params).unwrap();
             let chroma_base = coder.sequence.base_uv_ac_delta_q();
             for (_, core) in &headers {
-                let planned = 60;
-                let luma = planned + i32::from(TCQ_QINDEX_OFFSET);
+                let steps = if bit_depth == BitDepth::Ten { 4 } else { 2 };
                 let q = core.quantization_params.unwrap();
                 let coded = [0, q.delta_q_u_ac + chroma_base].map(|d| q.base_q_idx as i32 + d);
-                assert_eq!(coded, [luma, planned], "{name}");
+                assert_eq!(coded, [60 + steps, 60 + steps / 2], "{name}");
             }
             assert_eq!(headers.len(), coded.len(), "{name}");
             assert_same_samples(&decode(&units), &expected, &name);

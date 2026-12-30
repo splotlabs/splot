@@ -897,20 +897,21 @@ fn rejects_out_of_range_preset() {
     ));
 }
 
-/// Chroma keeps the planned step in a frame with the TCQ offset and in one
-/// without it, such as a TIP output.
+/// Chroma takes half of the TCQ offset of a frame, and none in a frame without
+/// the offset, such as a TIP output.
 #[test]
-fn chroma_keeps_its_step_with_and_without_the_tcq_offset() {
+fn chroma_takes_half_of_the_tcq_offset() {
     for row in PRESETS.iter().chain(&SCREEN_PRESETS) {
-        let offsets: &[u16] = if row.tcq_own_step() {
-            &[0, TCQ_QINDEX_OFFSET]
-        } else {
-            &[0]
-        };
-        for &offset in offsets {
-            let [_, u, v] = row.frame_delta_q(offset);
-            let step = [u, v].map(|delta| offset as i8 + row.base_uv_delta_q() + delta);
-            assert_eq!(step, [row.u_delta_q, row.v_delta_q], "offset {offset}");
+        for (bit_depth, steps) in [(BitDepth::Eight, 2), (BitDepth::Ten, 4)] {
+            let steps = if row.tcq_own_step() { steps } else { 0 };
+            assert_eq!(row.tcq_qindex_offset(bit_depth), steps);
+            for offset in [0, steps] {
+                let [_, u, v] = row.frame_delta_q(bit_depth, offset);
+                let base = offset as i8 + row.base_uv_delta_q(bit_depth);
+                let half = offset as i8 / 2;
+                let want = [row.u_delta_q + half, row.v_delta_q + half];
+                assert_eq!([base + u, base + v], want, "{bit_depth:?} {offset}");
+            }
         }
     }
 }

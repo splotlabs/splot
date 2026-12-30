@@ -3,12 +3,9 @@
 
 use super::table::ranges;
 use super::{Levels, PresetError, PresetIntegerRange, PresetParams};
+use splot_recon::BitDepth;
 
-/// The steps that a frame with TCQ adds to `base_q_idx` at the same lambda
-/// where [`PresetParams::tcq_own_step`] is on: TCQ has a lower distortion than
-/// a scalar quantizer of the same step.
-pub(crate) const TCQ_QINDEX_OFFSET: u16 = 2;
-/// The trellis multiplier of the other frames in percent of the RDOQ one.
+/// The trellis multiplier without [`PresetParams::tcq_own_step`] in percent of the RDOQ one.
 pub(crate) const TCQ_LAMBDA_PERCENT: u64 = 80;
 /// The largest `delta_q` of a frame, an `su(7)` (§ 5.18.6.3).
 const MAX_FRAME_DELTA_Q: i8 = 63;
@@ -87,22 +84,28 @@ impl PresetParams {
         self.tcq.values().iter().all(|&on| on)
     }
 
-    /// The chroma delta of all frames, which takes [`TCQ_QINDEX_OFFSET`] back: TCQ
-    /// codes luma only, so a larger chroma step has no lower distortion that pays
-    /// for it.
-    pub(crate) fn base_uv_delta_q(&self) -> i8 {
-        if self.tcq_own_step() {
-            -(TCQ_QINDEX_OFFSET as i8)
-        } else {
-            0
+    /// The steps that a frame with TCQ adds to `base_q_idx` at the same lambda:
+    /// TCQ has a lower distortion than a scalar quantizer of the same step.
+    pub(crate) fn tcq_qindex_offset(&self, bit_depth: BitDepth) -> u16 {
+        match bit_depth {
+            _ if !self.tcq_own_step() => 0,
+            BitDepth::Eight => 2,
+            BitDepth::Ten => 4,
         }
     }
 
-    /// The plane quantizer deltas of a frame that adds `tcq_offset` to `base_q_idx`.
-    /// With [`Self::base_uv_delta_q`], chroma keeps the step from before the offset.
-    pub(crate) fn frame_delta_q(&self, tcq_offset: u16) -> [i8; 3] {
+    /// The chroma delta of all frames, which takes half of [`Self::tcq_qindex_offset`]
+    /// back: TCQ codes luma only, so a larger chroma step has no lower distortion
+    /// that pays for it. All of it back would cost luma more than chroma gains.
+    pub(crate) fn base_uv_delta_q(&self, bit_depth: BitDepth) -> i8 {
+        -(self.tcq_qindex_offset(bit_depth) as i8 / 2)
+    }
+
+    /// The plane quantizer deltas of a frame that adds `tcq_offset` to `base_q_idx`,
+    /// of which chroma takes half.
+    pub(crate) fn frame_delta_q(&self, bit_depth: BitDepth, tcq_offset: u16) -> [i8; 3] {
         let [y, u, v] = self.plane_delta_q();
-        let uv = self.base_uv_delta_q() + tcq_offset as i8;
+        let uv = self.base_uv_delta_q(bit_depth) + (tcq_offset - tcq_offset / 2) as i8;
         let [u, v] = [u, v].map(|delta| (delta - uv).min(MAX_FRAME_DELTA_Q));
         [y, u, v]
     }
