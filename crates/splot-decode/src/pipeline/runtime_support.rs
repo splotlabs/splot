@@ -51,31 +51,26 @@ def_fns! {
     #[cold] #[inline(never)]
     pub(crate) fn unsupported_with_spec(reason: &'static str, byte_offset: Option<ByteOffset>, message: &'static str, spec_section: &'static str) -> DecodeError =>
         DecodeError::UnsupportedFeature { unsupported: Box::new(DecodeUnsupportedFeature::new(reason, spec_section, message, byte_offset)) };
-    pub(crate) fn unsupported(reason: &'static str, byte_offset: Option<ByteOffset>, message: &'static str) -> DecodeError =>
-        unsupported_with_spec(reason, byte_offset, message, SPEC_SECTION);
-    pub(crate) fn unsupported_at(reason: &'static str, byte_offset: ByteOffset, message: &'static str) -> DecodeError =>
-        unsupported(reason, Some(byte_offset), message);
-    pub(crate) fn unsupported_feature_at(reason: &'static str, byte_offset: ByteOffset, message: &'static str, spec_section: &'static str) -> DecodeError =>
-        unsupported_with_spec(reason, Some(byte_offset), message, spec_section);
+    pub(crate) fn unsupported(r: &'static str, o: Option<ByteOffset>, m: &'static str) -> DecodeError => unsupported_with_spec(r, o, m, SPEC_SECTION);
+    pub(crate) fn unsupported_at(r: &'static str, o: ByteOffset, m: &'static str) -> DecodeError => unsupported(r, Some(o), m);
+    pub(crate) fn unsupported_feature_at(r: &'static str, o: ByteOffset, m: &'static str, s: &'static str) -> DecodeError => unsupported_with_spec(r, Some(o), m, s);
     #[cold] #[inline(never)]
-    fn nonconforming_at(rule_id: &'static str, byte_offset: Option<ByteOffset>, message: &str, spec_section: &'static str) -> DecodeError =>
-        DecodeError::MalformedSource { issue: DecodeSourceIssue::new(DecodeSourceIssueKind::FrameUnitConformanceError, Some(rule_id), Some(spec_section), byte_offset, None, message.to_owned()) };
+    fn nonconforming_at(r: &'static str, o: Option<ByteOffset>, m: &str, s: &'static str) -> DecodeError =>
+        DecodeError::MalformedSource { issue: DecodeSourceIssue::new(DecodeSourceIssueKind::FrameUnitConformanceError, Some(r), Some(s), o, None, m.to_owned()) };
     /// Input that parses but breaks the OBU order, an availability rule or a semantic constraint of `spec_section`.
-    pub(crate) fn nonconforming(rule_id: &'static str, byte_offset: impl Into<Option<ByteOffset>>, message: &str, spec_section: &'static str) -> DecodeError =>
-        nonconforming_at(rule_id, byte_offset.into(), message, spec_section);
+    pub(crate) fn nonconforming(r: &'static str, o: impl Into<Option<ByteOffset>>, m: &str, s: &'static str) -> DecodeError => nonconforming_at(r, o.into(), m, s);
     /// An OBU that does not parse; syntax that the parser does not have yet stays an unsupported feature.
     #[cold] #[inline(never)]
-    pub(crate) fn unparsable(byte_offset: ByteOffset, spec_section: &'static str, error: splot_core::Error) -> DecodeError => match error {
-        splot_core::Error::Unimplemented { feature } => unsupported_feature_at(feature, byte_offset, "the parser does not cover this syntax", spec_section),
-        error => DecodeError::MalformedSource { issue: DecodeSourceIssue::obu_payload_parse(byte_offset, spec_section, error.to_string()) },
+    pub(crate) fn unparsable(o: ByteOffset, s: &'static str, error: splot_core::Error) -> DecodeError => match error {
+        splot_core::Error::Unimplemented { feature } => unsupported_feature_at(feature, o, "the parser does not cover this syntax", s),
+        error => DecodeError::MalformedSource { issue: DecodeSourceIssue::obu_payload_parse(o, s, error.to_string()) },
     };
     /// Decoder state that no input can cause.
     #[cold] #[inline(never)]
     pub(crate) fn invariant(detail: &'static str) -> DecodeError => DecodeHeaderStateError::InvalidPipelineState { detail }.into();
     #[cold] #[inline(never)]
-    fn malformed_tile_payload_dyn(byte_offset: ByteOffset, spec_section: &'static str, error: &dyn core::fmt::Display) -> DecodeError =>
-        DecodeError::MalformedSource { issue: DecodeSourceIssue::tile_payload(byte_offset, spec_section, error.to_string()) };
+    fn malformed_tile_payload_dyn(o: ByteOffset, s: &'static str, e: &dyn core::fmt::Display) -> DecodeError =>
+        DecodeError::MalformedSource { issue: DecodeSourceIssue::tile_payload(o, s, e.to_string()) };
     #[doc(hidden)]
-    pub fn malformed_tile_payload(byte_offset: ByteOffset, spec_section: &'static str, error: impl core::fmt::Display) -> DecodeError =>
-        malformed_tile_payload_dyn(byte_offset, spec_section, &error);
+    pub fn malformed_tile_payload(o: ByteOffset, s: &'static str, e: impl core::fmt::Display) -> DecodeError => malformed_tile_payload_dyn(o, s, &e);
 }

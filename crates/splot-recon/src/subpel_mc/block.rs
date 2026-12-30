@@ -65,17 +65,6 @@ pub(super) fn blend(pred0: i32, pred1: i32, forward: i32, max: i32) -> i32 {
     crate::math::round2_i32(forward * pred0 + (16 - forward) * pred1, 4 + post_round).clamp(0, max)
 }
 
-#[cfg(test)]
-impl<'a> Sink<'a> {
-    pub(super) const fn prep(output: &'a mut [i32], stride: usize, max: u16) -> Self {
-        Self::Prep {
-            output,
-            stride,
-            max,
-        }
-    }
-}
-
 impl Sink<'_> {
     pub(super) const fn is_put(&self) -> bool {
         matches!(self, Self::Put { .. } | Self::PutWide { .. })

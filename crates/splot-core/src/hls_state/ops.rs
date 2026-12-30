@@ -80,19 +80,19 @@ pub_structs! {
 }
 /// Collects all explicitly signalled `ops_mlayer_info()` entries of `ops`.
 pub fn ops_explicit_entries(ops: &OperatingPointSet) -> Vec<OpsExplicitEntry> {
-    let mut entries = Vec::new();
-    for payload in &ops.payloads {
-        for entry in &payload.xlayer_entries {
-            if let OpsMlayerSource::Explicit(info) = &entry.mlayer {
-                entries.push(OpsExplicitEntry {
-                    payload_index: payload.index,
-                    xlayer_id: entry.xlayer_id,
+    ops.payloads
+        .iter()
+        .flat_map(|p| {
+            p.xlayer_entries.iter().filter_map(|e| match &e.mlayer {
+                OpsMlayerSource::Explicit(info) => Some(OpsExplicitEntry {
+                    payload_index: p.index,
+                    xlayer_id: e.xlayer_id,
                     info: info.clone(),
-                });
-            }
-        }
-    }
-    entries
+                }),
+                _ => None,
+            })
+        })
+        .collect()
 }
 /// Validates locally checkable § 6.10 OPS semantics.
 ///
@@ -175,11 +175,13 @@ impl<T> Default for OpsStore<T> {
     }
 }
 fn bump_gen<K: Eq>(entries: &mut Vec<(K, u64)>, key: K) {
-    if let Some((_, count)) = entries.iter_mut().find(|(k, _)| *k == key) {
-        *count += 1;
-    } else {
-        entries.push((key, 1));
+    match entries.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, n)) => *n += 1,
+        None => entries.push((key, 1)),
     }
+}
+fn lookup_gen<K: Copy + Eq>(entries: &[(K, u64)], key: K) -> u64 {
+    entries.iter().find(|(k, _)| *k == key).map_or(0, |e| e.1)
 }
 impl<T> OpsStore<T> {
     /// Applies one § 6.10.1 reset/define operation for `(xlayer, ops_id)`.
@@ -200,22 +202,16 @@ impl<T> OpsStore<T> {
             }
         }
         if let Some(rec) = record {
-            if let Some(slot) = self
+            let pos = self
                 .records
-                .iter_mut()
-                .find(|(xl, id, _)| *xl == xlayer && *id == ops_id)
-            {
-                slot.2 = rec;
-            } else {
-                let pos = self
-                    .records
-                    .partition_point(|(xl, id, _)| (*xl, *id) < (xlayer, ops_id));
-                self.records.insert(pos, (xlayer, ops_id, rec));
+                .partition_point(|r| (r.0, r.1) < (xlayer, ops_id));
+            match self.records.get_mut(pos) {
+                Some(slot) if (slot.0, slot.1) == (xlayer, ops_id) => slot.2 = rec,
+                _ => self.records.insert(pos, (xlayer, ops_id, rec)),
             }
         } else if !reset_flag {
             bump_gen(&mut self.targeted_reset_generation, (xlayer, ops_id));
-            self.records
-                .retain(|(xl, id, _)| !(*xl == xlayer && *id == ops_id));
+            self.records.retain(|r| (r.0, r.1) != (xlayer, ops_id));
         }
     }
     /// Clears all stored sets without advancing reset generations.
@@ -226,31 +222,23 @@ impl<T> OpsStore<T> {
     pub fn get(&self, xlayer: ExtendedLayerId, ops_id: u8) -> Option<&T> {
         self.records
             .iter()
-            .find(|(xl, id, _)| *xl == xlayer && *id == ops_id)
-            .map(|(_, _, rec)| rec)
+            .find(|r| (r.0, r.1) == (xlayer, ops_id))
+            .map(|r| &r.2)
     }
     /// Iterates active records in `xlayer`.
     pub fn records_for(&self, xlayer: ExtendedLayerId) -> impl Iterator<Item = &T> {
         self.records
             .iter()
-            .filter(move |(xl, _, _)| *xl == xlayer)
-            .map(|(_, _, rec)| rec)
+            .filter(move |r| r.0 == xlayer)
+            .map(|r| &r.2)
     }
     /// Effective § 6.10.1 reset generation (global + layer local) for `xlayer`.
     pub fn effective_reset_generation(&self, xlayer: ExtendedLayerId) -> u64 {
-        self.global_reset_generation
-            + self
-                .local_reset_generation
-                .iter()
-                .find(|(xl, _)| *xl == xlayer)
-                .map_or(0, |(_, count)| *count)
+        self.global_reset_generation + lookup_gen(&self.local_reset_generation, xlayer)
     }
     /// Current § 6.10.1 targeted-reset generation for `(xlayer, ops_id)`.
     pub fn targeted_reset_generation(&self, xlayer: ExtendedLayerId, ops_id: u8) -> u64 {
-        self.targeted_reset_generation
-            .iter()
-            .find(|(k, _)| *k == (xlayer, ops_id))
-            .map_or(0, |(_, count)| *count)
+        lookup_gen(&self.targeted_reset_generation, (xlayer, ops_id))
     }
 }
 /// Converts an explicit [`OpsMlayerInfo`] into per-embedded-layer 4-bit temporal masks.

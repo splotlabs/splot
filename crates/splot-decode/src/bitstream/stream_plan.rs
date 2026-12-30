@@ -169,13 +169,7 @@ macro_rules! impl_layer_sel {
     };
 }
 impl_layer_sel!(TemporalLayerSelection, InvalidTemporalSelection, 3, "temporal layer target must be within 0..=3", "temporal output mask must select at least one temporal layer", |m| m > 0x0F => "temporal output mask must only set bits within 0..=3");
-impl_layer_sel!(
-    EmbeddedLayerSelection,
-    InvalidEmbeddedSelection,
-    7,
-    "embedded layer target must be within 0..=7",
-    "embedded output mask must select at least one embedded layer"
-);
+impl_layer_sel! { EmbeddedLayerSelection, InvalidEmbeddedSelection, 7, "embedded layer target must be within 0..=7", "embedded output mask must select at least one embedded layer" }
 impl_layer_sel!(ExtendedLayerSelection, InvalidExtendedSelection, 30, "extended layer target must be within 0..=30", "extended output mask must select at least one extended layer", |m| (m & (1u32 << 31)) != 0 => "extended output mask must not select global xlayer 31");
 
 impl TemporalLayerSelection {
@@ -334,8 +328,8 @@ impl DecodePlannedObu {
 }
 
 macro_rules! issue_ctors {
-    ($($name:ident => $kind:ident;)*) => {$(#[cold] #[inline(never)] pub(crate) fn $name(offset: ByteOffset, spec: &'static str, msg: String) -> Self { Self::new(DecodeSourceIssueKind::$kind, None, Some(spec), Some(offset), None, msg) })*};
-    (framed $($name:ident => $kind:ident;)*) => {$(#[cold] #[inline(never)] pub(crate) fn $name(offset: ByteOffset, frame: Option<usize>, spec: &'static str, msg: String) -> Self { Self::new(DecodeSourceIssueKind::$kind, None, Some(spec), Some(offset), frame, msg) })*};
+    ($($name:ident => $kind:ident;)*) => {$(#[cold] #[inline(never)] pub(crate) fn $name(o: ByteOffset, s: &'static str, m: String) -> Self { Self::new(DecodeSourceIssueKind::$kind, None, Some(s), Some(o), None, m) })*};
+    (framed $($name:ident => $kind:ident;)*) => {$(#[cold] #[inline(never)] pub(crate) fn $name(o: ByteOffset, f: Option<usize>, s: &'static str, m: String) -> Self { Self::new(DecodeSourceIssueKind::$kind, None, Some(s), Some(o), f, m) })*};
 }
 
 impl DecodeSourceIssue {
@@ -356,20 +350,16 @@ impl DecodeSourceIssue {
 }
 
 impl fmt::Display for DecodeSourceIssue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let i = &*self.inner;
-        match (i.rule_id, i.offset, i.frame_index) {
-            (Some(r), Some(o), Some(fi)) => write!(
-                f,
-                "{:?} ({r}) in IVF frame {fi} at byte {o}: {}",
-                i.kind, i.message
-            ),
-            (Some(r), Some(o), None) => {
-                write!(f, "{:?} ({r}) at byte {o}: {}", i.kind, i.message)
-            }
-            (_, _, Some(fi)) => write!(f, "{:?} in IVF frame {fi}: {}", i.kind, i.message),
-            _ => write!(f, "{:?}: {}", i.kind, i.message),
-        }
+    fn_items! {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => {
+            let i = &*self.inner;
+            write!(f, "{:?}", i.kind)?;
+            let at = i.rule_id.zip(i.offset);
+            if let Some((r, _)) = at { write!(f, " ({r})")?; }
+            if let Some(fi) = i.frame_index { write!(f, " in IVF frame {fi}")?; }
+            if let Some((_, o)) = at { write!(f, " at byte {o}")?; }
+            write!(f, ": {}", i.message)
+        };
     }
 }
 
@@ -400,24 +390,10 @@ macro_rules! impl_display_as_str {
 impl_display_as_str!(DecodeSourceIssueKind, DecodeUnsupportedReason);
 
 impl DecodeUnsupportedStructure {
-    #[cold]
-    #[inline(never)]
-    fn new(
-        reason: DecodeUnsupportedReason,
-        obu_type: ObuType,
-        offset: ByteOffset,
-        spec_section: &'static str,
-        message: &'static str,
-    ) -> Self {
-        Self {
-            inner: Box::new(DecodeUnsupportedStructureInner {
-                reason,
-                obu_type,
-                offset,
-                spec_section,
-                message,
-            }),
-        }
+    fn_items! {
+        #[cold] #[inline(never)]
+        fn new(reason: DecodeUnsupportedReason, obu_type: ObuType, offset: ByteOffset, spec_section: &'static str, message: &'static str) -> Self =>
+            Self { inner: Box::new(DecodeUnsupportedStructureInner { reason, obu_type, offset, spec_section, message }) };
     }
     pub_getters! {
         "Stable decoder diagnostic rule id for diagnostic adaptation." #[must_use] const fn rule_id(&self) -> &'static str => UNSUPPORTED_FEATURE_RULE_ID;
@@ -431,15 +407,11 @@ impl DecodeUnsupportedStructure {
 }
 
 impl fmt::Display for DecodeUnsupportedStructure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} at byte {} for {}: {}",
-            self.inner.reason,
-            self.inner.offset,
-            self.inner.obu_type.spec_name(),
-            self.inner.message
-        )
+    fn_items! {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => {
+            let i = &*self.inner;
+            write!(f, "{} at byte {} for {}: {}", i.reason, i.offset, i.obu_type.spec_name(), i.message)
+        };
     }
 }
 

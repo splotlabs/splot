@@ -34,13 +34,14 @@ fn check_word_lanes(be: splot_core::simd::SimdBackend) {
         (128, 2),
     ];
     for &max in maxes {
+        let len = STRIDE * ROWS;
         let pls = [
-            vec![0u16; STRIDE * ROWS],
-            vec![max; STRIDE * ROWS],
-            (0..STRIDE * ROWS)
+            vec![0u16; len],
+            vec![max; len],
+            (0..len)
                 .map(|i| max * u16::from((i + i / STRIDE).is_multiple_of(2)))
                 .collect(),
-            (0..STRIDE * ROWS)
+            (0..len)
                 .map(|i| ((i * 73 + i / STRIDE * 29) % (usize::from(max) + 1)) as u16)
                 .collect(),
         ];
@@ -93,9 +94,13 @@ fn check_word_lanes(be: splot_core::simd::SimdBackend) {
                     eq_sink!(0xa5a5u16, |output| Sink::PutWide {
                         output,
                         stride: st,
-                        max
+                        max,
                     });
-                    let p0 = eq_sink!(i32::MIN, |o| Sink::prep(o, st, max));
+                    let p0 = eq_sink!(i32::MIN, |output| Sink::Prep {
+                        output,
+                        stride: st,
+                        max,
+                    });
                     assert!(!super::predict(
                         be,
                         &blk,
@@ -113,7 +118,7 @@ fn check_word_lanes(be: splot_core::simd::SimdBackend) {
                             forward: fwd,
                             output,
                             stride: st,
-                            max
+                            max,
                         });
                     }
                     if max == 1023 {
@@ -137,7 +142,7 @@ fn check_word_lanes(be: splot_core::simd::SimdBackend) {
                                 forward: fwd,
                                 output,
                                 stride: st,
-                                max
+                                max,
                             });
                         }
                     }
@@ -147,20 +152,13 @@ fn check_word_lanes(be: splot_core::simd::SimdBackend) {
                             origin: 7 + ci + 4 * STRIDE,
                             ..blk
                         };
-                        let cell = [&blk, &b1]
-                            .iter()
-                            .all(|bk| is_cell(bw, bh, bk.horizontal, bk.vertical));
-                        let (mut c0, mut c1, mut stg) = (
-                            vec![0xa5a5; st * bh],
-                            vec![0xa5a5; st * bh],
-                            vec![0i16; stage_len(bh + 7, bw, blk.vertical)],
-                        );
+                        let cell = is_cell(bw, bh, blk.horizontal, blk.vertical);
+                        let mut c0 = vec![0xa5a5; st * bh];
+                        let mut c1 = c0.clone();
+                        let mut stg = vec![0i16; stage_len(bh + 7, bw, blk.vertical)];
                         portable::compound_u16(be, [&blk, &b1], 11, max, &mut stg, &mut c0, st);
                         let taken = super::compound(be, [&blk, &b1], (11, max), &mut c1, st);
-                        assert_eq!(taken, cell);
-                        if taken {
-                            assert_eq!(c0, c1);
-                        }
+                        assert!(taken == cell && (!taken || c0 == c1));
                     }
                 }
             }

@@ -79,20 +79,18 @@ pred_fns! {
     fn ensure_len[T: Default + Copy](buf: &mut Vec<T>, len: usize) => { if buf.len() < len { buf.resize(len, T::default()); } };
 
     pub(crate) fn reconstruct_general_intra_chroma_cfl_into[T: ReconSample](backend: SimdBackend, scratch: &mut GeneralIntraReconScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, blocks: &[(PlaneId, CoeffBlock<'_>)], x: usize, y: usize, size: IntraRectBlockSize, qindex: u32, cfl_params: CflParams, cfl_ds_filter_index: u8, sb_mib: usize, neighbours: NeighbourAvailability, bit_depth: BitDepth) -> Res<()> => {
-        let geometry = CflBlock::from_size(x, y, size, qindex, sb_mib, bit_depth);
-        let mut run = |planes: &[CflPlane<'_>]| reconstruct_cfl_planes(backend, scratch, workspace, planes, geometry, cfl_params, cfl_ds_filter_index);
-        match *blocks {
-            [(plane_id, block)] => run(&[(plane_id, block, neighbours)]),
-            [(u_id, u), (v_id, v)] => run(&[(u_id, u, neighbours), (v_id, v, neighbours)]),
-            _ => Err(err("CfL plane count")),
-        }
+        let geom = CflBlock::from_size(x, y, size, qindex, sb_mib, bit_depth);
+        let planes: &[CflPlane<'_>] = match *blocks {
+            [(pid, blk)] => &[(pid, blk, neighbours)],
+            [(u_id, ub), (v_id, vb)] => &[(u_id, ub, neighbours), (v_id, vb, neighbours)],
+            _ => return Err(err("CfL plane count")),
+        };
+        reconstruct_cfl_planes(backend, scratch, workspace, planes, geom, cfl_params, cfl_ds_filter_index)
     };
 
     fn reconstruct_cfl_planes[T: ReconSample](backend: SimdBackend, scratch: &mut GeneralIntraReconScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, planes: &[CflPlane<'_>], block: CflBlock, cfl_params: CflParams, cfl_ds_filter_index: u8) -> Res<()> => {
         let multi: Option<CflMultiDirection> = match cfl_params { CflParams::Multi { direction } => Some(direction), _ => None };
-        let Some(filter) = cfl_filter_index(cfl_ds_filter_index) else {
-            return Err(err(if multi.is_some() { "MHCCP filter" } else { "CfL filter" }));
-        };
+        let Some(filter) = cfl_filter_index(cfl_ds_filter_index) else { return Err(err(if multi.is_some() { "MHCCP filter" } else { "CfL filter" })); };
         let Some(&(_, _, neighbours)) = planes.first() else { return Err(err("CfL plane count")); };
         let mut edges = CflLumaEdges::default();
         let outcome = {
@@ -111,17 +109,13 @@ pred_fns! {
                     }
                 }};
             }
-            if let Some(s) = T::u8_slice(luma_plane.samples()) { run_luma!(s) }
-            else if let Some(s) = T::u16_slice(luma_plane.samples()) { run_luma!(s) }
-            else { return Err(err("CfL sample storage")); }
+            if let Some(s) = T::u8_slice(luma_plane.samples()) { run_luma!(s) } else if let Some(s) = T::u16_slice(luma_plane.samples()) { run_luma!(s) } else { return Err(err("CfL sample storage")); }
         };
         let (average_q3, start) = match outcome { Ok(v) => v, Err((g, l)) => return reconstruct_mhccp_planes(backend, scratch, workspace, planes, block, g, l) };
         let GeneralIntraReconScratch { cfl_luma_ac, cfl_prediction, residual, .. } = scratch;
         let Some(luma) = cfl_luma_ac.get(start..start + block.width * block.height) else { return Err(err("CfL luma length")); };
         let linear = LinearCfl { edges: &edges, luma, average_q3, block, cfl_params };
-        if let &[u, v] = planes && u.2 == v.2 && block.bit_depth == workspace.info().bit_depth()
-            && linear.reconstruct_pair(backend, workspace, [u, v], residual)?
-        { return Ok(()); }
+        if let &[u, v] = planes && u.2 == v.2 && block.bit_depth == workspace.info().bit_depth() && linear.reconstruct_pair(backend, workspace, [u, v], residual)? { return Ok(()); }
         for &plane in planes { linear.reconstruct(backend, workspace, plane, cfl_prediction, residual)?; }
         Ok(())
     };
@@ -161,19 +155,14 @@ pred_fns! {
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
-    fn cfl_native_token_single[T: ReconSample](backend: SimdBackend, model: [i32; 4], length: usize) -> Option<super::cfl_luma::LumaToken> =>
-        ((T::MAX_VALUE > 255 || model[3] == 255) && cfl_alpha_fits_i16(model[1]) && length.is_multiple_of(16)).then(|| luma_token_for(backend)).flatten();
-
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[inline]
-    fn cfl_native_token_pair[T: ReconSample](backend: SimdBackend, models: [[i32; 4]; 2]) -> Option<super::cfl_luma::LumaToken> =>
-        ((T::MAX_VALUE > 255 || models[0][3] == 255) && models.iter().all(|m| cfl_alpha_fits_i16(m[1])))
+    fn cfl_native_token[T: ReconSample](backend: SimdBackend, models: &[[i32; 4]], ok: bool) -> Option<super::cfl_luma::LumaToken> =>
+        (ok && (T::MAX_VALUE > 255 || models[0][3] == 255) && models.iter().all(|m| cfl_alpha_fits_i16(m[1])))
             .then(|| luma_token_for(backend)).flatten();
 
     #[inline]
     fn cfl_predict_pair[T: ReconSample](backend: SimdBackend, models: [[i32; 4]; 2], luma: &[i16], width: usize, [(u, u_stride), (v, v_stride)]: [(&mut [T], usize); 2]) -> Res<()> => {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(token) = cfl_native_token_pair::<T>(backend, models) {
+        if let Some(token) = cfl_native_token::<T>(backend, &models, true) {
             if let (Some(u), Some(v)) = (T::u16_slice_mut(&mut *u), T::u16_slice_mut(&mut *v)) { cfl_predict_pair_u16(token, models, luma, width, [u, v], [u_stride, v_stride]); return Ok(()); }
             if let (Some(u), Some(v)) = (T::u8_slice_mut(u), T::u8_slice_mut(v)) { cfl_predict_pair_u8(token, models, luma, width, [u, v], [u_stride, v_stride]); return Ok(()); }
             return Err(err("CfL sample storage"));
@@ -189,7 +178,7 @@ pred_fns! {
             || (height.max(1) - 1) * stride + width > out.len()
         { return Err(err("CfL prediction target")); }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(token) = cfl_native_token_single::<T>(backend, model, luma.len()) {
+        if let Some(token) = cfl_native_token::<T>(backend, &[model], luma.len().is_multiple_of(16)) {
             if let Some(o) = T::u16_slice_mut(&mut *out) { cfl_predict_u16(token, model, luma, width, o, stride); return Ok(()); }
             if let Some(o) = T::u8_slice_mut(&mut *out) { cfl_predict_u8(token, model, luma, width, o, stride); return Ok(()); }
         }
@@ -700,27 +689,19 @@ impl<'a, P: CflLaneSample> CflLuma<'a, P> {
         };
 
         #[inline(never)]
-        fn q3_run[S: Simd](&self, simd: S, rows: &[&[P]; 3], chroma_x0: usize, clamp_first: bool, periodic: bool, out: &mut [i16]) => splot_core::in_scope!(simd, {
-            if self.pixel_format == PixelFormat::Yuv420 {
-                match self.filter {
-                    0 => self.q3_run_const::<S, 0>(simd, rows, chroma_x0, clamp_first, periodic, out),
-                    1 => self.q3_run_const::<S, 1>(simd, rows, chroma_x0, clamp_first, periodic, out),
-                    2 => self.q3_run_const::<S, 2>(simd, rows, chroma_x0, clamp_first, periodic, out),
-                    _ => self.q3_run_const::<S, 3>(simd, rows, chroma_x0, clamp_first, periodic, out),
-                }
-            } else {
-                self.q3_run_const::<S, 3>(simd, rows, chroma_x0, clamp_first, periodic, out);
-            }
+        fn q3_run[S: Simd](&self, simd: S, rows: &[&[P]; 3], x0: usize, clamp_first: bool, periodic: bool, out: &mut [i16]) => splot_core::in_scope!(simd, {
+            macro_rules! go { ($f:literal) => { self.q3_run_const::<S, $f>(simd, rows, x0, clamp_first, periodic, out) }; }
+            match (self.pixel_format == PixelFormat::Yuv420, self.filter) { (true, 0) => go!(0), (true, 1) => go!(1), (true, 2) => go!(2), _ => go!(3) }
         });
 
         #[inline(always)]
-        fn q3_run_const[S: Simd, const F: usize](&self, simd: S, rows: &[&[P]; 3], chroma_x0: usize, clamp_first: bool, periodic: bool, out: &mut [i16]) => {
+        fn q3_run_const[S: Simd, const F: usize](&self, simd: S, rows: &[&[P]; 3], x0: usize, clamp_first: bool, periodic: bool, out: &mut [i16]) => {
             let sub_x = if F < 3 { 1 } else { self.sub_x };
             let edge = (self.plane.width - 1) >> sub_x;
-            let inside = (edge + 1).saturating_sub(chroma_x0).min(out.len());
+            let inside = (edge + 1).saturating_sub(x0).min(out.len());
             let (stored, past) = out.split_at_mut(inside);
             for (g, group) in stored.chunks_mut(8).enumerate() {
-                let lanes = self.q3_group::<S, F>(simd, rows, chroma_x0 + 8 * g, clamp_first && g == 0, periodic);
+                let lanes = self.q3_group::<S, F>(simd, rows, x0 + 8 * g, clamp_first && g == 0, periodic);
                 if let Ok(g) = <&mut [i16; 8]>::try_from(&mut *group) { lanes.store_slice(g); } else { store_partial(lanes.into(), group); }
             }
             if past.is_empty() { return; }

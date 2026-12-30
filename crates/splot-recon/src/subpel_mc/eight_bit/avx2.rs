@@ -4,39 +4,17 @@
 //! The eight-bit unscaled § 7.13.3.18 interpolation of `super` in AVX2 lanes.
 
 use super::super::block::{Block, Sink, Taps};
-use super::super::rows::{self, Average, Out, Prep, Put};
+use super::super::rows::{self, Average, Out, Prep, Put, by_taps, drive_v, with_avx2_stage};
 use super::pairs;
 use core::arch::x86_64::*;
-use core::cell::RefCell;
 use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, u8x16, u8x32};
-
-thread_local! {
-    static STAGE8: RefCell<Vec<__m256i>> = const { RefCell::new(Vec::new()) };
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn with_stage8<R>(len: usize, f: impl FnOnce(&mut [__m256i]) -> R) -> R {
-    STAGE8.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < len {
-            buf.resize(len, _mm256_setzero_si256());
-        }
-        f(&mut buf[..len])
-    })
-}
 
 pub(in crate::subpel_mc) fn fits<T>(block: &Block<'_, T>) -> bool {
     block.w >= 16 || (block.h.is_multiple_of(2) && (block.w == 4 || block.w >= 8))
 }
 
 pub(super) fn predict(t: Avx2, block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
-    if fits(block) {
-        predict_on(t, block, sink);
-        true
-    } else {
-        false
-    }
+    fits(block).then(|| predict_on(t, block, sink)).is_some()
 }
 
 #[inline]
@@ -47,103 +25,22 @@ fn admits_put_cell(block: &Block<'_, u8>) -> bool {
     block.h == size && (size == 4 || size == 8) && filtered && !narrow
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "preserve direct cell call in byte put"
-)]
-#[inline(always)]
-fn put_cell(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
-    cell::put(t, block, block.w, output, stride)
-}
-
-#[expect(
-    clippy::inline_always,
-    reason = "preserve direct strip call in byte put"
-)]
-#[inline(always)]
-fn put_strips(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
-    put_on(t, block, output, stride);
-    true
-}
-
-#[cfg(test)]
-pub(in crate::subpel_mc) struct BytePutEntry {
-    pub(in crate::subpel_mc) variant: &'static str,
-    pub(in crate::subpel_mc) id: &'static str,
-    pub(in crate::subpel_mc) isa: &'static str,
-    pub(in crate::subpel_mc) required_features: &'static [&'static str],
-    pub(in crate::subpel_mc) constraints: &'static str,
-    pub(in crate::subpel_mc) admits: fn(&Block<'_, u8>) -> bool,
-    pub(in crate::subpel_mc) call: fn(Avx2, &Block<'_, u8>, &mut [u8], usize) -> bool,
-}
-
-macro_rules! declare_byte_put {
-    ($(
-        $variant:literal => {
-            id: $id:literal,
-            isa: $isa:literal,
-            features: [$($feature:literal),+ $(,)?],
-            constraints: $constraints:literal,
-            admits: $admits:expr,
-            call: $call:expr $(,)?
-        }
-    ),+ $(,)?) => {
-        pub(in crate::subpel_mc) fn put(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
-            $(
-                if ($admits)(block) && ($call)(t, block, output, stride) {
-                    return true;
-                }
-            )+
-            false
-        }
-
-        #[cfg(test)]
-        pub(in crate::subpel_mc) const BYTE_PUT_KERNELS: &[BytePutEntry] = &[
-            $(
-                BytePutEntry {
-                    variant: $variant,
-                    id: $id,
-                    isa: $isa,
-                    required_features: &[$($feature),+],
-                    constraints: $constraints,
-                    admits: $admits,
-                    call: $call,
-                },
-            )+
-        ];
-    };
-}
-
-declare_byte_put! {
-    "cell" => {
-        id: "subpel.byte-put.cell.avx2",
-        isa: "avx2",
-        features: ["avx2"],
-        constraints: "4x4|8x8 filtered; w=4 requires h_taps<=2; cell may decline",
-        admits: admits_put_cell,
-        call: put_cell,
-    },
-    "strips" => {
-        id: "subpel.byte-put.strips.avx2",
-        isa: "avx2",
-        features: ["avx2"],
-        constraints: "w>=16 or (even h and (w==4 or w>=8))",
-        admits: fits,
-        call: put_strips,
-    },
-}
-
-#[cfg(test)]
-pub(in crate::subpel_mc) fn selected_byte_put(
+pub(in crate::subpel_mc) fn put(
     t: Avx2,
     block: &Block<'_, u8>,
+    output: &mut [u8],
     stride: usize,
-) -> Option<&'static BytePutEntry> {
-    let mut scratch = vec![0u8; block.h * stride];
-    BYTE_PUT_KERNELS
-        .iter()
-        .find(|entry| (entry.admits)(block) && (entry.call)(t, block, &mut scratch, stride))
+) -> bool {
+    if admits_put_cell(block) && cell::put(t, block, block.w, output, stride) {
+        return true;
+    }
+    fits(block)
+        .then(|| put_on(t, block, output, stride))
+        .is_some()
 }
+
+#[cfg(test)]
+pub(in crate::subpel_mc) use tests::{BYTE_PUT_KERNELS, selected_byte_put};
 
 pub(super) fn put_pair(
     t: Avx2,
@@ -153,7 +50,7 @@ pub(super) fn put_pair(
     blocks
         .into_iter()
         .zip(outputs)
-        .all(|(block, (output, stride))| put(t, block, output, stride))
+        .all(|(b, (o, s))| put(t, b, o, s))
 }
 
 pub(super) fn compound_cell<const P: usize>(
@@ -162,13 +59,10 @@ pub(super) fn compound_cell<const P: usize>(
     forward: i32,
     outputs: [(&mut [u8], usize); P],
 ) -> bool {
-    pairs
-        .into_iter()
-        .zip(outputs)
-        .all(|(blocks, (output, stride))| {
-            cell::compound(t, blocks, blocks[0].w, forward, &mut *output, stride)
-                || compound_fullpel(t, blocks, forward, output, stride)
-        })
+    pairs.into_iter().zip(outputs).all(|(bs, (o, s))| {
+        cell::compound(t, bs, bs[0].w, forward, &mut *o, s)
+            || compound_fullpel(t, bs, forward, o, s)
+    })
 }
 
 pub(super) fn compound_fullpel(
@@ -212,7 +106,7 @@ pub(super) fn compound_strips<const P: usize>(
     pairs
         .into_iter()
         .zip(outputs)
-        .all(|(blocks, (output, stride))| compound_fullpel(t, blocks, forward, output, stride))
+        .all(|(bs, (o, s))| compound_fullpel(t, bs, forward, o, s))
 }
 
 const fn pair_shuffles(half_rows: bool) -> [[u8; 32]; 4] {
@@ -237,55 +131,6 @@ const fn pair_shuffles(half_rows: bool) -> [[u8; 32]; 4] {
 
 pub(super) const LANE_SHUFFLES: [[u8; 32]; 4] = pair_shuffles(false);
 const HALF_SHUFFLES: [[u8; 32]; 4] = pair_shuffles(true);
-
-pub(in crate::subpel_mc) trait RowStart:
-    Copy + core::ops::Add<Output = Self> + core::ops::Mul<Output = Self> + From<u8>
-{
-    fn row_mut<const N: usize>(self, output: &mut [u8]) -> Option<&mut [u8; N]>;
-}
-
-impl RowStart for usize {
-    #[expect(clippy::inline_always, reason = "measured subpel hot path")]
-    #[inline(always)]
-    fn row_mut<const N: usize>(self, output: &mut [u8]) -> Option<&mut [u8; N]> {
-        output.get_mut(self..)?.first_chunk_mut::<N>()
-    }
-}
-
-impl RowStart for u32 {
-    #[expect(clippy::inline_always, reason = "measured subpel hot path")]
-    #[inline(always)]
-    fn row_mut<const N: usize>(self, output: &mut [u8]) -> Option<&mut [u8; N]> {
-        let at = self as usize;
-        if at + N > output.len() {
-            return None;
-        }
-        output.get_mut(at..)?.first_chunk_mut::<N>()
-    }
-}
-
-macro_rules! by_taps {
-    ($n:expr, |$k:ident| $body:expr) => {
-        match $n {
-            1 => {
-                const $k: usize = 1;
-                $body
-            }
-            2 => {
-                const $k: usize = 2;
-                $body
-            }
-            3 => {
-                const $k: usize = 3;
-                $body
-            }
-            _ => {
-                const $k: usize = 4;
-                $body
-            }
-        }
-    };
-}
 
 pub(in crate::subpel_mc) mod cell;
 
@@ -344,30 +189,8 @@ macro_rules! still_average {
     };
 }
 
-still_average!(
-    still_average16,
-    16,
-    u8x16,
-    _mm_avg_epu8,
-    _mm_unpacklo_epi8,
-    _mm_unpackhi_epi8,
-    _mm_maddubs_epi16,
-    _mm_mulhrs_epi16,
-    _mm_packus_epi16,
-    _mm_set1_epi16
-);
-still_average!(
-    still_average32,
-    32,
-    u8x32,
-    _mm256_avg_epu8,
-    _mm256_unpacklo_epi8,
-    _mm256_unpackhi_epi8,
-    _mm256_maddubs_epi16,
-    _mm256_mulhrs_epi16,
-    _mm256_packus_epi16,
-    _mm256_set1_epi16
-);
+still_average! { still_average16, 16, u8x16, _mm_avg_epu8, _mm_unpacklo_epi8, _mm_unpackhi_epi8, _mm_maddubs_epi16, _mm_mulhrs_epi16, _mm_packus_epi16, _mm_set1_epi16 }
+still_average! { still_average32, 32, u8x32, _mm256_avg_epu8, _mm256_unpacklo_epi8, _mm256_unpackhi_epi8, _mm256_maddubs_epi16, _mm256_mulhrs_epi16, _mm256_packus_epi16, _mm256_set1_epi16 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -404,21 +227,18 @@ impl<O: Out> Out for Cols<'_, O> {
         = O::Rows<'r>
     where
         Self: 'r;
-    #[expect(clippy::inline_always, reason = "measured strip-kernel row helper")]
-    #[inline(always)]
+    #[inline]
     fn forward(&self) -> i32 {
         self.0.forward()
     }
-    #[expect(clippy::inline_always, reason = "measured strip-kernel row helper")]
-    #[inline(always)]
+    #[inline]
     fn rows(&mut self, _: usize, _: usize, n: usize) -> Option<(Self::Rows<'_>, Self::Row<'_>)> {
         self.0.rows(self.1, 8, n)
     }
 }
 
 impl<O: LaneOut> LaneOut for Cols<'_, O> {
-    #[expect(clippy::inline_always, reason = "measured strip-kernel row helper")]
-    #[inline(always)]
+    #[inline]
     fn row<'r>(row: Self::Row<'r>) -> Row<'r>
     where
         Self: 'r,
@@ -514,10 +334,10 @@ fn h_stage_16<const H: usize>(
         return false;
     };
     let span = slots.len() * st;
-    if st < 24 {
-        return false;
-    }
-    let Some((body, last)) = src.get(..span + 24).and_then(|w| w.split_at_checked(span)) else {
+    let Some((body, last)) = (st >= 24)
+        .then(|| src.get(..span + 24)?.split_at_checked(span))
+        .flatten()
+    else {
         return false;
     };
     let eval = |row: &[u8]| -> Option<__m256i> {
@@ -543,36 +363,32 @@ fn v_stage_16<O: LaneOut, const V: usize>(
     t: Avx2,
     stage: &[__m256i],
     words: &[__m256i; 4],
-    (col, bh): (usize, usize),
+    span: (usize, usize),
     out: &mut O,
 ) {
-    let Some((head, tail)) = stage.split_at_checked(2 * V - 1) else {
-        return;
-    };
-    let Some((&last_next, body)) = tail.split_last() else {
-        return;
-    };
     let (forward, zero) = (out.forward(), _mm256_setzero_si256());
-    let Some((targets, last)) = out.rows(col, 16, bh) else {
-        return;
-    };
-    let mut ring = [zero; 8];
-    ring[..2 * V - 1].copy_from_slice(head); // splot-copy-ok: seed sliding AVX2 register ring
-    macro_rules! step {
-        ($row:expr, $next:expr) => {{
-            let tap = |k: usize| if k + 1 < 2 * V { ring[k] } else { $next };
-            let vals = word_value::<1, V>(O::PUT, words, tap);
-            store16(t, O::row($row), vals, forward);
-        }};
-    }
-    for (&next, row) in body.iter().zip(targets) {
-        step!(row, next);
-        ring = [
-            ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], zero,
-        ];
-        ring[2 * V - 2] = next;
-    }
-    step!(last, last_next);
+    drive_v::<O, 16, 8>(
+        stage,
+        2 * V - 1,
+        span,
+        out,
+        [zero; 8],
+        |ring, row, next, shift| {
+            let vals =
+                word_value::<1, V>(
+                    O::PUT,
+                    words,
+                    |k| if k + 1 < 2 * V { ring[k] } else { next },
+                );
+            store16(t, O::row(row), vals, forward);
+            if shift {
+                *ring = [
+                    ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], zero,
+                ];
+                ring[2 * V - 2] = next;
+            }
+        },
+    );
 }
 
 #[inline(never)]
@@ -587,7 +403,7 @@ fn strip_block<O: LaneOut>(t: Avx2, block: &Block<'_, u8>, (hc, vc): (usize, usi
             block.horizontal.unwrap_or(&SKIPPED)
         ));
         let (bw, bh, st) = (block.w, block.h, block.stride);
-        with_stage8(bh + 2 * vc - 1, |stg| {
+        with_avx2_stage(bh + 2 * vc - 1, |stg| {
             for col in (0..bw).step_by(16).map(|c| c.min(bw - 16)) {
                 let Some(src) = block.source.get(block.origin + col..) else {
                     return;
@@ -648,49 +464,77 @@ fn strip_block<O: LaneOut>(t: Avx2, block: &Block<'_, u8>, (hc, vc): (usize, usi
     });
 }
 
-macro_rules! store_pair {
-    ($t:expr, $c:ident, $a:expr, $b:expr, $values:expr, $forward:expr) => {{
-        let (t, values) = ($t, $values);
-        let low = _mm256_castsi256_si128(values);
-        let high = _mm256_extracti128_si256::<1>(values);
-        let halves = |a: &mut [i16], b: &mut [i16], (low, high): (__m128i, __m128i)| {
-            if $c == 8 {
-                for (row, lanes) in [(a, low), (b, high)] {
-                    if let Some(slot) = row.first_chunk_mut::<8>() {
-                        i16x8::<Avx2>::simd_from(t, lanes).store_array(slot);
-                    }
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_pair<const C: usize>(t: Avx2, a: &[u8], b: &[u8]) -> Option<__m256i> {
+    if C == 8 {
+        Some(_mm256_set_m128i(
+            load16(t, b.first_chunk::<16>()?),
+            load16(t, a.first_chunk::<16>()?),
+        ))
+    } else {
+        let w8 = |r: &[u8]| Some(i64::from_le_bytes(*r.first_chunk::<8>()?));
+        Some(_mm256_castsi128_si256(_mm_set_epi64x(w8(b)?, w8(a)?)))
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn pair_tap<const C: usize, const V: usize>(
+    ring: &[__m256i; 4],
+    next: __m256i,
+    k: usize,
+) -> __m256i {
+    let pair = |i: usize| if i < V { ring[i] } else { next };
+    if k.is_multiple_of(2) {
+        pair(k / 2)
+    } else if C == 8 {
+        _mm256_permute2x128_si256::<0x21>(pair(k / 2), pair(k / 2 + 1))
+    } else {
+        _mm256_alignr_epi8::<8>(pair(k / 2 + 1), pair(k / 2))
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn store_pair<const C: usize>(t: Avx2, a: Row<'_>, b: Row<'_>, values: __m256i, forward: i32) {
+    let (low, high) = (
+        _mm256_castsi256_si128(values),
+        _mm256_extracti128_si256::<1>(values),
+    );
+    match (a, b) {
+        (Row::Bytes(a), Row::Bytes(b)) => bytes_pair::<C>(a, b, values),
+        (Row::Narrow(a), Row::Narrow(b)) if C == 8 => {
+            for (row, lanes) in [(a, low), (b, high)] {
+                if let Some(slot) = row.first_chunk_mut::<8>() {
+                    i16x8::<Avx2>::simd_from(t, lanes).store_array(slot);
                 }
-            } else {
-                rows::store_pair(a, b, i16x8::<Avx2>::simd_from(t, low).to_array());
             }
-        };
-        match ($a, $b) {
-            (Row::Bytes(a), Row::Bytes(b)) => bytes_pair::<$c>(a, b, values),
-            (Row::Narrow(a), Row::Narrow(b)) => halves(a, b, (low, high)),
-            (Row::AverageNarrow(first_a, a), Row::AverageNarrow(first_b, b)) => {
-                let first = if $c == 8 {
-                    let lanes = |row: &[i16]| -> __m128i {
-                        row.first_chunk::<8>().map_or(_mm_setzero_si128(), |lanes| {
-                            i16x8::load_array_ref(t, lanes).into()
-                        })
-                    };
-                    _mm256_set_m128i(lanes(first_b), lanes(first_a))
-                } else {
-                    let word = |row: &[i16]| {
-                        row.first_chunk::<4>().map_or(0, |lanes| {
-                            lanes
-                                .iter()
-                                .rev()
-                                .fold(0i64, |word, &lane| word << 16 | i64::from(lane as u16))
-                        })
-                    };
-                    _mm256_castsi128_si256(_mm_set_epi64x(word(first_b), word(first_a)))
-                };
-                bytes_pair::<$c>(a, b, average(first, values, $forward));
-            }
-            _ => {}
         }
-    }};
+        (Row::Narrow(a), Row::Narrow(b)) => {
+            rows::store_pair(a, b, i16x8::<Avx2>::simd_from(t, low).to_array());
+        }
+        (Row::AverageNarrow(fa, a), Row::AverageNarrow(fb, b)) => {
+            let first = if C == 8 {
+                let l = |r: &[i16]| {
+                    r.first_chunk::<8>()
+                        .map_or(_mm_setzero_si128(), |x| i16x8::load_array_ref(t, x).into())
+                };
+                _mm256_set_m128i(l(fb), l(fa))
+            } else {
+                let w = |r: &[i16]| {
+                    r.first_chunk::<4>().map_or(0, |x| {
+                        x.iter()
+                            .rev()
+                            .fold(0i64, |acc, &v| acc << 16 | i64::from(v as u16))
+                    })
+                };
+                _mm256_castsi128_si256(_mm_set_epi64x(w(fb), w(fa)))
+            };
+            bytes_pair::<C>(a, b, average(first, values, forward));
+        }
+        _ => {}
+    }
 }
 
 #[inline(never)]
@@ -702,40 +546,31 @@ fn h_stage_pair<const C: usize, const H: usize>(
     dst: &mut [__m256i],
 ) -> bool {
     let st = block.stride;
-    if st < 2 * C || dst.is_empty() {
-        return false;
-    }
-    let Some(span) = rows::span(2 * st, dst.len()) else {
-        return false;
-    };
-    let Some((source, last)) = rows::rows(block.source, block.origin, span, 2 * C) else {
+    let Some(span) = (st >= 2 * C && !dst.is_empty())
+        .then(|| rows::span(2 * st, dst.len()))
+        .flatten()
+    else {
         return false;
     };
-    let Some((last_slot, slots)) = dst.split_last_mut() else {
+    let (Some((source, last)), Some((last_slot, slots))) = (
+        rows::rows(block.source, block.origin, span, 2 * C),
+        dst.split_last_mut(),
+    ) else {
         return false;
-    };
-    let eval = |a: &[u8], b: &[u8]| -> Option<__m256i> {
-        let raw = if C == 8 {
-            _mm256_set_m128i(
-                load16(t, b.first_chunk::<16>()?),
-                load16(t, a.first_chunk::<16>()?),
-            )
-        } else {
-            let word = |row: &[u8]| Some(i64::from_le_bytes(*row.first_chunk::<8>()?));
-            _mm256_castsi128_si256(_mm_set_epi64x(word(b)?, word(a)?))
-        };
-        Some(horizontal_value::<1>(false, filter.sums::<H>(raw)))
     };
     for (pair_row, slot) in source.zip(slots) {
-        let Some(v) = pair_row.get(st..).and_then(|b| eval(pair_row, b)) else {
+        let Some(raw) = pair_row
+            .get(st..)
+            .and_then(|b| load_pair::<C>(t, pair_row, b))
+        else {
             return false;
         };
-        *slot = v;
+        *slot = horizontal_value::<1>(false, filter.sums::<H>(raw));
     }
-    let Some(v) = eval(last, last) else {
+    let Some(raw) = load_pair::<C>(t, last, last) else {
         return false;
     };
-    *last_slot = v;
+    *last_slot = horizontal_value::<1>(false, filter.sums::<H>(raw));
     true
 }
 
@@ -748,11 +583,10 @@ fn v_stage_pair<const C: usize, O: LaneOut, const V: usize>(
     bh: usize,
     out: &mut O,
 ) {
-    let Some((head, tail)) = stage.split_at_checked(V) else {
-        return;
-    };
     let (forward, zero) = (out.forward(), _mm256_setzero_si256());
-    let Some((mut targets, target)) = out.rows(0, 4, bh) else {
+    let (Some((head, tail)), Some((mut targets, target))) =
+        (stage.split_at_checked(V), out.rows(0, 4, bh))
+    else {
         return;
     };
     let mut target = Some(target);
@@ -762,22 +596,31 @@ fn v_stage_pair<const C: usize, O: LaneOut, const V: usize>(
         let (Some(a), Some(b)) = (targets.next(), targets.next().or_else(|| target.take())) else {
             return;
         };
-        let pair = |k: usize| if k < V { ring[k] } else { next };
-        let tap = |k: usize| {
-            if k.is_multiple_of(2) {
-                pair(k / 2)
-            } else if C == 8 {
-                _mm256_permute2x128_si256::<0x21>(pair(k / 2), pair(k / 2 + 1))
-            } else {
-                _mm256_alignr_epi8::<8>(pair(k / 2 + 1), pair(k / 2))
-            }
-        };
-        let vals = word_value::<1, V>(O::PUT, words, tap);
-        store_pair!(t, C, O::row(a), O::row(b), vals, forward);
+        let vals = word_value::<1, V>(O::PUT, words, |k| pair_tap::<C, V>(&ring, next, k));
+        store_pair::<C>(t, O::row(a), O::row(b), vals, forward);
         ring = [ring[1], ring[2], ring[3], zero];
         ring[V - 1] = next;
     }
 }
+
+macro_rules! by_pair_h {
+    ($c:expr, $n:expr, |$h:ident| $body:expr) => {{
+        macro_rules! arm {
+            ($v:literal) => {{
+                const $h: usize = $v;
+                $body
+            }};
+        }
+        match $n {
+            1 => arm!(1),
+            2 => arm!(2),
+            3 if $c == 8 => arm!(3),
+            _ if $c == 8 => arm!(4),
+            _ => arm!(2),
+        }
+    }};
+}
+use by_pair_h;
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
@@ -794,15 +637,8 @@ fn pair_block<const C: usize, O: LaneOut>(
             t,
             block.horizontal.unwrap_or(&SKIPPED)
         ));
-        with_stage8(block.h / 2 + vc, |stg| {
-            let ok = match hc {
-                1 => h_stage_pair::<C, 1>(t, block, &filter, stg),
-                2 => h_stage_pair::<C, 2>(t, block, &filter, stg),
-                3 if C == 8 => h_stage_pair::<C, 3>(t, block, &filter, stg),
-                _ if C == 8 => h_stage_pair::<C, 4>(t, block, &filter, stg),
-                _ => h_stage_pair::<C, 2>(t, block, &filter, stg),
-            };
-            if ok {
+        with_avx2_stage(block.h / 2 + vc, |stg| {
+            if by_pair_h!(C, hc, |H| h_stage_pair::<C, H>(t, block, &filter, stg)) {
                 by_taps!(vc, |V| v_stage_pair::<C, O, V>(
                     t, stg, &words, block.h, out
                 ));
@@ -810,90 +646,62 @@ fn pair_block<const C: usize, O: LaneOut>(
         });
         return;
     }
-    let word8 = |row: &[u8]| Some(i64::from_le_bytes(*row.first_chunk::<8>()?));
-    let emit = |a: O::Row<'_>, b: O::Row<'_>, values: __m256i| {
-        store_pair!(t, C, O::row(a), O::row(b), values, forward);
+    let emit = |a: O::Row<'_>, b: O::Row<'_>, vals| {
+        store_pair::<C>(t, O::row(a), O::row(b), vals, forward);
+    };
+    let narrow4 = |a: &[u8], b: &[u8]| {
+        let w4 = |r: &[u8]| Some(i32::from_le_bytes(*r.first_chunk::<4>()?));
+        Some(_mm256_castsi128_si256(_mm_cvtepu8_epi16(_mm_set_epi32(
+            0,
+            0,
+            w4(b)?,
+            w4(a)?,
+        ))))
     };
     if vc == 0 {
         if hc == 0 {
-            let line = |a: &[u8], b: &[u8]| -> Option<__m256i> {
+            let line = |a: &[u8], b: &[u8]| {
                 if C == 8 {
-                    Some(_mm256_cvtepu8_epi16(_mm_set_epi64x(word8(b)?, word8(a)?)))
+                    let w8 = |r: &[u8]| Some(i64::from_le_bytes(*r.first_chunk::<8>()?));
+                    Some(_mm256_cvtepu8_epi16(_mm_set_epi64x(w8(b)?, w8(a)?)))
                 } else {
-                    let w4 = |row: &[u8]| Some(i32::from_le_bytes(*row.first_chunk::<4>()?));
-                    Some(_mm256_castsi128_si256(_mm_cvtepu8_epi16(_mm_set_epi32(
-                        0,
-                        0,
-                        w4(b)?,
-                        w4(a)?,
-                    ))))
+                    narrow4(a, b)
                 }
             };
-            let vert = |_: &[__m256i; 4], next| {
-                if O::PUT {
-                    next
-                } else {
-                    _mm256_slli_epi16::<4>(next)
-                }
-            };
-            rows::pairs::<u8, _, _, O, 0>(block, out, 2 * C, zero, line, vert, emit);
+            rows::pairs::<u8, _, _, O, 0>(
+                block,
+                out,
+                2 * C,
+                zero,
+                line,
+                |_, x| if O::PUT { x } else { _mm256_slli_epi16::<4>(x) },
+                emit,
+            );
             return;
         }
-        macro_rules! run_h {
-            ($h:literal) => {{
-                let filter = Horizontal::new::<C, $h>(t, block.horizontal.unwrap_or(&SKIPPED));
-                let line = |a: &[u8], b: &[u8]| -> Option<__m256i> {
-                    let rows = if C == 8 {
-                        _mm256_set_m128i(
-                            load16(t, b.first_chunk::<16>()?),
-                            load16(t, a.first_chunk::<16>()?),
-                        )
-                    } else {
-                        _mm256_castsi128_si256(_mm_set_epi64x(word8(b)?, word8(a)?))
-                    };
-                    Some(horizontal_value::<0>(O::PUT, filter.sums::<$h>(rows)))
-                };
-                rows::pairs::<u8, _, _, O, 0>(block, out, 2 * C, zero, line, |_, x| x, emit);
-            }};
-        }
-        match hc {
-            1 => run_h!(1),
-            2 => run_h!(2),
-            3 if C == 8 => run_h!(3),
-            _ if C == 8 => run_h!(4),
-            _ => run_h!(2),
-        }
+        by_pair_h!(C, hc, |H| {
+            let filter = Horizontal::new::<C, H>(t, block.horizontal.unwrap_or(&SKIPPED));
+            let line = |a: &[u8], b: &[u8]| {
+                Some(horizontal_value::<0>(
+                    O::PUT,
+                    filter.sums::<H>(load_pair::<C>(t, a, b)?),
+                ))
+            };
+            rows::pairs::<u8, _, _, O, 0>(block, out, 2 * C, zero, line, |_, x| x, emit);
+        });
         return;
     }
     by_taps!(vc, |V| {
         let (bytes, words) = weights::<V>(block.vertical);
-        let line = |a: &[u8], b: &[u8]| -> Option<__m256i> {
+        let line = |a: &[u8], b: &[u8]| {
             if C == 8 {
-                Some(_mm256_set_m128i(
-                    load16(t, b.first_chunk::<16>()?),
-                    load16(t, a.first_chunk::<16>()?),
-                ))
+                load_pair::<8>(t, a, b)
             } else {
-                let w4 = |row: &[u8]| Some(i32::from_le_bytes(*row.first_chunk::<4>()?));
-                Some(_mm256_castsi128_si256(_mm_cvtepu8_epi16(_mm_set_epi32(
-                    0,
-                    0,
-                    w4(b)?,
-                    w4(a)?,
-                ))))
+                narrow4(a, b)
             }
         };
-        let vert = |ring: &[__m256i; 4], next: __m256i| -> __m256i {
-            let pair = |k: usize| if k < V { ring[k] } else { next };
-            let tap = |k: usize| {
-                if k.is_multiple_of(2) {
-                    pair(k / 2)
-                } else if C == 8 {
-                    _mm256_permute2x128_si256::<0x21>(pair(k / 2), pair(k / 2 + 1))
-                } else {
-                    _mm256_alignr_epi8::<8>(pair(k / 2 + 1), pair(k / 2))
-                }
-            };
+        let vert = |ring: &[__m256i; 4], next: __m256i| {
+            let tap = |k| pair_tap::<C, V>(ring, next, k);
             if C == 8 {
                 byte_value::<V>(O::PUT, &bytes, tap)
             } else {
@@ -917,19 +725,12 @@ trait LaneOut: Out {
 }
 
 macro_rules! lane_outs {
-    ($($out:ty => |$row:pat_param| $value:expr;)*) => {
-        $(
-            impl LaneOut for $out {
-                #[inline(always)]
-                fn row<'r>($row: Self::Row<'r>) -> Row<'r>
-                where
-                    Self: 'r,
-                {
-                    $value
-                }
-            }
-        )*
-    };
+    ($($out:ty => |$row:pat_param| $val:expr;)*) => {$(
+        impl LaneOut for $out {
+            #[inline(always)]
+            fn row<'r>($row: Self::Row<'r>) -> Row<'r> where Self: 'r { $val }
+        }
+    )*};
 }
 
 lane_outs! {
@@ -1067,14 +868,13 @@ impl Horizontal {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(in crate::subpel_mc) fn store_rows<const W: usize, S: RowStart>(
+pub(in crate::subpel_mc) fn store_rows<const W: usize>(
     t: Avx2,
     output: &mut [u8],
-    at: S,
-    stride: S,
+    at: usize,
+    stride: usize,
     values: __m256i,
 ) {
-    let row = |row: u8| at + S::from(row) * stride;
     let packed = _mm256_packus_epi16(values, values);
     let lanes = _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0b1000>(packed));
     match W {
@@ -1085,22 +885,30 @@ pub(in crate::subpel_mc) fn store_rows<const W: usize, S: RowStart>(
                 _mm_extract_epi32::<2>(lanes),
                 _mm_extract_epi32::<3>(lanes),
             ];
-            for (index, word) in (0..).zip(words) {
-                if let Some(slot) = row(index).row_mut::<4>(output) {
-                    *slot = word.to_le_bytes();
+            for (r, w) in words.into_iter().enumerate() {
+                if let Some(slot) = output
+                    .get_mut(at + r * stride..)
+                    .and_then(<[u8]>::first_chunk_mut::<4>)
+                {
+                    *slot = w.to_le_bytes();
                 }
             }
         }
         8 => {
-            let words = [_mm_cvtsi128_si64(lanes), _mm_extract_epi64::<1>(lanes)];
-            for (index, word) in (0..).zip(words) {
-                if let Some(slot) = row(index).row_mut::<8>(output) {
-                    *slot = word.to_le_bytes();
+            for (r, w) in [_mm_cvtsi128_si64(lanes), _mm_extract_epi64::<1>(lanes)]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(slot) = output
+                    .get_mut(at + r * stride..)
+                    .and_then(<[u8]>::first_chunk_mut::<8>)
+                {
+                    *slot = w.to_le_bytes();
                 }
             }
         }
         _ => {
-            if let Some(slot) = at.row_mut::<16>(output) {
+            if let Some(slot) = output.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<16>) {
                 u8x16::<Avx2>::simd_from(t, lanes).store_array(slot);
             }
         }
@@ -1116,6 +924,45 @@ mod tests {
     };
     use std::collections::BTreeSet;
 
+    pub(in crate::subpel_mc) struct BytePutEntry {
+        pub(in crate::subpel_mc) variant: &'static str,
+        pub(in crate::subpel_mc) id: &'static str,
+        pub(in crate::subpel_mc) isa: &'static str,
+        pub(in crate::subpel_mc) admits: fn(&Block<'_, u8>) -> bool,
+        pub(in crate::subpel_mc) call: fn(Avx2, &Block<'_, u8>, &mut [u8], usize) -> bool,
+    }
+
+    pub(in crate::subpel_mc) const BYTE_PUT_KERNELS: &[BytePutEntry] = &[
+        BytePutEntry {
+            variant: "cell",
+            id: "subpel.byte-put.cell.avx2",
+            isa: "avx2",
+            admits: admits_put_cell,
+            call: |t, b, o, s| cell::put(t, b, b.w, o, s),
+        },
+        BytePutEntry {
+            variant: "strips",
+            id: "subpel.byte-put.strips.avx2",
+            isa: "avx2",
+            admits: fits,
+            call: |t, b, o, s| {
+                put_on(t, b, o, s);
+                true
+            },
+        },
+    ];
+
+    pub(in crate::subpel_mc) fn selected_byte_put(
+        t: Avx2,
+        block: &Block<'_, u8>,
+        stride: usize,
+    ) -> Option<&'static BytePutEntry> {
+        let mut scratch = vec![0u8; block.h * stride];
+        BYTE_PUT_KERNELS
+            .iter()
+            .find(|e| (e.admits)(block) && (e.call)(t, block, &mut scratch, stride))
+    }
+
     #[test]
     fn declared_byte_put_entries_are_unique_and_fall_through_on_cell_decline() {
         let (mut vars, mut ids) = (BTreeSet::new(), BTreeSet::new());
@@ -1123,27 +970,23 @@ mod tests {
             assert!(
                 !e.variant.is_empty()
                     && !e.id.is_empty()
-                    && !e.required_features.is_empty()
-                    && !e.constraints.is_empty()
+                    && vars.insert(e.variant)
+                    && ids.insert(e.id)
             );
-            assert!(vars.insert(e.variant) && ids.insert(e.id));
         }
         let Some(token) = crate::test_backend().avx2_token() else {
             return;
         };
         let input: Vec<u8> = (0..192)
-            .map(|i| ((i * 73 + (i / 12) * 29) & 0xff) as u8)
+            .map(|i| ((i * 73 + i / 12 * 29) & 0xff) as u8)
             .collect();
         let words: Vec<u16> = input.iter().copied().map(u16::from).collect();
         let mut p = full_pel_params(InterpolationFilter::Bilinear, 4, 4, 3, 4, 12, 16);
         (p.start_x, p.start_y) = (p.start_x + 320, p.start_y + 640);
         let win = crate::subpel_mc::block::Window::new(p.interp, 4, 4, [p.start_x, p.start_y]);
-        let blk = win.block(
-            &input,
-            12,
-            win.origin([12, 12, 16, 192], [0, 0, 11, 15]).unwrap(),
-        );
-        assert!(admits_put_cell(&blk) && !put_cell(token, &blk, &mut [0xa5u8; 16], 4));
+        let org = win.origin([12, 12, 16, 192], [0, 0, 11, 15]).unwrap();
+        let blk = win.block(&input, 12, org);
+        assert!(admits_put_cell(&blk) && !cell::put(token, &blk, blk.w, &mut [0xa5u8; 16], 4));
         assert_eq!(
             selected_byte_put(token, &blk, 4).map(|e| e.id),
             Some("subpel.byte-put.strips.avx2")

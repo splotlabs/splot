@@ -8,9 +8,9 @@ use super::super::super::block::{Block, Geometry, Taps, Window};
 use super::super::super::cell::{
     Cell as ProgramCell, Plane, Shape, Written, alone, cover, fullpel_simd,
 };
-use super::super::super::rows;
+use super::super::super::rows::{self, by_taps};
 use super::{
-    average, by_taps, interleave, load8, madds, pair, pairs_of, round, store_u16, sums_of, weights,
+    average, interleave, load8, madds, pair, pairs_of, round, store_u16, sums_of, weights,
 };
 use crate::PlaneSlice;
 use core::arch::x86_64::*;
@@ -417,35 +417,34 @@ fn cell_core<const W: usize, const C: bool>(
             }
         }};
     }
+    macro_rules! run_v {
+        ($sh:literal) => {
+            for g in 0..2 {
+                groups[g] = round::<$sh>(if v == 1 {
+                    madds!(1, &vw, |p| lines[g + p])
+                } else {
+                    madds!(2, &vw, |p| lines[g + p])
+                });
+            }
+        };
+    }
     if h == 0 {
         pair_h!(|m| Some(w4(pair_rows(m)?)));
-        for g in 0..2 {
-            groups[g] = round::<3>(if v == 1 {
-                madds!(1, &vw, |p| lines[g + p])
-            } else {
-                madds!(2, &vw, |p| lines[g + p])
+        run_v!(3);
+    } else {
+        let hw = wts2(horizontal?);
+        if h == 1 {
+            pair_h!(|m| {
+                let r = pair_rows(m)?;
+                Some(round::<3>(pairs_of(t, 1, (r, r), &hw)))
+            });
+        } else {
+            pair_h!(|m| {
+                let r = pair_rows(m)?;
+                Some(round::<3>(pairs_of(t, 2, (r, r), &hw)))
             });
         }
-        return Some(groups);
-    }
-    let hw = wts2(horizontal?);
-    if h == 1 {
-        pair_h!(|m| {
-            let r = pair_rows(m)?;
-            Some(round::<3>(pairs_of(t, 1, (r, r), &hw)))
-        });
-    } else {
-        pair_h!(|m| {
-            let r = pair_rows(m)?;
-            Some(round::<3>(pairs_of(t, 2, (r, r), &hw)))
-        });
-    }
-    for g in 0..2 {
-        groups[g] = round::<7>(if v == 1 {
-            madds!(1, &vw, |p| lines[g + p])
-        } else {
-            madds!(2, &vw, |p| lines[g + p])
-        });
+        run_v!(7);
     }
     Some(groups)
 }

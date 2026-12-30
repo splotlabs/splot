@@ -61,72 +61,52 @@ macro_rules! run_gather {
     }};
 }
 
+macro_rules! luma_gather {
+    ($name:ident, $sample:ty, $variant:ident, $area:ident, $kernel:ident) => {
+        /// Gathers the tap rows of one luma segment using `backend`.
+        #[inline]
+        pub fn $name(
+            &mut self,
+            backend: SimdBackend,
+            samples: &[$sample],
+            width: usize,
+            stride: usize,
+            origin: (usize, usize),
+        ) -> bool {
+            if !matches!(self.samples, LumaSamples::$variant(_)) {
+                self.samples = LumaSamples::$variant([0; $area]);
+            }
+            let LumaSamples::$variant(buf) = &mut self.samples else {
+                return false;
+            };
+            let ranges = run_gather!(backend, $kernel(samples, width, stride, buf, origin));
+            self.ranges = ranges.unwrap_or([[0, u16::MAX]; CDEF_SEGMENT_BLOCKS]);
+            if ranges.is_none() {
+                self.samples = LumaSamples::Empty;
+                return false;
+            }
+            true
+        }
+    };
+}
+
 impl CdefLumaSegment {
-    /// Copies the tap rows of the segment whose first block starts at column `origin.0`, row `origin.1` of `samples` using `backend`.
-    #[inline]
-    pub fn gather_with(
-        &mut self,
-        backend: SimdBackend,
-        samples: &[u16],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        if !matches!(self.samples, LumaSamples::U16(_)) {
-            self.samples = LumaSamples::U16([0; LUMA_SEGMENT_AREA]);
-        }
-        let LumaSamples::U16(pad) = &mut self.samples else {
-            return false;
-        };
-        let ranges = run_gather!(
-            backend,
-            gather_luma_with(samples, width, stride, pad, origin)
-        );
-        self.finish(ranges)
-    }
-
-    /// `gather_with` for 8-bit samples.
-    #[inline]
-    pub fn gather_bytes_with(
-        &mut self,
-        backend: SimdBackend,
-        samples: &[u8],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        if !matches!(self.samples, LumaSamples::U8(_)) {
-            self.samples = LumaSamples::U8([0; LUMA_BYTES_AREA]);
-        }
-        let LumaSamples::U8(bytes) = &mut self.samples else {
-            return false;
-        };
-        let ranges = run_gather!(
-            backend,
-            gather_luma_bytes_with(samples, width, stride, bytes, origin)
-        );
-        self.finish(ranges)
-    }
-
-    #[inline]
-    fn finish(&mut self, ranges: Option<[[u16; 2]; CDEF_SEGMENT_BLOCKS]>) -> bool {
-        self.ranges = ranges.unwrap_or([[0, u16::MAX]; CDEF_SEGMENT_BLOCKS]);
-        if ranges.is_none() {
-            self.samples = LumaSamples::Empty;
-            return false;
-        }
-        true
-    }
+    luma_gather!(gather_with, u16, U16, LUMA_SEGMENT_AREA, gather_luma_with);
+    luma_gather!(
+        gather_bytes_with,
+        u8,
+        U8,
+        LUMA_BYTES_AREA,
+        gather_luma_bytes_with
+    );
 
     #[inline]
     fn block_bytes(&self, block: usize) -> Option<&[u8; LUMA_PADDED_BYTES]> {
         let LumaSamples::U8(bytes) = &self.samples else {
             return None;
         };
-        if block >= CDEF_SEGMENT_BLOCKS {
-            return None;
-        }
-        bytes.get(LUMA_BYTE_BLOCK * block..)?.first_chunk()
+        (block < CDEF_SEGMENT_BLOCKS)
+            .then(|| bytes.get(LUMA_BYTE_BLOCK * block..)?.first_chunk())?
     }
 
     /// The gathered 16-bit samples from the first tap-reach lane of block `block` on, or `None` when `block` is not below `CDEF_SEGMENT_BLOCKS` or no 16-bit gather succeeded.
@@ -135,10 +115,7 @@ impl CdefLumaSegment {
         let LumaSamples::U16(pad) = &self.samples else {
             return None;
         };
-        if block >= CDEF_SEGMENT_BLOCKS {
-            return None;
-        }
-        pad.get(8 * block..)?.first_chunk()
+        (block < CDEF_SEGMENT_BLOCKS).then(|| pad.get(8 * block..)?.first_chunk())?
     }
 
     /// The least and greatest sample of block `block`'s window.
@@ -223,10 +200,8 @@ impl CdefPairSegment {
         let PairSamples::U8(bytes) = &self.samples else {
             return None;
         };
-        if block >= CDEF_SEGMENT_BLOCKS {
-            return None;
-        }
-        bytes.get(PAIR_BYTE_BLOCK * block..)?.first_chunk()
+        (block < CDEF_SEGMENT_BLOCKS)
+            .then(|| bytes.get(PAIR_BYTE_BLOCK * block..)?.first_chunk())?
     }
 
     /// `CdefLumaSegment::block` for the interleaved chroma pair.
@@ -235,10 +210,7 @@ impl CdefPairSegment {
         let PairSamples::U16(pad) = &self.samples else {
             return None;
         };
-        if block >= CDEF_SEGMENT_BLOCKS {
-            return None;
-        }
-        pad.get(8 * block..)?.first_chunk()
+        (block < CDEF_SEGMENT_BLOCKS).then(|| pad.get(8 * block..)?.first_chunk())?
     }
 
     /// The larger of block `block`'s two plane window ranges.

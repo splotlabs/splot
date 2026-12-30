@@ -6,35 +6,19 @@
 #![expect(clippy::inline_always, reason = "measured word-lane row helpers")]
 
 use super::super::block::{Block, Sink, Taps};
-use super::super::rows::{self, Average, Out, Prep, Put};
+use super::super::rows::{self, Average, Out, Prep, Put, by_taps, drive_v, with_avx2_stage};
 pub(super) use cells::{compound_cell, compound_windows, program};
 
 pub(super) mod cells;
 use core::arch::x86_64::*;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use fearless_simd::{
     Avx2, SimdBase, SimdCombine, SimdFrom, SimdNarrow, SimdSplit, SimdWiden, i16x8, i16x16, i32x8,
     u8x32, u16x8, u16x16,
 };
 
-thread_local! {
-    static STAGE: RefCell<Vec<__m256i>> = const { RefCell::new(Vec::new()) };
-}
-
 pub(super) fn predict(t: Avx2, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
     predict_lanes(t, block, sink);
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn with_stage<R>(len: usize, f: impl FnOnce(&mut [__m256i]) -> R) -> R {
-    STAGE.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < len {
-            buf.resize(len, _mm256_setzero_si256());
-        }
-        f(&mut buf[..len])
-    })
 }
 
 enum Row<'r> {
@@ -69,7 +53,7 @@ fearless_simd::kernel! {
     fn predict_lanes(t: Avx2, blk: &Block<'_, u16>, sink: &mut Sink<'_>) {
         match sink {
             Sink::PutWide { output, stride, max } => {
-                let mut out = Put::new(output, *stride);
+                let mut out = Put { output, stride: *stride };
                 let (h, v) = (blk.horizontal.map(eighths), blk.vertical.map(eighths));
                 if blk.w >= 16 && blk.stride > 16
                     && h.is_none_or(|x| x.is_some()) && v.is_none_or(|x| x.is_some())
@@ -84,9 +68,9 @@ fearless_simd::kernel! {
                 }
                 shapes(t, blk, *max, &mut out);
             }
-            Sink::PrepNarrow { output, stride } => shapes(t, blk, 0, &mut Prep::new(output, *stride)),
+            Sink::PrepNarrow { output, stride } => shapes(t, blk, 0, &mut Prep { output, stride: *stride }),
             Sink::AverageWideNarrow { pred0, forward, output, stride, max } => {
-                shapes(t, blk, *max, &mut Average::new(pred0, blk.w, *forward, output, *stride));
+                shapes(t, blk, *max, &mut Average { pred0, w: blk.w, forward: *forward, output, stride: *stride });
             }
             _ => {}
         }
@@ -284,30 +268,6 @@ macro_rules! madds {
     }};
 }
 pub(super) use madds;
-
-macro_rules! by_taps {
-    ($n:expr, |$k:ident| $body:expr) => {
-        match $n {
-            1 => {
-                const $k: usize = 1;
-                $body
-            }
-            2 => {
-                const $k: usize = 2;
-                $body
-            }
-            3 => {
-                const $k: usize = 3;
-                $body
-            }
-            _ => {
-                const $k: usize = 4;
-                $body
-            }
-        }
-    };
-}
-pub(super) use by_taps;
 
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -748,31 +708,6 @@ fn vertical<O: WordOut, const P: usize>(
     );
 }
 
-#[inline(always)]
-fn drive_v<O: WordOut, const W: usize, const N: usize>(
-    stage: &[__m256i],
-    head_len: usize,
-    (col, h): (usize, usize),
-    out: &mut O,
-    mut ring: [__m256i; N],
-    mut step: impl FnMut(&mut [__m256i; N], Row<'_>, __m256i, bool),
-) {
-    let Some((head, tail)) = stage.split_at_checked(head_len) else {
-        return;
-    };
-    let Some((&last_next, body)) = tail.split_last() else {
-        return;
-    };
-    let Some((targets, last)) = out.rows(col, W, h) else {
-        return;
-    };
-    ring[..head_len].copy_from_slice(head); // splot-copy-ok: seed sliding AVX2 register ring
-    for (&next, row) in body.iter().zip(targets) {
-        step(&mut ring, O::row(row), next, true);
-    }
-    step(&mut ring, O::row(last), last_next, false);
-}
-
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn v_stage_16<O: WordOut, const V: usize>(
@@ -794,7 +729,7 @@ fn v_stage_16<O: WordOut, const V: usize>(
             let tap = |k: usize| if k + 1 < 2 * V { ring[k] } else { next };
             let lo = madds!(V, vw, |p| _mm256_unpacklo_epi16(tap(2 * p), tap(2 * p + 1)));
             let hi = madds!(V, vw, |p| _mm256_unpackhi_epi16(tap(2 * p), tap(2 * p + 1)));
-            emit_16::<1024, 11, 7>(t, cfg, row, lo, hi);
+            emit_16::<1024, 11, 7>(t, cfg, O::row(row), lo, hi);
             if shift {
                 *ring = [
                     ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], zero,
@@ -828,7 +763,7 @@ fn v_stage_8<O: WordOut, const V: usize>(
             } else {
                 next
             }));
-            store(t, clip, (row, None), round::<11>(y), round::<7>(y));
+            store(t, clip, (O::row(row), None), round::<11>(y), round::<7>(y));
             if shift && V > 1 {
                 *ring = [ring[1], ring[2], ring[3], ring[4], ring[5], zero];
                 ring[2 * V - 3] = next;
@@ -891,7 +826,7 @@ fn two_pass<O: WordOut>(
         && let Some(aw) = avg_weights(out)
     {
         let cfg = (_mm256_set1_epi16(max as i16), aw);
-        with_stage(bh + 2 * vc - 1, |stg| {
+        with_avx2_stage(bh + 2 * vc - 1, |stg| {
             for col in (0..bw).step_by(16).map(|c| c.min(bw - 16)) {
                 let Some(src) = blk.source.get(blk.origin + col..) else {
                     return;
@@ -916,7 +851,7 @@ fn two_pass<O: WordOut>(
         ));
         return;
     }
-    with_stage(bh + 2 * vc - 2, |stg| {
+    with_avx2_stage(bh + 2 * vc - 2, |stg| {
         for col in (0..bw).step_by(8).map(|c| c.min(bw - 8)) {
             let Some(src) = blk.source.get(blk.origin + col..) else {
                 return;
