@@ -1072,3 +1072,101 @@ fn two_pass_confidence_blend_damps_skew_and_preserves_one_pass_parity() {
         );
     }
 }
+
+fn scrolling_screen_frame(cfg: &Config, index: u64) -> SourceFrame {
+    let sizes = cfg.plane_sizes().unwrap();
+    let (w, h) = (sizes[0].width(), sizes[0].height());
+    let scroll = if index < 17 {
+        0
+    } else {
+        (index as usize - 16) * 6
+    };
+    let mut y_plane = vec![235u16; w * h];
+    for y in 0..h {
+        let vy = if y < 16 { y } else { y + scroll };
+        let row_band = vy / 10;
+        let row_phase = vy % 10;
+        for x in 0..w {
+            let luma = if y < 16 {
+                if (x / 12 + y / 4) % 3 == 0 { 40 } else { 220 }
+            } else if x < 24 {
+                if (x / 4 + row_band) % 2 == 0 { 52 } else { 208 }
+            } else if (2..8).contains(&row_phase) {
+                let cell = ((x / 3) as u32).wrapping_mul(0x9E37_79B1)
+                    ^ (row_band as u32).wrapping_mul(0x85EB_CA77);
+                if (cell >> ((x % 3) + row_phase)).is_multiple_of(4) {
+                    28
+                } else if row_band % 2 == 0 {
+                    240
+                } else {
+                    224
+                }
+            } else if row_band % 2 == 0 {
+                240
+            } else {
+                224
+            };
+            y_plane[y * w + x] = luma;
+        }
+    }
+    let u_plane = vec![128u16; sizes[1].width() * sizes[1].height()];
+    let v_plane = vec![128u16; sizes[2].width() * sizes[2].height()];
+    SourceFrame::new(cfg, index, [y_plane, u_plane, v_plane]).unwrap()
+}
+
+#[test]
+fn finite_gop_scrolling_screen_vbr_tracks_targets_without_ending_overshoot() {
+    let mut base = base_config(
+        320,
+        192,
+        BitDepth::Eight,
+        RateControlMode::Vbr { bitrate_kbps: 130 },
+    );
+    base.preset = Preset::new(10).unwrap();
+    base.content_class = ContentClass::Screen;
+    base.keyint = NonZeroU32::new(120).unwrap();
+    base.frame_count_hint = Some(96);
+
+    let frames: Vec<_> = (0..96u64)
+        .map(|i| scrolling_screen_frame(&base, i))
+        .collect();
+    let probe = first_pass_bits(&base, &frames);
+
+    for two_pass in [false, true] {
+        let mut prev_rate = 0.0f64;
+        let mut prev_psnr = 0.0f64;
+        for kbps in [55u32, 75, 95] {
+            let mut cfg = base.clone();
+            cfg.rate_control = RateControlMode::Vbr { bitrate_kbps: kbps };
+            if two_pass {
+                cfg.first_pass = probe.clone();
+            }
+            let pkts = encode_frames(&cfg, frames.clone());
+            assert_eq!(pkts.len(), 96);
+            assert_eq!(decode_packets(&pkts).len(), 96);
+            if kbps == 75 {
+                let mut cfg_4t = cfg.clone();
+                cfg_4t.threads = ThreadCount::from(4);
+                assert_eq!(pkts, encode_frames(&cfg_4t, frames.clone()));
+            }
+            let achieved = kbps_of(&cfg, &pkts);
+            let err_pct = ((achieved - f64::from(kbps)) / f64::from(kbps)).abs() * 100.0;
+            assert!(
+                err_pct <= 2.5,
+                "two_pass={two_pass} target={kbps} achieved={achieved:.2} err={err_pct:.2}%"
+            );
+            let stats = ordered_stats(&pkts);
+            let mean_psnr = stats.iter().map(|s| s.psnr_y.min(60.0)).sum::<f64>() / 96.0;
+            assert!(
+                stats.iter().all(|s| s.qp < 255),
+                "two_pass={two_pass} target={kbps}: hit q255 saturation"
+            );
+            assert!(
+                achieved > prev_rate && mean_psnr + 0.5 >= prev_psnr,
+                "two_pass={two_pass} target={kbps}: rate {achieved:.2} vs {prev_rate:.2}, psnr {mean_psnr:.2} vs {prev_psnr:.2}"
+            );
+            prev_rate = achieved;
+            prev_psnr = mean_psnr;
+        }
+    }
+}

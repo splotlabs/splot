@@ -435,6 +435,8 @@ pub struct Vbr {
     /// Bits spent minus bits budgeted so far, without limits.
     excess: i64,
     base: u16,
+    /// Opening base qindex of the current screen scene; debt prevents falling below it.
+    screen_opening_base: u16,
     /// The highest base qindex of the next screen windows without a new frame.
     ending_limit: u16,
     /// The display index after the last frame that a window has held.
@@ -499,6 +501,7 @@ impl Vbr {
             drift: 0,
             excess: 0,
             base: 128,
+            screen_opening_base: 128,
             ending_limit: 0,
             planned_end: 0,
             planned: VecDeque::new(),
@@ -1082,22 +1085,27 @@ impl Vbr {
             self.base = qsearch::first_feasible(1..=max, |b| {
                 win_bits(b).is_some_and(|bits| bits <= first_budget)
             });
+            self.screen_opening_base = self.base;
             self.ending_limit = self.base;
             self.screen_key_limit = key_limit(target as u64);
             return;
         }
         let cap = SCREEN_HORIZON_FRAMES.saturating_mul(frame_bits);
+        let raw_excess = conserved_excess.unwrap_or(i128::from(self.excess));
         let mut eff_excess = i128::from(if is_cbr {
             self.drift
         } else {
-            conserved_excess
-                .unwrap_or(i128::from(self.excess))
-                .clamp(-i128::from(cap), i128::from(cap)) as i64
+            raw_excess.clamp(-i128::from(cap), i128::from(cap)) as i64
         });
+        let final_gop = conserved.is_some_and(|(total_frames, _)| first.group_end >= total_frames);
         if ending {
-            let tolerance = i128::from(first.display_index) * i128::from(self.frame_bits) / 50;
-            let raw_excess = conserved_excess.unwrap_or(i128::from(self.excess));
-            eff_excess = eff_excess.min((raw_excess - tolerance).max(0));
+            if let Some((total_frames, _)) = conserved {
+                let tol = i128::try_from(self.target_range(0, total_frames) / 125).unwrap_or(0);
+                eff_excess = eff_excess.min((raw_excess - tol).max(0));
+            } else {
+                let tolerance = i128::from(first.display_index) * i128::from(self.frame_bits) / 50;
+                eff_excess = eff_excess.min((raw_excess - tolerance).max(0));
+            }
         }
         let mut proj = if ending {
             frames
@@ -1107,7 +1115,7 @@ impl Vbr {
             frames.max(SCREEN_HORIZON_FRAMES)
         };
         if let Some((total_frames, _)) = conserved
-            && eff_excess <= 0
+            && (final_gop || eff_excess <= 0)
         {
             let rem =
                 i64::try_from(total_frames.saturating_sub(first.display_index)).unwrap_or(i64::MAX);
@@ -1129,7 +1137,12 @@ impl Vbr {
             i128::from(proj) * i128::from(self.frame_bits)
         };
         let low_buffer = is_cbr && self.drift > self.drift_limits.1 * 3 / 4;
-        let min_proj = proj_target / if low_buffer { 4 } else { 2 };
+        let final_body = final_gop && !ending && proj > VBR_HORIZON_FRAMES * 2;
+        let min_proj = if low_buffer || (final_body && !is_cbr) {
+            proj_target / 4
+        } else {
+            proj_target / 2
+        };
         let max_proj = if conserved.is_some() && first.frame_type == FrameType::Key {
             proj_target + i128::from(cap)
         } else {
@@ -1169,10 +1182,14 @@ impl Vbr {
         } else {
             win_target.saturating_mul(2)
         };
-        let win_budget = (i128::from(win_target) - repaid).clamp(
-            i128::from(win_target / 2),
-            i128::from(max_win.max(win_target / 2)),
-        ) as u64;
+        let min_win = if final_body && !is_cbr {
+            win_target / 4
+        } else {
+            win_target / 2
+        };
+        let win_budget = (i128::from(win_target) - repaid)
+            .clamp(i128::from(min_win), i128::from(max_win.max(min_win)))
+            as u64;
         let future = (proj - frames).max(0) as u128;
         let avg_inter = self.screen_inter_weight / u128::from(self.screen_inter_count.max(1));
         let key_reserve_w = if !has_key && eff_excess <= 0 {
@@ -1200,6 +1217,7 @@ impl Vbr {
             let future_bits = future.saturating_mul(avg_inter / d + key_reserve_w / d);
             u128::from(wb_key).saturating_add(future_bits) <= proj_budget
         });
+        let cur_win_bits = win_bits(self.base);
         self.screen_key_limit = key_limit(win_budget);
         let (mut fall, mut rise) = SCREEN_QINDEX_STEPS;
         if all_flat {
@@ -1219,14 +1237,27 @@ impl Vbr {
         } else if self.base < 64 {
             rise = 64;
         }
-        if !is_cbr && eff_excess > 0 {
-            fall = 0;
+        let over_budget =
+            !is_cbr && (eff_excess > 0 || (ending && conserved.is_some() && raw_excess > 0));
+        let debt_starved = final_body
+            && cur_win_bits.is_some_and(|bits| u128::from(bits) * 4 <= u128::from(win_budget) * 3);
+        let mut lowest = self.base.saturating_sub(if over_budget {
+            if debt_starved { fall / 4 } else { 0 }
+        } else {
+            fall
+        });
+        if over_budget {
+            lowest = lowest.max(self.screen_opening_base.max(64).min(self.base));
         }
-        let lowest = self.base.saturating_sub(fall);
         if !ending {
             self.ending_limit = base.max(lowest);
         }
-        let highest = self.base.saturating_add(rise).min(self.ending_limit);
+        let ending_over = ending && conserved.is_some() && eff_excess > 0;
+        let highest = if ending_over {
+            self.base.saturating_add(rise)
+        } else {
+            self.base.saturating_add(rise).min(self.ending_limit)
+        };
         let still = |f: &&FramePlanInfo| f.frame_type == FrameType::Inter && is_flat(f);
         let still = window.iter().take_while(still).count() as u16;
         let base = base.min(
@@ -1234,6 +1265,9 @@ impl Vbr {
                 .max(base.saturating_sub(still.saturating_mul(SCREEN_QINDEX_STEPS.0))),
         );
         self.base = base.clamp(lowest, highest.max(lowest));
+        if first.frame_type == FrameType::Key {
+            self.screen_opening_base = self.base;
+        }
     }
 }
 
