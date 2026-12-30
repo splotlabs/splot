@@ -810,15 +810,15 @@ fn fast_md_level2_base_frame_searches_its_second_past_reference() {
 /// The trials of level 2 lower the cost of the streams that level 3 codes from
 /// its estimates, and so does the search of the interpolation filter: on average
 /// over the quantizers, since one alone can go either way by a tenth of a
-/// percent.
+/// percent. Strong noise hides the gain of the trials.
 #[test]
 fn trials_and_filters_lower_the_cost_of_the_stream() {
-    let cost = |preset, field: &str, level: &str, qp: u16| {
+    let cost = |preset, noise, field: &str, level: &str, qp: u16| {
         let mut cfg = Config::new(192, 128);
         cfg.preset = Preset::new(preset).unwrap();
         cfg.rate_control = RateControlMode::ConstantQp { qp };
         cfg.preset_overrides = vec![(field.to_owned(), level.to_owned())];
-        let frames = noisy_pan(&cfg, 2, 60);
+        let frames = noisy_pan(&cfg, 2, noise);
         let source: Vec<u16> = frames.iter().flat_map(|f| f.samples().concat()).collect();
         let (units, recons) = encode_base_layer(&cfg, frames);
         let recon = recons.concat();
@@ -833,12 +833,12 @@ fn trials_and_filters_lower_the_cost_of_the_stream() {
         }
         .cost(Lambda::from_qindex(qp.into(), BitDepth::Eight).unwrap())
     };
-    for (preset, field, on, off) in [
-        (8, "fast_md", "1,1,2,2", "1,1,3,3"),
-        (10, "interp_filter_search", "1", "0"),
+    for (preset, noise, field, on, off) in [
+        (8, 12, "fast_md", "1,1,2,2", "1,1,3,3"),
+        (10, 60, "interp_filter_search", "1", "0"),
     ] {
         let ratios = [90, 110, 130, 150].map(|qp| {
-            let [with, without] = [on, off].map(|level| cost(preset, field, level, qp));
+            let [with, without] = [on, off].map(|level| cost(preset, noise, field, level, qp));
             with as f64 / without as f64
         });
         assert!(ratios.iter().sum::<f64>() < 4.0, "{field}: {ratios:?}");

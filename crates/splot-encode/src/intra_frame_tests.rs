@@ -494,9 +494,8 @@ fn tcq_streams_decode_to_the_encoder_recon_on_any_thread_count() {
             let coder = IntraFrameCoder::with_preset(&config, params).unwrap();
             let chroma_base = coder.sequence.base_uv_ac_delta_q();
             for (_, core) in &headers {
-                let key = core.frame_type == Some(splot_core::headers::frame::FrameType::Key);
                 let planned = 60;
-                let luma = planned + i32::from(TCQ_QINDEX_OFFSET) * i32::from(!key);
+                let luma = planned + i32::from(TCQ_QINDEX_OFFSET);
                 let q = core.quantization_params.unwrap();
                 let coded = [0, q.delta_q_u_ac + chroma_base].map(|d| q.base_q_idx as i32 + d);
                 assert_eq!(coded, [luma, planned], "{name}");

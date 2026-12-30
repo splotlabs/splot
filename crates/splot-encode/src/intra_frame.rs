@@ -66,7 +66,7 @@ use crate::user_qm;
 use crate::wavefront;
 
 /// The steps that a frame with TCQ adds to `base_q_idx` at the same lambda
-/// where [`tcq_own_step`] is on: TCQ has a lower distortion than a scalar
+/// where [`PresetParams::tcq_own_step`] is on: TCQ has a lower distortion than a scalar
 /// quantizer of the same step.
 const TCQ_QINDEX_OFFSET: u16 = 2;
 /// The largest `delta_q` of a frame, an `su(7)` (§ 5.18.6.3).
@@ -74,18 +74,11 @@ const MAX_FRAME_DELTA_Q: i8 = 63;
 /// The trellis multiplier of the other frames in percent of the RDOQ one.
 const TCQ_LAMBDA_PERCENT: u64 = 80;
 
-/// Whether the frames of `kind` with TCQ code their own quantizer step. A key
-/// frame keeps the planned step: all later frames predict from it, and a still
-/// clip never recovers the luma and chroma quality that a larger step costs.
-fn tcq_own_step(preset: &PresetParams, kind: FrameKind) -> bool {
-    preset.tcq_own_step() && kind != FrameKind::Key
-}
-
 /// The chroma delta of all frames, which takes [`TCQ_QINDEX_OFFSET`] back: TCQ
 /// codes luma only, so a larger chroma step has no lower distortion that pays
 /// for it. A frame without the offset codes the opposite delta.
-fn tcq_base_uv_delta_q(preset: &PresetParams, single_picture: bool) -> i8 {
-    if preset.tcq_own_step() && !single_picture {
+fn tcq_base_uv_delta_q(preset: &PresetParams) -> i8 {
+    if preset.tcq_own_step() {
         -(TCQ_QINDEX_OFFSET as i8)
     } else {
         0
@@ -308,7 +301,7 @@ impl IntraFrameCoder {
                 disable_loopfilters_across_tiles: config.disable_loopfilters_across_tiles,
                 short_refresh: preset.short_refresh,
                 plane_delta_q: preset.plane_delta_q(),
-                base_uv_delta_q: tcq_base_uv_delta_q(preset, config.single_picture),
+                base_uv_delta_q: tcq_base_uv_delta_q(preset),
                 tcq: preset.tcq.values().contains(&true),
                 film_grain: config.film_grain_enabled(),
                 bru: config.bru,
@@ -844,7 +837,7 @@ impl IntraFrameCoder {
             !self.window.steady_frames.contains(&plan.display_index) && !post_restricted_switch;
         let nominal = qindex;
         let tcq = tools.0.allow_tcq || (single && self.params.tools.tcq);
-        let offset = if tcq && qp > 0 && tcq_own_step(&self.preset, context.frame) {
+        let offset = if tcq && qp > 0 && self.preset.tcq_own_step() {
             TCQ_QINDEX_OFFSET.min(crate::rate_control::max_qindex(self.bit_depth) - qp)
         } else {
             0
@@ -857,7 +850,7 @@ impl IntraFrameCoder {
             tools.0.tx_mode = splot_core::headers::frame::TxMode::Only4x4;
         }
         let [y, u, v] = self.preset.plane_delta_q();
-        let uv = tcq_base_uv_delta_q(&self.preset, single) + offset as i8;
+        let uv = tcq_base_uv_delta_q(&self.preset) + offset as i8;
         let [u, v] = [u, v].map(|delta| (delta - uv).min(MAX_FRAME_DELTA_Q));
         tools.0.plane_delta_q = [y, u, v];
         tools.0.multi_frame_header = self.multi_frame_header;
@@ -2177,7 +2170,7 @@ impl SourceResidualCoder<'_> {
         let mut user_4x4 = [0u8; 16];
         let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let mut lambda_q8 = self.coeff_lambda_q8(tx)?;
-        if !tcq_own_step(self.preset, self.context.frame) {
+        if !self.preset.tcq_own_step() {
             lambda_q8 = lambda_q8 * TCQ_LAMBDA_PERCENT / 100;
         }
         out.resize(coeffs.len(), 0);
