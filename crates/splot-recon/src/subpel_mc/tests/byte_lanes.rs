@@ -205,7 +205,10 @@ fn check_bilinear_areas<T: ReconSample>(be: SimdBackend, depth: BitDepth, policy
         (24, 6, [15, 15]),
         (32, 16, [1, 1]),
     ] {
-        for pad in [0, 7] {
+        let extremes = (0..3)
+            .filter(|_| policy.is_none())
+            .map(|kind| (0, Some(kind)));
+        for (pad, pattern) in [(0, None), (7, None)].into_iter().chain(extremes) {
             let name = format!("subpel/{bits}/{w}x{h}/bilinear-area/pad-{pad}");
             let label = format!("{name}/dispatch");
             if policy.is_some() && !selected_case(&label) {
@@ -213,15 +216,21 @@ fn check_bilinear_areas<T: ReconSample>(be: SimdBackend, depth: BitDepth, policy
             }
             let (pitch, step) = (w + 1 + pad, w + 3);
             let mut rnd = 251;
-            let source: Vec<T> = (0..=(h + 1) * pitch)
-                .map(|i| {
-                    let v = match i % 7 {
+            let len = (h + 1) * pitch;
+            let values = if let Some(kind) = pattern {
+                pat_u16(len, pitch, depth.max_sample(), kind)
+            } else {
+                (1..=len)
+                    .map(|i| match i % 7 {
                         0 => 0,
                         1 => depth.max_sample(),
                         _ => crate::lcg_next(&mut rnd) as u16 & depth.max_sample(),
-                    };
-                    T::try_from_u16(v).unwrap()
-                })
+                    })
+                    .collect()
+            };
+            let source: Vec<T> = core::iter::once(0)
+                .chain(values)
+                .map(|v| T::try_from_u16(v).unwrap())
                 .collect();
             let src = &source[1..];
             let mut dst = vec![0xbabe; 2 + (h - 1) * step + w];
