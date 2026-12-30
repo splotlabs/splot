@@ -44,7 +44,7 @@ fn guarded<T: Copy>(
 struct MotionCase<'a> {
     label: &'a str,
     direction: &'a str,
-    filter: &'a str,
+    filter: InterpolationFilter,
     phase: [i32; 2],
     second_x: i32,
     forward: i32,
@@ -133,7 +133,7 @@ impl MotionCase<'_> {
             _ => format!(r#", "operation":"{op}","forward":{}{sec_s}"#, self.forward),
         };
         let desc = format!(
-            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{bw},{bh}],"direction":"{}","filter":"{}","source_shape":[{SOURCE},{SOURCE}],"source_stride":{SOURCE},"start_q10":[{px},{py}],"destination_stride":{st},"destination_offset":1,"seed":193,"guard":{guard:?},"pixels_per_call":{}{extra}}}"#,
+            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{bw},{bh}],"direction":"{}","filter":"{:?}","source_shape":[{SOURCE},{SOURCE}],"source_stride":{SOURCE},"start_q10":[{px},{py}],"destination_stride":{st},"destination_offset":1,"seed":193,"guard":{guard:?},"pixels_per_call":{}{extra}}}"#,
             self.direction,
             self.filter,
             bw * bh * (1 + usize::from(pair))
@@ -182,7 +182,6 @@ fn exercise_strips(
     block: &Block<'_, u8>,
     pixels: &[u16],
     preds: &[i32],
-    extra: bool,
 ) {
     let (blk, st, bytes) = (black_box(block), case.stride, case.pixels(pixels));
     let job = &neon::Strip(
@@ -200,9 +199,6 @@ fn exercise_strips(
         (&bytes, ()),
         |out| neon::put(backend, black_box(blk), out, st),
     );
-    if vert {
-        return;
-    }
     for_each_registered!(backend, job, |info, fam| {
         case.check(
             "byte-put",
@@ -212,18 +208,16 @@ fn exercise_strips(
                 fam.run(neon::Strip(blk, &mut Put { output, stride: st }));
             },
         );
-        if extra {
-            exercise_sinks(
-                case,
-                preds,
-                (info.variant, info.isa),
-                |op| format!("subpel.{op}.strips.neon.{}", info.variant),
-                |sink| {
-                    super::eight_bit::with_byte_sink!(sink, blk.w, |out| fam
-                        .run(neon::Strip(blk, out)));
-                },
-            );
-        }
+        exercise_sinks(
+            case,
+            preds,
+            (info.variant, info.isa),
+            |op| format!("subpel.{op}.strips.neon.{}", info.variant),
+            |sink| {
+                super::eight_bit::with_byte_sink!(sink, blk.w, |out| fam
+                    .run(neon::Strip(blk, out)));
+            },
+        );
     });
 }
 
@@ -308,14 +302,25 @@ fn exercise_compound<const CELL: bool>(
     if !CELL {
         return;
     }
-    let ([bw, _], src, [px, py]) = (case.dimensions, blks[0].source, case.phase);
+    exercise_windows(case, backend, blks[0].source, windows, &exp);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn exercise_windows(
+    case: &MotionCase<'_>,
+    backend: SimdBackend,
+    src: &[u8],
+    windows: [Window; 2],
+    exp: &[u8],
+) {
+    let ([bw, _], st, [px, py]) = (case.dimensions, case.stride, case.phase);
     let (wins, refs) = ([&windows[0], &windows[1]], [(src, GEOMETRY); 2]);
     let wjob = &neon::Windows(refs, wins, [BOUNDS; 2], FORWARD, &mut [], st);
     for_each_registered!(backend, wjob, |info, fam| {
         case.check(
             "cell-windows",
             (info.variant, info, false),
-            (&exp, true),
+            (exp, true),
             |out| fam.run(neon::Windows(refs, wins, [BOUNDS; 2], FORWARD, out, st)),
         );
     });
@@ -324,7 +329,7 @@ fn exercise_compound<const CELL: bool>(
     let prog = neon::Program {
         planes: [None, None],
         geometry: [GEOMETRY; 2],
-        filter: usize::from(InterpolationFilter::EightTap.pass_index(bw as u32)),
+        filter: usize::from(case.filter.pass_index(bw as u32)),
         frame: None,
         cells: &cells,
         forward: FORWARD,
@@ -335,7 +340,7 @@ fn exercise_compound<const CELL: bool>(
         case.check(
             "cell-program",
             (info.variant, info, false),
-            (&exp, [[1, 0, 0, 0], [0; 4]]),
+            (exp, [[1, 0, 0, 0], [0; 4]]),
             |out| {
                 let mut wr = [[0; 4]; 2];
                 let pr = neon::Program {
@@ -406,6 +411,7 @@ fn exercise_pair(
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_byte_put() {
+    use InterpolationFilter::{Bilinear, EightTap, EightTapSharp, EightTapSmooth};
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     let mut seed = 193;
     let input: [u8; SOURCE * SOURCE] = std::array::from_fn(|i| match i % 16 {
@@ -419,37 +425,21 @@ fn kernel_timing_byte_put() {
         win.block(&input, SOURCE, win.origin(GEOMETRY, BOUNDS).unwrap())
     };
     let cases = [
-        (
-            "horizontal",
-            InterpolationFilter::EightTap,
-            "EightTap",
-            [320, 0],
-        ),
-        ("2d", InterpolationFilter::EightTap, "EightTap", [320, 640]),
-        (
-            "horizontal-sharp",
-            InterpolationFilter::EightTapSharp,
-            "EightTapSharp",
-            [320, 0],
-        ),
-        (
-            "2d-bilinear",
-            InterpolationFilter::Bilinear,
-            "Bilinear",
-            [320, 640],
-        ),
-        (
-            "vertical",
-            InterpolationFilter::EightTap,
-            "EightTap",
-            [0, 640],
-        ),
+        ("horizontal", EightTap, [320, 0]),
+        ("2d", EightTap, [320, 640]),
+        ("horizontal-sharp", EightTapSharp, [320, 0]),
+        ("2d-bilinear", Bilinear, [320, 640]),
+        ("vertical", EightTap, [0, 640]),
+        ("2d-sharp", EightTapSharp, [320, 640]),
+        ("2d-smooth", EightTapSmooth, [320, 640]),
+        ("vertical-sharp", EightTapSharp, [0, 640]),
+        ("mixed", EightTap, [64, 512]),
         #[cfg(target_arch = "aarch64")]
-        ("fullpel", InterpolationFilter::EightTap, "EightTap", [0, 0]),
+        ("fullpel", EightTap, [0, 0]),
     ];
     for (bw, bh) in [(4, 4), (8, 8), (16, 16), (32, 16)] {
-        for (dir, flt, fname, [dx, dy]) in cases {
-            if (dx == 0 && bw != 16) || (flt != InterpolationFilter::EightTap && bw < 8) {
+        for (dir, flt, [dx, dy]) in cases {
+            if (dx == 0 && dy == 0 && bw != 16) || (bw == 4 && flt == EightTapSharp) {
                 continue;
             }
             #[cfg(target_arch = "x86_64")]
@@ -462,7 +452,7 @@ fn kernel_timing_byte_put() {
             let case = MotionCase {
                 label: &format!("subpel/8/{bw}x{bh}/{dir}"),
                 direction: dir,
-                filter: fname,
+                filter: flt,
                 phase: [params.start_x, params.start_y],
                 second_x: if dir == "fullpel" { 1024 } else { SECOND_X },
                 forward: FORWARD,
@@ -509,16 +499,32 @@ fn kernel_timing_byte_put() {
             }
             let preds = reference_subpel_compound(&words, SOURCE, SOURCE, &params);
             #[cfg(target_arch = "aarch64")]
-            exercise_strips(
-                &case,
-                resolved,
-                &blk,
-                &pixels,
-                &preds,
-                (bw, flt, dy) == (16, InterpolationFilter::EightTap, 0)
-                    || (bw, flt, dy) == (8, InterpolationFilter::EightTap, 640),
-            );
-            if dx != 0 && flt == InterpolationFilter::EightTap {
+            exercise_strips(&case, resolved, &blk, &pixels, &preds);
+            #[cfg(target_arch = "aarch64")]
+            if bw <= 8 {
+                let origin = 62 << 10;
+                let phase = [origin + dx, origin + dy];
+                let clamped = MotionCase {
+                    label: &format!("{}/clamped", case.label),
+                    phase,
+                    ..case
+                };
+                let starts = [0, SECOND_X].map(|x| [phase[0] + x, phase[1]]);
+                let wins = starts.map(|start| Window::new(flt, bw, bh, start));
+                let refs = starts.map(|[start_x, start_y]| {
+                    let p = crate::subpel_mc::SubpelPredictParams {
+                        start_x,
+                        start_y,
+                        ..params
+                    };
+                    reference_subpel_compound(&words, SOURCE, SOURCE, &p)
+                });
+                let expected = clamped.compound_pixels(refs.each_ref().map(Vec::as_slice));
+                exercise_windows(&clamped, resolved, &input, wins, &expected);
+            }
+            if (dx != 0 && flt == InterpolationFilter::EightTap)
+                || (cfg!(target_arch = "aarch64") && bw <= 8)
+            {
                 params.start_x += SECOND_X;
                 let oth = mk_blk(bw, bh, flt, [params.start_x, params.start_y]);
                 let opreds = reference_subpel_compound(&words, SOURCE, SOURCE, &params);
