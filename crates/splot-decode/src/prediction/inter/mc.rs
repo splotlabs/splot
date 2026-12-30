@@ -268,6 +268,7 @@ mc_fns! {
         Ok(sink.write_rect_with(backend, plane, rect, staged, rect.width())?)
     };
 
+    #[inline(never)]
     pub(super) fn predict_compound_into[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
         if compound_mask::predict(backend, sink, block, offset, mc)? { return Ok(()); }
         let (info, shears) = (sink.info(), block.warp_params.map(|w| w.and_then(WarpShear::new)));
@@ -284,6 +285,7 @@ mc_fns! {
         })
     };
 
+    #[inline(never)]
     pub(crate) fn motion_compensate_single_warp_block_into[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, reference: ReferenceSamples<'_, T>,
         rect: McBlockRect, (mv, warp_params): (MotionVector, [i32; 6]), interp: InterpolationFilter,
@@ -342,6 +344,7 @@ mc_fns! {
     };
 
     /// Predicts `plane` of a warped block; `true` when an extended warp of U wrote V too.
+    #[inline(never)]
     fn predict_warp_plane[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, reference: ReferenceSamples<'_, T>,
         (plane, rect, (sx, sy)): (PlaneId, McBlockRect, (u32, u32)), (warp_params, shear): ([i32; 6], Option<WarpShear>), offset: ByteOffset,
@@ -377,6 +380,7 @@ mc_fns! {
         Ok(false)
     };
 
+    #[inline(never)]
     fn predict_compound_plane_output[T: ReconSample](
         backend: SimdBackend, info: DecodedFrameInfo, (block, shears): (&CompoundMcBlock<'_, T>, [Option<WarpShear>; 2]),
         (plane, target, (sx, sy)): (PlaneId, PlaneRect, (u32, u32)), offset: ByteOffset,
@@ -456,6 +460,7 @@ mc_fns! {
         Ok(TranslationalCompoundPlane { plane, params })
     };
 
+    #[inline(never)]
     fn compound_ref_intermediate[T: ReconSample](
         backend: SimdBackend, info: DecodedFrameInfo, reference: ReferenceSamples<'_, T>,
         (plane, rect, target): (PlaneId, McBlockRect, PlaneRect),

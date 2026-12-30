@@ -56,6 +56,7 @@ mc_fns! {
         Ok(Some(subpel_compound_block_with(backend, sink, block.interp, cwp_weight, (views, luma), chroma)))
     };
 
+    #[inline(never)]
     fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), done: [bool; 2], offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
         let (storage, bit_depth) = (sink.info().storage_luma_size(), sink.info().bit_depth());
         let (mut candidates, mut count, narrow) = ([None, None, None], 0, T::u16_slice(&[]).is_some() && bit_depth == splot_recon::BitDepth::Ten);

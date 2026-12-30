@@ -52,6 +52,7 @@ enum BlendOut<'a> {
 }
 
 mc_fns! {
+    #[inline(never)]
     pub(super) fn predict[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
         if block.warp_params.iter().any(Option::is_some) { return Ok(false); }
         predict_planes(backend, sink, block, offset, mc).map(|()| true)
@@ -112,6 +113,7 @@ mc_fns! {
     fn blend_out['a, T: ReconSample](output: &'a mut [T], bit_depth: BitDepth) -> splot_recon::Result<BlendOut<'a>> =>
         if T::MAX_VALUE <= 255 { T::u8_slice_mut(output).map(BlendOut::U8) } else { T::u16_slice_mut(output).map(BlendOut::U16) }.ok_or_else(|| unsupported(T::TYPE_NAME, bit_depth));
 
+    #[inline(never)]
     fn blend_plane(backend: SimdBackend, (blend, luma, has_chroma): (CompoundBlend, (usize, usize), bool), layout: &PlaneLayout, preds: Preds<'_>, mask: &mut Vec<u8>, (output, stride): (BlendOut<'_>, usize), (bit_depth, sample_type): (BitDepth, &'static str)) -> splot_recon::Result<()> => {
         let ((w, h), (sx, sy)) = (layout.size, layout.sub);
         let len = w * h;
