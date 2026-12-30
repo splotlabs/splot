@@ -84,11 +84,15 @@ fn check_sad_row<T: ReconSample>(
     seed: u32,
 ) {
     let dims = BlockDims::new(w, h).unwrap();
-    let a: Vec<T> = samples((h - 1) * sa + w, seed);
-    let b: Vec<T> = samples((h - 1) * sb + w + count.saturating_sub(1) + spare, !seed);
+    let (src_offset, pred_offset) = (seed as usize & 7, !seed as usize & 7);
+    let a = &samples::<T>(src_offset + (h - 1) * sa + w, seed)[src_offset..];
+    let b = &samples::<T>(
+        pred_offset + (h - 1) * sb + w + count.saturating_sub(1) + spare,
+        !seed,
+    )[pred_offset..];
     let (mut simd, mut scalar) = (vec![u32::MAX; count + 2], vec![1; count]);
-    SimdKernels.sad_row(&a, sa, &b, sb, dims, &mut simd[1..][..count]);
-    ScalarKernels.sad_row(&a, sa, &b, sb, dims, &mut scalar);
+    SimdKernels.sad_row(a, sa, b, sb, dims, &mut simd[1..][..count]);
+    ScalarKernels.sad_row(a, sa, b, sb, dims, &mut scalar);
     assert_eq!((simd[0], simd[count + 1]), (u32::MAX, u32::MAX));
     assert_eq!(
         simd[1..][..count],
@@ -445,10 +449,19 @@ fn sad_row_matches_scalar_at_lane_and_accumulator_boundaries() {
             (8, 8),
             (8, 16),
             (8, 32),
+            (8, 64),
             (8, 256),
             (16, 4),
             (16, 8),
+            (16, 16),
+            (16, 32),
+            (16, 64),
             (32, 4),
+            (32, 8),
+            (32, 16),
+            (64, 4),
+            (64, 8),
+            (128, 4),
         ] {
             let dims = BlockDims::new(w, h).unwrap();
             for count in [
