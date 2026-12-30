@@ -516,11 +516,12 @@ impl Vbr {
         }
     }
 
-    /// Allocates the target budget across `first_pass` using weights damped
-    /// toward the pass mean: zero-size frames receive weight zero, and positive
-    /// frames average their size with the mean (`mean = (sum / len).max(1)`).
-    /// Empty or uniform `first_pass` slices use one-pass uniform allocation,
-    /// and frames past the end use the mean budget.
+    /// Allocates the target budget across `first_pass` while damping only
+    /// above-mean peaks: frames at or below `mean = (sum / len).max(1)` keep
+    /// their size weight, above-mean frames damp one-third toward `mean`, and
+    /// zero-size frames receive weight zero. Empty or uniform `first_pass`
+    /// slices use one-pass uniform allocation, and frames past the end use the
+    /// mean budget.
     #[inline(never)]
     #[must_use]
     pub fn with_first_pass(mut self, first_pass: &[u64]) -> Self {
@@ -539,7 +540,9 @@ impl Vbr {
                     if bits == 0 {
                         0
                     } else {
-                        (u128::from(bits).saturating_add(mean_fp) >> 1).max(1)
+                        u128::from(bits)
+                            .min(u128::from(bits).saturating_mul(2).saturating_add(mean_fp) / 3)
+                            .max(1)
                     }
                 })
                 .collect();

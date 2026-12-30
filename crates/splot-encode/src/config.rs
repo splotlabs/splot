@@ -535,10 +535,10 @@ pub struct Config {
     pub frame_count_hint: Option<u64>,
     /// The coded bits of each input frame in a first pass, in input order
     /// ([`Self::first_pass_config`]); [`RateControlMode::Vbr`] splits its
-    /// budget using weights blended halfway between each positive frame's
-    /// size and the pass mean, while zero-size frames receive weight zero.
-    /// Empty (the default) or uniform input is one pass; frames past the end
-    /// take the mean budget.
+    /// budget using size weights while damping above-mean peaks one-third
+    /// toward the pass mean, and zero-size frames receive weight zero. Empty
+    /// (the default) or uniform input is one pass; frames past the end take
+    /// the mean budget.
     pub first_pass: Vec<u64>,
 }
 

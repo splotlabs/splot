@@ -39,8 +39,23 @@ fn confidence_blend_preserves_uniform_zero_and_damps_extreme_skew() {
     assert_eq!(actual_total, expected_total);
 
     let raw_mean = expected_total / skewed.len() as u128;
-    assert!(u128::from(vbr.budgets[0]) * 2 < u128::from(skewed[0]) * expected_total / 52_000);
+    let raw_sum: u128 = skewed.iter().map(|&b| u128::from(b)).sum();
+    assert!(u128::from(vbr.budgets[0]) * raw_sum < u128::from(skewed[0]) * expected_total * 9 / 10);
+    assert!(u128::from(vbr.budgets[1]) * raw_sum > u128::from(skewed[1]) * expected_total);
     assert!(u128::from(vbr.budgets[1]) > raw_mean / 3);
+
+    let mut still_to_motion = vec![40u64; 96];
+    for w in &mut still_to_motion[64..] {
+        *w = 1_000;
+    }
+    let stm = Vbr::new(96, (30, 1))
+        .unwrap()
+        .with_first_pass(&still_to_motion);
+    let stm_total = allocator::clock_total_u128(96, 96_000, (30, 1));
+    let stm_raw: u128 = still_to_motion.iter().map(|&b| u128::from(b)).sum();
+    let static_sum: u128 = stm.budgets[..64].iter().map(|&b| u128::from(b)).sum();
+    let raw_static_share = (64 * 40 * stm_total) / stm_raw;
+    assert!(static_sum < raw_static_share * 3 / 2);
 }
 
 #[test]
