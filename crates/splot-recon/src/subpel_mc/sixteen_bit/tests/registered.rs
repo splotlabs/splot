@@ -64,7 +64,7 @@ fn kernel_timing_word_interpolation() {
         },
         input,
         "subpel.word.predict",
-        4,
+        (4, true),
         |blk, sink| block::kernels(resolved, blk, sink, None),
     );
     register_prediction(
