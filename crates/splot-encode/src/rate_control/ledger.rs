@@ -3,7 +3,7 @@
 
 //! Single-owner bit reservation ledger and coding-vs-output clock reconciliation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Failure returned by [`Ledger`] on invalid or infeasible accounting transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub(crate) struct Ledger {
     #[cfg(test)]
     attempts: u64,
     committed_before: u64,
-    committed_ahead: BTreeSet<u64>,
+    committed_ahead: Vec<u64>,
 }
 
 impl Ledger {
@@ -45,7 +45,7 @@ impl Ledger {
             #[cfg(test)]
             attempts: 0,
             committed_before: 0,
-            committed_ahead: BTreeSet::new(),
+            committed_ahead: Vec::new(),
         }
     }
 
@@ -92,17 +92,26 @@ impl Ledger {
     }
 
     fn is_committed(&self, token: u64) -> bool {
-        token < self.committed_before || self.committed_ahead.contains(&token)
+        token < self.committed_before
+            || self
+                .committed_ahead
+                .binary_search_by(|probe| token.cmp(probe))
+                .is_ok()
     }
 
     fn mark_committed(&mut self, token: u64) {
         if token == self.committed_before {
             self.committed_before += 1;
-            while self.committed_ahead.remove(&self.committed_before) {
+            while self.committed_ahead.last() == Some(&self.committed_before) {
+                self.committed_ahead.pop();
                 self.committed_before += 1;
             }
-        } else if token > self.committed_before {
-            self.committed_ahead.insert(token);
+        } else if token > self.committed_before
+            && let Err(pos) = self
+                .committed_ahead
+                .binary_search_by(|probe| token.cmp(probe))
+        {
+            self.committed_ahead.insert(pos, token);
         }
     }
 

@@ -268,6 +268,7 @@ fn detailed_inter(info: &FramePlanInfo) -> bool {
 /// base frame with a finer step than its `reference` codes part of the quantization
 /// error of the reference too: 0.7 of the difference in steps per block, until the
 /// blocks cost less without the reference.
+#[inline(never)]
 fn coded_complexity(info: &FramePlanInfo, qindex: u16, reference: Option<u16>) -> u64 {
     let own = step(qindex, info.bit_depth);
     let reference = reference.filter(|_| class(info) == 1);
@@ -295,6 +296,7 @@ fn step(qindex: u16, bit_depth: BitDepth) -> u64 {
 /// Blend a quarter of a quadratic term into the step for higher inter
 /// layers. The terms agree when the 8-bit step equals the mean block SATD.
 /// At the complexity floor only the cost of modes and vectors is known.
+#[inline(never)]
 fn divisor(qindex: u16, info: &FramePlanInfo, screen: bool) -> u64 {
     let step = step(qindex, info.bit_depth);
     if screen {
@@ -506,6 +508,7 @@ impl Vbr {
 
     /// Allocates bits in proportion to the `first_pass` sizes. Frames past
     /// the end use the mean budget. All frames use it if the sum is zero.
+    #[inline(never)]
     #[must_use]
     pub fn with_first_pass(mut self, first_pass: &[u64]) -> Self {
         self.budgets.clear();
@@ -547,6 +550,7 @@ impl Vbr {
             .unwrap_or(self.frame_bits)
     }
 
+    #[inline(never)]
     fn target_range(&self, start: u64, end: u64) -> u128 {
         if end <= start {
             return 0;
@@ -561,7 +565,8 @@ impl Vbr {
         let fp_len = self.budgets.len() as u64;
         let fp_start = usize::try_from(start.min(fp_len)).unwrap_or(self.budgets.len());
         let fp_end = usize::try_from(end.min(fp_len)).unwrap_or(self.budgets.len());
-        let fp_sum = self.prefix_budgets[fp_end] - self.prefix_budgets[fp_start];
+        let prefix = |i: usize| self.prefix_budgets.get(i).copied().unwrap_or(0);
+        let fp_sum = prefix(fp_end).saturating_sub(prefix(fp_start));
         let tail_start = start.max(fp_len);
         let tail_sum = if end > tail_start {
             clock_total_u128(end, self.bps, self.frame_rate).saturating_sub(clock_total_u128(
@@ -575,6 +580,7 @@ impl Vbr {
         fp_sum.saturating_add(tail_sum)
     }
 
+    #[inline(never)]
     fn conserved_natural_budget(
         &self,
         window: &[FramePlanInfo],
@@ -642,6 +648,7 @@ impl Vbr {
         self.predict_from(self.base_reference, info, qindex)
     }
 
+    #[inline(never)]
     fn predict_from(&self, reference: Option<u16>, info: &FramePlanInfo, qindex: u16) -> u64 {
         let class = class(info);
         let screen = self.screen_model(info);
@@ -735,6 +742,7 @@ impl Vbr {
     }
 
     /// Adds `bits` spent against `budget` to the drift.
+    #[inline(never)]
     fn spend(&mut self, bits: u64, budget: u64) {
         let bits = i64::try_from(bits).unwrap_or(i64::MAX);
         let budget = budget as i64;
@@ -800,6 +808,7 @@ impl Vbr {
     /// The bits that the budget of `window` pays for `info`. The frames up to the
     /// next key share the cost of a key ahead, as far as the drift can carry it, so
     /// those before the key do not pay it all.
+    #[inline(never)]
     fn charge(&self, window: &[FramePlanInfo], info: &FramePlanInfo, bits: u64) -> u64 {
         let is_first = window.first().map(|f| f.frame_index) == Some(info.frame_index);
         if info.frame_type != FrameType::Key || is_first {
@@ -825,6 +834,7 @@ impl Vbr {
     }
 
     /// The lowest base at which the budget pays every [`Self::charge`].
+    #[inline(never)]
     fn fit_window(&self, window: &[FramePlanInfo], budget: u64, max: u16) -> u16 {
         qsearch::first_feasible(1..=max, |base| {
             let mut sizes = window.iter().zip(self.plan_sizes(base, window));
@@ -880,6 +890,7 @@ impl Vbr {
         })
     }
 
+    #[inline(never)]
     fn plan_screen_window(
         &mut self,
         window: &[FramePlanInfo],
@@ -1027,15 +1038,18 @@ impl Vbr {
         } else {
             target
         };
-        let repaid = if !has_fp {
-            eff_excess * i128::from(frames) / i128::from(repay_h.max(1))
+        let repay_denom = if !has_fp {
+            u128::from(repay_h.max(1) as u64)
+        } else if repay_h == proj {
+            proj_target.max(1) as u128
         } else {
             let repay_end = first.display_index.saturating_add(repay_h.max(1) as u64);
-            let repay_target = i128::try_from(self.target_range(first.display_index, repay_end))
-                .unwrap_or(i128::MAX)
-                .max(1);
-            eff_excess * i128::from(win_target) / repay_target
+            self.target_range(first.display_index, repay_end).max(1)
         };
+        let repay_num = if has_fp { win_target } else { frames } as u64;
+        let repaid_mag = eff_excess.unsigned_abs() * u128::from(repay_num) / repay_denom;
+        let repaid_i = i128::try_from(repaid_mag).unwrap_or(i128::MAX);
+        let repaid = if eff_excess < 0 { -repaid_i } else { repaid_i };
         let win_budget = (i128::from(win_target) - repaid)
             .clamp(i128::from(win_target / 2), i128::from(win_target) * 2)
             as u64;
