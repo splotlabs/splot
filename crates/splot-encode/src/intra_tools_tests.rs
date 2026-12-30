@@ -2084,7 +2084,7 @@ fn changed_page_stream(preset: u8) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
 /// `tx_eob_skip` 3 of the screen rows shows changes whose DCT levels are all 0.
 #[test]
 fn small_changes_of_a_still_text_page_are_shown() {
-    for preset in [8, 9] {
+    for preset in [7, 8, 9] {
         let (units, recons) = changed_page_stream(preset);
         assert_same_samples(&decode(&units.concat()), &recons.concat(), "text page");
         let luma = &recons.last().unwrap()[..PAGE_SIDE * PAGE_SIDE];

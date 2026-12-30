@@ -40,7 +40,9 @@ use crate::frame::{SourceFrame, by_depth};
 use crate::gop::{self, GopFrame, GopStep};
 use crate::grain;
 use crate::intrabc::BvSearch;
-use crate::kernels::rdoq::{Coded, CoeffRates, QuantizedSpan, RdoqBlock, hide_parity, rdoq};
+use crate::kernels::rdoq::{
+    Coded, CoeffRates, QuantizedSpan, RdoqBlock, hide_parity, rdoq, rdoq_fsc,
+};
 use crate::kernels::tcq::{TcqScratch, tcq};
 use crate::kernels::{ForwardTransform2d, Quantizer, kernels};
 use crate::level::removal_timing_obu;
@@ -866,7 +868,8 @@ impl IntraFrameCoder {
             2 => true,
             _ => state.warp_gate.allows(plan.layer),
         };
-        tools.0.delta_q_res = (!sb_quant.is_empty()).then_some(self.preset.delta_q_res);
+        let codes_delta_q = sb_quant.iter().any(|&(offset, _)| offset != 0);
+        tools.0.delta_q_res = codes_delta_q.then_some(self.preset.delta_q_res);
         let segments = if self.preset.segmentation > 0 {
             crate::segmentation::configure_frame(
                 &self.preset,
@@ -2211,11 +2214,16 @@ impl SourceResidualCoder<'_> {
             && !fsc
             && (!self.fast_zero_cache.is_enabled()
                 || (!self.trial && !syntax.leaf_is_inter() && self.fast_zero_cache.is_screen()));
+        let use_fsc_rdoq = fsc
+            && self.preset.rdoq
+            && self.preset.palette
+            && !self.candidate
+            && !self.fast_zero_cache.is_enabled();
         let rounding_q8 = self.fast_zero_cache.rounding_q8(
             syntax.leaf_is_inter(),
             crate::rd::qindex_8bit(self.qindex, self.bit_depth),
         );
-        let lambda_q8 = if use_rdoq || parity.is_some() {
+        let lambda_q8 = if use_rdoq || use_fsc_rdoq || parity.is_some() {
             self.coeff_lambda_q8(tx)?
         } else {
             0
@@ -2242,6 +2250,22 @@ impl SourceResidualCoder<'_> {
             .map(|(eob, coded)| {
                 self.coded = coded.map(|(rate, error)| (rates.with_dc_sign(rate, dst[0]), error));
                 eob
+            })
+        } else if use_fsc_rdoq {
+            let mut rates = CdfCoeffRates::new(syntax, tx, rows);
+            let costs = rates.fsc()?;
+            rdoq_fsc(
+                (kernels(), backend),
+                &block,
+                coeffs,
+                &costs,
+                |coded| rates.eob(&block, coded),
+                lambda_q8,
+                (dst, dequant),
+            )
+            .map(|(nonzero, coded)| {
+                self.coded = coded;
+                nonzero
             })
         } else {
             let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;

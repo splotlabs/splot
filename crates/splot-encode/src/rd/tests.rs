@@ -737,3 +737,19 @@ fn residual_estimate_saturates_concavely_and_stays_monotone() {
     let b = low.residual_estimate(1 << 19, size);
     assert!(b - a < a / 4, "expected concave growth: {a} -> {b}");
 }
+
+#[test]
+fn log2_q8_covers_every_argument() {
+    let cases = [
+        (0, 0),
+        (1, 0),
+        (4096, 12 << 8),
+        (1 << 30, 30 << 8),
+        (1 << 31, 31 << 8),
+        (3 << 30, (31 << 8) + 150),
+        (u32::MAX, 32 << 8),
+    ];
+    for (x, log2) in cases {
+        assert_eq!(super::log2_q8(x), log2, "{x}");
+    }
+}
