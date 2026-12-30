@@ -1018,6 +1018,7 @@ fn beaten_trials_end_without_changing_the_stream() {
         let mut cfg = Config::new(64, 64);
         cfg.preset = Preset::new(preset).unwrap();
         cfg.bit_depth = bit_depth;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 180 };
         cfg.threads = splot_parallel::ThreadCount::from(1);
         let [(ended, early), (none, full)] = [true, false].map(|on| {
             BEATEN.set((on, 0));
