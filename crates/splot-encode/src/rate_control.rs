@@ -528,7 +528,18 @@ impl Vbr {
             .is_some_and(|(&first, rest)| rest.iter().any(|&bits| bits != first));
         if differential {
             let target = clock_total_u128(first_pass.len() as u64, self.bps, self.frame_rate);
-            let weights: Vec<u128> = first_pass.iter().map(|&bits| u128::from(bits)).collect();
+            let total: u128 = first_pass.iter().map(|&bits| u128::from(bits)).sum();
+            let mean_fp = (total / first_pass.len() as u128).max(1);
+            let weights: Vec<u128> = first_pass
+                .iter()
+                .map(|&bits| {
+                    if bits == 0 {
+                        0
+                    } else {
+                        (u128::from(bits).saturating_add(mean_fp) >> 1).max(1)
+                    }
+                })
+                .collect();
             let durations = vec![1u128; first_pass.len()];
             let floors = vec![0u128; first_pass.len()];
             let caps = vec![u128::from(MAX_FRAME_BITS); first_pass.len()];
