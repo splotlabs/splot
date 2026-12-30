@@ -37,14 +37,21 @@ pub(crate) fn activity_sums<T: ReconSample>(
     if let Some(token) = filter.strip_token(backend, frame.width()) {
         return token.vectorize(
             #[inline(always)]
-            || fine(token, frame, history, filter),
+            || fine::<_, _, fearless_simd::u16x32<_>, 3>(token, frame, history, filter),
         );
+    }
+    #[cfg(target_arch = "aarch64")]
+    if !filter.coarse && frame.width() >= STRIP + 2 && filter.block <= 512 {
+        return super::encode_simd!(backend, simd => fine::<_, _, u16x16<_>, 1>(simd, frame, history, filter));
     }
     super::encode_simd!(backend, simd => sums(simd, frame, history, filter))
 }
 
 #[cfg(target_arch = "x86_64")]
 const STRIP: usize = 96;
+
+#[cfg(target_arch = "aarch64")]
+const STRIP: usize = 16;
 
 #[cfg(target_arch = "x86_64")]
 impl ActivityFilter {
@@ -60,37 +67,150 @@ impl ActivityFilter {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+trait FineVec<S: Simd>: Copy {
+    const LANES: usize;
+    type Acc: Copy;
+
+    fn zero(simd: S) -> Self;
+    fn zero_acc(simd: S) -> Self::Acc;
+    fn load<T: ReconSample>(simd: S, samples: &[T]) -> Self;
+    fn fold(left: Self, mid: Self, right: Self) -> Self;
+    fn spatial(mid: Self, top: Self, center: Self, bottom: Self) -> Self;
+    fn diff(a: Self, b: Self) -> Self;
+    fn second(first: Self, older: Self, recent: Self) -> Self;
+    fn add_abs(v: Self, acc: &mut Self::Acc);
+    fn store(acc: Self::Acc, dst: &mut [u32]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+impl<S: Simd> FineVec<S> for fearless_simd::u16x32<S> {
+    const LANES: usize = 32;
+    type Acc = [fearless_simd::u32x16<S>; 2];
+
+    #[inline(always)]
+    fn zero(simd: S) -> Self {
+        Self::splat(simd, 0)
+    }
+
+    #[inline(always)]
+    fn zero_acc(simd: S) -> Self::Acc {
+        [fearless_simd::u32x16::splat(simd, 0); 2]
+    }
+
+    #[inline(always)]
+    fn load<T: ReconSample>(simd: S, samples: &[T]) -> Self {
+        let chunks = samples.as_chunks::<16>().0;
+        simd.combine_u16x16(T::lanes(simd, &chunks[0]), T::lanes(simd, &chunks[1]))
+    }
+
+    #[inline(always)]
+    fn fold(left: Self, mid: Self, right: Self) -> Self {
+        (left + right) + mid + mid
+    }
+
+    #[inline(always)]
+    fn spatial(mid: Self, top: Self, center: Self, bottom: Self) -> Self {
+        (mid << 4) - (top + bottom + center + center)
+    }
+
+    #[inline(always)]
+    fn diff(a: Self, b: Self) -> Self {
+        a - b
+    }
+
+    #[inline(always)]
+    fn second(first: Self, older: Self, recent: Self) -> Self {
+        first + older - recent
+    }
+
+    #[inline(always)]
+    fn add_abs(v: Self, acc: &mut Self::Acc) {
+        let (lo, hi) = v.cast_signed().abs().cast_unsigned().widen();
+        acc[0] += lo;
+        acc[1] += hi;
+    }
+
+    #[inline(always)]
+    fn store(acc: Self::Acc, dst: &mut [u32]) {
+        let out = dst[..32].as_chunks_mut().0;
+        acc[0].store_array(&mut out[0]);
+        acc[1].store_array(&mut out[1]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+impl<S: Simd> FineVec<S> for u16x16<S> {
+    const LANES: usize = 16;
+    type Acc = [u32x8<S>; 2];
+
+    #[inline(always)]
+    fn zero(simd: S) -> Self {
+        Self::splat(simd, 0)
+    }
+
+    #[inline(always)]
+    fn zero_acc(simd: S) -> Self::Acc {
+        [u32x8::splat(simd, 0); 2]
+    }
+
+    #[inline(always)]
+    fn load<T: ReconSample>(simd: S, samples: &[T]) -> Self {
+        T::lanes(simd, &samples.as_chunks::<16>().0[0])
+    }
+
+    #[inline(always)]
+    fn fold(left: Self, mid: Self, right: Self) -> Self {
+        (left + right) + mid + mid
+    }
+
+    #[inline(always)]
+    fn spatial(mid: Self, top: Self, center: Self, bottom: Self) -> Self {
+        (mid << 4) - (top + bottom + center + center)
+    }
+
+    #[inline(always)]
+    fn diff(a: Self, b: Self) -> Self {
+        a - b
+    }
+
+    #[inline(always)]
+    fn second(first: Self, older: Self, recent: Self) -> Self {
+        first + older - recent
+    }
+
+    #[inline(always)]
+    fn add_abs(v: Self, acc: &mut Self::Acc) {
+        let (lo, hi) = v.cast_signed().abs().cast_unsigned().widen();
+        acc[0] += lo;
+        acc[1] += hi;
+    }
+
+    #[inline(always)]
+    fn store(acc: Self::Acc, dst: &mut [u32]) {
+        let out = dst[..16].as_chunks_mut().0;
+        acc[0].store_array(&mut out[0]);
+        acc[1].store_array(&mut out[1]);
+    }
+}
+
 /// Reuse horizontal binomial sums over three rows. The last strip overlaps
 /// its predecessor, overwriting the same columns before the block reduction.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
-fn fine<S: Simd, T: ReconSample>(
+fn fine<S: Simd, T: ReconSample, V: FineVec<S>, const GROUPS: usize>(
     simd: S,
     frame: PlaneSlice<'_, T>,
     history: [Option<PlaneSlice<'_, T>>; 2],
     filter: ActivityFilter,
 ) -> Vec<[u64; 2]> {
-    use fearless_simd::{u16x32, u32x16};
     const ROWS: usize = 12;
     let (width, height, block) = (frame.width(), frame.height(), filter.block);
     let columns = width.div_ceil(block);
     let mut dst = vec![[0u64; 2]; columns * height.div_ceil(block)];
     let mut lines = [(); 2].map(|()| vec![0u32; width.next_multiple_of(4)]);
-    let take = {
-        #[inline(always)]
-        |s: &[T]| {
-            let chunks = s.as_chunks::<16>().0;
-            simd.combine_u16x16(T::lanes(simd, &chunks[0]), T::lanes(simd, &chunks[1]))
-        }
-    };
-    let add = {
-        #[inline(always)]
-        |v: u16x32<S>, sums: &mut [u32x16<S>; 2]| {
-            let (lo, hi) = v.cast_signed().abs().cast_unsigned().widen();
-            sums[0] += lo;
-            sums[1] += hi;
-        }
-    };
     for (stripe, blocks) in dst.chunks_exact_mut(columns).enumerate() {
         let upper = stripe * block;
         let lower = (upper + block).min(height);
@@ -101,57 +221,55 @@ fn fine<S: Simd, T: ReconSample>(
                 let start = x.min(width - STRIP);
                 let fold = {
                     #[inline(always)]
-                    |r: usize| {
+                    |r: usize| -> [(V, V); GROUPS] {
                         let data = &frame.row(r)[left..][..STRIP + 2];
-                        let group = {
+                        core::array::from_fn(
                             #[inline(always)]
-                            |k: usize| {
-                                let data = &data[k * 32..];
-                                let mid = take(&data[1..]);
-                                let sides = take(data) + take(&data[2..]);
-                                (sides + mid + mid, mid)
-                            }
-                        };
-                        [group(0), group(1), group(2)]
+                            |k| {
+                                let data = &data[k * V::LANES..];
+                                let mid = V::load(simd, &data[1..]);
+                                (
+                                    V::fold(V::load(simd, data), mid, V::load(simd, &data[2..])),
+                                    mid,
+                                )
+                            },
+                        )
                     }
                 };
                 let top = fold(y0.saturating_sub(1));
-                let mut top = [top[0].0, top[1].0, top[2].0];
+                let mut top: [V; GROUPS] = core::array::from_fn(|k| top[k].0);
                 let mut center = fold(y0);
-                let mut sums = [[[u32x16::splat(simd, 0); 2]; 2]; 3];
+                let mut sums = [[V::zero_acc(simd); 2]; GROUPS];
                 for y in y0..y1 {
                     let bottom = fold((y + 1).min(height - 1));
                     let prev = |i: usize| history[i].map(|p| &p.row(y)[start..][..STRIP]);
                     let past = [prev(0), prev(1)];
                     let samples = &frame.row(y)[start..][..STRIP];
-                    for k in 0..3 {
+                    for k in 0..GROUPS {
                         if y != 0 && y + 1 < height {
-                            let spatial = (center[k].1 << 4)
-                                - (top[k] + bottom[k].0 + center[k].0 + center[k].0);
-                            add(spatial, &mut sums[k][0]);
+                            let spatial = V::spatial(center[k].1, top[k], center[k].0, bottom[k].0);
+                            V::add_abs(spatial, &mut sums[k][0]);
                         }
                         let last = {
                             #[inline(always)]
                             |i: usize| match past[i] {
-                                Some(h) => take(&h[k * 32..]),
-                                None => u16x32::splat(simd, 0),
+                                Some(h) => V::load(simd, &h[k * V::LANES..]),
+                                None => V::zero(simd),
                             }
                         };
                         let recent = last(0);
-                        let mut temporal = take(&samples[k * 32..]) - recent;
+                        let mut temporal = V::diff(V::load(simd, &samples[k * V::LANES..]), recent);
                         if filter.second_order {
-                            temporal = temporal + last(1) - recent;
+                            temporal = V::second(temporal, last(1), recent);
                         }
-                        add(temporal, &mut sums[k][1]);
+                        V::add_abs(temporal, &mut sums[k][1]);
                         top[k] = center[k].0;
                     }
                     center = bottom;
                 }
                 for (k, sum) in sums.into_iter().enumerate() {
                     for ((line, sum), at) in lines.iter_mut().zip(sum).zip([left + 1, start]) {
-                        let out = line[at + k * 32..][..32].as_chunks_mut().0;
-                        sum[0].store_array(&mut out[0]);
-                        sum[1].store_array(&mut out[1]);
+                        V::store(sum, &mut line[at + k * V::LANES..]);
                     }
                 }
             }
