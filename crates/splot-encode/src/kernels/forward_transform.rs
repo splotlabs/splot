@@ -679,10 +679,10 @@ fn for_products<S: Simd, V: Lanes<S>, const N: usize, const M: usize, const NARR
     #[cfg(target_arch = "x86_64")]
     if NARROW && let Some(rows) = weights.pairs[at / 2..].get(..N * M) {
         const { assert!(N == 2 * M && M > 0) };
-        let packed: [V; M] = lanes_from_fn(
-            #[inline(always)]
-            |i| (xs[2 * i] & 0xffff) | (xs[2 * i + 1] << 16),
-        );
+        let mut packed = [xs[0]; M];
+        for (slot, &[lo, hi]) in packed.iter_mut().zip(xs.as_chunks::<2>().0) {
+            *slot = (lo & 0xffff) | (hi << 16);
+        }
         for (k, row) in rows.as_chunks::<M>().0.iter().enumerate() {
             let mut sum = V::splat(xs[0].token(), shift.offset);
             for (&pair, &weight) in packed.iter().zip(row) {
@@ -710,10 +710,8 @@ fn dct4<S: Simd, V: Lanes<S>>(vals: [V; 4], w: &[i32; 6], shift: Shift) -> [V; 4
         (e0 - e1) * w[4],
         o1 * w[2] + o0 * w[3],
     ];
-    lanes_from_fn(
-        #[inline(always)]
-        |i| terms[i].round_shift(shift),
-    )
+    let rounded = |i: usize| terms[i].round_shift(shift);
+    [rounded(0), rounded(1), rounded(2), rounded(3)]
 }
 
 /// The 8-point DCT with the weights from `at` on.
@@ -1229,14 +1227,12 @@ impl<S: Simd> Lanes<S> for i32x16<S> {
                 let i = r * width + x * 4;
                 i32x4::from_slice(simd, &rows[i..i + 4])
             };
-            *cols = transpose_quarters(lanes_from_fn(
-                #[inline(always)]
-                |r| {
-                    group(r)
-                        .combine(group(r + 4))
-                        .combine(group(r + 8).combine(group(r + 12)))
-                },
-            ));
+            let row = |r| {
+                group(r)
+                    .combine(group(r + 4))
+                    .combine(group(r + 8).combine(group(r + 12)))
+            };
+            *cols = transpose_quarters([row(0), row(1), row(2), row(3)]);
         }
     }
 
