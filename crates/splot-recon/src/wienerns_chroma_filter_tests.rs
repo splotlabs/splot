@@ -108,6 +108,28 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
         .chain([4, 7, 8, 13].map(|w| (w, 7, "_narrow", 1, 1, 4, 0, true, "filter")))
         .chain((0..4).flat_map(|ds| {
             [
+                (
+                    3,
+                    5,
+                    "_downsample",
+                    u8::from(ds != 3),
+                    u8::from(ds < 2),
+                    4,
+                    ds,
+                    true,
+                    "downsample",
+                ),
+                (
+                    8,
+                    7,
+                    "_downsample",
+                    u8::from(ds != 3),
+                    u8::from(ds < 2),
+                    4,
+                    ds,
+                    true,
+                    "downsample",
+                ),
                 (32, 32, "_downsample", 1, 1, 0, ds, true, "downsample"),
                 (32, 32, "_reuse_luma", 1, 1, 0, ds, true, "reuse"),
             ]
@@ -333,9 +355,11 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
         for ds_idx in 0..=3u8 {
             for (width, height) in [
                 (1, 1),
+                (2, 3),
                 (3, 5),
                 (4, 4),
                 (4, 65),
+                (5, 7),
                 (7, 5),
                 (8, 1),
                 (8, 3),
@@ -344,6 +368,7 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 (8, 65),
                 (9, 2),
                 (9, 65),
+                (11, 4),
                 (12, 4),
                 (13, 3),
                 (15, 5),

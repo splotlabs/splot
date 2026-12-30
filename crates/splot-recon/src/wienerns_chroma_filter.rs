@@ -672,7 +672,6 @@ fn downsample_luma_group<S: Simd, T: LumaSimdSource + crate::ReconSample, const 
     }
 }
 
-#[cold]
 #[expect(
     clippy::inline_always,
     reason = "keep the short-row luma downsample inside the selected SIMD scope"
@@ -685,6 +684,56 @@ fn downsample_luma_short<S: Simd, T: LumaSimdSource + crate::ReconSample, const 
     bottom: &[T],
 ) {
     let len = output.len();
+
+    if len >= 8 {
+        let values = if MODE == MODE_COPY {
+            let mut pixels = [T::default(); 16];
+            pixels[..8].copy_from_slice(&top[..8]); // splot-copy-ok: assemble the first eight SIMD lanes
+            pixels[8..].copy_from_slice(&top[len - 8..len]); // splot-copy-ok: assemble the last eight SIMD lanes
+            T::widen16(simd, &pixels)
+        } else {
+            let last = 2 * (len - 8);
+            let bottom = if mode_blends_rows::<MODE>() {
+                bottom
+            } else {
+                top
+            };
+            let (Some(a), Some(b), Some(c), Some(d)) = (
+                top.first_chunk(),
+                top[last..].first_chunk(),
+                bottom.first_chunk(),
+                bottom[last..].first_chunk(),
+            ) else {
+                return;
+            };
+            downsample_luma_group::<S, T, MODE>(simd, a, b, c, d)
+        };
+        let (lo, hi) = simd.split_u16x16(values);
+        lo.store_slice(&mut output[..8]);
+        hi.store_slice(&mut output[len - 8..]);
+        return;
+    }
+    if len >= 4 {
+        let gather = |row: &[T]| {
+            let mut pixels = [T::default(); 16];
+            let half = 4 * mode_step::<MODE>();
+            let end = len * mode_step::<MODE>();
+            pixels[..half].copy_from_slice(&row[..half]); // splot-copy-ok: load four SIMD outputs
+            pixels[half..2 * half].copy_from_slice(&row[end - half..end]); // splot-copy-ok: overlap the last four outputs
+            pixels
+        };
+        let t = gather(top);
+        let b = if mode_blends_rows::<MODE>() {
+            gather(bottom)
+        } else {
+            t
+        };
+        let values = downsample_luma_group::<S, T, MODE>(simd, &t, &t, &b, &b);
+        let parts = values.as_array().as_chunks::<4>().0;
+        output[..4].copy_from_slice(&parts[0]); // splot-copy-ok: publish the first four SIMD outputs
+        output[len - 4..].copy_from_slice(&parts[1]); // splot-copy-ok: overlap the last four SIMD outputs
+        return;
+    }
     let max_src = len * mode_step::<MODE>();
     let top_pad: [T; 32] = crate::sample_range::zero_padded_group(&top[..max_src.min(top.len())]);
     let bot_pad: [T; 32] = if mode_blends_rows::<MODE>() {
@@ -720,43 +769,40 @@ fn downsample_luma_simd<S: Simd, T: LumaSimdSource + crate::ReconSample, const M
     }
     let step = mode_step::<MODE>();
     let last = len - 16;
-    for chunk in 0..len.div_ceil(16) {
-        let col = (16 * chunk).min(last);
-        let Some(slot) = output
-            .get_mut(col..)
-            .and_then(<[u16]>::first_chunk_mut::<16>)
-        else {
-            return;
-        };
-        let Some(top0) = top.get(col * step..).and_then(<[T]>::first_chunk::<16>) else {
-            return;
-        };
-        let top1 = if MODE == MODE_COPY {
-            top0
-        } else {
-            let Some(t1) = top
-                .get(col * step + 16..)
-                .and_then(<[T]>::first_chunk::<16>)
-            else {
+    let group = {
+        #[inline(always)]
+        |col: usize, dst: &mut [u16]| {
+            let start = col * step;
+            let end = 16 * step;
+            let row = &top[start..][..end];
+            let (Some(a), Some(b)) = (row.first_chunk(), row.last_chunk()) else {
                 return;
             };
-            t1
-        };
-        let (bot0, bot1) = if mode_blends_rows::<MODE>() {
-            let (Some(b0), Some(b1)) = (
-                bottom.get(col * step..).and_then(<[T]>::first_chunk::<16>),
-                bottom
-                    .get(col * step + 16..)
-                    .and_then(<[T]>::first_chunk::<16>),
-            ) else {
-                return;
+            let (c, d) = if mode_blends_rows::<MODE>() {
+                let row = &bottom[start..][..end];
+                let (Some(c), Some(d)) = (row.first_chunk(), row.last_chunk()) else {
+                    return;
+                };
+                (c, d)
+            } else {
+                (a, b)
             };
-            (b0, b1)
-        } else {
-            (top0, top1)
-        };
-        downsample_luma_group::<S, T, MODE>(simd, top0, top1, bot0, bot1).store_array(slot);
+            downsample_luma_group::<S, T, MODE>(simd, a, b, c, d).store_slice(dst);
+        }
+    };
+    if last <= 16 {
+        group(0, &mut output[..16]);
+        if last != 0 {
+            group(last, &mut output[last..]);
+        }
+        return;
     }
+    let mut col = 0;
+    while col < last {
+        group(col, &mut output[col..col + 16]);
+        col += 16;
+    }
+    group(last, &mut output[last..]);
 }
 
 const WIENER_NS_CONFIG_UV_PAIRS: [(isize, isize, usize); WIENER_NS_CHROMA_COEFF_SLOTS] = [
