@@ -110,14 +110,27 @@ fn kernel_timing_pc_wiener() {
         source: KernelSource::Composite,
         production_dispatch: true,
     };
-    for width in [16usize, 32, 64] {
+    for (width, height) in [
+        (16usize, 16usize),
+        (32, 32),
+        (64, 64),
+        (128, 64),
+        (256, 64),
+        (512, 64),
+    ] {
         const GUARD: u8 = u8::MAX;
         let cells = width / PC_WIENER_BLOCK_SIZE;
-        let label = format!("recon/pc_wiener_skip_sums/{width}x{width}");
+        let rows = height / PC_WIENER_BLOCK_SIZE;
+        let label = format!("recon/pc_wiener_skip_sums/{width}x{height}");
         if !selected_case(&label) {
             continue;
         }
-        let params = classify_params(width, width, BitDepth::Eight, 110);
+        let mut params = classify_params(width, height, BitDepth::Eight, 110);
+        if width > 64 {
+            params.block_end_x = width - 1;
+            params.luma_stripe_end_y = height - 1;
+            params.tile_end_y = height - 1;
+        }
         let skip_stride = cells + 4;
         let skip: Vec<u8> = (0..skip_stride * skip_stride)
             .map(|idx| ((idx & 1) as u8) ^ u8::from((idx / skip_stride) % 3 == 1))
@@ -126,11 +139,11 @@ fn kernel_timing_pc_wiener() {
         let fixture = Fixture {
             workload_id: &label,
             descriptor: &format!(
-                r#"{{"version":1,"parity":true,"operation":"tx-skip-window-sums","cell_shape":[{cells},{cells}],"source_shape":[{skip_stride},{skip_stride}],"source_stride":{skip_stride},"output_stride":{stride},"origin":[0,0],"window":[6,6],"split_block_edges":true,"block_end_x":{},"stripe_end_y":{},"tile_end_y":{},"pattern":"alternating-with-inverted-rows","guard":{GUARD},"blocks_per_call":{}}}"#,
+                r#"{{"version":1,"parity":true,"operation":"tx-skip-window-sums","cell_shape":[{cells},{rows}],"source_shape":[{skip_stride},{skip_stride}],"source_stride":{skip_stride},"output_stride":{stride},"origin":[0,0],"window":[6,6],"split_block_edges":true,"block_end_x":{},"stripe_end_y":{},"tile_end_y":{},"pattern":"alternating-with-inverted-rows","guard":{GUARD},"blocks_per_call":{}}}"#,
                 params.block_end_x,
                 params.luma_stripe_end_y,
                 params.tile_end_y,
-                cells * cells,
+                cells * rows,
             ),
             input_fingerprint: fingerprint(skip.iter().copied()),
             implementation: &format!("pc-wiener.skip-sums.{isa}"),
@@ -143,8 +156,7 @@ fn kernel_timing_pc_wiener() {
                 backend,
                 &params,
                 cells,
-                cells,
-                true,
+                rows,
                 &mut |run| Ok(skip_run(&skip, skip_stride, run)),
                 scratch,
             )
@@ -160,13 +172,12 @@ fn kernel_timing_pc_wiener() {
                 backend,
                 &params,
                 cells,
-                cells,
-                true,
+                rows,
                 &mut |run| Ok(skip_run(&skip, skip_stride, run)),
                 &mut scratch,
             )
             .unwrap();
-            assert_eq!(sums.len(), stride * cells);
+            assert_eq!(sums.len(), stride * rows);
             let fetched = PcWienerClassifyParams {
                 block_end_x: width,
                 ..params
@@ -288,6 +299,76 @@ fn kernel_timing_pc_wiener_rows() {
                 assert_eq!(*out, expected);
             },
         );
+    }
+}
+
+#[test]
+fn skip_sums_match_clipped_and_aligned_grids() {
+    const STRIDE: usize = 148;
+    const ROWS: usize = 16;
+    let backend = crate::test_backend();
+    let mut scratch = Vec::new();
+    for kind in 0..4 {
+        let mut grid = pattern_plane::<u8>(
+            STRIDE,
+            ROWS + 2,
+            BitDepth::Eight,
+            kind,
+            0x517c_c1b7_2722_0a95,
+        );
+        for bit in &mut grid {
+            *bit &= 1;
+        }
+        for cells in [1, 4, 7, 16, 17, 32, 64, 128] {
+            for (x, y) in [(0, 0), (4, 1), (60, 2), (64, 3), (64, 0)] {
+                let params = PcWienerClassifyParams {
+                    x: x as isize,
+                    y: y as isize,
+                    block_start_x: x & !63,
+                    block_end_x: x + 4 * cells - 1,
+                    luma_stripe_end_y: y + 4 * ROWS - 1,
+                    tile_end_y: y + 4 * ROWS - 1,
+                    ..classify_params(4 * cells, 4 * ROWS, BitDepth::Eight, 110)
+                };
+                let sums = tx_skip::window_sums(
+                    backend,
+                    &params,
+                    cells,
+                    ROWS,
+                    &mut |run| Ok(skip_run(&grid, STRIDE, run)),
+                    &mut scratch,
+                )
+                .unwrap();
+                for (j, row) in sums.chunks_exact(tx_skip::sums_stride(cells)).enumerate() {
+                    for (i, &sum) in row[..cells].iter().enumerate() {
+                        let pos = [(x + 4 * i) as isize, (y + 4 * j) as isize];
+                        assert_eq!(sum, scalar_skip_sum(&params, pos, &grid, STRIDE));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn skip_sums_validate_only_visible_cells() {
+    let backend = crate::test_backend();
+    for cells in [16, 32, 64] {
+        let params = classify_params(4 * cells, 4, BitDepth::Eight, 110);
+        let mut row = vec![0; cells + 1];
+        row[cells] = 2;
+        let mut scratch = Vec::new();
+        let mut sums = |data: &[u8]| {
+            tx_skip::window_sums(backend, &params, cells, 1, &mut |_| Ok(data), &mut scratch)
+                .map(|_| ())
+        };
+        sums(&row).unwrap();
+        row[cells - 1] = 2;
+        assert!(matches!(
+            sums(&row),
+            Err(ReconError::InvalidParameter { .. })
+        ));
+        assert!(sums(&row[..cells]).is_err());
     }
 }
 
