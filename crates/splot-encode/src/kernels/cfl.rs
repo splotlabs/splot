@@ -52,7 +52,9 @@ fn fit<S: Simd, T: ReconSample, const VERTICAL: bool>(
         let mut costs = [0u128; 3];
         let zero = i32x4::splat(simd, 0);
         let empty = u16x8::splat(simd, 0);
-        let dot = |a: u16x8<S>, b: u16x8<S>| a.cast_signed().pairwise_dot_product(b.cast_signed());
+        let add_dot = |acc: i32x4<S>, a: u16x8<S>, b: u16x8<S>| {
+            super::distortion::add_products8(acc, a.cast_signed(), b.cast_signed())
+        };
         for top in (0..height / 8 * 8).step_by(8) {
             for left in (0..width / 8 * 8).step_by(8) {
                 let mut sums = [empty; 5];
@@ -106,10 +108,10 @@ fn fit<S: Simd, T: ReconSample, const VERTICAL: bool>(
                     above = below;
                     for (i, s) in [l0, l1, l2, cb, cr].into_iter().enumerate() {
                         sums[i] += s;
-                        squares[i] += dot(s, s);
+                        squares[i] = add_dot(squares[i], s, s);
                         if i < 3 {
-                            cross[i][0] += dot(s, cb);
-                            cross[i][1] += dot(s, cr);
+                            cross[i][0] = add_dot(cross[i][0], s, cb);
+                            cross[i][1] = add_dot(cross[i][1], s, cr);
                         }
                     }
                 }

@@ -48,16 +48,58 @@ fn average_square<S: Simd>([a, b, c, d]: [u8x32<S>; 4]) -> u8x32<S> {
     average(upper, lower) - excess
 }
 
-/// The sum of `taps` by `weights`, which add up to `1 << shift`, at most 64,
+/// The sum of `taps` by `weights`, which add up to `1 << SHIFT`, at most 64,
 /// shifted back with rounding. The number of taps is even.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn blend<S: Simd, const TAPS: usize>(
+fn blend<S: Simd, const TAPS: usize, const SHIFT: i32>(
     simd: S,
     taps: [u8x32<S>; TAPS],
     weights: [u32; TAPS],
-    shift: u32,
 ) -> u8x32<S> {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(t) = simd.level().as_neon() {
+        use core::arch::aarch64::{
+            uint8x16_t, vdupq_n_u8, vget_low_u8, vmlal_high_u8, vmlal_u8, vmull_high_u8, vmull_u8,
+            vrshrn_high_n_u16, vrshrn_n_u16,
+        };
+        use fearless_simd::{SimdCombine as _, SimdInto as _, SimdSplit as _, u8x16};
+        fearless_simd::kernel!(
+            #[inline]
+            fn blend_u8<const N: usize, const S_BITS: i32>(
+                _t: Neon,
+                lo_taps: [uint8x16_t; N],
+                hi_taps: [uint8x16_t; N],
+                weights: [u8; N],
+            ) -> [uint8x16_t; 2] {
+                let w0 = vdupq_n_u8(weights[0]);
+                let w0_lo = vget_low_u8(w0);
+                let mut acc0_lo = vmull_u8(vget_low_u8(lo_taps[0]), w0_lo);
+                let mut acc0_hi = vmull_high_u8(lo_taps[0], w0);
+                let mut acc1_lo = vmull_u8(vget_low_u8(hi_taps[0]), w0_lo);
+                let mut acc1_hi = vmull_high_u8(hi_taps[0], w0);
+                for i in 1..N {
+                    let wi = vdupq_n_u8(weights[i]);
+                    let wi_lo = vget_low_u8(wi);
+                    acc0_lo = vmlal_u8(acc0_lo, vget_low_u8(lo_taps[i]), wi_lo);
+                    acc0_hi = vmlal_high_u8(acc0_hi, lo_taps[i], wi);
+                    acc1_lo = vmlal_u8(acc1_lo, vget_low_u8(hi_taps[i]), wi_lo);
+                    acc1_hi = vmlal_high_u8(acc1_hi, hi_taps[i], wi);
+                }
+                [
+                    vrshrn_high_n_u16::<S_BITS>(vrshrn_n_u16::<S_BITS>(acc0_lo), acc0_hi),
+                    vrshrn_high_n_u16::<S_BITS>(vrshrn_n_u16::<S_BITS>(acc1_lo), acc1_hi),
+                ]
+            }
+        );
+        let lo_taps = taps.map(|v| v.split().0.into());
+        let hi_taps = taps.map(|v| v.split().1.into());
+        let [lo, hi] = blend_u8::<TAPS, SHIFT>(t, lo_taps, hi_taps, weights.map(|w| w as u8));
+        let lo: u8x16<S> = lo.simd_into(simd);
+        let hi: u8x16<S> = hi.simd_into(simd);
+        return lo.combine(hi);
+    }
+    let shift = SHIFT as u32;
     let (mut lo, mut hi) = (u16x16::splat(simd, 0), u16x16::splat(simd, 0));
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = simd.level().as_avx2() {
@@ -206,7 +248,7 @@ fn interpolate<S: Simd>(
             let weights = [8 - xf - yf, xf + yf];
             let blend = {
                 #[inline(always)]
-                |taps: [_; 2]| blend(simd, taps, weights, 3)
+                |taps: [_; 2]| blend::<_, 2, 3>(simd, taps, weights)
             };
             tap_packs(simd, src, pred, dims, pair, blend, visit);
         }
@@ -221,7 +263,7 @@ fn interpolate<S: Simd>(
             let weights = [(8 - xf) * (8 - yf), xf * (8 - yf), (8 - xf) * yf, xf * yf];
             let blend = {
                 #[inline(always)]
-                |taps: [_; 4]| blend(simd, taps, weights, 6)
+                |taps: [_; 4]| blend::<_, 4, 6>(simd, taps, weights)
             };
             tap_packs(simd, src, pred, dims, square, blend, visit);
         }

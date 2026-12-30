@@ -884,8 +884,18 @@ fn pair_gradients<S: Simd>(
         #[inline(always)]
         |pair| {
             let d = 2 * pair;
-            let low = (first[d] + second[d]).pairwise_dot_product(1);
-            let high = (first[d + 1] + second[d + 1]).pairwise_dot_product(1);
+            #[cfg(target_arch = "aarch64")]
+            let (low, high) = (
+                simd.pairwise_widening_add_u16x16((first[d] + second[d]).bitcast())
+                    .bitcast::<i32x8<S>>(),
+                simd.pairwise_widening_add_u16x16((first[d + 1] + second[d + 1]).bitcast())
+                    .bitcast::<i32x8<S>>(),
+            );
+            #[cfg(not(target_arch = "aarch64"))]
+            let (low, high) = (
+                (first[d] + second[d]).pairwise_dot_product(1),
+                (first[d + 1] + second[d + 1]).pairwise_dot_product(1),
+            );
             #[cfg(target_endian = "big")]
             let (low, high) = (high, low);
             ((low & 0xffff) | (high << 16)).bitcast()
@@ -938,20 +948,43 @@ fn classify_chunk<S: Simd>(
     let pair = |d: usize| {
         splot_core::in_scope!(simd, {
             let strengths = sums[d] + simd.slide_i16x16::<2>(sums[d], next[d]);
-            let signs = i16x16::splat(simd, 1).zip_low(i16x16::splat(simd, -1));
-            let cmp = strengths.pairwise_dot_product(signs);
-            let index = cmp
-                .simd_le(0)
-                .select(i32x8::splat(simd, 1 << d), i32x8::splat(simd, 0));
             let packed = strengths >> 4;
             let clipped = packed.min(i16x16::from_slice(simd, &tables[2 * d]));
-            (
-                index,
-                simd.pairwise_dot_product_i16x16(
-                    clipped,
-                    i16x16::from_slice(simd, &tables[2 * d + 1]),
-                ),
-            )
+            #[cfg(target_arch = "aarch64")]
+            {
+                let (s0, s1) = strengths.split();
+                let (evens, odds) = (s0.unzip_low(s1), s0.unzip_high(s1));
+                let (flag_lo, flag_hi) = evens
+                    .simd_le(odds)
+                    .select(
+                        fearless_simd::i16x8::splat(simd, 1 << d),
+                        fearless_simd::i16x8::splat(simd, 0),
+                    )
+                    .widen();
+                let index = flag_lo.combine(flag_hi);
+                let (c0, c1) = clipped.split();
+                let (ce, co) = (c0.unzip_low(c1), c0.unzip_high(c1));
+                let (e_lo, e_hi) =
+                    ce.widening_mul(fearless_simd::i16x8::splat(simd, tables[2 * d + 1][0]));
+                let (o_lo, o_hi) =
+                    co.widening_mul(fearless_simd::i16x8::splat(simd, tables[2 * d + 1][1]));
+                (index, (e_lo + o_lo).combine(e_hi + o_hi))
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let signs = i16x16::splat(simd, 1).zip_low(i16x16::splat(simd, -1));
+                let cmp = strengths.pairwise_dot_product(signs);
+                let index = cmp
+                    .simd_le(0)
+                    .select(i32x8::splat(simd, 1 << d), i32x8::splat(simd, 0));
+                (
+                    index,
+                    simd.pairwise_dot_product_i16x16(
+                        clipped,
+                        i16x16::from_slice(simd, &tables[2 * d + 1]),
+                    ),
+                )
+            }
         })
     };
     let (first, bias0) = pair(0);
