@@ -686,39 +686,39 @@ fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
                     );
                 }};
             }
-            measure!("luma", &mut CdefLumaSegment::default(), |out| {
+            measure!("luma", &mut (vec![0u8; LUMA_BYTES_AREA], vec![0u16; LUMA_SEGMENT_AREA]), |out| {
                 if PACKED {
-                    gather_luma_bytes_with($simd, $bounds, T::u8_slice(yp).unwrap(), 44, 48, &mut out.bytes, (4, 3))
+                    gather_luma_bytes_with($simd, $bounds, T::u8_slice(yp).unwrap(), 44, 48, out.0.as_mut_slice().try_into().unwrap(), (4, 3))
                 } else {
-                    gather_luma_with($simd, $bounds, T::u16_slice(yp).unwrap(), 44, 48, &mut out.pad, (4, 3))
+                    gather_luma_with($simd, $bounds, T::u16_slice(yp).unwrap(), 44, 48, out.1.as_mut_slice().try_into().unwrap(), (4, 3))
                 }
             }, |out, bounds| {
                 assert_eq!(bounds, Some(by));
                 if PACKED {
-                    for (blk, win) in out.bytes.chunks_exact(LUMA_BYTE_BLOCK).take(4).enumerate() {
+                    for (blk, win) in out.0.chunks_exact(LUMA_BYTE_BLOCK).take(4).enumerate() {
                         assert!(win.iter().enumerate().all(|(idx, &got)| {
                             let col = if blk == 3 && idx % 16 >= 12 { 20 + idx % 4 } else { blk * 8 + idx % 16 };
                             got ^ 0x80 == ey[36 * (idx / 16) + col] as u8
                         }));
                     }
                 } else {
-                    assert_eq!(out.pad, ey);
+                    assert_eq!(out.1.as_slice(), ey.as_slice());
                 }
             });
             if $name == "generic" {
-                measure!("pair", &mut CdefPairSegment::default(), |out| {
+                measure!("pair", &mut (vec![0u8; PAIR_BYTES_AREA], vec![0u16; PAIR_SEGMENT_AREA]), |out| {
                     if PACKED {
-                        gather_pair_bytes_with($simd, [up, vp].map(|plane| T::u8_slice(plane).unwrap()), 22, 24, &mut out.bytes, (3, 3))
+                        gather_pair_bytes_with($simd, [up, vp].map(|plane| T::u8_slice(plane).unwrap()), 22, 24, out.0.as_mut_slice().try_into().unwrap(), (3, 3))
                     } else {
-                        gather_pair_with($simd, [up, vp].map(|plane| T::u16_slice(plane).unwrap()), 22, 24, &mut out.pad, (3, 3))
+                        gather_pair_with($simd, [up, vp].map(|plane| T::u16_slice(plane).unwrap()), 22, 24, out.1.as_mut_slice().try_into().unwrap(), (3, 3))
                     }
                 }, |out, bounds| {
                     assert_eq!(bounds, Some(buv));
                     if PACKED {
-                        for (blk, win) in out.bytes.chunks_exact(PAIR_BYTE_BLOCK).take(4).enumerate() {
+                        for (blk, win) in out.0.chunks_exact(PAIR_BYTE_BLOCK).take(4).enumerate() {
                             assert!(win.iter().enumerate().all(|(idx, &got)| got ^ 0x80 == euv[40 * (idx / 16) + 8 * blk + idx % 16] as u8));
                         }
-                    } else { assert_eq!(out.pad, euv); }
+                    } else { assert_eq!(out.1.as_slice(), euv.as_slice()); }
                 });
             }
         }};

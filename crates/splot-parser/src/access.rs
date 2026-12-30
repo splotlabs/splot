@@ -7,7 +7,6 @@ use splot_core::headers::frame::{FrameHeaderCore, FrameHeaderParseStatus};
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
 use splot_core::span::ByteOffset;
 use splot_core::types::{ExtendedLayerId, GLOBAL_XLAYER_ID};
-use std::collections::BTreeMap;
 
 /// The random access process that applies to an extended layer (AV2 § 7.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,8 +82,8 @@ pub(crate) type LayerObject = (ExtendedLayerId, AccessDependency);
 pub(crate) struct UnitAccess {
     /// Walk each pair in reverse. The atlas is a leaf, so following the parent
     /// record can replace the pair without discarding a pending dependency.
-    sent: BTreeMap<LayerObject, [Option<LayerObject>; 2]>,
-    layers: BTreeMap<ExtendedLayerId, LayerAccess>,
+    sent: Vec<(LayerObject, [Option<LayerObject>; 2])>,
+    layers: Vec<(ExtendedLayerId, LayerAccess)>,
 }
 
 #[derive(Debug, Default)]
@@ -95,8 +94,23 @@ struct LayerAccess {
 }
 
 impl UnitAccess {
+    fn put_sent(&mut self, key: LayerObject, deps: [Option<LayerObject>; 2]) {
+        if let Some((_, slot)) = self.sent.iter_mut().find(|(k, _)| *k == key) {
+            *slot = deps;
+        } else {
+            self.sent.push((key, deps));
+        }
+    }
+
+    fn get_sent(
+        sent: &[(LayerObject, [Option<LayerObject>; 2])],
+        key: LayerObject,
+    ) -> Option<&[Option<LayerObject>; 2]> {
+        sent.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+
     pub(crate) fn note_sent(&mut self, x: ExtendedLayerId, object: AccessDependency) {
-        self.sent.insert((x, object), [None; 2]);
+        self.put_sent((x, object), [None; 2]);
     }
 
     pub(crate) fn note_record(&mut self, x: ExtendedLayerId, record: &LayerConfigurationRecord) {
@@ -113,7 +127,7 @@ impl UnitAccess {
         };
         let parent = parent.map(|id| (GLOBAL_XLAYER_ID, Record(id)));
         let atlas = atlas.map(|id| (x, AtlasSegment(id)));
-        self.sent.insert((x, Record(id)), [parent, atlas]);
+        self.put_sent((x, Record(id)), [parent, atlas]);
     }
 
     /// Adds the first OBU of a frame and the objects that it uses.
@@ -124,7 +138,14 @@ impl UnitAccess {
         used: [Option<AccessDependency>; 3],
         core: Option<&FrameHeaderCore>,
     ) {
-        let layer = self.layers.entry(x).or_default();
+        let layer_idx = if let Some(idx) = self.layers.iter().position(|(xl, _)| *xl == x) {
+            idx
+        } else {
+            let pos = self.layers.partition_point(|(xl, _)| *xl < x);
+            self.layers.insert(pos, (x, LayerAccess::default()));
+            pos
+        };
+        let layer = &mut self.layers[layer_idx].1;
         layer.kind = layer.kind.or(kind);
         layer.incomplete |= !core.is_some_and(is_complete);
         let direct = used.into_iter().flatten();
@@ -134,11 +155,13 @@ impl UnitAccess {
         let mut links = [].iter().rev().flatten().copied();
         while let Some((x, object)) = links.next().or_else(|| pending.next().map(|o| (x, o))) {
             let is_record = matches!(object, AccessDependency::LayerConfigurationRecord(_));
-            let sent = self.sent.get(&(x, object));
-            let global = || self.sent.get(&(GLOBAL_XLAYER_ID, object));
+            let sent = Self::get_sent(&self.sent, (x, object));
+            let global = || Self::get_sent(&self.sent, (GLOBAL_XLAYER_ID, object));
             match sent.or_else(|| is_record.then(global)?) {
                 Some(uses) if is_record => links = uses.iter().rev().flatten().copied(),
-                None if !layer.missing.contains(&object) => layer.missing.push(object),
+                None if !layer.missing.contains(&object) => {
+                    layer.missing.push(object);
+                }
                 _ => {}
             }
         }

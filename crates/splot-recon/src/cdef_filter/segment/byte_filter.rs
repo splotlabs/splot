@@ -83,8 +83,8 @@ pub(super) fn cdef_filter_rows_u8_quad<
         let (center_view, pri_views, sec_views) =
             cdef_tap_views::<_, STRIDE, CENTER, SPAN, AREA, PRI, SEC>(pad, filter.dir, starts)?;
         let pri_taps = cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
-        let pri = CdefConstrainWide::new(simd, filter.pri_str, plan.adj[0]);
-        let sec = CdefConstrainWide::new(simd, filter.sec_str, plan.adj[1]);
+        let pri = CdefConstrainWide::new(simd, filter.pri_str, i32::from(plan.adj[0]));
+        let sec = CdefConstrainWide::new(simd, filter.sec_str, i32::from(plan.adj[1]));
         let base = u16x16::splat(simd, base);
         for_each_row_pair!([0, 4], ROWS, ROWS, |first| {
             let rebased = {
@@ -232,8 +232,8 @@ pub(super) fn cdef_filter_rows_wide8<
         let heavy_first = (filter.pri_str >> filter.coeff_shift) & 1 == 0;
         let pri_double = i8x32::splat(simd, if heavy_first { -1 } else { 0 });
         let pri_weight: i16 = if heavy_first { 2 } else { 3 };
-        let pri = CdefConstrainWide::new(simd, filter.pri_str, plan.adj[0]);
-        let sec = CdefConstrainWide::new(simd, filter.sec_str, plan.adj[1]);
+        let pri = CdefConstrainWide::new(simd, filter.pri_str, i32::from(plan.adj[0]));
+        let sec = CdefConstrainWide::new(simd, filter.sec_str, i32::from(plan.adj[1]));
         for_each_row_pair!([0, 4], ROWS, ROWS, |first| {
             let byte_quad = {
                 #[inline(always)]
