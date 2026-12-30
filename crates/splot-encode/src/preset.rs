@@ -89,7 +89,8 @@ pub struct PresetParams {
     /// in every row: its gain per CPU does not beat the next slower row.
     pub parity_hiding: bool,
     /// The frames that quantize with TCQ (`allow_tcq`); they code no parity
-    /// hiding. All natural frames from p1 to p7, else key and base frames.
+    /// hiding. All frames of natural content; key and base frames of
+    /// screen content from p0 to p7.
     pub tcq: Levels<bool>,
     /// The final trial of each leaf in the partition search runs the TCQ
     /// trellis; off, it prices TCQ blocks as plain levels and only the frame

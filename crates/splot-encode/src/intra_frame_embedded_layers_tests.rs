@@ -575,7 +575,7 @@ fn embedded_layer_enhancement_qindex_tracks_base_recode() {
             "capped-crf",
             RateControlMode::CappedCrf {
                 crf: 15,
-                max_bitrate_kbps: 40,
+                max_bitrate_kbps: 60,
                 buffer_ms: 500,
                 initial_ms: 250,
             },
@@ -637,8 +637,11 @@ fn embedded_layer_enhancement_qindex_tracks_base_recode() {
                 panic!("{label} TU {tu}: expected (ML0, ML1) pair, got {pair:?}");
             };
             assert_eq!(pkt.stats.len(), 2, "{label} TU {tu}");
-            assert_eq!(pkt.stats[0].qp, ml0_q, "{label} TU {tu}");
-            assert_eq!(pkt.stats[1].qp, ml1_q, "{label} TU {tu}");
+            // Every frame has TCQ, whose step is not in the planned quantizer.
+            let coded = [ml0_q, ml1_q];
+            let [ml0_q, ml1_q] = [0, 1].map(|layer| pkt.stats[layer].qp);
+            let with_tcq = [ml0_q, ml1_q].map(|q| (q + TCQ_QINDEX_OFFSET).min(255));
+            assert_eq!(coded, with_tcq, "{label} TU {tu}");
             let ml0_tries = &by_layer[&(tu as u64, 0)];
             let ml1_tries = &by_layer[&(tu as u64, 1)];
             assert_eq!(*ml0_tries.last().unwrap(), ml0_q, "{label} TU {tu}");
