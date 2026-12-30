@@ -19,6 +19,7 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], resi
     quantize(depth, coefficients);
     trellis(depth, source, prediction);
     fsc_magnitudes(depth, residual);
+    tcq::register_trellis(depth, residual);
     residual_energy_f32(depth, residual);
     screen_energy(depth, residual);
     palette_loss(depth, source);
@@ -342,6 +343,8 @@ fn quantize(depth: BitDepth, coefficients: &[i32]) {
         ("/7", &coefficients[..7], &[][..]),
         ("/8", &coefficients[..8], &[][..]),
         ("/9", &coefficients[..9], &[][..]),
+        ("/16", &coefficients[..16], &[][..]),
+        ("/64", &coefficients[..64], &[][..]),
         ("_weighted/9/short", &coefficients[..9], &weights[..7]),
     ] {
         let len = values.len();
@@ -349,19 +352,19 @@ fn quantize(depth: BitDepth, coefficients: &[i32]) {
             .unwrap()
             .with_weights((!w.is_empty()).then_some(w))
             .unwrap();
-        let initial = || std::array::from_fn(|_| vec![i32::MAX; len + 1]);
-        let digest = || {
-            fingerprint(
-                values
-                    .iter()
-                    .copied()
-                    .chain(initial().into_iter().flatten())
-                    .flat_map(i32::to_le_bytes)
-                    .chain(w.iter().copied()),
-            )
-        };
         macro_rules! quantizer_case {
-            ($method:ident, $id:literal) => {{
+            ($method:ident, $id:literal $(, $dq:ident)?) => {{
+                let initial = || std::array::from_fn(|_| vec![i32::MAX; len + 1]);
+                let digest = || {
+                    fingerprint(
+                        values
+                            .iter()
+                            .copied()
+                            .chain(initial().into_iter().flatten())
+                            .flat_map(i32::to_le_bytes)
+                            .chain(w.iter().copied()),
+                    )
+                };
                 let op = stringify!($method);
                 let case = Workload::new(depth, &format!("{op}{suffix}"), op,
                     format_args!(r#""coefficients":{len},"sample_bytes":4,"guards":{},"weights":{},"q_dc":160,"q_ac":240,"denom":2,"rounding_q8":{rounding_q8},"seeds":[1,7]"#, i32::MAX, w.len()), digest);
@@ -372,11 +375,14 @@ fn quantize(depth: BitDepth, coefficients: &[i32]) {
                 } else {
                     implementation
                 };
-                pair!(case, implementation, initial, |kernel, [levels, dequant]| kernel.$method(backend, &quantizer, black_box(values), &mut levels[..len], &mut dequant[..len]).unwrap());
+                pair!(case, implementation, initial, |kernel, [levels $(, $dq)?]| kernel.$method(
+                    backend, &quantizer, black_box(values), &mut levels[..len] $(, &mut $dq[..len])?
+                ).unwrap());
             }};
         }
-        quantizer_case!(quantize, "encoder-quantize");
-        quantizer_case!(quantize_error, "encoder-quantize-error");
+        quantizer_case!(quantize_levels, "encoder-quantize-levels");
+        quantizer_case!(quantize, "encoder-quantize", dequant);
+        quantizer_case!(quantize_error, "encoder-quantize-error", dequant);
     }
 }
 
