@@ -228,11 +228,11 @@ fn place_window<const W: usize>(
     bounds: [i32; 4],
     geometry: Geometry,
 ) -> Option<Placed> {
-    let small = |taps: Option<&Taps>| W == 8 || pairs(taps) <= 2;
-    if !small(window.horizontal) || !small(window.vertical) {
+    if W == 4 && pairs(window.horizontal).max(pairs(window.vertical)) > 2 {
         return None;
     }
-    let (reads, clamped) = reads(window, geometry, bounds)?;
+    let wide = W == 8 && window.horizontal.is_some();
+    let (reads, clamped) = reads(window, geometry, bounds, if wide { 16 } else { 8 })?;
     Some((reads, clamped, window.horizontal, window.vertical))
 }
 

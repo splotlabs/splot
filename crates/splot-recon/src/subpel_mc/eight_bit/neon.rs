@@ -32,9 +32,10 @@ pub(in crate::subpel_mc) fn reads(
     window: &Window,
     geometry: Geometry,
     bounds: [i32; 4],
+    span: usize,
 ) -> Option<(Reads, bool)> {
     let [stride, width, rows, len] = geometry;
-    if let Some(base) = window.origin(geometry, bounds) {
+    if let Some(base) = window.origin_with(geometry, span, bounds) {
         let reads = Reads {
             base,
             stride,
@@ -48,21 +49,26 @@ pub(in crate::subpel_mc) fn reads(
     if first_x > last_x || first > last || last_x > i32::from(i16::MAX) - 32 {
         return None;
     }
-    let column = window.column.max(first_x).min(last_x);
-    let end = (last as usize)
-        .checked_mul(stride)?
-        .checked_add(column as usize + 16)?;
-    if end > len {
-        return None;
-    }
-    let start = window.column.max(first_x - 16).min(last_x + 16) - column;
+    let available = len.checked_sub((last as usize).checked_mul(stride)?)?;
+    let x = window.column.min(last_x);
+    let column = x.max(first_x);
+    let (column, low) = if column as usize + span <= available {
+        (column, 0)
+    } else {
+        if last_x as usize >= available {
+            return None;
+        }
+        let base = available.checked_sub(span)? as i32;
+        (base, (first_x - base).max(0))
+    };
+    let start = x.max(first_x - 16) - column;
     let reads = Reads {
         base: column as usize,
         stride,
         top: window.row,
         first,
         last,
-        columns: [start, first_x - column, last_x - column].map(|value| value as i16),
+        columns: [start, low, last_x - column].map(|value| value as i16),
     };
     Some((reads, true))
 }
@@ -235,17 +241,10 @@ fn place_reads<const W: usize>(
     bounds: [i32; 4],
 ) -> Option<Placed> {
     let (horizontal, vertical) = (window.horizontal, window.vertical);
-    if usize::from(window.w) != W
-        || !is_cell(
-            usize::from(window.w),
-            usize::from(window.h),
-            horizontal,
-            vertical,
-        )
-    {
+    if usize::from(window.w) != W || !is_cell(W, usize::from(window.h), horizontal, vertical) {
         return None;
     }
-    let (reads, clamped) = reads(window, geometry, bounds)?;
+    let (reads, clamped) = reads(window, geometry, bounds, 16)?;
     Some((reads, clamped, horizontal, vertical))
 }
 
