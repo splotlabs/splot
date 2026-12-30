@@ -191,7 +191,7 @@ pub(super) fn strips<T, X: Copy, Y, O: Out, const V: usize>(
     if stride < reach {
         return;
     }
-    'strips: for col in (0..block.w).step_by(n).map(|col| col.min(block.w - n)) {
+    for col in (0..block.w).step_by(n).map(|col| col.min(block.w - n)) {
         let Some((head, source)) = block
             .source
             .get(block.origin + col..)
@@ -223,15 +223,10 @@ pub(super) fn strips<T, X: Copy, Y, O: Out, const V: usize>(
             ring[k] = values;
         });
         let (mut rows, mut final_row) = (source.zip(targets), Some((last, target)));
-        loop {
-            unroll!(phase < period, [0 1 2 3 4 5 6 7] => {
-                let Some((row, next_target)) = rows.next().or_else(|| final_row.take()) else {
-                    continue 'strips;
-                };
-                let Some(next) = line(row) else { return };
-                emit(next_target, vertical(phase, &ring, next));
-                ring[(phase + period - 1) % period] = next;
-            });
+        while let Some((row, next_target)) = rows.next().or_else(|| final_row.take()) {
+            let Some(next) = line(row) else { return };
+            emit(next_target, vertical(0, &ring, next));
+            ring = core::array::from_fn(|k| if k + 2 < period { ring[k + 1] } else { next });
         }
     }
 }
