@@ -1041,6 +1041,7 @@ impl Encoder {
         let window = self.planner.window().max(min_frames);
         let mut remaining = self.pending.len().min(window);
         let mut plan = Vec::new();
+        let mut cuts = Vec::new();
         let (mut planned, mut steps_count) = (0, 0usize);
         let dynamic = self.row.dynamic_mini_gop;
         let plans_bits =
@@ -1062,6 +1063,10 @@ impl Encoder {
                 len = planner.len_off_flash(len);
             }
             steps_count += usize::from(!planner.starts_scene());
+            let next_at = planner.next_display();
+            if planner.is_scene_cut(next_at) {
+                cuts.push(next_at);
+            }
             let added = planner.plan(len)?;
             plan.extend(added.into_iter().filter_map(|step| match step {
                 GopStep::Code(frame) if frame.mlayer == EmbeddedLayerId::BASE => Some(frame),
@@ -1084,8 +1089,13 @@ impl Encoder {
                 self.rc_request.extent
             };
         let conserved_budget = self.sync_ledger_extent(window_extent);
-        let group_end = if ended {
-            planner.next_display()
+        let plan_end = planner.next_display();
+        let queue_boundary = window_extent
+            .verified_total()
+            .map_or(!(flushed && drained), |total| plan_end < total);
+        let end_of_group = planner.window_ends_at_scene() || (flushed && drained);
+        let group_end = if end_of_group {
+            plan_end
         } else {
             let key = planner.window_key();
             let cap = window_extent
@@ -1207,6 +1217,8 @@ impl Encoder {
                     },
                     window_extent,
                     conserved_budget,
+                    scene_cut: frame.is_intra() && cuts.contains(&frame.display_index),
+                    queue_boundary,
                 }
             })
             .collect();

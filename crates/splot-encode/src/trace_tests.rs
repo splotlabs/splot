@@ -26,6 +26,8 @@ fn attempt(display_index: u64) -> FrameAttempt {
             group_end: u64::MAX,
             window_extent: crate::rate_control::StreamExtent::Unknown,
             conserved_budget: None,
+            scene_cut: false,
+            queue_boundary: false,
         },
         pts: display_index,
         attempt: 0,
