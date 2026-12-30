@@ -789,36 +789,6 @@ const TARGET_ROWS: neon::NativeRough = neon::NativeRough;
 #[cfg(not(target_arch = "aarch64"))]
 const TARGET_ROWS: inlane::InLane<true> = inlane::InLane;
 
-#[cfg(test)]
-fn eval_window_rows<S: Simd, P: RowPairs<S>, O: IntraLaneSample>(
-    simd: S,
-    pairs: P,
-    window: &[&[u16; 28]; WINDOW_ROWS],
-    output: [&mut [O; 16]; 2],
-    classes: i32x8<S>,
-    (block, params): (&GdfRunConfig, &GdfSymParams),
-) {
-    let mut staged = [0u16; TILE_SPAN];
-    for (r, row) in window.iter().enumerate() {
-        staged[r * TILE_STRIDE..r * TILE_STRIDE + 28].copy_from_slice(*row); // splot-copy-ok: test window staging
-    }
-    let (mut table, mut errs) = (Vec::new(), [[0i8; 16]; 2]);
-    fill_error_table(simd, block, &mut table).unwrap();
-    let [e0, e1] = &mut errs;
-    let tbl = table.first_chunk().unwrap();
-    pairs.rows(
-        simd,
-        &TiledWindow(&staged),
-        ErrorRows([e0, e1], tbl),
-        classes,
-        (block, params),
-    );
-    for (err, out) in errs.iter().zip(output) {
-        let (low, high) = simd.widen_i8x16(i8x16::from_slice(simd, err));
-        apply_residuals(simd, simd.combine_i16x8(low, high), out, block);
-    }
-}
-
 #[inline(always)]
 fn copy_shifted_with<S: Simd, T: IntraLaneSample>(simd: S, src: &[T], dst: &mut [u16], shift: u32) {
     let len = src.len().min(dst.len());
@@ -1210,41 +1180,6 @@ fn apply_pair<S: Simd, O: IntraLaneSample>(
         }
         Some(())
     })
-}
-
-#[cfg(test)]
-type BoundRows<'a> = dyn Fn(&[&[u16; 28]; WINDOW_ROWS], [&mut [u16; 16]; 2], &[i32; 8], &GdfRunConfig, &GdfSymParams)
-    + 'a;
-
-#[cfg(test)]
-fn with_bound_rows(
-    backend: SimdBackend,
-    target: bool,
-    measure: impl FnOnce(&str, crate::kernel_timing::KernelSource<'_>, &BoundRows<'_>),
-) {
-    fn bind<S: Simd, P: RowPairs<S>>(
-        simd: S,
-        pairs: P,
-        isa: splot_core::simd::SelectedBackend,
-        measure: impl FnOnce(&str, crate::kernel_timing::KernelSource<'_>, &BoundRows<'_>),
-    ) {
-        let (name, source) = pairs.registration(isa);
-        measure(&name, source, &|window, output, classes, block, params| {
-            eval_window_rows(
-                simd,
-                pairs,
-                window,
-                output,
-                i32x8::from_slice(simd, classes),
-                (block, params),
-            );
-        });
-    }
-    splot_core::with_simd!(backend, simd => if target {
-        bind(simd, TARGET_ROWS, backend.kind(), measure);
-    } else {
-        bind(simd, inlane::InLane::<false>, backend.kind(), measure);
-    });
 }
 
 #[cfg(test)]
