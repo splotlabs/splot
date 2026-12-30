@@ -81,6 +81,10 @@ pub struct FramePlanInfo {
     pub(crate) window_extent: StreamExtent,
     /// Remaining conserved budget (`T(N) - committed - other_live_reservations`).
     pub(crate) conserved_budget: Option<i128>,
+    /// True when this key starts an actual lookahead scene cut rather than a periodic key.
+    pub(crate) scene_cut: bool,
+    /// True when frames may still arrive or remain queued past this window's end.
+    pub(crate) queue_boundary: bool,
 }
 
 /// Picks per-frame quantizers and learns from the coded result.
@@ -1047,7 +1051,7 @@ impl RateController for Vbr {
     /// a clip has none.
     /// A screen group with sustained motion uses the residual fit for inter frames.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
-        let Some((first, rest)) = window.split_first() else {
+        let Some(first) = window.first() else {
             return;
         };
         if self.is_screen != first.is_screen {
@@ -1055,7 +1059,27 @@ impl RateController for Vbr {
             self.planned_end = 0;
             self.screen_repeated_rows = false;
         }
+        let cut_at = if self.horizon != 1 && !first.is_screen {
+            window
+                .iter()
+                .position(|f| f.frame_index != first.frame_index && f.scene_cut)
+        } else {
+            None
+        };
+        let window = cut_at.map_or(window, |at| &window[..at]);
+        let Some((first, rest)) = window.split_first() else {
+            return;
+        };
         if first.frame_type == FrameType::Key {
+            if first.scene_cut {
+                self.base_reference = None;
+                self.model_q8[usize::from(first.is_screen)] = [[None; 2]; CLASSES];
+                self.screen_ref_qp = u16::MAX;
+                if first.is_screen {
+                    self.screen_inter_weight = 0;
+                    self.screen_inter_count = 0;
+                }
+            }
             self.screen_repeated_rows = first.is_screen && first.repeated_rows;
             let in_group = |f: &&FramePlanInfo| f.display_index < first.group_end;
             let mut group = rest.iter().filter(in_group).peekable();
@@ -1081,7 +1105,10 @@ impl RateController for Vbr {
             usize::MAX
         };
         let verified_total = first.window_extent.verified_total();
-        let ending = end <= self.planned_end && window.len() <= last;
+        let ending = !first.queue_boundary
+            && cut_at.is_none()
+            && end <= self.planned_end
+            && window.len() <= last;
         self.planned_end = self.planned_end.max(end);
         let frames = i64::try_from(window.len()).unwrap_or(i64::MAX);
         let start = first.display_index;
@@ -1126,7 +1153,13 @@ impl RateController for Vbr {
             let horizon = if ending {
                 frames
             } else if start < self.debt_end {
-                frames.max(VBR_DEBT_FRAMES)
+                if self.horizon != 1 {
+                    frames.saturating_mul(2).max(VBR_DEBT_FRAMES)
+                } else {
+                    frames.max(VBR_DEBT_FRAMES)
+                }
+            } else if self.horizon != 1 {
+                frames.saturating_mul(2).max(self.horizon)
             } else {
                 frames.max(self.horizon)
             };
@@ -1148,8 +1181,9 @@ impl RateController for Vbr {
         let inter = first.frame_type == FrameType::Inter;
         let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
         let is_last_frame = ending && frames == 1;
+        let last_with_surplus = is_last_frame && self.drift < -target;
         let unlearned_screen_inter = self.screen_motion && self.model_q8[0][1] == [None; 2];
-        if inter && !is_first && !buffer_high && !is_last_frame && !unlearned_screen_inter {
+        if inter && !is_first && !buffer_high && !last_with_surplus && !unlearned_screen_inter {
             let credit = -self.drift.min(0);
             let base_only = self.horizon == 1
                 && frames > 1
@@ -1163,7 +1197,12 @@ impl RateController for Vbr {
                 self.drift_limits.0
             };
             let extra = credit.min(scale) * i64::from(INTER_QINDEX_DROP) / scale.max(1);
-            let min = self.base.saturating_sub(INTER_QINDEX_DROP + extra as u16);
+            let step = if is_last_frame {
+                INTER_QINDEX_DROP.saturating_mul(3)
+            } else {
+                INTER_QINDEX_DROP + extra as u16
+            };
+            let min = self.base.saturating_sub(step);
             self.base = desired.max(min.min(max));
         } else {
             self.base = desired;

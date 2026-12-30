@@ -33,6 +33,8 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
         group_end: u64::MAX,
         window_extent: StreamExtent::Unknown,
         conserved_budget: None,
+        scene_cut: false,
+        queue_boundary: false,
     }
 }
 
@@ -2455,6 +2457,8 @@ fn coding_and_output_clocks_reconcile_to_ivf_payload() {
 
 #[path = "rate_control_allocator_tests.rs"]
 mod allocator_tests;
+#[path = "rate_control_lookahead_tests.rs"]
+mod lookahead_tests;
 #[path = "rate_control_opening_tests.rs"]
 mod opening_tests;
 #[path = "rate_control_padding_tests.rs"]
