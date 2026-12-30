@@ -1973,8 +1973,12 @@ fn intra_satds<S: Simd>(
         splot_core::in_scope!(simd, {
             let diff = sums - (edge.cast_signed() << 3);
             let pairs = hadamard_pair::<_, _, 8>(diff, sums, SimdBase::interleave);
-            let (lo, hi) = pairs.widen();
-            (total + 2 * (lo - hi).reduce_sum()) as u32
+            if cfg!(target_arch = "aarch64") {
+                let (lo, hi) = pairs.widen();
+                return (total + 2 * (lo - hi).reduce_sum()) as u32;
+            }
+            let signs = i16x8::load_array(simd, [2, 2, 2, 2, -2, -2, -2, -2]);
+            (total + pairs.pairwise_dot_product(signs).reduce_sum()) as u32
         })
     };
     let sum = i32::from(rows[0].cast_unsigned().reduce_sum());

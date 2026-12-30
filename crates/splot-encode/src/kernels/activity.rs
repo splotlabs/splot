@@ -68,12 +68,13 @@ impl ActivityFilter {
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-trait FineVec<S: Simd>: Copy {
+trait FineVec<S: Simd, const GROUPS: usize>: Copy {
     const LANES: usize;
     type Acc: Copy;
 
     fn zero(simd: S) -> Self;
     fn zero_acc(simd: S) -> Self::Acc;
+    fn make_groups<U: Copy>(f: impl Fn(usize) -> U) -> [U; GROUPS];
     fn load<T: ReconSample>(simd: S, samples: &[T]) -> Self;
     fn fold(left: Self, mid: Self, right: Self) -> Self;
     fn spatial(mid: Self, top: Self, center: Self, bottom: Self) -> Self;
@@ -85,7 +86,7 @@ trait FineVec<S: Simd>: Copy {
 
 #[cfg(target_arch = "x86_64")]
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
-impl<S: Simd> FineVec<S> for fearless_simd::u16x32<S> {
+impl<S: Simd> FineVec<S, 3> for fearless_simd::u16x32<S> {
     const LANES: usize = 32;
     type Acc = [fearless_simd::u32x16<S>; 2];
 
@@ -97,6 +98,11 @@ impl<S: Simd> FineVec<S> for fearless_simd::u16x32<S> {
     #[inline(always)]
     fn zero_acc(simd: S) -> Self::Acc {
         [fearless_simd::u32x16::splat(simd, 0); 2]
+    }
+
+    #[inline(always)]
+    fn make_groups<U: Copy>(f: impl Fn(usize) -> U) -> [U; 3] {
+        [f(0), f(1), f(2)]
     }
 
     #[inline(always)]
@@ -142,7 +148,7 @@ impl<S: Simd> FineVec<S> for fearless_simd::u16x32<S> {
 
 #[cfg(target_arch = "aarch64")]
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
-impl<S: Simd> FineVec<S> for u16x16<S> {
+impl<S: Simd> FineVec<S, 1> for u16x16<S> {
     const LANES: usize = 16;
     type Acc = [u32x8<S>; 2];
 
@@ -154,6 +160,11 @@ impl<S: Simd> FineVec<S> for u16x16<S> {
     #[inline(always)]
     fn zero_acc(simd: S) -> Self::Acc {
         [u32x8::splat(simd, 0); 2]
+    }
+
+    #[inline(always)]
+    fn make_groups<U: Copy>(f: impl Fn(usize) -> U) -> [U; 1] {
+        [f(0)]
     }
 
     #[inline(always)]
@@ -200,7 +211,7 @@ impl<S: Simd> FineVec<S> for u16x16<S> {
 /// its predecessor, overwriting the same columns before the block reduction.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
-fn fine<S: Simd, T: ReconSample, V: FineVec<S>, const GROUPS: usize>(
+fn fine<S: Simd, T: ReconSample, V: FineVec<S, GROUPS>, const GROUPS: usize>(
     simd: S,
     frame: PlaneSlice<'_, T>,
     history: [Option<PlaneSlice<'_, T>>; 2],
@@ -223,7 +234,7 @@ fn fine<S: Simd, T: ReconSample, V: FineVec<S>, const GROUPS: usize>(
                     #[inline(always)]
                     |r: usize| -> [(V, V); GROUPS] {
                         let data = &frame.row(r)[left..][..STRIP + 2];
-                        core::array::from_fn(
+                        V::make_groups(
                             #[inline(always)]
                             |k| {
                                 let data = &data[k * V::LANES..];
@@ -237,7 +248,10 @@ fn fine<S: Simd, T: ReconSample, V: FineVec<S>, const GROUPS: usize>(
                     }
                 };
                 let top = fold(y0.saturating_sub(1));
-                let mut top: [V; GROUPS] = core::array::from_fn(|k| top[k].0);
+                let mut top: [V; GROUPS] = V::make_groups(
+                    #[inline(always)]
+                    |k| top[k].0,
+                );
                 let mut center = fold(y0);
                 let mut sums = [[V::zero_acc(simd); 2]; GROUPS];
                 for y in y0..y1 {
