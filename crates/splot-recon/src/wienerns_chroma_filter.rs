@@ -823,16 +823,26 @@ fn filter_chroma_padded_simd<O: ChromaOutputSample, T: ReconSample + LumaSimdSou
     luma_ds: &[&[u16]],
     max_sample: u16,
 ) {
+    if params.width >= 16
+        && filter_chroma_block(backend, output, params, chroma, luma_ds, max_sample)
+    {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if avx512::fits_narrow(params.width, params.height)
+        && let Some(s) = backend.avx512_token()
+        && s.vectorize(
+            #[inline(always)]
+            || avx512::narrow(s, output, params, chroma, luma_ds, max_sample),
+        )
+    {
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token()
         && (8..16).contains(&params.width)
         && params.height > 1
         && filter_chroma_avx2::<_, _, true>(token, output, params, chroma, luma_ds, max_sample)
-    {
-        return;
-    }
-    if params.width >= 16
-        && filter_chroma_block(backend, output, params, chroma, luma_ds, max_sample)
     {
         return;
     }
