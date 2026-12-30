@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, TxType, dct_recon_params};
+use crate::encoder_syntax::{
+    IntraModes, IntraTileSyntax, Partition, TransformBlock, TxType, dct_recon_params,
+};
 use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
     build_encoder_sequence_header, build_key_frame_header,
+};
+use crate::rd::coeff_rate::{
+    CdfCoeffRates, RateSink, RowCaches, block_rate as block_rate_of_writer,
 };
 use crate::test_support::refs_for;
 use proptest::prelude::*;
@@ -14,7 +19,7 @@ use splot_recon::{BitDepth, PlaneId, dequant_coefficient, max_quantizer_index, q
 use super::super::{EncoderKernels, ForwardTransform2d, Quantizer, ScalarKernels, SimdKernels};
 use super::{
     ApproxCoeffRates, BASE_SYMBOLS, BR_SYMBOLS, CoeffRates, KernelError, LevelContext,
-    QuantizedSpan, RdoqBlock, Walk, base_levels, hide_parity, level_grid, rdoq,
+    QuantizedSpan, RdoqBlock, Walk, base_levels, hide_parity, level_grid, rdoq, rdoq_fsc,
 };
 
 /// One type of each class: 2D, identity, vertical and horizontal.
@@ -374,16 +379,15 @@ impl CoeffRates for FacadeRates {
     }
 }
 
-/// The trait needs no new facade API: a model on today's rows plugs in.
-#[test]
-fn facade_rows_back_the_rate_model() {
+/// The syntax of a 64x64 key frame with `tools`.
+fn key_frame_syntax(tools: EncoderToolFlags) -> IntraTileSyntax {
     let seq = build_encoder_sequence_header(&EncoderStreamParams {
         width: 64,
         height: 64,
         bit_depth: BitDepthIdc::Eight,
         chroma: ChromaFormatIdc::Yuv420,
         sb_size: SuperblockSize::Block64x64,
-        tools: EncoderToolFlags::default(),
+        tools,
     })
     .unwrap();
     let core = build_key_frame_header(
@@ -395,6 +399,115 @@ fn facade_rows_back_the_rate_model() {
         &FrameTiles::default(),
     )
     .unwrap();
+    IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap()
+}
+
+/// The FSC rate is that of the writer, whether a level is dropped or not, and the chosen
+/// levels cost less than the deadzone and the nearest ones.
+#[test]
+fn fsc_levels_cost_less_at_the_rate_of_the_writer() {
+    let mut syntax = key_frame_syntax(EncoderToolFlags {
+        fsc: true,
+        ..EncoderToolFlags::default()
+    });
+    let mut node = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(node);
+    let mut rng = Residuals(11);
+    let (mut priced, mut dropped, mut empty) = (0, 0, 0);
+    for log2 in (2..=5).rev() {
+        for half in [Partition::Horz, Partition::Vert] {
+            node = syntax.children(node, half).unwrap()[0];
+        }
+        let leaf = syntax.leaf(node).unwrap();
+        let modes = IntraModes {
+            fsc: true,
+            ..IntraModes::DC
+        };
+        let tx = syntax.plan_leaf(&leaf, modes).unwrap()[0];
+        assert!(syntax.uses_fsc(&tx), "side {}", 1 << log2);
+        let b = RdoqBlock {
+            dc_q2: 320,
+            ac_q2: 320,
+            dq_denom: Quantizer::dq_denom_without_tcq(log2, log2),
+            log2_width: log2,
+            log2_height: log2,
+            tx_type: TxType::Idtx,
+            ..small_block()
+        };
+        let step = 40 / b.dq_denom as i32;
+        let lambda = (step as u64).pow(2) * 40;
+        let mut totals = [0i128; 3];
+        for case in 0..60 {
+            let coeffs: Vec<i32> = (0..1 << (2 * log2))
+                .map(|_| match rng.next(1 + case % 9) {
+                    0 => rng.next(step * if case % 4 == 0 { 12 } else { 2 }),
+                    _ => rng.next(step / 2),
+                })
+                .collect();
+            let mut writer = |levels: &[i32]| {
+                let mut sink = RateSink::frozen();
+                block_rate_of_writer(&mut syntax, &mut sink, &tx, levels, false, None).unwrap()
+            };
+            let deadzone = quantize(&b, 96, &coeffs).0;
+            let nearest = quantize(&b, 128, &coeffs).0;
+            let plain = [&deadzone, &nearest].map(|levels| writer(levels));
+            let mut rows = RowCaches::default();
+            let (mut levels, mut dequant) = (vec![7; coeffs.len()], vec![0; coeffs.len()]);
+            let (nonzero, coded) = {
+                let mut rates = CdfCoeffRates::new(&mut syntax, &tx, &mut rows);
+                let costs = rates.fsc().unwrap();
+                rdoq_fsc(
+                    (&SimdKernels, crate::test_simd_backend()),
+                    &b,
+                    &coeffs,
+                    &costs,
+                    |coded| rates.eob(&b, coded),
+                    lambda,
+                    (&mut levels, &mut dequant),
+                )
+                .unwrap()
+            };
+            assert_eq!(nonzero, levels.iter().filter(|&&level| level != 0).count());
+            let mut sink = RateSink::frozen();
+            let rate =
+                block_rate_of_writer(&mut syntax, &mut sink, &tx, &levels, false, None).unwrap();
+            let error = |levels: &[i32]| -> i64 {
+                let kept =
+                    |pos: usize| i64::from(b.quantizer(128).unwrap().dequant_at(pos, levels[pos]));
+                let errors = coeffs.iter().enumerate();
+                errors
+                    .map(|(pos, &c)| kept(pos) * (kept(pos) - 2 * i64::from(c)))
+                    .sum()
+            };
+            match coded {
+                Some(coded) => {
+                    assert_eq!(coded, (rate, error(&levels)), "side {} {case}", 1 << log2);
+                    priced += 1;
+                }
+                None => dropped += 1,
+            }
+            empty += usize::from(nonzero == 0);
+            for (total, (levels, rate)) in totals.iter_mut().zip([
+                (&deadzone, plain[0]),
+                (&nearest, plain[1]),
+                (&levels, rate),
+            ]) {
+                *total +=
+                    (i128::from(error(levels)) << 16) + i128::from(lambda) * i128::from(rate.0);
+            }
+        }
+        let [deadzone, nearest, chosen] = totals;
+        assert!(chosen < deadzone && chosen < nearest, "{log2}: {totals:?}");
+    }
+    assert!(
+        priced > 0 && dropped > 0 && empty > 0,
+        "{priced} {dropped} {empty}"
+    );
+}
+
+/// The trait needs no new facade API: a model on today's rows plugs in.
+#[test]
+fn facade_rows_back_the_rate_model() {
     let mut rng = Residuals(7);
     for tx_size in 0..4 {
         let log2 = tx_size as u32 + 2;
@@ -409,7 +522,7 @@ fn facade_rows_back_the_rate_model() {
             cctx: 0,
         };
         let mut rates = FacadeRates {
-            syntax: IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap(),
+            syntax: key_frame_syntax(EncoderToolFlags::default()),
             tx,
         };
         let b = RdoqBlock {

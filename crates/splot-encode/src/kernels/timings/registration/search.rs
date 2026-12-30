@@ -353,10 +353,15 @@ pub(super) fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) 
 fn hme_cases<S: fearless_simd::Simd>(kernel: motion::Grid<S>, source: &[u8], prediction: &[u8]) {
     let backend = kernel.backend.expect("bound HME backend");
     let isa = super::super::level_name(kernel.simd.level());
-    let implementation = |id, wide: bool| {
-        let isa = if wide { backend.name() } else { isa };
+    let implementation = |id, grid_cols| {
+        let isa = if grid_cols == Some(8) {
+            backend.name()
+        } else {
+            isa
+        };
         let source = match isa {
             "avx2" | "avx512" => KernelSource::NativeSimd(isa),
+            "neon" if matches!(grid_cols, Some(2 | 4..)) => KernelSource::NativeSimd(isa),
             _ => KernelSource::generic(isa),
         };
         Implementation::new(id, source).bound(isa)
@@ -367,6 +372,8 @@ fn hme_cases<S: fearless_simd::Simd>(kernel: motion::Grid<S>, source: &[u8], pre
     for (suffix, cols, rows) in [
         ("", 4, 4),
         ("/one_column", 1, 1),
+        ("/two_columns", 2, 2),
+        ("/overlap", 5, 3),
         ("/odd", 3, 3),
         ("/full", 8, 8),
         ("/wide", 12, 2),
@@ -399,7 +406,7 @@ fn hme_cases<S: fearless_simd::Simd>(kernel: motion::Grid<S>, source: &[u8], pre
         let source = (black_box(src), stride);
         let reference = (black_box(pred), pred_stride);
         case.pair(
-            implementation("encoder-hme-grid-sad", cols == 8),
+            implementation("encoder-hme-grid-sad", Some(cols)),
             initial,
             |dst| motion::sad8x8_x4_scalar(source, reference, cols, &mut dst[..blocks]),
             |dst| {
@@ -477,7 +484,7 @@ fn hme_cases<S: fearless_simd::Simd>(kernel: motion::Grid<S>, source: &[u8], pre
             || fingerprint(sads_bytes().chain(state_bytes())),
         );
         case.pair(
-            implementation("encoder-hme-keep-best", false),
+            implementation("encoder-hme-keep-best", None),
             initial,
             |dst| {
                 restore(dst);

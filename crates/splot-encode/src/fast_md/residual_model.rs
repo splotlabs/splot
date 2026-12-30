@@ -291,7 +291,7 @@ impl SourceResidualCoder<'_> {
             Some(RdCost { distortion, rate }.cost(lambda)).filter(|&cost| cost < limit)
         };
         let known = match self.coded {
-            Some((untyped, _)) => Some(typed_rate(syntax, tx, eob, untyped)?),
+            Some((untyped, _)) => Some(typed_rate(syntax, tx, (levels, eob), untyped)?),
             None => None,
         };
         let least = known.unwrap_or(Bits(0));

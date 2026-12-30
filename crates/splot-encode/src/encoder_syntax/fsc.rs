@@ -116,7 +116,7 @@ impl CoeffLevels {
 
 /// The FSC row group of `tx_size`: `(Tx_Size_Sqr + Tx_Size_Sqr_Up + 1) >> 1`,
 /// capped at `TX_16X16`.
-fn fsc_tx_size_ctx(tx_size: usize) -> Result<usize> {
+pub(crate) fn fsc_tx_size_ctx(tx_size: usize) -> Result<usize> {
     let size = |table: &[i32]| {
         table
             .get(tx_size)

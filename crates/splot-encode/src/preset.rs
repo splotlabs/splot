@@ -71,7 +71,8 @@ pub struct PresetParams {
     /// first search found, with one final trial, per frame kind: `1` when
     /// that choice is inter, `2` any choice, `0` searches it again.
     pub leaf_reuse: Levels<u8>,
-    /// Rate-distortion optimized quantization. On in every row.
+    /// Rate-distortion optimized quantization. On in every row. FSC levels take
+    /// it only with [`Self::palette`].
     pub rdoq: bool,
     /// RDOQ also quantizes the identity and 1D transform types outside mode
     /// trials; off, they take the deadzone quantizer.
@@ -127,7 +128,7 @@ pub struct PresetParams {
     /// Residual-guided luma transform-type early exit (`0..=3`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
     /// remaining types when its quantized `eob == 0`; `2` also skips when
-    /// `eob <= 1`; `3` as `2`, unless the FSC identity costs less. `3` at p8 and
+    /// `eob <= 1`; `3` as `2`, unless the FSC identity costs less. `3` at p7 to
     /// p9 with screen tools.
     pub tx_eob_skip: u8,
     /// `enable_chroma_dctonly` (§ 5.4.8): every chroma block takes
