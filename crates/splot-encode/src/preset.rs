@@ -129,7 +129,7 @@ pub struct PresetParams {
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
     /// remaining types when its quantized `eob == 0`; `2` also skips when
     /// `eob <= 1`; `3` as `2`, unless the FSC identity costs less. `3` at p7 to
-    /// p9 with screen tools.
+    /// p10 with screen tools.
     pub tx_eob_skip: u8,
     /// `enable_chroma_dctonly` (§ 5.4.8): every chroma block takes
     /// `DCT_DCT` (§ 5.20.7.29). Off in every row: a restriction removes tools.

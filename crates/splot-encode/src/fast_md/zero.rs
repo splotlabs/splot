@@ -213,14 +213,18 @@ thread_local! {
 
 impl SourceResidualCoder<'_> {
     /// Sets `PrimaryBlock::empty` of the started `tx` by the energy of its
-    /// residual. Screen content (RDOQ), lossless coding and quantizer matrices
+    /// residual. Screen intra RDOQ, lossless coding and quantizer matrices
     /// have other rules for a level.
     pub(crate) fn find_empty(
         &mut self,
         syntax: &IntraTileSyntax,
         tx: &TransformBlock,
     ) -> core::result::Result<(), TileWriterError> {
-        if self.fast_zero_cache.is_screen()
+        let screen_rdoq = self.fast_zero_cache.is_screen()
+            && !self.candidate
+            && !self.trial
+            && !syntax.leaf_is_inter();
+        if screen_rdoq
             || self.lossless
             || syntax.quant_matrices().is_some()
             || syntax.user_quant_matrices().is_some()

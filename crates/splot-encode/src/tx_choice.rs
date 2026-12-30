@@ -18,11 +18,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::kernels::rdoq::Coded;
 use crate::placed::Placed;
 use crate::preset::{PresetContext, PresetParams};
 use crate::tile_writer::{
     ResidualCoder, Result, TileWriterError, TransformDecision,
-    coeffs::{adjusted_log2, eob},
+    coeffs::{adjusted_log2, eob, known_eob},
 };
 
 /// The frame-header transform choices of `preset` in `context`: `TX_MODE_SELECT` when it
@@ -481,6 +482,114 @@ impl SourceResidualCoder<'_> {
             _ => Ok(()),
         }
     }
+
+    fn finish_eob_skip(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        decision: TransformDecision,
+        eob: Option<usize>,
+        scalar: bool,
+        scalar_types: bool,
+    ) -> Result<TransformDecision> {
+        self.scalar = scalar;
+        if scalar_types {
+            return self.code_type(syntax, tx);
+        }
+        self.fast_zero_cache.set_last_eob(eob);
+        Ok(decision)
+    }
+
+    /// Probes `DCT_DCT` for [`PresetParams::tx_eob_skip`], returning early when
+    /// `DCT_DCT` is accepted (or when both `DCT_DCT` and the FSC identity have
+    /// zero levels), otherwise returning the cached decisions for the search loop.
+    pub(crate) fn probe_eob_skip(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        plan: &mut LumaTypePlan<'_>,
+        key: Option<u64>,
+        scalar: bool,
+    ) -> Result<EobProbe> {
+        let dct_tx = TransformBlock {
+            tx_type: TxType::DctDct,
+            ..*tx
+        };
+        #[cfg(test)]
+        record_tx_evals(1);
+        let decision = self.code_type(syntax, &dct_tx)?;
+        let dct_eob = self.fast_zero_cache.take_last_eob();
+        let dct_len = known_eob(syntax.samples.backend(), &dct_tx, &decision.levels, dct_eob)?;
+        let dct_coded = self.coded;
+        if tx_eob_skip_accepts(plan.eob_skip, dct_len) {
+            #[cfg(test)]
+            record_eob_skip();
+            let identity = TransformBlock {
+                tx_type: TxType::Idtx,
+                ..*tx
+            };
+            let empty = self
+                .block
+                .as_ref()
+                .is_some_and(|b| b.0.empty && !syntax.uses_tcq(&identity));
+            if plan.eob_skip < 3
+                || empty
+                || !plan.offered.contains(&TxType::Idtx)
+                || !syntax.uses_fsc(&identity)
+            {
+                return Ok(EobProbe::Accept(self.finish_eob_skip(
+                    syntax,
+                    &dct_tx,
+                    decision,
+                    Some(dct_len),
+                    scalar,
+                    plan.scalar_types,
+                )?));
+            }
+            plan.offered = &[TxType::DctDct, TxType::Idtx];
+            plan.keep = plan.offered.len();
+            if dct_len == 0 {
+                #[cfg(test)]
+                record_tx_evals(1);
+                let idtx_d = self.code_type(syntax, &identity)?;
+                let idtx_eob = self.fast_zero_cache.take_last_eob();
+                let idtx_len = known_eob(
+                    syntax.samples.backend(),
+                    &identity,
+                    &idtx_d.levels,
+                    idtx_eob,
+                )?;
+                if idtx_len == 0 {
+                    if idtx_d.levels.capacity() > self.lost_levels.capacity() {
+                        self.lost_levels = idtx_d.levels;
+                    }
+                    self.remember_type(key, &dct_tx)?;
+                    return Ok(EobProbe::Accept(self.finish_eob_skip(
+                        syntax,
+                        &dct_tx,
+                        decision,
+                        Some(0),
+                        scalar,
+                        plan.scalar_types,
+                    )?));
+                }
+                return Ok(EobProbe::Search(
+                    (decision, Some(0), dct_coded),
+                    Some((idtx_d, Some(idtx_len), self.coded)),
+                ));
+            }
+        }
+        Ok(EobProbe::Search((decision, Some(dct_len), dct_coded), None))
+    }
+}
+
+/// Cached `(decision, eob, coded)` from an early `tx_eob_skip` probe.
+pub(crate) type CachedType = (TransformDecision, Option<usize>, Option<Coded>);
+
+/// Outcome of [`SourceResidualCoder::probe_eob_skip`].
+pub(crate) enum EobProbe {
+    Accept(TransformDecision),
+    Search(CachedType, Option<CachedType>),
 }
 
 /// Whether the decoder reads the type and the secondary transform of luma

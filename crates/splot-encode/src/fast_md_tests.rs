@@ -962,15 +962,17 @@ fn avm_decodes_single_pass_candidates_like_splot() {
 #[test]
 fn blocks_without_a_level_are_found_before_the_transform() {
     use crate::fast_md::EMPTY_BLOCKS;
-    for (preset, bit_depth, qp) in [
-        (8, BitDepth::Eight, 190),
-        (9, BitDepth::Ten, 200),
-        (10, BitDepth::Eight, 110),
-        (10, BitDepth::Eight, 200),
+    for (preset, bit_depth, qp, content) in [
+        (8, BitDepth::Eight, 190, crate::ContentClass::Auto),
+        (9, BitDepth::Ten, 200, crate::ContentClass::Auto),
+        (10, BitDepth::Eight, 110, crate::ContentClass::Auto),
+        (10, BitDepth::Eight, 200, crate::ContentClass::Auto),
+        (10, BitDepth::Eight, 120, crate::ContentClass::Screen),
     ] {
         let mut cfg = Config::new(192, 128);
         cfg.preset = Preset::new(preset).unwrap();
         cfg.bit_depth = bit_depth;
+        cfg.content_class = content;
         cfg.rate_control = RateControlMode::ConstantQp { qp };
         cfg.threads = splot_parallel::ThreadCount::from(1);
         let [(found, coded), (none, all)] = [true, false].map(|on| {
@@ -978,8 +980,11 @@ fn blocks_without_a_level_are_found_before_the_transform() {
             let units = encode_units(&cfg, moving_frames(&cfg, 9));
             (EMPTY_BLOCKS.replace((true, 0)).1, units)
         });
-        assert!(found > 0 && none == 0, "preset {preset}: {found} {none}");
-        assert!(coded == all, "preset {preset}");
+        assert!(
+            found > 0 && none == 0,
+            "preset {preset} {content:?}: {found} {none}"
+        );
+        assert!(coded == all, "preset {preset} {content:?}");
     }
 }
 
