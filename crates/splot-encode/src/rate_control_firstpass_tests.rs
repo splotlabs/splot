@@ -186,3 +186,162 @@ fn frame_fingerprint_detects_single_sample_change_at_both_depths() {
         assert_ne!(frame_fingerprint(&a), frame_fingerprint(&altered));
     }
 }
+
+#[test]
+fn screen_first_pass_does_not_starve_low_weight_inter_prefix() {
+    let screen_plan = |i: u64, frame_type: FrameType, end: u64, conserved: i128| FramePlanInfo {
+        frame_index: i,
+        display_index: i,
+        frame_type,
+        layer: 0,
+        complexity: if (1..=4).contains(&i) {
+            20_000
+        } else if i < 16 {
+            800_000
+        } else {
+            4_000_000
+        },
+        min_complexity: 20_000,
+        intra_complexity: 4_000_000,
+        qindex_offset: 0,
+        bit_depth: BitDepth::Eight,
+        is_screen: true,
+        repeated_rows: false,
+        group_end: 96,
+        window_extent: StreamExtent::Verified(96),
+        conserved_budget: Some(conserved),
+        scene_cut: false,
+        queue_boundary: end < 96,
+    };
+
+    let mut fp_low_prefix = vec![45_000u64; 96];
+    fp_low_prefix[0] = 1_500_000;
+    for w in &mut fp_low_prefix[1..24] {
+        *w = 4_000;
+    }
+
+    let mut fp_high_prefix = vec![10_000u64; 96];
+    fp_high_prefix[0] = 1_500_000;
+    for w in &mut fp_high_prefix[1..59] {
+        *w = 50_000;
+    }
+
+    let step_to_inter1 = |fp: &[u64]| {
+        let mut vbr = Vbr::new(150, (30, 1)).unwrap().with_first_pass(fp);
+        let total = 96 * 5_000i128;
+        let win0: Vec<_> = (0..58)
+            .map(|i| {
+                screen_plan(
+                    i,
+                    if i == 0 {
+                        FrameType::Key
+                    } else {
+                        FrameType::Inter
+                    },
+                    58,
+                    total,
+                )
+            })
+            .collect();
+        vbr.plan_window(&win0);
+        let key_qp = vbr.frame_qp(&win0[0]);
+        let key_bits = 180_000u64;
+        vbr.update(&FrameStats {
+            frame_index: 0,
+            display_index: 0,
+            pts: 0,
+            qp: key_qp,
+            bits: key_bits,
+            xpsnr_y: 0.0,
+            xpsnr_u: 0.0,
+            xpsnr_v: 0.0,
+            psnr_y: 0.0,
+            psnr_u: 0.0,
+            psnr_v: 0.0,
+        });
+        let win1: Vec<_> = (1..59)
+            .map(|i| screen_plan(i, FrameType::Inter, 59, total - i128::from(key_bits)))
+            .collect();
+        vbr.plan_window(&win1);
+        (vbr.base, vbr)
+    };
+
+    let (base_1p, _) = step_to_inter1(&[]);
+    let (base_low, mut vbr_low) = step_to_inter1(&fp_low_prefix);
+    let (base_high, _) = step_to_inter1(&fp_high_prefix);
+    assert!(
+        base_low > 1 && base_1p > 1,
+        "base_low={base_low}, base_1p={base_1p}"
+    );
+    assert!(
+        base_low <= base_1p,
+        "low-weight screen prefix starved: 2p={base_low} vs 1p={base_1p}"
+    );
+    assert!(
+        base_high <= base_1p,
+        "high-weight screen prefix lost priority: 2p={base_high} vs 1p={base_1p}"
+    );
+
+    let tail: Vec<_> = (78..96)
+        .map(|i| screen_plan(i, FrameType::Inter, 96, 25_000))
+        .collect();
+    vbr_low.plan_window(&tail);
+    assert!(
+        vbr_low.base > base_low,
+        "ending window must still tighten on conserved deficit: {} vs {}",
+        vbr_low.base,
+        base_low
+    );
+
+    let mut fp_zero_tail = vec![0u64; 140];
+    fp_zero_tail[0] = 1_000_000_000;
+    let run_huge = |excess: i64| {
+        let mut vbr = Vbr::new(1_000_000, (1, 1))
+            .unwrap()
+            .with_first_pass(&fp_zero_tail);
+        let win0: Vec<_> = (0..58)
+            .map(|i| FramePlanInfo {
+                complexity: if i == 1 { 20_000 } else { 5_000_000_000 },
+                min_complexity: 20_000,
+                intra_complexity: 5_000_000_000,
+                is_screen: true,
+                group_end: 140,
+                window_extent: StreamExtent::Unknown,
+                conserved_budget: None,
+                queue_boundary: true,
+                ..plan(
+                    i,
+                    if i == 0 {
+                        FrameType::Key
+                    } else {
+                        FrameType::Inter
+                    },
+                    0,
+                )
+            })
+            .collect();
+        vbr.plan_window(&win0);
+        vbr.excess = excess;
+        let win1: Vec<_> = (1..59)
+            .map(|i| FramePlanInfo {
+                complexity: if i == 1 { 20_000 } else { 5_000_000_000 },
+                min_complexity: 20_000,
+                intra_complexity: 5_000_000_000,
+                is_screen: true,
+                group_end: 140,
+                window_extent: StreamExtent::Unknown,
+                conserved_budget: None,
+                queue_boundary: true,
+                ..plan(i, FrameType::Inter, 0)
+            })
+            .collect();
+        vbr.plan_window(&win1);
+        (vbr.base, vbr.screen_key_limit)
+    };
+    let (base_2b, lim_2b) = run_huge(2_000_000_000);
+    let (base_3b, lim_3b) = run_huge(3_000_000_000);
+    let (base_surplus, lim_surplus) = run_huge(-10_000_000_000);
+    assert_eq!((base_2b, lim_2b), (base_3b, lim_3b));
+    assert!(lim_2b < lim_surplus);
+    assert!(base_2b >= base_surplus);
+}

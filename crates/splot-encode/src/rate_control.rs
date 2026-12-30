@@ -1006,7 +1006,13 @@ impl Vbr {
             self.ending_limit = self.base;
             return;
         }
-        let proj_target = i128::from(proj) * i128::from(self.frame_bits);
+        let has_fp = !self.budgets.is_empty();
+        let proj_target = if !has_fp {
+            i128::from(proj) * i128::from(self.frame_bits)
+        } else {
+            let proj_end = first.display_index.saturating_add(proj.max(0) as u64);
+            i128::try_from(self.target_range(first.display_index, proj_end)).unwrap_or(i128::MAX)
+        };
         let low_buffer = is_cbr && self.drift > self.drift_limits.1 * 3 / 4;
         let min_proj = proj_target / if low_buffer { 4 } else { 2 };
         let max_proj = proj_target + proj_target / if has_key { 4 } else { 2 };
@@ -1016,10 +1022,23 @@ impl Vbr {
         } else {
             proj
         };
-        let repaid = eff_excess * i128::from(frames) / i128::from(repay_h.max(1));
-        let win_budget = target
-            .saturating_sub(repaid as i64)
-            .clamp(target / 2, target.saturating_mul(2)) as u64;
+        let win_target = if has_fp && !has_key && !ending {
+            target.max(frames.saturating_mul(frame_bits))
+        } else {
+            target
+        };
+        let repaid = if !has_fp {
+            eff_excess * i128::from(frames) / i128::from(repay_h.max(1))
+        } else {
+            let repay_end = first.display_index.saturating_add(repay_h.max(1) as u64);
+            let repay_target = i128::try_from(self.target_range(first.display_index, repay_end))
+                .unwrap_or(i128::MAX)
+                .max(1);
+            eff_excess * i128::from(win_target) / repay_target
+        };
+        let win_budget = (i128::from(win_target) - repaid)
+            .clamp(i128::from(win_target / 2), i128::from(win_target) * 2)
+            as u64;
         let future = (proj - frames).max(0) as u128;
         let avg_inter = self.screen_inter_weight / u128::from(self.screen_inter_count.max(1));
         let key_reserve_w = if !has_key && eff_excess <= 0 {
