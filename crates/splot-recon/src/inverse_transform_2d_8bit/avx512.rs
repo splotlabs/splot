@@ -918,34 +918,6 @@ fn add_low_dct_v4<T>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_low_dct_u8_v4(
-    shape: &InverseTransformAdd,
-    pairs: &[i32; 16 * PAIR],
-    mask: u32,
-    dst: &mut [u8],
-    stride: usize,
-) {
-    add_low_dct_v4(shape, pairs, mask, dst, stride, |s, r| add_u8_16_v4(s, r));
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_low_dct_u16_v4(
-    shape: &InverseTransformAdd,
-    pairs: &[i32; 16 * PAIR],
-    mask: u32,
-    dst: &mut [u16],
-    stride: usize,
-    max: i16,
-) {
-    let m16 = _mm256_set1_epi16(max);
-    add_low_dct_v4(shape, pairs, mask, dst, stride, |s, r| {
-        add_u16_16_v4(s, r, m16);
-    });
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn add_flat_v4<T>(
     w: usize,
     h: usize,
@@ -959,41 +931,6 @@ fn add_flat_v4<T>(
     } else {
         for_rows_v4::<T, 16>(dst, stride, h, |_, s| add16(s));
     }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_flat_u8_v4(value: i32, w: usize, h: usize, dst: &mut [u8], stride: usize) {
-    let (v32, v16) = (
-        _mm512_set1_epi16(value as i16),
-        _mm256_set1_epi16(value as i16),
-    );
-    add_flat_v4(
-        w,
-        h,
-        dst,
-        stride,
-        |s| add_u8_32_v4(s, v32),
-        |s| add_u8_16_v4(s, v16),
-    );
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn add_flat_u16_v4(value: i32, w: usize, h: usize, dst: &mut [u16], stride: usize, max: i16) {
-    let (v32, v16) = (
-        _mm512_set1_epi16(value as i16),
-        _mm256_set1_epi16(value as i16),
-    );
-    let (m32, m16) = (_mm512_set1_epi16(max), _mm256_set1_epi16(max));
-    add_flat_v4(
-        w,
-        h,
-        dst,
-        stride,
-        |s| add_u16_32_v4(s, v32, m32),
-        |s| add_u16_16_v4(s, v16, m16),
-    );
 }
 
 #[inline]
@@ -1592,7 +1529,18 @@ pub(crate) fn transform_u8_v4(
         return false;
     }
     if !rows8 && let Some(value) = shape.flat_residual(coeffs, dequant, BitDepth::Eight) {
-        add_flat_u8_v4(value, w, h, dst, stride);
+        let (v32, v16) = (
+            _mm512_set1_epi16(value as i16),
+            _mm256_set1_epi16(value as i16),
+        );
+        add_flat_v4(
+            w,
+            h,
+            dst,
+            stride,
+            |s| add_u8_32_v4(s, v32),
+            |s| add_u8_16_v4(s, v16),
+        );
         return true;
     }
     let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
@@ -1604,7 +1552,7 @@ pub(crate) fn transform_u8_v4(
         return true;
     }
     if low_dct(shape, mask) {
-        add_low_dct_u8_v4(shape, pairs, mask, dst, stride);
+        add_low_dct_v4(shape, pairs, mask, dst, stride, |s, r| add_u8_16_v4(s, r));
         return true;
     }
     let Some(tile) = staged.first_chunk_mut::<512>() else {
@@ -1702,7 +1650,19 @@ pub(crate) fn transform_words_v4(
     }
     let max = bit_depth.max_sample() as i16;
     if !rows8 && let Some(value) = shape.flat_residual(coeffs, dequant, bit_depth) {
-        add_flat_u16_v4(value, w, h, dst, stride, max);
+        let (v32, v16) = (
+            _mm512_set1_epi16(value as i16),
+            _mm256_set1_epi16(value as i16),
+        );
+        let (m32, m16) = (_mm512_set1_epi16(max), _mm256_set1_epi16(max));
+        add_flat_v4(
+            w,
+            h,
+            dst,
+            stride,
+            |s| add_u16_32_v4(s, v32, m32),
+            |s| add_u16_16_v4(s, v16, m16),
+        );
         return true;
     }
     if let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>()
@@ -1712,7 +1672,10 @@ pub(crate) fn transform_words_v4(
             return true;
         }
         if low_dct(shape, mask) {
-            add_low_dct_u16_v4(shape, pairs, mask, dst, stride, max);
+            let m16 = _mm256_set1_epi16(max);
+            add_low_dct_v4(shape, pairs, mask, dst, stride, |s, r| {
+                add_u16_16_v4(s, r, m16);
+            });
             return true;
         }
         if let Some(tile) = staged.first_chunk_mut::<512>() {

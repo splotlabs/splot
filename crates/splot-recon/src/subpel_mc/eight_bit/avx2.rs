@@ -370,20 +370,28 @@ fn v_stage_16<O: LaneOut, const V: usize>(
     out: &mut O,
 ) {
     let (forward, zero) = (out.forward(), _mm256_setzero_si256());
-    drive_v::<O, 16, 8, V, 1>(stage, span, out, [zero; 8], |ring, row, next, shift| {
-        let vals = word_value::<1, V>(
-            O::PUT,
-            words,
-            |k| if k + 1 < 2 * V { ring[k] } else { next },
-        );
-        store16(t, O::row(row), vals, forward);
-        if shift {
-            *ring = [
-                ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], zero,
-            ];
-            ring[2 * V - 2] = next;
-        }
-    });
+    drive_v::<O, 16, 8>(
+        stage,
+        2 * V - 1,
+        span,
+        out,
+        [zero; 8],
+        |ring, row, next, shift| {
+            let vals =
+                word_value::<1, V>(
+                    O::PUT,
+                    words,
+                    |k| if k + 1 < 2 * V { ring[k] } else { next },
+                );
+            store16(t, O::row(row), vals, forward);
+            if shift {
+                *ring = [
+                    ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], zero,
+                ];
+                ring[2 * V - 2] = next;
+            }
+        },
+    );
 }
 
 #[inline(never)]

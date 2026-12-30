@@ -262,8 +262,65 @@ fearless_simd::kernel!(
 
 #[inline]
 #[target_feature(enable = "avx2")]
+fn cell_common<const W: usize>(
+    t: Avx2,
+    source: &[u16],
+    reads: &Reads,
+    (horizontal, vertical): (&Taps, &Taps),
+) -> Option<[__m256i; 8]> {
+    let (hw, vw, zero) = (
+        weights(horizontal),
+        weights(vertical),
+        _mm256_setzero_si256(),
+    );
+    let stride = u32::try_from(reads.stride).ok()? as usize;
+    let rows = if W == 8 { 15 } else { 8 };
+    let window = source.get(reads.base..)?.get(..(rows - 1) * stride + 16)?;
+    let (mut groups, mut lines) = ([zero; 8], [zero; 16]);
+    if W == 8 {
+        macro_rules! step8 { ($($r:literal)*) => { $(
+            let row = window.get($r * stride..)?.first_chunk::<16>()?;
+            let line = round::<3>(sums_of(4, (load8(t, row, 0)?, load8(t, row, 1)?, load8(t, row, 8)?), &hw));
+            lines[$r + 1] = line;
+            lines[$r] = pair(lines[$r], line);
+            if $r + 1 >= 8 {
+                let y = $r - 7;
+                groups[y] = round::<7>(interleave(madds!(4, &vw, |p| lines[y + 2 * p + 1])));
+            }
+        )* }; }
+        step8!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14);
+        return Some(groups);
+    }
+    macro_rules! step4 { ($($m:literal)*) => { $(
+        let r0 = load8(t, window.get((2 * $m) * stride..)?, 0)?;
+        let r1 = load8(t, window.get((2 * $m + 1) * stride..)?, 0)?;
+        let pair_r = _mm256_set_m128i(r1, r0);
+        let line = round::<3>(pairs_of(t, 2, (pair_r, pair_r), &hw));
+        if $m > 0 {
+            lines[$m - 1] = pair(lines[$m - 1], _mm256_permute2x128_si256::<0x21>(lines[$m - 1], line));
+        }
+        lines[$m] = line;
+        if $m >= 2 {
+            let g = $m - 2;
+            groups[g] = round::<7>(madds!(2, &vw, |p| lines[g + p]));
+        }
+    )* }; }
+    step4!(0 1 2 3);
+    Some(groups)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
 fn cell_of<const W: usize>(t: Avx2, source: &[u16], placed: &Placed) -> Option<[__m256i; 8]> {
     let &(ref reads, clamped, horizontal, vertical) = placed;
+    let common = W / 2;
+    if !clamped
+        && let (Some(ht), Some(vt)) = (horizontal, vertical)
+        && ht.count == common
+        && vt.count == common
+    {
+        return cell_common::<W>(t, source, reads, (ht, vt));
+    }
     if clamped {
         cell_core::<W, true>(t, source, reads, (horizontal, vertical))
     } else {

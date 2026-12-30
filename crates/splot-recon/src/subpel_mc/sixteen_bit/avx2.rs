@@ -283,8 +283,8 @@ pub(super) fn sums_of(
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn row_sums<const P: usize>(t: Avx2, row: &[u16], w: &[__m256i; 4]) -> Option<__m256i> {
-    if P == 1 {
+fn row_sums(t: Avx2, p: usize, row: &[u16], w: &[__m256i; 4]) -> Option<__m256i> {
+    if p == 1 {
         let r = row.first_chunk::<9>()?;
         return Some(_mm256_madd_epi16(
             _mm256_set_m128i(load8(t, r, 1)?, load8(t, r, 0)?),
@@ -293,7 +293,7 @@ fn row_sums<const P: usize>(t: Avx2, row: &[u16], w: &[__m256i; 4]) -> Option<__
     }
     let r = row.first_chunk::<16>()?;
     Some(sums_of(
-        P,
+        p,
         (load8(t, r, 0)?, load8(t, r, 1)?, load8(t, r, 8)?),
         w,
     ))
@@ -371,42 +371,6 @@ fn h_stage_16<const H: usize>(
         return false;
     };
     *last_slot = _mm256_packs_epi32(round::<3>(lo), round::<3>(hi));
-    true
-}
-
-#[inline(never)]
-#[target_feature(enable = "avx2")]
-fn h_stage_8<const H: usize>(
-    t: Avx2,
-    src: &[u16],
-    st: usize,
-    w: &[__m256i; 4],
-    dst: &mut [__m256i],
-) -> bool {
-    let Some((last_slot, slots)) = dst.split_last_mut() else {
-        return false;
-    };
-    let Some((body, last)) = h_win(src, st, (slots.len() + 1) * st, if H == 1 { 9 } else { 16 })
-    else {
-        return false;
-    };
-    let mut rows = body.chunks_exact(st);
-    let Some(first) = rows.next().and_then(|r| row_sums::<H>(t, r, w)) else {
-        return false;
-    };
-    let mut prev = round::<3>(first);
-    for (row, slot) in rows.zip(slots) {
-        let Some(x) = row_sums::<H>(t, row, w) else {
-            return false;
-        };
-        let cur = round::<3>(x);
-        *slot = pair(prev, cur);
-        prev = cur;
-    }
-    let Some(x) = row_sums::<H>(t, last, w) else {
-        return false;
-    };
-    *last_slot = pair(prev, round::<3>(x));
     true
 }
 
@@ -605,7 +569,7 @@ fn horizontal<O: WordOut>(t: Avx2, b: &Block<'_, u16>, taps: &Taps, max: u16, ou
         out,
         (8, if p == 1 { 9 } else { 16 }),
         zero,
-        |r| row_sums::<H>(t, r, &wts),
+        |r| row_sums(t, H, r, &wts),
         |_, _, x| x,
         emit
     ));
@@ -707,43 +671,25 @@ fn v_stage_16<O: WordOut, const V: usize>(
     out: &mut O,
 ) {
     let zero = _mm256_setzero_si256();
-    drive_v::<O, 16, 8, V, 1>(stage, span, out, [zero; 8], |ring, row, next, shift| {
-        let tap = |k: usize| if k + 1 < 2 * V { ring[k] } else { next };
-        let lo = madds!(V, vw, |p| _mm256_unpacklo_epi16(tap(2 * p), tap(2 * p + 1)));
-        let hi = madds!(V, vw, |p| _mm256_unpackhi_epi16(tap(2 * p), tap(2 * p + 1)));
-        emit_16::<1024, 11, 7>(t, cfg, O::row(row), lo, hi);
-        if shift {
-            *ring = [
-                ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], zero,
-            ];
-            ring[2 * V - 2] = next;
-        }
-    });
-}
-
-#[inline(never)]
-#[target_feature(enable = "avx2")]
-fn v_stage_8<O: WordOut, const V: usize>(
-    t: Avx2,
-    stage: &[__m256i],
-    vw: &[__m256i; 4],
-    clip: (i32, __m128i),
-    span: (usize, usize),
-    out: &mut O,
-) {
-    let zero = _mm256_setzero_si256();
-    drive_v::<O, 8, 6, V, 2>(stage, span, out, [zero; 6], |ring, row, next, shift| {
-        let y = interleave(madds!(V, vw, |p| if p + 1 < V {
-            ring[2 * p]
-        } else {
-            next
-        }));
-        store(t, clip, (O::row(row), None), round::<11>(y), round::<7>(y));
-        if shift && V > 1 {
-            *ring = [ring[1], ring[2], ring[3], ring[4], ring[5], zero];
-            ring[2 * V - 3] = next;
-        }
-    });
+    drive_v::<O, 16, 8>(
+        stage,
+        2 * V - 1,
+        span,
+        out,
+        [zero; 8],
+        |ring, row, next, shift| {
+            let tap = |k: usize| if k + 1 < 2 * V { ring[k] } else { next };
+            let lo = madds!(V, vw, |p| _mm256_unpacklo_epi16(tap(2 * p), tap(2 * p + 1)));
+            let hi = madds!(V, vw, |p| _mm256_unpackhi_epi16(tap(2 * p), tap(2 * p + 1)));
+            emit_16::<1024, 11, 7>(t, cfg, O::row(row), lo, hi);
+            if shift {
+                *ring = [
+                    ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], zero,
+                ];
+                ring[2 * V - 2] = next;
+            }
+        },
+    );
 }
 
 #[inline(never)]
@@ -777,6 +723,37 @@ fn two_pass_4<O: WordOut, const V: usize>(
                 round::<11>(y),
                 round::<7>(y),
             );
+        },
+    );
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn two_pass_8<O: WordOut, const V: usize>(
+    t: Avx2,
+    b: &Block<'_, u16>,
+    h: usize,
+    (hw, vw): (&[__m256i; 4], &[__m256i; 4]),
+    clip: (i32, __m128i),
+    out: &mut O,
+) {
+    let (zero, last) = (_mm256_setzero_si256(), Cell::new(_mm256_setzero_si256()));
+    rows::strips::<u16, _, _, O, V>(
+        b,
+        out,
+        (8, if h > 1 { 16 } else { 9 }),
+        zero,
+        |r| strip_line(&last, row_sums(t, h, r, hw).map(|x| round::<3>(x))),
+        |ph, ring, next| {
+            madds!(V, vw, |p| if p + 1 < V {
+                ring[(ph + 2 * p + 1) % (2 * V)]
+            } else {
+                next
+            })
+        },
+        |r, y| {
+            let y = interleave(y);
+            store(t, clip, (O::row(r), None), round::<11>(y), round::<7>(y));
         },
     );
 }
@@ -821,15 +798,14 @@ fn two_pass<O: WordOut>(
             clip,
             out
         ));
-        return;
+    } else {
+        by_taps!(vc, |V| two_pass_8::<O, V>(
+            t,
+            blk,
+            hc,
+            (&hw, &vw),
+            clip,
+            out
+        ));
     }
-    with_avx2_stage(bh + 2 * vc - 2, |stg| {
-        for col in (0..bw).step_by(8).map(|c| c.min(bw - 8)) {
-            if let Some(src) = blk.source.get(blk.origin + col..)
-                && by_taps!(hc, |H| h_stage_8::<H>(t, src, st, &hw, stg))
-            {
-                by_taps!(vc, |V| v_stage_8::<O, V>(t, stg, &vw, clip, (col, bh), out));
-            }
-        }
-    });
 }
