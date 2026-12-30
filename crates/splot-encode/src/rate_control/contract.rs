@@ -131,13 +131,17 @@ impl StreamExtent {
 /// First-pass summary available to rate planning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RateEvidence {
-    pub(crate) has_first_pass_energy: bool,
+    pub(crate) has_differential_first_pass: bool,
 }
 
 impl RateEvidence {
     pub(crate) fn from_config(config: &Config) -> Self {
+        let has_differential_first_pass = config
+            .first_pass
+            .split_first()
+            .is_some_and(|(&first, rest)| rest.iter().any(|&bits| bits != first));
         Self {
-            has_first_pass_energy: config.first_pass.iter().any(|&bits| bits > 0),
+            has_differential_first_pass,
         }
     }
 }
@@ -219,7 +223,12 @@ impl RateRequest {
                 Box::new(cbr.capped(Crf { crf }.base_qindex(self.bit_depth)))
             }
             (RateGoal::Average { bitrate_kbps, .. }, _) => {
-                Box::new(Vbr::new(bitrate_kbps, self.frame_rate)?.with_first_pass(first_pass))
+                let vbr = Vbr::new(bitrate_kbps, self.frame_rate)?;
+                if self.evidence.has_differential_first_pass {
+                    Box::new(vbr.with_first_pass(first_pass))
+                } else {
+                    Box::new(vbr)
+                }
             }
             (RateGoal::Track { bitrate_kbps, .. }, Some(buffer)) => Box::new(Cbr::new(
                 bitrate_kbps,
