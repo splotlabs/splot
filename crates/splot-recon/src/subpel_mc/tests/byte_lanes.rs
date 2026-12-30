@@ -582,8 +582,8 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                             (sz, frame),
                             &mut prog,
                             (fwd, bd),
-                        )[0];
-                        assert_eq!((m, &got), ([0xff, 0, 0, 0], &want));
+                        );
+                        assert_eq!((m, &got), ([[0xff, 0, 0, 0], [0; 4]], &want));
                     }
                 }
             }
