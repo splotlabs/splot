@@ -125,6 +125,50 @@ fn kernel_timing_word_interpolation() {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn word_filter_phases_match_the_oracle() {
+    let t = crate::test_backend().neon_token().unwrap();
+    let input: Vec<_> = (0..SIDE * SIDE)
+        .map(|i| ((i * 73 + i / SIDE * 29) as u16) & MAX)
+        .collect();
+    for flt in [EightTap, EightTapSmooth, EightTapSharp, Bilinear] {
+        for [w, h] in [[4, 4], [4, 8], [8, 4], [8, 8]] {
+            for phase in 1..256 {
+                let p = params(
+                    flt,
+                    [w, h],
+                    [12, 12],
+                    [(phase % 16) << 6, (phase / 16) << 6],
+                );
+                let b = block(&input, &p);
+                let mut out = [WORD_GUARD; 64];
+                native::predict(
+                    t,
+                    &b,
+                    &mut Sink::PutWide {
+                        output: &mut out,
+                        stride: w,
+                        max: MAX,
+                    },
+                );
+                assert_eq!(&out[..w * h], reference_subpel(&input, SIDE, SIDE, &p));
+                assert!(out[w * h..].iter().all(|&v| v == WORD_GUARD));
+                if w == h {
+                    out.fill(WORD_GUARD);
+                    let second = params(flt, [w, h], [21, 19], [576, 384]);
+                    native::compound_cell(t, [&b, &block(&input, &second)], CLIP, &mut out, w);
+                    assert_eq!(
+                        &out[..w * h],
+                        blend(prep(&input, &p).into_iter(), prep(&input, &second))
+                    );
+                    assert!(out[w * h..].iter().all(|&v| v == WORD_GUARD));
+                }
+            }
+        }
+    }
+}
+
 fn pos(prm: &SubpelPredictParams) -> [i32; 2] {
     [prm.start_x, prm.start_y]
 }

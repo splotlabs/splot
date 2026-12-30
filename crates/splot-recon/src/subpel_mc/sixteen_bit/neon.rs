@@ -79,8 +79,8 @@ const fn horizontal_pairs(count: usize) -> usize {
 macro_rules! specialize_pairs {
     ($width:expr, $h:expr, $v:expr, $f:ident $args:tt) => {
         specialize_pairs!(@ $width, $h, $v, $f $args,
-            [2 1, 2 2, 2 3, 2 4],
-            [2 1, 2 2, 2 3, 2 4, 4 1, 4 2, 4 3, 4 4])
+            [2 2, 2 3, 2 4],
+            [2 2, 2 3, 4 2, 4 3, 4 4])
     };
     (@ $width:expr, $h:expr, $v:expr, $f:ident $args:tt, [$($h4:literal $v4:literal),*], [$($h8:literal $v8:literal),*]) => {
         match ($width == 4, horizontal_pairs($h), $v) {
@@ -283,8 +283,7 @@ macro_rules! def_cell_of {
 
 def_cell_of!(cell_of4, 4, [0 0, 0 1, 0 2, 2 0, 2 1, 2 2]);
 def_cell_of!(cell_of8, 8, [
-    0 0, 0 1, 0 2, 0 3, 0 4, 2 0, 2 1, 2 2, 2 3, 2 4,
-    4 0, 4 1, 4 2, 4 3, 4 4
+    0 0, 0 1, 0 2, 0 3, 0 4, 2 0, 2 1, 2 2, 2 3, 4 0, 4 2, 4 3, 4 4
 ]);
 
 #[inline(never)]
