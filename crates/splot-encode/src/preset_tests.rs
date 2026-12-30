@@ -896,3 +896,21 @@ fn rejects_out_of_range_preset() {
         Err(Error::InvalidPreset { preset: 11 })
     ));
 }
+
+/// Chroma keeps the planned step in a frame with the TCQ offset and in one
+/// without it, such as a TIP output.
+#[test]
+fn chroma_keeps_its_step_with_and_without_the_tcq_offset() {
+    for row in PRESETS.iter().chain(&SCREEN_PRESETS) {
+        let offsets: &[u16] = if row.tcq_own_step() {
+            &[0, TCQ_QINDEX_OFFSET]
+        } else {
+            &[0]
+        };
+        for &offset in offsets {
+            let [_, u, v] = row.frame_delta_q(offset);
+            let step = [u, v].map(|delta| offset as i8 + row.base_uv_delta_q() + delta);
+            assert_eq!(step, [row.u_delta_q, row.v_delta_q], "offset {offset}");
+        }
+    }
+}

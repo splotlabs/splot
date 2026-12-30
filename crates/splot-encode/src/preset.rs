@@ -24,6 +24,7 @@ pub use table::PRESETS;
 #[cfg(test)]
 use levels::{frames_high, frames_sd};
 pub(crate) use screen::SCREEN_PRESETS;
+pub(crate) use validate::{TCQ_LAMBDA_PERCENT, TCQ_QINDEX_OFFSET};
 
 use crate::error::{Error, Result};
 
