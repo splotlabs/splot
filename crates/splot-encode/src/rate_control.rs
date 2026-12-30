@@ -516,8 +516,11 @@ impl Vbr {
         }
     }
 
-    /// Allocates bits in proportion to the `first_pass` sizes. Frames past
-    /// the end use the mean budget. All frames use it if the sum is zero.
+    /// Allocates the target budget across `first_pass` using weights damped
+    /// toward the pass mean: zero-size frames receive weight zero, and positive
+    /// frames average their size with the mean (`mean = (sum / len).max(1)`).
+    /// Empty or uniform `first_pass` slices use one-pass uniform allocation,
+    /// and frames past the end use the mean budget.
     #[inline(never)]
     #[must_use]
     pub fn with_first_pass(mut self, first_pass: &[u64]) -> Self {
