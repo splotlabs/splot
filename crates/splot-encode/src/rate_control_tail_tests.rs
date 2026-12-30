@@ -16,6 +16,14 @@ fn debt_after_overspend_repays_over_bounded_horizon_without_tail_collapse() {
         repaid >= 35_000 && budget >= (wt / 4) as i64,
         "repaid={repaid} budget={budget}"
     );
+    let johnny_rem = vbr.target_range(16, 130);
+    let johnny_free = i128::try_from(johnny_rem).unwrap() - 20_000;
+    let johnny_budget = vbr.conserved_natural_budget(&window, 74, 130, johnny_free, wt);
+    let johnny_repaid = wt as i64 - johnny_budget;
+    assert!(
+        johnny_repaid <= 11_000,
+        "mild 130f deficit compressed onto short horizon: repaid={johnny_repaid}"
+    );
 
     let mut cfg = Config::new(96, 64);
     cfg.preset = Preset::new(9).unwrap();

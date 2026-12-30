@@ -617,17 +617,19 @@ impl Vbr {
         }
         let future_target = self.target_range(end, total_frames);
         let remaining_target = window_target.saturating_add(future_target);
-        if future_frames > VBR_HORIZON_FRAMES as u64
+        let cap_frames = (VBR_DEBT_FRAMES * 2) as u64;
+        if future_frames > cap_frames
             && free_bits < i128::try_from(remaining_target).unwrap_or(i128::MAX)
         {
-            let horizon_end = end
-                .saturating_add(VBR_HORIZON_FRAMES as u64)
-                .min(total_frames);
+            let horizon_end = end.saturating_add(cap_frames).min(total_frames);
             let debt_future = self.target_range(end, horizon_end);
             let debt_span = window_target.saturating_add(debt_future).max(1);
-            let deficit = i128::try_from(remaining_target).unwrap_or(i128::MAX) - free_bits;
-            let repaid = deficit * i128::try_from(window_target).unwrap_or(i128::MAX)
-                / i128::try_from(debt_span).unwrap_or(i128::MAX);
+            let deficit = i128::try_from(remaining_target)
+                .unwrap_or(i128::MAX)
+                .saturating_sub(free_bits);
+            let repaid =
+                i128::try_from(deficit.unsigned_abs().saturating_mul(window_target) / debt_span)
+                    .unwrap_or(i128::MAX);
             let wt = i128::try_from(window_target).unwrap_or(i128::MAX);
             let f_floor = future_target / 4;
             let feasible_max = free_bits - i128::try_from(f_floor).unwrap_or(i128::MAX);
