@@ -593,10 +593,8 @@ impl Vbr {
         let min_window = (window_target / 4).max(1);
         let max_window = window_target.saturating_mul(2).max(min_window);
         if future_frames == 0 {
-            let max_tail = if window.len() > 17
-                && free_bits > i128::try_from(window_target).unwrap_or(i128::MAX)
-            {
-                let wt = i128::try_from(window_target).unwrap_or(i128::MAX);
+            let wt = i128::try_from(window_target).unwrap_or(i128::MAX);
+            let max_tail = if window.len() > 17 && free_bits > wt {
                 let surplus = free_bits - wt;
                 let damped = wt.saturating_add(
                     surplus * i128::from(VBR_HORIZON_FRAMES) / i128::from(window.len() as i64),
@@ -605,9 +603,45 @@ impl Vbr {
             } else {
                 i128::try_from(max_window).unwrap_or(i128::MAX)
             };
-            return free_bits.clamp(0, max_tail) as i64;
+            let tail_tolerance = window_target
+                .saturating_mul(3)
+                .max(self.target_range(0, total_frames) / 50);
+            let tail_floor = if window.len() <= 2
+                && free_bits >= -i128::try_from(tail_tolerance).unwrap_or(i128::MAX)
+            {
+                i128::try_from(min_window).unwrap_or(i128::MAX)
+            } else {
+                0
+            };
+            return free_bits.clamp(tail_floor, max_tail.max(tail_floor)) as i64;
         }
         let future_target = self.target_range(end, total_frames);
+        let remaining_target = window_target.saturating_add(future_target);
+        let cap_frames = (VBR_DEBT_FRAMES * 2) as u64;
+        if future_frames > cap_frames
+            && free_bits < i128::try_from(remaining_target).unwrap_or(i128::MAX)
+        {
+            let horizon_end = end.saturating_add(cap_frames).min(total_frames);
+            let debt_future = self.target_range(end, horizon_end);
+            let debt_span = window_target.saturating_add(debt_future).max(1);
+            let deficit = i128::try_from(remaining_target)
+                .unwrap_or(i128::MAX)
+                .saturating_sub(free_bits);
+            let repaid =
+                i128::try_from(deficit.unsigned_abs().saturating_mul(window_target) / debt_span)
+                    .unwrap_or(i128::MAX);
+            let wt = i128::try_from(window_target).unwrap_or(i128::MAX);
+            let f_floor = future_target / 4;
+            let feasible_max = free_bits - i128::try_from(f_floor).unwrap_or(i128::MAX);
+            let min_w = i128::try_from(min_window).unwrap_or(i128::MAX);
+            let max_w = i128::try_from(max_window).unwrap_or(i128::MAX);
+            let cap = if feasible_max >= min_w {
+                feasible_max.min(max_w)
+            } else {
+                max_w
+            };
+            return (wt - repaid).clamp(min_w, cap) as i64;
+        }
         let f_floor = future_target / 4;
         let f_cap = future_target.saturating_mul(2).max(f_floor);
         let weights = [window_target, future_target];
@@ -991,13 +1025,6 @@ impl Vbr {
             self.screen_key_limit = key_limit(target as u64);
             return;
         }
-        let proj = if ending {
-            frames
-        } else if is_cbr {
-            frames.max(buf_frames.saturating_mul(2).min(SCREEN_HORIZON_FRAMES))
-        } else {
-            frames.max(SCREEN_HORIZON_FRAMES)
-        };
         let cap = SCREEN_HORIZON_FRAMES.saturating_mul(frame_bits);
         let mut eff_excess = i128::from(if is_cbr {
             self.drift
@@ -1011,6 +1038,20 @@ impl Vbr {
             let raw_excess = conserved_excess.unwrap_or(i128::from(self.excess));
             eff_excess = eff_excess.min((raw_excess - tolerance).max(0));
         }
+        let mut proj = if ending {
+            frames
+        } else if is_cbr {
+            frames.max(buf_frames.saturating_mul(2).min(SCREEN_HORIZON_FRAMES))
+        } else {
+            frames.max(SCREEN_HORIZON_FRAMES)
+        };
+        if let Some((total_frames, _)) = conserved
+            && eff_excess <= 0
+        {
+            let rem =
+                i64::try_from(total_frames.saturating_sub(first.display_index)).unwrap_or(i64::MAX);
+            proj = proj.min(rem).max(frames);
+        }
         let has_key = window.iter().any(|f| f.frame_type == FrameType::Key);
         let all_flat = !has_key && window.iter().all(is_flat);
         if all_flat && eff_excess >= 0 && !ending {
@@ -1018,15 +1059,21 @@ impl Vbr {
             return;
         }
         let has_fp = !self.budgets.is_empty();
-        let proj_target = if !has_fp {
-            i128::from(proj) * i128::from(self.frame_bits)
-        } else {
-            let proj_end = first.display_index.saturating_add(proj.max(0) as u64);
+        let proj_end = first.display_index.saturating_add(proj.max(0) as u64);
+        let use_range =
+            has_fp || conserved.is_some_and(|(total_frames, _)| proj_end <= total_frames);
+        let proj_target = if use_range {
             i128::try_from(self.target_range(first.display_index, proj_end)).unwrap_or(i128::MAX)
+        } else {
+            i128::from(proj) * i128::from(self.frame_bits)
         };
         let low_buffer = is_cbr && self.drift > self.drift_limits.1 * 3 / 4;
         let min_proj = proj_target / if low_buffer { 4 } else { 2 };
-        let max_proj = proj_target + proj_target / if has_key { 4 } else { 2 };
+        let max_proj = if conserved.is_some() && first.frame_type == FrameType::Key {
+            proj_target + i128::from(cap)
+        } else {
+            proj_target + proj_target / if has_key { 4 } else { 2 }
+        };
         let proj_budget = (proj_target - eff_excess).clamp(min_proj, max_proj) as u128;
         let repay_h = if eff_excess < 0 {
             proj.min(frames.max(24))
@@ -1050,13 +1097,37 @@ impl Vbr {
         let repaid_mag = eff_excess.unsigned_abs() * u128::from(repay_num) / repay_denom;
         let repaid_i = i128::try_from(repaid_mag).unwrap_or(i128::MAX);
         let repaid = if eff_excess < 0 { -repaid_i } else { repaid_i };
-        let win_budget = (i128::from(win_target) - repaid)
-            .clamp(i128::from(win_target / 2), i128::from(win_target) * 2)
-            as u64;
+        let max_win = if !is_cbr
+            && conserved.is_some()
+            && first.frame_type == FrameType::Key
+            && eff_excess < 0
+        {
+            win_target
+                .saturating_mul(4)
+                .min(conserved_cap.min(i64::MAX as u64) as i64)
+        } else {
+            win_target.saturating_mul(2)
+        };
+        let win_budget = (i128::from(win_target) - repaid).clamp(
+            i128::from(win_target / 2),
+            i128::from(max_win.max(win_target / 2)),
+        ) as u64;
         let future = (proj - frames).max(0) as u128;
         let avg_inter = self.screen_inter_weight / u128::from(self.screen_inter_count.max(1));
         let key_reserve_w = if !has_key && eff_excess <= 0 {
-            self.screen_key_weight / SCREEN_HORIZON_FRAMES as u128
+            if let Some((total_frames, _)) = conserved {
+                if first.group_end >= total_frames {
+                    0
+                } else {
+                    let tail = total_frames
+                        .saturating_sub(first.group_end)
+                        .min(SCREEN_HORIZON_FRAMES as u64);
+                    self.screen_key_weight * u128::from(tail)
+                        / (SCREEN_HORIZON_FRAMES as u128 * SCREEN_HORIZON_FRAMES as u128)
+                }
+            } else {
+                self.screen_key_weight / SCREEN_HORIZON_FRAMES as u128
+            }
         } else {
             0
         };
@@ -1077,6 +1148,13 @@ impl Vbr {
             || (wave_changing && eff_excess > 0 && self.screen_inter_count <= 8)
         {
             rise = max;
+            if !is_cbr
+                && first.frame_type == FrameType::Key
+                && conserved.is_some()
+                && eff_excess < 0
+            {
+                fall = max;
+            }
         } else if self.base < 64 {
             rise = 64;
         }
@@ -1279,7 +1357,11 @@ impl RateController for Vbr {
         if let Some(at) = self.next_layer(info) {
             let window = &self.open.frames[at..];
             let target: u64 = window.iter().map(|f| self.budget(f.display_index)).sum();
-            let least = least_budget(target, self.open.is_last);
+            let least = if self.open.base < max_qindex(info.bit_depth) {
+                target / 4
+            } else {
+                least_budget(target, self.open.is_last)
+            };
             let budget = self.open.budget.max(least);
             let desired = self.fit_window(window, budget, highest_base(window, info.bit_depth));
             self.base = if self.screen_motion && self.open.is_last {
