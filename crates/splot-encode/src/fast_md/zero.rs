@@ -7,7 +7,7 @@ use splot_recon::{ac_quantizer, dc_quantizer};
 
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, coefficient_scan, tx_log2};
 use crate::intra_frame::{SourceResidualCoder, plane_id};
-use crate::kernels::{Quantizer, limited_energy};
+use crate::kernels::{Quantizer, residual_energy_f32};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::Lambda;
 use crate::tile_writer::TileWriterError;
@@ -228,7 +228,7 @@ impl SourceResidualCoder<'_> {
         let limit = Quantizer::empty_energy(dc.min(ac), dq_denom, rounding);
         let (block, _) = &mut **self.block.get_or_insert_default();
         let residual = &block.residual[..1 << (log2_w + log2_h)];
-        let [_, energy] = limited_energy(syntax.samples.backend(), residual, f32::INFINITY);
+        let energy = residual_energy_f32(syntax.samples.backend(), residual);
         block.empty = energy < limit;
         #[cfg(test)]
         EMPTY_BLOCKS.with(|cell| {
