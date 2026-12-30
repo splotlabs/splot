@@ -537,8 +537,8 @@ struct SinglePassWalk<'a, 'b> {
     record: bool,
 }
 
-fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
-    walk: &mut Walk<'_, S>,
+fn write_fast_node(
+    walk: &mut Walk<'_>,
     state: &mut SinglePassWalk<'_, '_>,
     node: PartitionNode,
     is_chroma_sdp: bool,
@@ -605,7 +605,7 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
     walk.write_partition_with_options(node, options, partition)?;
     if partition != Partition::None && walk.syntax.codes_region_type(node, partition)? {
         walk.syntax
-            .write_region_type(node, partition, false, walk.sink)?;
+            .write_region_type(node, partition, false, walk.sink.as_dyn())?;
     }
 
     if partition == Partition::None {

@@ -113,7 +113,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         skip: bool,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         if leaf.is_chroma_part() {
             return Err(EncoderSyntaxError::Unsupported(

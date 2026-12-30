@@ -140,7 +140,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         warp: EncoderWarpMotion,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let motion = EncoderMotion::Warp(warp);
         let tile = &self.inter_ref()?.tile;

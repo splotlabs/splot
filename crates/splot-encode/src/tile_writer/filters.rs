@@ -143,7 +143,7 @@ impl TileFilters {
     pub(crate) fn write_lr_units(
         &self,
         syntax: &mut IntraTileSyntax,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
         root: PartitionNode,
     ) -> Result<()> {
         for unit in self.lr.units(root)? {
@@ -160,7 +160,7 @@ impl TileFilters {
     pub(crate) fn write_leaf_syntax(
         &mut self,
         syntax: &mut IntraTileSyntax,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
         leaf: &LeafBlock,
         skip: bool,
     ) -> Result<()> {
@@ -185,7 +185,7 @@ impl TileFilters {
     fn write_cdef_index(
         &mut self,
         syntax: &mut IntraTileSyntax,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
         leaf: &LeafBlock,
         skip: bool,
     ) -> Result<()> {
@@ -223,7 +223,7 @@ impl TileFilters {
     fn write_ccso_blocks(
         &mut self,
         syntax: &mut IntraTileSyntax,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
         leaf: &LeafBlock,
     ) -> Result<()> {
         let Some(unit) = self.ccso.unit(leaf) else {
@@ -288,7 +288,7 @@ impl TileFilters {
     pub(crate) fn write_bru_leaf_syntax(
         &mut self,
         syntax: &mut IntraTileSyntax,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
         leaf: &LeafBlock,
     ) -> Result<()> {
         if let Some((row, col)) = self.gdf.unit(leaf) {

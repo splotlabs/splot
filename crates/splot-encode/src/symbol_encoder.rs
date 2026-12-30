@@ -946,7 +946,10 @@ pub trait SymbolSink {
     /// # Errors
     /// Returns [`WriteError`] when the sink cannot take the symbol.
     #[inline]
-    fn symbol_n<const N: usize>(&mut self, cdf: &mut [u16], value: Symbol) -> WriteResult<()> {
+    fn symbol_n<const N: usize>(&mut self, cdf: &mut [u16], value: Symbol) -> WriteResult<()>
+    where
+        Self: Sized,
+    {
         self.symbol(cdf, value)
     }
     /// Fixed-arity `S()` coefficient symbol coded with `cdf` of length `N + 1`.
@@ -954,16 +957,18 @@ pub trait SymbolSink {
     /// # Errors
     /// Returns [`WriteError`] when the sink cannot take the symbol.
     #[inline]
-    fn symbol_coeff_n<const N: usize>(
-        &mut self,
-        cdf: &mut [u16],
-        value: Symbol,
-    ) -> WriteResult<()> {
+    fn symbol_coeff_n<const N: usize>(&mut self, cdf: &mut [u16], value: Symbol) -> WriteResult<()>
+    where
+        Self: Sized,
+    {
         self.symbol_n::<N>(cdf, value)
     }
     /// Optional fast-path coefficient coding session for trusted unbounded updating encoders.
     #[inline]
-    fn try_fast_coeff_session(&mut self) -> Option<FastCoeffSession<'_>> {
+    fn try_fast_coeff_session(&mut self) -> Option<FastCoeffSession<'_>>
+    where
+        Self: Sized,
+    {
         None
     }
     /// An `L(1)` single-bit literal.

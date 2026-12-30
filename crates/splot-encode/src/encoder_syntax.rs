@@ -254,9 +254,9 @@ impl PartitionOptions {
 
 /// Answers each § 5.20.3.2 partition symbol for `target` and writes it, so
 /// the decoder's `read_partition` decides which symbols the target needs.
-struct PartitionWriter<'a, S> {
+struct PartitionWriter<'a> {
     target: Partition,
-    sink: &'a mut S,
+    sink: &'a mut dyn SymbolSink,
     journal: &'a mut CdfJournal,
 }
 
@@ -266,7 +266,7 @@ impl From<PartitionDecisionError> for EncoderSyntaxError {
     }
 }
 
-impl<S: SymbolSink> PartitionSymbols for PartitionWriter<'_, S> {
+impl PartitionSymbols for PartitionWriter<'_> {
     type Error = EncoderSyntaxError;
 
     fn flag(
@@ -1319,7 +1319,7 @@ impl IntraTileSyntax {
         &mut self,
         node: PartitionNode,
         partition: Partition,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let options = self.partition_options(node)?;
         self.write_partition_with_options(node, options, partition, symbols)
@@ -1330,7 +1330,7 @@ impl IntraTileSyntax {
         node: PartitionNode,
         options: PartitionOptions,
         partition: Partition,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         if !options.allows(partition) {
             return Err(EncoderSyntaxError::Unsupported("partition not allowed"));
