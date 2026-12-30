@@ -53,7 +53,6 @@ use crate::padded_source::Source;
 use crate::palette::PaletteSearch;
 use crate::preset::{
     CoeffLevel, FrameKind, LeafRefine, PresetContext, PresetParams, ResolutionClass,
-    TCQ_LAMBDA_PERCENT,
 };
 use crate::rate_control::FrameType;
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, RowCaches, block_rate};
@@ -68,6 +67,8 @@ use crate::tx_choice;
 use crate::user_qm;
 use crate::wavefront;
 
+/// The trellis multiplier of the other frames in percent of the RDOQ one.
+const TCQ_LAMBDA_PERCENT: u64 = 80;
 /// Quantizer deadzone in Q8 (`128` rounds to nearest).
 pub(crate) const DEADZONE_ROUNDING_Q8: u32 = 96;
 
@@ -284,7 +285,6 @@ impl IntraFrameCoder {
                 disable_loopfilters_across_tiles: config.disable_loopfilters_across_tiles,
                 short_refresh: preset.short_refresh,
                 plane_delta_q: preset.plane_delta_q(),
-                base_uv_delta_q: preset.base_uv_delta_q(config.bit_depth),
                 tcq: preset.tcq.values().contains(&true),
                 film_grain: config.film_grain_enabled(),
                 bru: config.bru,
@@ -821,8 +821,8 @@ impl IntraFrameCoder {
         let nominal = qindex;
         let tcq = tools.0.allow_tcq || (single && self.params.tools.tcq);
         let offset = if tcq && qp > 0 {
-            let offset = self.preset.tcq_qindex_offset(self.bit_depth);
-            offset.min(crate::rate_control::max_qindex(self.bit_depth) - qp)
+            let steps = self.preset.tcq_qindex_offset(self.bit_depth);
+            steps.min(crate::rate_control::max_qindex(self.bit_depth) - qp)
         } else {
             0
         };
@@ -833,7 +833,7 @@ impl IntraFrameCoder {
         if qindex == 0 {
             tools.0.tx_mode = splot_core::headers::frame::TxMode::Only4x4;
         }
-        tools.0.plane_delta_q = self.preset.frame_delta_q(self.bit_depth, offset);
+        tools.0.plane_delta_q = self.preset.plane_delta_q();
         tools.0.multi_frame_header = self.multi_frame_header;
         let max_size = (self.params.width, self.params.height);
         tools.0.frame_size = crate::resize::frame_size_override(source, max_size);

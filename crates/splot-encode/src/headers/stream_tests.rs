@@ -220,7 +220,6 @@ fn every_tool_flag_reaches_the_parsed_header() {
         seq_tiles: None,
         disable_loopfilters_across_tiles: false,
         plane_delta_q: [0; 3],
-        base_uv_delta_q: 0,
         short_refresh: true,
         masked_compound: true,
         cwp: true,
@@ -1178,11 +1177,10 @@ fn key_frames_code_their_long_term_ids() {
 
 #[test]
 fn plane_delta_q_reaches_the_parsed_headers() {
-    let stream = |chroma, plane_delta_q, base_uv_delta_q| EncoderStreamParams {
+    let stream = |chroma, plane_delta_q| EncoderStreamParams {
         chroma,
         tools: EncoderToolFlags {
             plane_delta_q,
-            base_uv_delta_q,
             ..EncoderToolFlags::default()
         },
         ..params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64)
@@ -1202,24 +1200,13 @@ fn plane_delta_q_reaches_the_parsed_headers() {
     ];
     for chroma in chromas {
         let mono = chroma == ChromaFormatIdc::Monochrome;
-        for (d, base) in [
-            ([-5, 0, 0], 0),
-            ([0, 7, 7], 0),
-            ([0, 0, -9], -23),
-            ([-64, 63, -2], 8),
-            ([3, 4, 4], 0),
-            ([0, 0, 0], -2),
-            ([1, 0, 0], -2),
-        ] {
-            let seq = build_encoder_sequence_header(&stream(chroma, d, base)).unwrap();
+        for d in [[-5, 0, 0], [0, 7, 7], [0, 0, -9], [-64, 63, -2], [3, 4, 4]] {
+            let seq = build_encoder_sequence_header(&stream(chroma, d)).unwrap();
             assert_eq!(reparse_sequence(&seq), seq);
             let view = seq.clone();
             let quant = &view.transform_quant_entropy;
             assert_eq!(quant.y_dc_delta_q_enabled, d[0] != 0);
-            let uv = !mono && (d[1..] != [0, 0] || base != 0);
-            assert_eq!(quant.uv_ac_delta_q_enabled, uv);
-            let coded_base = [view.base_uv_dc_delta_q(), view.base_uv_ac_delta_q()];
-            assert_eq!(coded_base, [if mono { 0 } else { i32::from(base) }; 2]);
+            assert_eq!(quant.uv_ac_delta_q_enabled, !mono && d[1..] != [0, 0]);
             assert_eq!(quant.separate_uv_delta_q, !mono && d[1] != d[2]);
             let core = key(&view, d).unwrap();
             assert_eq!(reparse_core(&core, &view), core);
@@ -1259,9 +1246,9 @@ fn plane_delta_q_reaches_the_parsed_headers() {
                 assert!(parsed != Ok(complete), "{d:?} cut at {len}");
             }
         }
-        let off = build_encoder_sequence_header(&stream(chroma, [0; 3], 0)).unwrap();
+        let off = build_encoder_sequence_header(&stream(chroma, [0; 3])).unwrap();
         assert!(key(&off, [-1, 0, 0]).is_err());
-        let y_only = build_encoder_sequence_header(&stream(chroma, [2, 0, 0], 0)).unwrap();
+        let y_only = build_encoder_sequence_header(&stream(chroma, [2, 0, 0])).unwrap();
         let y_only = y_only.clone();
         assert_ne!(key(&y_only, [2, 1, 1]).is_err(), mono);
         assert!(key(&y_only, [64, 0, 0]).is_err());

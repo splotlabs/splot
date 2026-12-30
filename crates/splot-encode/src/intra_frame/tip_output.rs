@@ -92,12 +92,7 @@ impl IntraFrameCoder {
                 &self.sequence,
                 &self.state.references,
                 ref_frame_idx,
-                (
-                    choice,
-                    film_grain,
-                    self.preset.frame_delta_q(self.bit_depth, 0),
-                    frame_size,
-                ),
+                (choice, film_grain, self.preset.plane_delta_q(), frame_size),
                 (self.multi_frame_header, metadata, self.xlayer),
                 (qindex, mv, filter, deblocking),
             )?;

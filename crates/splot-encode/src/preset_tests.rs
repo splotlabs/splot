@@ -896,31 +896,3 @@ fn rejects_out_of_range_preset() {
         Err(Error::InvalidPreset { preset: 11 })
     ));
 }
-
-/// Chroma takes half of the TCQ offset of a frame, or 2 steps in the rows that
-/// favor chroma in the decisions, and none in a frame without the offset, such as
-/// a TIP output.
-#[test]
-fn chroma_takes_its_share_of_the_tcq_offset() {
-    for (preset, row) in PRESETS.iter().chain(&SCREEN_PRESETS).enumerate() {
-        for (bit_depth, luma, chroma) in [
-            (BitDepth::Eight, 2, if preset < 8 { 2 } else { 1 }),
-            (BitDepth::Ten, 4, 2),
-        ] {
-            let [luma, chroma] =
-                [luma, chroma].map(|q: u16| if row.tcq_own_step() { q } else { 0 });
-            assert_eq!(row.tcq_qindex_offset(bit_depth), luma);
-            for (offset, share) in [(0, 0), (luma, chroma)] {
-                let [_, u, v] = row.frame_delta_q(bit_depth, offset);
-                let base = offset as i8 + row.base_uv_delta_q(bit_depth);
-                let share = share as i8;
-                let want = [row.u_delta_q + share, row.v_delta_q + share];
-                assert_eq!(
-                    [base + u, base + v],
-                    want,
-                    "{preset} {bit_depth:?} {offset}"
-                );
-            }
-        }
-    }
-}

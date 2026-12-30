@@ -2,13 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::table::ranges;
-use super::{Levels, PresetError, PresetIntegerRange, PresetParams};
 use splot_recon::BitDepth;
 
-/// The trellis multiplier without [`PresetParams::tcq_own_step`] in percent of the RDOQ one.
-pub(crate) const TCQ_LAMBDA_PERCENT: u64 = 80;
-/// The largest `delta_q` of a frame, an `su(7)` (§ 5.18.6.3).
-const MAX_FRAME_DELTA_Q: i8 = 63;
+use super::{Levels, PresetError, PresetIntegerRange, PresetParams};
 
 impl PresetParams {
     /// Whether a lossless encode refuses the override `name=value`: a
@@ -94,36 +90,7 @@ impl PresetParams {
         }
     }
 
-    /// The steps of the TCQ `offset` of a frame that chroma takes. TCQ codes luma
-    /// only, so no lower distortion pays for a larger chroma step, and chroma takes
-    /// half of it. The rows that favor chroma with `chroma_lambda_pct` keep 2 steps:
-    /// with less, luma loses more there than chroma gains.
-    fn tcq_chroma_steps(&self, offset: u16) -> u16 {
-        if self.chroma_lambda_pct < 80 {
-            offset.min(2)
-        } else {
-            offset / 2
-        }
-    }
-
-    /// The chroma delta of all frames, which takes the steps of
-    /// [`Self::tcq_qindex_offset`] back that chroma does not take.
-    pub(crate) fn base_uv_delta_q(&self, bit_depth: BitDepth) -> i8 {
-        let offset = self.tcq_qindex_offset(bit_depth);
-        -((offset - self.tcq_chroma_steps(offset)) as i8)
-    }
-
-    /// The plane quantizer deltas of a frame that adds `tcq_offset` to `base_q_idx`,
-    /// of which chroma takes [`Self::tcq_chroma_steps`].
-    pub(crate) fn frame_delta_q(&self, bit_depth: BitDepth, tcq_offset: u16) -> [i8; 3] {
-        let [y, u, v] = self.plane_delta_q();
-        let back = tcq_offset - self.tcq_chroma_steps(tcq_offset);
-        let uv = self.base_uv_delta_q(bit_depth) + back as i8;
-        let [u, v] = [u, v].map(|delta| (delta - uv).min(MAX_FRAME_DELTA_Q));
-        [y, u, v]
-    }
-
-    /// `[y_dc_delta_q, u_delta_q, v_delta_q]`, the plane quantizer deltas of the row.
+    /// `[y_dc_delta_q, u_delta_q, v_delta_q]`, the plane quantizer deltas of every frame.
     pub(crate) const fn plane_delta_q(&self) -> [i8; 3] {
         [self.y_dc_delta_q, self.u_delta_q, self.v_delta_q]
     }
