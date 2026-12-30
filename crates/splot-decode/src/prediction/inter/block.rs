@@ -259,6 +259,7 @@ inter_fns! {
         let (sub_x, sub_y) = chroma.subsampling();
         (u32::from(sub_x), u32::from(sub_y))
     };
+    #[inline(never)]
     pub(crate) fn derive_inter_block_setup(
         work_units: &[DecodeTileWorkUnit], sequence: &SequenceHeader, core: &FrameHeaderCore,
         options: &DecodeOptions, facts: InterBlockFacts, ref_frame_idx: &[u32],
@@ -329,6 +330,7 @@ inter_fns! {
             cdef_state, gdf_state, ccso_state, motion_field, initial_frame_cdfs,
         })
     };
+    #[inline(never)]
     fn finish_frame_cdfs(initial: &Arc<FrameCdfSubset>, work_units: &mut [DecodeTileWorkUnit], products: &mut super::FrameProductWriters) -> Result<Arc<FrameCdfSubset>> => {
         let output = products.frame_cdfs()?;
         if !work_units.iter_mut().rev().any(|tile| output.transfer_saved_tile(tile.cdf_mut())) {
@@ -363,6 +365,7 @@ inter_fns! {
         tile_plan.retire_into(&mut scratch.payload);
         Ok(InterBlockDecodeOutput { workspace, frame_cdfs, filter_inputs, segment_ids })
     };
+    #[inline(never)]
     fn validate_bru_regions(modes: Option<&crate::filters::bru::BruModeMap>, work_units: &[DecodeTileWorkUnit]) -> Result<()> => {
         if let Some(modes) = modes {
             modes.validate_regions(|row, col| {
