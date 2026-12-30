@@ -2201,6 +2201,8 @@ mod lookahead_tests;
 mod opening_tests;
 #[path = "rate_control_padding_tests.rs"]
 mod padding;
+#[path = "rate_control_predictor_tests.rs"]
+mod predictor_tests;
 #[path = "rate_control_qsearch_tests.rs"]
 mod qsearch_tests;
 #[path = "rate_control_reservoir_tests.rs"]

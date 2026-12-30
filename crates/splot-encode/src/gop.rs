@@ -828,6 +828,16 @@ impl GopPlanner {
         }
     }
 
+    pub(crate) fn hide_beyond_window(&mut self) {
+        self.requested_keys
+            .retain(|&frame| frame <= self.window_end);
+        self.scene_changes.retain(|change| {
+            change.flash.start <= self.window_end
+                && change.shown_by <= self.window_end.max(change.flash.start)
+        });
+        self.repeats.retain(|&frame| frame <= self.window_end);
+    }
+
     /// Whether the next [`Self::plan`] starts a scene, as far as the frames of
     /// [`Self::set_window`] show it.
     pub(crate) fn window_ends_at_scene(&self) -> bool {
