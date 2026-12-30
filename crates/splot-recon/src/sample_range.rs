@@ -235,6 +235,20 @@ pub trait SummedSample: Copy + Default {
     fn as_u8_slice(_samples: &[Self]) -> Option<&[u8]> {
         None
     }
+
+    #[cfg(target_arch = "aarch64")]
+    #[doc(hidden)]
+    #[inline]
+    fn as_u16_slice(_samples: &[Self]) -> Option<&[u16]> {
+        None
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[doc(hidden)]
+    #[inline]
+    fn as_i16_slice(_samples: &[Self]) -> Option<&[i16]> {
+        None
+    }
 }
 
 impl SummedSample for u8 {
@@ -254,11 +268,23 @@ impl SummedSample for u16 {
     fn lanes<S: Simd>(simd: S, group: &[u16; 16]) -> u16x16<S> {
         u16x16::from_slice(simd, group)
     }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn as_u16_slice(samples: &[Self]) -> Option<&[u16]> {
+        Some(samples)
+    }
 }
 impl SummedSample for i16 {
     #[inline]
     fn lanes<S: Simd>(simd: S, group: &[i16; 16]) -> u16x16<S> {
         fearless_simd::i16x16::from_slice(simd, group).bitcast()
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn as_i16_slice(samples: &[Self]) -> Option<&[i16]> {
+        Some(samples)
     }
 }
 
@@ -328,6 +354,134 @@ fearless_simd::kernel!(
     }
 );
 
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    /// Sums unsigned bytes with NEON pairwise widening adds, optionally masking odd byte indices.
+    #[inline]
+    fn sum_bytes_neon(t: Neon, samples: &[u8], every_second: bool) -> u32 {
+        use core::arch::aarch64::{
+            vaddlvq_u8, vaddq_u16, vaddvq_u16, vaddvq_u32, vandq_u16, vdupq_n_u16, vdupq_n_u32,
+            vpadalq_u8, vpadalq_u16, vreinterpretq_u16_u8,
+        };
+        let mut total = vdupq_n_u32(0);
+        let (chunks32, rest) = samples.as_chunks::<32>();
+        if every_second {
+            let mask = vdupq_n_u16(0x00ff);
+            for block in chunks32.chunks(255) {
+                let (mut a0, mut a1) = (vdupq_n_u16(0), vdupq_n_u16(0));
+                for c in block {
+                    let (lo, hi) = c.split_at(16);
+                    let v0 = vreinterpretq_u16_u8(fearless_simd::u8x16::from_slice(t, lo).into());
+                    let v1 = vreinterpretq_u16_u8(fearless_simd::u8x16::from_slice(t, hi).into());
+                    a0 = vaddq_u16(a0, vandq_u16(v0, mask));
+                    a1 = vaddq_u16(a1, vandq_u16(v1, mask));
+                }
+                total = vpadalq_u16(vpadalq_u16(total, a0), a1);
+            }
+            let (c16, rem) = rest.as_chunks::<16>();
+            let mut tail_sum = vaddvq_u32(total);
+            if let Some(c) = c16.first() {
+                let v = vreinterpretq_u16_u8(fearless_simd::u8x16::from_slice(t, c).into());
+                tail_sum += u32::from(vaddvq_u16(vandq_u16(v, mask)));
+            }
+            if !rem.is_empty() {
+                let p = zero_padded_group::<u8, 16>(rem);
+                let v = vreinterpretq_u16_u8(fearless_simd::u8x16::from_slice(t, &p).into());
+                tail_sum += u32::from(vaddvq_u16(vandq_u16(v, mask)));
+            }
+            return tail_sum;
+        }
+        for block in chunks32.chunks(127) {
+            let (mut a0, mut a1) = (vdupq_n_u16(0), vdupq_n_u16(0));
+            for c in block {
+                let (lo, hi) = c.split_at(16);
+                a0 = vpadalq_u8(a0, fearless_simd::u8x16::from_slice(t, lo).into());
+                a1 = vpadalq_u8(a1, fearless_simd::u8x16::from_slice(t, hi).into());
+            }
+            total = vpadalq_u16(vpadalq_u16(total, a0), a1);
+        }
+        let (c16, rem) = rest.as_chunks::<16>();
+        let mut tail_sum = vaddvq_u32(total);
+        if let Some(c) = c16.first() {
+            tail_sum += u32::from(vaddlvq_u8(fearless_simd::u8x16::from_slice(t, c).into()));
+        }
+        if !rem.is_empty() {
+            let p = zero_padded_group::<u8, 16>(rem);
+            tail_sum += u32::from(vaddlvq_u8(fearless_simd::u8x16::from_slice(t, &p).into()));
+        }
+        tail_sum
+    }
+);
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "neon")]
+fn sum_words_neon<T: Copy + Default>(
+    t: fearless_simd::Neon,
+    samples: &[T],
+    every_second: bool,
+    load8: impl Fn(fearless_simd::Neon, &[T; 8]) -> core::arch::aarch64::uint16x8_t,
+) -> u32 {
+    use core::arch::aarch64::{
+        vaddq_u32, vaddvq_u32, vandq_u32, vdupq_n_u32, vpadalq_u16, vreinterpretq_u32_u16,
+    };
+    let (mut a0, mut a1) = (vdupq_n_u32(0), vdupq_n_u32(0));
+    let (chunks16, rest) = samples.as_chunks::<16>();
+    if every_second {
+        let mask = vdupq_n_u32(0xffff);
+        for c in chunks16 {
+            let (lo, hi) = c.as_chunks::<8>().0.split_at(1);
+            a0 = vaddq_u32(a0, vandq_u32(vreinterpretq_u32_u16(load8(t, &lo[0])), mask));
+            a1 = vaddq_u32(a1, vandq_u32(vreinterpretq_u32_u16(load8(t, &hi[0])), mask));
+        }
+        let (c8, rem) = rest.as_chunks::<8>();
+        if let Some(c) = c8.first() {
+            a0 = vaddq_u32(a0, vandq_u32(vreinterpretq_u32_u16(load8(t, c)), mask));
+        }
+        if !rem.is_empty() {
+            let p = zero_padded_group::<T, 8>(rem);
+            a1 = vaddq_u32(a1, vandq_u32(vreinterpretq_u32_u16(load8(t, &p)), mask));
+        }
+    } else {
+        for c in chunks16 {
+            let (lo, hi) = c.as_chunks::<8>().0.split_at(1);
+            a0 = vpadalq_u16(a0, load8(t, &lo[0]));
+            a1 = vpadalq_u16(a1, load8(t, &hi[0]));
+        }
+        let (c8, rem) = rest.as_chunks::<8>();
+        if let Some(c) = c8.first() {
+            a0 = vpadalq_u16(a0, load8(t, c));
+        }
+        if !rem.is_empty() {
+            let p = zero_padded_group::<T, 8>(rem);
+            a1 = vpadalq_u16(a1, load8(t, &p));
+        }
+    }
+    vaddvq_u32(vaddq_u32(a0, a1))
+}
+
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn sum_u16_neon(t: Neon, samples: &[u16], every_second: bool) -> u32 {
+        sum_words_neon(t, samples, every_second, |tok, g| {
+            fearless_simd::u16x8::load_array_ref(tok, g).into()
+        })
+    }
+);
+
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn sum_i16_neon(t: Neon, samples: &[i16], every_second: bool) -> u32 {
+        sum_words_neon(t, samples, every_second, |tok, g| {
+            fearless_simd::i16x8::load_array_ref(tok, g)
+                .bitcast::<fearless_simd::u16x8<_>>()
+                .into()
+        })
+    }
+);
+
 #[inline]
 pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
     simd: S,
@@ -339,6 +493,18 @@ pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
         && let Some(t) = simd.level().as_avx2()
     {
         return sum_bytes_avx2(t, bytes, every_second);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(t) = simd.level().as_neon() {
+        if let Some(bytes) = T::as_u8_slice(samples) {
+            return sum_bytes_neon(t, bytes, every_second);
+        }
+        if let Some(words) = T::as_u16_slice(samples) {
+            return sum_u16_neon(t, words, every_second);
+        }
+        if let Some(words) = T::as_i16_slice(samples) {
+            return sum_i16_neon(t, words, every_second);
+        }
     }
     splot_core::in_scope!(simd, {
         let (chunks, rest) = samples.as_chunks::<16>();

@@ -73,9 +73,10 @@ pub(crate) mod wiener;
 
 pub(crate) use colours::{colour_runs, screen_block};
 pub(crate) use distortion::{
-    abs_diff_row, copy_moments, intra_costs, intra_costs8x8, line_variances, luma_contrast,
-    luma_values, match_gain, moments8x8, read_column, sad_row_with, sad_with, satd_tile, satd_with,
-    satd8x8_with, scale_samples, scaled_sad, source_intra, sse_block, sse_blocks, sse_rows,
+    abs_diff_row, add_products, copy_moments, intra_costs, intra_costs8x8, line_variances,
+    luma_contrast, luma_values, match_gain, moments8x8, read_column, sad_row_with, sad_with,
+    satd_tile, satd_with, satd8x8_with, scale_samples, scaled_sad, source_intra, sse_block,
+    sse_blocks, sse_rows,
 };
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,

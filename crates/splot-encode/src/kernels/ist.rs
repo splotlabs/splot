@@ -8,8 +8,7 @@
 //! `256 * (x >> 8) + (x & 255)` and recombine the dot products before rounding.
 
 use fearless_simd::{
-    Simd, SimdBase as _, SimdCombine as _, SimdIntWiden as _, SimdSplit as _, SimdWiden as _,
-    i8x16, i16x16, i32x8,
+    Simd, SimdBase as _, SimdCombine as _, SimdSplit as _, SimdWiden as _, i8x16, i16x16, i32x8,
 };
 
 use splot_core::simd::SimdBackend;
@@ -180,9 +179,9 @@ fn project_spec<S: Simd, const CHUNKS: usize, const SPLIT: bool>(
                     let (lo, hi) =
                         i8x16::from_slice(simd, &row[chunk * LANES..(chunk + 1) * LANES]).widen();
                     let w = lo.combine(hi);
-                    hi_acc += packed[chunk].0.pairwise_dot_product(w);
+                    hi_acc = super::distortion::add_products(hi_acc, packed[chunk].0, w);
                     if SPLIT {
-                        lo_acc += packed[chunk].1.pairwise_dot_product(w);
+                        lo_acc = super::distortion::add_products(lo_acc, packed[chunk].1, w);
                     }
                 }
                 if SPLIT {

@@ -10,6 +10,8 @@ use crate::ReconSample;
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx512;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 
 /// Maximum LUT entry count across all AV2 CCSO edge/band configurations (`3 * 3 * 8 <= 80`).
 pub const CCSO_LUT_LEN: usize = 80;
@@ -295,8 +297,8 @@ fn filter_unit<D: ReconSample, L: ReconSample, const OBSERVE: bool>(
         }
     }
     splot_core::with_simd!(backend, simd => match config.sub_x {
-        0 => ccso_unit_lanes::<_, D, L, 0, 32, OBSERVE>(simd, planes, bounds, config, probe),
-        1 => ccso_unit_lanes::<_, D, L, 1, 64, OBSERVE>(simd, planes, bounds, config, probe),
+        0 => ccso_unit_lanes::<_, D, L, 0, 32, OBSERVE, true>(simd, planes, bounds, config, probe),
+        1 => ccso_unit_lanes::<_, D, L, 1, 64, OBSERVE, true>(simd, planes, bounds, config, probe),
         _ => None,
     })
     .is_some()
@@ -356,6 +358,7 @@ fn ccso_unit_lanes<
     const SUB_X: usize,
     const WIDE_LUMA: usize,
     const OBSERVE: bool,
+    const NATIVE_NEON: bool,
 >(
     simd: S,
     planes: &mut CcsoUnitPlanes<'_, D, L>,
@@ -444,7 +447,23 @@ fn ccso_unit_lanes<
                     return Some(simd.combine_u8x16(half(0)?, half(step)?));
                 }
                 let cv = luma8(c)?;
-                let mut idx = (cv.bitcast::<u16x16<S>>() >> bshift).bitcast::<u8x32<S>>() & bmask;
+                let mut idx = {
+                    #[cfg(target_arch = "aarch64")]
+                    if NATIVE_NEON && let Some(tok) = simd.level().as_neon() {
+                        let shifted = neon::band_shift_u8_32(
+                            tok,
+                            u8x32::from_slice(tok, cv.as_slice()),
+                            bshift,
+                        );
+                        u8x32::from_slice(simd, shifted.as_slice())
+                    } else {
+                        (cv.bitcast::<u16x16<S>>() >> bshift).bitcast::<u8x32<S>>() & bmask
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        (cv.bitcast::<u16x16<S>>() >> bshift).bitcast::<u8x32<S>>() & bmask
+                    }
+                };
                 if has_edges {
                     idx += edge_offset!(luma8(t0)?, luma8(t1)?, cv, q8, w0_8, w1_8, zero_8);
                 }
@@ -454,12 +473,20 @@ fn ccso_unit_lanes<
         let add = {
             #[inline(always)]
             |offset: u8x32<S>, output: &mut [D; GROUP]| {
-                let offset = offset.bitcast::<i8x32<S>>();
                 if let Some(bytes) = D::u8_slice_mut(output) {
+                    #[cfg(target_arch = "aarch64")]
+                    if NATIVE_NEON && let Some(tok) = simd.level().as_neon() {
+                        let dst = u8x32::from_slice(tok, bytes);
+                        let off = u8x32::from_slice(tok, offset.as_slice());
+                        neon::add_u8_32(tok, dst, off).store_slice(bytes);
+                        return Some(());
+                    }
+                    let offset = offset.bitcast::<i8x32<S>>();
                     let s = (u8x32::from_slice(simd, bytes) ^ bias).bitcast::<i8x32<S>>();
                     (s.saturating_add(offset).bitcast::<u8x32<S>>() ^ bias).store_slice(bytes);
                     return Some(());
                 }
+                let offset = offset.bitcast::<i8x32<S>>();
                 let (lo, hi) = simd.widen_i8x32(offset);
                 for (out, off) in D::u16_slice_mut(output)?
                     .as_chunks_mut::<CCSO_LANES>()
@@ -475,6 +502,14 @@ fn ccso_unit_lanes<
                 Some(())
             }
         };
+        #[cfg(target_arch = "aarch64")]
+        let neon_lut = if NATIVE_NEON {
+            simd.level()
+                .as_neon()
+                .map(|tok| (tok, neon::load_lut(tok, &config.offset_lut, blocks)))
+        } else {
+            None
+        };
         let [t0, t1, t2, t3, t4]: [u8x32<S>; 5] = core::array::from_fn(|b| {
             let at = b.min(blocks - 1) * 16;
             let t = u8x16::from_slice(simd, &config.offset_lut[at..at + 16]);
@@ -483,6 +518,11 @@ fn ccso_unit_lanes<
         let lookup = {
             #[inline(always)]
             |index: u8x32<S>| {
+                #[cfg(target_arch = "aarch64")]
+                if let Some((tok, lut)) = neon_lut {
+                    let res = neon::lookup32(tok, lut, u8x32::from_slice(tok, index.as_slice()));
+                    return u8x32::from_slice(simd, res.as_slice());
+                }
                 let low = index & 15;
                 let mut o = t0.swizzle_dyn_within_blocks(low);
                 macro_rules! step {
@@ -928,6 +968,101 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_ccso() {
+        use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+        fn run_depth<T: ReconSample>(
+            policy: splot_core::simd::SimdPolicy,
+            resolved: SimdBackend,
+            backend: SimdBackend,
+            isa: &'static str,
+            bits: u8,
+            sub_x: usize,
+        ) {
+            let (w, h, max_s) = (128usize, 64usize, (1u16 << bits) - 1);
+            let (lw, lh) = ((w << sub_x) + 4, h + 4);
+            let mut seed = 0x51a7_c0de_u64;
+            let mut lut = [0u8; CCSO_LUT_LEN];
+            for (i, e) in lut.iter_mut().enumerate().take(72) {
+                *e = (CCSO_OFFSET[i % CCSO_OFFSET.len()] * 3) as i8 as u8;
+            }
+            let cfg = CcsoRowConfig {
+                sub_x,
+                edge_clf: false,
+                quant_step: 16,
+                max_edge_interval: 3,
+                max_band: 8,
+                sample_offsets: [(-1, -1), (1, 1)],
+                max_sample: i32::from(max_s),
+                band_shift: bits - 3,
+                offset_lut: lut,
+                lut_blocks: 5,
+            };
+            let luma: Vec<T> = (0..lw * lh)
+                .map(|_| {
+                    T::try_from_u16((crate::lcg_next(&mut seed) % (u64::from(max_s) + 1)) as u16)
+                        .unwrap()
+                })
+                .collect();
+            let base: Vec<T> = (0..w * h)
+                .map(|_| {
+                    T::try_from_u16((crate::lcg_next(&mut seed) % (u64::from(max_s) + 1)) as u16)
+                        .unwrap()
+                })
+                .collect();
+            let fp = fingerprint(luma.iter().take(256).flat_map(|v| v.to_u16().to_le_bytes()));
+            let wl = format!("recon/ccso/{bits}bit/subx{sub_x}/128x64");
+            let desc = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":{bits},"sub_x":{sub_x},"width":{w},"height":{h},"lut_blocks":5}}"#
+            );
+            let bounds = ((0, h), (0, w), (0, lh - 1), (0, lw - 1), 0, false);
+            let run = |label: &str, src: KernelSource, native: bool| {
+                let mut out = base.clone();
+                let fix = Fixture {
+                    workload_id: &wl,
+                    descriptor: &desc,
+                    input_fingerprint: fp,
+                    requested_policy: policy.as_str(),
+                    resolved_backend: resolved.name(),
+                    implementation: &format!("ccso.{label}.{isa}"),
+                    source: src,
+                    production_dispatch: false,
+                };
+                checked_case(
+                    &format!("{wl}/{label}"),
+                    &fix,
+                    &mut out,
+                    |dst| {
+                        let mut planes = CcsoUnitPlanes {
+                            dst,
+                            dst_geom: (w, w, 0),
+                            luma: &luma,
+                            luma_geom: (lw, lw, 0, lh),
+                        };
+                        splot_core::with_simd!(backend, simd => match (sub_x, native) {
+                            (0, false) => ccso_unit_lanes::<_, T, T, 0, 32, false, false>(simd, &mut planes, bounds, &cfg, None),
+                            (0, true) => ccso_unit_lanes::<_, T, T, 0, 32, false, true>(simd, &mut planes, bounds, &cfg, None),
+                            (1, false) => ccso_unit_lanes::<_, T, T, 1, 64, false, false>(simd, &mut planes, bounds, &cfg, None),
+                            _ => ccso_unit_lanes::<_, T, T, 1, 64, false, true>(simd, &mut planes, bounds, &cfg, None),
+                        }).is_some()
+                    },
+                    |_, ok| assert!(ok),
+                );
+            };
+            run("generic", KernelSource::generic(isa), false);
+            #[cfg(target_arch = "aarch64")]
+            run("neon", KernelSource::NativeSimd("neon"), true);
+        }
+        let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+        let backend = resolved.without_avx512();
+        let isa = backend.kind().as_str();
+        for sub_x in [0, 1] {
+            run_depth::<u8>(policy, resolved, backend, isa, 8, sub_x);
+            run_depth::<u16>(policy, resolved, backend, isa, 10, sub_x);
         }
     }
 }

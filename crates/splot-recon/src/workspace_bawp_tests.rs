@@ -5,6 +5,8 @@ use std::hint::black_box;
 
 #[cfg(target_arch = "x86_64")]
 use super::{BawpByteRows, apply_bawp_avx2};
+#[cfg(target_arch = "aarch64")]
+use super::{BawpByteRows, apply_bawp_neon};
 use super::{BawpKernel, ReconSample, apply_bawp_simd};
 use crate::BitDepth;
 use crate::kernel_backend::policy_and_backend;
@@ -105,6 +107,21 @@ fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, SimdBackend), dept
                 let native = Fixture {
                     implementation,
                     source: KernelSource::NativeSimd("avx2"),
+                    ..generic
+                };
+                measure(&workload, selected, &native);
+                measure(&format!("{workload}/generic"), generic_only, &generic);
+            }
+            #[cfg(target_arch = "aarch64")]
+            BawpKernel::Neon(_, kind) => {
+                let implementation = match kind {
+                    BawpByteRows::Four => "bawp.packed4.neon",
+                    BawpByteRows::Eight => "bawp.packed8.neon",
+                    BawpByteRows::Wide => "bawp.rows.neon",
+                };
+                let native = Fixture {
+                    implementation,
+                    source: KernelSource::NativeSimd("neon"),
                     ..generic
                 };
                 measure(&workload, selected, &native);
