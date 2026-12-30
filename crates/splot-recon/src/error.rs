@@ -122,10 +122,15 @@ impl From<PlaneRect> for ErrorRect {
 macro_rules! recon_errors {
     ($($v:ident ($vd:literal, $($err:tt)+) { $($f:ident: $t:ty => $fd:literal),+ $(,)? }),+ $(,)?) => {
         /// Errors reported while constructing decoded frame models or validating kernel arguments.
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+        #[derive(Clone, Copy, Eq, PartialEq, Error)]
         #[non_exhaustive]
         pub enum ReconError {
             $(#[doc = $vd] #[error($($err)+)] $v { $(#[doc = $fd] $f: $t),+ }),+
+        }
+        impl fmt::Debug for ReconError {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(self, f)
+            }
         }
     };
 }

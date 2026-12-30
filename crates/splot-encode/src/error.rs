@@ -7,7 +7,7 @@ use splot_core::headers::sequence::{CroppingWindow, LevelIdx, ProfileIdc, Tier};
 use splot_recon::{BitDepth, PixelFormat};
 
 /// An error from the splot encoder API.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     /// Frame dimensions are zero or larger than AV2 can signal.

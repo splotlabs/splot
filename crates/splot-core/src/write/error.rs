@@ -7,7 +7,7 @@ use crate::error::SymbolCdfErrorKind;
 use thiserror::Error;
 error_enums! {
     /// An AV2 bitstream-writer descriptor could not encode the requested value.
-    #[derive(Debug, Clone, PartialEq, Eq, Error)]
+    #[derive(Clone, PartialEq, Eq, Error)]
     #[non_exhaustive]
     #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum WriteError {

@@ -53,7 +53,7 @@ pub(crate) const PARTITIONS: [Partition; 10] = [
 ];
 
 /// Error from the key-frame tile writer.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub(crate) enum TileWriterError {
     #[error("unsupported key-frame tile feature: {0}")]
     Unsupported(&'static str),

@@ -90,7 +90,7 @@ pub_enums! {
 }
 
 error_enums! {
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub(crate) enum GeneralIntraBlockModeError {
         #[error("general intra mode-info symbol read failed for {reason}: {source}")]
         SymbolRead { reason: &'static str, source: BlockSymbolTraceReadError },

@@ -106,7 +106,7 @@ pub_enums! {
         Mul,
     }
     /// Typed local failure from a decode resource limit helper.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Copy, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
     #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeLimitError {

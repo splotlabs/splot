@@ -13,10 +13,11 @@ use crate::limits::DecodeLimitError;
 
 /// A specialized [`Result`](core::result::Result) for decode context operations.
 pub type Result<T> = core::result::Result<T, DecodeError>;
+debug_as_display! { DecodeError, DecoderStateError, DecodeHeaderStateError, DecodeReferenceStateError, DecodeOutputError, DecodeLimitError }
 
 pub_enums! {
     /// An error from the splot decode driver.
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     #[non_exhaustive]
     #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeError {
@@ -40,7 +41,7 @@ pub_enums! {
         #[error("invalid operating-point selection: {reason}")] InvalidOperatingPointSelection { reason: &'static str },
     }
     /// Why a [`crate::Decoder`] session refused a call.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Copy, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
     #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecoderStateError {
@@ -48,7 +49,7 @@ pub_enums! {
         #[error("the decoder is draining and takes no more data")] Draining,
     }
     /// Runtime parsed-header or derived decode-state consistency failure.
-    #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
     #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeHeaderStateError {
@@ -102,7 +103,7 @@ pub_enums! {
         #[error("SDP chroma block at ({mi_row}, {mi_col}) is missing collocated luma mode state")] MissingSdpLumaModeState { mi_row: usize, mi_col: usize },
     }
     /// Runtime reference-frame state consistency failure.
-    #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
     #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeReferenceStateError {
@@ -131,7 +132,7 @@ pub_enums! {
         WriteRawStream,
     }
     /// Output serialization or caller-writer failure from a decode API.
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     #[non_exhaustive]
     #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeOutputError {

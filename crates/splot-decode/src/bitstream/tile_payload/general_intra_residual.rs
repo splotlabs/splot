@@ -168,7 +168,7 @@ error_enums! {
     #[cfg(feature = "block-evidence")]
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum CoefficientCoding { Ordinary, ForwardSkip, HiddenDcParity }
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub enum GeneralIntraResidualError {
         #[error("transform block coefficient span lies outside its row arena")]
         CoeffSpanOutOfRange,

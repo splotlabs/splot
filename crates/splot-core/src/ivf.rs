@@ -162,7 +162,7 @@ impl<'a> IvfFrameCursor<'a> {
 }
 error_enums! {
     /// Errors produced by the IVF container parser.
-    #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+    #[derive(Clone, PartialEq, Eq, thiserror::Error)]
     #[non_exhaustive]
     #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum IvfError {

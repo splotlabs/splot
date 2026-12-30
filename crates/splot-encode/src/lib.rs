@@ -82,6 +82,24 @@ pub(crate) fn sort_small<T: Ord>(slice: &mut [T]) {
     sort_small_by(slice, |a, b| a < b);
 }
 
+macro_rules! debug_as_display {
+    ($($t:ty),+ $(,)?) => {
+        $(impl core::fmt::Debug for $t {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                core::fmt::Display::fmt(self, f)
+            }
+        })+
+    };
+}
+debug_as_display!(
+    Error,
+    headers::EncoderHeaderError,
+    PresetError,
+    tile_writer::TileWriterError,
+    encoder_syntax::EncoderSyntaxError,
+    y4m::Y4mError,
+);
+
 mod bridge;
 mod bru;
 pub mod cancel;

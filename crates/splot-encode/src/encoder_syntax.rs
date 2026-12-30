@@ -141,7 +141,7 @@ pub use splot_recon::{WIENER_NS_CONFIG_UV, pc_wiener_filter_set_index, pc_wiener
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// Error from the encoder syntax facade.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum EncoderSyntaxError {
     /// The frame uses a tool the facade does not model.
