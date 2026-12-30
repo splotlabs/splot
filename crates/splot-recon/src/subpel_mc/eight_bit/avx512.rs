@@ -323,7 +323,7 @@ fn strip32_v4<const H_ON: bool, const V_ON: bool>(
             };
             let values = vertical_v4::<H_ON, true>(put, &bytes, &words, &ring, next, v);
             emit_strip32(sink, row, c, w, values);
-            ring.copy_within(1..ring_len, 0);
+            ring.copy_within(1..ring_len, 0); // splot-copy-ok: stack filter ring slide
             ring[ring_len - 1] = next;
         }
         col += 32;

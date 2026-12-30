@@ -332,7 +332,7 @@ fn strip16_v4<const H_ON: bool, const V_ON: bool>(
                 };
                 write(r, c, out);
                 if vp > 1 {
-                    ring.copy_within(1..2 * vp - 2, 0);
+                    ring.copy_within(1..2 * vp - 2, 0); // splot-copy-ok: stack filter ring slide
                     ring[2 * vp - 3] = next_pair;
                 }
             }
