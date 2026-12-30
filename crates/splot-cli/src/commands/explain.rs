@@ -11,7 +11,7 @@ use clap::Args;
 use splot_validate::explain;
 
 /// Arguments for `splot explain`.
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub(crate) struct ExplainArgs {
     /// The diagnostic rule id to describe (e.g. `obu-header/global-xlayer-required`). Omit it with `--list` to enumerate every rule id instead.
     #[arg(value_name = "RULE_ID")]

@@ -11,7 +11,7 @@ use anyhow::Result;
 use clap::Args;
 
 /// Arguments for the quality of a decoded video.
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub(crate) struct XpsnrArgs {
     /// Y4M file with the source frames. It can have more frames than the decoded file.
     source: PathBuf,

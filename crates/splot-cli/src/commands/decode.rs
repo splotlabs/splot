@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context as _, Result};
-use clap::{Args, ValueEnum};
+use clap::Error;
 use serde::ser::SerializeMap as _;
 use serde::{Serialize, Serializer};
 use splot_core::hls_state::ops::{MAX_OP_INDEX, MAX_OPS_ID};
@@ -29,6 +29,7 @@ use splot_decode::{
 };
 use splot_parallel::{FrameDelay, ThreadCount};
 
+use super::arg_spec::{Kind, Spec, arg_spec, impl_spec_args};
 use crate::progress::{Meter, ProgressMode};
 
 mod hash;
@@ -57,16 +58,11 @@ Examples:
   splot decode in.ivf --output-format null --verify";
 
 /// What `splot decode` writes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-#[value(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum DecodeOutputFormat {
-    /// Video with a header, for players and encoders.
     Y4m,
-    /// Planes without a header; 10-bit samples are little-endian.
     Raw,
-    /// One SHA-256 hash for each frame, without film grain.
     Hash,
-    /// Nothing; the decoder does all other work.
     Null,
 }
 
@@ -77,96 +73,112 @@ impl DecodeOutputFormat {
 }
 
 /// Arguments for `splot decode`.
-#[derive(Args, Debug)]
-#[command(after_help = GUIDE)]
 pub(crate) struct DecodeArgs {
-    /// AV2 stream to decode: an IVF file or an Annex B stream.
     input: PathBuf,
-    /// Output file, or - for standard output.
-    ///
-    /// y4m and raw need it. hash and null do not take it. The file appears only when the decode succeeds.
-    #[arg(short = 'o', long, value_name = "FILE", required_unless_present = "output_format", help_heading = FILES)]
     output: Option<PathBuf>,
-    /// What to write [default: y4m].
-    #[arg(long, value_name = "FORMAT", value_enum, requires_if("y4m", "output"), requires_if("raw", "output"), help_heading = FILES)]
     output_format: Option<DecodeOutputFormat>,
-    /// Frame rate in the Y4M header, for example 30000:1001.
-    ///
-    /// The default is the rate in the stream, or else the rate of the IVF file. Y4M output from an Annex B stream always needs this option. Only for y4m.
-    #[arg(long, value_name = "NUM:DEN", value_parser = parse_y4m_frame_rate, help_heading = FILES)]
     frame_rate: Option<Y4mFrameRate>,
-    /// Stop after FRAMES output frames.
-    #[arg(long, value_name = "FRAMES", help_heading = FILES)]
     limit: Option<NonZeroU64>,
-    /// Leave out the film grain that the stream asks for.
-    ///
-    /// The hash output never has film grain.
-    #[arg(long, help_heading = FILES)]
     skip_film_grain: bool,
-    /// Compare each output frame with the MD5 hash in the stream.
-    ///
-    /// The first difference is an error. If there is none, standard error gets the number of frames that match, and of frames that have no usable hash. splot encode --frame-hash writes the hashes.
-    #[arg(long, help_heading = FILES)]
     verify: bool,
-    /// Print a decode error or the hash output as JSON.
-    ///
-    /// JSON goes to standard output, but with -o - an error goes to standard error. A wrong option or an input file that does not open gives a text error.
-    #[arg(long, help_heading = FILES, hide_short_help = true)]
     json: bool,
-    /// Live status line on standard error.
-    ///
-    /// auto shows it on a terminal, unless the video goes to standard output. on shows it always, in a file or a pipe as one line every 10 seconds. off hides it.
-    #[arg(long, value_enum, value_name = "WHEN", default_value_t, help_heading = FILES, hide_short_help = true)]
     progress: ProgressMode,
-
-    /// Worker threads; auto uses each core.
-    ///
-    /// The number of threads does not change the output.
-    #[arg(long, value_name = "N", default_value_t = ThreadCount::Auto, help_heading = SPEED)]
     threads: ThreadCount,
-    /// Frames to decode at the same time; auto uses the number of threads.
-    ///
-    /// The number of threads is also the maximum. A smaller number needs less memory. It does not change the output.
-    #[arg(long, value_name = "N", default_value_t = FrameDelay::Auto, help_heading = SPEED, hide_short_help = true)]
     frame_delay: FrameDelay,
-
-    /// Highest temporal layer to write, 0 to 3 [default: all].
-    ///
-    /// Each temporal layer adds frames to the lower ones, so layer 0 has the lowest frame rate.
-    #[arg(long, value_name = "LAYER", value_parser = parse_temporal_layer, help_heading = LAYERS, hide_short_help = true)]
     temporal_layer: Option<TemporalLayerSelection>,
-    /// Temporal layers to write, as a bit mask from 1 to 15 (0xf).
-    ///
-    /// Bit 0 is layer 0, so 5 writes the layers 0 and 2. The decoder also decodes the layers that these need, but does not write them.
-    #[arg(long, value_name = "MASK", value_parser = parse_temporal_output_mask, conflicts_with = "temporal_layer", help_heading = LAYERS, hide_short_help = true)]
     temporal_output_mask: Option<TemporalLayerSelection>,
-    /// The one embedded layer to write, 0 to 7 [default: all].
-    ///
-    /// Embedded layers are versions of one video with different qualities or sizes. Without this option, the output has the frames of all of them, and y4m gives an error if the sizes differ. The decoder also decodes the layers that this layer needs, but does not write them.
-    #[arg(long, value_name = "LAYER", value_parser = parse_embedded_layer, help_heading = LAYERS, hide_short_help = true)]
     embedded_layer: Option<EmbeddedLayerSelection>,
-    /// Embedded layers to write, as a bit mask from 1 to 255 (0xff).
-    #[arg(long, value_name = "MASK", value_parser = parse_embedded_output_mask, conflicts_with = "embedded_layer", help_heading = LAYERS, hide_short_help = true)]
     embedded_output_mask: Option<EmbeddedLayerSelection>,
-    /// The one extended layer to write, 0 to 30 [default: all].
-    ///
-    /// Extended layers are independent videos in one stream, for example from splot mux. y4m and raw can hold only one of them, so choose one for such a stream.
-    #[arg(long, value_name = "LAYER", value_parser = parse_extended_layer, help_heading = LAYERS, hide_short_help = true)]
     extended_layer: Option<ExtendedLayerSelection>,
-    /// Extended layers to write, as a bit mask from 1 to 0x7fffffff.
-    #[arg(long, value_name = "MASK", value_parser = parse_extended_output_mask, conflicts_with = "extended_layer", help_heading = LAYERS, hide_short_help = true)]
     extended_output_mask: Option<ExtendedLayerSelection>,
-    /// Operating point to decode: a set of layers that the stream defines.
-    ///
-    /// SPEC is global:OPS_ID:OP_INDEX or local:XLAYER:OPS_ID:OP_INDEX, with XLAYER 0 to 30, OPS_ID 0 to 15 and OP_INDEX 0 to 6. y4m and raw need a point with one extended layer. Not with the other layer options.
-    #[arg(long, value_name = "SPEC", value_parser = parse_operating_point, conflicts_with_all = ["temporal_layer", "temporal_output_mask", "embedded_layer", "embedded_output_mask", "extended_layer", "extended_output_mask"], help_heading = LAYERS, hide_short_help = true)]
     operating_point: Option<OperatingPointSelection>,
-    /// File with an atlas OBU that the stream does not have; repeat for more files.
-    ///
-    /// The file has one OBU with its Annex B length. An atlas tells how the extended layers go together in one picture; splot compose draws that picture. Here, only the hash output shows the atlas.
-    #[arg(long, value_name = "FILE", help_heading = LAYERS, hide_short_help = true)]
     external_atlas: Vec<PathBuf>,
 }
+
+const DECODE_SPECS: &[Spec] = &[
+    arg_spec!("input", "AV2 stream to decode: an IVF file or an Annex B stream", value_name: Some("INPUT"), required: true, kind: Kind::PositionalPath),
+    arg_spec!("output", "Output file, or - for standard output", short: Some('o'), value_name: Some("FILE"), heading: Some(FILES), required_unless: Some("output-format"), long_help: Some("Output file, or - for standard output.\n\ny4m and raw need it. hash and null do not take it. The file appears only when the decode succeeds."), kind: Kind::Path),
+    arg_spec!("output-format", "What to write [default: y4m]", value_name: Some("FORMAT"), heading: Some(FILES), requires_if: &[("y4m", "output"), ("raw", "output")], kind: Kind::Values(&[("y4m", "Video with a header, for players and encoders"), ("raw", "Planes without a header; 10-bit samples are little-endian"), ("hash", "One SHA-256 hash for each frame, without film grain"), ("null", "Nothing; the decoder does all other work")])),
+    arg_spec!("frame-rate", "Frame rate in the Y4M header, for example 30000:1001", value_name: Some("NUM:DEN"), heading: Some(FILES), long_help: Some("Frame rate in the Y4M header, for example 30000:1001.\n\nThe default is the rate in the stream, or else the rate of the IVF file. Y4M output from an Annex B stream always needs this option. Only for y4m."), kind: Kind::Check(|v| parse_y4m_frame_rate(v).map(drop))),
+    arg_spec!("limit", "Stop after FRAMES output frames", value_name: Some("FRAMES"), heading: Some(FILES), kind: Kind::NonZeroU64),
+    arg_spec!("skip-film-grain", "Leave out the film grain that the stream asks for", heading: Some(FILES), long_help: Some("Leave out the film grain that the stream asks for.\n\nThe hash output never has film grain.")),
+    arg_spec!("verify", "Compare each output frame with the MD5 hash in the stream", heading: Some(FILES), long_help: Some("Compare each output frame with the MD5 hash in the stream.\n\nThe first difference is an error. If there is none, standard error gets the number of frames that match, and of frames that have no usable hash. splot encode --frame-hash writes the hashes.")),
+    arg_spec!("json", "Print a decode error or the hash output as JSON", heading: Some(FILES), hide_short: true, long_help: Some("Print a decode error or the hash output as JSON.\n\nJSON goes to standard output, but with -o - an error goes to standard error. A wrong option or an input file that does not open gives a text error.")),
+    arg_spec!("progress", "Live status line on standard error", value_name: Some("WHEN"), heading: Some(FILES), hide_short: true, default: Some("auto"), long_help: Some("Live status line on standard error.\n\nauto shows it on a terminal, unless the video goes to standard output. on shows it always, in a file or a pipe as one line every 10 seconds. off hides it."), kind: Kind::Values(ProgressMode::VALUES)),
+    arg_spec!("threads", "Worker threads; auto uses each core", value_name: Some("N"), heading: Some(SPEED), default: Some("auto"), long_help: Some("Worker threads; auto uses each core.\n\nThe number of threads does not change the output."), kind: Kind::Check(|v| v.parse::<ThreadCount>().map(drop).map_err(|e| e.to_string()))),
+    arg_spec!("frame-delay", "Frames to decode at the same time; auto uses the number of threads", value_name: Some("N"), heading: Some(SPEED), hide_short: true, default: Some("auto"), long_help: Some("Frames to decode at the same time; auto uses the number of threads.\n\nThe number of threads is also the maximum. A smaller number needs less memory. It does not change the output."), kind: Kind::Check(|v| v.parse::<FrameDelay>().map(drop).map_err(|e| e.to_string()))),
+    arg_spec!("temporal-layer", "Highest temporal layer to write, 0 to 3 [default: all]", value_name: Some("LAYER"), heading: Some(LAYERS), hide_short: true, long_help: Some("Highest temporal layer to write, 0 to 3 [default: all].\n\nEach temporal layer adds frames to the lower ones, so layer 0 has the lowest frame rate."), kind: Kind::Check(|v| parse_layer_arg(v, 3, "temporal").map(drop))),
+    arg_spec!("temporal-output-mask", "Temporal layers to write, as a bit mask from 1 to 15 (0xf)", value_name: Some("MASK"), heading: Some(LAYERS), hide_short: true, conflicts: &["temporal-layer"], long_help: Some("Temporal layers to write, as a bit mask from 1 to 15 (0xf).\n\nBit 0 is layer 0, so 5 writes the layers 0 and 2. The decoder also decodes the layers that these need, but does not write them."), kind: Kind::Check(|v| parse_output_mask(v, 0x0F, "temporal").map(drop))),
+    arg_spec!("embedded-layer", "The one embedded layer to write, 0 to 7 [default: all]", value_name: Some("LAYER"), heading: Some(LAYERS), hide_short: true, long_help: Some("The one embedded layer to write, 0 to 7 [default: all].\n\nEmbedded layers are versions of one video with different qualities or sizes. Without this option, the output has the frames of all of them, and y4m gives an error if the sizes differ. The decoder also decodes the layers that this layer needs, but does not write them."), kind: Kind::Check(|v| parse_layer_arg(v, 7, "embedded").map(drop))),
+    arg_spec!("embedded-output-mask", "Embedded layers to write, as a bit mask from 1 to 255 (0xff)", value_name: Some("MASK"), heading: Some(LAYERS), hide_short: true, conflicts: &["embedded-layer"], kind: Kind::Check(|v| parse_output_mask(v, 0xFF, "embedded").map(drop))),
+    arg_spec!("extended-layer", "The one extended layer to write, 0 to 30 [default: all]", value_name: Some("LAYER"), heading: Some(LAYERS), hide_short: true, long_help: Some("The one extended layer to write, 0 to 30 [default: all].\n\nExtended layers are independent videos in one stream, for example from splot mux. y4m and raw can hold only one of them, so choose one for such a stream."), kind: Kind::Check(|v| parse_layer_arg(v, 30, "extended").map(drop))),
+    arg_spec!("extended-output-mask", "Extended layers to write, as a bit mask from 1 to 0x7fffffff", value_name: Some("MASK"), heading: Some(LAYERS), hide_short: true, conflicts: &["extended-layer"], kind: Kind::Check(|v| parse_output_mask(v, 0x7FFF_FFFF, "extended").map(drop))),
+    arg_spec!("operating-point", "Operating point to decode: a set of layers that the stream defines", value_name: Some("SPEC"), heading: Some(LAYERS), hide_short: true, conflicts: &["temporal-layer", "temporal-output-mask", "embedded-layer", "embedded-output-mask", "extended-layer", "extended-output-mask"], long_help: Some("Operating point to decode: a set of layers that the stream defines.\n\nSPEC is global:OPS_ID:OP_INDEX or local:XLAYER:OPS_ID:OP_INDEX, with XLAYER 0 to 30, OPS_ID 0 to 15 and OP_INDEX 0 to 6. y4m and raw need a point with one extended layer. Not with the other layer options."), kind: Kind::Check(|v| parse_operating_point(v).map(drop))),
+    arg_spec!("external-atlas", "File with an atlas OBU that the stream does not have; repeat for more files", value_name: Some("FILE"), heading: Some(LAYERS), hide_short: true, long_help: Some("File with an atlas OBU that the stream does not have; repeat for more files.\n\nThe file has one OBU with its Annex B length. An atlas tells how the extended layers go together in one picture; splot compose draws that picture. Here, only the hash output shows the atlas."), kind: Kind::ManyPath),
+];
+
+impl_spec_args!(DecodeArgs, DECODE_SPECS, |cmd| cmd.after_help(GUIDE), |m| {
+    let input = m
+        .path("input")
+        .ok_or_else(|| Error::new(clap::error::ErrorKind::MissingRequiredArgument))?;
+    Ok(Self {
+        input,
+        output: m.path("output"),
+        output_format: m.str("output-format").and_then(|s| match s {
+            "y4m" => Some(DecodeOutputFormat::Y4m),
+            "raw" => Some(DecodeOutputFormat::Raw),
+            "hash" => Some(DecodeOutputFormat::Hash),
+            "null" => Some(DecodeOutputFormat::Null),
+            _ => None,
+        }),
+        frame_rate: m.parsed("frame-rate", parse_y4m_frame_rate),
+        limit: m.opt("limit"),
+        skip_film_grain: m.flag("skip-film-grain"),
+        verify: m.flag("verify"),
+        json: m.flag("json"),
+        progress: ProgressMode::from_arg(m.str("progress")),
+        threads: m.opt("threads").unwrap_or(ThreadCount::Auto),
+        frame_delay: m.opt("frame-delay").unwrap_or(FrameDelay::Auto),
+        temporal_layer: m
+            .str("temporal-layer")
+            .and_then(|s| parse_layer_arg(s, 3, "temporal").ok())
+            .map(|o| {
+                o.map_or(TemporalLayerSelection::All, |id| {
+                    TemporalLayerSelection::Target(TemporalLayerId::from_bits(id))
+                })
+            }),
+        temporal_output_mask: m
+            .str("temporal-output-mask")
+            .and_then(|s| parse_output_mask(s, 0x0F, "temporal").ok())
+            .map(|v| TemporalLayerSelection::OutputMask(v as u8)),
+        embedded_layer: m
+            .str("embedded-layer")
+            .and_then(|s| parse_layer_arg(s, 7, "embedded").ok())
+            .map(|o| {
+                o.map_or(EmbeddedLayerSelection::All, |id| {
+                    EmbeddedLayerSelection::Target(EmbeddedLayerId::from_bits(id))
+                })
+            }),
+        embedded_output_mask: m
+            .str("embedded-output-mask")
+            .and_then(|s| parse_output_mask(s, 0xFF, "embedded").ok())
+            .map(|v| EmbeddedLayerSelection::OutputMask(v as u8)),
+        extended_layer: m
+            .str("extended-layer")
+            .and_then(|s| parse_layer_arg(s, 30, "extended").ok())
+            .map(|o| {
+                o.map_or(ExtendedLayerSelection::All, |id| {
+                    ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(id))
+                })
+            }),
+        extended_output_mask: m
+            .str("extended-output-mask")
+            .and_then(|s| parse_output_mask(s, 0x7FFF_FFFF, "extended").ok())
+            .map(ExtendedLayerSelection::OutputMask),
+        operating_point: m.parsed("operating-point", parse_operating_point),
+        external_atlas: m.paths("external-atlas"),
+    })
+});
 
 fn parse_layer_arg(v: &str, max: u8, name: &str) -> core::result::Result<Option<u8>, String> {
     if v.eq_ignore_ascii_case("all") {
@@ -191,44 +203,6 @@ fn parse_output_mask(v: &str, max: u32, name: &str) -> core::result::Result<u32,
         ));
     }
     Ok(mask)
-}
-fn parse_temporal_layer(v: &str) -> core::result::Result<TemporalLayerSelection, String> {
-    Ok(
-        parse_layer_arg(v, 3, "temporal")?.map_or(TemporalLayerSelection::All, |id| {
-            TemporalLayerSelection::Target(TemporalLayerId::from_bits(id))
-        }),
-    )
-}
-fn parse_temporal_output_mask(v: &str) -> core::result::Result<TemporalLayerSelection, String> {
-    Ok(TemporalLayerSelection::OutputMask(
-        parse_output_mask(v, 0x0F, "temporal")? as u8,
-    ))
-}
-fn parse_embedded_layer(v: &str) -> core::result::Result<EmbeddedLayerSelection, String> {
-    Ok(
-        parse_layer_arg(v, 7, "embedded")?.map_or(EmbeddedLayerSelection::All, |id| {
-            EmbeddedLayerSelection::Target(EmbeddedLayerId::from_bits(id))
-        }),
-    )
-}
-fn parse_embedded_output_mask(v: &str) -> core::result::Result<EmbeddedLayerSelection, String> {
-    Ok(EmbeddedLayerSelection::OutputMask(
-        parse_output_mask(v, 0xFF, "embedded")? as u8,
-    ))
-}
-fn parse_extended_layer(v: &str) -> core::result::Result<ExtendedLayerSelection, String> {
-    Ok(
-        parse_layer_arg(v, 30, "extended")?.map_or(ExtendedLayerSelection::All, |id| {
-            ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(id))
-        }),
-    )
-}
-fn parse_extended_output_mask(v: &str) -> core::result::Result<ExtendedLayerSelection, String> {
-    Ok(ExtendedLayerSelection::OutputMask(parse_output_mask(
-        v,
-        0x7FFF_FFFF,
-        "extended",
-    )?))
 }
 
 fn parse_u8_bounded(v: &str, max: u8, name: &str) -> core::result::Result<u8, String> {

@@ -6,6 +6,7 @@
 macro_rules! ser_kv { ($m:ident; $($k:literal => $v:expr),* $(,)?) => { $($m.serialize_entry($k, &$v)?;)* }; }
 macro_rules! ser_opt { ($m:ident; $($k:literal => $v:expr),* $(,)?) => { $(if let Some(ref v) = $v { $m.serialize_entry($k, v)?; })* }; }
 
+mod arg_spec;
 mod atlas;
 pub(crate) mod compose;
 pub(crate) mod decode;

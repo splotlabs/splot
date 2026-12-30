@@ -13,7 +13,7 @@ use clap::Args;
 use splot_validate::{RenderOptions, Validator};
 
 /// Arguments for `splot validate`.
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub(crate) struct ValidateArgs {
     /// Path to a raw AV2 Annex B bitstream or IVF-wrapped Annex B stream, or `-` for standard input.
     input: PathBuf,

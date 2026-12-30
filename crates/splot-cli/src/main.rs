@@ -14,7 +14,7 @@ mod commands;
 mod progress;
 
 /// splot — an AV2 encoder, decoder, validator and inspector.
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "splot",
     version,
@@ -28,7 +28,7 @@ struct Cli {
 }
 
 /// Top-level subcommands.
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand)]
 enum Command {
     /// Validate an AV2 length-delimited bitstream without decoding its samples; `splot decode --verify` checks the frame hashes.
     #[command(visible_aliases = ["val", "check"])]
