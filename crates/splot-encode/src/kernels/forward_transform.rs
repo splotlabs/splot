@@ -37,6 +37,8 @@
 use splot_core::simd::{SimdBackend, lanes_from_fn};
 use std::sync::LazyLock;
 
+#[cfg(target_arch = "x86_64")]
+use fearless_simd::i32x16;
 use fearless_simd::{Simd, SimdBase, SimdCombine, SimdInt, SimdInto as _, SimdSplit, i32x4, i32x8};
 
 use splot_recon::{
@@ -51,6 +53,7 @@ const EXTRA_BITS: u32 = 6;
 
 /// The largest adjusted transform side.
 const MAX_DIM: usize = 32;
+const MIN_LARGE_SAMPLES: usize = 16 * 16;
 
 /// Matrix kinds: identity, then the five kernel types.
 const KINDS: [InverseTransform2dDim; 6] = [
@@ -338,6 +341,21 @@ impl ForwardTransform2d {
         self.pair_width || self.pair_height
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(super) fn wide_token(&self, backend: SimdBackend) -> Option<fearless_simd::Avx512> {
+        let simd = backend.avx512_token()?;
+        if self.log2_width >= 4
+            && self.log2_height >= 4
+            && matches!(self.row.plan, MatrixPlan::Symmetric { .. })
+            && matches!(self.col.plan, MatrixPlan::Symmetric { .. })
+        {
+            Some(simd)
+        } else {
+            None
+        }
+    }
+
     /// The coefficient block width (`Min(32, Tx_Width)`).
     pub(crate) fn coeff_width(&self) -> usize {
         1 << self.log2_width
@@ -559,6 +577,31 @@ std::thread_local! {
     static SYM_SCRATCH: core::cell::Cell<Vec<i32>> = const { core::cell::Cell::new(Vec::new()) };
 }
 
+#[inline]
+fn try_wide(
+    backend: SimdBackend,
+    tx: &ForwardTransform2d,
+    input: &[i32],
+    coeffs: &mut [i32],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(s) = tx.wide_token(backend) {
+        s.vectorize(
+            #[inline(always)]
+            || match (tx.log2_width, tx.log2_height) {
+                (4, 4) => wide_dct::<_, 16, 16>(s, tx, input, coeffs),
+                (4, 5) => wide_dct::<_, 16, 32>(s, tx, input, coeffs),
+                (5, 4) => wide_dct::<_, 32, 16>(s, tx, input, coeffs),
+                _ => wide_dct::<_, 32, 32>(s, tx, input, coeffs),
+            },
+        );
+        return true;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (backend, tx, input, coeffs);
+    false
+}
+
 pub(super) fn forward_simd(
     backend: SimdBackend,
     tx: &ForwardTransform2d,
@@ -566,11 +609,16 @@ pub(super) fn forward_simd(
     coeffs: &mut [i32],
 ) -> Result<(), KernelError> {
     tx.check_buffers(residual, coeffs)?;
-    if tx.pairs_samples() {
-        forward_paired_simd(backend, tx, residual, coeffs);
-    } else {
-        super::encode_simd!(Some(backend), simd => forward_kernel(simd, tx, residual, coeffs));
+    if residual.len() >= MIN_LARGE_SAMPLES {
+        if tx.pairs_samples() {
+            forward_paired_simd(backend, tx, residual, coeffs);
+            return Ok(());
+        }
+        if try_wide(backend, tx, residual, coeffs) {
+            return Ok(());
+        }
     }
+    super::encode_simd!(Some(backend), simd => forward_kernel(simd, tx, residual, coeffs));
     Ok(())
 }
 
@@ -586,7 +634,9 @@ fn forward_paired_simd(
         scratch.resize(len, 0);
     }
     pair_sum_simd(backend, tx, residual, &mut scratch[..len]);
-    super::encode_simd!(Some(backend), simd => forward_kernel(simd, tx, &scratch[..len], coeffs));
+    if !(len >= MIN_LARGE_SAMPLES && try_wide(backend, tx, &scratch[..len], coeffs)) {
+        super::encode_simd!(Some(backend), simd => forward_kernel(simd, tx, &scratch[..len], coeffs));
+    }
     PAIR_SCRATCH.set(scratch);
 }
 
@@ -1143,6 +1193,128 @@ impl<S: Simd> Lanes<S> for i32x8<S> {
         use fearless_simd::Bytes as _;
         self.simd
             .pairwise_dot_product_i16x16(self.bitcast(), Self::splat(self.simd, weights).bitcast())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn transpose_quarters<S: Simd>(rows: [i32x16<S>; 4]) -> [i32x16<S>; 4] {
+    let halves = rows.map(SimdSplit::split);
+    let top = halves.map(|v| v.0.split());
+    let bottom = halves.map(|v| v.1.split());
+    let first = transpose4(top.map(|v| v.0));
+    let second = transpose4(top.map(|v| v.1));
+    let third = transpose4(bottom.map(|v| v.0));
+    let fourth = transpose4(bottom.map(|v| v.1));
+    lanes_from_fn(
+        #[inline(always)]
+        |i| {
+            first[i]
+                .combine(second[i])
+                .combine(third[i].combine(fourth[i]))
+        },
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+impl<S: Simd> Lanes<S> for i32x16<S> {
+    const ROWS: usize = 16;
+
+    #[inline(always)]
+    fn load_columns(simd: S, rows: &[i32], width: usize, columns: &mut [Self]) {
+        for (x, cols) in columns.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let group = |r: usize| {
+                let i = r * width + x * 4;
+                i32x4::from_slice(simd, &rows[i..i + 4])
+            };
+            *cols = transpose_quarters(lanes_from_fn(
+                #[inline(always)]
+                |r| {
+                    group(r)
+                        .combine(group(r + 4))
+                        .combine(group(r + 8).combine(group(r + 12)))
+                },
+            ));
+        }
+    }
+
+    #[inline(always)]
+    fn store_columns(columns: &[Self], rows: &mut [i32], width: usize) {
+        for (x, cols) in columns.as_chunks::<4>().0.iter().enumerate() {
+            for (r, v) in transpose_quarters(*cols).into_iter().enumerate() {
+                let (top, bottom) = v.split();
+                let (first, second) = top.split();
+                let (third, fourth) = bottom.split();
+                let mut save = |r: usize, v: i32x4<S>| {
+                    let offset = r * width + x * 4;
+                    v.store_slice(&mut rows[offset..offset + 4]);
+                };
+                save(r, first);
+                save(r + 4, second);
+                save(r + 8, third);
+                save(r + 12, fourth);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn add_products(self, xs: &[Self; 4], weights: &[i32; 4]) -> Self {
+        let first = xs[0] * weights[0] + xs[1] * weights[1];
+        self + (first + (xs[2] * weights[2] + xs[3] * weights[3]))
+    }
+
+    #[inline(always)]
+    fn round_shift(self, shift: Shift) -> Self {
+        (self + shift.offset) >> shift.bits
+    }
+
+    #[inline(always)]
+    fn token(self) -> S {
+        self.simd
+    }
+
+    #[inline(always)]
+    fn pair_dot(self, weights: i32) -> Self {
+        use fearless_simd::Bytes as _;
+        self.simd
+            .pairwise_dot_product_i16x32(self.bitcast(), Self::splat(self.simd, weights).bitcast())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn wide_dct<S: Simd, const W: usize, const H: usize>(
+    s: S,
+    tx: &ForwardTransform2d,
+    input: &[i32],
+    coeffs: &mut [i32],
+) {
+    const { assert!((W == 16 || W == 32) && (H == 16 || H == 32)) }
+    let input = &input[..W * H];
+    let coeffs = &mut coeffs[..W * H];
+
+    let z = i32x16::splat(s, 0);
+    let mut loads = [z; W];
+    let mut freqs = [z; W];
+    for r in 0..H / 16 {
+        let at = r * 16 * W;
+        i32x16::load_columns(s, &input[at..at + 16 * W], W, &mut loads);
+        transform_in_scope::<S, i32x16<S>>(tx.row, &mut loads, &mut freqs, tx.row_shift, true);
+        i32x16::store_columns(&freqs, &mut coeffs[at..at + 16 * W], W);
+    }
+    let mut loads = [z; H];
+    let mut freqs = [z; H];
+    for col in 0..W / 16 {
+        for (v, row) in loads.iter_mut().zip(coeffs.chunks_exact(W)) {
+            *v = i32x16::from_slice(s, &row[col * 16..col * 16 + 16]);
+        }
+        transform_in_scope::<S, i32x16<S>>(tx.col, &mut loads, &mut freqs, tx.col_shift, false);
+        for (v, row) in freqs.iter().zip(coeffs.chunks_exact_mut(W)) {
+            v.store_slice(&mut row[col * 16..col * 16 + 16]);
+        }
     }
 }
 
