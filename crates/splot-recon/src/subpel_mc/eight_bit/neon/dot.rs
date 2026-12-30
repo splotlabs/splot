@@ -33,21 +33,22 @@ pub(crate) trait Job {
 mod selection {
     use super::{Job, families};
     use fearless_simd::Neon;
+    use splot_core::simd::SimdBackend;
 
     #[inline(always)]
     #[expect(clippy::inline_always, reason = "one dispatch per kernel call")]
-    pub(crate) fn run<J: Job>(t: Neon, job: J) -> J::Output {
-        select(families(), || job.usdot_wins()).run(t, job)
+    pub(crate) fn run<J: Job>(backend: SimdBackend, job: J) -> J::Output {
+        select(backend, families(), || job.usdot_wins()).run(backend.token(), job)
     }
 
     struct SelectedFamily(Family);
 
     #[inline(always)]
     #[expect(clippy::inline_always, reason = "one dispatch per kernel call")]
-    fn select(cap: u8, usdot_wins: impl FnOnce() -> bool) -> SelectedFamily {
-        let family = if !std::arch::is_aarch64_feature_detected!("dotprod") || cap == 0 {
+    fn select(backend: SimdBackend, cap: u8, usdot_wins: impl FnOnce() -> bool) -> SelectedFamily {
+        let family = if cap == 0 || !backend.has_dotprod() {
             Family::Mla
-        } else if usdot_wins() && std::arch::is_aarch64_feature_detected!("i8mm") && cap > 1 {
+        } else if cap > 1 && backend.has_i8mm() && usdot_wins() {
             Family::Usdot
         } else {
             Family::Sdot
@@ -149,10 +150,10 @@ mod selection {
 
             #[cfg(test)]
             macro_rules! for_each_registered {
-                ($job:expr, |$info:ident, $family:ident| $body:block) => {{
+                ($backend:expr, $job:expr, |$info:ident, $family:ident| $body:block) => {{
                     let job = $job;
                     $(if let Some(($family, $info)) =
-                        $crate::subpel_mc::eight_bit::neon::dot::DirectFamily::<$cap>::admit(job)
+                        $crate::subpel_mc::eight_bit::neon::dot::DirectFamily::<$cap>::admit($backend, job)
                     {
                         $body
                     })+
@@ -219,28 +220,24 @@ mod selection {
     }
 
     #[cfg(test)]
-    pub(crate) struct DirectFamily<const CAP: u8>(());
+    pub(crate) struct DirectFamily<const CAP: u8>(Neon);
 
     #[cfg(test)]
     impl<const CAP: u8> DirectFamily<CAP> {
-        pub(crate) fn admit(job: &impl Job) -> Option<(Self, FamilyInfo)> {
-            (CAP <= job.direct_rank() && select(CAP, || true).0 == Self::FAMILY)
-                .then(|| (Self(()), info_for(job, Self::FAMILY)))
+        pub(crate) fn admit(backend: SimdBackend, job: &impl Job) -> Option<(Self, FamilyInfo)> {
+            (CAP <= job.direct_rank() && select(backend, CAP, || true).0 == Self::FAMILY)
+                .then(|| (Self(backend.token()), info_for(job, Self::FAMILY)))
         }
 
         #[inline]
-        #[expect(
-            clippy::unused_self,
-            reason = "the receiver proves CPU feature admission"
-        )]
-        pub(crate) fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
-            SelectedFamily(Self::FAMILY).run(t, job)
+        pub(crate) fn run<J: Job>(&self, job: J) -> J::Output {
+            SelectedFamily(Self::FAMILY).run(self.0, job)
         }
     }
 
     #[cfg(test)]
-    pub(in crate::subpel_mc) fn family_info(job: &impl Job) -> FamilyInfo {
-        info_for(job, select(families(), || job.usdot_wins()).0)
+    pub(in crate::subpel_mc) fn family_info(backend: SimdBackend, job: &impl Job) -> FamilyInfo {
+        info_for(job, select(backend, families(), || job.usdot_wins()).0)
     }
 }
 pub(crate) use selection::run;
@@ -607,7 +604,7 @@ mod tests {
                     && !d.constraints.is_empty()
             );
         }
-        let neon = crate::test_backend().neon_token().unwrap();
+        let backend = crate::test_backend();
         let (dot, i8mm) = (
             std::arch::is_aarch64_feature_detected!("dotprod"),
             std::arch::is_aarch64_feature_detected!("i8mm"),
@@ -633,8 +630,8 @@ mod tests {
                 };
                 let mut out = [0u8; 64];
                 let (sel, info) = with_family_cap(cap, || {
-                    assert!(put(neon, &block, &mut out, 8));
-                    (run(neon, FamilyProbe(job)), family_info(job))
+                    put(backend, &block, &mut out, 8);
+                    (run(backend, FamilyProbe(job)), family_info(backend, job))
                 });
                 assert_eq!(
                     (sel, info.variant, families()),
@@ -646,18 +643,15 @@ mod tests {
                 assert_eq!(out, reference);
             }
             let mut seen = Vec::new();
-            for_each_registered!(job, |info, fam| {
+            for_each_registered!(backend, job, |info, fam| {
                 let mut out = [0; 64];
-                fam.run(
-                    neon,
-                    Strip(
-                        &block,
-                        &mut Put {
-                            output: &mut out,
-                            stride: 8,
-                        },
-                    ),
-                );
+                fam.run(Strip(
+                    &block,
+                    &mut Put {
+                        output: &mut out,
+                        stride: 8,
+                    },
+                ));
                 let id = info.implementation();
                 assert!(
                     out == reference

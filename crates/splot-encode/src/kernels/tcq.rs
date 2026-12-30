@@ -944,3 +944,5 @@ impl Beyond {
 #[cfg(test)]
 #[path = "tcq_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::register_trellis;

@@ -16,6 +16,7 @@ use super::pairs;
 use crate::PlaneSlice;
 use core::arch::aarch64::*;
 use fearless_simd::{Bytes, Neon, SimdBase, SimdFrom, i8x16, i16x8, i32x4, u8x16, u64x2};
+use splot_core::simd::SimdBackend;
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::subpel_mc) struct Reads {
@@ -283,7 +284,7 @@ pub(in crate::subpel_mc) struct Windows<'a, 'b>(
 
 #[inline]
 pub(in crate::subpel_mc) fn compound_windows(
-    t: Neon,
+    backend: SimdBackend,
     views: [&PlaneSlice<'_, u8>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
@@ -294,7 +295,7 @@ pub(in crate::subpel_mc) fn compound_windows(
     let references = views.map(|view| (view.samples(), view.geometry()));
     let windows = [&windows[0], &windows[1]];
     let job = Windows(references, windows, bounds, forward, output, stride);
-    dot::run(t, job)
+    dot::run(backend, job)
 }
 
 pub(in crate::subpel_mc) struct Programs<'a, 'b>(
@@ -305,7 +306,7 @@ pub(in crate::subpel_mc) struct Programs<'a, 'b>(
 
 #[inline]
 pub(in crate::subpel_mc) fn program(
-    t: Neon,
+    backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, u8>>; 2],
     &(filter, size, frame): &Shape,
     cells: &[Cell],
@@ -332,76 +333,62 @@ pub(in crate::subpel_mc) fn program(
         cells,
         forward,
     };
-    dot::run(t, Programs(program, size, &mut written));
+    dot::run(backend, Programs(program, size, &mut written));
     written
 }
 
 #[inline]
-pub(in crate::subpel_mc) fn predict(t: Neon, block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
-    with_byte_sink!(sink, block.w, |out| dot::run(t, Strip(block, out)));
-    true
+pub(in crate::subpel_mc) fn predict(
+    backend: SimdBackend,
+    block: &Block<'_, u8>,
+    sink: &mut Sink<'_>,
+) {
+    with_byte_sink!(sink, block.w, |out| dot::run(backend, Strip(block, out)));
 }
 
 #[inline]
 pub(in crate::subpel_mc) fn put(
-    t: Neon,
+    backend: SimdBackend,
     block: &Block<'_, u8>,
     output: &mut [u8],
     stride: usize,
-) -> bool {
-    dot::run(t, Strip(block, &mut Put { output, stride }));
-    true
+) {
+    dot::run(backend, Strip(block, &mut Put { output, stride }));
 }
 
 #[inline]
 pub(in crate::subpel_mc) fn put_pair(
-    t: Neon,
+    backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
-    [(first, s0), (second, s1)]: [(&mut [u8], usize); 2],
-) -> bool {
+    outputs: [(&mut [u8], usize); 2],
+) {
+    let mut sinks = outputs.map(|(output, stride)| Put { output, stride });
+    let [first, second] = &mut sinks;
     dot::run(
-        t,
-        Strips([
-            Strip(
-                blocks[0],
-                &mut Put {
-                    output: first,
-                    stride: s0,
-                },
-            ),
-            Strip(
-                blocks[1],
-                &mut Put {
-                    output: second,
-                    stride: s1,
-                },
-            ),
-        ]),
+        backend,
+        Strips([Strip(blocks[0], first), Strip(blocks[1], second)]),
     );
-    true
 }
 
 #[inline]
 pub(in crate::subpel_mc) fn compound_cell<const P: usize>(
-    t: Neon,
+    backend: SimdBackend,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
     outputs: [(&mut [u8], usize); P],
-) -> bool {
-    dot::run(t, Compound::<true, P>(pairs, forward, outputs));
-    true
+) {
+    dot::run(backend, Compound::<true, P>(pairs, forward, outputs));
 }
 
 #[inline]
 pub(in crate::subpel_mc) fn compound_fullpel(
-    t: Neon,
+    backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
     forward: i32,
     output: &mut [u8],
     stride: usize,
-) -> bool {
-    fullpel_pair(t, blocks, forward, output, stride);
-    true
+) {
+    fullpel_pair(backend.token(), blocks, forward, output, stride);
 }
 
 fearless_simd::kernel! {
@@ -413,13 +400,12 @@ fearless_simd::kernel! {
 
 #[inline]
 pub(in crate::subpel_mc) fn compound_strips<const P: usize>(
-    t: Neon,
+    backend: SimdBackend,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
     outputs: [(&mut [u8], usize); P],
-) -> bool {
-    dot::run(t, Compound::<false, P>(pairs, forward, outputs));
-    true
+) {
+    dot::run(backend, Compound::<false, P>(pairs, forward, outputs));
 }
 
 fearless_simd::kernel! {

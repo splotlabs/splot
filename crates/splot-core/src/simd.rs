@@ -164,22 +164,26 @@ type Tokens = fearless_simd::Fallback;
 pub struct Avx512V4(());
 #[cfg(target_arch = "x86_64")]
 type WideToken = Option<(Avx512V4, Option<fearless_simd::Avx512>)>;
-#[cfg(not(target_arch = "x86_64"))]
-type WideToken = Option<core::convert::Infallible>;
-/// SIMD capability tokens selected once at startup and carried by value: the level generic kernels run at, and the AVX-512 kernels beyond it.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+struct NeonDot {
+    i8mm: bool,
+}
+/// CPU features and SIMD tokens selected once at startup.
 #[derive(Clone, Copy)]
 pub struct SimdBackend {
+    #[cfg(target_arch = "aarch64")]
+    dot: Option<NeonDot>,
     tokens: Tokens,
+    #[cfg(target_arch = "x86_64")]
     wide: WideToken,
 }
 impl SimdBackend {
     /// Observation tag of the widest level this backend runs.
     pub const fn kind(self) -> SelectedBackend {
-        if self.wide.is_some() {
-            return SelectedBackend::Avx512;
-        }
         #[cfg(target_arch = "x86_64")]
         match self.tokens {
+            X86Simd::Avx2(_) if self.wide.is_some() => SelectedBackend::Avx512,
             X86Simd::Avx2(_) => SelectedBackend::Avx2,
             X86Simd::Sse2(_) => SelectedBackend::Sse2,
         }
@@ -200,7 +204,11 @@ impl SimdBackend {
     #[must_use]
     #[inline]
     pub const fn without_avx512(self) -> Self {
-        Self { wide: None, ..self }
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            wide: None,
+            ..self
+        }
     }
     /// The `x86-64-v4` AVX-512 proof token of an AVX-512 selection.
     #[cfg(target_arch = "x86_64")]
@@ -225,6 +233,16 @@ impl SimdBackend {
             X86Simd::Avx2(t) => Some(t),
             X86Simd::Sse2(_) => None,
         }
+    }
+    /// The host can run signed byte dot products.
+    #[cfg(target_arch = "aarch64")]
+    pub const fn has_dotprod(self) -> bool {
+        cfg!(target_feature = "dotprod") || self.dot.is_some()
+    }
+    /// The host can also run mixed-sign byte dot products.
+    #[cfg(target_arch = "aarch64")]
+    pub const fn has_i8mm(self) -> bool {
+        matches!(self.dot, Some(NeonDot { i8mm: true }))
     }
     /// The `Neon` token of an AArch64 backend.
     #[cfg(target_arch = "aarch64")]
@@ -371,6 +389,8 @@ macro_rules! in_scope {
 }
 #[derive(Clone, Copy)]
 struct HostSimd {
+    #[cfg(target_arch = "aarch64")]
+    dot: Option<NeonDot>,
     level: Level,
     #[cfg(target_arch = "x86_64")]
     avx512_v4: Option<Avx512V4>,
@@ -395,6 +415,10 @@ fn cached_host() -> HostSimd {
         .then_some(Avx512V4(()));
         HostSimd {
             level,
+            #[cfg(target_arch = "aarch64")]
+            dot: std::arch::is_aarch64_feature_detected!("dotprod").then(|| NeonDot {
+                i8mm: std::arch::is_aarch64_feature_detected!("i8mm"),
+            }),
             #[cfg(target_arch = "x86_64")]
             avx512_v4,
         }
@@ -420,7 +444,7 @@ fn capabilities_from_host(host: HostSimd) -> CpuCapabilities {
         c.neon = host.level.as_neon().is_some();
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = host;
+    let _ = host.level;
     c
 }
 /// Returns the process-cached host SIMD capability set.
@@ -431,29 +455,18 @@ fn select_policy_kind(
     policy: SimdPolicy,
     caps: CpuCapabilities,
 ) -> Result<SelectedBackend, UnsupportedBackendError> {
-    let err = || UnsupportedBackendError {
-        requested: policy,
-        capabilities: caps,
-    };
-    let pick = |ok: bool, kind| ok.then_some(kind).ok_or_else(err);
-    #[cfg(target_arch = "x86_64")]
     match policy {
         SimdPolicy::Auto if caps.avx512_qualified_for_auto() => Ok(SelectedBackend::Avx512),
-        SimdPolicy::Auto if caps.avx2 => Ok(SelectedBackend::Avx2),
-        SimdPolicy::Auto | SimdPolicy::Sse2 => pick(caps.has_sse2(), SelectedBackend::Sse2),
-        SimdPolicy::Avx2 => pick(caps.avx2, SelectedBackend::Avx2),
-        SimdPolicy::Avx512 => pick(caps.avx512, SelectedBackend::Avx512),
-        SimdPolicy::Neon => Err(err()),
-    }
-    #[cfg(target_arch = "aarch64")]
-    match policy {
-        SimdPolicy::Auto | SimdPolicy::Neon => pick(caps.neon, SelectedBackend::Neon),
-        _ => Err(err()),
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    match policy {
+        SimdPolicy::Avx512 if caps.avx512 => Ok(SelectedBackend::Avx512),
+        SimdPolicy::Auto | SimdPolicy::Avx2 if caps.avx2 => Ok(SelectedBackend::Avx2),
+        SimdPolicy::Auto | SimdPolicy::Sse2 if caps.sse2 => Ok(SelectedBackend::Sse2),
+        SimdPolicy::Auto | SimdPolicy::Neon if caps.neon => Ok(SelectedBackend::Neon),
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         SimdPolicy::Auto => Ok(SelectedBackend::Fallback),
-        _ => Err(err()),
+        _ => Err(UnsupportedBackendError {
+            requested: policy,
+            capabilities: caps,
+        }),
     }
 }
 /// Validates and resolves `policy` against cached host SIMD capabilities.
@@ -464,23 +477,18 @@ pub fn resolve_backend(policy: SimdPolicy) -> Result<SimdBackend, UnsupportedBac
     let host = cached_host();
     let capabilities = capabilities_from_host(host);
     let selected = select_policy_kind(policy, capabilities)?;
-    let err = || UnsupportedBackendError {
-        requested: policy,
-        capabilities,
-    };
-    #[cfg(target_arch = "x86_64")]
     match selected {
-        SelectedBackend::Avx2 | SelectedBackend::Avx512 => host
-            .level
-            .as_avx2()
-            .map(|t| SimdBackend {
+        #[cfg(target_arch = "x86_64")]
+        SelectedBackend::Avx2 | SelectedBackend::Avx512 => {
+            host.level.as_avx2().map(|t| SimdBackend {
                 tokens: X86Simd::Avx2(t),
                 wide: host
                     .avx512_v4
                     .filter(|_| selected == SelectedBackend::Avx512)
                     .map(|v4| (v4, host.level.as_avx512())),
             })
-            .ok_or_else(err),
+        }
+        #[cfg(target_arch = "x86_64")]
         SelectedBackend::Sse2 => {
             use sse2_floor::Sse2Support as _;
             host.level
@@ -490,30 +498,22 @@ pub fn resolve_backend(policy: SimdPolicy) -> Result<SimdBackend, UnsupportedBac
                     tokens: X86Simd::Sse2(Sse2Floor(t)),
                     wide: None,
                 })
-                .ok_or_else(err)
         }
-        _ => Err(err()),
-    }
-    #[cfg(target_arch = "aarch64")]
-    match selected {
-        SelectedBackend::Neon => host
-            .level
-            .as_neon()
-            .map(|tokens| SimdBackend { tokens, wide: None })
-            .ok_or_else(err),
-        _ => Err(err()),
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    match selected {
-        SelectedBackend::Fallback => Ok(SimdBackend {
-            tokens: match host.level {
-                Level::Fallback(t) => t,
-                _ => fearless_simd::Fallback::new(),
-            },
-            wide: None,
+        #[cfg(target_arch = "aarch64")]
+        SelectedBackend::Neon => host.level.as_neon().map(|tokens| SimdBackend {
+            tokens,
+            dot: host.dot,
         }),
-        _ => Err(err()),
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        SelectedBackend::Fallback => Some(SimdBackend {
+            tokens: fearless_simd::Fallback::new(),
+        }),
+        _ => None,
     }
+    .ok_or(UnsupportedBackendError {
+        requested: policy,
+        capabilities,
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -629,32 +629,22 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         {
             let neon = CpuCapabilities::from_flags(false, false, false, true);
-            assert_eq!(
-                (
-                    select_policy_kind(SimdPolicy::Auto, neon),
-                    select_policy_kind(SimdPolicy::Neon, neon)
-                ),
-                (Ok(SelectedBackend::Neon), Ok(SelectedBackend::Neon))
-            );
+            let none = CpuCapabilities::from_flags(false, false, false, false);
+            let dot = std::arch::is_aarch64_feature_detected!("dotprod");
+            let mixed = dot && std::arch::is_aarch64_feature_detected!("i8mm");
+            assert!(caps.has_neon() && auto.name() == "neon");
+            for policy in [SimdPolicy::Auto, SimdPolicy::Neon] {
+                assert_eq!(select_policy_kind(policy, neon), Ok(SelectedBackend::Neon));
+                assert!(select_policy_kind(policy, none).is_err());
+                let backend = resolve_backend(policy).unwrap();
+                assert_eq!(backend.kind(), SelectedBackend::Neon);
+                assert!(backend.neon_token().is_some());
+                assert_eq!((backend.has_dotprod(), backend.has_i8mm()), (dot, mixed));
+            }
             for p in [SimdPolicy::Sse2, SimdPolicy::Avx2, SimdPolicy::Avx512] {
                 assert!(select_policy_kind(p, neon).is_err());
-            }
-            let none = CpuCapabilities::from_flags(false, false, false, false);
-            assert!(
-                select_policy_kind(SimdPolicy::Auto, none).is_err()
-                    && select_policy_kind(SimdPolicy::Neon, none).is_err()
-            );
-            assert!(
-                caps.has_neon() && auto.kind() == SelectedBackend::Neon && auto.name() == "neon"
-            );
-            assert_eq!(
-                resolve_backend(SimdPolicy::Neon).map(SimdBackend::kind),
-                Ok(SelectedBackend::Neon)
-            );
-            for p in [SimdPolicy::Sse2, SimdPolicy::Avx2, SimdPolicy::Avx512] {
                 assert!(resolve_backend(p).is_err());
             }
-            assert!(auto.neon_token().is_some());
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {

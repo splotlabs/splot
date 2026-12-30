@@ -230,3 +230,139 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
         }
     }
 }
+
+fn check_workspace_edges<T: crate::ReconSample + core::fmt::Debug + Eq>(
+    bd: BitDepth,
+    timing: bool,
+) {
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
+
+    let (policy, be) = crate::kernel_backend::policy_and_backend();
+    let bits = bd.bits();
+    let (fw, fh) = if timing { (1920, 136) } else { (165, 153) };
+    let mut ws =
+        CurrentFrameWorkspace::<T>::new(info(bd, PixelFormat::Yuv420, fw, fh), T::default())
+            .unwrap();
+    let mut edges = CurrentFrameIntraEdges::default();
+    for pl in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+        if timing && pl != PlaneId::Y {
+            continue;
+        }
+        let dim = ws.plane(pl).unwrap().storage_size();
+        let (sw, sh) = (dim.width(), dim.height());
+        let data: Vec<_> = (0..sw * sh)
+            .map(|i| {
+                T::try_from_u16(((i % sw * 29 + i / sw * 17) as u16) & bd.max_sample()).unwrap()
+            })
+            .collect();
+        ws.write_rect_with(be, pl, rc(0, 0, sw, sh), &data, sw)
+            .unwrap();
+        let mut case = |size: IntraRectBlockSize, x: usize, y: usize| {
+            let (w, h) = (size.width(), size.height());
+            let left = (x > 0).then(|| {
+                (0..h)
+                    .map(|i| data[(y + i).min(sh - 1) * sw + x - 1])
+                    .collect::<Vec<_>>()
+            });
+            let above = (y > 0).then(|| {
+                (0..w)
+                    .map(|i| data[(y - 1) * sw + (x + i).min(sw - 1)])
+                    .collect::<Vec<_>>()
+            });
+            let run = |out: &mut CurrentFrameIntraEdges<T>| {
+                ws.intra_dc_edges_for_rect_into(pl, x, y, size, out)
+                    .unwrap();
+            };
+            let check = |out: &CurrentFrameIntraEdges<T>, ()| {
+                assert_eq!(out.left_samples(), left.as_deref());
+                assert_eq!(out.above_samples(), above.as_deref());
+            };
+            if !timing {
+                run(&mut edges);
+                check(&edges, ());
+                return;
+            }
+            let stride = ws.plane(pl).unwrap().stride_samples();
+            let label = format!("recon/workspace_dc_edges/{bits}bit/{w}x{h}/{x}x{y}");
+            if !selected_case(&label) {
+                return;
+            }
+            let desc = format!(
+                r#"{{"version":1,"parity":true,"timed_work":"production-entry","bit_depth":{bits},"shape":[{w},{h}],"stride":{stride},"x":{x},"y":{y},"storage":[{sw},{sh}]}}"#
+            );
+            let input_fingerprint = fingerprint(
+                desc.bytes()
+                    .chain(data.iter().flat_map(|x| x.to_u16().to_le_bytes())),
+            );
+            let fix = Fixture {
+                workload_id: &label,
+                descriptor: &desc,
+                input_fingerprint,
+                requested_policy: policy.as_str(),
+                resolved_backend: be.name(),
+                implementation: "intra_dc_edges_for_rect_into",
+                source: KernelSource::Composite,
+                production_dispatch: true,
+            };
+            checked_case(
+                &label,
+                &fix,
+                &mut CurrentFrameIntraEdges::default(),
+                run,
+                check,
+            );
+        };
+        if timing {
+            for (lw, lh) in [
+                (2, 2),
+                (2, 3),
+                (3, 2),
+                (3, 3),
+                (3, 4),
+                (4, 2),
+                (4, 3),
+                (4, 4),
+                (4, 5),
+                (5, 3),
+                (5, 4),
+                (5, 5),
+                (6, 6),
+            ] {
+                case(block(lw, lh), 17, 17);
+            }
+            case(block(4, 5), sw - 5, sh - 3);
+            for (x, y) in [(0, 17), (17, 0), (0, 0)] {
+                case(block(3, 3), x, y);
+            }
+        } else {
+            for lw in 2..=6 {
+                for lh in 2..=6 {
+                    for n in 1..=64 {
+                        for (x, y) in [
+                            (sw - n, sh - n),
+                            (0, sh - n),
+                            (sw - n, sh - (65 - n)),
+                            (sw - n, 0),
+                            (0, 0),
+                        ] {
+                            case(block(lw, lh), x, y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn workspace_dc_edges_clip_and_reset() {
+    check_workspace_edges::<u8>(BitDepth::Eight, false);
+    check_workspace_edges::<u16>(BitDepth::Ten, false);
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_workspace_dc_edges() {
+    check_workspace_edges::<u8>(BitDepth::Eight, true);
+    check_workspace_edges::<u16>(BitDepth::Ten, true);
+}

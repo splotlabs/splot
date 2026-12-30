@@ -344,9 +344,7 @@ fn cell<const W: usize, const H: usize, const V: usize, const C: bool>(
                     let [a, b] = g.map(|idx| vreinterpretq_s16_u8(vqtbl2q_u8(table, idx)));
                     sums32::<H>(h_weights, |k| slide(a, b, k))
                 } else if let Some(line) = src.and_then(<[u16]>::first_chunk::<16>) {
-                    sums32::<H>(h_weights, |k| {
-                        vreinterpretq_s16_u16(u16x8::from_slice(t, &line[k..k + 8]).into())
-                    })
+                    sums32::<H>(h_weights, shifted(t, line))
                 } else {
                     (vdupq_n_s32(0), vdupq_n_s32(0))
                 };
@@ -694,6 +692,12 @@ fn widen(s: uint16x8_t) -> Sums {
 
 #[inline]
 #[target_feature(enable = "neon")]
+fn shifted(t: Neon, line: &[u16; 16]) -> impl Fn(usize) -> int16x8_t {
+    move |k| vreinterpretq_s16_u16(u16x8::from_slice(t, &line[k..k + 8]).into())
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
 fn row8(t: Neon, row: &[u16]) -> Option<int16x8_t> {
     Some(vreinterpretq_s16_u16(
         u16x8::load_array_ref(t, row.first_chunk::<8>()?).into(),
@@ -703,11 +707,7 @@ fn row8(t: Neon, row: &[u16]) -> Option<int16x8_t> {
 #[inline]
 #[target_feature(enable = "neon")]
 fn row16(t: Neon, row: &[u16]) -> Option<(int16x8_t, int16x8_t)> {
-    let c = row.first_chunk::<16>()?;
-    Some((
-        vreinterpretq_s16_u16(u16x8::load_array_ref(t, c.first_chunk()?).into()),
-        vreinterpretq_s16_u16(u16x8::load_array_ref(t, c.last_chunk()?).into()),
-    ))
+    Some((row8(t, row)?, row8(t, row.get(8..)?)?))
 }
 
 #[inline]
@@ -795,13 +795,12 @@ fn horizontal<const W: usize, const P: usize, O: WordOut>(
         return;
     }
     let line = |row: &[u16]| {
-        row16(t, row).map(|(a, b)| {
-            if P == 1 {
-                widen(bilinear(a, slide(a, b, 1), eighths))
-            } else {
-                round(sums32::<P>(weights, |k| slide(a, b, k)), round0)
-            }
-        })
+        if P == 1 {
+            let (a, b) = row16(t, row)?;
+            return Some(widen(bilinear(a, slide(a, b, 1), eighths)));
+        }
+        let tap = shifted(t, row.first_chunk()?);
+        Some(round(sums32::<P>(weights, tap), round0))
     };
     rows::strips::<u16, _, _, O, 0>(
         block,
@@ -895,7 +894,8 @@ fn two_pass<const W: usize, const H: usize, const V: usize, O: WordOut>(
         return;
     }
     let line = |row: &[u16]| {
-        row16(t, row).map(|(a, b)| narrow3(sums32::<H>(h_weights, |k| slide(a, b, k))))
+        let tap = shifted(t, row.first_chunk()?);
+        Some(narrow3(sums32::<H>(h_weights, tap)))
     };
     let v = |ph, ring: &[int16x8_t; 8], next| {
         sums32::<V>(v_weights, |k| ring_tap::<V>(ph, ring, next, k))

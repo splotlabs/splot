@@ -146,9 +146,13 @@ pub(super) fn section<T: ReconSample>(
     if let Some(token) = backend.neon_token() {
         let reference = reference.as_u8()?;
         if let Some(window) = Window::resolve(reference, origin, projected, params) {
-            return Some(neon::section(token, &window, shear, phases, round1));
+            return Some(neon::section(
+                token, backend, &window, shear, phases, round1,
+            ));
         }
-        return neon::clipped(token, reference, params, projected, shear, phases, round1);
+        return neon::clipped(
+            token, backend, reference, params, projected, shear, phases, round1,
+        );
     }
     let _ = (backend, reference, shear, phases, origin, params, round1);
     None
@@ -306,7 +310,7 @@ pub(super) fn put_row<T: ReconSample>(
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(token) = backend.neon_token() {
-        return neon::put_row(token, reference, placed, output);
+        return neon::put_row(token, backend, reference, placed, output);
     }
     let _ = (backend, placed, output);
     0
@@ -528,6 +532,7 @@ mod neon {
     use crate::warp_prediction::{INTER_ROUND0, INTER_ROUND1_NON_COMPOUND};
     use core::arch::aarch64::*;
     use fearless_simd::{Neon, SimdBase, SimdCombine, SimdFrom, SimdInto, i16x8, i32x4, u8x16};
+    use splot_core::simd::SimdBackend;
 
     const fn column_pair(first: usize) -> [u8; 16] {
         let mut out = [0; 16];
@@ -549,10 +554,10 @@ mod neon {
 
     fearless_simd::kernel! {
         #[inline]
-        pub(super) fn section(t: Neon, window: &Window<'_>, shear: [i32; 4], phases: [i32; 2], round1: u32) -> [[i32; 8]; 8] {
+        pub(super) fn section(t: Neon, backend: SimdBackend, window: &Window<'_>, shear: [i32; 4], phases: [i32; 2], round1: u32) -> [[i32; 8]; 8] {
             let shift = vdupq_n_s32(-(round1 as i32));
             let mut out = [[0i32; 8]; 8];
-            for (out, [low, high]) in out.iter_mut().zip(dot::run(t, Sums(window, shear, phases))) {
+            for (out, [low, high]) in out.iter_mut().zip(dot::run(backend, Sums(window, shear, phases))) {
                 let (lo, hi): (i32x4<Neon>, i32x4<Neon>) = (vrshlq_s32(low, shift).simd_into(t), vrshlq_s32(high, shift).simd_into(t));
                 lo.combine(hi).store_array(out);
             }
@@ -561,7 +566,7 @@ mod neon {
     }
 
     fearless_simd::kernel! {
-        pub(super) fn clipped(t: Neon, reference: &PlaneSlice<'_, u8>, params: &super::WarpPredictBlockParams, projected: &super::ProjectedCenter, shear: [i32; 4], phases: [i32; 2], round1: u32) -> Option<[[i32; 8]; 8]> {
+        pub(super) fn clipped(t: Neon, backend: SimdBackend, reference: &PlaneSlice<'_, u8>, params: &super::WarpPredictBlockParams, projected: &super::ProjectedCenter, shear: [i32; 4], phases: [i32; 2], round1: u32) -> Option<[[i32; 8]; 8]> {
             let width = reference.width();
             if width < 16 { return None; }
             let limit = (width - 1).min(i32::MAX as usize) as i64;
@@ -573,17 +578,17 @@ mod neon {
                 let y = (i64::from(projected.y4_int) + i as i64 - 7).clamp(i64::from(params.first_y), i64::from(params.last_y));
                 u8x16::<Neon>::simd_from(t, vqtbl1q_u8(u8x16::load_array_ref(t, reference.row(y as usize).get(start..)?.first_chunk::<16>()?).into(), indices)).store_array(out);
             }
-            Some(section(t, &Window { rows: samples.as_flattened(), column: 0, stride: 16 }, shear, phases, round1))
+            Some(section(t, backend, &Window { rows: samples.as_flattened(), column: 0, stride: 16 }, shear, phases, round1))
         }
     }
 
     fearless_simd::kernel! {
         #[inline]
-        pub(super) fn put_row(t: Neon, reference: &PlaneSlice<'_, u8>, placed: Placed<'_>, output: &mut [u8]) -> u64 {
+        pub(super) fn put_row(_t: Neon, backend: SimdBackend, reference: &PlaneSlice<'_, u8>, placed: Placed<'_>, output: &mut [u8]) -> u64 {
             const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
             let (_, shear, _, stride) = placed;
             sections(reference, placed, output, |window, phases, target| {
-                for (row, [low, high]) in dot::run(t, Sums(window, shear, phases)).into_iter().enumerate() {
+                for (row, [low, high]) in dot::run(backend, Sums(window, shear, phases)).into_iter().enumerate() {
                     let words = vcombine_u16(vqrshrun_n_s32::<ROUND1>(low), vqrshrun_n_s32::<ROUND1>(high));
                     let line = vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovn_u16(words)));
                     if let Some(slot) = target.get_mut(row * stride..).and_then(<[u8]>::first_chunk_mut::<8>) {

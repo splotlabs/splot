@@ -83,7 +83,7 @@ impl<'a> Implementation<'a> {
         }
     }
 
-    fn production(mut self) -> Self {
+    pub(in crate::kernels) fn production(mut self) -> Self {
         self.boundary = Boundary::Production;
         self
     }
@@ -126,7 +126,7 @@ impl<F: FnOnce() -> u64> Workload<F> {
         }
     }
 
-    fn checked<'a, S, R>(
+    pub(in crate::kernels) fn checked<'a, S, R>(
         &self,
         name: &str,
         implementation: impl Into<Implementation<'a>>,

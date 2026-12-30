@@ -10,9 +10,9 @@ use super::{
 use super::{eight_bit::neon, rows::Put};
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 #[cfg(target_arch = "aarch64")]
-use fearless_simd::Neon;
-#[cfg(target_arch = "aarch64")]
 use neon::dot::{FamilyInfo, family_info, for_each_registered};
+#[cfg(target_arch = "aarch64")]
+use splot_core::simd::SimdBackend;
 use std::{fmt::Debug, hint::black_box, ops::BitXor};
 #[cfg(target_arch = "x86_64")]
 mod x86;
@@ -44,7 +44,7 @@ fn guarded<T: Copy>(
 struct MotionCase<'a> {
     label: &'a str,
     direction: &'a str,
-    filter: &'a str,
+    filter: InterpolationFilter,
     phase: [i32; 2],
     second_x: i32,
     forward: i32,
@@ -133,7 +133,7 @@ impl MotionCase<'_> {
             _ => format!(r#", "operation":"{op}","forward":{}{sec_s}"#, self.forward),
         };
         let desc = format!(
-            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{bw},{bh}],"direction":"{}","filter":"{}","source_shape":[{SOURCE},{SOURCE}],"source_stride":{SOURCE},"start_q10":[{px},{py}],"destination_stride":{st},"destination_offset":1,"seed":193,"guard":{guard:?},"pixels_per_call":{}{extra}}}"#,
+            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{bw},{bh}],"direction":"{}","filter":"{:?}","source_shape":[{SOURCE},{SOURCE}],"source_stride":{SOURCE},"start_q10":[{px},{py}],"destination_stride":{st},"destination_offset":1,"seed":193,"guard":{guard:?},"pixels_per_call":{}{extra}}}"#,
             self.direction,
             self.filter,
             bw * bh * (1 + usize::from(pair))
@@ -178,11 +178,10 @@ impl MotionCase<'_> {
 #[cfg(target_arch = "aarch64")]
 fn exercise_strips(
     case: &MotionCase<'_>,
-    tok: Neon,
+    backend: SimdBackend,
     block: &Block<'_, u8>,
     pixels: &[u16],
     preds: &[i32],
-    extra: bool,
 ) {
     let (blk, st, bytes) = (black_box(block), case.stride, case.pixels(pixels));
     let job = &neon::Strip(
@@ -196,34 +195,29 @@ fn exercise_strips(
     let disp = if vert { "fallback-control" } else { "dispatch" };
     case.check(
         "byte-put",
-        (disp, family_info(job), true),
-        (&bytes, true),
-        |out| neon::put(tok, black_box(blk), out, st),
+        (disp, family_info(backend, job), true),
+        (&bytes, ()),
+        |out| neon::put(backend, black_box(blk), out, st),
     );
-    if vert {
-        return;
-    }
-    for_each_registered!(job, |info, fam| {
+    for_each_registered!(backend, job, |info, fam| {
         case.check(
             "byte-put",
             (info.variant, info, false),
             (&bytes, ()),
             |output| {
-                fam.run(tok, neon::Strip(blk, &mut Put { output, stride: st }));
+                fam.run(neon::Strip(blk, &mut Put { output, stride: st }));
             },
         );
-        if extra {
-            exercise_sinks(
-                case,
-                preds,
-                (info.variant, info.isa),
-                |op| format!("subpel.{op}.strips.neon.{}", info.variant),
-                |sink| {
-                    super::eight_bit::with_byte_sink!(sink, blk.w, |out| fam
-                        .run(tok, neon::Strip(blk, out)));
-                },
-            );
-        }
+        exercise_sinks(
+            case,
+            preds,
+            (info.variant, info.isa),
+            |op| format!("subpel.{op}.strips.neon.{}", info.variant),
+            |sink| {
+                super::eight_bit::with_byte_sink!(sink, blk.w, |out| fam
+                    .run(neon::Strip(blk, out)));
+            },
+        );
     });
 }
 
@@ -276,7 +270,7 @@ fn exercise_sinks(
 #[cfg(target_arch = "aarch64")]
 fn exercise_compound<const CELL: bool>(
     case: &MotionCase<'_>,
-    tok: Neon,
+    backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
     preds: [&[i32]; 2],
     windows: [Window; 2],
@@ -290,38 +284,44 @@ fn exercise_compound<const CELL: bool>(
     };
     case.check(
         op,
-        ("dispatch", family_info(job), true),
-        (&exp, true),
+        ("dispatch", family_info(backend, job), true),
+        (&exp, ()),
         |out| {
             if CELL {
-                neon::compound_cell(tok, [blks], FORWARD, [(out, st)])
+                neon::compound_cell(backend, [blks], FORWARD, [(out, st)]);
             } else {
-                neon::compound_strips(tok, [blks], FORWARD, [(out, st)])
+                neon::compound_strips(backend, [blks], FORWARD, [(out, st)]);
             }
         },
     );
-    for_each_registered!(job, |info, fam| {
+    for_each_registered!(backend, job, |info, fam| {
         case.check(op, (info.variant, info, false), (&exp, ()), |out| {
-            fam.run(tok, neon::Compound::<CELL, 1>([blks], FORWARD, [(out, st)]));
+            fam.run(neon::Compound::<CELL, 1>([blks], FORWARD, [(out, st)]));
         });
     });
     if !CELL {
         return;
     }
-    let ([bw, _], src, [px, py]) = (case.dimensions, blks[0].source, case.phase);
+    exercise_windows(case, backend, blks[0].source, windows, &exp);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn exercise_windows(
+    case: &MotionCase<'_>,
+    backend: SimdBackend,
+    src: &[u8],
+    windows: [Window; 2],
+    exp: &[u8],
+) {
+    let ([bw, _], st, [px, py]) = (case.dimensions, case.stride, case.phase);
     let (wins, refs) = ([&windows[0], &windows[1]], [(src, GEOMETRY); 2]);
     let wjob = &neon::Windows(refs, wins, [BOUNDS; 2], FORWARD, &mut [], st);
-    for_each_registered!(wjob, |info, fam| {
+    for_each_registered!(backend, wjob, |info, fam| {
         case.check(
             "cell-windows",
             (info.variant, info, false),
-            (&exp, true),
-            |out| {
-                fam.run(
-                    tok,
-                    neon::Windows(refs, wins, [BOUNDS; 2], FORWARD, out, st),
-                )
-            },
+            (exp, true),
+            |out| fam.run(neon::Windows(refs, wins, [BOUNDS; 2], FORWARD, out, st)),
         );
     });
     let placements = [px, px + case.second_x].map(|x| ([x, py], BOUNDS));
@@ -329,25 +329,25 @@ fn exercise_compound<const CELL: bool>(
     let prog = neon::Program {
         planes: [None, None],
         geometry: [GEOMETRY; 2],
-        filter: usize::from(InterpolationFilter::EightTap.pass_index(bw as u32)),
+        filter: usize::from(case.filter.pass_index(bw as u32)),
         frame: None,
         cells: &cells,
         forward: FORWARD,
     };
     let mut adm = [[0; 4]; 2];
     let pjob = &neon::Programs(neon::Program { ..prog }, bw, &mut adm);
-    for_each_registered!(pjob, |info, fam| {
+    for_each_registered!(backend, pjob, |info, fam| {
         case.check(
             "cell-program",
             (info.variant, info, false),
-            (&exp, [[1, 0, 0, 0], [0; 4]]),
+            (exp, [[1, 0, 0, 0], [0; 4]]),
             |out| {
                 let mut wr = [[0; 4]; 2];
                 let pr = neon::Program {
                     planes: [Some(([src; 2], out, st)), None],
                     ..prog
                 };
-                fam.run(tok, neon::Programs(pr, bw, &mut wr));
+                fam.run(neon::Programs(pr, bw, &mut wr));
                 wr
             },
         );
@@ -357,7 +357,7 @@ fn exercise_compound<const CELL: bool>(
 #[cfg(target_arch = "aarch64")]
 fn exercise_pair(
     case: &MotionCase<'_>,
-    tok: Neon,
+    backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
     pixels: [&[u16]; 2],
 ) {
@@ -380,32 +380,29 @@ fn exercise_pair(
             },
         ),
     ]);
-    for_each_registered!(job, |info, fam| {
+    for_each_registered!(backend, job, |info, fam| {
         case.check(
             "paired-put",
             (info.variant, info, false),
             (&exp, ()),
             |out| {
                 let (p0, p1) = out.split_at_mut(split);
-                fam.run(
-                    tok,
-                    neon::Strips([
-                        neon::Strip(
-                            lhs,
-                            &mut Put {
-                                output: p0,
-                                stride: st,
-                            },
-                        ),
-                        neon::Strip(
-                            rhs,
-                            &mut Put {
-                                output: &mut p1[1..],
-                                stride: st,
-                            },
-                        ),
-                    ]),
-                );
+                fam.run(neon::Strips([
+                    neon::Strip(
+                        lhs,
+                        &mut Put {
+                            output: p0,
+                            stride: st,
+                        },
+                    ),
+                    neon::Strip(
+                        rhs,
+                        &mut Put {
+                            output: &mut p1[1..],
+                            stride: st,
+                        },
+                    ),
+                ]));
             },
         );
     });
@@ -414,9 +411,8 @@ fn exercise_pair(
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_byte_put() {
+    use InterpolationFilter::{Bilinear, EightTap, EightTapSharp, EightTapSmooth};
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    #[cfg(target_arch = "aarch64")]
-    let tok = resolved.neon_token().unwrap();
     let mut seed = 193;
     let input: [u8; SOURCE * SOURCE] = std::array::from_fn(|i| match i % 16 {
         0 => 0,
@@ -429,37 +425,21 @@ fn kernel_timing_byte_put() {
         win.block(&input, SOURCE, win.origin(GEOMETRY, BOUNDS).unwrap())
     };
     let cases = [
-        (
-            "horizontal",
-            InterpolationFilter::EightTap,
-            "EightTap",
-            [320, 0],
-        ),
-        ("2d", InterpolationFilter::EightTap, "EightTap", [320, 640]),
-        (
-            "horizontal-sharp",
-            InterpolationFilter::EightTapSharp,
-            "EightTapSharp",
-            [320, 0],
-        ),
-        (
-            "2d-bilinear",
-            InterpolationFilter::Bilinear,
-            "Bilinear",
-            [320, 640],
-        ),
-        (
-            "vertical",
-            InterpolationFilter::EightTap,
-            "EightTap",
-            [0, 640],
-        ),
+        ("horizontal", EightTap, [320, 0]),
+        ("2d", EightTap, [320, 640]),
+        ("horizontal-sharp", EightTapSharp, [320, 0]),
+        ("2d-bilinear", Bilinear, [320, 640]),
+        ("vertical", EightTap, [0, 640]),
+        ("2d-sharp", EightTapSharp, [320, 640]),
+        ("2d-smooth", EightTapSmooth, [320, 640]),
+        ("vertical-sharp", EightTapSharp, [0, 640]),
+        ("mixed", EightTap, [64, 512]),
         #[cfg(target_arch = "aarch64")]
-        ("fullpel", InterpolationFilter::EightTap, "EightTap", [0, 0]),
+        ("fullpel", EightTap, [0, 0]),
     ];
     for (bw, bh) in [(4, 4), (8, 8), (16, 16), (32, 16)] {
-        for (dir, flt, fname, [dx, dy]) in cases {
-            if (dx == 0 && bw != 16) || (flt != InterpolationFilter::EightTap && bw < 8) {
+        for (dir, flt, [dx, dy]) in cases {
+            if (dx == 0 && dy == 0 && bw != 16) || (bw == 4 && flt == EightTapSharp) {
                 continue;
             }
             #[cfg(target_arch = "x86_64")]
@@ -472,7 +452,7 @@ fn kernel_timing_byte_put() {
             let case = MotionCase {
                 label: &format!("subpel/8/{bw}x{bh}/{dir}"),
                 direction: dir,
-                filter: fname,
+                filter: flt,
                 phase: [params.start_x, params.start_y],
                 second_x: if dir == "fullpel" { 1024 } else { SECOND_X },
                 forward: FORWARD,
@@ -505,8 +485,8 @@ fn kernel_timing_byte_put() {
                         "compound-fullpel",
                         ("neon", "subpel.compound.fullpel.neon", false),
                         KernelSource::NativeSimd("neon"),
-                        (&exp, true),
-                        |out| neon::compound_fullpel(tok, blks, forward, out, sub.stride),
+                        (&exp, ()),
+                        |out| neon::compound_fullpel(resolved, blks, forward, out, sub.stride),
                     );
                 }
                 continue;
@@ -519,16 +499,32 @@ fn kernel_timing_byte_put() {
             }
             let preds = reference_subpel_compound(&words, SOURCE, SOURCE, &params);
             #[cfg(target_arch = "aarch64")]
-            exercise_strips(
-                &case,
-                tok,
-                &blk,
-                &pixels,
-                &preds,
-                (bw, flt, dy) == (16, InterpolationFilter::EightTap, 0)
-                    || (bw, flt, dy) == (8, InterpolationFilter::EightTap, 640),
-            );
-            if dx != 0 && flt == InterpolationFilter::EightTap {
+            exercise_strips(&case, resolved, &blk, &pixels, &preds);
+            #[cfg(target_arch = "aarch64")]
+            if bw <= 8 {
+                let origin = 62 << 10;
+                let phase = [origin + dx, origin + dy];
+                let clamped = MotionCase {
+                    label: &format!("{}/clamped", case.label),
+                    phase,
+                    ..case
+                };
+                let starts = [0, SECOND_X].map(|x| [phase[0] + x, phase[1]]);
+                let wins = starts.map(|start| Window::new(flt, bw, bh, start));
+                let refs = starts.map(|[start_x, start_y]| {
+                    let p = crate::subpel_mc::SubpelPredictParams {
+                        start_x,
+                        start_y,
+                        ..params
+                    };
+                    reference_subpel_compound(&words, SOURCE, SOURCE, &p)
+                });
+                let expected = clamped.compound_pixels(refs.each_ref().map(Vec::as_slice));
+                exercise_windows(&clamped, resolved, &input, wins, &expected);
+            }
+            if (dx != 0 && flt == InterpolationFilter::EightTap)
+                || (cfg!(target_arch = "aarch64") && bw <= 8)
+            {
                 params.start_x += SECOND_X;
                 let oth = mk_blk(bw, bh, flt, [params.start_x, params.start_y]);
                 let opreds = reference_subpel_compound(&words, SOURCE, SOURCE, &params);
@@ -554,13 +550,13 @@ fn kernel_timing_byte_put() {
                         "The 4x4 fixture must admit both cell inputs."
                     );
                     if cell {
-                        exercise_compound::<true>(&case, tok, blks, pair, wins);
+                        exercise_compound::<true>(&case, resolved, blks, pair, wins);
                     } else {
-                        exercise_compound::<false>(&case, tok, blks, pair, wins);
+                        exercise_compound::<false>(&case, resolved, blks, pair, wins);
                     }
                     if bw == 16 {
                         let opx = reference_subpel(&words, SOURCE, SOURCE, &params);
-                        exercise_pair(&case, tok, blks, [&pixels, &opx]);
+                        exercise_pair(&case, resolved, blks, [&pixels, &opx]);
                     }
                 }
             }
