@@ -9,7 +9,7 @@ use crate::test_backend;
 fn kernel_timing_wiener_luma_packed_rows() {
     use super::super::{
         CELL_REACH, LUMA_WINDOW_ROWS, LumaTaps, WienerNsLumaFilter, WienerNsLumaScratch,
-        filter_luma_cell_groups, prepare_luma_padded, tests::reference_luma,
+        filter_luma_cell_groups, prepare_luma_classes, tests::reference_luma,
     };
     use crate::BitDepth;
     use crate::kernel_timing::{Fixture, KernelSource, fingerprint};
@@ -47,15 +47,15 @@ fn kernel_timing_wiener_luma_packed_rows() {
         coeffs_by_class: &coeffs,
     };
     let mut prepared = WienerNsLumaScratch::default();
-    let context = prepare_luma_padded(
-        backend,
-        H * STRIDE,
-        &filter,
-        (&rows, 0),
-        layout,
-        &mut prepared,
-    )
-    .unwrap();
+    let (_, pad_w, max_sample, use_eight) =
+        prepare_luma_classes(backend, H * STRIDE, &filter, layout, &mut prepared).unwrap();
+    let staged = use_eight
+        && prepared.eight_bit.stage(
+            backend,
+            |idx| rows.get(idx).and_then(|r| r.get(..pad_w)),
+            W,
+            H,
+        );
     let mut expected = [GUARD; H * STRIDE + 2];
     reference_luma(&mut expected[1..], &filter, Some(&cells), &rows);
     let hash = fingerprint(
@@ -81,7 +81,7 @@ fn kernel_timing_wiener_luma_packed_rows() {
     };
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = packed_token(backend) {
-        assert!(context.eight_bit);
+        assert!(staged);
         crate::kernel_timing::checked_case(
             LABEL,
             &fixture,
@@ -117,7 +117,7 @@ fn kernel_timing_wiener_luma_packed_rows() {
             width: W,
             height: H,
             stride: STRIDE,
-            max_sample: context.max_sample,
+            max_sample,
         },
         &fixture,
         &grouped_desc,
@@ -132,7 +132,7 @@ fn kernel_timing_wiener_luma_packed_rows() {
                 (0, W),
                 &prepared.prepared_classes,
                 layout,
-                (context.max_sample, &flat),
+                (max_sample, &flat),
             )
             .unwrap()
                 == W

@@ -42,19 +42,10 @@ const QUANT_TABLE_BITS: u32 = 3;
 const PC_WIENER_LEAD: isize = 1;
 const PC_WIENER_NORMALIZER: [i32; PC_WIENER_NUM_FEATURES + 1] = [0, 3739, 3273, 3074, 7];
 const PC_WIENER_PREC_BITS: u32 = 7;
+#[rustfmt::skip]
 const PC_WIENER_CONFIG: [(isize, isize); 12] = [
-    (1, 0),
-    (0, 1),
-    (2, 0),
-    (0, 2),
-    (1, 1),
-    (-1, 1),
-    (2, 1),
-    (2, -1),
-    (1, 2),
-    (1, -2),
-    (3, 0),
-    (0, 3),
+    (1, 0), (0, 1), (2, 0), (0, 2), (1, 1), (-1, 1),
+    (2, 1), (2, -1), (1, 2), (1, -2), (3, 0), (0, 3),
 ];
 const MODE_WEIGHTS: [[i32; 3]; PC_WIENER_NUM_FEATURES] = [
     [-527, 15325, 321],
@@ -212,21 +203,19 @@ fn classify_grid_geometry(
     cell_cols: usize,
     cell_rows: usize,
 ) -> Result<ClassifyGridGeometry> {
-    let feature_span = |cells: usize, ctx| {
+    let span = |cells: usize, ctx| {
         (cells - 1)
             .checked_mul(PC_WIENER_BLOCK_SIZE)
             .and_then(|s| s.checked_add(PC_WIENER_FEATURE_WINDOW_SIDE))
             .ok_or(ovf(ctx))
     };
-    let feature_width = feature_span(cell_cols, "PC-Wiener feature-grid width")?;
-    let feature_height = feature_span(cell_rows, "PC-Wiener feature-grid height")?;
+    let feature_width = span(cell_cols, "PC-Wiener feature-grid width")?;
+    let feature_height = span(cell_rows, "PC-Wiener feature-grid height")?;
     let feature_start_x = coordinate_add(params.x, -PC_WIENER_LEAD, "PC-Wiener grid x")?;
     let feature_start_y = coordinate_add(params.y, -PC_WIENER_LEAD, "PC-Wiener grid y")?;
-    let feature_last_x = coordinate_add(
-        feature_start_x,
-        usize_to_isize(feature_width - 1, "PC-Wiener feature-grid last column")?,
-        "PC-Wiener feature-grid last x",
-    )?;
+    let last_col = usize_to_isize(feature_width - 1, "PC-Wiener feature-grid last column")?;
+    let feature_last_x =
+        coordinate_add(feature_start_x, last_col, "PC-Wiener feature-grid last x")?;
     let block_end_plus_two = usize_to_isize(
         params
             .block_end_x
@@ -277,11 +266,10 @@ fn padded_source_region<'a, T: ReconSample>(
         .checked_sub(origin_y)
         .and_then(|r| usize::try_from(r).ok())
         .ok_or(bounds_err("PC-Wiener padded source row"))?;
-    let sliced = rows
-        .get(region_row..)
+    rows.get(region_row..)
         .filter(|s| rows_cover(s, region_col, geo.source_height, geo.source_width))
-        .ok_or(bounds_err("PC-Wiener padded source rows"))?;
-    Ok((sliced, region_col))
+        .map(|s| (s, region_col))
+        .ok_or(bounds_err("PC-Wiener padded source rows"))
 }
 
 fn classify_grid_from_cache(
@@ -317,8 +305,10 @@ fn classify_grid_from_cache(
         )?;
         scratch.qval_cache_key = Some(key);
     }
-    let lut = &scratch.luts[usize::from(scratch.recent_lut)].1;
-    let offsets_cache = &scratch.qval_offsets;
+    let (lut, offsets_cache) = (
+        &scratch.luts[usize::from(scratch.recent_lut)].1,
+        &scratch.qval_offsets,
+    );
     let cell_count = cell_cols
         .checked_mul(cell_rows)
         .ok_or(ovf("PC-Wiener classification-grid cell count"))?;
@@ -326,13 +316,14 @@ fn classify_grid_from_cache(
         .try_reserve_exact(cell_count)
         .map_err(|_| crate::error::alloc_err(PlaneId::Y, "PC-Wiener classification-grid"))?;
     output.resize(cell_count, 0);
-    let first_x = usize::try_from(params.x)
+    let bad_span = usize::try_from(params.x)
         .ok()
-        .filter(|x| x.is_multiple_of(4));
-    if first_x.is_none_or(|x| {
-        (x >> 6) << 6 != params.block_start_x
-            || params.block_end_x < ((x + 4 * (cell_cols - 1)) >> 6) << 6
-    }) {
+        .filter(|x| x.is_multiple_of(4))
+        .is_none_or(|x| {
+            (x >> 6) << 6 != params.block_start_x
+                || params.block_end_x < ((x + 4 * (cell_cols - 1)) >> 6) << 6
+        });
+    if bad_span {
         return Err(bounds_err("PC-Wiener block span"));
     }
     let skip_sums = skip_windows(&mut scratch.skip_sums)?;
@@ -350,28 +341,28 @@ fn classify_grid_from_cache(
     let tables = (offsets_cache, lut);
     let rows_missing = || len_err(row_count, 0);
     splot_core::with_simd!(backend, simd => {
-        let build_row = |buf: &mut [u16], slot: usize, pooled_row: usize| -> Result<()> { splot_core::in_scope!(simd, {
-            let planes = buf
-                .get_mut(3 * slot * plane_width..(3 * slot + 3) * plane_width)
-                .ok_or_else(rows_missing)?;
-            let (vertical, rest) = planes.split_at_mut(plane_width);
-            let (anti_diag, diag) = rest.split_at_mut(plane_width);
-            let base = 2 * pooled_row;
-            let src_missing = || len_err(geo.source_width, 0);
-            match source_rows {
-                crate::loop_restoration::SampleRows::U8(r) => {
-                    let row = |i| row_slice(r, col, base + i, geo.source_width).ok_or_else(src_missing);
-                    let rows = [row(0)?, row(1)?, row(2)?, row(3)?];
-                    pooled_feature_row(simd, rows, [vertical, anti_diag, diag], &plan)
+        let build_row = |buf: &mut [u16], slot: usize, pooled_row: usize| -> Result<()> {
+            splot_core::in_scope!(simd, {
+                let planes = buf
+                    .get_mut(3 * slot * plane_width..(3 * slot + 3) * plane_width)
+                    .ok_or_else(rows_missing)?;
+                let (v, rest) = planes.split_at_mut(plane_width);
+                let (a, d) = rest.split_at_mut(plane_width);
+                let base = 2 * pooled_row;
+                let miss = || len_err(geo.source_width, 0);
+                macro_rules! run {
+                    ($r:expr) => {{
+                        let row = |i| row_slice($r, col, base + i, geo.source_width).ok_or_else(miss);
+                        pooled_feature_row(simd, [row(0)?, row(1)?, row(2)?, row(3)?], [v, a, d], &plan)
+                    }};
                 }
-                crate::loop_restoration::SampleRows::U16(r) => {
-                    let row = |i| row_slice(r, col, base + i, geo.source_width).ok_or_else(src_missing);
-                    let rows = [row(0)?, row(1)?, row(2)?, row(3)?];
-                    pooled_feature_row(simd, rows, [vertical, anti_diag, diag], &plan)
+                match source_rows {
+                    crate::loop_restoration::SampleRows::U8(r) => run!(r),
+                    crate::loop_restoration::SampleRows::U16(r) => run!(r),
                 }
-            }
-            .ok_or_else(rows_missing)
-        }) };
+                .ok_or_else(rows_missing)
+            })
+        };
         build_row(feature_buf, 0, 0)?;
         for (cell_row, (cells, row_sums)) in out_buf
             .chunks_mut(cell_cols)
@@ -760,18 +751,8 @@ fn finish_class_lanes<S: Simd>(
         input += qval(product + rounding(feature)) << (9 - 3 * feature as u32);
     }
     let inputs: [i32; 8] = input.into();
-    let class = |input: i32| lut[input as usize % PC_WIENER_LUT_INPUTS];
-    match cells.first_chunk_mut::<8>() {
-        Some(full) => {
-            for (cell, input) in full.iter_mut().zip(inputs) {
-                *cell = class(input);
-            }
-        }
-        None => {
-            for (cell, input) in cells.iter_mut().zip(inputs) {
-                *cell = class(input);
-            }
-        }
+    for (cell, input) in cells.iter_mut().zip(inputs) {
+        *cell = lut[input as usize % PC_WIENER_LUT_INPUTS];
     }
 }
 
@@ -806,18 +787,41 @@ pub fn pc_wiener_subclass_table(
     num_classes: usize,
     filter_set_index: usize,
 ) -> Result<&'static [u8; PC_WIENER_LUT_CLASSES]> {
-    const TARGETS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+    static PACKED: [[[u8; PC_WIENER_LUT_CLASSES / 2]; 8]; 4] = {
+        let (mut out, mut i) = ([[[0u8; PC_WIENER_LUT_CLASSES / 2]; 8]; 4], 0);
+        let (src, dst) = (
+            PC_WIENER_SUB_CLASSIFY2.as_flattened().as_flattened(),
+            out.as_flattened_mut().as_flattened_mut(),
+        );
+        while i < dst.len() {
+            dst[i] = src[2 * i] | (src[2 * i + 1] << 4);
+            i += 1;
+        }
+        out
+    };
+    static EXPANDED: std::sync::LazyLock<Box<[[[u8; PC_WIENER_LUT_CLASSES]; 8]; 4]>> =
+        std::sync::LazyLock::new(|| {
+            let mut out = Box::new([[[0u8; PC_WIENER_LUT_CLASSES]; 8]; 4]);
+            let dst = out
+                .as_flattened_mut()
+                .as_flattened_mut()
+                .chunks_exact_mut(2);
+            for (d, &b) in dst.zip(PACKED.as_flattened().as_flattened()) {
+                (d[0], d[1]) = (b & 0xF, b >> 4);
+            }
+            out
+        });
     let full = PC_WIENER_SUB_CLASSIFY
         .get(filter_set_index)
         .ok_or(bounds_err("PC-Wiener subclass table index"))?;
     if num_classes == PC_WIENER_FULL_CLASSES {
         return Ok(full);
     }
-    let target_index = TARGETS
+    let idx = [1, 2, 3, 4, 6, 8, 12, 16]
         .iter()
         .position(|&c| c == num_classes)
         .ok_or(bounds_err("PC-Wiener subclass target count"))?;
-    Ok(&PC_WIENER_SUB_CLASSIFY2[filter_set_index][target_index])
+    Ok(&EXPANDED[filter_set_index][idx])
 }
 
 struct PcWienerPaddedFilterSetup {
@@ -826,12 +830,10 @@ struct PcWienerPaddedFilterSetup {
 }
 
 #[cold]
-fn prepare_pc_wiener_padded_filter<T: ReconSample>(
+fn prepare_pc_wiener_filter(
     output_len: usize,
     params: &PcWienerFilter<'_>,
-    source: (&[&[T]], usize),
-) -> Result<PcWienerPaddedFilterSetup> {
-    validate_sample_type::<T>(params.bit_depth)?;
+) -> Result<(PcWienerPaddedFilterSetup, usize, usize)> {
     if params.width == 0 || params.height == 0 || params.output_stride < params.width {
         return Err(bounds_err("PC-Wiener filter geometry"));
     }
@@ -839,49 +841,46 @@ fn prepare_pc_wiener_padded_filter<T: ReconSample>(
         .width
         .checked_mul(params.height)
         .ok_or(ovf("PC-Wiener filter sample count"))?;
-    let output_expected = (params.height - 1)
+    let expected = (params.height - 1)
         .checked_mul(params.output_stride)
         .and_then(|p| p.checked_add(params.width))
         .ok_or(ovf("PC-Wiener filter output length"))?;
-    if output_len < output_expected {
-        return Err(len_err(output_expected, output_len));
+    if output_len < expected {
+        return Err(len_err(expected, output_len));
     }
-    let subclass_count = params
+    let sub_n = params
         .width
         .div_ceil(PC_WIENER_BLOCK_SIZE)
         .checked_mul(params.height.div_ceil(PC_WIENER_BLOCK_SIZE))
         .ok_or(ovf("PC-Wiener subclass count"))?;
-    if params.subclasses.len() < subclass_count {
-        return Err(len_err(subclass_count, params.subclasses.len()));
+    if params.subclasses.len() < sub_n {
+        return Err(len_err(sub_n, params.subclasses.len()));
     }
     let classes = PC_WIENER_CLASSES
         .get(params.filter_set_index)
         .ok_or(bounds_err("PC-Wiener filter set index"))?;
-    if usize::from(
-        params.subclasses[..subclass_count]
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(0),
-    ) >= PC_WIENER_FULL_CLASSES
+    if params.subclasses[..sub_n]
+        .iter()
+        .any(|&c| usize::from(c) >= PC_WIENER_FULL_CLASSES)
     {
         return Err(bounds_err("PC-Wiener filter index"));
     }
-    let padded_width = params
+    let pad_w = params
         .width
         .checked_add(2 * PC_WIENER_FILTER_TAP_RADIUS)
         .ok_or(ovf("PC-Wiener padded width"))?;
-    let padded_rows = params
+    let pad_h = params
         .height
         .checked_add(2 * PC_WIENER_FILTER_TAP_RADIUS)
         .ok_or(ovf("PC-Wiener padded height"))?;
-    if !rows_cover(source.0, source.1, padded_rows, padded_width) {
-        return Err(bounds_err("PC-Wiener padded source rows"));
-    }
-    Ok(PcWienerPaddedFilterSetup {
-        classes,
-        max_sample: params.bit_depth.max_sample(),
-    })
+    Ok((
+        PcWienerPaddedFilterSetup {
+            classes,
+            max_sample: params.bit_depth.max_sample(),
+        },
+        pad_h,
+        pad_w,
+    ))
 }
 
 /// Applies the fixed AV2 § 7.20.4 PC-Wiener filter from padded range-checked rows `(rows, col)`.
@@ -895,7 +894,11 @@ pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
     (rows, col): (CheckedRows<'_, T>, usize),
 ) -> Result<()> {
     let source = (rows.for_depth(params.bit_depth)?, col);
-    let setup = prepare_pc_wiener_padded_filter(output.len(), params, source)?;
+    validate_sample_type::<T>(params.bit_depth)?;
+    let (setup, padded_rows, padded_width) = prepare_pc_wiener_filter(output.len(), params)?;
+    if !rows_cover(source.0, source.1, padded_rows, padded_width) {
+        return Err(bounds_err("PC-Wiener padded source rows"));
+    }
 
     if let Some(destination) = T::u16_slice_mut(output) {
         return filter_pc_wiener_padded(backend, destination, params, source, T::u16_slice, &setup);
@@ -978,16 +981,17 @@ fn filter_pc_wiener_padded<
             let mut stop = end;
             #[cfg(target_arch = "x86_64")]
             if let Some((t, classes)) = bytes {
+                let out = (
+                    &mut destination[row * params.output_stride..],
+                    params.output_stride,
+                );
                 c0 = bytes::filter_groups(
                     t,
                     &byte_window,
                     group,
                     (c0, end),
                     (row_subclasses, classes),
-                    (
-                        &mut destination[row * params.output_stride..],
-                        params.output_stride,
-                    ),
+                    out,
                 );
                 if c0 + bytes::LANES <= end {
                     stop = c0 + bytes::LANES;
@@ -1012,13 +1016,8 @@ fn filter_pc_wiener_padded<
                 let uniform = cells == [cells[0]; 4];
                 let mut run_end = group_col + 16;
                 while groups.peek() == Some(&run_end)
-                    && cells_at(run_end).is_some_and(|next| {
-                        if uniform {
-                            next == cells
-                        } else {
-                            next != [next[0]; 4]
-                        }
-                    })
+                    && cells_at(run_end)
+                        .is_some_and(|n| if uniform { n == cells } else { n != [n[0]; 4] })
                 {
                     groups.next();
                     run_end += 16;
@@ -1058,13 +1057,10 @@ fn filter_pc_wiener_padded<
                     let id = row_subclasses
                         .get(base_cell + offset)
                         .copied()
-                        .unwrap_or_else(|| row_subclasses[base_cell]);
+                        .unwrap_or(row_subclasses[base_cell]);
                     &setup.classes[usize::from(id) % PC_WIENER_FULL_CLASSES]
                 };
-                let weights = lr_madd::run_weights::<PcTaps>(
-                    backend,
-                    [cell_class(0), cell_class(1), cell_class(2), cell_class(3)],
-                );
+                let weights = lr_madd::run_weights::<PcTaps>(backend, [0, 1, 2, 3].map(cell_class));
                 let weights = &weights[..=PC_WIENER_CONFIG.len() / 2];
                 let mut padded_rows = [[T::default(); 22]; PC_WIENER_WINDOW_ROWS];
                 let mut lanes = [O::from_u16(0); 16];
@@ -1124,11 +1120,9 @@ fn qval_tx_skip_offsets(
     bit_depth: BitDepth,
 ) -> Result<[i32; PC_WIENER_NUM_FEATURES]> {
     let qstep_shift = QUANT_TABLE_BITS + 10;
-    let qstep = round2_i32(
-        i32::try_from(quantizer_value(qindex, 0, bit_depth))
-            .map_err(|_| ovf("PC-Wiener quantizer value"))?,
-        u32::from(bit_depth.bits() - 8),
-    );
+    let qval_raw = i32::try_from(quantizer_value(qindex, 0, bit_depth))
+        .map_err(|_| ovf("PC-Wiener quantizer value"))?;
+    let qstep = round2_i32(qval_raw, u32::from(bit_depth.bits() - 8));
     let prod = round2_i32(
         tx_skip
             .checked_mul(qstep)
@@ -1154,21 +1148,20 @@ fn qval_tx_skip_offsets(
     Ok(offsets)
 }
 
-fn validate_params(params: &PcWienerClassifyParams) -> Result<()> {
+fn validate_params(p: &PcWienerClassifyParams) -> Result<()> {
     for (bad, ctx) in [
-        (params.block_start_x > params.block_end_x, "block x range"),
+        (p.block_start_x > p.block_end_x, "block x range"),
         (
-            params.luma_stripe_start_y > params.luma_stripe_end_y,
+            p.luma_stripe_start_y > p.luma_stripe_end_y,
             "stripe y range",
         ),
-        (params.tile_start_y > params.tile_end_y, "tile y range"),
+        (p.tile_start_y > p.tile_end_y, "tile y range"),
     ] {
         if bad {
             return Err(bounds_err(ctx));
         }
     }
-    usize_to_isize(params.block_end_x, "PC-Wiener block end x")?;
-    Ok(())
+    usize_to_isize(p.block_end_x, "PC-Wiener block end x").map(drop)
 }
 
 #[inline]

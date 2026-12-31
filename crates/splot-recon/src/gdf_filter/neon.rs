@@ -7,11 +7,11 @@ use core::arch::aarch64::*;
 
 use fearless_simd::{Neon, Simd, i32x8, kernel, prelude::*, u8x16, u16x8, u16x16};
 
-use splot_core::tables::loop_restoration::{GDF_ALPHA, GDF_WEIGHT};
+use splot_core::tables::loop_restoration::GDF_WEIGHT;
 
 use super::{
     ErrorRows, GDF_COORDS, GdfRunConfig, GdfSymParams, LINEAR_RANGE, RowPairs, TAP_REACH,
-    TILE_SPAN, TILE_STRIDE, TiledWindow, window_range,
+    TILE_SPAN, TILE_STRIDE, TiledWindow, gdf_tables, window_range,
 };
 
 const OUTER_TAPS: [usize; 4] = [0, 1, 12, 13];
@@ -50,8 +50,9 @@ pub(super) struct LaneParams {
 
 impl LaneParams {
     pub(super) fn new(block: &GdfRunConfig, scale: i16) -> Self {
-        let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
-        let table = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
+        let gdf = gdf_tables();
+        let alpha = &gdf.alpha[block.ref_dst_idx][block.qp_idx];
+        let table = &gdf.weight[block.ref_dst_idx][block.qp_idx];
         let weight = |sum: usize, k: usize, class: usize| {
             table[if sum < 2 { sum ^ (class & 1) } else { sum }][k][class] * 2 * scale
         };

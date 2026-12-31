@@ -3,11 +3,126 @@
 
 //! AV2 § 7.20.5 guided detail filter (GDF) SIMD kernels and column-tile runner.
 
+use std::sync::LazyLock;
+
 use fearless_simd::{Simd, i8x16, i8x32, i16x16, i32x8, prelude::*, u8x16, u8x32, u16x16};
 use splot_core::simd::SimdBackend;
 use splot_core::tables::loop_restoration::{
     GDF_ALPHA, GDF_BIAS, GDF_INTER_ERROR, GDF_INTRA_ERROR, GDF_WEIGHT,
 };
+
+pub(super) struct GdfTables {
+    intra_err: [[i8; 4096]; 6],
+    inter_err: [[[i8; 1000]; 6]; 5],
+    pub(super) weight: [[[[[i16; 4]; 22]; 3]; 6]; 6],
+    pub(super) alpha: [[[[u16; 4]; 22]; 6]; 6],
+}
+const fn put_val(out: &mut [u8], st: &mut (u64, u32, usize), val: i32) {
+    let (v, n) = match val {
+        0 => (0, 1),
+        1 => (0b001, 3),
+        -1 => (0b101, 3),
+        -8..=7 => (0b011 | (((val + 8) as u32) << 3), 7),
+        _ => (0b111 | (((val + 512) as u32) << 3), 13),
+    };
+    (st.0, st.1) = (st.0 | ((v as u64) << st.1), st.1 + n);
+    while st.1 >= 8 {
+        if !out.is_empty() {
+            out[st.2] = st.0 as u8;
+        }
+        (st.2, st.0, st.1) = (st.2 + 1, st.0 >> 8, st.1 - 8);
+    }
+}
+const fn pack_gdf(out: &mut [u8]) -> usize {
+    let (mut st, mut s) = ((0u64, 0u32, 0usize), 0);
+    let errs: [&[i8]; 2] = [
+        GDF_INTRA_ERROR.as_flattened(),
+        GDF_INTER_ERROR.as_flattened().as_flattened(),
+    ];
+    while s < 2 {
+        let (src, mut prev, mut i) = (errs[s], 0i8, 0);
+        while i < src.len() {
+            put_val(out, &mut st, src[i].wrapping_sub(prev) as i32);
+            (prev, i) = (src[i], i + 1);
+        }
+        s += 1;
+    }
+    let w = GDF_WEIGHT.as_flattened().as_flattened();
+    let (w, mut i) = (w.as_flattened().as_flattened(), 0);
+    while i < w.len() {
+        put_val(out, &mut st, w[i] as i32);
+        i += 1;
+    }
+    let a = GDF_ALPHA.as_flattened().as_flattened();
+    let (a, mut prev, mut i) = (a.as_flattened(), 0i32, 0);
+    while i < a.len() {
+        put_val(out, &mut st, a[i] as i32 - prev);
+        (prev, i) = (a[i] as i32, i + 1);
+    }
+    if st.1 > 0 && !out.is_empty() {
+        out[st.2] = st.0 as u8;
+    }
+    st.2 + (st.1 > 0) as usize
+}
+const GDF_PACKED_LEN: usize = pack_gdf(&mut []);
+static GDF_PACKED: [u8; GDF_PACKED_LEN] = {
+    let mut b = [0; GDF_PACKED_LEN];
+    pack_gdf(&mut b);
+    b
+};
+pub(super) fn gdf_tables() -> &'static GdfTables {
+    static TABLES: LazyLock<Box<GdfTables>> = LazyLock::new(|| {
+        let (mut acc, mut avail, mut idx) = (0u64, 0u32, 0usize);
+        let mut next = || {
+            let mut rd = |n: u32| {
+                while avail < n {
+                    acc |= u64::from(GDF_PACKED.get(idx).copied().unwrap_or(0)) << avail;
+                    (idx, avail) = (idx + 1, avail + 8);
+                }
+                let v = (acc & ((1u64 << n) - 1)) as i32;
+                (acc, avail) = (acc >> n, avail - n);
+                v
+            };
+            if rd(1) == 0 {
+                0
+            } else {
+                match rd(2) {
+                    0 => 1,
+                    2 => -1,
+                    1 => rd(4) - 8,
+                    _ => rd(10) - 512,
+                }
+            }
+        };
+        let mut out = Box::new(GdfTables {
+            intra_err: [[0; 4096]; 6],
+            inter_err: [[[0; 1000]; 6]; 5],
+            weight: [[[[[0; 4]; 22]; 3]; 6]; 6],
+            alpha: [[[[0; 4]; 22]; 6]; 6],
+        });
+        for dst in [
+            out.intra_err.as_flattened_mut(),
+            out.inter_err.as_flattened_mut().as_flattened_mut(),
+        ] {
+            let mut prev = 0i8;
+            dst.fill_with(|| {
+                prev = prev.wrapping_add(next() as i8);
+                prev
+            });
+        }
+        let w = out.weight.as_flattened_mut().as_flattened_mut();
+        w.as_flattened_mut()
+            .as_flattened_mut()
+            .fill_with(|| next() as i16);
+        let (a, mut prev) = (out.alpha.as_flattened_mut().as_flattened_mut(), 0i32);
+        a.as_flattened_mut().fill_with(|| {
+            prev += next();
+            prev as u16
+        });
+        out
+    });
+    &TABLES
+}
 
 use crate::intra_dc_math::IntraLaneSample;
 use crate::math::round2_signed_i32;
@@ -166,10 +281,9 @@ impl GdfTileScratch {
             self,
             external_row,
             |src, cfg, _, cs| {
-                splot_core::with_simd!(backend, simd => filter_run_with(
-                    simd, TARGET_ROWS, src, cfg,
-                    TileOutput::Errors(errors), cs,
-                ))
+                splot_core::with_simd!(backend, simd => {
+                    filter_run_with(simd, TARGET_ROWS, src, cfg, TileOutput::Errors(errors), cs)
+                })
             },
         )
     }
@@ -507,12 +621,11 @@ fn fill_error_table<S: Simd>(simd: S, block: &GdfRunConfig, table: &mut Vec<i8>)
 }
 
 fn error_table(block: &GdfRunConfig) -> Option<&'static [i8]> {
+    let t = gdf_tables();
     if block.ref_dst_idx == GDF_INTRA_REF_DST {
-        GDF_INTRA_ERROR
-            .get(block.qp_idx)
-            .map(<[i8; 4096]>::as_slice)
+        t.intra_err.get(block.qp_idx).map(<[i8; 4096]>::as_slice)
     } else {
-        GDF_INTER_ERROR
+        t.inter_err
             .get(block.ref_dst_idx - 1)?
             .get(block.qp_idx)
             .map(<[i8; 1000]>::as_slice)
@@ -945,8 +1058,9 @@ fn classify_chunk<S: Simd>(
 }
 
 fn class_tables(block: &GdfRunConfig) -> [[i16; 16]; 4] {
-    let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx][GDF_COORDS.len()..];
-    let weight = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx][2][GDF_COORDS.len()..];
+    let t = gdf_tables();
+    let alpha = &t.alpha[block.ref_dst_idx][block.qp_idx][GDF_COORDS.len()..];
+    let weight = &t.weight[block.ref_dst_idx][block.qp_idx][2][GDF_COORDS.len()..];
     core::array::from_fn(|table| {
         core::array::from_fn(|lane| {
             let direction = (table & 2) + (lane & 1);
