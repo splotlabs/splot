@@ -15,8 +15,8 @@ use super::lr_records::{
 use super::{
     DecodeLimits, SymbolDecoder, TilePartitionBounds, TilePartitionCall, TilePartitionFrameFacts,
     TilePartitionLoopRestorationPlaneTool as LrTool, TilePartitionLoopRestorationState,
-    TilePartitionTraversalError as ErrKind, checked_add as cadd, checked_mul as cmul,
-    checked_mul_shifted as cmul_sh, checked_shl as cshl, checked_sub as csub,
+    TilePartitionTraversalError, TilePartitionTraversalErrorKind as ErrKind, checked_add as cadd,
+    checked_mul as cmul, checked_mul_shifted as cmul_sh, checked_shl as cshl, checked_sub as csub,
     plane_range_for_tree_type,
 };
 use crate::tile::block_context::plane_subsampling_idx;
@@ -26,7 +26,7 @@ const LR_BANK_SIZE: usize = 4;
 const WIENER_NS_SHORT_COEFFS: usize = 6;
 const WIENER_NS_LUMA_SUBSETS: usize = 4;
 const WIENER_NS_CHROMA_SUBSETS: usize = 3;
-type Res<T> = Result<T, ErrKind>;
+type Res<T> = Result<T, TilePartitionTraversalError>;
 type LrUnitSlot = (usize, usize, usize, LrTool);
 
 #[rustfmt::skip]
@@ -45,8 +45,8 @@ const WIENER_NS_TAPS_MASK: [[u32; WIENER_NS_LUMA_SUBSETS]; 2] = [
 ];
 
 crate_getters! {
-    const fn ovf(coordinate: &'static str, base: usize, offset: usize) -> ErrKind => ErrKind::CoordinateOverflow { coordinate, base, offset };
-    fn read_lr_sym(cdfs: &mut TileCdfSubset, sel: S, symbols: &mut SymbolDecoder<'_>) -> Res<u8> => symbols.read_symbol_u16(cdfs.row_mut(sel)?).map(splot_core::symbol::Symbol::get).map_err(ErrKind::LoopRestorationSymbol);
+    fn ovf(coordinate: &'static str, base: usize, offset: usize) -> TilePartitionTraversalError => ErrKind::CoordinateOverflow { coordinate, base, offset }.into();
+    fn read_lr_sym(cdfs: &mut TileCdfSubset, sel: S, symbols: &mut SymbolDecoder<'_>) -> Res<u8> => symbols.read_symbol_u16(cdfs.row_mut(sel)?).map(splot_core::symbol::Symbol::get).map_err(|e| ErrKind::LoopRestorationSymbol(e).into());
     fn read_switchable_lr_unit(plane: usize, cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>) -> Res<R> {
         for (tool, rtype) in [R::None, R::PcWiener].into_iter().enumerate() {
             if read_lr_sym(cdfs, S::FlexRestorationType { tool, plane }, symbols)? != 0 { return Ok(rtype); }
@@ -197,9 +197,9 @@ pub(super) fn read_loop_restoration_for_call(
             Ok(())
         },
     )
-    .map_err(|e| match e {
-        ErrKind::Symbol(s) => ErrKind::LoopRestorationSymbol(s),
-        e => e,
+    .map_err(|e| match e.into_inner() {
+        ErrKind::Symbol(s) => ErrKind::LoopRestorationSymbol(s).into(),
+        e => e.into(),
     })
 }
 
@@ -214,7 +214,7 @@ fn lr_unit_ranges(
     h: usize,
 ) -> Res<(Range<usize>, Range<usize>)> {
     if unit_size == 0 {
-        return Err(ErrKind::InvalidLoopRestorationUnitSize { plane, unit_size });
+        return Err(ErrKind::InvalidLoopRestorationUnitSize { plane, unit_size }.into());
     }
     let (sx, sy) = plane_subsampling_idx(
         plane,

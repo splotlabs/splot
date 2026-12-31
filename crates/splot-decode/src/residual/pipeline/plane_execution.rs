@@ -133,7 +133,7 @@ impl ResidualPlanePlan {
         };
         "Builds a per-transform-unit residual plan derived from this plane plan."
         fn transform_unit_plan(&self, block: &PositionedLumaCoeffBlock) -> core::result::Result<ResidualPlanePlan, GeneralIntraResidualError> => {
-            let tx = TxShape::from_tx_size(usize::from(block.tx_size)).ok_or(GeneralIntraResidualError::TransformPartitionGeometry { table: "Tx_Width_Log2", index: usize::from(block.tx_size) })?;
+            let tx = TxShape::from_tx_size(usize::from(block.tx_size)).ok_or_else(|| crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::TransformPartitionGeometry { table: "Tx_Width_Log2", index: usize::from(block.tx_size) })?;
             Ok(ResidualPlanePlan {
                 tx_size: block.tx_size, x: block.x, y: block.y, tx,
                 zero_corners: block.middle, tx_partitioned: true, reconstruction: self.reconstruction.for_luma_transform_row(block.y == self.y), ..*self
@@ -268,7 +268,7 @@ impl ResidualPlaneArena {
             &self, range: Range<usize>, mut ctx: ReconStep<'_, T>, block_decoded: &mut TileBlockDecodedState, coeffs_arena: &[i32],
         ) -> core::result::Result<(), GeneralIntraResidualError> => {
             let Self { planes, units, palette_maps, .. } = self;
-            let planes = planes.get(range).ok_or(GeneralIntraResidualError::InvalidReconstructionState { context: "residual plane range" })?;
+            let planes = planes.get(range).ok_or_else(|| GeneralIntraResidualError::invalid_state("residual plane range"))?;
             if let [plane] = planes {
                 return plane.reconstruct(&mut ctx, block_decoded, coeffs_arena, units, palette_maps);
             }
@@ -299,11 +299,11 @@ impl ParsedResidualPlane {
                 ParsedResidualPlaneKind::ChromaPair([u, v]) =>
                     chroma_pair::reconstruct_chroma_pair(ctx, block_decoded, plane, [CoeffBlock::new(u, coeffs_arena)?, CoeffBlock::new(v, coeffs_arena)?]),
                 ParsedResidualPlaneKind::Units { range: u, palette_color_map } => {
-                    let units = arena.get(u.start as usize..u.end as usize).ok_or(GeneralIntraResidualError::InvalidReconstructionState { context: "residual transform unit range" })?;
+                    let units = arena.get(u.start as usize..u.end as usize).ok_or_else(|| GeneralIntraResidualError::invalid_state("residual transform unit range"))?;
                     if let Some(offset) = *palette_color_map {
                         let map = plane.palette_color_map(palette_maps, offset)?;
                         let ResidualReconstructionPlan::Luma(RectLumaPlan::Palette { palette, use_tcq }) = plane.reconstruction else {
-                            return Err(GeneralIntraResidualError::InvalidReconstructionState { context: "luma palette color map" });
+                            return Err(GeneralIntraResidualError::invalid_state("luma palette color map"));
                         };
                         let (be, qindex, luma_context) = (ctx.backend, ctx.qindex, ctx.luma_context);
                         return reconstruct::with_palette_prediction(be, ctx.workspace, ctx.scratch, palette, map, |ws, res, pred| {
@@ -341,10 +341,10 @@ pe_fns! {
         units.push(unit);
     };
     fn unit_range(start: usize, end: usize) -> Result<Range<u32>, GeneralIntraResidualError> => {
-        let idx = |i| u32::try_from(i).map_err(|_| GeneralIntraResidualError::InvalidReconstructionState { context: "residual transform unit range" });
+        let idx = |i| u32::try_from(i).map_err(|_| GeneralIntraResidualError::invalid_state("residual transform unit range"));
         Ok(idx(start)?..idx(end)?)
     };
     pub(crate) fn tx_size_log2(tx_size: usize) -> core::result::Result<(u32, u32), GeneralIntraResidualError> => {
-        TxShape::from_tx_size(tx_size).map(|s| (s.width_log2(), s.height_log2())).ok_or(GeneralIntraResidualError::TransformPartitionGeometry { table: "Tx_Width_Log2", index: tx_size })
+        TxShape::from_tx_size(tx_size).map(|s| (s.width_log2(), s.height_log2())).ok_or_else(|| crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::TransformPartitionGeometry { table: "Tx_Width_Log2", index: tx_size }.into())
     };
 }

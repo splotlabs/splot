@@ -50,20 +50,21 @@ impl<'a> RowReferenceGate<'a> {
                 for entry in entries {
                     let Some((resolved, placement)) = entry.inter(&row.slots) else { continue; };
                     let [x, y, w, h] = InterPlacement::luma(entry.publication.tree_block(sb.origin)).map(|v| v as usize);
-                    self.note_block(resolved, McBlockRect::from_luma_rect(x, y, w, h), placement.predict_chroma(), bounds);
+                    self.note_block(resolved, &row.warps, McBlockRect::from_luma_rect(x, y, w, h), placement.predict_chroma(), bounds);
                 }
             }
         };
-        fn note_block(&self, resolved: &ResolvedInter, rect: McBlockRect, predict_chroma: bool, bounds: &mut RowReferenceBounds) => {
+        fn note_block(&self, resolved: &ResolvedInter, warps: &[super::super::WarpParams], rect: McBlockRect, predict_chroma: bool, bounds: &mut RowReferenceBounds) => {
             let block = &resolved.block;
             if let InterReconKind::Tip { use_16x16_units } = resolved.kind {
                 return self.note_tip(block.mv, rect, predict_chroma, if use_16x16_units { TIP_MAX_UNIT } else { TIP_FIELD_CELL }, bounds);
             }
             let compound = block.ref_frame1.is_some();
             let bawp = if block.bawp.enabled { bawp_reference_luma_rows(rect.luma_y, rect.luma_h, block.mv.row) } else { 0 };
-            self.note_list(bounds, block.ref_frame0, block.mv, rect, predict_chroma, ListReach { compound, warp: block.warp_params[0], bawp });
+            let warp = resolved.warp.and_then(|i| warps.get(i.get() as usize - 1)).unwrap_or(&[None, None]);
+            self.note_list(bounds, block.ref_frame0, block.mv, rect, predict_chroma, ListReach { compound, warp: warp[0], bawp });
             if let Some(ref1) = block.ref_frame1 {
-                self.note_list(bounds, ref1, block.mv1, rect, predict_chroma, ListReach { compound, warp: block.warp_params[1], bawp: 0 });
+                self.note_list(bounds, ref1, block.mv1, rect, predict_chroma, ListReach { compound, warp: warp[1], bawp: 0 });
             }
         };
         pub(super) fn tip_bounds(&self, predict_chroma: bool, mv: MotionVector, band: splot_recon::PlaneRect) -> RowReferenceBounds => {

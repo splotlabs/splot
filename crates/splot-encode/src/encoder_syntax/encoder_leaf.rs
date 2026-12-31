@@ -451,7 +451,7 @@ pub(crate) struct EncoderInterTile {
     before_superblock: (usize, usize, usize),
     /// The unit records a TIP trial derives and drops, kept for reuse.
     tip_trial_records: Vec<TemporalMotionBlock>,
-    tip_scratch: tip::TipReconstructScratch,
+    tip_scratch: Option<Box<tip::TipReconstructScratch>>,
     /// The units of the refined compound leaf the facade last predicted.
     refined: mc::RefinedUnits,
     /// Whether [`Self::predict`] leaves the chroma planes as they are.
@@ -658,7 +658,7 @@ impl EncoderInterTile {
             tip_records: Vec::new(),
             before_superblock: (0, 0, 0),
             tip_trial_records: Vec::new(),
-            tip_scratch: tip::TipReconstructScratch::default(),
+            tip_scratch: None,
             refined: mc::RefinedUnits::default(),
             luma_only: false,
             is_intra_frame: false,
@@ -1107,7 +1107,7 @@ impl EncoderInterTile {
                 refs: (block.ref_frame0, block.ref_frame1),
                 mvs: [block.mv, block.mv1],
                 interp: block.interp,
-                warp_params: block.warp_params,
+                warp_params: placed.warp_params,
                 blend: block.compound_blend,
                 optflow_distances: block.optflow_distances,
                 refine: *refine,
@@ -1286,7 +1286,8 @@ impl EncoderInterTile {
             samples.reference_metadata(),
         )?;
         let lists = (&self.ref_frame_idx[..], &self.ref_facts);
-        let output = (&mut self.tip_scratch, records);
+        let tip_scratch = self.tip_scratch.get_or_insert_with(Default::default);
+        let output = (&mut **tip_scratch, records);
         samples.predict_tip(placed, lists, (&plan, temporal, pair), output, predict)
     }
 
@@ -1509,7 +1510,6 @@ impl EncoderInterTile {
             mv: MotionVector::ZERO,
             mv1: MotionVector::ZERO,
             interp,
-            warp_params: [None, None],
             residual: None,
         };
         let syntax = InterBlockSyntax {
@@ -1689,6 +1689,7 @@ impl EncoderInterTile {
             block_size4(frontier),
             self.chroma != ChromaFormatIdc::Monochrome,
             parsed,
+            resolved.warp_params,
         );
         if matches!(syntax.motion, InterMotionSyntax::Compound(_)) {
             placed.interintra_chroma = false;

@@ -141,7 +141,7 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                     let qm = core.setup_qm_params.unwrap();
                     assert_eq!(qm.using_qmatrix.then_some(qm.levels[0].qm_y), tx.qm_level);
                     let seg = core.segmentation_params.unwrap();
-                    let alt_q: [i16; 4] = core::array::from_fn(|i| seg.features[i][0].data as i16);
+                    let alt_q: [i16; 4] = core::array::from_fn(|i| seg.features[i][0].data);
                     assert_eq!(
                         seg.segmentation_enabled
                             .then_some(EncoderSegmentation::alt_q_4(alt_q)),
@@ -488,7 +488,7 @@ fn wiener_ns_bank_reaches_the_parsed_header() {
         let plane = &core.lr_params.as_ref().unwrap().planes[0];
         assert!(plane.frame_filters_on);
         assert_eq!(plane.num_filter_classes, Some(3));
-        assert_eq!(plane.frame_filter_bank, Some(bank));
+        assert_eq!(plane.frame_filter_bank.as_deref(), Some(&bank));
         assert_eq!(
             plane.restoration_type,
             if switchable {
@@ -584,7 +584,7 @@ fn chroma_wiener_ns_banks_reach_the_parsed_header() {
             lr.planes[plane].restoration_type,
             FrameRestorationType::WienerNonsep
         );
-        assert_eq!(lr.planes[plane].frame_filter_bank, Some(bank));
+        assert_eq!(lr.planes[plane].frame_filter_bank.as_deref(), Some(&bank));
     }
     assert_eq!(reparse_core(&core, &view), core);
 }

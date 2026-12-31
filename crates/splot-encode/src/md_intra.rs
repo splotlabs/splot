@@ -128,8 +128,9 @@ impl TrialCoder<'_, '_> {
             let mut dir = [IntraModes::DC; 56];
             let mut dir_len = 0;
             for choice in &shortlist {
-                if choice.modes.y_mode.is_directional() {
-                    dir[dir_len] = choice.modes;
+                let modes = choice.intra_modes();
+                if modes.y_mode.is_directional() {
+                    dir[dir_len] = modes;
                     dir_len += 1;
                     if dir_len == dir_limit {
                         break;
@@ -308,31 +309,19 @@ impl TrialCoder<'_, '_> {
             return;
         }
         candidates.extend([IntraMode::Vertical, IntraMode::Horizontal].map(|mode| {
-            if luma {
-                LeafChoice {
-                    modes: IntraModes {
-                        y_mode: mode,
-                        ..base.modes
-                    },
-                    dpcm: Dpcm {
-                        y: true,
-                        ..base.dpcm
-                    },
-                    ..base
-                }
+            let (m, d) = (base.intra_modes(), base.dpcm());
+            let (modes, dpcm) = if luma {
+                (IntraModes { y_mode: mode, ..m }, Dpcm { y: true, ..d })
             } else {
-                LeafChoice {
-                    modes: IntraModes {
+                (
+                    IntraModes {
                         uv_mode: ChromaMode::Intra(mode),
-                        ..base.modes
+                        ..m
                     },
-                    dpcm: Dpcm {
-                        uv: true,
-                        ..base.dpcm
-                    },
-                    ..base
-                }
-            }
+                    Dpcm { uv: true, ..d },
+                )
+            };
+            base.with_modes(modes).with_dpcm(dpcm)
         }));
     }
 
@@ -449,7 +438,7 @@ impl TrialCoder<'_, '_> {
             if (self.preset.fsc || self.preset.idtx_intra) && self.syntax.fsc_allowed(leaf) {
                 let fsc = LeafChoice::largest(IntraModes {
                     fsc: true,
-                    ..choice.modes
+                    ..choice.intra_modes()
                 });
                 let mut candidates = vec![choice, fsc];
                 if self.syntax.lossless_tx_size_allowed(leaf) {
@@ -471,7 +460,7 @@ impl TrialCoder<'_, '_> {
             self.push_dpcm(&mut candidates, LeafChoice::DC, true);
             choice = self.best(leaf, candidates, LUMA, start)?;
         }
-        if choice.modes.palette.is_none() && tx_search {
+        if choice.intra_modes().palette.is_none() && tx_search {
             let partitions = self.syntax.luma_tx_partitions(leaf)?;
             if partitions.len() > 1 {
                 choice = self.search_intra_tx_partitions(
@@ -490,16 +479,13 @@ impl TrialCoder<'_, '_> {
             self.coder.scalar = false;
             luma?;
             let luma = self.save(node, None)?;
-            let modes = self.chroma_candidates(leaf, choice.modes)?;
+            let modes = self.chroma_candidates(leaf, choice.intra_modes())?;
             let mut ranked = Vec::new();
             self.rank_chroma(leaf, modes, &mut ranked)?;
             let mut chroma: Vec<LeafChoice> = self
                 .shortlist(ranked)
                 .into_iter()
-                .map(|candidate| LeafChoice {
-                    modes: candidate.modes,
-                    ..choice
-                })
+                .map(|candidate| choice.with_modes(candidate.intra_modes()))
                 .collect();
             if staged && !self.preset.chroma_fast.at(self.coder.context) {
                 chroma.truncate(if screen { 2 } else { 4 });
@@ -546,10 +532,10 @@ impl TrialCoder<'_, '_> {
                 }
             }
             let (_, best_choice) = best.ok_or(TileWriterError::Shape("no leaf candidate"))?;
-            let best_smooth = is_smooth_intra(best_choice.modes.y_mode);
+            let best_smooth = is_smooth_intra(best_choice.intra_modes().y_mode);
             let mut alt: Option<(u128, LeafChoice)> = None;
             for (&choice, &cost) in candidates.iter().zip(&costs) {
-                if is_smooth_intra(choice.modes.y_mode) != best_smooth
+                if is_smooth_intra(choice.intra_modes().y_mode) != best_smooth
                     && alt.is_none_or(|(alt_j, _)| cost < alt_j)
                 {
                     alt = Some((cost, choice));
@@ -595,11 +581,12 @@ impl TrialCoder<'_, '_> {
         let part_costs =
             crate::tx_partition::luma_tx_partition_costs(self.syntax, leaf, partitions)?;
         let alt = alt_mode.filter(|a| {
-            a.modes != choice.modes
-                && is_smooth_intra(choice.modes.y_mode)
-                && !is_smooth_intra(a.modes.y_mode)
-                && !choice.modes.fsc
-                && choice.dpcm == crate::encoder_syntax::Dpcm::OFF
+            let (am, cm) = (a.intra_modes(), choice.intra_modes());
+            am != cm
+                && is_smooth_intra(cm.y_mode)
+                && !is_smooth_intra(am.y_mode)
+                && !cm.fsc
+                && choice.dpcm() == crate::encoder_syntax::Dpcm::OFF
         });
         let max_keep = if staged { 3 } else { partitions.len() };
         for mode_cand in [Some(choice), alt].into_iter().flatten() {

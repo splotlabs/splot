@@ -149,7 +149,7 @@ fn local_intrabc_replays_chroma_partition_padding_in_leaf_order() {
         mi_cols: MI_DIM,
     };
     let block = BlockSize::new(BLOCK_64X64).unwrap();
-    let mut entries = [
+    let entries = [
         (0, 16, PartitionTreeType::LumaPart),
         (16, 0, PartitionTreeType::ChromaPart),
     ]
@@ -167,7 +167,9 @@ fn local_intrabc_replays_chroma_partition_padding_in_leaf_order() {
         allow_extra_ibc_range: false,
         bru_inactive: false,
     };
-    resolve_sb_leaves::<true>(&[sb], &mut entries, &mut [], &mut state).unwrap();
+    let mut row = tile::ReconRow::default();
+    row.entries = entries.into();
+    resolve_sb_leaves::<true>(&[sb], &mut row, &mut state).unwrap();
     assert_eq!(
         (
             ibc.is_coded(16, 0),

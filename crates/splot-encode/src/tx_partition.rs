@@ -279,11 +279,15 @@ pub(crate) fn choice_luma_residual(
     choice: LeafChoice,
     out: &mut Vec<i32>,
 ) -> Result<bool> {
-    let blocks = if let Some(prediction) = choice.inter {
+    let blocks = if let Some(prediction) = choice.inter_pred() {
         let prediction = snap_prediction(syntax, leaf, prediction)?;
         predict_for_luma_residual(syntax, leaf, prediction)?
-    } else if choice.intrabc.is_none() && choice.modes.palette.is_none() && !choice.modes.fsc {
-        let blocks = syntax.plan_leaf(leaf, choice.modes)?;
+    } else if choice.intrabc_modes().is_none() {
+        let modes = choice.intra_modes();
+        if modes.palette.is_some() || modes.fsc {
+            return Ok(false);
+        }
+        let blocks = syntax.plan_leaf(leaf, modes)?;
         if blocks
             .first()
             .is_some_and(|tx| tx.plane == 0 && tx.fills_block)
@@ -519,7 +523,7 @@ impl TrialCoder<'_, '_> {
         start: &SyntaxSnapshot,
     ) -> Result<LeafChoice> {
         let (w, h) = leaf.dimensions()?;
-        let Some(_) = choice.inter.filter(|_| {
+        let Some(_) = choice.inter_pred().filter(|_| {
             self.preset.inter_tx_split > 0
                 && w.max(h) >= 8
                 && choice.tx_partition == TxPartition::None
@@ -532,7 +536,7 @@ impl TrialCoder<'_, '_> {
         }
         if w.min(h) >= 8
             && w.max(h) < 64
-            && let Some(prediction) = choice.inter
+            && let Some(prediction) = choice.inter_pred()
         {
             let prediction = snap_prediction(self.syntax, leaf, prediction)?;
             let blocks = predict_for_luma_residual(self.syntax, leaf, prediction)?;

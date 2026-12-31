@@ -55,19 +55,20 @@ inter_structs! {
     }
     pub(super) struct PendingInterBlock {
         pub(super) block: ParsedInterBlock, pub(super) syntax: InterBlockSyntax, pub(super) leaf: u32,
-        pub(super) residual: Option<super::InterResidual>, pub(super) segment_id: u8, pub(super) qindex: u32,
+        pub(super) residual: Option<super::InterResidual>, pub(super) segment_id: u8, pub(super) qindex: u16,
     }
     pub(super) struct ResolvedInter {
-        pub(super) block: super::InterBlock, segment_id: u8, qindex: u32, pub(super) kind: InterReconKind,
+        pub(super) block: super::InterBlock, pub(super) warp: Option<core::num::NonZeroU32>,
+        segment_id: u8, qindex: u16, pub(super) kind: InterReconKind,
     }
     pub(super) struct InterReconCommand['a] {
-        pub(super) placed: PlacedInterRef<'a>, segment_id: u8, qindex: u32, kind: InterReconKind,
+        pub(super) placed: PlacedInterRef<'a>, segment_id: u8, qindex: u16, kind: InterReconKind,
     }
     #[derive(Default)]
     #[repr(align(64))]
     pub(super) struct InterReconScratch[T: ReconSample] {
         general_intra: crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
-        tip: TipReconstructScratch, refined: mc::RefinedUnits,
+        tip: Option<Box<TipReconstructScratch>>, refined: mc::RefinedUnits,
         interintra: super::interintra::InterIntraScratch<T>, mc: super::super::mc::McScratch,
     }
     pub(super) struct ReconShared['a, T: ReconSample] {
@@ -150,7 +151,7 @@ impl PendingInterBlock {
             })
         };
         #[cfg_attr(not(debug_assertions), inline(always))]
-        pub(super) fn resolve_inter(&mut self, state: &mut MvResolutionState<'_>, (mi_row, mi_col, bw4, bh4): (usize, usize, usize, usize)) -> Result<ResolvedInter> => {
+        pub(super) fn resolve_inter(&mut self, state: &mut MvResolutionState<'_>, warps: &mut Vec<super::super::WarpParams>, (mi_row, mi_col, bw4, bh4): (usize, usize, usize, usize)) -> Result<ResolvedInter> => {
             let syntax = &self.syntax;
             let ParsedInterBlock { ref_frame0, bawp, interintra, optflow_distances } = self.block;
             let (ref_frame1, kind) = match &syntax.motion {
@@ -163,9 +164,10 @@ impl PendingInterBlock {
             };
             let mut resolved = resolve_inter_block(&block, syntax, self.leaf, state)?;
             predict_by_translation_under_integer_mv(syntax, state.core, &mut resolved);
+            let warp = (resolved.warp_params != [None, None]).then(|| { warps.push(resolved.warp_params); core::num::NonZeroU32::new(warps.len() as u32) }).flatten();
             let block = super::InterBlock {
                 ref_frame0, ref_frame1, mv: resolved.mv[0], mv1: resolved.mv[1], interp: syntax.interp,
-                warp_params: resolved.warp_params, bawp, interintra, compound_blend: resolved.blend,
+                bawp, interintra, compound_blend: resolved.blend,
                 optflow_distances, residual: self.residual.take(),
             };
             #[cfg(feature = "block-evidence")]
@@ -175,7 +177,7 @@ impl PendingInterBlock {
                     inter_motion_evidence(&kind, &resolved, optflow_distances.is_some()),
                 );
             }
-            Ok(ResolvedInter { block, segment_id: self.segment_id, qindex: self.qindex, kind })
+            Ok(ResolvedInter { block, warp, segment_id: self.segment_id, qindex: self.qindex, kind })
         };
     }
 }
@@ -189,8 +191,8 @@ impl super::InterBlock {
 impl<'a> InterReconCommand<'a> {
     inter_fns! {
         #[cfg_attr(not(debug_assertions), inline(always))]
-        pub(super) fn from_resolved(resolved: &'a ResolvedInter, placement: super::prediction::InterPlacement, rect: (usize, usize, usize, usize)) -> Self =>
-            Self { placed: PlacedInterRef { geom: placement.place_geom(rect), block: &resolved.block }, segment_id: resolved.segment_id, qindex: resolved.qindex, kind: resolved.kind };
+        pub(super) fn from_resolved(resolved: &'a ResolvedInter, warps: &'a [super::super::WarpParams], placement: super::prediction::InterPlacement, rect: (usize, usize, usize, usize)) -> Self =>
+            Self { placed: PlacedInterRef { geom: placement.place_geom(rect), block: &resolved.block, warp_params: resolved.warp.and_then(|i| warps.get(i.get() as usize - 1)).unwrap_or(&[None, None]) }, segment_id: resolved.segment_id, qindex: resolved.qindex, kind: resolved.kind };
         pub(super) const fn is_tip(&self) -> bool => matches!(self.kind, InterReconKind::Tip { .. });
         pub(super) fn prepass_write_is_contained(&self, sb_origin: [usize; 2], sb_h4: usize, info: DecodedFrameInfo, residual_blocks: &[InterResidualBlock]) -> bool => {
             if self.placed.block.reads_current_frame() { return false; }
@@ -228,7 +230,7 @@ impl<T: ReconSample> InterReconScratch<T> {
         ) -> Result<()> => {
             if command.is_tip() {
                 let frame = shared.tip(sink.info())?;
-                return tip::predict_block(backend, &mut self.tip, sink, records, block_decoded.is_some(), (command.placed.geom, command.placed.block.mv), frame, shared.temporal_context, frame.row_references((shared.ref_frame_idx, &shared.held), shared.reference)?, shared.tile_offset, &mut self.mc);
+                return tip::predict_block(backend, self.tip.get_or_insert_with(Default::default), sink, records, block_decoded.is_some(), (command.placed.geom, command.placed.block.mv), frame, shared.temporal_context, frame.row_references((shared.ref_frame_idx, &shared.held), shared.reference)?, shared.tile_offset, &mut self.mc);
             }
             if let Some(flags) = command.refined() {
                 return super::prediction::predict_refined_inter_block(
@@ -259,7 +261,7 @@ impl<T: ReconSample> InterReconScratch<T> {
             let Some(residual) = command.placed.block.residual.as_ref() else { return Ok(()); };
             let (res_scratch, quantizer) = self.general_intra.residual.split_mut();
             quantizer.set_segment(usize::from(command.segment_id));
-            super::super::add_inter_residual_to_workspace_with(backend, sink, res_scratch, quantizer, residual, residual_blocks, residual_coeffs, command.qindex, shared.luma_use_tcq, shared.residual_use_ddt, shared.bit_depth)
+            super::super::add_inter_residual_to_workspace_with(backend, sink, res_scratch, quantizer, residual, residual_blocks, residual_coeffs, u32::from(command.qindex), shared.luma_use_tcq, shared.residual_use_ddt, shared.bit_depth)
         };
     }
 }
@@ -315,9 +317,10 @@ mod tests {
 
     #[test]
     fn slot_command_sizes_stay_bounded() {
-        assert!(size_of::<super::super::tile::LeafSlot>() <= 128);
+        assert!(!core::mem::needs_drop::<super::super::tile::LeafSlot>());
+        assert!(size_of::<super::super::tile::LeafSlot>() <= 96);
         assert!(size_of::<InterReconCommand<'_>>() <= 164);
-        assert!(size_of::<super::InterBlockSyntax>() <= 104);
+        assert!(size_of::<super::InterBlockSyntax>() <= 56);
     }
 
     #[test]
@@ -327,14 +330,8 @@ mod tests {
 
     fn info(width: usize, height: usize, format: PixelFormat) -> DecodedFrameInfo {
         let size = PlaneSize::new(width, height).expect("frame size");
-        DecodedFrameInfo::new(
-            OutputIndex::new(0),
-            BitDepth::Eight,
-            format,
-            size,
-            PlaneRect::new(0, 0, width, height).expect("visible rect"),
-        )
-        .expect("frame info")
+        let rect = PlaneRect::new(0, 0, width, height).expect("visible rect");
+        DecodedFrameInfo::new(OutputIndex::new(0), BitDepth::Eight, format, size, rect).unwrap()
     }
 
     fn geom_rect(luma: [u32; 4]) -> PlacedInterGeometry {
@@ -362,7 +359,6 @@ mod tests {
             mv: MotionVector::ZERO,
             mv1: MotionVector::ZERO,
             interp: InterpolationFilter::EightTap,
-            warp_params: [None, None],
             bawp: BawpSyntax::default(),
             interintra: None,
             compound_blend: mc::CompoundBlend::default(),
@@ -373,6 +369,7 @@ mod tests {
             placed: PlacedInterRef {
                 geom,
                 block: &block,
+                warp_params: &[None, None],
             },
             segment_id: 0,
             qindex: 0,
@@ -430,10 +427,11 @@ mod tests {
 
     #[test]
     fn footprint_rejects_cross_sb_and_residual_bottom_by_one() {
-        assert!(!check([63, 0, 2, 8], PixelFormat::Monochrome, None));
+        let mono = PixelFormat::Monochrome;
+        assert!(!check([63, 0, 2, 8], mono, None));
         assert!(!check(
             [0, 0, 64, 64],
-            PixelFormat::Monochrome,
+            mono,
             Some((PlaneId::Y, 63, tx_size_for(4, 4)))
         ));
     }
@@ -449,26 +447,20 @@ mod tests {
 
     #[test]
     fn footprint_checks_native_chroma_plane_bounds() {
+        let r = [0, 0, 64, 64];
+        let tx4 = tx_size_for(4, 4);
         for (fmt, h) in [
             (PixelFormat::Yuv420, 32usize),
             (PixelFormat::Yuv422, 64),
             (PixelFormat::Yuv444, 64),
         ] {
-            assert!(check(
-                [0, 0, 64, 64],
-                fmt,
-                Some((PlaneId::U, 0, tx_size_for(16, h)))
-            ));
-            assert!(!check(
-                [0, 0, 64, 64],
-                fmt,
-                Some((PlaneId::V, h as u16 - 1, tx_size_for(4, 4)))
-            ));
+            assert!(check(r, fmt, Some((PlaneId::U, 0, tx_size_for(16, h)))));
+            assert!(!check(r, fmt, Some((PlaneId::V, h as u16 - 1, tx4))));
         }
         assert!(!check(
-            [0, 0, 64, 64],
+            r,
             PixelFormat::Monochrome,
-            Some((PlaneId::U, 0, tx_size_for(4, 4)))
+            Some((PlaneId::U, 0, tx4))
         ));
     }
 }

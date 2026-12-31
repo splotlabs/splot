@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::bitstream::tile_payload::{IntraYMode, LumaCoeffBlock, TileBlockDecodedState};
+use crate::bitstream::tile_payload::{
+    GeneralIntraResidualErrorKind as Ek, IntraYMode, LumaCoeffBlock, TileBlockDecodedState,
+};
 use crate::filters::wienerns_lr::FilterRecordNeeds;
 use crate::pipeline::general_intra::GeneralIntraReconScratch;
 use crate::pipeline::reconstruct::new_general_intra_workspace;
@@ -236,18 +238,18 @@ fn mrl_directional_and_palette_unit_replanning() {
     }
     maps[16] = 4;
     let kind = ParsedResidualPlaneKind::Units { range: 0..1, palette_color_map: parent };
-    assert!(matches!(reconstruct(pp_ctx, &mut ws, &mut bd, plane, kind, &[pos_blk(plane.x, plane.y, 0)], &maps), Err(GeneralIntraResidualError::PaletteColorIndex { color_index: 4, .. })));
+    assert!(matches!(reconstruct(pp_ctx, &mut ws, &mut bd, plane, kind, &[pos_blk(plane.x, plane.y, 0)], &maps).map_err(GeneralIntraResidualError::into_kind), Err(Ek::PaletteColorIndex { color_index: 4, .. })));
     let (px, py) = (plane.x as usize, plane.y as usize);
     assert!(plane.palette_color_map(&maps[..maps.len() - 1], parent.unwrap()).is_err());
     for (x, y, exp_ctx) in [(px - 1, py, "palette transform X origin"), (px, py - 1, "palette transform Y origin"), (px + pw, py, "palette transform extent")] {
         let r = plane.palette_unit_origin(&plane.transform_unit_plan(&pos_blk(x as u16, y as u16, 0)).unwrap());
-        assert!(matches!(r, Err(GeneralIntraResidualError::InvalidReconstructionState { context }) if context == exp_ctx));
+        assert!(matches!(r.map_err(GeneralIntraResidualError::into_kind), Err(Ek::InvalidReconstructionState { context }) if context == exp_ctx));
     }
 
     let at = |x, y| PositionedLumaCoeffBlock::new(x, y, 0, false, empty_coeffs());
     assert!(at(65_535, 65_535).is_ok() && at(65_536, 0).is_err() && at(0, 65_536).is_err());
     let sy = y_plane_of(bctx(0, 0, 16, 16, B8), Rlp::Smooth { mode: IntraSmoothMode::Smooth, use_tcq: false });
-    assert!(matches!(sy.transform_unit_plan(&pos_blk(4, 4, u8::MAX)), Err(GeneralIntraResidualError::TransformPartitionGeometry { table: "Tx_Width_Log2", index: 255 })));
+    assert!(matches!(sy.transform_unit_plan(&pos_blk(4, 4, u8::MAX)).map_err(GeneralIntraResidualError::into_kind), Err(Ek::TransformPartitionGeometry { table: "Tx_Width_Log2", index: 255 })));
 }
 
 #[test]

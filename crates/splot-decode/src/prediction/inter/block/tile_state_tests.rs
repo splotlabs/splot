@@ -15,11 +15,11 @@ macro_rules! test_fns { ($(fn $n:ident() $(-> $r:ty)? $b:block)*) => { $(#[test]
 
 helpers! {
     fn assert_invalid_tile_state(err: &crate::DecodeError) {
-        assert!(matches!(err, crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileConstructionState }));
+        assert!(matches!(err, crate::DecodeError::HeaderState { source } if **source == crate::DecodeHeaderStateError::InvalidInterTileConstructionState));
     }
     fn alloc_err() -> std::collections::TryReserveError { Vec::<u8>::new().try_reserve_exact(usize::MAX).unwrap_err() }
     fn assert_ws_alloc(err: &crate::DecodeError, exp: &'static str) {
-        assert!(matches!(err, crate::DecodeError::Reconstruction { source: splot_recon::ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context } } if *context == exp));
+        assert!(matches!(err, crate::DecodeError::Reconstruction { source } if matches!(&**source, splot_recon::ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context } if *context == exp)));
     }
     fn lr_block(unit_filter_index: Option<u32>, x: u16) -> WienerNsLrSourceBlock {
         WienerNsLrSourceBlock {
@@ -87,7 +87,7 @@ test_fns! {
             assert_invalid_tile_state(&inter_tile_grid_error(&e, "unused"));
         }
         for ctx in ["inter parser MV grid", "inter admission MV grid"] { assert_ws_alloc(&inter_tile_grid_error(&TileGridConstructionError::Allocation, ctx), ctx); }
-        assert_ws_alloc(&inter_tile_coeff_context_error(&TileCoeffStateError::Allocation(alloc_err())), "inter coefficient context state");
+        assert_ws_alloc(&inter_tile_coeff_context_error(&crate::bitstream::tile_payload::TileCoeffStateErrorKind::Allocation(alloc_err()).into()), "inter coefficient context state");
         assert_ws_alloc(&inter_tile_segment_id_error(&TileSegmentIdStateError::Allocation { source: alloc_err() }), "inter segment id state");
 
         let lr_filter = |unit_col| WienerNsLrUnitFilter { plane: 0, unit_row: 0, unit_col, coeffs: [0; 18] };
@@ -113,7 +113,7 @@ test_fns! {
         let (sb, sf) = (t2.active_source_blocks.clone(), t2.unit_filters.clone());
         let err = append_lr_records(&mut f2, &mut t2).unwrap_err();
         assert_eq!((t2.active_source_blocks, t2.unit_filters, f2.lr_source_blocks, f2.lr_unit_filters), (sb, sf, eb, ef));
-        assert!(matches!(err, crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState }));
+        assert!(matches!(&err, crate::DecodeError::HeaderState { source } if **source == crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState));
         assert!(crate::DecodeDiagnosticReport::from_decode_error(&err).is_none());
 
         let r16 = [splot_recon::PlaneRect::new(0, 0, 128, 16)?, splot_recon::PlaneRect::new(128, 0, 128, 16)?];

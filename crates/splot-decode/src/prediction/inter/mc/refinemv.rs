@@ -10,21 +10,7 @@ use splot_recon::{OptflowSums, optflow_unit_8x8_with};
 const REFINEMV_UNIT_SIZE: usize = 16;
 pub(super) const TIP_PREDICTION_SIZE: usize = 16;
 
-#[derive(Debug)]
-#[repr(align(64))]
-pub(crate) struct TipSearchScratch {
-    pub(super) predictions: SearchSamples,
-    pub(super) windows: SearchBytes,
-}
-
-impl Default for TipSearchScratch {
-    fn default() -> Self {
-        Self {
-            predictions: [[0; SEARCH_AREA]; 2],
-            windows: [[0; SEARCH_AREA]; 2],
-        }
-    }
-}
+pub(crate) type TipSearchScratch = SearchBuf;
 pub(super) const SEARCH_PADDING: i32 = 4 * 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,20 +67,29 @@ pub(super) type SearchBytes = [[u8; SEARCH_AREA]; 2];
 pub(super) type SearchSamples = [[u16; SEARCH_AREA]; 2];
 pub(super) const SEARCH_AREA: usize = (REFINEMV_UNIT_SIZE + 8) * (REFINEMV_UNIT_SIZE + 8);
 
+#[derive(Debug, Default)]
+pub(crate) struct SearchBuf {
+    pub(super) bytes: Option<Box<SearchBytes>>,
+    pub(super) samples: Option<Box<SearchSamples>>,
+}
+
+pub(super) fn scratch_buf<S: Copy + Default>(
+    slot: &mut Option<Box<[[S; SEARCH_AREA]; 2]>>,
+) -> &mut [[S; SEARCH_AREA]; 2] {
+    slot.get_or_insert_with(|| Box::new([[S::default(); SEARCH_AREA]; 2]))
+}
+
 pub(super) fn search_unit<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     luma: &[LumaReference<'_, T>; 2],
     (at, size): ([i32; 2], [usize; 2]),
     (candidates, allow_center): ([MotionVector; 2], bool),
-    bytes: &mut SearchBytes,
-    samples: &mut SearchSamples,
+    buf: &mut SearchBuf,
 ) -> Result<([MotionVector; 2], bool)> {
-    if !search_range_allowed(candidates) {
-        return Ok((candidates, false));
-    }
-    if allow_center
-        && let Some(areas) = fullpel_areas(luma, at, size, candidates, CENTRE_MARGIN)
-        && centre_ends_search(backend, areas, size, luma[0].bit_depth())
+    if !search_range_allowed(candidates)
+        || (allow_center
+            && fullpel_areas(luma, at, size, candidates, CENTRE_MARGIN)
+                .is_some_and(|a| centre_ends_search(backend, a, size, luma[0].bit_depth())))
     {
         return Ok((candidates, false));
     }
@@ -106,18 +101,17 @@ pub(super) fn search_unit<T: ReconSample>(
             area,
             candidates,
             allow_center,
-            bytes.each_mut(),
+            scratch_buf(&mut buf.bytes).each_mut(),
         )?
     } else {
-        let carries = [None, None];
         search_samples(
             backend,
             luma,
             area,
             candidates,
             allow_center,
-            samples,
-            carries,
+            scratch_buf(&mut buf.samples),
+            [None, None],
         )?
     };
     Ok((refined_mvs(candidates, dx, dy), true))
@@ -224,18 +218,16 @@ pub(super) fn tip_refinemv_optflow_motion_cell<'a, T: ReconSample>(
     if !block.search_refinemv || !search_range_allowed(candidates) {
         return Ok(None);
     }
-    let TipSearchScratch {
-        predictions,
-        windows,
-    } = search;
     let (threshold, bit_depth) = (block.optflow_sad_threshold, luma[0].bit_depth());
     let area = (at, [TIP_PREDICTION_SIZE; 2]);
     let ((dx, dy), solve) = if T::u8_slice(&[]).is_some() {
+        let windows = scratch_buf(&mut search.bytes);
         let moved = search_windows(backend, luma, area, candidates, true, windows.each_mut())?;
         let units = window_units(windows, moved);
         let solve = optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold, lane);
         (moved, solve)
     } else {
+        let predictions = scratch_buf(&mut search.samples);
         let carries = carries.each_mut().map(Some);
         let moved = search_samples(backend, luma, area, candidates, true, predictions, carries)?;
         let units = window_units(predictions, moved);

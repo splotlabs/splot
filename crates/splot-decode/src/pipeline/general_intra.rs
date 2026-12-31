@@ -9,8 +9,8 @@ use crate::bitstream::tile_payload::{
     self as tp, BlockSize, BlockSymbolTraceReadError as BstErr, CoeffParseErrorClass,
     GeneralIntraBlockModes, GeneralIntraChromaBlockMode, GeneralIntraChromaModeContext,
     GeneralIntraChromaToolConfig, GeneralIntraLeafMode, IntraYMode, IntraYModeClass,
-    LumaTransformPartitionContext, LumaTransformTypeContext, TileCoeffStateError,
-    classify_coeff_parse_error, read_lossless_luma_tx_size,
+    LumaTransformPartitionContext, LumaTransformTypeContext, classify_coeff_parse_error,
+    read_lossless_luma_tx_size,
 };
 #[cfg(feature = "block-evidence")]
 use crate::block_evidence::{
@@ -309,20 +309,20 @@ def_fns! {
     };
 
     fn general_intra_residual_error(err: GeneralIntraResidualError, off: ByteOffset) -> DecodeError => {
-        use GeneralIntraResidualError as E;
-        match err {
+        use crate::bitstream::tile_payload::{GeneralIntraResidualErrorKind as E, TileCoeffStateErrorKind as Cs};
+        match err.kind() {
             E::CoeffSpanOutOfRange => Hse::InvalidInterResidualReconstruction.into(),
             E::TransformTypeRead { .. } => general_intra_coeff_error(&err, off, "5.20.8.2"),
             E::TransformPartitionRead { .. } | E::TransformPartitionGeometry { .. } => general_intra_coeff_error(&err, off, "5.20.6.3"),
             E::InvalidTransformPartitionDimensions { .. } => malformed_tile_payload(off, "6.19.6.3", err),
-            E::CoeffContextState { source: TileCoeffStateError::Allocation(_) } => ws_alloc_err(PlaneId::Y, "general-intra coefficient context state"),
+            E::CoeffContextState { source } if matches!(source.kind(), Cs::Allocation(_)) => ws_alloc_err(PlaneId::Y, "general-intra coefficient context state"),
             E::CoeffContextState { .. } => Hse::InvalidGeneralIntraCoefficientContextState.into(),
-            ref err @ E::PaletteSymbolRead { source: BstErr::Symbol(ref src) } if !is_entropy_state_err(src) => malformed_tile_payload(off, "5.20.8.4", err),
+            E::PaletteSymbolRead { source: BstErr::Symbol(src) } if !is_entropy_state_err(src) => malformed_tile_payload(off, "5.20.8.4", &err),
             E::PaletteLiteral { source: splot_core::Error::UnexpectedEof { .. }, .. } => malformed_tile_payload(off, "5.20.8.4", err),
             E::PaletteSymbolRead { .. } | E::PaletteLiteral { .. } => Hse::InvalidGeneralIntraPaletteEntropyState.into(),
             E::PaletteInvalidIdentityRow => malformed_tile_payload(off, "6.19.8.3", err),
             E::PaletteColorIndex { .. } => Hse::InvalidGeneralIntraPaletteColorState.into(),
-            E::Reconstruct { source: err @ splot_recon::ReconError::WorkspaceAllocationFailed { .. } } => err.into(),
+            E::Reconstruct { source: src @ splot_recon::ReconError::WorkspaceAllocationFailed { .. } } => (*src).into(),
             E::InvalidReconstructionState { .. } | E::QuantLength { .. } | E::PredictionLength { .. } | E::Reconstruct { .. } => Hse::InvalidGeneralIntraReconstructionState.into(),
             E::InvalidDirectionalEdgeState => Hse::InvalidGeneralIntraDirectionalEdgeState.into(),
             _ => general_intra_coeff_error(&err, off, GENERAL_INTRA_RESIDUAL_SPEC_SECTION),
@@ -337,9 +337,9 @@ def_fns! {
     };
 
     fn general_intra_block_mode_error(err: GeneralIntraBlockModeError, off: ByteOffset) -> DecodeError => {
-        use GeneralIntraBlockModeError as E;
-        match err {
-            ref err @ E::SymbolRead { source: BstErr::Symbol(ref src), .. } if !is_entropy_state_err(src) => malformed_tile_payload(off, GENERAL_INTRA_MODE_SPEC_SECTION, err),
+        use crate::bitstream::tile_payload::GeneralIntraBlockModeErrorKind as E;
+        match err.kind() {
+            E::SymbolRead { source: BstErr::Symbol(src), .. } if !is_entropy_state_err(src) => malformed_tile_payload(off, GENERAL_INTRA_MODE_SPEC_SECTION, &err),
             E::Literal { source: splot_core::Error::UnexpectedEof { .. }, .. } | E::InvalidUvMode { .. } => malformed_tile_payload(off, GENERAL_INTRA_MODE_SPEC_SECTION, err),
             E::InvalidCflMhDirection { .. } => Hse::InvalidGeneralIntraMhccpDirection.into(),
             _ => Hse::InvalidGeneralIntraModeState.into(),

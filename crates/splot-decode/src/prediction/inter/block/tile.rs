@@ -31,10 +31,10 @@ pub(super) enum EntryState {
 }
 
 pub(super) enum LeafSlot {
-    PendingIntrabc(PendingIntrabcBlock),
+    PendingIntrabc(u32),
     PendingInter(deferred_recon::PendingInterBlock),
     Inter(deferred_recon::ResolvedInter),
-    Intrabc(intrabc::IntrabcReconCommand),
+    Intrabc(u32),
 }
 
 #[derive(Default)]
@@ -118,6 +118,7 @@ inter_structs! {
         ibc_local: crate::filters::wienerns_lr::intrabc_mv_valid::TileLocalIbcSlot,
     }
     pub(super) struct ReconRowEntry { pub(super) publication: DecodedLeafPublication, pub(super) state: EntryState }
+    #[derive(Clone)]
     pub(super) struct ReconSuperblock {
         pub(super) origin: [usize; 2], pub(super) entries: Range<usize>,
         pub(super) allow_extra_ibc_range: bool, pub(super) bru_inactive: bool,
@@ -173,7 +174,9 @@ inter_structs! {
         pub(super) ordinal: usize, pub(super) tile: usize,
         pub(super) superblock: Option<ReconSuperblock>,
         pub(super) residual_coeffs: Vec<i32>, pub(super) entries: Vec<ReconRowEntry>,
-        pub(super) slots: Vec<LeafSlot>, pub(super) residual_blocks: Vec<InterResidualBlock>,
+        pub(super) slots: Vec<LeafSlot>, pub(super) warps: Vec<super::super::WarpParams>,
+        pub(super) intrabc_pending: Vec<PendingIntrabcBlock>, pub(super) intrabc_resolved: Vec<intrabc::IntrabcReconCommand>,
+        pub(super) residual_blocks: Vec<InterResidualBlock>,
         pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
         pub(super) has_intrabc: bool, pub(super) has_inter: bool, precompute_error: Option<(usize, crate::DecodeError)>,
     }
@@ -352,7 +355,7 @@ impl TileParser {
                     sequence: context.sequence, core: context.core, params: context.params, tile_offset,
                     coeff_ctx: &mut self.coeff_ctx, luma_tx_types: &mut self.luma_tx_types,
                     residual_blocks: &mut recon_row.residual_blocks, residual_arena: &mut recon_row.residual_coeffs,
-                    mv_grid: &mut self.mv_grid, filter_records: &mut self.filter_records, slots: &mut recon_row.slots, entries: &mut recon_row.entries, sb_mask: walk.sb_mask(),
+                    mv_grid: &mut self.mv_grid, filter_records: &mut self.filter_records, slots: &mut recon_row.slots, intrabc_pending: &mut recon_row.intrabc_pending, entries: &mut recon_row.entries, sb_mask: walk.sb_mask(),
                     sb_has_intrabc: false, sb_has_inter: false,
                 },
                 previous_segment_ids: context.previous_segment_ids,
@@ -461,14 +464,15 @@ impl TileResolveState {
             &mut self, grid: &mut NeighbourMvGrid, (sequence, core, params): (&SequenceHeader, &FrameHeaderCore, &TileWalkParams),
             temporal_context: &TemporalMvView<'_>, sync_superblocks: &[ReconSuperblock], row: &mut ReconRow, tile_offset: ByteOffset,
         ) -> Result<()> => {
-            let superblocks = if sync_superblocks.is_empty() { row.superblock.as_slice() } else { sync_superblocks };
+            let single = sync_superblocks.is_empty().then(|| row.superblock.clone()).flatten();
+            let superblocks = if sync_superblocks.is_empty() { single.as_slice() } else { sync_superblocks };
             if superblocks.is_empty() { return Ok(()); }
             if core.frame_is_intra == Some(true) && !params.allow_intrabc && row.slots.is_empty() {
                 if superblocks.iter().any(|sb| row.entries.get(sb.entries.clone()).is_none()) { return Err(invalid_inter_tile_scheduling_state()); }
                 grid.resolve_new_intra_leaves();
             } else {
                 let ibc_local = if params.allow_local_intrabc { self.ibc_local.ensure_active()? } else { None };
-                resolve_parsed_leaves(superblocks, &mut row.entries, &mut row.slots, row.has_intrabc, &mut MvResolutionState {
+                resolve_parsed_leaves(superblocks, row, &mut MvResolutionState {
                     #[cfg(feature = "block-evidence")]
                     evidence: params.block_evidence.as_ref().and_then(|e| e.tile(row.tile)).filter(|e| e.wants_blocks()),
                     grid, ref_mv_bank: &mut self.ref_mv_bank, warp_param_bank: &mut self.warp_param_bank,
@@ -535,7 +539,7 @@ impl ReconRow {
                 let Some((r, c, n4w, n4h)) = entry.publication.luma_tree_block(sb.origin) else { continue; };
                 let (syntax, stored) = match entry.slot_mut(&mut self.slots) {
                     Some(LeafSlot::PendingInter(cmd)) => (cmd.syntax.flag_syntax(cmd.block.ref_frame0), Some(&mut cmd.leaf)),
-                    Some(LeafSlot::PendingIntrabc(b)) => (non_inter_flag_syntax(Some((b.residual.is_none(), b.info.morph_pred())), frame_precision), None),
+                    Some(LeafSlot::PendingIntrabc(idx)) => (non_inter_flag_syntax(self.intrabc_pending.get(*idx as usize).map(|b| (b.residual.is_none(), b.info.morph_pred())), frame_precision), None),
                     None if matches!(entry.state, EntryState::Intra(_)) => (non_inter_flag_syntax(None, frame_precision), None),
                     _ => continue,
                 };
@@ -547,7 +551,8 @@ impl ReconRow {
         pub(super) fn take_precompute_error(&mut self) -> Option<(usize, crate::DecodeError)> => self.precompute_error.take();
         pub(super) fn clear_decoded(&mut self) => {
             self.superblock = None; self.residual_planes.clear(); self.entries.clear();
-            self.slots.clear(); self.residual_blocks.clear(); self.residual_coeffs.clear();
+            self.slots.clear(); self.warps.clear(); self.intrabc_pending.clear();
+            self.intrabc_resolved.clear(); self.residual_blocks.clear(); self.residual_coeffs.clear();
         };
         pub(super) fn reserve_unit(&mut self, coefficients: usize) -> Result<()> => {
             self.residual_coeffs.try_reserve_exact(coefficients.saturating_sub(self.residual_coeffs.len())).map_err(|_| inter_allocation!("superblock row lists"))?;
@@ -776,7 +781,7 @@ inter_fns! {
         filters.append(tile_filters);
         Ok(())
     };
-    fn inter_tile_coeff_context_error(e: &TileCoeffStateError) -> crate::DecodeError => if matches!(e, TileCoeffStateError::Allocation(_)) { inter_allocation!("inter coefficient context state") } else { DecodeHeaderStateError::InvalidInterTileConstructionState.into() };
+    fn inter_tile_coeff_context_error(e: &TileCoeffStateError) -> crate::DecodeError => if matches!(e.kind(), crate::bitstream::tile_payload::TileCoeffStateErrorKind::Allocation(_)) { inter_allocation!("inter coefficient context state") } else { DecodeHeaderStateError::InvalidInterTileConstructionState.into() };
     fn inter_tile_segment_id_error(e: &TileSegmentIdStateError) -> crate::DecodeError => if matches!(e, TileSegmentIdStateError::Allocation { .. }) { inter_allocation!("inter segment id state") } else { DecodeHeaderStateError::InvalidInterTileConstructionState.into() };
     fn inter_tile_block_decoded_error(_: &TileBlockDecodedStateError) -> crate::DecodeError => DecodeHeaderStateError::InvalidInterTileConstructionState.into();
     fn inter_tile_grid_error(error: &TileGridConstructionError, allocation_context: &'static str) -> crate::DecodeError => match error {
@@ -802,7 +807,7 @@ inter_fns! {
         (scratch, motion_blocks): (&mut deferred_recon::InterReconScratch<T>, &mut Vec<TemporalMotionBlock>),
         block_decoded: &TileBlockDecodedState, (temporal, context): (&TemporalMvContext, &TileDecodeContext<'_, T>),
     ) -> bool => {
-        let ReconRow { superblock, residual_coeffs, entries, slots, residual_blocks, precompute_error, .. } = row;
+        let ReconRow { superblock, residual_coeffs, entries, slots, warps, residual_blocks, precompute_error, .. } = row;
         let Some(superblock) = superblock.as_mut() else { return false; };
         let info = surface.info();
         let shared = context.recon(tile_offset, temporal);
@@ -816,7 +821,7 @@ inter_fns! {
                 skipped_any = true;
                 continue;
             };
-            let command = &deferred_recon::InterReconCommand::from_resolved(resolved, placement, entry.publication.tree_block(superblock.origin));
+            let command = &deferred_recon::InterReconCommand::from_resolved(resolved, warps, placement, entry.publication.tree_block(superblock.origin));
             let placed = &command.placed.geom;
             let safe = !command.placed.block.reads_current_frame()
                 && (!skipped_any || (placed.luma_w() >= 8 && placed.luma_h() >= 8

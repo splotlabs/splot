@@ -21,17 +21,18 @@ inter_fns! {
         }
         let residual = match entry.slot(context.sink.slots) {
             Some(LeafSlot::PendingInter(cmd)) => {
+                let qindex = u32::from(cmd.qindex);
                 if evidence.wants_blocks() {
-                    evidence.record_block(frontier, context.evidence_parent, cmd.segment_id, cmd.qindex, cmd.prediction(context.sink.core, &context.sink.params.ref_facts));
+                    evidence.record_block(frontier, context.evidence_parent, cmd.segment_id, qindex, cmd.prediction(context.sink.core, &context.sink.params.ref_facts));
                 }
-                cmd.residual.as_ref().map(|r| (r, cmd.qindex, cmd.segment_id))
+                cmd.residual.as_ref().map(|r| (r, qindex, cmd.segment_id))
             }
-            Some(LeafSlot::PendingIntrabc(cmd)) => {
+            Some(LeafSlot::PendingIntrabc(idx)) => context.sink.intrabc_pending.get(*idx as usize).and_then(|cmd| {
                 if evidence.wants_blocks() {
                     evidence.record_block(frontier, context.evidence_parent, cmd.segment_id, cmd.qindex, BlockPrediction::IntraBlockCopy);
                 }
                 cmd.residual.as_ref().map(|r| (r, cmd.qindex, cmd.segment_id))
-            }
+            }),
             _ => None,
         };
         if evidence.wants_transforms() && let Some((residual, qindex, segment_id)) = residual {

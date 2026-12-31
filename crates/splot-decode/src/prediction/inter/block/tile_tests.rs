@@ -32,7 +32,7 @@ helpers! {
     }
 
     fn assert_invalid_tile_traversal(error: &crate::DecodeError) {
-        assert!(matches!(error, crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileTraversalState }));
+        assert!(matches!(error, crate::DecodeError::HeaderState { source } if **source == crate::DecodeHeaderStateError::InvalidInterTileTraversalState));
     }
 
     fn decode_hashes(bytes: &[u8], threads: usize) -> Vec<String> {

@@ -111,7 +111,7 @@ pub_structs! {
         /// `NumFilterClasses`; `None` for chroma or without frame filters.
         pub num_filter_classes: Option<u8>,
         /// Signaled or copied filters; `None` when they are not available.
-        pub frame_filter_bank: Option<WienerNsFrameFilterBank>,
+        pub frame_filter_bank: Option<Box<WienerNsFrameFilterBank>>,
         /// Index in `ref_frame_idx` of the frame that supplies the filters; `None` for signaled filters.
         pub rst_ref_pic_idx: Option<u8>,
     }
@@ -141,7 +141,7 @@ pub_structs! {
         /// `None` when the sequence or a lossless frame disables CCSO.
         pub ccso_frame_flag: Option<bool>,
         /// One entry for each plane; empty when CCSO is off.
-        pub planes: crate::tile::InlineVec<CcsoPlaneParams, MAX_CCSO_PLANES>,
+        pub planes: Vec<CcsoPlaneParams>,
     }
 }
 impl LrGeometry {
@@ -332,9 +332,9 @@ pub(crate) fn parse_lr_params_for_inter_with_reader<O: SyntaxObserver>(
                 let classes = pp.num_filter_classes.unwrap_or(1);
                 let num_ref = reference_filter_counts.get(plane).copied().unwrap_or(0);
                 let taps = reference_filter_taps.get(plane).copied().unwrap_or(&[]);
-                pp.frame_filter_bank = Some(sr.in_loop_item("plane", plane, |sr| {
+                pp.frame_filter_bank = Some(Box::new(sr.in_loop_item("plane", plane, |sr| {
                     parse_frame_wiener_ns_filter(sr, plane, classes, num_ref, taps, filter)
-                })?);
+                })?));
             }
         }
         Ok(LrParams {
@@ -386,7 +386,7 @@ fn copy_temporal_frame_filter(
     else {
         return;
     };
-    pp.frame_filter_bank = Some(WienerNsFrameFilterBank { classes });
+    pp.frame_filter_bank = Some(Box::new(WienerNsFrameFilterBank { classes }));
 }
 fn read_lr_size_shift<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
@@ -482,7 +482,7 @@ fn parse_ccso_params_with_references<O: SyntaxObserver>(
         if coded_lossless || !filter.enable_ccso {
             return Ok(CcsoParams {
                 ccso_frame_flag: None,
-                planes: crate::tile::InlineVec::default(),
+                planes: Vec::new(),
             });
         }
         let flag = sr.read_flag_or(
@@ -494,10 +494,10 @@ fn parse_ccso_params_with_references<O: SyntaxObserver>(
         if !flag {
             return Ok(CcsoParams {
                 ccso_frame_flag: Some(false),
-                planes: crate::tile::InlineVec::default(),
+                planes: Vec::new(),
             });
         }
-        let mut planes = crate::tile::InlineVec::default();
+        let mut planes = Vec::with_capacity(usize::from(num_planes));
         for plane in 0..usize::from(num_planes) {
             let pp = sr.in_loop_item("plane", plane, |sr| {
                 let ccso_planes = sr.read_flag("ccso_planes")?;
@@ -574,9 +574,7 @@ fn parse_ccso_params_with_references<O: SyntaxObserver>(
                 );
                 Ok(p)
             })?;
-            planes.push(pp).ok_or(Error::Unimplemented {
-                feature: "ccso_params_plane_count",
-            })?;
+            planes.push(pp);
         }
         Ok(CcsoParams {
             ccso_frame_flag: Some(true),

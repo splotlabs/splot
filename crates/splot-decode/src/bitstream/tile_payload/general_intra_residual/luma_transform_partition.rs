@@ -102,10 +102,11 @@ impl LumaTransformPartitionUnits {
                 units: &units[..usize::from(*len)],
             }),
             Err([w, h]) => Err(
-                GeneralIntraResidualError::InvalidTransformPartitionDimensions {
+                super::GeneralIntraResidualErrorKind::InvalidTransformPartitionDimensions {
                     width: usize::from(*w),
                     height: usize::from(*h),
-                },
+                }
+                .into(),
             ),
         }
     }

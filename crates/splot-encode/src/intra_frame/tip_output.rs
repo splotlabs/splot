@@ -113,7 +113,7 @@ impl IntraFrameCoder {
                     display_index: plan.display_index,
                     reference: None,
                     settled: None,
-                    tip_output: Some(core),
+                    tip_output: Some(Box::new(core)),
                     bru_inactive: None,
                     bru_source: None,
                     warp: None,

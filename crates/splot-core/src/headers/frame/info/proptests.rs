@@ -105,7 +105,7 @@ fn arbitrary_seq() -> impl Strategy<Value = SequenceHeader> {
                 let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
                 features[seg_in.2][seg_in.3] = SegmentFeature {
                     enabled: true,
-                    data: seg_in.4,
+                    data: seg_in.4 as i16,
                 };
                 seq.segment = SequenceSegmentConfig {
                     seq_seg_info_present_flag: seg_in.0[0],

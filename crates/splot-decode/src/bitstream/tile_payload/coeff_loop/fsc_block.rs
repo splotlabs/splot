@@ -12,7 +12,9 @@ use super::super::cdf::coeff_context::coeff_base_bob_ctx;
 use super::super::coeff_state::{
     CoeffBlockLines, CoeffLevelWords, CoeffNonzeroList, LEVEL_STRIDE, TileCoeffContextState,
 };
-use super::super::general_intra_residual::GeneralIntraResidualError;
+use super::super::general_intra_residual::{
+    GeneralIntraResidualError, GeneralIntraResidualErrorKind as E,
+};
 use super::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, NonZeroCoeffQuantState,
 };
@@ -37,7 +39,7 @@ pub(crate) fn decode_fsc_transform_block(
     let eob = start.eob_read();
     let bob = seg_eob
         .checked_sub(eob)
-        .ok_or(GeneralIntraResidualError::FscScanWalkEobOutOfRange { eob, seg_eob })?;
+        .ok_or(E::FscScanWalkEobOutOfRange { eob, seg_eob })?;
     let (_, _, levels, nonzero) = state.dc_lines_and_levels(0)?;
     let block = Block {
         entries: &scan[bob..],

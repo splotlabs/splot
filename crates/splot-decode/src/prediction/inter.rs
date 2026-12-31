@@ -165,6 +165,8 @@ impl CompoundOrderHint {
     }
 }
 
+pub(crate) type WarpParams = [Option<[i32; 6]>; 2];
+
 inter_structs! {
     #[derive(Default)]
     pub(crate) struct EntropyDependencies {
@@ -181,8 +183,6 @@ inter_structs! {
         pub ref_frame0: i8, pub ref_frame1: Option<i8>,
         pub mv: MotionVector, pub mv1: MotionVector,
         pub interp: ReconInterpolationFilter,
-        /// Per-list § 7.13.3.23 warp models; slot 1 is only compound LOCALWARP and a `None` slot uses translational motion compensation.
-        pub warp_params: [Option<[i32; 6]>; 2],
         pub bawp: BawpSyntax, pub interintra: Option<InterIntraPrediction>,
         pub compound_blend: mc::CompoundBlend, pub optflow_distances: Option<[i32; 2]>,
         pub residual: Option<InterResidual>,
@@ -203,14 +203,13 @@ inter_structs! {
         pub(crate) interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability; 2],
     }
     #[derive(Clone, Copy, Debug)]
-    pub(crate) struct PlacedInterRef['a] { pub(crate) geom: PlacedInterGeometry, pub(crate) block: &'a InterBlock }
+    pub(crate) struct PlacedInterRef['a] { pub(crate) geom: PlacedInterGeometry, pub(crate) block: &'a InterBlock, pub(crate) warp_params: &'a WarpParams }
     #[derive(Clone, Debug)]
     pub struct PlacedInterBlock {
         pub(crate) luma: [u32; 4], pub(crate) chroma_luma: [u32; 4],
-        pub predict_chroma: bool, pub(crate) sub8x8_chroma: bool,
-        pub interintra_chroma: bool,
+        pub predict_chroma: bool, pub(crate) sub8x8_chroma: bool, pub interintra_chroma: bool,
         pub(crate) interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability; 2],
-        pub block: InterBlock,
+        pub block: InterBlock, pub warp_params: WarpParams,
     }
     #[derive(Clone, Debug)]
     pub struct InterResidual { pub(crate) block_range: core::ops::Range<u32> }
@@ -280,7 +279,7 @@ impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
         ) -> Result<()> => {
             if let Some(block) = self.compound_block(placed) { return mc::predict_compound_block(backend, sink, &block, offset, mc); }
             let (reference, rect, block) = (self.references[0], placed.geom.motion_compensation_rect(), placed.block);
-            let Some(warp_params) = block.warp_params[0] else {
+            let Some(warp_params) = placed.warp_params[0] else {
                 return mc::motion_compensate_single_block_with_scratch(backend, sink, reference, rect, block.mv, block.interp, placed.geom.predict_chroma, offset, mc);
             };
             mc::motion_compensate_single_warp_block_into(
@@ -291,7 +290,7 @@ impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
             let block = placed.block;
             self.compound.then(|| {
                 mc::CompoundMcBlock::new(self.references, placed.geom.motion_compensation_rect(), [block.mv, block.mv1], block.interp, block.compound_blend)
-                    .with_optflow(block.optflow_distances, None).with_warp(&block.warp_params)
+                    .with_optflow(block.optflow_distances, None).with_warp(placed.warp_params)
                     .with_sub8x8_chroma(placed.geom.sub8x8_chroma).with_chroma(placed.geom.predict_chroma)
             })
         };
@@ -316,7 +315,7 @@ impl PlacedInterGeometry {
 impl PlacedInterBlock {
     inter_fns! {
         pub(crate) const fn geom(&self) -> PlacedInterGeometry => PlacedInterGeometry { luma: self.luma, chroma_luma: self.chroma_luma, predict_chroma: self.predict_chroma, sub8x8_chroma: self.sub8x8_chroma, interintra_chroma: self.interintra_chroma, interintra_edges: self.interintra_edges };
-        pub(crate) const fn as_ref(&self) -> PlacedInterRef<'_> => PlacedInterRef { geom: self.geom(), block: &self.block };
+        pub(crate) const fn as_ref(&self) -> PlacedInterRef<'_> => PlacedInterRef { geom: self.geom(), block: &self.block, warp_params: &self.warp_params };
     }
 }
 
@@ -396,13 +395,13 @@ impl ReferenceMetadata {
         fn cdfs_for_slot(&self, slot: u32) -> Result<Arc<FrameCdfSubset>> => {
             let slot = usize::try_from(slot).unwrap_or(usize::MAX);
             self.ref_frame_cdfs.get(slot).and_then(Option::as_ref).and_then(FrameCdfHandle::product)
-                .cloned().ok_or(DecodeReferenceStateError::MissingCdfContext { slot }.into())
+                .cloned().ok_or_else(|| DecodeReferenceStateError::MissingCdfContext { slot }.into())
         };
         fn ccso_params_for_slot(&self, slot: u32) -> Result<&splot_core::headers::frame::CcsoParams> => {
             let slot = usize::try_from(slot).unwrap_or(usize::MAX);
             self.ref_ccso_headers.get(slot).and_then(Option::as_deref)
                 .and_then(|header| header.ccso_params.as_ref())
-                .ok_or(DecodeReferenceStateError::MissingCcsoParams { slot }.into())
+                .ok_or_else(|| DecodeReferenceStateError::MissingCcsoParams { slot }.into())
         };
     }
 }
@@ -573,7 +572,7 @@ inter_fns! {
         let output = storage.as_mut().and_then(Arc::get_mut).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         if let Some((primary, saved)) = blended { output.blend(&primary, &saved); }
         else { output.reset_to_defaults(core.quantization_params.map_or(0, |q| q.base_q_idx)); }
-        storage.as_ref().map(Arc::clone).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
+        storage.as_ref().map(Arc::clone).ok_or_else(|| DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
     };
     pub(crate) fn reused_ccso_sources(grids: &[Option<CcsoGridHandle>; 3]) -> [Option<&crate::filters::ccso::CcsoUnitGrid>; 3] =>
         grids.each_ref().map(|h| h.as_ref().and_then(CcsoGridHandle::product).and_then(Option::as_deref));
@@ -706,8 +705,8 @@ inter_fns! {
         }
         Ok(())
     };
-    fn inter_residual_reconstruction_error(error: &GeneralIntraResidualError) -> DecodeError => match error {
-        GeneralIntraResidualError::Reconstruct { source } => (*source).into(),
+    fn inter_residual_reconstruction_error(error: &GeneralIntraResidualError) -> DecodeError => match error.kind() {
+        crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::Reconstruct { source } => (*source).into(),
         _ => DecodeHeaderStateError::InvalidInterResidualReconstruction.into(),
     };
 }
@@ -716,26 +715,28 @@ inter_fns! {
 #[test]
 fn inter_residual_reconstruction_failures_keep_their_public_error_category() {
     assert!(matches!(
-        inter_residual_reconstruction_error(
-            &GeneralIntraResidualError::InvalidReconstructionState {
-                context: "inter residual test",
-            },
-        ),
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::InvalidInterResidualReconstruction,
-        }
+        inter_residual_reconstruction_error(&GeneralIntraResidualError::invalid_state(
+            "inter residual test",
+        )),
+        DecodeError::HeaderState { source }
+            if *source == DecodeHeaderStateError::InvalidInterResidualReconstruction
     ));
     assert!(matches!(
-        inter_residual_reconstruction_error(&GeneralIntraResidualError::Reconstruct {
-            source: splot_recon::ReconError::ArithmeticOverflow {
-                context: "inter residual test",
-            },
-        }),
-        DecodeError::Reconstruction {
-            source: splot_recon::ReconError::ArithmeticOverflow {
-                context: "inter residual test",
-            },
-        }
+        inter_residual_reconstruction_error(
+            &crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::Reconstruct {
+                source: splot_recon::ReconError::ArithmeticOverflow {
+                    context: "inter residual test",
+                },
+            }
+            .into(),
+        ),
+        DecodeError::Reconstruction { source }
+            if matches!(
+                &*source,
+                splot_recon::ReconError::ArithmeticOverflow {
+                    context: "inter residual test",
+                }
+            )
     ));
 }
 

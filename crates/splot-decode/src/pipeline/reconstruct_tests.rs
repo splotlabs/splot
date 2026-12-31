@@ -60,7 +60,7 @@ fn inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors() {
     }
     let mut ws = make_ws(16, 16, |_, _| 37);
     let (before_y, before_u) = (ws.samples(PlaneId::Y).unwrap().to_vec(), ws.samples(PlaneId::U).unwrap().to_vec());
-    let is_edge_err = |r: core::result::Result<(), GeneralIntraResidualError>| matches!(r, Err(GeneralIntraResidualError::InvalidDirectionalEdgeState));
+    let is_edge_err = |r: core::result::Result<(), GeneralIntraResidualError>| matches!(r.map_err(GeneralIntraResidualError::into_kind), Err(crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::InvalidDirectionalEdgeState));
     for (p, pos, ang, above, mrl, av) in [
         (PlaneId::Y, (4, 0), 45, true, OneSidedMrl::default(), IntraEdgeAvailability::new(true, false)),
         (PlaneId::Y, (0, 4), 203, false, OneSidedMrl::default(), IntraEdgeAvailability::new(false, true)),

@@ -181,7 +181,8 @@ pub(super) fn zooming_stream(
                     let mut coded = coder.code_frame(&source, &plan, qp, &[]).unwrap();
                     let core = coded
                         .tip_output
-                        .clone()
+                        .as_deref()
+                        .cloned()
                         .unwrap_or_else(|| coded.reference.as_ref().unwrap().0.clone());
                     frames.push((core, count(&coded)));
                     coder.commit(&mut coded).unwrap();

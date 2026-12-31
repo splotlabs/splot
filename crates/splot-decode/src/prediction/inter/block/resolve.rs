@@ -13,7 +13,7 @@ use super::compound_path::{
     add_mv_clamped, compound_local_warp_models, project_joint_mvd, scale_joint_projected_mvd,
     select_near_near_candidates,
 };
-use super::tile::{EntryState, LeafSlot, ReconRowEntry, ReconSuperblock};
+use super::tile::{EntryState, LeafSlot, ReconSuperblock};
 use super::warp::{
     ExtendWarpContext, apply_warp_delta, extend_warp_estimation, set_warp_translation,
 };
@@ -71,11 +71,11 @@ inter_structs! {
     }
     /// § 5.20.7.13 `warp_delta` parameter deltas for model indices 2 through 5.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct WarpDeltaSyntax { pub deltas: Option<[i32; 4]>, pub six_param: bool }
+    pub struct WarpDeltaSyntax { pub deltas: Option<[i16; 4]>, pub six_param: bool }
     /// § 7.12.2.4 joint-MVD projection distances and base list.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct CompoundJointMvProjection {
-        pub base_list: u8, pub(super) first_dist: i32, pub(super) second_dist: i32,
+        pub base_list: u8, pub(super) first_dist: i8, pub(super) second_dist: i8,
     }
     /// § 5.20.7.6 compound and § 5.20.7.10 skip-mode syntax.
     #[derive(Clone, Copy)]
@@ -159,28 +159,24 @@ impl ResolvedInterBlock {
         /// Writes this motion into the leaf's parsed `block`.
         pub const fn apply(&self, block: &mut InterBlock) => {
             [block.mv, block.mv1] = self.mv;
-            block.warp_params = self.warp_params;
             block.compound_blend = self.blend;
         };
     }
 }
 
 inter_fns! {
-    pub(super) fn resolve_parsed_leaves(
-        superblocks: &[ReconSuperblock], entries: &mut [ReconRowEntry], slots: &mut [LeafSlot],
-        has_intrabc: bool, state: &mut MvResolutionState<'_>,
-    ) -> Result<()> => {
+    pub(super) fn resolve_parsed_leaves(superblocks: &[ReconSuperblock], row: &mut tile::ReconRow, state: &mut MvResolutionState<'_>) -> Result<()> => {
         if let Some(ibc) = state.ibc_local.as_mut() {
-            if !has_intrabc && state.sb_h4 == 16 {
+            if !row.has_intrabc && state.sb_h4 == 16 {
                 for sb in superblocks { ibc.record_non_intrabc_sb64(sb.origin[0], sb.origin[1], sb.bru_inactive); }
             } else {
-                return resolve_sb_leaves::<true>(superblocks, entries, slots, state);
+                return resolve_sb_leaves::<true>(superblocks, row, state);
             }
         }
-        resolve_sb_leaves::<false>(superblocks, entries, slots, state)
+        resolve_sb_leaves::<false>(superblocks, row, state)
     };
     fn resolve_sb_leaves[const LOCAL_IBC: bool](
-        superblocks: &[ReconSuperblock], entries: &mut [ReconRowEntry], slots: &mut [LeafSlot], state: &mut MvResolutionState<'_>,
+        superblocks: &[ReconSuperblock], row: &mut super::tile::ReconRow, state: &mut MvResolutionState<'_>,
     ) -> Result<()> => {
         let (sb_h4, is_intra) = (state.sb_h4, state.core.frame_is_intra == Some(true));
         let allow_warpmv = state.core.inter_tail.as_ref().is_some_and(|t| t.allow_warpmv_mode);
@@ -191,18 +187,21 @@ inter_fns! {
             if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() { ibc.begin_superblock(r, sb.bru_inactive); }
             if let Some(bank) = state.ref_mv_bank.as_mut() { bank.reset_for_leaf(state.grid, r, c, intrabc_sb_h4, !is_intra); }
             if allow_warpmv { state.warp_param_bank.reset_for_leaf(state.grid, r, c, sb_h4); }
-            let sb_entries = entries.get_mut(sb.entries.clone()).ok_or_else(invalid_inter_tile_scheduling_state)?;
+            let sb_entries = row.entries.get_mut(sb.entries.clone()).ok_or_else(invalid_inter_tile_scheduling_state)?;
             for entry in sb_entries {
                 let (mr, mc, w, h) = entry.publication.tree_block(sb.origin);
                 let enter = |s: &mut MvResolutionState<'_>| { if LOCAL_IBC && let Some(ibc) = s.ibc_local.as_mut() { ibc.enter_leaf(mr, mc, w, h, sb.bru_inactive); } };
-                if let Some(slot) = entry.slot_mut(slots) {
+                if let Some(slot) = entry.slot_mut(&mut row.slots) {
                     if matches!(slot, LeafSlot::Inter(_) | LeafSlot::Intrabc(_)) { continue; }
                     enter(state);
-                    if let LeafSlot::PendingIntrabc(block) = slot {
-                        *slot = LeafSlot::Intrabc(resolve_pending_intrabc(block, state, intrabc_sb_h4, sb)?);
+                    if let LeafSlot::PendingIntrabc(idx) = *slot {
+                        let block = row.intrabc_pending.get_mut(idx as usize).ok_or_else(invalid_inter_tile_scheduling_state)?;
+                        let out_idx = u32::try_from(row.intrabc_resolved.len()).map_err(|_| invalid_inter_tile_scheduling_state())?;
+                        row.intrabc_resolved.push(resolve_pending_intrabc(block, state, intrabc_sb_h4, sb)?);
+                        *slot = LeafSlot::Intrabc(out_idx);
                         continue;
                     }
-                    if let LeafSlot::PendingInter(cmd) = slot { *slot = LeafSlot::Inter(cmd.resolve_inter(state, (mr, mc, w, h))?); }
+                    if let LeafSlot::PendingInter(cmd) = slot { *slot = LeafSlot::Inter(cmd.resolve_inter(state, &mut row.warps, (mr, mc, w, h))?); }
                 } else if matches!(entry.state, EntryState::Intra(_)) {
                     if entry.publication.luma_tree_block(sb.origin).is_some() {
                         state.grid.record_zero_motion(mr, mc, w, h);
@@ -409,7 +408,7 @@ inter_fns! {
         let Some(p) = compound.joint else { return candidates; };
         let diff = compound.mvd[0];
         let base_mv = add_mv_clamped(lowered_amvd_pred(syntax, candidates[usize::from(p.base_list)]), diff);
-        let projected = scale_joint_projected_mvd(project_joint_mvd(diff, p.second_dist, p.first_dist), compound.jmvd_scale_mode, syntax.use_amvd);
+        let projected = scale_joint_projected_mvd(project_joint_mvd(diff, i32::from(p.second_dist), i32::from(p.first_dist)), compound.jmvd_scale_mode, syntax.use_amvd);
         let other_mv = add_mv_clamped(candidates[usize::from(1 - p.base_list)], projected);
         if p.base_list == 0 { [base_mv, other_mv] } else { [other_mv, base_mv] }
     };

@@ -779,7 +779,7 @@ impl<'b> ShapeParts<'_, 'b> {
         if replays != Some(true) {
             if let Some(first) = own.first_visit(&visit) {
                 return own.wait(match replays {
-                    None => Need::Tree(first, visit, Arc::clone(&own.shared)),
+                    None => Need::Tree(Box::new((first, visit, Arc::clone(&own.shared)))),
                     Some(_) => Need::Shape(first),
                 });
             }
@@ -807,9 +807,7 @@ impl<'b> ShapeParts<'_, 'b> {
         }
         visits.insert(own.at.order, key, Arc::clone(seen));
         drop(visits);
-        workers.wake(|need, _| {
-            matches!(need, Need::Tree(_, ((at, ..), _), _) if *at == node) && need.met()
-        });
+        workers.wake(|need, _| matches!(need, Need::Tree(t) if (t.1).0.0 == node) && need.met());
     }
 
     /// Whether `spent` in the node is under the limits that are known. The search that takes the

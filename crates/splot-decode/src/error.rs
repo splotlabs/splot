@@ -13,6 +13,7 @@ use crate::limits::DecodeLimitError;
 
 /// A specialized [`Result`](core::result::Result) for decode context operations.
 pub type Result<T> = core::result::Result<T, DecodeError>;
+const _: () = assert!(core::mem::size_of::<DecodeError>() <= 3 * core::mem::size_of::<usize>());
 debug_as_display! { DecodeError, DecoderStateError, DecodeHeaderStateError, DecodeReferenceStateError, DecodeOutputError, DecodeLimitError }
 
 pub_enums! {
@@ -22,16 +23,16 @@ pub_enums! {
     #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeError {
         #[error("cannot reserve frame queue storage: {source}")] QueueReservation { #[from] source: std::collections::TryReserveError },
-        #[error("failed to start the decode threads: {source}")] Pool { #[from] source: splot_parallel::ParallelError },
-        #[error("decode stream plan rejected by resource limit: {source}")] Limit { #[from] source: DecodeLimitError },
+        #[error("failed to start the decode threads: {source}")] Pool { #[source] source: Box<splot_parallel::ParallelError> },
+        #[error("decode stream plan rejected by resource limit: {source}")] Limit { #[source] source: Box<DecodeLimitError> },
         #[error("malformed decode source: {issue}")] MalformedSource { issue: DecodeSourceIssue },
         #[error("unsupported decode stream structure: {unsupported}")] UnsupportedStructure { unsupported: DecodeUnsupportedStructure },
         #[error("unsupported decode runtime feature: {unsupported}")] UnsupportedFeature { unsupported: Box<DecodeUnsupportedFeature> },
-        #[error("decode header state failed: {source}")] HeaderState { #[from] source: DecodeHeaderStateError },
-        #[error("decode reconstruction failed: {source}")] Reconstruction { #[from] source: splot_recon::ReconError },
-        #[error("decode reference state failed: {source}")] ReferenceState { #[from] source: DecodeReferenceStateError },
-        #[error("decode output failed: {source}")] Output { #[from] source: DecodeOutputError },
-        #[error("decoded frame hash mismatch: {source}")] FrameHash { #[from] source: crate::DecodeFrameHashMismatch },
+        #[error("decode header state failed: {source}")] HeaderState { #[source] source: Box<DecodeHeaderStateError> },
+        #[error("decode reconstruction failed: {source}")] Reconstruction { #[source] source: Box<splot_recon::ReconError> },
+        #[error("decode reference state failed: {source}")] ReferenceState { #[source] source: Box<DecodeReferenceStateError> },
+        #[error("decode output failed: {source}")] Output { #[source] source: Box<DecodeOutputError> },
+        #[error("decoded frame hash mismatch: {source}")] FrameHash { #[source] source: Box<crate::DecodeFrameHashMismatch> },
         #[error("failed to read decode input: {source}")] Input { source: io::Error },
         #[error("decoder call refused: {source}")] State { #[from] source: DecoderStateError },
         #[error("unsupported SIMD backend: {source}")] UnsupportedBackend { #[from] source: splot_core::simd::UnsupportedBackendError },
@@ -148,6 +149,14 @@ pub_structs! {
         reason: &'static str, spec_section: &'static str,
         message: &'static str, byte_offset: Option<ByteOffset>,
     }
+}
+macro_rules! cold_boxed_from {
+    ($($src:ty => $var:ident),+ $(,)?) => { $(impl From<$src> for DecodeError { #[cold] #[inline(never)] fn from(source: $src) -> Self { Self::$var { source: Box::new(source) } } })+ };
+}
+cold_boxed_from! {
+    splot_parallel::ParallelError => Pool, DecodeLimitError => Limit, DecodeHeaderStateError => HeaderState,
+    splot_recon::ReconError => Reconstruction, DecodeReferenceStateError => ReferenceState,
+    DecodeOutputError => Output, crate::DecodeFrameHashMismatch => FrameHash,
 }
 impl DecodeError {
     pub(crate) const fn input(source: io::Error) -> Self {

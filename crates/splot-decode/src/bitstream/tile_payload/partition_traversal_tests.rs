@@ -204,7 +204,7 @@ fn run_sb(p: &[u8], m: CdfUpdateMode, f: TilePartitionFrameFacts) -> SbRun<'_> {
     run_wu(p, &mut make_work_unit(p, m), f).unwrap()
 }
 fn assert_step_limit(err: &GeneralIntraTreeWalkError, actual: u64) {
-    ok! { matches!(err, GeneralIntraTreeWalkError::Traversal(TilePartitionTraversalError::Limit(DecodeLimitError::LimitExceeded { check })) if check.name() == DecodeLimitName::MaxTilePartitionSteps && check.actual() == actual); }
+    ok! { matches!(err, GeneralIntraTreeWalkError::Traversal(e) if matches!(e.kind(), TilePartitionTraversalErrorKind::Limit(DecodeLimitError::LimitExceeded { check }) if check.name() == DecodeLimitName::MaxTilePartitionSteps && check.actual() == actual)); }
 }
 fn assert_cursor_unsup(f: TilePartitionFrameFacts, exp: Unsup) {
     let p = [0x00, 0x80];
@@ -212,7 +212,7 @@ fn assert_cursor_unsup(f: TilePartitionFrameFacts, exp: Unsup) {
     let before = wu.cdf().tile_cdfs().clone();
     let stor = TileTraversalStorage::default();
     let r = GeneralIntraPartitionTreeCursor::new(&wu, f, DecodeLimits::DEFAULT, stor);
-    ok! { matches!(r.err().unwrap(), TilePartitionTraversalError::Unsupported(a) if a == exp); wu.cdf().tile_cdfs() == &before; }
+    ok! { matches!(r.err().unwrap().into_kind(), TilePartitionTraversalErrorKind::Unsupported(a) if a == exp); wu.cdf().tile_cdfs() == &before; }
 }
 fn root_call(b: usize) -> TilePartitionCall {
     TilePartitionCall::root(0, 0, bs(b), true)
@@ -463,7 +463,7 @@ fn frame_level_wiener_ns_rejects_invalid_unit_size_before_partition_read() {
     let err = run_wu(&p, &mut make_work_unit(&p, EN), with_lr(B32, wn_lr(0)))
         .err()
         .unwrap();
-    ok! { matches!(err, GeneralIntraTreeWalkError::Traversal(TilePartitionTraversalError::InvalidLoopRestorationUnitSize { plane: 0, unit_size: 0 })); }
+    ok! { matches!(err, GeneralIntraTreeWalkError::Traversal(e) if matches!(e.kind(), TilePartitionTraversalErrorKind::InvalidLoopRestorationUnitSize { plane: 0, unit_size: 0 })); }
 }
 
 #[test]
@@ -559,9 +559,9 @@ fn geometry_sdp_bounds_and_child_order() {
         (partition_cdf_plane(Tree::Shared), partition_cdf_plane(Tree::LumaPart), partition_cdf_plane(Tree::ChromaPart)) => (0, 0, 1);
     }
     ok! {
-        matches!(checked_add("r", usize::MAX, 1).unwrap_err(), TilePartitionTraversalError::CoordinateOverflow { coordinate: "r", base: usize::MAX, offset: 1 });
-        matches!(checked_scaled_add("c", 0, usize::MAX, 2).unwrap_err(), TilePartitionTraversalError::CoordinateOffsetOverflow { coordinate: "c", left: usize::MAX, right: 2 });
-        matches!(valid_subsize(Part::Vert, bs(B4X8)).unwrap_err(), TilePartitionTraversalError::InvalidPartitionSubsize { partition: Part::Vert, b_size: B4X8 });
+        matches!(checked_add("r", usize::MAX, 1).unwrap_err().into_kind(), TilePartitionTraversalErrorKind::CoordinateOverflow { coordinate: "r", base: usize::MAX, offset: 1 });
+        matches!(checked_scaled_add("c", 0, usize::MAX, 2).unwrap_err().into_kind(), TilePartitionTraversalErrorKind::CoordinateOffsetOverflow { coordinate: "c", left: usize::MAX, right: 2 });
+        matches!(valid_subsize(Part::Vert, bs(B4X8)).unwrap_err().into_kind(), TilePartitionTraversalErrorKind::InvalidPartitionSubsize { partition: Part::Vert, b_size: B4X8 });
     }
 }
 
@@ -668,7 +668,7 @@ fn cursor_extended_sdp_bru_lr_gates_and_limits() {
     let e_lr = run_wu(&p3, &mut wu_bad, with_lr(B32, wn_lr(256)))
         .err()
         .unwrap();
-    ok! { matches!(e_lr, GeneralIntraTreeWalkError::Traversal(TilePartitionTraversalError::LoopRestorationSymbol(splot_core::Error::InvalidSymbolCdf { .. }))); }
+    ok! { matches!(e_lr, GeneralIntraTreeWalkError::Traversal(e) if matches!(e.kind(), TilePartitionTraversalErrorKind::LoopRestorationSymbol(splot_core::Error::InvalidSymbolCdf { .. }))); }
     let f_pc = with_lr(B32, luma_lr(LrTool::PcWiener, false, 256));
     let pc_b = &run_sb(&[0xFF, 0, 0x80], EN, f_pc)
         .1

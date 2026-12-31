@@ -90,7 +90,7 @@ codec_sample! {
             match *blocks {
                 [block] => plan.add_residual(step, block),
                 [u, v] => chroma_pair::add_cctx_residual(step, plan, [u, v]),
-                _ => Err(tile_payload::GeneralIntraResidualError::InvalidReconstructionState { context: "intra residual block count" }),
+                _ => Err(tile_payload::GeneralIntraResidualError::invalid_state("intra residual block count")),
             }
         };
         /// Predicts `placed`, a block without inter-intra or BAWP, from the reference planes `lists` (§ 7.13.3).

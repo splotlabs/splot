@@ -4,7 +4,9 @@
 //! Ordinary non-FSC coefficient quantized-state writes.
 
 use super::CoeffScanEntry;
-use crate::bitstream::tile_payload::general_intra_residual::GeneralIntraResidualError as E;
+use crate::bitstream::tile_payload::general_intra_residual::{
+    GeneralIntraResidualError as ResErr, GeneralIntraResidualErrorKind as E,
+};
 
 const TCQ_STATES: usize = 8;
 pub const MAX_CONFORMING_QUANT_MAGNITUDE: u32 = 1 << 20;
@@ -29,76 +31,42 @@ pub_structs! {
 }
 
 impl NonZeroCoeffQuantState {
-    pub(crate) const fn from_accumulator(s: CoeffQuantStateAccumulator) -> Self {
-        Self {
-            cul_level: s.cul_level,
-            dc_category: s.dc_category,
-        }
-    }
-    #[must_use]
-    pub(crate) const fn cul_level(&self) -> u8 {
-        self.cul_level
-    }
-    #[must_use]
-    pub(crate) const fn dc_category(&self) -> u8 {
-        self.dc_category
+    crate_getters! {
+        pub(crate) const fn from_accumulator(s: CoeffQuantStateAccumulator) -> Self => Self { cul_level: s.cul_level, dc_category: s.dc_category };
+        #[must_use] pub(crate) const fn cul_level(&self) -> u8 => self.cul_level;
+        #[must_use] pub(crate) const fn dc_category(&self) -> u8 => self.dc_category;
     }
 }
 
 impl CoeffQuantStateAccumulator {
-    pub const fn new(c: CoeffQuantStateConfig) -> Self {
-        Self {
-            is_hidden: c.is_hidden,
-            sum_abs1: c.sum_abs1,
-            use_tcq: c.use_tcq,
-            lossless: c.lossless,
-            cul_level: 0,
-            dc_category: 0,
-            tcq_state: 0,
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn with_cul_level(self, level_sum: u32) -> Self {
-        Self {
-            cul_level: level_sum.min(4) as u8,
-            ..self
-        }
-    }
-
-    #[inline]
-    pub(crate) fn set_dc_sign(&mut self, sign: bool) {
-        self.dc_category = if sign { 1 } else { 2 };
-    }
-
-    #[inline]
-    pub(crate) fn set_tcq_q0(&mut self, q0: bool) {
-        self.tcq_state = usize::from(q0) << 1;
-    }
-
-    #[inline]
-    pub(crate) fn add_level(&mut self, quant: u32) {
-        self.cul_level = 4.min(u32::from(self.cul_level).saturating_add(quant)) as u8;
+    crate_getters! {
+        pub const fn new(c: CoeffQuantStateConfig) -> Self => Self {
+            is_hidden: c.is_hidden, sum_abs1: c.sum_abs1, use_tcq: c.use_tcq,
+            lossless: c.lossless, cul_level: 0, dc_category: 0, tcq_state: 0,
+        };
+        #[must_use] pub(crate) fn with_cul_level(self, level_sum: u32) -> Self => Self { cul_level: level_sum.min(4) as u8, ..self };
+        pub(crate) fn set_dc_sign(&mut self, sign: bool) => { self.dc_category = if sign { 1 } else { 2 }; };
+        pub(crate) fn set_tcq_q0(&mut self, q0: bool) => { self.tcq_state = usize::from(q0) << 1; };
+        pub(crate) fn add_level(&mut self, quant: u32) => { self.cul_level = 4.min(u32::from(self.cul_level).saturating_add(quant)) as u8; };
     }
 
     /// Return the checked reconstruction magnitude.
     #[expect(clippy::inline_always, reason = "measured: per-coefficient quant step")]
     #[inline(always)]
-    pub fn quant_magnitude(&self, index: usize, mut quant: u32, tcq_q0: bool) -> Result<u32, E> {
-        if quant >= MAX_CONFORMING_QUANT_MAGNITUDE {
-            return Err(E::QuantMagnitudeOutOfRange {
-                index,
-                magnitude: quant,
-            });
-        }
+    pub fn quant_magnitude(
+        &self,
+        index: usize,
+        mut quant: u32,
+        tcq_q0: bool,
+    ) -> Result<u32, ResErr> {
+        let check = |magnitude| {
+            (magnitude < MAX_CONFORMING_QUANT_MAGNITUDE)
+                .then_some(magnitude)
+                .ok_or(E::QuantMagnitudeOutOfRange { index, magnitude })
+        };
+        check(quant)?;
         if !self.lossless && self.use_tcq && quant > 0 {
-            quant = quant * 2 - u32::from(tcq_q0);
-            if quant >= MAX_CONFORMING_QUANT_MAGNITUDE {
-                return Err(E::QuantMagnitudeOutOfRange {
-                    index,
-                    magnitude: quant,
-                });
-            }
+            quant = check(quant * 2 - u32::from(tcq_q0))?;
         }
         Ok(quant)
     }
@@ -110,7 +78,7 @@ impl CoeffQuantStateAccumulator {
         entry: CoeffScanEntry,
         sign: bool,
         mut quant: u32,
-    ) -> Result<i32, E> {
+    ) -> Result<i32, ResErr> {
         if self.is_hidden && entry.scan_index() == 0 {
             quant = quant
                 .checked_mul(2)

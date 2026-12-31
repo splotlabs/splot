@@ -115,9 +115,9 @@ impl ResidualPlanePlan {
             let (be, ws, sc) = (ctx.backend, &mut *ctx.workspace, &mut *ctx.scratch);
             match plan {
                 Plan::Luma(Luma::Palette { palette, .. }) => {
-                    let map = palette_color_map.ok_or(GeneralIntraResidualError::InvalidReconstructionState { context: "luma palette color map" })?;
+                    let map = palette_color_map.ok_or_else(|| GeneralIntraResidualError::invalid_state("luma palette color map"))?;
                     let expected = size.sample_count();
-                    if map.len() != expected { return Err(GeneralIntraResidualError::PredictionLength { expected, actual: map.len() }); }
+                    if map.len() != expected { return Err(crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::PredictionLength { expected, actual: map.len() }.into()); }
                     with_palette_prediction(be, ws, sc, palette, map, |ws, res, pred| commit_intra_prediction(be, ws, res, *coeffs, pred, self.residual_target(plan, PlaneId::Y, facts)))
                 }
                 Plan::Luma(Luma::Smooth { mode, .. }) => {
@@ -187,7 +187,7 @@ impl ResidualPlanePlan {
                     }
                     Ok(())
                 }
-                Plan::ChromaDirectional { .. } => Err(GeneralIntraResidualError::InvalidReconstructionState { context: "directional chroma dispatch" }),
+                Plan::ChromaDirectional { .. } => Err(GeneralIntraResidualError::invalid_state("directional chroma dispatch")),
                 Plan::ChromaCfl { params, cfl_ds_filter_index, sb_mib } => {
                     let nb = self.plane_neighbours(ctx.frame, block_decoded);
                     reconstruct_general_intra_chroma_cfl_into(be, ctx.scratch, ws, blocks, px, py, size, ctx.qindex, params, cfl_ds_filter_index, usize::from(sb_mib), nb, bit_depth)

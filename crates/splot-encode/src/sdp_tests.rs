@@ -321,11 +321,11 @@ fn sdp_screen_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         roots.iter().map(|(luma, _)| leaves(luma, keep)).sum()
     };
     assert!(
-        count(|choice| choice.intrabc.is_some()) > 0,
+        count(|choice| choice.intrabc_modes().is_some()) > 0,
         "no IntraBC luma leaf"
     );
     assert!(
-        count(|choice| choice.modes.palette.is_some()) > 0,
+        count(|choice| choice.intra_modes().palette.is_some()) > 0,
         "no palette luma leaf"
     );
     each_case(CHROMAS, |chroma| {

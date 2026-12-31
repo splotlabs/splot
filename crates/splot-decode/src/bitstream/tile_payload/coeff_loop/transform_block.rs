@@ -15,9 +15,11 @@ use super::super::cdf::coeff_context::{
 use super::super::cdf::{CoeffLevelRows, TileCdfSubset};
 use super::super::coeff_state::{
     CoeffBlockLines, CoeffLevelWords, CoeffNonzeroList, LEVEL_STRIDE, LEVEL_WORDS_MASK,
-    TileCoeffContextState, TileCoeffStateError,
+    TileCoeffContextState, TileCoeffStateError, TileCoeffStateErrorKind,
 };
-use super::super::general_intra_residual::GeneralIntraResidualError as E;
+use super::super::general_intra_residual::{
+    GeneralIntraResidualError as ResErr, GeneralIntraResidualErrorKind as E,
+};
 use super::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, NonZeroCoeffQuantState, next_tcq_state,
 };
@@ -157,13 +159,13 @@ pub(super) fn grid_scan(
     class: TransformClass,
     tx: &TxGeometry,
     eob: usize,
-) -> Result<&'static [u32], E> {
+) -> Result<&'static [u32], ResErr> {
     let len = usize::from(tx.width) * usize::from(tx.height);
     if eob == 0 {
-        return Err(E::InvalidScanWalkEob { eob });
+        return Err(E::InvalidScanWalkEob { eob }.into());
     }
     if eob > len {
-        return Err(E::ScanWalkEobOutOfRange { eob, scan_len: len });
+        return Err(E::ScanWalkEobOutOfRange { eob, scan_len: len }.into());
     }
     let start = tx_class_index(class) * GRID_SCAN_LEN + usize::from(tx.scan_offset);
     Ok(GRID_TABLES.0.get(start..start + eob).unwrap_or_default())
@@ -200,7 +202,7 @@ pub(crate) fn decode_ordinary_transform_block(
     symbols: &mut SymbolDecoder<'_>,
     mut input: CoeffTransformBlockInput<'_>,
     quant: &mut [i32],
-) -> Result<OrdinaryTransformCoefficients, E> {
+) -> Result<OrdinaryTransformCoefficients, ResErr> {
     use TransformClass::{Horizontal, TwoD, Vertical};
     input.parity_hiding &= !input.lossless;
     input.use_tcq &= !input.lossless;
@@ -221,27 +223,28 @@ pub(crate) fn decode_ordinary_transform_block(
     f(state, cdfs, symbols, &input, quant)
 }
 
-fn preflight(input: &CoeffTransformBlockInput<'_>, quant_len: usize) -> Result<(), E> {
+fn preflight(input: &CoeffTransformBlockInput<'_>, quant_len: usize) -> Result<(), ResErr> {
     if input.parity_hiding && input.use_tcq {
-        return Err(E::InconsistentParityAndTcq);
+        Err(E::InconsistentParityAndTcq)?;
     }
     if (input.plane > 0 && (input.parity_hiding || input.use_tcq))
         || (input.use_tcq && input.tx_class != TransformClass::TwoD)
     {
-        return Err(E::UnsupportedToolClass);
+        Err(E::UnsupportedToolClass)?;
     }
     if input.lines.plane != input.plane {
-        return Err(TileCoeffStateError::InvalidPlane {
-            plane: input.lines.plane,
-        }
-        .into());
+        Err(TileCoeffStateError::from(
+            TileCoeffStateErrorKind::InvalidPlane {
+                plane: input.lines.plane,
+            },
+        ))?;
     }
     let coeff_count = input.start.coeff_count();
     if quant_len > coeff_count {
-        return Err(E::QuantLenExceedsBlock {
+        Err(E::QuantLenExceedsBlock {
             quant_len,
             coeff_count,
-        });
+        })?;
     }
     Ok(())
 }
@@ -258,7 +261,7 @@ fn run<const TWO_D: bool, const LUMA: bool, const TCQ: bool, const PH: bool>(
     symbols: &mut SymbolDecoder<'_>,
     input: &CoeffTransformBlockInput<'_>,
     quant: &mut [i32],
-) -> Result<OrdinaryTransformCoefficients, E> {
+) -> Result<OrdinaryTransformCoefficients, ResErr> {
     let class = if TWO_D {
         0
     } else {
@@ -299,7 +302,7 @@ fn run<const TWO_D: bool, const LUMA: bool, const TCQ: bool, const PH: bool>(
         lossless: input.lossless,
     };
     let Some(&eob_entry) = scan.last() else {
-        return Err(E::InvalidScanWalkEob { eob: 0 });
+        return Err(E::InvalidScanWalkEob { eob: 0 }.into());
     };
     let (w, h) = (usize::from(tx.width), usize::from(tx.height));
     let lf_end = match (TWO_D, class) {
@@ -739,7 +742,7 @@ fn sign_pass<const TWO_D: bool, const LUMA: bool, const TCQ: bool>(
     block: &Block<'_>,
     facts: SignFacts,
     nonzero: &[u32],
-) -> Result<BlockSummary, E> {
+) -> Result<BlockSummary, ResErr> {
     let tx_class = block.dc.tx_class;
     let plane = if LUMA { 0 } else { block.dc.plane.max(1) };
     let scan = block.scan;

@@ -100,7 +100,8 @@ pub fn get_qindex_ignore_delta_q(
         .unwrap_or(SegmentFeature::DISABLED);
     let base = i32::try_from(base_q_idx).unwrap_or(i32::MAX);
     if segmentation.segmentation_enabled && feature.enabled {
-        base.saturating_add(feature.data).clamp(0, seq.max_q())
+        base.saturating_add(feature.data.into())
+            .clamp(0, seq.max_q())
     } else {
         base
     }
@@ -746,7 +747,7 @@ mod proptests {
             let qm = SetupQmParams { using_qmatrix, pic_qm_num_minus_1, levels: [QmSetLevels::default(); MAX_PIC_QM_NUM] };
             let dq = DeltaQParams { delta_q_present, delta_q_res: 0 };
             let mut seg = SegmentationParams { segmentation_enabled, reuse_seg_info: false, features: [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS], segmentation_update_map: segmentation_enabled, segmentation_temporal_update: false, seg_id_pre_skip: false, last_active_seg_id: 0 };
-            seg.features[0][0] = SegmentFeature { enabled: alt_q.0, data: alt_q.1 };
+            seg.features[0][0] = SegmentFeature { enabled: alt_q.0, data: alt_q.1 as i16 };
             let mut r = reader_at_zero(&data);
             let _ = parse_lossless_info(&mut r, &seq, &quant, &qm, &dq, &seg, max_segments);
             prop_assert!(r.consumed_bits() <= limit);

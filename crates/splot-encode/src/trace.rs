@@ -458,13 +458,12 @@ pub enum LeafPrediction {
 impl From<LeafChoice> for LeafCandidate {
     fn from(choice: LeafChoice) -> Self {
         Self {
-            prediction: match (choice.inter, choice.intrabc) {
-                (Some(prediction), _) => LeafPrediction::Inter(prediction),
-                (None, Some(modes)) => LeafPrediction::IntraBlockCopy(modes),
-                (None, None) => LeafPrediction::Intra {
-                    modes: choice.modes,
-                    dpcm: choice.dpcm,
-                },
+            prediction: match choice.prediction {
+                crate::tile_writer::LeafPrediction::Inter(p) => LeafPrediction::Inter(p),
+                crate::tile_writer::LeafPrediction::Intrabc(m) => LeafPrediction::IntraBlockCopy(m),
+                crate::tile_writer::LeafPrediction::Intra(modes, dpcm) => {
+                    LeafPrediction::Intra { modes, dpcm }
+                }
             },
             tx_partition: choice.tx_partition,
             lossless_tx_size: choice.lossless_tx_size,
@@ -705,7 +704,7 @@ impl SearchTrace {
                 for (child, tree) in children.into_iter().zip(luma) {
                     self.walk(syntax, child, tree)?;
                 }
-                self.commit(chroma_node, CommittedData::Block((*chroma).into()));
+                self.commit(chroma_node, CommittedData::Block((**chroma).into()));
             }
             PartitionTree::Sdp { .. } => {
                 return Err(TileWriterError::Shape("an SDP tree at a shared node"));

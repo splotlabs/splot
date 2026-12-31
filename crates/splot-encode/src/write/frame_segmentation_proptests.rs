@@ -17,7 +17,7 @@ fn configs() -> impl Strategy<Value = (SequenceSegmentConfig, Option<MultiFrameH
         any::<bool>(),
         0..MAX_SEGMENTS,
         0..SEG_LVL_MAX,
-        any::<i32>(),
+        any::<i16>(),
     );
     let mfh = (
         any::<bool>(),
@@ -25,7 +25,7 @@ fn configs() -> impl Strategy<Value = (SequenceSegmentConfig, Option<MultiFrameH
         any::<bool>(),
         0..MAX_SEGMENTS,
         0..SEG_LVL_MAX,
-        any::<i32>(),
+        any::<i16>(),
     );
     (seq, mfh).prop_map(
         |(
@@ -95,7 +95,7 @@ proptest! {
     fn writer_never_panics_on_constructed_models(
         enabled in any::<bool>(), reuse in any::<bool>(), update_map in any::<bool>(),
         temporal in any::<bool>(), pre_skip in any::<bool>(), last_active in any::<u8>(),
-        seg_idx in 0..MAX_SEGMENTS, feat_idx in 0..SEG_LVL_MAX, feat_data in any::<i32>(),
+        seg_idx in 0..MAX_SEGMENTS, feat_idx in 0..SEG_LVL_MAX, feat_data in any::<i16>(),
         feat_enabled in any::<bool>(), (seg, mfh) in configs(),
     ) {
         let mut features = ALL_DISABLED;

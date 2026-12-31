@@ -45,10 +45,11 @@ pub_structs! {
         pub(crate) metadata: Vec<MetadataUnit>, pub(crate) atlas: Vec<crate::AtlasAssociation>,
     }
     pub(crate) struct OutputEffectState {
-        mfh: MfhSlotTable, qm: QmSlotTable<Option<FrameUserQmLevel>>, ci: ContentInterpretationState,
-        active_xlayer: ExtendedLayerId, local_lcr_tu: Option<u64>, local_lcr_in_cvs: bool,
-        global_lcrs: [bool; 8], brt_count: BrtCount, local_ops_counts: [u8; 16],
-        pub(super) global_ops_counts: [u8; 16], metadata: MetadataScopeStore, tu_index: u64,
+        mfh: Option<Box<MfhSlotTable>>, qm: Option<Box<QmSlotTable<Option<FrameUserQmLevel>>>>,
+        ci: ContentInterpretationState, active_xlayer: ExtendedLayerId, local_lcr_tu: Option<u64>,
+        local_lcr_in_cvs: bool, global_lcrs: [bool; 8], brt_count: BrtCount,
+        local_ops_counts: [u8; 16], pub(super) global_ops_counts: [u8; 16],
+        metadata: MetadataScopeStore, tu_index: u64,
     }
 }
 
@@ -84,7 +85,7 @@ impl OutputEffectState {
     }
     def_fns! {
         pub(crate) fn new_for_xlayer(active_xlayer: ExtendedLayerId) -> Self => Self {
-            mfh: MfhSlotTable::default(), qm: QmSlotTable::default(), ci: ContentInterpretationState::default(),
+            mfh: None, qm: None, ci: ContentInterpretationState::default(),
             active_xlayer, local_lcr_tu: None, local_lcr_in_cvs: false, global_lcrs: [false; 8],
             brt_count: BrtCount::None, local_ops_counts: [0; 16], global_ops_counts: [0; 16],
             metadata: MetadataScopeStore::default(), tu_index: 0,
@@ -98,7 +99,7 @@ impl OutputEffectState {
         };
         pub(crate) fn begin_temporal_unit(&mut self) => {
             self.tu_index = self.tu_index.saturating_add(1);
-            self.qm.clear_protected();
+            if let Some(qm) = &mut self.qm { qm.clear_protected(); }
             self.metadata.expire_no_persistence();
             self.ci.begin_temporal_unit();
         };
@@ -121,15 +122,20 @@ impl OutputEffectState {
             ObuType::MetadataShort | ObuType::MetadataGroup => self.observe_metadata(env, true),
             _ => Err(unsupported_feature_at("output_effect_suffix_order", env.offset, "coded-frame suffixes may contain only suffix metadata and padding", "7.3.3")),
         };
-        pub(crate) fn mfh_record(&self, id: MfhId) -> Option<&MultiFrameHeaderRecord> => self.mfh.get(id);
+        pub(crate) fn mfh_record(&self, id: MfhId) -> Option<&MultiFrameHeaderRecord> => self.mfh.as_deref().and_then(|m| m.get(id));
         pub(crate) fn resolve_mfh_record(&self, env: ObuEnvelope<'_>, seq: &SequenceHeader, id: MfhId) -> Result<&MultiFrameHeaderRecord> => {
-            self.mfh.resolve_for_frame(id, seq, env.header.embedded_layer_id, env.header.temporal_layer_id).map_err(|err| {
-                let broken = |rule, msg| nonconforming(rule, env.offset, msg, "7.3.8.7");
-                match err {
-                    MfhResolveError::Unavailable => unsupported_feature_at("multi_frame_header_unavailable", env.offset, "frame references a multi-frame header that is not available in-band", "7.3.8.7"),
-                    MfhResolveError::SequenceMismatch => broken("multi_frame_header_sequence_mismatch", "referenced multi-frame header resolves to a different sequence header"),
-                    MfhResolveError::LayerDependency => broken("multi_frame_header_layer_dependency", "referenced multi-frame header violates the active layer dependency maps"),
-                }
+            let err = match self.mfh.as_deref() {
+                Some(mfh) => match mfh.resolve_for_frame(id, seq, env.header.embedded_layer_id, env.header.temporal_layer_id) {
+                    Ok(rec) => return Ok(rec),
+                    Err(err) => err,
+                },
+                None => MfhResolveError::Unavailable,
+            };
+            let broken = |rule, msg| nonconforming(rule, env.offset, msg, "7.3.8.7");
+            Err(match err {
+                MfhResolveError::Unavailable => unsupported_feature_at("multi_frame_header_unavailable", env.offset, "frame references a multi-frame header that is not available in-band", "7.3.8.7"),
+                MfhResolveError::SequenceMismatch => broken("multi_frame_header_sequence_mismatch", "referenced multi-frame header resolves to a different sequence header"),
+                MfhResolveError::LayerDependency => broken("multi_frame_header_layer_dependency", "referenced multi-frame header violates the active layer dependency maps"),
             })
         };
         pub(crate) fn prepare_frame(&mut self, env: ObuEnvelope<'_>, core: &FrameHeaderCore, seq: &SequenceHeader, first_in_tu: bool, frame_index: Option<usize>) -> Result<Option<FrameUserQmLevels>> => {
@@ -145,7 +151,7 @@ impl OutputEffectState {
             if starts_cvs {
                 if env.header.obu_type == ObuType::ClosedLoopKey { self.local_lcr_in_cvs = self.local_lcr_tu == Some(self.tu_index); }
                 self.validate_annex_a_lcr(env, seq)?;
-                self.qm.reset_for_key();
+                if let Some(qm) = &mut self.qm { qm.reset_for_key(); }
                 let _ = self.ci.on_frame(env.header.embedded_layer_id, true, seq, self.tu_index);
                 self.metadata.prune_before_tu(self.tu_index);
             } else if !self.ci.on_frame(env.header.embedded_layer_id, false, seq, self.tu_index) {
@@ -153,10 +159,10 @@ impl OutputEffectState {
             }
             if !starts_cvs && ((env.header.obu_type == ObuType::Switch && core.restricted_prediction_switch == Some(true)) || (env.header.obu_type == ObuType::RasFrame && core.reached_qm_reset)) {
                 let pres = seq.general.mlayer_dependency_map.presence_map();
-                self.qm.reset_for_switch_or_ras(env.header.embedded_layer_id, Some(&pres));
+                if let Some(qm) = &mut self.qm { qm.reset_for_switch_or_ras(env.header.embedded_layer_id, Some(&pres)); }
             }
             self.validate_frame_qm(env, core, seq)?;
-            self.qm.reset_coded_frame_window();
+            if let Some(qm) = &mut self.qm { qm.reset_coded_frame_window(); }
             Ok(self.active_user_qms())
         };
         fn validate_annex_a_lcr(&self, env: ObuEnvelope<'_>, seq: &SequenceHeader) -> Result<()> => {
@@ -193,19 +199,20 @@ impl OutputEffectState {
             if mfh.mfh_seq_header_id != u32::from(seq.general.seq_header_id.get()) {
                 return Err(unsupported_feature_at("multi_frame_header_sequence_unavailable", env.offset, "the referenced sequence header is not active in the selected decode layer", "7.3.8.6"));
             }
-            self.mfh.save_from_obu(&env, &mfh).map(drop).ok_or_else(|| invariant("a valid multi-frame header id has no slot"))
+            self.mfh.get_or_insert_with(Default::default).save_from_obu(&env, &mfh).map(drop).ok_or_else(|| invariant("a valid multi-frame header id has no slot"))
         };
         fn observe_qm(&mut self, env: ObuEnvelope<'_>, seq: &SequenceHeader) -> Result<()> => {
             Self::check_layer_bounds(env, seq, "quantizer matrix", true)?;
             let qm = parse_obu_checked(env, parse_quantizer_matrix, "5.13")?;
-            if let Some(v) = self.qm.check_observe(&qm) {
+            let qm_table = self.qm.get_or_insert_with(Default::default);
+            if let Some(v) = qm_table.check_observe(&qm) {
                 let (rule, msg) = match v {
                     QmObserveViolation::DuplicateResetBetweenFrames => ("quantizer_matrix_duplicate_reset", "a reset QM OBU must be first between coded frames"),
                     QmObserveViolation::DuplicateLevelBetweenFrames { .. } => ("quantizer_matrix_duplicate_level", "a quantizer matrix level was specified twice between coded frames"),
                 };
                 return Err(nonconforming(rule, env.offset, msg, "6.12"));
             }
-            self.qm.apply_qm(env.header.embedded_layer_id, env.header.temporal_layer_id, &qm, || None, build_user_qm_level);
+            qm_table.apply_qm(env.header.embedded_layer_id, env.header.temporal_layer_id, &qm, || None, build_user_qm_level);
             Ok(())
         };
         fn observe_ci(&mut self, env: ObuEnvelope<'_>, seq: &SequenceHeader) -> Result<()> => {
@@ -234,9 +241,9 @@ impl OutputEffectState {
             self.metadata.apply(act, Some(self.active_xlayer), self.tu_index);
         pub(super) fn replay_global_metadata(&mut self, global: &MetadataScopeStore) => { self.metadata = global.for_xlayer(self.active_xlayer, self.tu_index); };
         fn validate_frame_qm(&self, env: ObuEnvelope<'_>, core: &FrameHeaderCore, seq: &SequenceHeader) -> Result<()> => {
-            let Some(setup) = core.setup_qm_params.filter(|s| s.using_qmatrix) else { return Ok(()) };
+            let (Some(setup), Some(qm)) = (core.setup_qm_params.filter(|s| s.using_qmatrix), self.qm.as_deref()) else { return Ok(()) };
             let mut first = None;
-            self.qm.check_frame_qm_refs(&setup, seq, env.header.embedded_layer_id, env.header.temporal_layer_id, false, |v| { if first.is_none() { first = Some(v); } });
+            qm.check_frame_qm_refs(&setup, seq, env.header.embedded_layer_id, env.header.temporal_layer_id, false, |v| { if first.is_none() { first = Some(v); } });
             if let Some(v) = first {
                 let (rule, msg) = match v {
                     FrameQmViolation::PlaneCountMismatch { .. } => ("quantizer_matrix_plane_count", "referenced QM plane count differs from the active sequence"),
@@ -249,7 +256,8 @@ impl OutputEffectState {
             Ok(())
         };
         fn active_user_qms(&self) -> Option<FrameUserQmLevels> => {
-            let levels = std::array::from_fn(|i| self.qm.slots[i].as_ref().and_then(|s| s.payload.clone()));
+            let qm = self.qm.as_deref()?;
+            let levels = std::array::from_fn(|i| qm.slots[i].as_ref().and_then(|s| s.payload.clone()));
             levels.iter().any(Option::is_some).then(|| Arc::new(levels))
         };
     }
@@ -426,7 +434,7 @@ mod tests {
         assert_eq!(dup.metadata.items().len(), 1);
         let mut missing = base;
         missing.implicit_output_frame = None;
-        assert!(matches!(OutputEffectState::new().prepare_frame(env, &missing, &seq, false, Some(8)), Err(DecodeError::HeaderState { source: DecodeHeaderStateError::MissingFrameOutputClassification })));
+        assert!(matches!(OutputEffectState::new().prepare_frame(env, &missing, &seq, false, Some(8)), Err(DecodeError::HeaderState { source }) if *source == DecodeHeaderStateError::MissingFrameOutputClassification));
         let mut bad_tail = first.clone();
         bad_tail.push(0x80);
         for (payload, off) in [(&first[..0], 30u64), (bad_tail.as_slice(), 40)] {
@@ -539,7 +547,7 @@ mod tests {
 
         let (_, sparse_seq) = parse_seq_from(include_bytes!("../../../../tests/conformance/vectors/valid/syn-tlayer4-sparse-dependencies.obu"));
         let mfh_id = MfhId::from_raw(1);
-        s.mfh.insert(MultiFrameHeaderRecord {
+        s.mfh.get_or_insert_with(Default::default).insert(MultiFrameHeaderRecord {
             mfh_id, mfh_seq_header_id: sparse_seq.general.seq_header_id, mfh_tlayer_id: TemporalLayerId::from_bits(1),
             mfh_mlayer_id: EmbeddedLayerId::BASE, mfh_frame_size: None, mfh_seg_info_present_flag: false,
             mfh_ext_seg_flag: None, mfh_allow_seg_info_change: None, mfh_segment_info: None,
@@ -551,7 +559,7 @@ mod tests {
         assert!(matches!(s.resolve_mfh_record(env, &sparse_seq, mfh_id), Err(DecodeError::MalformedSource { issue }) if issue.rule_id() == Some("multi_frame_header_layer_dependency")));
 
         let mk_slot = |m, t| Some(QmSlotRecord { mlayer_id: Some(m), tlayer_id: Some(t), data_present: false, num_planes: 3, payload: None });
-        s.qm.slots[2] = mk_slot(0, 1);
+        s.qm.get_or_insert_with(Default::default).slots[2] = mk_slot(0, 1);
         let setup = core.setup_qm_params.as_mut().unwrap();
         (setup.using_qmatrix, setup.pic_qm_num_minus_1) = (true, 0);
         (setup.levels[0].qm_y, setup.levels[0].qm_u, setup.levels[0].qm_v) = (2, 2, 2);
@@ -564,11 +572,12 @@ mod tests {
         seq.general.max_mlayer_id = ml1;
         seq.general.mlayer_dependency_map = splot_core::headers::sequence::MLayerDependencyMap::default_for(ml1);
         let pres = seq.general.mlayer_dependency_map.presence_map();
-        s.qm.qm_protected = 0;
+        let qm = s.qm.get_or_insert_with(Default::default);
+        qm.qm_protected = 0;
         for (layer, expect) in [(ml1, (true, false)), (EmbeddedLayerId::BASE, (false, false))] {
-            (s.qm.slots[0], s.qm.slots[1]) = (mk_slot(0, 0), mk_slot(1, 0));
-            s.qm.reset_for_switch_or_ras(layer, Some(&pres));
-            assert_eq!((s.qm.slots[0].is_some(), s.qm.slots[1].is_some()), expect);
+            (qm.slots[0], qm.slots[1]) = (mk_slot(0, 0), mk_slot(1, 0));
+            qm.reset_for_switch_or_ras(layer, Some(&pres));
+            assert_eq!((qm.slots[0].is_some(), qm.slots[1].is_some()), expect);
         }
 
         let (obus, mut ml_seq) = parse_seq_from(include_bytes!("../../../../tests/conformance/vectors/valid/syn-mlayer2-crossref-8bit.obu"));

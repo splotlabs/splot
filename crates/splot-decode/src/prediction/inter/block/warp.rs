@@ -237,23 +237,23 @@ inter_fns! {
         let six_param = sequence.inter.enable_six_param_warp_delta && ref_warp_idx == 1;
         if !six_param && ref_warp_idx != 0 { return Ok(WarpDeltaSyntax { deltas: None, six_param }); }
         let high = read_sym(cdfs, symbols, TileCdfSelector::WarpPrecision { block_size: b_size }, tile_offset)? != 0;
-        let mut deltas = [0i32; 4];
-        deltas[0] = read_warp_delta_param(cdfs, symbols, 0, high, tile_offset)?;
-        deltas[1] = read_warp_delta_param(cdfs, symbols, 1, high, tile_offset)?;
+        let mut deltas = [0i16; 4];
+        deltas[0] = read_warp_delta_param(cdfs, symbols, 0, high, tile_offset)? as i16;
+        deltas[1] = read_warp_delta_param(cdfs, symbols, 1, high, tile_offset)? as i16;
         if six_param {
-            deltas[2] = read_warp_delta_param(cdfs, symbols, 1, high, tile_offset)?;
-            deltas[3] = read_warp_delta_param(cdfs, symbols, 0, high, tile_offset)?;
+            deltas[2] = read_warp_delta_param(cdfs, symbols, 1, high, tile_offset)? as i16;
+            deltas[3] = read_warp_delta_param(cdfs, symbols, 0, high, tile_offset)? as i16;
         }
         Ok(WarpDeltaSyntax { deltas: Some(deltas), six_param })
     };
     pub(super) fn apply_warp_delta(mut params: [i32; 6], delta: WarpDeltaSyntax, mv: MotionVector, block_ctx: &MvBlockContext) -> Result<[i32; 6]> => {
         if let Some(d) = delta.deltas {
             (params[0], params[1]) = (0, 0);
-            params[2] = params[2].checked_add(d[0]).ok_or_else(warp_model_state_error)?;
-            params[3] = params[3].checked_add(d[1]).ok_or_else(warp_model_state_error)?;
+            params[2] = params[2].checked_add(i32::from(d[0])).ok_or_else(warp_model_state_error)?;
+            params[3] = params[3].checked_add(i32::from(d[1])).ok_or_else(warp_model_state_error)?;
             if delta.six_param {
-                params[4] = params[4].checked_add(d[2]).ok_or_else(warp_model_state_error)?;
-                params[5] = params[5].checked_add(d[3]).ok_or_else(warp_model_state_error)?;
+                params[4] = params[4].checked_add(i32::from(d[2])).ok_or_else(warp_model_state_error)?;
+                params[5] = params[5].checked_add(i32::from(d[3])).ok_or_else(warp_model_state_error)?;
             } else {
                 params[4] = params[3].checked_neg().ok_or_else(warp_model_state_error)?;
                 params[5] = params[2];

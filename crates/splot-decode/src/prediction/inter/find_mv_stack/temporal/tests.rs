@@ -182,7 +182,7 @@ test_fns! {
         assert_eq!((w8, h8, cells.len()), (8192, 8192, 8192 * 8192));
         assert!(allocate_temporal_grid(1, usize::MAX, 0u8, Vec::new()).is_none());
         let mut pf = ProjectedTemporalMotionField::default();
-        assert!(matches!(pf.reset(2, usize::MAX), Err(crate::DecodeError::Reconstruction { source: splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter projected temporal motion field" } })));
+        assert!(matches!(pf.reset(2, usize::MAX), Err(crate::DecodeError::Reconstruction { source }) if matches!(&*source, splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter projected temporal motion field" })));
 
         for (pair, first) in [([1, 3], 1), ([3, 1], 0), ([5, 8], 1), ([8, 5], 0),
                               ([4, 5], 0), ([3, 4], 0), ([i32::MAX as u32, u32::MAX], 0)] {
@@ -606,7 +606,7 @@ test_fns! {
         let mut bad = TemporalMvContext::empty();
         let bad_st = ref_state(&[true, true], &[8, 12]);
         let err = crate::test_support::with_auto_backend!(b => bad.refresh_from_references(b, (0, 0), 10, proj_cfg((0, 0), 1, 8, false), &[0, 1], &bad_st, &[Some(Arc::new(p0)), Some(Arc::new(p1))])).unwrap_err();
-        assert!(matches!(err, crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTemporalMotionState }));
+        assert!(matches!(&err, crate::DecodeError::HeaderState { source } if **source == crate::DecodeHeaderStateError::InvalidInterTemporalMotionState));
         assert!(crate::DecodeDiagnosticReport::from_decode_error(&err).is_none());
 
         let (mut bc, lay, s_true0) = (TemporalMvContext::empty(), MotionFieldLayout::new(64, 64, 16).unwrap(), ref_state(&[true], &[0]));

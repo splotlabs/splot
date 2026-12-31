@@ -120,7 +120,7 @@ impl CodedState {
     /// What the slots keep of `frame`, which coded against `self`.
     pub(crate) fn settle(&self, frame: &mut CodedFrame) -> Result<SlotFrame> {
         let (core, initial, cdfs, ccso_blocks, layers, hashes, error) =
-            frame.reference.take().ok_or(Error::Unsupported {
+            *frame.reference.take().ok_or(Error::Unsupported {
                 what: "a frame committed twice",
             })?;
         let settled = self
@@ -291,7 +291,7 @@ pub(crate) fn intra_leaves(
             Ok(())
         }
         (PartitionTree::Leaf(choice), _) => {
-            if choice.inter.is_none() {
+            if choice.inter_pred().is_none() {
                 let (w, h) = node.dimensions()?;
                 out.push((node.col4() * 4, node.row4() * 4, w, h));
             }

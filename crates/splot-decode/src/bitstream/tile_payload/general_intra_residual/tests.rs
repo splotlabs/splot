@@ -13,7 +13,7 @@ use splot_core::symbol::{CdfUpdateMode, Symbol};
 use splot_core::tables::conversion::{MAX_TX_SIZE_RECT, TX_WIDTH_LOG2};
 
 use super::*;
-use GeneralIntraResidualError as E;
+use GeneralIntraResidualErrorKind as E;
 
 const PAYLOAD: [u8; 2] = [0x00, 0x80];
 const DIS: CdfUpdateMode = CdfUpdateMode::Disabled;
@@ -69,8 +69,8 @@ fn facts_t(intra_ist: bool, cctx: bool, lossless: bool) -> TileCoeffFrameFacts {
 fn tx_set_for(f: &TileCoeffFrameFacts, p: usize, tx: usize, inter: bool) -> usize {
     transform_set_from_flags(f.reduced_tx_set, f.enable_chroma_dctonly, p, tx, inter).unwrap_or(0)
 }
-fn inv_ctx<T>(r: &Result<T, E>) -> Option<&'static str> {
-    match r {
+fn inv_ctx<T>(r: &Result<T, GeneralIntraResidualError>) -> Option<&'static str> {
+    match r.as_ref().map_err(GeneralIntraResidualError::kind) {
         Err(E::InvalidReconstructionState { context }) => Some(*context),
         _ => None,
     }
@@ -79,7 +79,7 @@ fn rec<T: splot_recon::ReconSample>(
     blk: CoeffBlock<'_>,
     pred: &[T],
     (qindex, plane_id, lw, lh, use_tcq, luma_context, bit_depth): RecSpec,
-) -> Result<Vec<T>, E> {
+) -> Result<Vec<T>, GeneralIntraResidualError> {
     let size = splot_recon::IntraRectBlockSize::new(lw as u8, lh as u8)?;
     let (w, h) = (size.width(), size.height());
     let format = splot_recon::PixelFormat::Yuv444;
@@ -137,7 +137,10 @@ fn run_h(
     a: HandoffArgs,
     luma: Ltc,
     pay: &[u8],
-) -> (Result<TransformToolResidualMetadata, E>, u64) {
+) -> (
+    Result<TransformToolResidualMetadata, GeneralIntraResidualError>,
+    u64,
+) {
     let (mut cdfs, mut syms) = (tile_cdfs(), symbol_decoder(pay, ByteOffset::new(0), DIS));
     let res = ensure_transform_tool_residual_handoff(&mut cdfs, &mut syms, h_in(f, a, luma));
     (res, syms.symbol_count())
@@ -169,7 +172,7 @@ fn residual_add_shapes_errors_and_scratch_isolation() {
     );
     let sp = (64, PlaneId::Y, 2, 2, false, None, BD8);
     let short = rec(cblk(1, 15, DCT_DCT).view(&q32[..15]), &[128u8; 16], sp);
-    ok! { matches!(short, Err(E::QuantLength { expected: 16, actual: 15 })); }
+    ok! { matches!(short.map_err(GeneralIntraResidualError::into_kind), Err(E::QuantLength { expected: 16, actual: 15 })); }
     let run = |len, ents: &[(usize, i32)], eob, pv, q, pl, l| -> Vec<u16> {
         let mut qv = vec![0i32; len];
         for &(i, v) in ents {
@@ -256,7 +259,7 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
         let part = read_p(&p, 3, ch, cv, false);
         assert_eq!(part, ep);
         let r = luma_transform_records_for_partition(0, 0, max_tx, part);
-        ok! { matches!(r, Err(E::InvalidTransformPartitionDimensions { width, height }) if (width, height) == wh); }
+        ok! { matches!(r.map_err(GeneralIntraResidualError::into_kind), Err(E::InvalidTransformPartitionDimensions { width, height }) if (width, height) == wh); }
     }
     let split = luma_transform_records_for_partition(64, 32, TX_16X16, P::Split).unwrap();
     let full = LumaTransformPartitionRecord {

@@ -119,7 +119,7 @@ impl TrialCoder<'_, '_> {
             coded: false,
         };
         let blocks = walk.write_leaf(leaf, choice, &mut coder, planes.clone())?;
-        if choice.inter.is_some() || choice.intrabc.is_some() {
+        if choice.inter_pred().is_some() || choice.intrabc_modes().is_some() {
             for tx in blocks.iter().filter(|tx| planes.contains(&tx.plane)) {
                 coder.reconstructed(self.syntax, tx)?;
             }
@@ -170,7 +170,7 @@ impl TrialCoder<'_, '_> {
             return Ok(None);
         };
         let mut best: Option<u64> = None;
-        for prediction in inter.iter().filter_map(|choice| choice.inter) {
+        for prediction in inter.iter().filter_map(LeafChoice::inter_pred) {
             if let Some(cost) = self.prediction_cost(leaf, motion, prediction)? {
                 best = Some(best.map_or(cost, |best| best.min(cost)));
             }

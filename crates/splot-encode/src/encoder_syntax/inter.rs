@@ -856,7 +856,7 @@ impl InterLeafState {
         temporal: Option<Arc<TemporalMvContext>>,
         tile: (core::ops::Range<usize>, core::ops::Range<usize>),
         (qindex, bit_depth): (u32, BitDepth),
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<Box<Self>>> {
         if core.frame_is_intra == Some(true) {
             if core.allow_intrabc != Some(true) {
                 return Ok(None);
@@ -869,14 +869,14 @@ impl InterLeafState {
                 (qindex, bit_depth),
             )
             .map_err(EncoderSyntaxError::Unsupported)?;
-            return Ok(Some(Self {
+            return Ok(Some(Box::new(Self {
                 tile,
                 planned: None,
                 residual_cache: EncoderInterResidual::default(),
                 mc_cache: None,
                 #[cfg(test)]
                 mc_predict_count: 0,
-            }));
+            })));
         }
         let tile = EncoderInterTile::new(
             seq,
@@ -887,14 +887,14 @@ impl InterLeafState {
             (qindex, bit_depth),
         )
         .map_err(EncoderSyntaxError::Unsupported)?;
-        Ok(Some(Self {
+        Ok(Some(Box::new(Self {
             tile,
             planned: None,
             residual_cache: EncoderInterResidual::default(),
             mc_cache: None,
             #[cfg(test)]
             mc_predict_count: 0,
-        }))
+        })))
     }
 
     #[inline]
@@ -2328,11 +2328,11 @@ impl IntraTileSyntax {
     }
 
     pub(super) fn inter_ref(&self) -> Result<&InterLeafState> {
-        self.inter.as_ref().ok_or(INTRA_FRAME)
+        self.inter.as_deref().ok_or(INTRA_FRAME)
     }
 
     pub(super) fn inter_state(&mut self) -> Result<&mut InterLeafState> {
-        self.inter.as_mut().ok_or(INTRA_FRAME)
+        self.inter.as_deref_mut().ok_or(INTRA_FRAME)
     }
 }
 

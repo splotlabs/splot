@@ -663,15 +663,12 @@ fn publish_output(
         path,
         artifact,
         |w, indep| write(w, options.with_independent_input(indep)).map_err(RunError::Decode),
-        |e| {
-            let source = match e {
-                RunError::OutputFile(e) => &e.source,
-                RunError::Decode(DecodeError::Output {
-                    source: DecodeOutputError::Io { source, .. },
-                }) => source,
-                RunError::Decode(_) => return false,
-            };
-            source.kind() == io::ErrorKind::BrokenPipe
+        |e| match e {
+            RunError::OutputFile(e) => e.source.kind() == io::ErrorKind::BrokenPipe,
+            RunError::Decode(DecodeError::Output { source }) => {
+                matches!(&**source, DecodeOutputError::Io { source, .. } if source.kind() == io::ErrorKind::BrokenPipe)
+            }
+            RunError::Decode(_) => false,
         },
     )
 }

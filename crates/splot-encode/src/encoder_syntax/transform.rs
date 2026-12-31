@@ -754,10 +754,12 @@ impl IntraTileSyntax {
 
     fn ist_set_row(tx: &TransformBlock) -> Result<TileCdfSelector> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size).map_err(|_| {
-            rule("IST set row")(GeneralIntraResidualError::TransformPartitionGeometry {
-                table: "TX_WIDTH_LOG2",
-                index: tx.tx_size,
-            })
+            rule("IST set row")(GeneralIntraResidualError::from(
+                splot_decode::codec_shared::tile_payload::GeneralIntraResidualErrorKind::TransformPartitionGeometry {
+                    table: "TX_WIDTH_LOG2",
+                    index: tx.tx_size,
+                },
+            ))
         })?;
         Ok(
             if tx.tx_type == TxType::AdstAdst && log2_w >= 3 && log2_h >= 3 {
