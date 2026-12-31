@@ -1371,15 +1371,52 @@ impl<'a> Walk<'a> {
         }
         let mut eobs = core::mem::take(&mut self.syntax.residual.eobs);
         eobs.resize(blocks.len(), 0);
+        let mut paired_arr = [false; 64];
+        let mut paired_vec = Vec::new();
+        let paired_v = if blocks.len() <= paired_arr.len() {
+            &mut paired_arr[..blocks.len()]
+        } else {
+            paired_vec.resize(blocks.len(), false);
+            &mut paired_vec[..]
+        };
         let dct_fast = coder.prefers_dct_only() && !self.syntax.dpcm_allowed();
         let mut any_non_dct_luma = false;
         let mut skip = true;
         for index in 0..blocks.len() {
+            if paired_v[index] {
+                continue;
+            }
             let mut tx = blocks[index];
             if tx.plane > 0 && (!dct_fast || any_non_dct_luma) {
                 tx.tx_type = self
                     .syntax
                     .inter_chroma_tx_type(leaf, &blocks[..index], &tx)?;
+            }
+            if let Some(v_index) = chroma_partner(blocks, &tx) {
+                let mut v = blocks[v_index];
+                v.tx_type = tx.tx_type;
+                let [u_decision, v_decision] = self.code_chroma_pair(coder, [&tx, &v])?;
+                let u_eob = if u_decision.levels.is_empty() {
+                    0
+                } else {
+                    coeffs::eob(self.syntax.samples.backend(), &tx, &u_decision.levels)?
+                };
+                let v_eob = if v_decision.levels.is_empty() {
+                    0
+                } else {
+                    coeffs::eob(self.syntax.samples.backend(), &v, &v_decision.levels)?
+                };
+                (blocks[index].tx_type, blocks[index].ist, blocks[index].cctx) =
+                    (u_decision.tx_type, u_decision.ist, u_decision.cctx);
+                (blocks[v_index].tx_type, blocks[v_index].ist) =
+                    (v_decision.tx_type, v_decision.ist);
+                levels[index] = u_decision.levels;
+                levels[v_index] = v_decision.levels;
+                eobs[index] = u_eob;
+                eobs[v_index] = v_eob;
+                paired_v[v_index] = true;
+                skip &= u_eob == 0 && v_eob == 0;
+                continue;
             }
             let (tx_type, ist, eob) = self.code_block_into(coder, &tx, &mut levels[index])?;
             if tx.plane == 0 && tx_type != TxType::DctDct {
@@ -1568,7 +1605,7 @@ impl<'a> Walk<'a> {
 }
 
 /// The index of the V block that pairs with U block `u` in `blocks`.
-fn chroma_partner(blocks: &[TransformBlock], u: &TransformBlock) -> Option<usize> {
+pub(crate) fn chroma_partner(blocks: &[TransformBlock], u: &TransformBlock) -> Option<usize> {
     if u.plane != 1 {
         return None;
     }

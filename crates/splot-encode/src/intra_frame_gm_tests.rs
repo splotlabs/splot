@@ -279,7 +279,7 @@ fn the_encoder_estimates_and_codes_global_motion() {
 }
 
 /// Length and FNV-1a of the 160×96 zoom at preset 6, QP 120 and `global_motion = 1`.
-const LEVEL_1_GOLDEN: (usize, u64) = (1238, 15_483_235_608_117_468_498);
+const LEVEL_1_GOLDEN: (usize, u64) = (1_290, 11_217_799_756_041_819_098);
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {

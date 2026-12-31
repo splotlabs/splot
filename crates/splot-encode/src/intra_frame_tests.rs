@@ -18,6 +18,7 @@ use crate::gop::{GopFrame, GopStep};
 use crate::mode_decision::TrialCoder;
 use crate::preset::{Levels, PRESETS, Preset, PresetParams, SCREEN_PRESETS};
 use crate::rate_control::FrameType;
+use crate::rd::coeff_rate::RateSink;
 use crate::rd::partition::search_partition;
 use crate::test_support::{
     Rng, Tap, assert_same_samples, avm_decode, avm_decoder, decode, each_case, encode_layers,
@@ -869,9 +870,9 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 }
 
 /// The FNV-1a hash of the 8-bit `dip` stream of one trial, recorded with the
-/// quadrants that both binary partition paths share and again for the TCQ
-/// multiplier and for `explicit_ref_frame_map`.
-const DIP_ONE_TRIAL_GOLDEN: u64 = 4_936_479_972_841_324_958;
+/// quadrants that both binary partition paths share, again for the TCQ
+/// multiplier, for `explicit_ref_frame_map`, and for CCTX.
+const DIP_ONE_TRIAL_GOLDEN: u64 = 409_419_189_056_694_513;
 
 /// TCQ off codes no TCQ syntax. Natural content uses TCQ in all frames, screen
 /// content in key and base frames. The three fastest screen rows never use it.
@@ -2244,6 +2245,8 @@ fn avm_decodes_multi_tile_frames_like_splot() {
 mod carry;
 #[path = "intra_frame_ccso_tests.rs"]
 mod ccso;
+#[path = "intra_frame_cctx_tests.rs"]
+mod cctx_inter;
 #[path = "intra_frame_cdef_skip_tests.rs"]
 mod cdef_skip;
 #[path = "intra_frame_compound_tests.rs"]

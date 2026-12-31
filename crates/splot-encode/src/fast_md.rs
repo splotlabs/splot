@@ -24,6 +24,7 @@ use intra::{
 };
 pub(crate) use partition::FastSplitMask;
 use partition::{FastLevels, guide_levels, select_fast_levels};
+pub(crate) use residual_model::kernel_gain_bounds;
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
 use crate::mode_decision::{

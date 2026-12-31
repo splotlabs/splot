@@ -63,7 +63,7 @@ pub(crate) fn stripes(mode: IntraMode, angle_delta: i8) -> Vec<u16> {
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
-const TOOL_ROWS: [(&str, [&str; 5]); 69] = [
+const TOOL_ROWS: [(&str, [&str; 5]); 70] = [
     (
         "min_block_log2",
         ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
@@ -152,6 +152,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 69] = [
         ["true", "true", "true", "true", "false"],
     ),
     ("cctx", ["true", "true", "true", "false", "false"]),
+    ("cctx_candidates", ["1"; 5]),
     ("intra_ist_trials", ["0"; 5]),
     ("intra_ist_mode_trials", ["0"; 5]),
     ("inter_ist_trials", ["0"; 5]),
@@ -179,7 +180,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 69] = [
 
 /// [`TOOL_ROWS`] overrides for preset 5 so Pass-1 p5 golden tests stay decoupled
 /// from production `PRESETS[5]` ladder tuning.
-const P5_TOOL_OVERRIDES: [(&str, &str); 36] = [
+const P5_TOOL_OVERRIDES: [(&str, &str); 37] = [
     ("min_block_log2", "2"),
     ("fast_partition", "0"),
     ("intra_gate", "255"),
@@ -203,6 +204,7 @@ const P5_TOOL_OVERRIDES: [(&str, &str); 36] = [
     ("full_trials", "0"),
     ("tx_type_depth", "2"),
     ("tx_type_model_keep", "0"),
+    ("cctx_candidates", "1"),
     ("intra_ist_trials", "0"),
     ("intra_ist_mode_trials", "0"),
     ("inter_ist_trials", "0"),

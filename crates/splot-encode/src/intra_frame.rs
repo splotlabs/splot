@@ -24,7 +24,7 @@ use splot_core::headers::sequence::{
 };
 use splot_core::types::ExtendedLayerId;
 use splot_parallel::{Background, WorkerPool};
-use splot_recon::{BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId};
+use splot_recon::{BitDepth, DequantBlockParams, PixelFormat, PlaneId};
 
 use crate::bru::{self, BruPrepared};
 use crate::cfl_filter::cfl_ds_filter;
@@ -53,10 +53,9 @@ use crate::preset::{
     CoeffLevel, FrameKind, LeafRefine, PresetContext, PresetParams, ResolutionClass,
 };
 use crate::rate_control::FrameType;
-use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, RowCaches, block_rate};
-use crate::rd::{Lambda, RdCost};
+use crate::rd::Lambda;
+use crate::rd::coeff_rate::{CdfCoeffRates, RowCaches};
 use crate::screen::SourceHashTables;
-use crate::tile_writer::coeffs::eob;
 use crate::tile_writer::{
     KeyFrameTileWriter, ResidualCoder, SuperblockDecision, TileWriterError, TransformDecision,
 };
@@ -662,6 +661,7 @@ fn sequence_state(
     Ok((sequence, references))
 }
 
+mod cctx;
 mod fork;
 mod tip_output;
 #[cfg(test)]
@@ -1457,6 +1457,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) trial: bool,
     /// Clamp intra IST trials to `intra_ist_mode_trials` without disabling TCQ.
     pub(crate) ist_mode_trial: bool,
+    /// Clamp multi-candidate CCTX trials to `1` during mode trials.
+    pub(crate) cctx_mode_trial: bool,
     /// Price TCQ blocks as plain levels ([`IntraTileSyntax::set_scalar_trial`]).
     pub(crate) scalar: bool,
     pub(crate) fast_zero_cache: crate::fast_md::FastZeroCache,
@@ -1530,6 +1532,7 @@ impl<'a> SourceResidualCoder<'a> {
             candidate: false,
             trial: false,
             ist_mode_trial: false,
+            cctx_mode_trial: false,
             scalar: false,
             tip_satds: crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS),
             fast_zero_cache: crate::fast_md::FastZeroCache::for_frame(preset, lambda, subsampling),
@@ -1566,6 +1569,7 @@ impl<'a> SourceResidualCoder<'a> {
         self.importance = from.importance;
         self.scalar = from.scalar;
         self.ist_mode_trial = from.ist_mode_trial;
+        self.cctx_mode_trial = from.cctx_mode_trial;
         self.types = from.types.as_ref().map(tx_choice::TypeMemo::for_trials);
     }
 }
@@ -1664,192 +1668,17 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         self.code_type_into(syntax, tx, out)
     }
 
-    /// Both blocks coded plainly, and in a leaf's final trial with the
-    /// rotation that leaves V the least energy when it leaves less than either
-    /// plain plane; the pair with the lower `D + lambda * R` wins.
+    /// Both blocks coded plainly, or with the best Stage 0/1/2 CCTX rotation.
     fn code_chroma_pair(
         &mut self,
         syntax: &mut IntraTileSyntax,
-        [u, v]: [&TransformBlock; 2],
+        pair: [&TransformBlock; 2],
     ) -> core::result::Result<[TransformDecision; 2], TileWriterError> {
-        if self.candidate || !self.preset.cctx || u.tx_type != v.tx_type || !syntax.cctx_coded(u, 2)
-        {
-            return Ok([self.code(syntax, u)?, self.code(syntax, v)?]);
-        }
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let mut pair = core::mem::take(&mut self.pair);
-        let res = self.code_and_rotate_chroma_pair(syntax, [u, v], &mut scratch, &mut pair);
-        (self.scratch, self.pair) = (scratch, pair);
-        let (plain, rotated) = res?;
-        let mut best_cost: Option<u128> = None;
-        let mut winner: Option<[TransformDecision; 2]> = None;
-        #[cfg(test)]
-        let least_energy = rotated.first().map(|&(_, _, cctx)| cctx);
-        for (u_levels, v_levels, cctx) in rotated {
-            let coded = TransformBlock { cctx, ..*u };
-            if !syntax.cctx_coded(&coded, eob(syntax.samples.backend(), &coded, &u_levels)?) {
-                continue;
-            }
-            let current_best = match best_cost {
-                Some(cost) => cost,
-                None => *best_cost.insert(self.pair_cost(
-                    syntax,
-                    [u, v],
-                    [&plain[0].levels, &plain[1].levels],
-                    None,
-                )?),
-            };
-            let cost = self.pair_cost(syntax, [&coded, v], [&u_levels, &v_levels], Some(()))?;
-            if cost < current_best {
-                best_cost = Some(cost);
-                winner = Some([
-                    TransformDecision {
-                        cctx: coded.cctx,
-                        levels: u_levels,
-                        tx_type: plain[0].tx_type,
-                        ist: plain[0].ist,
-                    },
-                    TransformDecision {
-                        cctx: 0,
-                        levels: v_levels,
-                        tx_type: plain[1].tx_type,
-                        ist: plain[1].ist,
-                    },
-                ]);
-            }
-        }
-        #[cfg(test)]
-        if !self.trial
-            && winner
-                .as_ref()
-                .is_some_and(|[u, _]| u.cctx != 0 && Some(u.cctx) != least_energy)
-        {
-            CCTX_LATER_ROTATIONS.set(CCTX_LATER_ROTATIONS.get() + 1);
-        }
-        Ok(winner.unwrap_or(plain))
+        self.choose_chroma_pair(syntax, pair)
     }
 }
 
 impl SourceResidualCoder<'_> {
-    /// Codes plain `u` and `v` and their rotated CCTX candidates from a single
-    /// forward transform of each plane.
-    fn code_and_rotate_chroma_pair(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        [u, v]: [&TransformBlock; 2],
-        [residual, plain_u, dequant]: &mut [Vec<i32>; 3],
-        [u_coeffs, v_coeffs]: &mut [Vec<i32>; 2],
-    ) -> core::result::Result<([TransformDecision; 2], Vec<RotatedPair>), TileWriterError> {
-        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
-        let (mut u_made, mut v_made) = (None, None);
-        let (u_params, u_forward) =
-            self.forward(u, syntax, false, [residual, u_coeffs], &mut u_made)?;
-        let (v_params, v_forward) =
-            self.forward(v, syntax, false, [residual, v_coeffs], &mut v_made)?;
-        u_coeffs.truncate(u_forward.coeff_width() * u_forward.coeff_height());
-        v_coeffs.truncate(v_forward.coeff_width() * v_forward.coeff_height());
-        let [plain_u_res, plain_v_res] = [
-            (u, u_params, u_forward, u_coeffs.as_slice()),
-            (v, v_params, v_forward, v_coeffs.as_slice()),
-        ]
-        .map(
-            |(tx, p, f, c)| -> core::result::Result<_, TileWriterError> {
-                self.rates.0.invalidate();
-                let mut levels = Vec::new();
-                self.levels_into(syntax, tx, (p, f), c, dequant, &mut levels)?;
-                Ok(TransformDecision {
-                    tx_type: tx.tx_type,
-                    ist: tx.ist,
-                    cctx: 0,
-                    levels,
-                })
-            },
-        );
-        let plain = [plain_u_res?, plain_v_res?];
-        let backend = syntax.samples.backend();
-        let [uu, vv, uv] = kernels().cctx_stats(backend, u_coeffs, v_coeffs);
-        let energy = |[c, s]: [i32; 2]| {
-            let (c, s) = (i128::from(c), i128::from(s));
-            s * s * i128::from(uu) + c * c * i128::from(vv) - 2 * c * s * i128::from(uv)
-        };
-        let mut ranked = [(0i128, 0usize); CCTX_MTX.len()];
-        for (index, &rotation) in CCTX_MTX.iter().enumerate() {
-            ranked[index] = (energy(rotation), index);
-        }
-        crate::sort_small(&mut ranked);
-        let keep = usize::from(self.preset.cctx_candidates.max(1));
-        if keep == 1 && ranked[0].0 >= i128::from(uu.min(vv)) << 16 {
-            return Ok((plain, Vec::new()));
-        }
-        let plain_v = (keep > 1).then(|| {
-            plain_u.clone_from(u_coeffs);
-            v_coeffs.clone()
-        });
-        let mut out = Vec::with_capacity(keep);
-        for (tried, &(_, index)) in ranked.iter().take(keep).enumerate() {
-            if let Some(plain_v) = plain_v.as_ref().filter(|_| tried > 0) {
-                u_coeffs.clone_from(plain_u);
-                v_coeffs.clone_from(plain_v);
-            }
-            kernels().cctx_rotate(backend, u_coeffs, v_coeffs, CCTX_MTX[index]);
-            let cctx =
-                u8::try_from(index + 1).map_err(|_| TileWriterError::Unsupported("CCTX type"))?;
-            let coded = TransformBlock { cctx, ..*u };
-            let (mut u_levels, mut v_levels) = (Vec::new(), Vec::new());
-            self.levels_into(
-                syntax,
-                &coded,
-                (u_params, u_forward),
-                u_coeffs,
-                dequant,
-                &mut u_levels,
-            )?;
-            self.levels_into(
-                syntax,
-                v,
-                (v_params, v_forward),
-                v_coeffs,
-                dequant,
-                &mut v_levels,
-            )?;
-            out.push((u_levels, v_levels, cctx));
-        }
-        Ok((plain, out))
-    }
-
-    /// `D + lambda * R` of chroma blocks `u` and `v` coded as `levels`, with
-    /// the decoder's cross-chroma reconstruction when `cctx` is `Some`.
-    fn pair_cost(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        [u, v]: [&TransformBlock; 2],
-        levels: [&[i32]; 2],
-        cctx: Option<()>,
-    ) -> core::result::Result<u128, TileWriterError> {
-        let u_eob = eob(syntax.samples.backend(), u, levels[0])?;
-        let (distortion, v_eob) = if let Some(()) = cctx {
-            let [u_residual, v_residual] = syntax.cctx_residuals([u, v], levels)?;
-            (
-                syntax.samples.residual_sse(u, &u_residual)?
-                    + syntax.samples.residual_sse(v, &v_residual)?,
-                None,
-            )
-        } else {
-            let v_eob = eob(syntax.samples.backend(), v, levels[1])?;
-            (
-                self.coded_sse(syntax, u, levels[0], u_eob)?
-                    + self.coded_sse(syntax, v, levels[1], v_eob)?,
-                Some(v_eob),
-            )
-        };
-        let mut sink = RateSink::frozen();
-        let rate = block_rate(syntax, &mut sink, u, levels[0], false, Some(u_eob))?
-            + block_rate(syntax, &mut sink, v, levels[1], u_eob != 0, v_eob)?;
-        let (sx, sy) = self.subsampling;
-        let lambda = Lambda::for_chroma(self.lambda, self.preset.chroma_lambda_pct, sx, sy);
-        Ok(RdCost { distortion, rate }.cost(lambda))
-    }
-
     /// Writes the TCQ levels of the forward coefficients `coeffs` of `tx` into `out`.
     pub(crate) fn trellis_into(
         &mut self,
@@ -2183,8 +2012,6 @@ pub(crate) fn hide<R: CoeffRates>(
         (levels, dequant),
     )
 }
-
-type RotatedPair = (Vec<i32>, Vec<i32>, u8);
 
 /// The quantizer, the transform and the coefficients of [`PrimaryBlock`].
 pub(crate) type PrimaryCoeffs<'a> = (&'a DequantBlockParams, &'a ForwardTransform2d, &'a [i32]);

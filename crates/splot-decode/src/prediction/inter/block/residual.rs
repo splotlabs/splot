@@ -267,7 +267,7 @@ inter_fns! {
         }
         Ok(units)
     };
-    fn record_inter_residual_chroma_pair(blocks: &mut [InterResidualBlock], u_index: usize, v_index: usize) -> Result<()> => {
+    pub fn record_inter_residual_chroma_pair(blocks: &mut [InterResidualBlock], u_index: usize, v_index: usize) -> Result<()> => {
         let delta = v_index.checked_sub(u_index).and_then(|d| i16::try_from(d).ok()).filter(|&d| d > 0).ok_or_else(residual_geometry_error)?;
         let [u, v] = blocks.get_disjoint_mut([u_index, v_index]).map_err(|_| residual_geometry_error())?;
         (u.cctx_pair_delta, v.cctx_pair_delta) = (delta, -delta);

@@ -258,6 +258,8 @@ fn screen_presets_transform_fields_are_monotone() {
         assert!(fast.intra_ist_trials <= slow.intra_ist_trials);
         assert!(fast.intra_ist_mode_trials <= slow.intra_ist_mode_trials);
         assert!(fast.inter_ist_trials <= slow.inter_ist_trials);
+        assert!(fast.cctx <= slow.cctx);
+        assert!(fast.cctx_candidates <= slow.cctx_candidates);
         assert!(fast.tx_eob_skip >= slow.tx_eob_skip);
         assert!(at_most(
             &fast.tx_partition_search,
@@ -643,6 +645,8 @@ fn validate_rejects_unsupported_ranges() {
         (&[("drl_bits", "6")], "drl_bits"),
         (&[("intra_ist_trials", "13")], "intra_ist_trials"),
         (&[("inter_ist_trials", "4")], "inter_ist_trials"),
+        (&[("cctx_candidates", "0")], "cctx_candidates"),
+        (&[("cctx_candidates", "7")], "cctx_candidates"),
         (&[("lossless_fsc", "3")], "lossless_fsc"),
         (&[("drl_bits", "0")], "drl_bits"),
         (&[("lookahead_frames", "3")], "lookahead_frames"),

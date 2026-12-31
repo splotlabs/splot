@@ -475,10 +475,12 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         candidate: bool,
     ) -> Result<u128> {
         self.syntax.restore(start)?;
-        self.coder.candidate = candidate;
+        let prev_cctx_trial = self.coder.cctx_mode_trial;
+        (self.coder.candidate, self.coder.cctx_mode_trial) = (candidate, true);
         self.coder.trial = candidate || !self.preset.tcq_type_trellis;
         let cost = self.trial(leaf, choice, planes.clone());
         (self.coder.candidate, self.coder.trial) = (false, false);
+        self.coder.cctx_mode_trial = prev_cctx_trial;
         self.syntax.set_scalar_trial(false);
         let cost = cost?;
         let (pct, (sx, sy)) = (self.preset.chroma_lambda_pct, self.coder.subsampling);

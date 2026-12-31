@@ -241,6 +241,7 @@ impl PresetParams {
         check!(intra_ist_trials)?;
         check!(intra_ist_mode_trials)?;
         check!(inter_ist_trials)?;
+        check!(cctx_candidates)?;
         if !matches!(self.max_pb_aspect_ratio, 0 | 2 | 4) {
             return Err(PresetError::OutOfRange {
                 field: "max_pb_aspect_ratio",
