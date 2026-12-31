@@ -181,7 +181,7 @@ helpers! {
             panic!("inter fixture completed without filter phase");
         };
         let (slot, writer) = crate::pipeline::inflight::RefFrameSlot::pending(walked.info())?;
-        finish_walked_frame(*walked, writer)?;
+        finish_walked_frame(walked, writer)?;
         slot.ready()
     }
     pub(super) fn parse_inter_core_for_validation(bytes: &[u8]) -> Result<(SequenceHeader, FrameHeaderCore, ByteOffset)> {

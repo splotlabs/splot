@@ -238,7 +238,7 @@ impl TemporalPrelude {
             let fill_tip_holes = match inter { Some(i) if tip_active => i.allow_tip_hole_fill.ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?, _ => false };
             if tip_active && self.expected_tip_pair.is_none() { return Err(DecodeHeaderStateError::InvalidInterTemporalMotionState.into()); }
             temporal_context.begin_banded_refresh(self.motion_layout, self.current_order_hint, self.config, ref_frame_idx, &reference.header_state, &metadata, &layouts, self.expected_tip_pair, tip_active, fill_tip_holes)
-                .ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
+                .ok_or_else(|| DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
         };
     }
 }
@@ -417,7 +417,7 @@ inter_fns! {
         let metadata = fields.iter().map(|f| f.as_ref().and_then(MotionFieldHandle::metadata).cloned());
         let layouts = fields.iter().map(|f| f.as_ref().map(MotionFieldHandle::layout));
         RefSlots::from_iter_checked(metadata).zip(RefSlots::from_iter_checked(layouts))
-            .ok_or(DecodeReferenceStateError::MissingMotionFieldPublication.into())
+            .ok_or_else(|| DecodeReferenceStateError::MissingMotionFieldPublication.into())
     };
 
     /// AV2 § 7.12.2 TIP reference pair as the entropy pass sees it.

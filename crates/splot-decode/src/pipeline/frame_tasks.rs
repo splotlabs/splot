@@ -320,7 +320,7 @@ impl SplitFrameCore {
         };
         fn parse_tile(&self, tile: usize) -> Result<()> => {
             if self.failed.load(Ordering::Acquire) { return Ok(()); }
-            if let inter::TileParseOutcome::FrameDone(def) = self.tile_jobs.get().ok_or_else(inv_sched)?.parse_tile(tile, || !self.failed.load(Ordering::Acquire))? { self.parse_finished(*def)?; }
+            if let inter::TileParseOutcome::FrameDone(def) = self.tile_jobs.get().ok_or_else(inv_sched)?.parse_tile(tile, || !self.failed.load(Ordering::Acquire))? { self.parse_finished(def)?; }
             Ok(())
         };
         fn finalize_deferred(&self, def: inter::DeferredInterWalk) -> Result<()> => {

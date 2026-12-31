@@ -29,9 +29,10 @@ enum RunningParser {
     Resumed(Box<tile::TileParser>),
 }
 
+#[expect(clippy::large_enum_variant, reason = "callers take it apart at once")]
 pub(in crate::prediction::inter) enum TileParseStep {
     Paused(PausedTile),
-    Finished(Box<tile::ParsedTile>),
+    Finished(tile::ParsedTile),
 }
 
 #[expect(
@@ -43,13 +44,17 @@ enum TileStart {
     Resume(PausedTile),
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The scheduler reuses the slots after each frame"
+)]
 pub(in crate::prediction::inter) enum TileJobSlot {
     Pending(
         DecodeTileWorkUnit,
         core::num::NonZeroUsize,
         Option<PausedTile>,
     ),
-    Done(DecodeTileWorkUnit, Box<tile::ParsedTile>),
+    Done(DecodeTileWorkUnit, tile::ParsedTile),
 }
 
 inter_structs! {
@@ -64,7 +69,7 @@ inter_structs! {
     }
     /// Resumable entropy state; input bytes are passed per parse step.
     pub struct InterFrameParser {
-        parser: Option<PausedTile>, single_parsed: Option<Box<tile::ParsedTile>>,
+        parser: Option<PausedTile>, single_parsed: Option<tile::ParsedTile>,
         setup: super::InterParseSetup, tiles: usize,
     }
     pub(in crate::prediction::inter) struct OpenTile { params: tile::TileWalkParams, start: TileStart }
@@ -120,7 +125,7 @@ impl InterFrameParser {
             let previous = final_segment_ids(&core, previous_segment_ids, params.mi_rows, params.mi_cols);
             let mut segment_ids = if previous.is_some() { None } else { products.segment_ids(params.mi_rows, params.mi_cols, super::segmentation_enabled(&core))? };
             let (unit_count, cdef_state, gdf_state, ccso_state) = if self.tiles == 1 {
-                (*self.single_parsed.ok_or_else(err)?).finish_single_tile_filter_state(parse_progress, &mut records, segment_ids)?
+                self.single_parsed.ok_or_else(err)?.finish_single_tile_filter_state(parse_progress, &mut records, segment_ids)?
             } else {
                 let mut frame = filter_states.ok_or_else(err)?;
                 let mut jobs = parse_progress.jobs.lock();
@@ -128,7 +133,7 @@ impl InterFrameParser {
                 let mut merged_units = 0;
                 for (index, slot) in jobs.drain(..).enumerate() {
                     let Some(TileJobSlot::Done(work, parsed)) = slot else { return Err(err()); };
-                    let (units, ids) = (*parsed).merge_scheduled_tile(&work, parse_progress, &mut frame, &mut records)?;
+                    let (units, ids) = parsed.merge_scheduled_tile(&work, parse_progress, &mut frame, &mut records)?;
                     if let Some(map) = segment_ids.as_deref_mut() { map.merge_tile(&ids); }
                     merged_units += units - usize::from(index + 1 < self.tiles);
                     work_units.push(work);
@@ -231,7 +236,7 @@ inter_fns! {
         for _ in 0..chunk_units.get() {
             if parser.parse_scheduled_unit(&mut symbols, tile, context, parse_progress)? {
                 let parser = match running { RunningParser::Fresh(p) => p, RunningParser::Resumed(p) => *p };
-                return parser.finish_scheduled(parse_progress).map(|p| TileParseStep::Finished(Box::new(p)));
+                return parser.finish_scheduled(parse_progress).map(TileParseStep::Finished);
             }
         }
         if !parser.is_exhausted() && !continue_parsing() {

@@ -325,12 +325,12 @@ def_fns! {
         let mut walked = match stage {
             WalkStage::Complete(frame) => {
                 let slot = match frames.take_retired()?.and_then(T::take_slot) {
-                    Some(mut slot) => { let f = SharedFrame::new_in(slot.shell.take(), *frame); slot.reuse_completed(f)? }
-                    None => RefFrameSlot::completed(SharedFrame::new(*frame)),
+                    Some(mut slot) => { let f = SharedFrame::new_in(slot.shell.take(), frame); slot.reuse_completed(f)? }
+                    None => RefFrameSlot::completed(SharedFrame::new(frame)),
                 };
                 return Ok(erase(slot));
             }
-            WalkStage::Pending(w) => *w,
+            WalkStage::Pending(w) => w,
         };
         let ws = walked.take_workspace().ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         let (slot, pending) = reserve_slot(walked.info(), true, Some(ws), erase, ring, frames, fidx)?;

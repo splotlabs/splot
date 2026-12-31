@@ -395,13 +395,13 @@ impl ReferenceMetadata {
         fn cdfs_for_slot(&self, slot: u32) -> Result<Arc<FrameCdfSubset>> => {
             let slot = usize::try_from(slot).unwrap_or(usize::MAX);
             self.ref_frame_cdfs.get(slot).and_then(Option::as_ref).and_then(FrameCdfHandle::product)
-                .cloned().ok_or(DecodeReferenceStateError::MissingCdfContext { slot }.into())
+                .cloned().ok_or_else(|| DecodeReferenceStateError::MissingCdfContext { slot }.into())
         };
         fn ccso_params_for_slot(&self, slot: u32) -> Result<&splot_core::headers::frame::CcsoParams> => {
             let slot = usize::try_from(slot).unwrap_or(usize::MAX);
             self.ref_ccso_headers.get(slot).and_then(Option::as_deref)
                 .and_then(|header| header.ccso_params.as_ref())
-                .ok_or(DecodeReferenceStateError::MissingCcsoParams { slot }.into())
+                .ok_or_else(|| DecodeReferenceStateError::MissingCcsoParams { slot }.into())
         };
     }
 }
@@ -505,7 +505,7 @@ inter_fns! {
         let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
         let frame = bridge::reconstruct(backend, &source, partition, frame_is_intra, frame_size, visible, 0, offset)?;
         let (frame_cdfs, segment_ids) = publish_empty_products(products, &frame_cdfs, segment_id_map_dimensions(&core)?)?;
-        Ok(FrameWalk { stage: WalkStage::Complete(Box::new(frame)), core, frame_cdfs, ccso_grid: None, motion_field, segment_ids })
+        Ok(FrameWalk { stage: WalkStage::Complete(frame), core, frame_cdfs, ccso_grid: None, motion_field, segment_ids })
     };
 }
 
@@ -572,7 +572,7 @@ inter_fns! {
         let output = storage.as_mut().and_then(Arc::get_mut).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         if let Some((primary, saved)) = blended { output.blend(&primary, &saved); }
         else { output.reset_to_defaults(core.quantization_params.map_or(0, |q| q.base_q_idx)); }
-        storage.as_ref().map(Arc::clone).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
+        storage.as_ref().map(Arc::clone).ok_or_else(|| DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
     };
     pub(crate) fn reused_ccso_sources(grids: &[Option<CcsoGridHandle>; 3]) -> [Option<&crate::filters::ccso::CcsoUnitGrid>; 3] =>
         grids.each_ref().map(|h| h.as_ref().and_then(CcsoGridHandle::product).and_then(Option::as_deref));
