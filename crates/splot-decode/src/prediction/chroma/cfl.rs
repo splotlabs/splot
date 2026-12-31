@@ -706,7 +706,18 @@ impl<'a, P: CflLaneSample> CflLuma<'a, P> {
         #[inline(never)]
         fn q3_run[S: Simd](&self, simd: S, rows: &[&[P]; 3], x0: usize, clamp_first: bool, periodic: bool, out: &mut [i16]) => splot_core::in_scope!(simd, {
             macro_rules! go { ($f:literal) => { self.q3_run_const::<S, $f>(simd, rows, x0, clamp_first, periodic, out) }; }
+            if const { size_of::<P>() == 1 && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) } { return go!(3); }
             match (self.pixel_format == PixelFormat::Yuv420, self.filter) { (true, 0) => go!(0), (true, 1) => go!(1), (true, 2) => go!(2), _ => go!(3) }
+        });
+
+        #[cold] #[inline(never)]
+        fn fill_q3_past[S: Simd](&self, simd: S, rows: &[&[P]; 3], (edge, sub_x, inside): (usize, usize, usize), (clamp_first, periodic): (bool, bool), last_stored: Option<i16>, past: &mut [i16]) => splot_core::in_scope!(simd, {
+            let clamp = periodic && (edge << sub_x).is_multiple_of(64);
+            let at_edge = |c: bool| self.q3_group::<S, 3>(simd, rows, edge, c, false).as_slice()[0];
+            let from = usize::from(inside == 0);
+            if inside == 0 { past[0] = at_edge(clamp_first || clamp); }
+            let last = match last_stored { Some(last) if inside > 1 || !clamp_first || clamp => last, _ => at_edge(clamp) };
+            past[from..].fill(last);
         });
 
         #[inline(always)]
@@ -719,13 +730,7 @@ impl<'a, P: CflLaneSample> CflLuma<'a, P> {
                 let lanes = self.q3_group::<S, F>(simd, rows, x0 + 8 * g, clamp_first && g == 0, periodic);
                 if let Ok(g) = <&mut [i16; 8]>::try_from(&mut *group) { lanes.store_slice(g); } else { store_partial(lanes.into(), group); }
             }
-            if past.is_empty() { return; }
-            let clamp = periodic && (edge << sub_x).is_multiple_of(64);
-            let at_edge = { #[inline(always)] |c: bool| self.q3_group::<S, F>(simd, rows, edge, c, false).as_slice()[0] };
-            let from = usize::from(inside == 0);
-            if inside == 0 { past[0] = at_edge(clamp_first || clamp); }
-            let last = match stored.last() { Some(&last) if inside > 1 || !clamp_first || clamp => last, _ => at_edge(clamp) };
-            past[from..].fill(last);
+            if !past.is_empty() { self.fill_q3_past(simd, rows, (edge, sub_x, inside), (clamp_first, periodic), stored.last().copied(), past); }
         };
 
         #[inline(always)]

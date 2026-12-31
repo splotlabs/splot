@@ -569,40 +569,41 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             }
             .into());
         }
+        let geo = (
+            [prediction.plane_x, prediction.plane_y],
+            prediction.scalings.each_ref().map(|s| [s.last_x, s.last_y]),
+        );
         if filled {
-            let accepted = splot_core::with_simd!(self.backend, simd => {
-                self.changes.iter().enumerate().all(|(y, &mask)| {
-                    let mut pending = mask;
-                    while pending != 0 {
-                        let x = pending.trailing_zeros() as usize;
-                        pending &= pending - 1;
-                        let (row, col, idx) = (y * h, x * w, y * columns + x);
-                        let p = unscaled_cell_placements(simd, &prediction, self.cells[idx], self.candidates[idx], [col, row, w, h], sub);
-                        if !program.push([row, col], p) { return false; }
-                    }
-                    true
-                })
-            });
-            if accepted {
+            if fill_sparse_tip_cells(
+                self.backend,
+                geo,
+                self.changes,
+                self.cells,
+                self.candidates,
+                (columns, [w, h]),
+                sub,
+                program,
+            ) {
                 return run(program, &mut outputs, pred, intermediate);
             }
             program.clear();
         }
         if tip && square && !runs {
-            splot_core::with_simd!(self.backend, simd => {
-                for cell_row in 0..row_count {
-                    let (row, row_base) = (cell_row * h, cell_row * columns);
-                    let (row_cells, row_cands) = (&self.cells[row_base..row_base + row_len], &self.candidates[row_base..row_base + row_len]);
-                    for (cell_col, (&cell, &cand)) in row_cells.iter().zip(row_cands).enumerate() {
-                        let (col, p) = (cell_col * w, unscaled_cell_placements(simd, &prediction, cell, cand, [cell_col * w, row, w, h], sub));
-                        if !program.push([row, col], p) {
-                            run(program, &mut outputs, pred, intermediate)?;
-                            program.push([row, col], p);
-                        }
-                    }
-                }
-                Ok::<(), crate::DecodeError>(())
-            })?;
+            let mut at = (0usize, 0usize);
+            while let Some(next) = fill_tip_cells_batch(
+                self.backend,
+                geo,
+                self.cells,
+                self.candidates,
+                (row_count, row_len, columns),
+                [w, h],
+                sub,
+                at,
+                program,
+            ) {
+                run(program, &mut outputs, pred, intermediate)?;
+                at = next;
+            }
             return run(program, &mut outputs, pred, intermediate);
         }
         let origin = [prediction.plane_x, prediction.plane_y].map(|v| (v as i32) << 4);
@@ -661,9 +662,13 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     continue;
                 }
                 let placements = if tip {
-                    splot_core::with_simd!(
+                    unscaled_cell_placements_with(
                         self.backend,
-                        simd => unscaled_cell_placements(simd, &prediction, cell, row_cands[cell_col], [col, row, w, h], sub)
+                        geo,
+                        cell,
+                        row_cands[cell_col],
+                        [col, row, w, h],
+                        sub,
                     )
                 } else {
                     let at = [
@@ -764,10 +769,18 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     );
                 }
                 let placements = if tip {
-                    let unit = [col, row, w, h];
-                    splot_core::with_simd!(self.backend, simd => {
-                        unscaled_cell_placements(simd, &prediction, cell, self.candidates[row_base + cell_col], unit, sub)
-                    })
+                    let geo = (
+                        [prediction.plane_x, prediction.plane_y],
+                        prediction.scalings.each_ref().map(|s| [s.last_x, s.last_y]),
+                    );
+                    unscaled_cell_placements_with(
+                        self.backend,
+                        geo,
+                        cell,
+                        self.candidates[row_base + cell_col],
+                        [col, row, w, h],
+                        sub,
+                    )
                 } else {
                     let at = [
                         origin[0] + ((col as i32) << 4),
@@ -810,27 +823,6 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
     }
 }
 
-#[inline]
-fn update_area_bounds(
-    bounds: &mut [[i32; 4]; 2],
-    scalings: &[PlaneScaling; 2],
-    block_candidates: [MotionVector; 2],
-    origin: [i32; 2],
-    ([col, row], [area_w, area_h], [block_w, block_h]): ([usize; 2], [usize; 2], [usize; 2]),
-    sub: (u32, u32),
-) {
-    let (area_x, area_y) = (col & !(area_w - 1), row & !(area_h - 1));
-    let size = [area_w.min(block_w - area_x), area_h.min(block_h - area_y)];
-    let at = [
-        origin[0] + ((area_x as i32) << 4),
-        origin[1] + ((area_y as i32) << 4),
-    ];
-    for ((b, s), cand) in bounds.iter_mut().zip(scalings).zip(block_candidates) {
-        let a = super::refinemv::unscaled_area_bounds(at, size, cand, [sub.0, sub.1], s);
-        *b = [a.first_x, a.first_y, a.last_x, a.last_y];
-    }
-}
-
 struct CellInputs {
     bit_depth: splot_recon::BitDepth,
     interp: InterpolationFilter,
@@ -839,241 +831,120 @@ struct CellInputs {
     frame: Option<(usize, usize)>,
 }
 
-fn run_program<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    size: usize,
-    program: &mut CompoundCells,
-    mut planes: [Option<GridPlane<'_, '_, T>>; 2],
-    cell_in: &CellInputs,
-    pred: &mut Pred,
-    intermediate: &mut Intermediate,
-) -> Result<()> {
-    if program.is_empty() {
-        return Ok(());
-    }
-    let written = splot_recon::subpel_compound_cells_with(
-        backend,
-        planes.each_mut().map(|plane| {
-            let (views, output, stride) = plane.as_mut()?;
-            Some((*views, &mut **output, *stride))
-        }),
-        cell_in.interp,
-        (size, cell_in.frame),
-        program,
-        (cell_in.cwp_weight, cell_in.bit_depth),
-    );
-    for (plane, written) in planes.into_iter().zip(written) {
-        let Some((views, output, stride)) = plane.filter(|_| !program.all_in(&written)) else {
-            continue;
-        };
-        let stored = |index: usize| {
-            written
-                .get(index / 64)
-                .is_some_and(|bits| bits >> (index % 64) & 1 != 0)
-        };
-        for index in (0..program.len()).filter(|&index| !stored(index)) {
-            let Some(([row, col], placements)) = program.get(index) else {
-                continue;
-            };
-            let params = placements.map(|placement| {
-                unscaled_cell_params(placement, [size; 2], (cell_in.bit_depth, cell_in.interp))
-            });
-            predict_cell(
-                backend,
-                views,
-                &params,
-                cell_in,
-                pred,
-                intermediate,
-                &mut output[row * stride + col..],
-                stride,
-            )?;
+mc_fns! {
+    #[inline]
+    fn update_area_bounds(bounds: &mut [[i32; 4]; 2], scalings: &[PlaneScaling; 2], block_candidates: [MotionVector; 2], origin: [i32; 2], ([col, row], [area_w, area_h], [block_w, block_h]): ([usize; 2], [usize; 2], [usize; 2]), sub: (u32, u32)) => {
+        let (area_x, area_y) = (col & !(area_w - 1), row & !(area_h - 1));
+        let size = [area_w.min(block_w - area_x), area_h.min(block_h - area_y)];
+        let at = [origin[0] + ((area_x as i32) << 4), origin[1] + ((area_y as i32) << 4)];
+        for ((b, s), cand) in bounds.iter_mut().zip(scalings).zip(block_candidates) {
+            let a = super::refinemv::unscaled_area_bounds(at, size, cand, [sub.0, sub.1], s);
+            *b = [a.first_x, a.first_y, a.last_x, a.last_y];
         }
-    }
-    Ok(())
-}
-
-#[cold]
-#[inline(never)]
-fn predict_edge_cell<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    views: [&PlaneSlice<'_, T>; 2],
-    params: &[SubpelPredictParams; 2],
-    cell_in: &CellInputs,
-    (pred, intermediate): (&mut Pred, &mut Intermediate),
-    (visible, output, stride): ([usize; 2], &mut [T], usize),
-) -> Result<()> {
-    let (w, h) = (params[0].w, params[0].h);
-    let mut staged = [T::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
-    predict_cell(
-        backend,
-        views,
-        params,
-        cell_in,
-        pred,
-        intermediate,
-        &mut staged,
-        w,
-    )?;
-    let width = w.min(visible[0]);
-    for (src, dst) in staged
-        .chunks_exact(w)
-        .zip(output.chunks_mut(stride))
-        .take(h.min(visible[1]))
-    {
-        dst[..width].copy_from_slice(&src[..width]);
-    }
-    Ok(())
-}
-
-#[expect(clippy::inline_always, reason = "runs for each refined cell")]
-#[inline(always)]
-fn predict_cell<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    views: [&PlaneSlice<'_, T>; 2],
-    params: &[SubpelPredictParams; 2],
-    cell_in: &CellInputs,
-    pred: &mut Pred,
-    intermediate: &mut Intermediate,
-    output: &mut [T],
-    output_stride: usize,
-) -> Result<()> {
-    let (width, height) = (params[0].w, params[0].h);
-    let starts = params
-        .each_ref()
-        .map(|params| [params.start_x, params.start_y]);
-    let Some(frame) = cell_in
-        .frame
-        .filter(|&frame| !splot_recon::cells_inside(starts, [width, height], frame))
-    else {
-        return Ok(super::predict_compound_average_into(
-            backend,
-            views,
-            params,
-            cell_in.cwp_weight,
-            super::Pred0Scratch::Slice(&mut pred[0]),
-            Some(intermediate),
-            output,
-            output_stride,
-        )?);
     };
-    let [pred0, pred1] = pred;
-    for ((view, pred), params) in views
-        .into_iter()
-        .zip([&mut *pred0, &mut *pred1])
-        .zip(params)
-    {
-        splot_recon::subpel_predict_block_compound_intermediate_into_with(
+    fn run_program[T: ReconSample](backend: splot_core::simd::SimdBackend, size: usize, program: &mut CompoundCells, mut planes: [Option<GridPlane<'_, '_, T>>; 2], cell_in: &CellInputs, pred: &mut Pred, intermediate: &mut Intermediate) -> Result<()> => {
+        if program.is_empty() { return Ok(()); }
+        let written = splot_recon::subpel_compound_cells_with(
             backend,
-            view,
-            params,
-            Some(intermediate),
-            &mut pred[..width * height],
-            width,
-        )?;
-    }
-    Ok(super::blend::blend_nonuniform_implicit_mask(
-        backend,
-        &pred0[..width * height],
-        &pred1[..width * height],
-        (cell_in.bit_depth, width),
-        starts,
-        frame,
-        output,
-        output_stride,
-    )?)
-}
-
-/// Both references' placements of the unscaled unit `[col, row, width, height]` of the plane.
-#[expect(
-    clippy::inline_always,
-    reason = "needs the target features of the caller"
-)]
-#[inline(always)]
-fn unscaled_cell_placements<S: Simd, T: ReconSample>(
-    simd: S,
-    prediction: &CompoundSubpelPlane<'_, T>,
-    cell: MotionCell,
-    candidates: [MotionVector; 2],
-    [col, row, width, height]: [usize; 4],
-    (sub_x, sub_y): (u32, u32),
-) -> [CellPlacement; 2] {
-    let lanes = |[a, b]: [[i32; 2]; 2]| i32x4::load_array(simd, [a[0], a[1], b[0], b[1]]);
-    let both = |x: usize, y: usize| lanes([[x as i32, y as i32]; 2]);
-    let whole = lanes([[sub_x as i32 - 1, sub_y as i32 - 1]; 2]);
-    let halves = |vectors: i32x4<S>| vectors + (vectors & whole);
-    let mvs = halves(lanes(cell.mvs.map(|[row, col]| [col, row])));
-    let origin = both(prediction.plane_x + col, prediction.plane_y + row) << 4;
-    let starts = ((origin + ((mvs + (mvs >> 31) + 1) >> 1)) << 6) + 32;
-    let at = (origin + halves(lanes(candidates.map(|mv| [mv.col, mv.row])))) >> 4;
-    let pad = |size: usize| if size == 4 { 1 } else { 3 };
-    let pads = both(pad(width), pad(height));
-    let last = lanes(prediction.scalings.each_ref().map(|s| [s.last_x, s.last_y]));
-    let clamp = |at: i32x4<S>| at.max(0).min(last);
-    let (starts, first, last) = (
-        *starts,
-        *clamp(at - pads),
-        *clamp(at + pads + both(width, height)),
-    );
-    [0, 2].map(|r| {
-        (
-            [starts[r], starts[r + 1]],
-            [first[r], first[r + 1], last[r], last[r + 1]],
-        )
-    })
-}
-
-#[expect(clippy::inline_always, reason = "runs for each refined cell")]
-#[inline(always)]
-fn unscaled_cell_start(
-    [x16, y16]: [i32; 2],
-    [mv_row, mv_col]: [i32; 2],
-    (sub_x, sub_y): (u32, u32),
-) -> [i32; 2] {
-    let (row, col) = (
-        round2_signed_sub(mv_row, sub_y),
-        round2_signed_sub(mv_col, sub_x),
-    );
-    [((x16 + col) << 6) + 32, ((y16 + row) << 6) + 32]
-}
-
-#[expect(clippy::inline_always, reason = "runs for each refined cell")]
-#[inline(always)]
-fn unscaled_cell_params(
-    ([start_x, start_y], [first_x, first_y, last_x, last_y]): CellPlacement,
-    [width, height]: [usize; 2],
-    (bit_depth, interp): (splot_recon::BitDepth, InterpolationFilter),
-) -> SubpelPredictParams {
-    SubpelPredictParams {
-        interp,
-        w: width,
-        h: height,
-        start_x,
-        start_y,
-        step_x: 1 << 10,
-        step_y: 1 << 10,
-        first_x,
-        first_y,
-        last_x,
-        last_y,
-        bit_depth,
-    }
-}
-
-#[inline]
-fn round2_signed_sub(mv: i32, sub: u32) -> i32 {
-    (mv + (((1 << sub) >> 1) & !(mv >> 31))) >> sub
-}
-
-#[inline]
-fn fullpel_phase(mv: i32, sub: u32) -> u32 {
-    ((mv.unsigned_abs() + ((1 << sub) >> 1)) >> sub) & 15
-}
-
-#[inline]
-fn fullpel_motion(mvs: [[i32; 2]; 2], sub_x: u32, sub_y: u32) -> bool {
-    mvs.iter()
-        .all(|mv| fullpel_phase(mv[0], sub_y) | fullpel_phase(mv[1], sub_x) == 0)
+            planes.each_mut().map(|p| { let (v, o, s) = p.as_mut()?; Some((*v, &mut **o, *s)) }),
+            cell_in.interp, (size, cell_in.frame), program, (cell_in.cwp_weight, cell_in.bit_depth),
+        );
+        for (plane, written) in planes.into_iter().zip(written) {
+            let Some((views, output, stride)) = plane.filter(|_| !program.all_in(&written)) else { continue; };
+            let stored = |i: usize| written.get(i / 64).is_some_and(|bits| bits >> (i % 64) & 1 != 0);
+            for index in (0..program.len()).filter(|&i| !stored(i)) {
+                let Some(([row, col], placements)) = program.get(index) else { continue; };
+                let params = placements.map(|p| unscaled_cell_params(p, [size; 2], (cell_in.bit_depth, cell_in.interp)));
+                predict_cell(backend, views, &params, cell_in, pred, intermediate, &mut output[row * stride + col..], stride)?;
+            }
+        }
+        Ok(())
+    };
+    #[cold] #[inline(never)]
+    fn predict_edge_cell[T: ReconSample](backend: splot_core::simd::SimdBackend, views: [&PlaneSlice<'_, T>; 2], params: &[SubpelPredictParams; 2], cell_in: &CellInputs, (pred, intermediate): (&mut Pred, &mut Intermediate), (visible, output, stride): ([usize; 2], &mut [T], usize)) -> Result<()> => {
+        let (w, h) = (params[0].w, params[0].h);
+        let mut staged = [T::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
+        predict_cell(backend, views, params, cell_in, pred, intermediate, &mut staged, w)?;
+        let width = w.min(visible[0]);
+        for (src, dst) in staged.chunks_exact(w).zip(output.chunks_mut(stride)).take(h.min(visible[1])) {
+            dst[..width].copy_from_slice(&src[..width]);
+        }
+        Ok(())
+    };
+    #[inline(never)]
+    fn predict_cell[T: ReconSample](backend: splot_core::simd::SimdBackend, views: [&PlaneSlice<'_, T>; 2], params: &[SubpelPredictParams; 2], cell_in: &CellInputs, pred: &mut Pred, intermediate: &mut Intermediate, output: &mut [T], output_stride: usize) -> Result<()> => {
+        let (width, height) = (params[0].w, params[0].h);
+        let starts = params.each_ref().map(|p| [p.start_x, p.start_y]);
+        let Some(frame) = cell_in.frame.filter(|&f| !splot_recon::cells_inside(starts, [width, height], f)) else {
+            return Ok(super::predict_compound_average_into(backend, views, params, cell_in.cwp_weight, super::Pred0Scratch::Slice(&mut pred[0]), Some(intermediate), output, output_stride)?);
+        };
+        let [pred0, pred1] = pred;
+        for ((view, pred), params) in views.into_iter().zip([&mut *pred0, &mut *pred1]).zip(params) {
+            splot_recon::subpel_predict_block_compound_intermediate_into_with(backend, view, params, Some(intermediate), &mut pred[..width * height], width)?;
+        }
+        Ok(super::blend::blend_nonuniform_implicit_mask(backend, &pred0[..width * height], &pred1[..width * height], (cell_in.bit_depth, width), starts, frame, output, output_stride)?)
+    };
+    /// Both references' placements of the unscaled unit `[col, row, width, height]` of the plane.
+    #[inline(always)]
+    fn unscaled_cell_placements[S: Simd](simd: S, ([plane_x, plane_y], last): ([usize; 2], [[i32; 2]; 2]), cell: MotionCell, candidates: [MotionVector; 2], [col, row, width, height]: [usize; 4], (sub_x, sub_y): (u32, u32)) -> [CellPlacement; 2] => {
+        let lanes = |[a, b]: [[i32; 2]; 2]| i32x4::load_array(simd, [a[0], a[1], b[0], b[1]]);
+        let both = |x: usize, y: usize| lanes([[x as i32, y as i32]; 2]);
+        let whole = lanes([[sub_x as i32 - 1, sub_y as i32 - 1]; 2]);
+        let halves = |vectors: i32x4<S>| vectors + (vectors & whole);
+        let mvs = halves(lanes(cell.mvs.map(|[row, col]| [col, row])));
+        let origin = both(plane_x + col, plane_y + row) << 4;
+        let starts = ((origin + ((mvs + (mvs >> 31) + 1) >> 1)) << 6) + 32;
+        let at = (origin + halves(lanes(candidates.map(|mv| [mv.col, mv.row])))) >> 4;
+        let pad = |size: usize| if size == 4 { 1 } else { 3 };
+        let (pads, last) = (both(pad(width), pad(height)), lanes(last));
+        let clamp = |at: i32x4<S>| at.max(0).min(last);
+        let (starts, first, last) = (*starts, *clamp(at - pads), *clamp(at + pads + both(width, height)));
+        [0, 2].map(|r| ([starts[r], starts[r + 1]], [first[r], first[r + 1], last[r], last[r + 1]]))
+    };
+    #[inline(never)]
+    fn unscaled_cell_placements_with(backend: splot_core::simd::SimdBackend, geo: ([usize; 2], [[i32; 2]; 2]), cell: MotionCell, candidates: [MotionVector; 2], unit: [usize; 4], sub: (u32, u32)) -> [CellPlacement; 2] => splot_core::with_simd!(backend, simd => unscaled_cell_placements(simd, geo, cell, candidates, unit, sub));
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments, reason = "non-generic TIP cell batching")]
+    fn fill_sparse_tip_cells(backend: splot_core::simd::SimdBackend, geo: ([usize; 2], [[i32; 2]; 2]), changes: &[u32], cells: &[MotionCell], candidates: &[[MotionVector; 2]], (columns, [w, h]): (usize, [usize; 2]), sub: (u32, u32), program: &mut CompoundCells) -> bool => splot_core::with_simd!(backend, simd => {
+        changes.iter().enumerate().all(|(y, &mask)| {
+            let mut pending = mask;
+            while pending != 0 {
+                let x = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let (row, col, idx) = (y * h, x * w, y * columns + x);
+                let p = unscaled_cell_placements(simd, geo, cells[idx], candidates[idx], [col, row, w, h], sub);
+                if !program.push([row, col], p) { return false; }
+            }
+            true
+        })
+    });
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments, reason = "non-generic TIP cell batching")]
+    fn fill_tip_cells_batch(backend: splot_core::simd::SimdBackend, geo: ([usize; 2], [[i32; 2]; 2]), cells: &[MotionCell], candidates: &[[MotionVector; 2]], (row_count, row_len, columns): (usize, usize, usize), [w, h]: [usize; 2], sub: (u32, u32), (start_row, start_col): (usize, usize), program: &mut CompoundCells) -> Option<(usize, usize)> => splot_core::with_simd!(backend, simd => {
+        for cell_row in start_row..row_count {
+            let (row, row_base) = (cell_row * h, cell_row * columns);
+            let col0 = if cell_row == start_row { start_col } else { 0 };
+            for cell_col in col0..row_len {
+                let (col, idx) = (cell_col * w, row_base + cell_col);
+                let p = unscaled_cell_placements(simd, geo, cells[idx], candidates[idx], [col, row, w, h], sub);
+                if !program.push([row, col], p) { return Some((cell_row, cell_col)); }
+            }
+        }
+        None
+    });
+    #[inline(always)]
+    fn unscaled_cell_start([x16, y16]: [i32; 2], [mv_row, mv_col]: [i32; 2], (sub_x, sub_y): (u32, u32)) -> [i32; 2] => {
+        let (row, col) = (round2_signed_sub(mv_row, sub_y), round2_signed_sub(mv_col, sub_x));
+        [((x16 + col) << 6) + 32, ((y16 + row) << 6) + 32]
+    };
+    #[inline(always)]
+    fn unscaled_cell_params(([start_x, start_y], [first_x, first_y, last_x, last_y]): CellPlacement, [width, height]: [usize; 2], (bit_depth, interp): (splot_recon::BitDepth, InterpolationFilter)) -> SubpelPredictParams => SubpelPredictParams {
+        interp, w: width, h: height, start_x, start_y, step_x: 1 << 10, step_y: 1 << 10,
+        first_x, first_y, last_x, last_y, bit_depth,
+    };
+    #[inline] fn round2_signed_sub(mv: i32, sub: u32) -> i32 => (mv + (((1 << sub) >> 1) & !(mv >> 31))) >> sub;
+    #[inline] fn fullpel_phase(mv: i32, sub: u32) -> u32 => ((mv.unsigned_abs() + ((1 << sub) >> 1)) >> sub) & 15;
+    #[inline] fn fullpel_motion(mvs: [[i32; 2]; 2], sub_x: u32, sub_y: u32) -> bool => mvs.iter().all(|mv| fullpel_phase(mv[0], sub_y) | fullpel_phase(mv[1], sub_x) == 0);
 }
 
 mod fullpel_runs;

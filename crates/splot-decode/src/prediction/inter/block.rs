@@ -339,6 +339,29 @@ inter_fns! {
         }
         products.cdf_output()
     };
+    #[inline(never)]
+    fn finish_inter_blocks(
+        tile_plan: crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>,
+        payload: &mut crate::bitstream::tile_payload::TilePayloadScratch,
+        (params, initial_frame_cdfs, previous): (&tile::TileWalkParams, &Arc<FrameCdfSubset>, Option<&Arc<FrameSegmentIdMap>>),
+        (sequence, core, reference): (&SequenceHeader, &FrameHeaderCore, &ReferenceMetadata),
+        records: crate::filters::wienerns_lr::FrameFilterRecords, walked: tile::TileDecodeOutput,
+        products: &mut super::FrameProductWriters,
+    ) -> Result<(Arc<FrameCdfSubset>, InterFilterInputs, Arc<FrameSegmentIdMap>)> => {
+        let mut tile_plan = tile_plan;
+        let work_units = tile_plan.work_units_mut();
+        validate_bru_regions(params.bru_modes.as_deref(), work_units)?;
+        let frame_cdfs = finish_frame_cdfs(initial_frame_cdfs, work_units, products)?;
+        let mut ccso_state = walked.ccso_state;
+        let reused = super::reused_ccso_grids(core, sequence, reference);
+        ccso_state.load_reused_blocks(super::reused_ccso_sources(&reused))?;
+        let ccso_grid = products.finish_ccso(ccso_state)?;
+        let filter_inputs = InterFilterInputs { #[cfg(feature = "block-evidence")] stage_capture: products.block_evidence.as_ref().and_then(crate::block_evidence::BlockEvidenceState::stage_capture), records, cdef_grid: walked.cdef_state.into_grid()?, ccso_grid, gdf_grid: walked.gdf_state.into_grid()?, motion_field: walked.motion_field };
+        if let Some(previous) = previous { products.inherit_segment_ids(previous)?; }
+        let segment_ids = products.finish_segment_ids()?;
+        tile_plan.retire_into(payload);
+        Ok((frame_cdfs, filter_inputs, segment_ids))
+    };
     pub(crate) fn decode_inter_blocks[T: ReconSample](backend: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>, mut tile_plan: crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>, sequence: &SequenceHeader, core: &FrameHeaderCore, options: &DecodeOptions, facts: InterBlockFacts, ref_frame_idx: &[u32], reference: &InterReferenceState<T>, workspace: CurrentFrameWorkspace<T>, products: &mut super::FrameProductWriters) -> Result<InterBlockDecodeOutput<T>> => {
         let mut records = scratch.take_frame_filter_records();
         let setup = derive_inter_block_setup(tile_plan.work_units(), sequence, core, options, facts, ref_frame_idx, reference, false, scratch.buffers.as_ref().map(|b| Arc::clone(b.temporal_cells())), products, &mut records)?;
@@ -353,17 +376,7 @@ inter_fns! {
         let segment_ids = if previous.is_some() { None } else { products.segment_ids(params.mi_rows, params.mi_cols, segmentation_enabled(core))? };
         let (tile_scratch, workspace, walked) = tile::decode_tiles(backend, tile_scratch, &mut records, &mut tile_plan, &params, sequence, core, temporal_context, reference, ref_frame_idx, workspace, cdef_state, gdf_state, ccso_state, motion_field, segment_ids)?;
         scratch.tile = Some(tile_scratch);
-        let work_units = tile_plan.work_units_mut();
-        validate_bru_regions(params.bru_modes.as_deref(), work_units)?;
-        let frame_cdfs = finish_frame_cdfs(&initial_frame_cdfs, work_units, products)?;
-        let mut ccso_state = walked.ccso_state;
-        let reused = super::reused_ccso_grids(core, sequence, reference);
-        ccso_state.load_reused_blocks(super::reused_ccso_sources(&reused))?;
-        let ccso_grid = products.finish_ccso(ccso_state)?;
-        let filter_inputs = InterFilterInputs { #[cfg(feature = "block-evidence")] stage_capture: products.block_evidence.as_ref().and_then(crate::block_evidence::BlockEvidenceState::stage_capture), records, cdef_grid: walked.cdef_state.into_grid()?, ccso_grid, gdf_grid: walked.gdf_state.into_grid()?, motion_field: walked.motion_field };
-        if let Some(previous) = previous { products.inherit_segment_ids(previous)?; }
-        let segment_ids = products.finish_segment_ids()?;
-        tile_plan.retire_into(&mut scratch.payload);
+        let (frame_cdfs, filter_inputs, segment_ids) = finish_inter_blocks(tile_plan, &mut scratch.payload, (&params, &initial_frame_cdfs, previous), (sequence, core, reference), records, walked, products)?;
         Ok(InterBlockDecodeOutput { workspace, frame_cdfs, filter_inputs, segment_ids })
     };
     #[inline(never)]

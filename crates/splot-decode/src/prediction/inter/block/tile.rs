@@ -144,9 +144,13 @@ inter_structs! {
         pub(super) spent_filters: Option<TileFilters>,
     }
     #[derive(Default)]
+    struct TileParseScratch {
+        parse: TileParseState, row_buffers: ReconRow, superblocks: Vec<ReconSuperblock>,
+        temporal: Vec<TemporalMotionBlock>, resolve_state: Option<Box<TileResolveState>>,
+    }
+    #[derive(Default)]
     pub(in crate::prediction::inter) struct TileDecodeScratch[T: ReconSample] {
-        parse: TileParseState, ordered: Box<deferred_recon::InterReconScratch<T>>,
-        row_buffers: ReconRow, superblocks: Vec<ReconSuperblock>, temporal: Vec<TemporalMotionBlock>, resolve_state: Option<Box<TileResolveState>>,
+        parse: TileParseScratch, ordered: Box<deferred_recon::InterReconScratch<T>>,
     }
     pub(in crate::prediction::inter) struct ParsedTile { unit_count: usize, output: TileParserOutput }
     pub(crate) struct TileGeometry {
@@ -901,57 +905,45 @@ inter_fns! {
     };
     fn no_decoded_block_error() -> crate::DecodeError => DecodeHeaderStateError::InvalidInterTileTraversalState.into();
     pub(crate) fn invalid_inter_tile_scheduling_state() -> crate::DecodeError => DecodeHeaderStateError::InvalidInterTileSchedulingState.into();
-    pub(super) fn decode_tiles[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, mut scratch: TileDecodeScratch<T>,
-        frame_filter_records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
-        plan: &mut crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>,
-        params: &TileWalkParams, sequence: &SequenceHeader, core: &FrameHeaderCore,
-        temporal_context: &TemporalMvContext, reference: &InterReferenceState<T>, ref_frame_idx: &[u32],
-        mut workspace: CurrentFrameWorkspace<T>, mut cdef_state: CdefState, mut gdf_state: GdfState,
+    #[inline(never)]
+    fn decode_tiles_inner(
+        scratch: &mut TileParseScratch, frame_filter_records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
+        plan: &mut crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>, params: &TileWalkParams,
+        sequence: &SequenceHeader, core: &FrameHeaderCore, temporal_context: &TemporalMvContext,
+        prev_seg: Option<&SegmentIdMapHandle>, mut cdef_state: CdefState, mut gdf_state: GdfState,
         mut ccso_state: CcsoState, mut motion_field: TemporalMotionField, mut segment_ids: Option<&mut FrameSegmentIdMap>,
-    ) -> Result<(TileDecodeScratch<T>, CurrentFrameWorkspace<T>, TileDecodeOutput)> => {
+        wait_refs: &mut dyn FnMut() -> Result<()>, replay_row: &mut ReplayRowFn<'_>,
+    ) -> Result<TileDecodeOutput> => {
         let mut parse_state = core::mem::take(&mut scratch.parse);
-        let context = params.context(sequence, core, reference, ref_frame_idx);
         let &TileWalkParams { mi_rows, mi_cols, sb_h4, .. } = params;
         frame_filter_records.clear();
         frame_filter_records.arm_frame(mi_rows, mi_cols, core, sequence.general.chroma_format_idc, params.filter_record_needs.deblock)?;
-        let (mut decoded_any, single_tile) = (false, plan.work_units().len() == 1);
-        let mut block_decoded = TileBlockDecodedState::default();
-        let quantizer = crate::bitstream::tile_payload::FrameQuantizerSnapshot::capture();
-        scratch.ordered.general_intra_mut().residual.quantizer.install_snapshot(&quantizer);
-        let references = reference.pixel_reference_gate(super::super::named_pixel_reference_slots(core));
+        let (mut decoded_any, single_tile, mut block_decoded) = (false, plan.work_units().len() == 1, TileBlockDecodedState::default());
         scratch.row_buffers.reserve_unit(superblock_coefficient_capacity(sb_h4, sequence.general.chroma_format_idc)?)?;
         for index in 0..plan.work_units().len() {
             let (tile_bytes, tile) = plan.tile_mut(index).ok_or_else(invalid_inter_tile_scheduling_state)?;
             let tile_offset = tile.tile_byte_span().start;
             reset_tile_block_decoded(&mut block_decoded, sequence.general.chroma_format_idc, params, tile.mi_col_range().end as usize, tile.mi_row_range().end as usize)?;
-            let tile_mi_rows = tile.mi_row_range().start as usize..tile.mi_row_range().end as usize;
-            let tile_mi_cols = tile.mi_col_range().start as usize..tile.mi_col_range().end as usize;
+            let (tile_mi_rows, tile_mi_cols) = (tile.mi_row_range().start as usize..tile.mi_row_range().end as usize, tile.mi_col_range().start as usize..tile.mi_col_range().end as usize);
             let unit_count = tile_unit_capacity(&tile_mi_rows, &tile_mi_cols, mi_rows, mi_cols, sb_h4);
-            let (frame_filters, (tile_cdef, tile_gdf, tile_ccso)) = if single_tile {
-                (None, (cdef_state, gdf_state, ccso_state))
-            } else {
+            let (frame_filters, (tile_cdef, tile_gdf, tile_ccso)) = if single_tile { (None, (cdef_state, gdf_state, ccso_state)) } else {
                 let states = tile_filter_states((&cdef_state, &gdf_state, &ccso_state), tile, parse_state.spent_filters.take())?;
                 (Some((cdef_state, gdf_state, ccso_state)), states)
             };
-            let parse = params.parse_context(sequence, core, super::super::previous_segment_handle(core, reference));
-            let mut symbols = tile_symbols(tile, tile_bytes)?;
-            let mut parser = TileParser::new(tile, &parse, tile_cdef, tile_gdf, tile_ccso, parse_state, NeighbourGridMode::Motion)?;
+            let parse = params.parse_context(sequence, core, prev_seg);
+            let (mut symbols, mut parser) = (tile_symbols(tile, tile_bytes)?, TileParser::new(tile, &parse, tile_cdef, tile_gdf, tile_ccso, parse_state, NeighbourGridMode::Motion)?);
             let resolve = scratch.resolve_state.get_or_insert_with(Box::default);
             resolve.reset_for_tile(sequence, core, tile_mi_rows.clone(), tile_mi_cols.clone(), sb_h4);
-            references.wait()?;
-            let temporal_view = temporal_context.view();
-            let shared = context.recon(tile_offset, temporal_context);
-            let (row, superblocks, temporal, ordered) = (&mut scratch.row_buffers, &mut scratch.superblocks, &mut scratch.temporal, &mut scratch.ordered);
+            wait_refs()?;
+            let (temporal_view, row, superblocks, temporal) = (temporal_context.view(), &mut scratch.row_buffers, &mut scratch.superblocks, &mut scratch.temporal);
             superblocks.clear(); temporal.clear();
             let (mut parsed, mut reached_last) = (0, false);
             while !reached_last && parsed < unit_count {
                 reached_last = parser.fill_next_unit(&mut symbols, tile, &parse, row, Some(superblocks))?;
                 resolve.resolve_unit(&mut parser.mv_grid, (sequence, core, params), &temporal_view, superblocks, row, tile_offset)?;
-                #[cfg(test)]
-                if parser.at_row_start() { crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(&parser.mv_grid); }
+                #[cfg(test)] if parser.at_row_start() { crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(&parser.mv_grid); }
                 if !parser.filter_records.is_empty() { parser.filter_records.publish_into(frame_filter_records); }
-                pixel_commit::replay_recon_row(backend, superblocks, row, temporal, &mut parsed, &mut decoded_any, params.record_motion, ordered, Some(&mut workspace), &mut block_decoded, &shared)?;
+                replay_row(tile_offset, superblocks, row, temporal, &mut parsed, &mut decoded_any, &mut block_decoded)?;
                 superblocks.clear();
                 if params.record_motion { motion_field.record_blocks(temporal); temporal.clear(); }
             }
@@ -970,9 +962,45 @@ inter_fns! {
         }
         if !decoded_any { return Err(no_decoded_block_error()); }
         scratch.parse = parse_state;
-        Ok((scratch, workspace, TileDecodeOutput { cdef_state, gdf_state, ccso_state, motion_field }))
+        Ok(TileDecodeOutput { cdef_state, gdf_state, ccso_state, motion_field })
+    };
+    pub(super) fn decode_tiles[T: ReconSample](
+        backend: splot_core::simd::SimdBackend, mut scratch: TileDecodeScratch<T>,
+        frame_filter_records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
+        plan: &mut crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>,
+        params: &TileWalkParams, sequence: &SequenceHeader, core: &FrameHeaderCore,
+        temporal_context: &TemporalMvContext, reference: &InterReferenceState<T>, ref_frame_idx: &[u32],
+        mut workspace: CurrentFrameWorkspace<T>, cdef_state: CdefState, gdf_state: GdfState,
+        ccso_state: CcsoState, motion_field: TemporalMotionField, segment_ids: Option<&mut FrameSegmentIdMap>,
+    ) -> Result<(TileDecodeScratch<T>, CurrentFrameWorkspace<T>, TileDecodeOutput)> => {
+        let context = params.context(sequence, core, reference, ref_frame_idx);
+        let quantizer = crate::bitstream::tile_payload::FrameQuantizerSnapshot::capture();
+        scratch.ordered.general_intra_mut().residual.quantizer.install_snapshot(&quantizer);
+        let references = reference.pixel_reference_gate(super::super::named_pixel_reference_slots(core));
+        let ordered = &mut scratch.ordered;
+        let walked = decode_tiles_inner(
+            &mut scratch.parse, frame_filter_records, plan, params, sequence, core, temporal_context,
+            super::super::previous_segment_handle(core, reference), cdef_state, gdf_state, ccso_state, motion_field, segment_ids,
+            &mut || references.wait(),
+            &mut |tile_offset, superblocks, row, temporal, parsed, decoded_any, block_decoded| {
+                let shared = context.recon(tile_offset, temporal_context);
+                pixel_commit::replay_recon_row(backend, superblocks, row, temporal, parsed, decoded_any, params.record_motion, ordered, Some(&mut workspace), block_decoded, &shared)
+            },
+        )?;
+        Ok((scratch, workspace, walked))
     };
 }
+
+type ReplayRowFn<'a> = dyn FnMut(
+        ByteOffset,
+        &[ReconSuperblock],
+        &mut ReconRow,
+        &mut Vec<TemporalMotionBlock>,
+        &mut usize,
+        &mut bool,
+        &mut TileBlockDecodedState,
+    ) -> Result<()>
+    + 'a;
 
 #[cfg(test)]
 #[path = "tile_tests.rs"]
