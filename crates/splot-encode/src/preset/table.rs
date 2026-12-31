@@ -282,15 +282,15 @@ preset_table! {
         "Residual threshold for testing inter transform splits. Zero disables this test."
         inter_tx_split:        [   24,    24,    24,    24,    24,    24,    24,    24,     0,     0,     0],
         "Number of secondary transforms to test for each intra luma transform type. Zero disables them." [0, 12]
-        intra_ist_trials:      [   12,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
+        intra_ist_trials:      [   12,     4,     4,     4,     4,     4,     4,     3,     3,     1,     0],
         "Limit for intra_ist_trials in a mode trial." [0, 12]
-        intra_ist_mode_trials: [   12,     1,     1,     1,     1,     1,     1,     1,     1,     0,     0],
+        intra_ist_mode_trials: [   12,     2,     2,     2,     2,     1,     1,     1,     1,     1,     0],
         "Test cross-chroma transform rotation in the final leaf trial."
         cctx:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Number of cross-chroma transform candidates to test."
         cctx_candidates:       [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Number of secondary transforms to test for each inter luma block with DCT_DCT. Zero disables them." [0, 3]
-        inter_ist_trials:      [    3,     1,     1,     1,     1,     1,     1,     1,     1,     0,     0],
+        inter_ist_trials:      [    3,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Allow data-driven transforms on inter blocks."
         inter_ddt:             [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
     }

@@ -11,11 +11,11 @@ use splot_recon::{
     get_transform_1d_type, inverse_transform_1d, tx_class,
 };
 
-use super::first_pass::{LEVEL_COST, coefficient_cost, coefficient_unit};
+use super::first_pass::{LEVEL_COST, coefficient_cost};
 use super::*;
 use crate::encoder_syntax::{ParityHiding, coefficient_scan, tx_log2};
 use crate::intra_frame::PrimaryBlock;
-use crate::kernels::ist::{self, Corner};
+use crate::kernels::ist::{self, Corner, IstScoreParams};
 use crate::kernels::{ForwardTransform2d, Quantizer};
 use crate::rd::coeff_rate::ProxyCoeffTables;
 use crate::rd::symbol_cost;
@@ -28,9 +28,6 @@ const TYPE_COST: f32 = 1024.0;
 /// transform keeps the energy, so another type can only save levels, and a block
 /// of ten levels has few to save. At one level the choice is exact.
 const DCT_COST: f32 = TYPE_COST + 10.0 * LEVEL_COST as f32;
-
-/// The price of a step to the next `most_probable_stx_set` value in 1/256 bit.
-const SET_COST: f32 = 256.0;
 
 /// `(min_eig, max_eig, mean_eig)` of normalized 1D inverse transform Gram matrices `B^T B / 2^(12 + log2n)`.
 type EigBounds = (f64, f64, f64);
@@ -191,8 +188,34 @@ fn is_near_binary_or_sparse(residual: &[i32]) -> bool {
     !overflow && count <= 3 || nonzero * 8 <= residual.len()
 }
 
-/// Secondary transforms with their energy above [`LEVEL_COST`].
-type IstCandidates = InlineVec<(u64, Ist), IST_KERNELS>;
+/// Secondary transforms with their RD gain over header cost (`G_IST` in 1/256-bit `q8` units).
+pub(crate) type IstCandidates = InlineVec<(i64, Ist), IST_KERNELS>;
+
+pub(crate) fn ist_outer_corner_pruned(
+    (energy, corner_energy, best_cost): (u64, u64, u128),
+    (tx_type, log2_w, log2_h, dq_no_tcq): (TxType, u32, u32, u32),
+    (lambda, min_floor_bits): (Lambda, u32),
+) -> bool {
+    let (min_gain, max_gain, _) = kernel_gain_bounds(tx_type, log2_w, log2_h, false);
+    let ratio_q16 = ((min_gain / max_gain) * 65_536.0).floor().max(0.0) as u64;
+    let min_gain_q16 = (min_gain * 65_536.0).floor().max(0.0) as u64;
+    let scaled_energy = (u128::from(energy) * u128::from(ratio_q16)) >> 16;
+    let dq = u128::from(dq_no_tcq);
+    let corner_sse_ub =
+        (u128::from(corner_energy) * dq * dq * u128::from(min_gain_q16)) >> (6 + 16);
+    let leak_round = energy / 64 + (1 << (log2_w + log2_h)) / 4 + 8;
+    let e_outer_lb = u64::try_from(scaled_energy.saturating_sub(corner_sse_ub))
+        .unwrap_or(u64::MAX)
+        .saturating_sub(leak_round)
+        * 7
+        / 8;
+    RdCost {
+        distortion: e_outer_lb,
+        rate: Bits(u64::from(min_floor_bits)),
+    }
+    .cost(lambda)
+        >= best_cost
+}
 
 enum TypeCostTable {
     Intra([u32; 16]),
@@ -304,6 +327,10 @@ impl SourceResidualCoder<'_> {
         let mut costs = [u128::MAX; 16];
         for &(cost, index) in &ranked {
             costs[types[index] as usize] = cost;
+        }
+        if keep >= 2 && keep < ranked.len() && !syntax.leaf_is_inter() && syntax.intra_ist_enabled()
+        {
+            promote_adst_adst(&mut ranked, types, keep, syntax, eob_skip);
         }
         let (best, rest) = ranked.split_at_mut(keep);
         crate::sort_small_by(best, |&(c_a, i_a), &(c_b, i_b)| {
@@ -835,69 +862,126 @@ impl SourceResidualCoder<'_> {
         Ok(Some(rd))
     }
 
-    /// The `trials` secondary transforms of the started block `tx` whose outputs
-    /// have the most energy above [`LEVEL_COST`] after [`SET_COST`], with that
-    /// energy, best first. An output below the cost of a level codes none, so it
-    /// does not speak for a kernel. Nothing is ranked if each kernel gets a trial.
+    /// Surviving IST candidates of the started block `tx`, gated by the outer-corner
+    /// truncation bound and `G_IST + slack >= G_plain`, sorted descending by `G_IST`.
     pub(crate) fn ist_candidates(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        trials: usize,
+        (ist_probe, trials): (usize, usize),
+        (block_energy, best_cost): (Option<u64>, u128),
     ) -> core::result::Result<IstCandidates, TileWriterError> {
-        let sets = syntax.ist_sets(tx)?.min(RANKED_IST_SETS);
+        let mut ranked = InlineVec::empty((0, Ist::OFF));
+        if trials == 0 {
+            return Ok(ranked);
+        }
         let mut buffers = self.block.take().unwrap_or_default();
-        let ranked = self.ranked_ist(syntax, tx, (sets, trials), &mut buffers.0);
+        let res = self.ranked_ist(
+            syntax,
+            tx,
+            (ist_probe, trials),
+            (block_energy, best_cost),
+            &mut buffers.0,
+        );
         self.block = Some(buffers);
-        let mut ranked = ranked?;
+        ranked = res?;
         ranked.truncate(trials);
         Ok(ranked)
     }
 
     fn ranked_ist(
-        &self,
-        syntax: &IntraTileSyntax,
+        &mut self,
+        syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        (sets, trials): (u8, usize),
+        (ist_probe, trials): (usize, usize),
+        (block_energy, best_cost): (Option<u64>, u128),
         block: &mut PrimaryBlock,
     ) -> core::result::Result<IstCandidates, TileWriterError> {
-        let (_, _, coeffs) = self.primary(syntax, tx, block)?;
-        let backend = syntax.samples.backend();
-        let unit = coefficient_unit(self.lambda, tx_log2(tx.tx_size)?);
-        let [floor, set_cost] = [LEVEL_COST as f32, SET_COST].map(|cost| (cost / unit) as u64);
         let mut ranked = InlineVec::empty((0, Ist::OFF));
-        let mut corner = None;
-        let ranks = trials < 3 * usize::from(sets);
+        let sets = if trials >= 12 {
+            syntax.ist_sets(tx)?.min(4)
+        } else {
+            syntax.ist_sets(tx)?.min(RANKED_IST_SETS)
+        };
+        let first_ist = Ist {
+            sec_tx_type: 1,
+            set: 0,
+        };
+        let Some(first_params) = syntax.secondary_transform(&TransformBlock {
+            ist: first_ist,
+            ..*tx
+        })?
+        else {
+            return Ok(ranked);
+        };
+        let first_layout = secondary_transform_layout(&first_params)?;
+        let header = syntax.ist_header_costs(tx, ist_probe, &mut self.rates.0)?;
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let dq_no_tcq = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
+        let backend = syntax.samples.backend();
+        let (params, forward, coeffs) = self.primary(syntax, tx, block)?;
+        let corner = Corner::new(backend, &first_layout, coeffs).map_err(kernel)?;
+        if let Some(energy) = block_energy
+            && best_cost < u128::MAX
+            && ist_outer_corner_pruned(
+                (energy, corner.corner_energy(), best_cost),
+                (tx.tx_type, log2_w, log2_h, dq_no_tcq),
+                (self.lambda, header.min_floor_bits),
+            )
+        {
+            return Ok(ranked);
+        }
+        let is_inter = syntax.leaf_is_inter();
+        let lambda_q8 = self.lambda.coefficient_q8(dq_no_tcq).max(1);
+        let coeff_unit_q24 =
+            u64::try_from((1u128 << 40) / u128::from(lambda_q8)).unwrap_or(u64::MAX);
+        let tcq_on = !self.candidate && !self.trial && !self.scalar && syntax.tcq_enabled();
+        let [base_sign_lf_q8, base_sign_hf_q8] =
+            CdfCoeffRates::new(syntax, tx, &mut self.rates.0).ist_base_sign_q8();
+        let score_params = IstScoreParams {
+            coeff_unit_q24,
+            dc_q2: params.dc_quant,
+            ac_q2: params.ac_quant,
+            dq_no_tcq,
+            tcq_on,
+            base_sign_lf_q8,
+            base_sign_hf_q8,
+        };
+        let mut user_4x4 = [0u8; 16];
+        let rdoq_block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
+        let scan = coefficient_scan(tx)?;
+        let g_plain = ist::plain_rd_score(&rdoq_block, coeffs, scan, &score_params);
+        let slack = tx_choice::ist_margins_q8(trials.min(usize::from(u8::MAX)) as u8, is_inter)
+            .map(|(s, _)| s);
         for set in 0..sets {
+            if !is_inter
+                && set >= 4
+                && header.mps[usize::from(set)] > header.mps[0].saturating_add(6 * 256)
+            {
+                continue;
+            }
             for sec_tx_type in 1..=3 {
                 let ist = Ist { sec_tx_type, set };
-                let Some(params) = syntax.secondary_transform(&TransformBlock { ist, ..*tx })?
+                let Some(sec_params) =
+                    syntax.secondary_transform(&TransformBlock { ist, ..*tx })?
                 else {
                     continue;
                 };
-                let excess = if ranks {
-                    let layout = secondary_transform_layout(&params)?;
-                    let corner = match &corner {
-                        Some(corner) => corner,
-                        None => {
-                            corner.insert(Corner::new(backend, &layout, coeffs).map_err(kernel)?)
-                        }
-                    };
-                    ist::excess(backend, &layout, corner, floor)
-                        .saturating_sub(u64::from(set) * set_cost)
-                } else {
-                    1
-                };
-                if excess > 0 {
+                let layout = secondary_transform_layout(&sec_params)?;
+                let score = ist::rd_score(backend, &layout, &corner, &score_params);
+                let header_delta = i64::from(header.sec_delta[usize::from(sec_tx_type)])
+                    + i64::from(header.mps[usize::from(set)]);
+                let g_ist = score - header_delta;
+                if slack.is_none_or(|slack| g_ist.saturating_add(slack) >= g_plain) {
                     ranked
-                        .push((excess, ist))
+                        .push((g_ist, ist))
                         .ok_or(TileWriterError::Unsupported(
                             "more IST kernels than IST_KERNELS",
                         ))?;
                 }
             }
         }
-        crate::sort_small_by_key(&mut ranked, |&(excess, _)| core::cmp::Reverse(excess));
+        crate::sort_small_by_key(&mut ranked, |&(g_ist, _)| core::cmp::Reverse(g_ist));
         Ok(ranked)
     }
 
@@ -985,5 +1069,205 @@ impl SourceResidualCoder<'_> {
         let [residual, _, dequant] = &mut self.scratch;
         tx_choice::decode_residual(syntax, tx, (levels, Some(eob)), quant, [residual, dequant])?;
         Ok(syntax.samples.residual_sse(tx, residual)?)
+    }
+}
+
+fn promote_adst_adst(
+    ranked: &mut [(u128, usize)],
+    types: &[TxType],
+    keep: usize,
+    syntax: &IntraTileSyntax,
+    eob_skip: u8,
+) {
+    let Some(rest_offset) = ranked[keep..]
+        .iter()
+        .position(|&(_, index)| types[index] == TxType::AdstAdst)
+    else {
+        return;
+    };
+    let adst_pos = keep + rest_offset;
+    let (adst_cost, cutoff_cost) = (ranked[adst_pos].0, ranked[keep - 1].0);
+    if adst_cost < u128::MAX
+        && cutoff_cost < u128::MAX
+        && adst_cost.saturating_mul(100) <= cutoff_cost.saturating_mul(110)
+        && let Some(slot) = (1..keep)
+            .rev()
+            .find(|&k| !is_protected_tx(syntax, types[ranked[k].1], eob_skip))
+    {
+        ranked.swap(slot, adst_pos);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder_syntax::IntraModes;
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameTiles, KeyFrameTxParams,
+        build_encoder_sequence_header, build_key_frame_header,
+    };
+    use crate::intra_frame::IST_LATER_KERNELS;
+    use crate::padded_source::Source;
+    use crate::preset::PRESETS;
+    use crate::rd::coeff_rate::RowCaches;
+    use crate::test_support::refs_for;
+    use crate::{Config, SourceFrame};
+    use splot_core::headers::frame::TxMode;
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+    fn test_syntax(bit_depth: BitDepthIdc, intra_ist: bool) -> IntraTileSyntax {
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: 64,
+            height: 64,
+            bit_depth,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags {
+                intra_ist,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let refs = refs_for(&seq);
+        let frame = build_key_frame_header(
+            &seq,
+            120,
+            0,
+            &crate::headers::FrameFilterParams::default(),
+            KeyFrameTxParams {
+                tx_mode: TxMode::Select,
+                reduced_tx_set: 0,
+                ..KeyFrameTxParams::default()
+            },
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let mut syntax = IntraTileSyntax::new(&seq, &frame, &refs, 0).unwrap();
+        let root = syntax.superblock_root(0, 0);
+        syntax.begin_superblock(root);
+        syntax
+    }
+
+    #[test]
+    fn adst_adst_survives_keep_2_without_displacing_slot_0_or_protected_slots() {
+        let mut syntax = test_syntax(BitDepthIdc::Eight, true);
+        let root = syntax.superblock_root(0, 0);
+        let mut node = root;
+        for part in [
+            Partition::Horz,
+            Partition::Vert,
+            Partition::Horz,
+            Partition::Vert,
+        ] {
+            node = syntax.children(node, part).unwrap()[0];
+        }
+        let leaf = syntax.leaf(node).unwrap();
+        let _ = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap();
+
+        let types = [
+            TxType::AdstDct,
+            TxType::DctAdst,
+            TxType::AdstAdst,
+            TxType::Idtx,
+        ];
+        let mut ranked = [(100u128, 0), (105, 1), (115, 2), (200, 3)];
+        promote_adst_adst(&mut ranked, &types, 2, &syntax, 0);
+        assert_eq!(types[ranked[0].1], TxType::AdstDct);
+        assert_eq!(types[ranked[1].1], TxType::AdstAdst);
+
+        let mut protected = [(100u128, 0), (105, 3), (115, 2), (200, 1)];
+        promote_adst_adst(&mut protected, &types, 2, &syntax, 3);
+        assert_eq!(types[protected[0].1], TxType::AdstDct);
+        assert_eq!(types[protected[1].1], TxType::Idtx);
+
+        let mut far = [(100u128, 0), (105, 1), (116, 2), (200, 3)];
+        promote_adst_adst(&mut far, &types, 2, &syntax, 0);
+        assert_eq!(types[far[1].1], TxType::DctAdst);
+    }
+
+    #[test]
+    fn outer_corner_truncation_never_prunes_winning_ist_and_later_kernels_handles_7_sets() {
+        IST_LATER_KERNELS.set([0; 7]);
+        let mut later = IST_LATER_KERNELS.get();
+        later[6] += 1;
+        IST_LATER_KERNELS.set(later);
+        assert_eq!(IST_LATER_KERNELS.get()[6], 1);
+
+        let mut syntax = test_syntax(BitDepthIdc::Eight, true);
+        let mut cfg = Config::new(64, 64);
+        cfg.bit_depth = BitDepth::Eight;
+        let luma: Vec<u16> = (0..64 * 64)
+            .map(|i| {
+                let (x, y) = (i % 64, i / 64);
+                let ramp = (x % 8) * 14 + (y % 8) * 11;
+                (40 + ramp + ((x * 7 + y * 13) % 29)) as u16
+            })
+            .collect();
+        let chroma = vec![128u16; 32 * 32];
+        let frame_src = SourceFrame::new(&cfg, 0, [luma, chroma.clone(), chroma]).unwrap();
+        let source = Source::new(&frame_src, cfg.chroma, 64, 64);
+        syntax.samples.set_source(&source).unwrap();
+
+        let root = syntax.superblock_root(0, 0);
+        let mut node = root;
+        for part in [
+            Partition::Horz,
+            Partition::Vert,
+            Partition::Horz,
+            Partition::Vert,
+        ] {
+            node = syntax.children(node, part).unwrap()[0];
+        }
+        let leaf = syntax.leaf(node).unwrap();
+        let luma_tx = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap()[0];
+        let lambda = Lambda::from_qindex(120, BitDepth::Eight).unwrap();
+        let mut coder = SourceResidualCoder::new((1, 1), 120, BitDepth::Eight, &PRESETS[0], lambda);
+        coder.start_block(&mut syntax, &luma_tx).unwrap();
+        let plain = coder.code_type(&mut syntax, &luma_tx).unwrap();
+        let energy = syntax.samples.whole_sse(&luma_tx).unwrap().unwrap();
+        let plain_cost = coder
+            .luma_cost(
+                &mut syntax,
+                &luma_tx,
+                (&plain.levels, None),
+                (u128::MAX, Some(energy)),
+            )
+            .unwrap()
+            .unwrap();
+
+        let mut cache = RowCaches::default();
+        let header = syntax.ist_header_costs(&luma_tx, 2, &mut cache).unwrap();
+        let (log2_w, log2_h) = tx_log2(luma_tx.tx_size).unwrap();
+        let dq = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
+        let backend = syntax.samples.backend();
+        for set in 0..syntax.ist_sets(&luma_tx).unwrap() {
+            for sec_tx_type in 1..=3u8 {
+                let ist = Ist { sec_tx_type, set };
+                let tx = TransformBlock { ist, ..luma_tx };
+                let sec_params = syntax.secondary_transform(&tx).unwrap().unwrap();
+                let layout = secondary_transform_layout(&sec_params).unwrap();
+                let mut buffers = coder.block.take().unwrap_or_default();
+                let (_, _, coeffs) = coder.primary(&syntax, &luma_tx, &mut buffers.0).unwrap();
+                let corner = Corner::new(backend, &layout, coeffs).unwrap();
+                coder.block = Some(buffers);
+                let pruned = ist_outer_corner_pruned(
+                    (energy, corner.corner_energy(), plain_cost),
+                    (luma_tx.tx_type, log2_w, log2_h, dq),
+                    (lambda, header.min_floor_bits),
+                );
+                let d = coder.code_type(&mut syntax, &tx).unwrap();
+                let cand_cost = coder
+                    .luma_cost(
+                        &mut syntax,
+                        &tx,
+                        (&d.levels, None),
+                        (plain_cost, Some(energy)),
+                    )
+                    .unwrap();
+                if cand_cost.is_some() {
+                    assert!(!pruned, "winning IST {ist:?} was pruned");
+                }
+            }
+        }
     }
 }

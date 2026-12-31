@@ -1524,6 +1524,9 @@ impl<'a> Walk<'a> {
             coder.take_last_eob(),
         )?;
         if coded.ist != Ist::OFF && !self.syntax.ist_coded(&coded, eob)? {
+            if out.is_empty() {
+                return Ok((tx.tx_type, Ist::OFF, 0));
+            }
             let tx = TransformBlock {
                 ist: Ist::OFF,
                 ..coded

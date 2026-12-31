@@ -788,7 +788,7 @@ fn intra_ist_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
                     .collect(),
             )
         };
-        IST_LATER_KERNELS.set([0; 4]);
+        IST_LATER_KERNELS.set([0; 7]);
         let (units, expected) = stream(12, 1);
         let name = format!("{bit_depth:?}");
         let later = IST_LATER_KERNELS.get();

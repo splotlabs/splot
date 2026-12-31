@@ -16,7 +16,7 @@ use splot_core::tables::conversion::{
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
 use splot_recon::SecondaryInverseTransform;
 
-use crate::rd::coeff_rate::{EobPolicy, RowCaches, clamp_rate};
+use crate::rd::coeff_rate::{EobPolicy, IstHeaderCosts, RowCaches, clamp_rate};
 use crate::rd::{Bits, symbol_cost};
 
 use super::{
@@ -650,6 +650,108 @@ impl IntraTileSyntax {
         u8::try_from(self.arity(row)?).map_err(|_| EncoderSyntaxError::Unsupported("IST sets"))
     }
 
+    /// Frozen IST header costs (`sec_delta`, `mps`, and truncation `min_floor_bits`)
+    /// matching [`Self::code_luma_tx_type`], cached per block in `cache`.
+    pub(crate) fn ist_header_costs(
+        &mut self,
+        tx: &TransformBlock,
+        ist_probe: usize,
+        cache: &mut RowCaches,
+    ) -> Result<IstHeaderCosts> {
+        let is_inter = self.leaf_is_inter();
+        if cache.sync_block(tx)
+            && let Some((cached_gen, cached_type, cached_probe, cached_inter, costs)) =
+                cache.ist_header
+            && (cached_gen, cached_type, cached_probe, cached_inter)
+                == (cache.generation(), tx.tx_type, ist_probe, is_inter)
+        {
+            return Ok(costs);
+        }
+        let costs = self.without_cdf_journal(|syntax| {
+            let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+            let (adj_w, adj_h) = (log2_w.min(5), log2_h.min(5));
+            let sqr = tx_size_sqr(tx.tx_size)?;
+            let sec_row = syntax.tile_row(TileCdfSelector::SecTxType {
+                is_inter: usize::from(is_inter),
+                tx_size_sqr: sqr,
+            })?;
+            let sec_costs = [0, 1, 2, 3].map(|s| clamp_rate(symbol_cost(sec_row, s)));
+            let sec_delta = [0, 1, 2, 3].map(|s| sec_costs[s] as i32 - sec_costs[0] as i32);
+            let min_sec = sec_costs[1].min(sec_costs[2]).min(sec_costs[3]);
+            let mut mps = [0u32; 7];
+            let min_mps = if is_inter {
+                0
+            } else {
+                let sets = usize::from(syntax.ist_sets(tx)?).min(7);
+                let mps_row = syntax.tile_row(Self::ist_set_row(tx)?)?;
+                for (sym, slot) in mps[..sets].iter_mut().enumerate() {
+                    *slot = clamp_rate(symbol_cost(mps_row, sym));
+                }
+                mps[..sets].iter().copied().min().unwrap_or(0)
+            };
+            let txb_skip_nonzero = clamp_rate(symbol_cost(syntax.txb_skip_cdf(tx, false)?, 0));
+            let ist_max_eob =
+                ist_eob_limit(tx.tx_size, tx.tx_type as usize).map_err(rule("IST limit"))?;
+            let min_tx_type = if is_inter {
+                if !syntax.tools.lossless && syntax.lossy_tx_set(tx, ist_probe.max(3))?.1 {
+                    0
+                } else {
+                    let type_costs = syntax.cached_inter_tx_type_costs(tx, cache)?;
+                    let idx = tx.tx_type as usize;
+                    let max_diag = (1usize << adj_w) + (1usize << adj_h) - 4;
+                    let mask = (1usize << adj_w) - 1;
+                    let mut reachable = [false; 3];
+                    for cand_eob in ist_probe.max(2)..=ist_max_eob {
+                        let p = cand_eob - 1;
+                        let diag = (p & mask) + (p >> adj_w);
+                        let ctx = if diag < 2 {
+                            1
+                        } else if diag > max_diag {
+                            2
+                        } else {
+                            0
+                        };
+                        reachable[ctx] = true;
+                    }
+                    (0..3)
+                        .filter(|&ctx| reachable[ctx] && type_costs[ctx][idx] < u32::MAX)
+                        .map(|ctx| type_costs[ctx][idx])
+                        .min()
+                        .ok_or(EncoderSyntaxError::Unsupported(
+                            "inter luma transform type for IST",
+                        ))?
+                }
+            } else if !syntax.tools.lossless && syntax.lossy_tx_set(tx, 2)?.1 {
+                0
+            } else {
+                syntax.cached_intra_tx_type_cost(tx, cache)?
+            };
+            let eob_pt_sym = |eob: usize| {
+                let pt = if eob <= 2 {
+                    eob
+                } else {
+                    (eob - 1).ilog2() as usize + 2
+                };
+                pt.saturating_sub(1)
+            };
+            let eob_pt_row = syntax.eob_pt_cdf(tx.plane, tx.tx_size)?;
+            let max_sym = eob_pt_row.len().saturating_sub(2);
+            let lo_sym = eob_pt_sym(ist_probe).min(max_sym);
+            let hi_sym = eob_pt_sym(ist_max_eob.max(ist_probe)).min(max_sym);
+            let min_eob_pt = (lo_sym..=hi_sym)
+                .map(|sym| clamp_rate(symbol_cost(eob_pt_row, sym)))
+                .min()
+                .unwrap_or(0);
+            Ok::<_, EncoderSyntaxError>(IstHeaderCosts {
+                sec_delta,
+                mps,
+                min_floor_bits: txb_skip_nonzero + min_tx_type + min_sec + min_mps + min_eob_pt,
+            })
+        })?;
+        cache.ist_header = Some((cache.generation(), tx.tx_type, ist_probe, is_inter, costs));
+        Ok(costs)
+    }
+
     fn ist_set_row(tx: &TransformBlock) -> Result<TileCdfSelector> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size).map_err(|_| {
             rule("IST set row")(GeneralIntraResidualError::TransformPartitionGeometry {
@@ -1165,6 +1267,91 @@ mod tests {
                     !reduced,
                     "reduced={reduced} handling for {part:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn ist_header_costs_match_frozen_code_luma_tx_type() {
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: 64,
+            height: 64,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags {
+                intra_ist: true,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let refs = refs_for(&seq);
+        let frame = build_key_frame_header(
+            &seq,
+            100,
+            0,
+            &crate::headers::FrameFilterParams::default(),
+            KeyFrameTxParams {
+                tx_mode: splot_core::headers::frame::TxMode::Select,
+                reduced_tx_set: 0,
+                ..KeyFrameTxParams::default()
+            },
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let mut syntax = IntraTileSyntax::new(&seq, &frame, &refs, 0).unwrap();
+        let root = syntax.superblock_root(0, 0);
+        syntax.begin_superblock(root);
+        let mut node = root;
+        for part in [
+            super::super::Partition::Horz,
+            super::super::Partition::Vert,
+            super::super::Partition::Horz,
+            super::super::Partition::Vert,
+        ] {
+            node = syntax.children(node, part).unwrap()[0];
+        }
+        let leaf = syntax.leaf(node).unwrap();
+        let luma = syntax
+            .plan_leaf(&leaf, super::super::IntraModes::DC)
+            .unwrap()[0];
+        let mut cache = RowCaches::default();
+        for tx_type in [TxType::DctDct, TxType::AdstAdst] {
+            let base = TransformBlock { tx_type, ..luma };
+            let header = syntax.ist_header_costs(&base, 2, &mut cache).unwrap();
+            let mut plain_bits = 0u64;
+            syntax
+                .without_cdf_journal(|s| {
+                    s.code_luma_tx_type(&base, 4, |cdf, sym| {
+                        plain_bits += symbol_cost(cdf, sym).0;
+                        Ok::<_, EncoderSyntaxError>(())
+                    })
+                })
+                .unwrap();
+            let sets = usize::from(syntax.ist_sets(&base).unwrap());
+            for sec_tx_type in 1..=3u8 {
+                for set in 0..sets as u8 {
+                    let tx = TransformBlock {
+                        ist: Ist { sec_tx_type, set },
+                        ..base
+                    };
+                    let mut ist_bits = 0u64;
+                    syntax
+                        .without_cdf_journal(|s| {
+                            s.code_luma_tx_type(&tx, 4, |cdf, sym| {
+                                ist_bits += symbol_cost(cdf, sym).0;
+                                Ok::<_, EncoderSyntaxError>(())
+                            })
+                        })
+                        .unwrap();
+                    let expected_delta = ist_bits as i64 - plain_bits as i64;
+                    let got_delta = i64::from(header.sec_delta[usize::from(sec_tx_type)])
+                        + i64::from(header.mps[usize::from(set)]);
+                    assert_eq!(
+                        got_delta, expected_delta,
+                        "{tx_type:?} sec={sec_tx_type} set={set}"
+                    );
+                }
             }
         }
     }
