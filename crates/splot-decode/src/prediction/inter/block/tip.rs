@@ -23,16 +23,14 @@ const TIP_OUTPUT_BAND_LUMA_COLS: usize = 256;
 /// TIP frames return both buffers together when the last reader releases the task.
 pub(crate) type TipSpares = parking_lot::Mutex<Vec<(TipOutputScratch, TemporalMvContext)>>;
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "The stage owns one inline plan and needs no per-frame allocation."
-)]
+struct ScheduledTipMotion {
+    handle: MotionFieldHandle,
+    plan: super::super::find_mv_stack::TemporalBandPlan,
+}
+
 enum TipMotion {
-    Inline(parking_lot::Mutex<Option<TemporalMotionField>>),
-    Scheduled {
-        handle: MotionFieldHandle,
-        plan: super::super::find_mv_stack::TemporalBandPlan,
-    },
+    Inline(Box<parking_lot::Mutex<Option<TemporalMotionField>>>),
+    Scheduled(Box<ScheduledTipMotion>),
 }
 
 inter_structs! {
@@ -220,21 +218,21 @@ impl<T: ReconSample> TipOutputStages<T> {
             let motion = if let Some((handle, plan)) = scheduled {
                 if height.div_ceil(band_h) != handle.layout().band_count() { return Err(DecodeHeaderStateError::InvalidInterTemporalMotionState.into()); }
                 handle.begin_units(geometry.motion_field_header(&hints), output.rows.len(), parts)?;
-                TipMotion::Scheduled { handle, plan }
+                TipMotion::Scheduled(Box::new(ScheduledTipMotion { handle, plan }))
             } else {
                 let field = geometry.new_motion_field(&hints, progress.buffers().map(|b| Arc::clone(b.temporal_cells())))
                     .ok_or(ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "TIP-output motion field" })?;
-                TipMotion::Inline(parking_lot::Mutex::new(Some(field)))
+                TipMotion::Inline(Box::new(parking_lot::Mutex::new(Some(field))))
             };
             Ok(Self { temporal, output, info, progress, motion, folded: AtomicUsize::new(0), geom, mv, parts, band_w, offset })
         };
         pub(crate) fn band_count(&self) -> usize => self.output.rows.len();
-        pub(crate) fn projected_bands(&self) -> usize => match &self.motion { TipMotion::Inline(_) => 0, TipMotion::Scheduled { plan, .. } => plan.len() };
+        pub(crate) fn projected_bands(&self) -> usize => match &self.motion { TipMotion::Inline(_) => 0, TipMotion::Scheduled(s) => s.plan.len() };
         pub(crate) fn projection_ready(&self, index: usize, reference: &ReferenceMetadata) -> bool =>
-            matches!(&self.motion, TipMotion::Scheduled { plan, .. } if plan.sources_settled(index, &reference.ref_motion_fields));
+            matches!(&self.motion, TipMotion::Scheduled(s) if s.plan.sources_settled(index, &reference.ref_motion_fields));
         pub(crate) fn project(&self, backend: splot_core::simd::SimdBackend, index: usize, core: &FrameHeaderCore, reference: &InterReferenceState<T>) -> Result<()> => {
-            let TipMotion::Scheduled { plan, .. } = &self.motion else { return Err(DecodeHeaderStateError::InvalidInterTileSchedulingState.into()); };
-            super::tile::project_temporal_band(backend, plan, &self.temporal, &reference.ref_motion_fields, index)?;
+            let TipMotion::Scheduled(s) = &self.motion else { return Err(DecodeHeaderStateError::InvalidInterTileSchedulingState.into()); };
+            super::tile::project_temporal_band(backend, &s.plan, &self.temporal, &reference.ref_motion_fields, index)?;
             let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
             let gate = super::row_gate::RowReferenceGate::new(reference, core, &inter.ref_frame_idx, self.info, &self.temporal);
             for band in self.output.bands.iter().take(self.band_count()).skip(index.saturating_mul(self.parts)).take(self.parts) {
@@ -250,7 +248,7 @@ impl<T: ReconSample> TipOutputStages<T> {
         fn fold(&self, index: usize, records: &[TemporalMotionBlock]) -> Result<Option<TemporalMotionField>> => {
             match &self.motion {
                 TipMotion::Inline(field) => field.lock().as_mut().ok_or(DecodeHeaderStateError::IncompleteTipOutput)?.record_blocks(records),
-                TipMotion::Scheduled { handle, .. } => handle.fold_unit(index / self.parts, records)?,
+                TipMotion::Scheduled(s) => s.handle.fold_unit(index / self.parts, records)?,
             }
             let last = self.folded.fetch_add(1, Ordering::AcqRel) + 1 == self.band_count();
             Ok(match &self.motion { TipMotion::Inline(field) if last => field.lock().take(), _ => None })

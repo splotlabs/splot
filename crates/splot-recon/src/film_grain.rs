@@ -495,12 +495,11 @@ pub(super) struct PackedScaleLut {
     pub(super) s_bits: u8,
 }
 
-#[expect(clippy::large_enum_variant, reason = "a few values for each frame")]
 pub(super) enum ScaleTable {
     Flat(u8),
     Bytes {
-        table: [u8; 256],
-        packed: Option<PackedScaleLut>,
+        table: Box<[u8; 256]>,
+        packed: Option<Box<PackedScaleLut>>,
     },
 }
 
@@ -601,14 +600,15 @@ impl ScaleLut {
                     let b = S::u8s::from_slice(simd, d) - min_d as u8;
                     (a | (b << u32::from(s_bits))).store_slice(d);
                 }
-                packed = Some(PackedScaleLut {
+                packed = Some(Box::new(PackedScaleLut {
                     bytes: deltas,
                     min_s,
                     min_d,
                     s_bits,
-                });
+                }));
             }
         }
+        let table = Box::new(table);
         let table = ScaleTable::Bytes { table, packed };
         Ok(Self { table, bit_depth })
     }

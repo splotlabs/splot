@@ -47,7 +47,7 @@ impl Drop for PoolWorkerGuard {
 
 enum JobKind {
     Linear {
-        next: Line<AtomicUsize>,
+        next: AtomicUsize,
         len: usize,
     },
     Dag {
@@ -63,7 +63,7 @@ struct PoolJob {
     urgent: bool,
     /// See [`WorkerPool::own_items`].
     own_items: bool,
-    kind: JobKind,
+    kind: Line<JobKind>,
     task: Arc<ScopedTask>,
     /// Remaining items for `Linear`, or `queued + executing` nodes for `Dag`.
     in_flight: Line<AtomicUsize>,
@@ -81,10 +81,10 @@ impl PoolJob {
         Arc::new(Self {
             urgent: URGENT.get(),
             own_items,
-            kind: JobKind::Linear {
-                next: Line(AtomicUsize::new(0)),
+            kind: Line(JobKind::Linear {
+                next: AtomicUsize::new(0),
                 len,
-            },
+            }),
             task,
             in_flight: Line(AtomicUsize::new(len)),
             done: AtomicBool::new(len == 0),
@@ -103,11 +103,11 @@ impl PoolJob {
         Arc::new(Self {
             urgent: URGENT.get(),
             own_items: false,
-            kind: JobKind::Dag {
+            kind: Line(JobKind::Dag {
                 queue: Mutex::new(roots),
                 queued: AtomicUsize::new(count),
                 open,
-            },
+            }),
             task,
             in_flight: Line(AtomicUsize::new(count + usize::from(open))),
             done: AtomicBool::new(count == 0 && !open),
@@ -144,7 +144,7 @@ impl PoolJob {
 
     fn drain_items(&self, core: &PoolCore, seen_jobs_epoch: Option<u64>) -> bool {
         let yields = || !self.urgent && core.urgent.0.load(Ordering::Relaxed) > 0;
-        match &self.kind {
+        match &self.kind.0 {
             JobKind::Linear { next, len } => {
                 let mut local_done = 0usize;
                 let mut guard = self.task.enter();
@@ -158,11 +158,11 @@ impl PoolJob {
                     if local_done > 0 && yields() {
                         break;
                     }
-                    let cur = next.0.load(Ordering::Relaxed);
+                    let cur = next.load(Ordering::Relaxed);
                     if cur >= *len {
                         break;
                     }
-                    let idx = next.0.fetch_add(1, Ordering::Relaxed);
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
                     if idx >= *len {
                         break;
                     }
@@ -173,7 +173,7 @@ impl PoolJob {
                     let ok = guard.as_ref().is_some_and(|g| g.call(idx));
                     if !ok {
                         guard = None;
-                        let skipped = next.0.fetch_max(*len, Ordering::AcqRel);
+                        let skipped = next.fetch_max(*len, Ordering::AcqRel);
                         if skipped < *len {
                             local_done += *len - skipped;
                         }
@@ -224,7 +224,7 @@ impl PoolJob {
     }
 
     fn push_dag_ready(&self, node: usize) {
-        if let JobKind::Dag { queue, queued, .. } = &self.kind {
+        if let JobKind::Dag { queue, queued, .. } = &self.kind.0 {
             self.in_flight.0.fetch_add(1, Ordering::AcqRel);
             queue.lock().push_back(node);
             queued.fetch_add(1, Ordering::Release);

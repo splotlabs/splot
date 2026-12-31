@@ -505,7 +505,7 @@ inter_fns! {
         let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
         let frame = bridge::reconstruct(backend, &source, partition, frame_is_intra, frame_size, visible, 0, offset)?;
         let (frame_cdfs, segment_ids) = publish_empty_products(products, &frame_cdfs, segment_id_map_dimensions(&core)?)?;
-        Ok(FrameWalk { stage: WalkStage::Complete(frame), core, frame_cdfs, ccso_grid: None, motion_field, segment_ids })
+        Ok(FrameWalk { stage: WalkStage::Complete(Box::new(frame)), core, frame_cdfs, ccso_grid: None, motion_field, segment_ids })
     };
 }
 

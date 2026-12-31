@@ -27,7 +27,7 @@ fn decode_intra_fixture_with_core(mutate: impl FnOnce(&mut FrameHeaderCore)) -> 
     })?;
     let WalkStage::Pending(walked) = walk.stage else { panic!("an intra frame always owes its filter phase"); };
     let (slot, writer) = crate::pipeline::inflight::RefFrameSlot::pending(walked.info())?;
-    finish_walked_frame(walked, writer)?;
+    finish_walked_frame(*walked, writer)?;
     slot.ready()
 }
 

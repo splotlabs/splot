@@ -30,10 +30,9 @@ gen_structs! {
     }
 }
 
-#[expect(clippy::large_enum_variant, reason = "one for each frame, moved once")]
 pub(crate) enum WalkStage<T: ReconSample> {
-    Pending(WalkedFrame<T>),
-    Complete(DecodedFrame<T>),
+    Pending(Box<WalkedFrame<T>>),
+    Complete(Box<DecodedFrame<T>>),
 }
 
 pub_structs! {
@@ -71,7 +70,7 @@ impl FilterSinkSetup {
             let sink = crate::filters::wienerns_lr::recon_final_filter_sink(ws, self.luma_width, self.luma_height, self.bit_depth);
             let (sink, disable_loopfilters_across_tiles, deblock_quant_deltas) = self.fill_sink(sink, inputs);
             let walked = WalkedFrame { sink, core: Arc::clone(&core), disable_loopfilters_across_tiles, deblock_quant_deltas };
-            FrameWalk { stage: WalkStage::Pending(walked), core, frame_cdfs, ccso_grid, segment_ids, motion_field }
+            FrameWalk { stage: WalkStage::Pending(Box::new(walked)), core, frame_cdfs, ccso_grid, segment_ids, motion_field }
         };
     }
 }

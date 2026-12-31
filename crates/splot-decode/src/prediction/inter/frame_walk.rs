@@ -88,11 +88,10 @@ inter_structs! {
 }
 
 /// Outcome of one scheduled tile parse step.
-#[expect(clippy::large_enum_variant, reason = "callers take it apart at once")]
 pub enum TileParseOutcome {
     Paused,
     TileDone,
-    FrameDone(DeferredInterWalk),
+    FrameDone(Box<DeferredInterWalk>),
 }
 
 impl FrameDecodeGeometry {
@@ -409,9 +408,9 @@ impl TileParseJobs {
                         .finish(&mut work_units, records, Arc::clone(&self.core), disable_across, self.previous_segment_ids.as_ref(), &self.parse_progress, products)
                         .inspect_err(|_| self.parse_progress.jobs.lock().clear())?;
                     crate::bitstream::tile_payload::retire_work_units(&mut work_units, &mut payload_scratch);
-                    Ok(TileParseOutcome::FrameDone(DeferredInterWalk {
+                    Ok(TileParseOutcome::FrameDone(Box::new(DeferredInterWalk {
                         parse, parse_progress: Arc::clone(&self.parse_progress), payload_scratch,
-                    }))
+                    })))
                 }
             }
         };
