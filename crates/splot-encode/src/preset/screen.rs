@@ -32,6 +32,8 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
         }];
         rows[i] = PresetParams {
             fsc: true,
+            idtx_intra: false,
+            parity_hiding: !fast,
             palette: true,
             intrabc: true,
             intrabc_local: true,

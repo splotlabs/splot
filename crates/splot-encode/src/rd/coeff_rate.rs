@@ -5,7 +5,8 @@
 //! own walk into a [`RateSink`], and the CDF-backed RDOQ rate model.
 
 use crate::encoder_syntax::{
-    IntraTileSyntax, TCQ_STATES, TransformBlock, TxType, fsc_tx_size_ctx, tcq_quantizer,
+    CoeffLevels, IntraTileSyntax, TCQ_STATES, TransformBlock, TxType, fsc_tx_size_ctx,
+    tcq_quantizer,
 };
 use crate::symbol_encoder::{SymbolSink, adapt_cdf_u16, adapt_cdf_u16_arity, adapt_row4};
 use crate::write::WriteResult;
@@ -354,6 +355,7 @@ pub(crate) struct CdfCoeffRates<'a> {
     tx_size_ctx: usize,
     eob_u_nonzero: bool,
     eob_policy: EobPolicy,
+    parity_hiding: bool,
     rows: &'a mut RowCaches,
     was_recording: bool,
 }
@@ -392,6 +394,7 @@ pub(crate) struct RowCaches {
     block: Option<(usize, usize, usize, usize, bool)>,
     eob: Option<Result<EobRateCache>>,
     dc_signs: Option<[u32; 2]>,
+    hidden_dc_signs: Option<[u32; 2]>,
     fsc: Option<FscCosts>,
     /// Cached intra luma `tx_type` symbol costs by `(tx_size, tx_set, context)`.
     pub(crate) intra_tx_costs: Option<((usize, usize, LumaTransformTypeContext), [u32; 16])>,
@@ -457,6 +460,7 @@ impl Default for RowCaches {
             block: None,
             eob: None,
             dc_signs: None,
+            hidden_dc_signs: None,
             fsc: None,
             intra_tx_costs: None,
             inter_tx_costs: None,
@@ -487,6 +491,7 @@ impl RowCaches {
             self.generation += 1;
             self.eob = None;
             self.dc_signs = None;
+            self.hidden_dc_signs = None;
             self.fsc = None;
             self.ist_header = None;
             self.block = Some((tx.plane, tx.x, tx.y, tx.tx_size, false));
@@ -551,9 +556,16 @@ impl<'a> CdfCoeffRates<'a> {
             tx_size_ctx: txb_skip_tx_size_ctx(tx.tx_size),
             eob_u_nonzero: false,
             eob_policy: EobPolicy::UNCONSTRAINED,
+            parity_hiding: false,
             rows,
             was_recording,
         }
+    }
+
+    /// Sets whether parity hiding may trigger on this luma block.
+    pub(crate) const fn with_parity_hiding(mut self, parity_hiding: bool) -> Self {
+        self.parity_hiding = parity_hiding;
+        self
     }
 
     /// Sets whether the U plane at this block position is nonzero (for V's `all_zero` context).
@@ -783,9 +795,20 @@ impl<'a> CdfCoeffRates<'a> {
             .get_or_insert_with(|| sign_costs(self.syntax.sign_cdf_origin(self.tx)))
     }
 
+    fn hidden_dc_signs(&mut self, levels: &CoeffLevels) -> [u32; 2] {
+        *self
+            .rows
+            .hidden_dc_signs
+            .get_or_insert_with(|| sign_costs(self.syntax.sign_cdf(self.tx, levels, (0, 0))))
+    }
+
     fn sign_pair(&mut self, ctx: &LevelContext<'_>) -> [u32; 2] {
         if ctx.c == 0 {
-            return self.dc_signs();
+            return if ctx.levels.hides(0) {
+                self.hidden_dc_signs(ctx.levels)
+            } else {
+                self.dc_signs()
+            };
         }
         sign_costs(
             self.syntax
@@ -912,5 +935,9 @@ impl CoeffRates for CdfCoeffRates<'_> {
 
     fn eob_policy(&self) -> EobPolicy {
         self.eob_policy
+    }
+
+    fn parity_hiding(&self) -> bool {
+        self.parity_hiding
     }
 }

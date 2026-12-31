@@ -41,7 +41,7 @@ use crate::gop::{self, GopFrame, GopStep};
 use crate::grain;
 use crate::intrabc::BvSearch;
 use crate::kernels::rdoq::{
-    Coded, CoeffRates, QuantizedSpan, RdoqBlock, hide_parity, rdoq, rdoq_fsc,
+    Coded, CoeffRates, QuantizedSpan, RdoqBlock, hide_parity, hide_parity_coded, rdoq, rdoq_fsc,
 };
 use crate::kernels::tcq::{TcqScratch, tcq};
 use crate::kernels::{ForwardTransform2d, Quantizer, kernels};
@@ -266,7 +266,9 @@ impl IntraFrameCoder {
                 interintra: preset.interintra,
                 bawp: preset.bawp,
                 crop: config.crop,
-                parity_hiding: preset.parity_hiding,
+                parity_hiding: preset.parity_hiding
+                    && !preset.tcq.values().iter().all(|&t| t)
+                    && !(config.single_picture && preset.tcq.values().contains(&true)),
                 long_term_frame_id_bits: preset.long_term_id_bits,
                 implicit_output: preset.implicit_output,
                 max_tlayer_id: splot_core::types::TemporalLayerId::from_bits(preset.max_tlayer_id),
@@ -1637,6 +1639,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// A mode trial that prices plain levels: a block that hides the other
     /// parity moves its scan index 0 level instead of pricing every move.
     pub(crate) trial: bool,
+    /// Partition-search trial skipping full CDF parity walks on fast presets.
+    pub(crate) partition_trial: bool,
     /// Clamp intra IST trials to `intra_ist_mode_trials` without disabling TCQ.
     pub(crate) ist_mode_trial: bool,
     /// Clamp multi-candidate CCTX trials to `1` during mode trials.
@@ -1713,6 +1717,7 @@ impl<'a> SourceResidualCoder<'a> {
             importance: None,
             candidate: false,
             trial: false,
+            partition_trial: false,
             ist_mode_trial: false,
             cctx_mode_trial: false,
             scalar: false,
@@ -1752,6 +1757,7 @@ impl<'a> SourceResidualCoder<'a> {
         self.scalar = from.scalar;
         self.ist_mode_trial = from.ist_mode_trial;
         self.cctx_mode_trial = from.cctx_mode_trial;
+        self.partition_trial = from.partition_trial;
         self.types = from.types.as_ref().map(tx_choice::TypeMemo::for_trials);
     }
 }
@@ -1937,7 +1943,9 @@ impl SourceResidualCoder<'_> {
         let fast_rdoq = !self.fast_zero_cache.is_enabled()
             || (self.fast_zero_cache.is_screen() && !syntax.leaf_is_inter());
         let use_rdoq = allow_rdoq && rdoq_type && !fsc && fast_rdoq;
-        let use_fsc_rdoq = allow_rdoq && fsc && !self.fast_zero_cache.is_enabled();
+        let use_fsc_rdoq = allow_rdoq
+            && fsc
+            && (!self.fast_zero_cache.is_enabled() || (fast_rdoq && self.preset.rdoq_every_type));
         let used_rdoq = use_rdoq || use_fsc_rdoq;
         let rounding_q8 = self.fast_zero_cache.rounding_q8(
             syntax.leaf_is_inter(),
@@ -1956,11 +1964,17 @@ impl SourceResidualCoder<'_> {
         self.coded = None;
         let backend = syntax.samples.backend();
         let v_eob_u = tx.plane == 2 && self.eob_u_nonzero;
-        let span = if use_rdoq {
-            let policy = syntax.quant_eob_policy(tx, &mut self.rates.0)?;
+        let use_rates = !self.candidate
+            && !self.partition_trial
+            && (!self.trial || !self.fast_zero_cache.is_enabled());
+        let mut policy = None;
+        let mut span = if use_rdoq {
+            let pol = syntax.quant_eob_policy(tx, &mut self.rates.0)?;
+            policy = Some(pol);
             let mut rates = CdfCoeffRates::new(syntax, tx, &mut self.rates.0)
                 .with_eob_u(v_eob_u)
-                .with_eob_policy(policy);
+                .with_eob_policy(pol)
+                .with_parity_hiding(parity.is_some() && use_rates);
             let (eob, coded) = rdoq(
                 (kernels(), backend),
                 &block,
@@ -1995,10 +2009,19 @@ impl SourceResidualCoder<'_> {
                 .map_err(kernel)?
         };
         if span >= ParityHiding::MIN_AC as usize && parity.is_some() {
-            self.coded = None;
-            let mut rate_owner = (!self.candidate && !self.trial)
-                .then(|| CdfCoeffRates::new(syntax, tx, &mut self.rates.0));
-            hide(
+            let pol = match policy {
+                Some(pol) => pol,
+                None if use_rates => syntax.quant_eob_policy(tx, &mut self.rates.0)?,
+                None => crate::rd::coeff_rate::EobPolicy::UNCONSTRAINED,
+            };
+            let mut rate_owner = use_rates.then(|| {
+                CdfCoeffRates::new(syntax, tx, &mut self.rates.0)
+                    .with_eob_u(v_eob_u)
+                    .with_eob_policy(pol)
+                    .with_parity_hiding(true)
+            });
+            let had_rates = rate_owner.is_some();
+            let (moved, new_eob, coded) = hide_coded(
                 parity,
                 (&block, coeffs, lambda_q8),
                 rate_owner.as_mut().map(|rates| {
@@ -2011,6 +2034,16 @@ impl SourceResidualCoder<'_> {
                 }),
                 (dst, dequant),
             )?;
+            if had_rates {
+                if use_rdoq {
+                    span = new_eob;
+                }
+                if let Some(coded) = coded {
+                    self.coded = Some(coded);
+                }
+            } else if moved != 0 || (use_rdoq && span > ParityHiding::MIN_AC as usize) {
+                self.coded = None;
+            }
         }
         if span == 0 {
             if tx.plane == 1 {
@@ -2176,7 +2209,7 @@ impl SourceResidualCoder<'_> {
     }
 }
 
-pub(crate) fn hide<R: CoeffRates>(
+pub(crate) fn hide<R: CoeffRates + ?Sized>(
     parity: Option<ParityHiding>,
     (block, coeffs, lambda_q8): (&RdoqBlock<'_>, &[i32], u64),
     rates: Option<(&mut R, QuantizedSpan)>,
@@ -2186,6 +2219,25 @@ pub(crate) fn hide<R: CoeffRates>(
         return Ok(0);
     };
     hide_parity(
+        |l| parity.holds(l).map_err(TileWriterError::from),
+        block,
+        coeffs,
+        rates,
+        lambda_q8,
+        (levels, dequant),
+    )
+}
+
+fn hide_coded<R: CoeffRates + ?Sized>(
+    parity: Option<ParityHiding>,
+    (block, coeffs, lambda_q8): (&RdoqBlock<'_>, &[i32], u64),
+    rates: Option<(&mut R, QuantizedSpan)>,
+    (levels, dequant): (&mut [i32], &mut [i32]),
+) -> core::result::Result<(i128, usize, Option<Coded>), TileWriterError> {
+    let Some(parity) = parity else {
+        return Ok((0, 0, None));
+    };
+    hide_parity_coded(
         |l| parity.holds(l).map_err(TileWriterError::from),
         block,
         coeffs,
