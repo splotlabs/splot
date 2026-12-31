@@ -751,8 +751,18 @@ fn finish_class_lanes<S: Simd>(
         input += qval(product + rounding(feature)) << (9 - 3 * feature as u32);
     }
     let inputs: [i32; 8] = input.into();
-    for (cell, input) in cells.iter_mut().zip(inputs) {
-        *cell = lut[input as usize % PC_WIENER_LUT_INPUTS];
+    let class = |input: i32| lut[input as usize % PC_WIENER_LUT_INPUTS];
+    match cells.first_chunk_mut::<8>() {
+        Some(full) => {
+            for (cell, input) in full.iter_mut().zip(inputs) {
+                *cell = class(input);
+            }
+        }
+        None => {
+            for (cell, input) in cells.iter_mut().zip(inputs) {
+                *cell = class(input);
+            }
+        }
     }
 }
 
@@ -859,9 +869,13 @@ fn prepare_pc_wiener_filter(
     let classes = PC_WIENER_CLASSES
         .get(params.filter_set_index)
         .ok_or(bounds_err("PC-Wiener filter set index"))?;
-    if params.subclasses[..sub_n]
-        .iter()
-        .any(|&c| usize::from(c) >= PC_WIENER_FULL_CLASSES)
+    if usize::from(
+        params.subclasses[..sub_n]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0),
+    ) >= PC_WIENER_FULL_CLASSES
     {
         return Err(bounds_err("PC-Wiener filter index"));
     }

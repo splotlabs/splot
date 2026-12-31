@@ -45,7 +45,7 @@ impl<T: ReconSample> TileSamples<T> {
     pub(crate) fn unit_satds(
         &mut self,
         tx: &TransformBlock,
-        each: &mut dyn FnMut((usize, usize), u64),
+        mut each: impl FnMut((usize, usize), u64),
     ) -> Result<()> {
         let ((source, source_stride), (w, h), _) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, (w, h))?;

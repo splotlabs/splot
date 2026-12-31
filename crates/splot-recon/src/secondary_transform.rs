@@ -695,8 +695,14 @@ fn ist_accum_v4<const WIDE: bool, const N: usize, const W2: usize>(
             continue;
         }
         let (hi, lo) = ist_pair_ops_v4::<WIDE>(a, b);
-        for (sum, chunk) in sums.iter_mut().zip(pair.as_chunks::<32>().0) {
-            *sum = ist_madd_step_v4::<WIDE>(*sum, crate::avx512_v4::load_i16x32(chunk), hi, lo);
+        let chunks = pair.as_chunks::<32>().0;
+        for i in 0..N {
+            sums[i] = ist_madd_step_v4::<WIDE>(
+                sums[i],
+                crate::avx512_v4::load_i16x32(&chunks[i]),
+                hi,
+                lo,
+            );
         }
     }
     sums

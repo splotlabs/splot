@@ -618,7 +618,6 @@ impl LumaSimdSource for u8 {
     }
 }
 
-#[inline(never)]
 fn filter_luma_segment_simd<T: LumaSimdSource, O: LumaSimdOutput>(
     backend: SimdBackend,
     filtered: &mut [O],
@@ -716,9 +715,8 @@ fn validate_subclass_layout(
     if values.len() < expected {
         return Err(crate::error::len_err(0, 0));
     }
-    if values[..expected]
-        .iter()
-        .any(|&v| usize::from(v) >= params.coeffs_by_class.len())
+    if usize::from(values[..expected].iter().copied().max().unwrap_or(0))
+        >= params.coeffs_by_class.len()
     {
         return Err(crate::error::bounds_err("WienerNsFilterSubclassOutOfRange"));
     }

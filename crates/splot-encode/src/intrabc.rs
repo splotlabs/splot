@@ -285,14 +285,13 @@ impl BvSearch {
         }
     }
 
-    #[inline(never)]
     fn scan_chain_rd(
         prev: &[u32],
         cols: usize,
         (ax, ay): (usize, usize),
         (max_scan, max_cand, min_score): (usize, usize, u128),
-        cost: &dyn Fn(i64, i64) -> Option<([i32; 2], u64)>,
-        score: &dyn Fn([i32; 2], u64) -> u128,
+        cost: &impl Fn(i64, i64) -> Option<([i32; 2], u64)>,
+        score: &impl Fn([i32; 2], u64) -> u128,
         best: &mut Option<([i32; 2], u64, u128)>,
     ) -> bool {
         let Some(&start) = prev.get(ay * cols + ax) else {
@@ -480,8 +479,8 @@ impl BvSearch {
             return Some(refine_rd(
                 best.map(|(mv, sse, _)| (mv, sse))?,
                 min_score,
-                &cost,
-                &score,
+                cost,
+                score,
             ));
         }
 
@@ -596,8 +595,8 @@ impl BvSearch {
         Some(refine_rd(
             best.map(|(mv, sse, _)| (mv, sse))?,
             min_score,
-            &cost,
-            &score,
+            cost,
+            score,
         ))
     }
 
@@ -754,12 +753,11 @@ fn copy_dc_sse<T: ReconSample>(
 }
 
 /// `best` or the lowest-score vector within [`REFINE`] samples of it.
-#[inline(never)]
 fn refine_rd(
     mut best: ([i32; 2], u64),
     min_score: u128,
-    cost: &dyn Fn(i64, i64) -> Option<([i32; 2], u64)>,
-    score: &dyn Fn([i32; 2], u64) -> u128,
+    cost: impl Fn(i64, i64) -> Option<([i32; 2], u64)>,
+    score: impl Fn([i32; 2], u64) -> u128,
 ) -> ([i32; 2], u64) {
     let mut best_score = score(best.0, best.1);
     if best_score <= min_score {

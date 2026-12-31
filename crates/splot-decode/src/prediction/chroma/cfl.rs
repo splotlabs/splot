@@ -706,7 +706,6 @@ impl<'a, P: CflLaneSample> CflLuma<'a, P> {
         #[inline(never)]
         fn q3_run[S: Simd](&self, simd: S, rows: &[&[P]; 3], x0: usize, clamp_first: bool, periodic: bool, out: &mut [i16]) => splot_core::in_scope!(simd, {
             macro_rules! go { ($f:literal) => { self.q3_run_const::<S, $f>(simd, rows, x0, clamp_first, periodic, out) }; }
-            if const { size_of::<P>() == 1 && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) } { return go!(3); }
             match (self.pixel_format == PixelFormat::Yuv420, self.filter) { (true, 0) => go!(0), (true, 1) => go!(1), (true, 2) => go!(2), _ => go!(3) }
         });
 
