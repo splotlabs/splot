@@ -22,16 +22,16 @@ use splot_core::symbol::Symbol;
 use splot_parallel::WorkerPool;
 
 use super::coding;
-use super::samples::FilterFrames;
+use super::samples::{FilterFrames, UnitRow};
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
 
-use crate::kernels::ccso::{BO_CLASSES, CcsoStats, EDGE_CLASSES};
-use crate::rd::{Bits, Lambda, symbol_cost, unary_cost};
+use crate::kernels::ccso::{BO_BANDS, EDGE_CLASSES};
+use crate::rd::{Bits, Lambda, qindex_8bit, symbol_cost, unary_cost};
 
-/// `(ccso_ext_filter, ccso_scale_idx, ccso_quant_idx)` that the search tries
-/// first, in order; [`ladder`] then adds every other triple of § 5.18.7.12.
-const LADDER: [(u8, u8, u8); 8] = [
+/// Default `(ccso_ext_filter, ccso_scale_idx, ccso_quant_idx)` ladder for
+/// 8-bit frames at low/mid qindex; slot `0` is always `(0, 0, 0)`.
+const LADDER_8BIT: [(u8, u8, u8); 8] = [
     (0, 0, 0),
     (1, 0, 0),
     (0, 0, 1),
@@ -40,6 +40,28 @@ const LADDER: [(u8, u8, u8); 8] = [
     (3, 0, 0),
     (0, 1, 1),
     (1, 1, 1),
+];
+/// 8-bit high-qindex (`qindex_8bit >= 160`) ladder prioritizing `scale = 1`.
+const LADDER_8BIT_HI: [(u8, u8, u8); 8] = [
+    (0, 0, 0),
+    (0, 1, 0),
+    (1, 1, 0),
+    (1, 0, 0),
+    (0, 0, 1),
+    (1, 0, 1),
+    (2, 0, 0),
+    (3, 0, 0),
+];
+/// 10-bit ladder targeting the `quantStep = 40..96` (`scale = 1..=2`) range.
+const LADDER_10BIT: [(u8, u8, u8); 8] = [
+    (0, 0, 0),
+    (0, 1, 0),
+    (1, 1, 0),
+    (0, 1, 1),
+    (1, 1, 1),
+    (2, 1, 0),
+    (3, 1, 0),
+    (0, 2, 0),
 ];
 /// `ccso_offset_idx` values.
 const OFFSET_INDICES: u8 = 8;
@@ -53,7 +75,7 @@ pub(super) struct CcsoInput<'a> {
     pub(super) core: &'a splot_core::headers::frame::FrameHeaderCore,
     pub(super) start: &'a FrameStart,
     pub(super) frames: &'a FilterFrames<'a>,
-    pub(super) lambda: Lambda,
+    pub(super) lambdas: [Lambda; 3],
     pub(super) pool: Option<&'a WorkerPool>,
     /// The references whose saved parameters a plane may reuse, with
     /// `ccso_reuse` above `0`.
@@ -62,7 +84,8 @@ pub(super) struct CcsoInput<'a> {
     /// `ccso_blk` flags of a reference (`ccso_reuse` 2).
     pub(super) reuse_blocks: bool,
     /// When true (`fast_filter_search >= 2`), evaluate only the first ladder
-    /// candidate without band-only or edge-classifier variants.
+    /// candidate (`edge_clf = false`) plus band-only (`band_log2 <= 3`) and
+    /// primary/closest-reference `reuse_ccso`.
     pub(super) fast: bool,
     /// Leaves CCSO off in the chroma planes.
     pub(super) luma_only: bool,
@@ -89,10 +112,12 @@ pub(super) fn placeholder_plane() -> CcsoPlaneParams {
 }
 
 /// One way to merge the statistics classes into coded classes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Variant {
     candidate: usize,
+    ext: u8,
     scale: u8,
+    quant: u8,
     bo_only: bool,
     edge_clf: bool,
     band_log2: u8,
@@ -113,10 +138,87 @@ impl Variant {
 }
 
 /// A plane decision and its cost relative to CCSO off.
+#[derive(Clone)]
 struct PlaneChoice {
     params: CcsoPlaneParams,
     on: Vec<bool>,
     cost: i128,
+}
+
+enum EvalOutcome {
+    Evaluated(PlaneChoice),
+    Pruned(i128),
+}
+
+struct PlaneSearch {
+    cdfs: Vec<Vec<u16>>,
+    best: Option<PlaneChoice>,
+    reuse_choices: Vec<PlaneChoice>,
+    stage1_scores: Vec<(usize, i128)>,
+    top_fresh: Vec<(Variant, i128)>,
+    best_bo: [Option<(Variant, i128)>; 4],
+}
+
+impl PlaneSearch {
+    fn new(cdfs: Vec<Vec<u16>>) -> Self {
+        Self {
+            cdfs,
+            best: None,
+            reuse_choices: Vec::new(),
+            stage1_scores: Vec::new(),
+            top_fresh: Vec::new(),
+            best_bo: [None, None, None, None],
+        }
+    }
+
+    fn cutoff(&self) -> Option<i128> {
+        (!forced() && !forced_reuse()).then(|| self.best.as_ref().map_or(0, |b| b.cost.min(0)))
+    }
+
+    fn record_fresh(&mut self, variant: Variant, outcome: EvalOutcome, stage1_idx: Option<usize>) {
+        let score = match outcome {
+            EvalOutcome::Evaluated(choice) => {
+                let cost = choice.cost;
+                if self.best.as_ref().is_none_or(|b| cost < b.cost) {
+                    self.best = Some(choice);
+                }
+                if !variant.bo_only {
+                    if let Some(slot) = self.top_fresh.iter_mut().find(|(v, _)| *v == variant) {
+                        slot.1 = slot.1.min(cost);
+                    } else if self.top_fresh.len() < 4 {
+                        self.top_fresh.push((variant, cost));
+                    } else if let Some((pos, &(_, worst))) =
+                        self.top_fresh.iter().enumerate().max_by_key(|(_, e)| e.1)
+                        && cost < worst
+                    {
+                        self.top_fresh[pos] = (variant, cost);
+                    }
+                }
+                cost
+            }
+            EvalOutcome::Pruned(lb) => lb,
+        };
+        if let Some(idx) = stage1_idx
+            && let Some(entry) = self.stage1_scores.iter_mut().find(|(c, _)| *c == idx)
+        {
+            entry.1 = entry.1.min(score);
+        } else if let Some(idx) = stage1_idx {
+            self.stage1_scores.push((idx, score));
+        }
+    }
+
+    fn record_bo(&mut self, variant: Variant, outcome: EvalOutcome) {
+        if let EvalOutcome::Evaluated(choice) = outcome {
+            let cost = choice.cost;
+            if self.best.as_ref().is_none_or(|b| cost < b.cost) {
+                self.best = Some(choice);
+            }
+            let slot = &mut self.best_bo[usize::from(variant.scale)];
+            if slot.as_ref().is_none_or(|&(_, c)| cost < c) {
+                *slot = Some((variant, cost));
+            }
+        }
+    }
 }
 
 /// `delta` squared error plus `bits` at `lambda`, scaled as [`crate::rd::RdCost`].
@@ -132,10 +234,248 @@ const fn offset_delta(sum: i64, count: u32, offset: i32) -> i64 {
     count as i64 * offset * offset - 2 * offset * sum
 }
 
+fn bit_depth_and_q8(input: &CcsoInput<'_>) -> (u32, u32) {
+    let depth = input.frames.info().bit_depth();
+    let base_q = input.core.quantization_params.map_or(128, |q| q.base_q_idx);
+    (u32::from(depth.bits()), qindex_8bit(base_q, depth))
+}
+
+fn stage1_candidates(full_ladder: &[(u8, u8, u8)], reused: &Reused) -> (Vec<(u8, u8, u8)>, usize) {
+    let mut triples: Vec<(u8, u8, u8)> = Vec::with_capacity(24);
+    let mut push = |entry: (u8, u8, u8)| {
+        if full_ladder.contains(&entry) && !triples.contains(&entry) {
+            triples.push(entry);
+        }
+    };
+    for &entry in full_ladder.iter().take(8) {
+        push(entry);
+    }
+    let base_scale = full_ladder.get(1).map_or(0, |&(_, s, _)| s);
+    for ext in 4..7u8 {
+        push((ext, base_scale, 0));
+        push((ext, base_scale, 1));
+    }
+    for entry in [
+        (0, (base_scale + 1).min(3), 0),
+        (0, (base_scale + 2).min(3), 2),
+        (0, 0, 2),
+        (0, 1, 2),
+        (0, 2, 1),
+        (1, (base_scale + 1).min(3), 2),
+        (2, (base_scale + 1).min(3), 1),
+    ] {
+        push(entry);
+    }
+    let fresh_len = triples.len();
+    for &(ext, scale, quant) in &reused.triples {
+        let entry = (ext, scale, quant);
+        if !triples.contains(&entry) {
+            triples.push(entry);
+        }
+    }
+    (triples, fresh_len)
+}
+
+fn evaluate_bo_only(
+    input: &CcsoInput<'_>,
+    rows: &[UnitRow],
+    (plane, grid_cols): (usize, usize),
+    (bo_scales, bo_band_log2): (&[u8], u8),
+    state: &mut PlaneSearch,
+) -> Result<()> {
+    if bo_scales.is_empty() || rows.is_empty() || rows[0].1.is_empty() {
+        return Ok(());
+    }
+    let mut band_buf = Vec::new();
+    fold_bands_base(rows, (plane, grid_cols), &mut band_buf);
+    for _ in bo_band_log2..6 {
+        halve_bands(&mut band_buf);
+    }
+    for band_log2 in (0..=bo_band_log2).rev() {
+        if !(forced() && band_log2 <= 3) {
+            for &scale in bo_scales {
+                let variant = Variant {
+                    candidate: 0,
+                    ext: 0,
+                    scale,
+                    quant: 0,
+                    bo_only: true,
+                    edge_clf: false,
+                    band_log2,
+                };
+                let cutoff = state.cutoff();
+                let outcome = evaluate_fresh(
+                    input,
+                    (plane, &state.cdfs, grid_cols),
+                    &band_buf,
+                    variant,
+                    cutoff,
+                )?;
+                state.record_bo(variant, outcome);
+            }
+        }
+        if band_log2 > 0 {
+            halve_bands(&mut band_buf);
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_fresh_batch(
+    input: &CcsoInput<'_>,
+    rows: &[UnitRow],
+    (plane, grid_cols): (usize, usize),
+    triples: &[(u8, u8, u8)],
+    fresh_len: usize,
+    record_stage1: bool,
+    state: &mut PlaneSearch,
+) -> Result<()> {
+    if forced() {
+        return Ok(());
+    }
+    let mut edge9_buf = Vec::new();
+    let mut edge4_buf = Vec::new();
+    let layout = (plane, grid_cols, triples.len());
+    for candidate in 0..fresh_len {
+        let (ext, scale, quant) = triples[candidate];
+        let quant_step = ccso_quant_step(scale, quant);
+        let edge = !input.fast && quant_step != 0;
+        fold_edge_base(rows, layout, candidate, &mut edge9_buf);
+        if candidate > 0
+            && let Some(limit) = state.cutoff()
+        {
+            let min_classes = if edge { 4 } else { EDGE_CLASSES * EDGE_CLASSES };
+            let min_hdr = base_header_bits(
+                input,
+                Variant {
+                    candidate,
+                    ext,
+                    scale,
+                    quant,
+                    bo_only: false,
+                    edge_clf: edge,
+                    band_log2: 0,
+                },
+            ) + Bits::whole(min_classes as u32);
+            let cand_lb = rd(
+                min_unit_dist(&edge9_buf, EDGE_CLASSES * EDGE_CLASSES * 8, scale),
+                min_hdr,
+                input.lambdas[plane],
+            );
+            if cand_lb >= limit {
+                if record_stage1 {
+                    state.stage1_scores.push((candidate, cand_lb));
+                }
+                continue;
+            }
+        }
+        for band_log2 in (0..4u8).rev() {
+            if band_log2 < 3 {
+                halve_bands(&mut edge9_buf);
+            }
+            let v_no_edge = Variant {
+                candidate,
+                ext,
+                scale,
+                quant,
+                bo_only: false,
+                edge_clf: false,
+                band_log2,
+            };
+            let cutoff = state.cutoff();
+            let outcome = evaluate_fresh(
+                input,
+                (plane, &state.cdfs, grid_cols),
+                &edge9_buf,
+                v_no_edge,
+                cutoff,
+            )?;
+            state.record_fresh(v_no_edge, outcome, record_stage1.then_some(candidate));
+            if edge {
+                let v_edge = Variant {
+                    edge_clf: true,
+                    ..v_no_edge
+                };
+                collapse_edges_to_4(&edge9_buf, band_log2, &mut edge4_buf);
+                let cutoff = state.cutoff();
+                let outcome = evaluate_fresh(
+                    input,
+                    (plane, &state.cdfs, grid_cols),
+                    &edge4_buf,
+                    v_edge,
+                    cutoff,
+                )?;
+                state.record_fresh(v_edge, outcome, record_stage1.then_some(candidate));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stage2_new_top(prev: &[(Variant, i128)], current: &[(Variant, i128)]) -> Vec<Variant> {
+    current
+        .iter()
+        .filter(|&&(v, _)| !prev.iter().any(|&(pv, _)| pv == v))
+        .map(|&(v, _)| v)
+        .collect()
+}
+
+fn evaluate_sb_reuse_shortlist(
+    input: &CcsoInput<'_>,
+    rows: &[UnitRow],
+    (plane, grid_cols): (usize, usize),
+    triples_len: usize,
+    reused: &Reused,
+    shortlist: &[Variant],
+    out: &mut Vec<PlaneChoice>,
+) -> Result<()> {
+    let mut blocks_iter = reused.blocks(plane).peekable();
+    if blocks_iter.peek().is_none() {
+        return Ok(());
+    }
+    let blocks: Vec<(u32, &[bool])> = blocks_iter.collect();
+    let mut merged_buf = Vec::new();
+    let ref_bits = Bits::whole(ref_index_bits(input));
+    let mut seen: Vec<Variant> = Vec::with_capacity(shortlist.len());
+    for &variant in shortlist {
+        if forced() && variant.band_log2 <= 3 {
+            continue;
+        }
+        if seen.contains(&variant) {
+            continue;
+        }
+        seen.push(variant);
+        fold_variant(
+            rows,
+            (plane, grid_cols, triples_len),
+            variant,
+            &mut merged_buf,
+        );
+        for &(ref_index, on) in &blocks {
+            let mut choice = evaluate_fixed(
+                input,
+                (plane, &state_empty_cdfs(), grid_cols),
+                &merged_buf,
+                variant,
+                (None, Some(on)),
+            )?;
+            choice.cost += rd(0, ref_bits, input.lambdas[plane]);
+            choice.params.sb_reuse_ccso = true;
+            choice.params.ccso_ref_idx = Some(ref_index);
+            out.push(choice);
+        }
+    }
+    Ok(())
+}
+
+const fn state_empty_cdfs() -> [Vec<u16>; 0] {
+    []
+}
+
 /// The CCSO choice of each plane, `candidates` ladder entries deep.
 /// `bo_band_log2`, `3..=6`, is the largest `ccso_max_band_log2` of the band
 /// offsets; when `bo_all_scales` is true, band-only mode evaluates all four
-/// `ccso_scale_idx` values (`0..=3`, § 5.18.7.12) on the candidate-0 band stats.
+/// `ccso_scale_idx` values (`0..=3`, § 5.18.7.12).
 pub(super) fn search(
     input: &CcsoInput<'_>,
     candidates: usize,
@@ -152,74 +492,180 @@ pub(super) fn search(
         bo_band_log2
     };
     let grid = CcsoGrid::new(input.seq, input.core).map_err(coding("ccso grid"))?;
-    let ladder = &ladder(candidates);
+    let (bit_depth, q8) = bit_depth_and_q8(input);
+    let full_ladder = ladder(candidates, bit_depth, q8);
     let planes = if input.luma_only || input.seq.general.chroma_format_idc.is_monochrome() {
         1
     } else {
         3
     };
-    let wide = bo_band_log2 > 3;
-    let reused = reuse_sources(input, planes, ladder)?;
-    let triples = &reused.triples;
-    let collect_wide = wide || reused.wide;
-    let rows = map_tiles(input.pool, (0..grid.rows).collect(), |row| {
+    let reused = reuse_sources(input, planes)?;
+    let two_stage = candidates > 16 && !input.fast;
+    let bo_scales = active_bo_scales(&full_ladder, bo_all_scales);
+    let collect_bands = !bo_scales.is_empty() || reused.collect_bands;
+
+    let (triples1, fresh_len1) = if two_stage {
+        stage1_candidates(&full_ladder, &reused)
+    } else {
+        let mut t = full_ladder.clone();
+        for &rt in &reused.triples {
+            if !t.contains(&rt) {
+                t.push(rt);
+            }
+        }
+        (t, full_ladder.len())
+    };
+    let reused_idx1: Vec<usize> = reused
+        .sources
+        .iter()
+        .map(|s| {
+            if s.saved.ccso_bo_only == Some(true) {
+                0
+            } else {
+                let triple = (
+                    s.saved.ccso_ext_filter.unwrap_or(0),
+                    s.saved.ccso_scale_idx.unwrap_or(0),
+                    s.saved.ccso_quant_idx.unwrap_or(0),
+                );
+                triples1.iter().position(|&t| t == triple).unwrap_or(0)
+            }
+        })
+        .collect();
+
+    let mut states: Vec<PlaneSearch> = (0..planes)
+        .map(|plane| {
+            let cdfs = (0..BLK_CONTEXTS)
+                .map(|ctx| input.start.ccso_blk_cdf(plane, ctx))
+                .collect::<core::result::Result<_, _>>()
+                .map_err(coding("ccso_blk CDF"))?;
+            Ok(PlaneSearch::new(cdfs))
+        })
+        .collect::<Result<_>>()?;
+
+    let rows1 = map_tiles(input.pool, (0..grid.rows).collect(), |row| {
         let (frames, core) = (input.frames, input.core);
-        frames.ccso_stats(core, (grid, row), (planes, collect_wide), triples)
+        frames.ccso_stats(core, (grid, row), (planes, collect_bands), &triples1)
     })?;
+
+    for (plane, state) in states.iter_mut().enumerate() {
+        evaluate_bo_only(
+            input,
+            &rows1,
+            (plane, grid.cols),
+            (&bo_scales, bo_band_log2),
+            state,
+        )?;
+        evaluate_fresh_batch(
+            input,
+            &rows1,
+            (plane, grid.cols),
+            &triples1,
+            fresh_len1,
+            two_stage,
+            state,
+        )?;
+        state.reuse_choices = reuse_choices(
+            input,
+            (plane, &state.cdfs, grid),
+            &reused,
+            &reused_idx1,
+            &triples1,
+            &rows1,
+        )?;
+        let mut shortlist: Vec<Variant> = state.top_fresh.iter().map(|&(v, _)| v).collect();
+        for &(v, _) in state.best_bo.iter().flatten() {
+            shortlist.push(v);
+        }
+        evaluate_sb_reuse_shortlist(
+            input,
+            &rows1,
+            (plane, grid.cols),
+            triples1.len(),
+            &reused,
+            &shortlist,
+            &mut state.reuse_choices,
+        )?;
+    }
+
+    let stage2_triples = if two_stage {
+        let k = if candidates >= 112 { 6 } else { 4 };
+        let mut stage2 = Vec::new();
+        for state in &mut states {
+            crate::sort_small_by_key(&mut state.stage1_scores, |&(idx, cost)| (cost, idx));
+            for &(cand, _) in state.stage1_scores.iter().take(k) {
+                let (ext, scale, quant) = triples1[cand];
+                for ds in -1i8..=1 {
+                    let s = scale as i8 + ds;
+                    if !(0..4).contains(&s) {
+                        continue;
+                    }
+                    for dq in -1i8..=1 {
+                        let q = quant as i8 + dq;
+                        if !(0..4).contains(&q) {
+                            continue;
+                        }
+                        let neighbor = (ext, s as u8, q as u8);
+                        if full_ladder.contains(&neighbor)
+                            && !triples1.contains(&neighbor)
+                            && !stage2.contains(&neighbor)
+                        {
+                            stage2.push(neighbor);
+                        }
+                    }
+                }
+            }
+        }
+        stage2
+    } else {
+        Vec::new()
+    };
+
+    drop(rows1);
+
+    if !stage2_triples.is_empty() {
+        let rows2 = map_tiles(input.pool, (0..grid.rows).collect(), |row| {
+            let (frames, core) = (input.frames, input.core);
+            frames.ccso_stats(core, (grid, row), (planes, false), &stage2_triples)
+        })?;
+        for (plane, state) in states.iter_mut().enumerate() {
+            let prev_top = state.top_fresh.clone();
+            evaluate_fresh_batch(
+                input,
+                &rows2,
+                (plane, grid.cols),
+                &stage2_triples,
+                stage2_triples.len(),
+                false,
+                state,
+            )?;
+            let new_top = stage2_new_top(&prev_top, &state.top_fresh);
+            if !new_top.is_empty() {
+                evaluate_sb_reuse_shortlist(
+                    input,
+                    &rows2,
+                    (plane, grid.cols),
+                    stage2_triples.len(),
+                    &reused,
+                    &new_top,
+                    &mut state.reuse_choices,
+                )?;
+            }
+        }
+    }
+
     let mut params: [CcsoPlaneParams; 3] = Default::default();
     let mut blocks = Vec::new();
-    let variant_list = variants(ladder, bo_band_log2, input.fast, bo_all_scales);
-    for plane in 0..planes {
-        let layout = (plane, grid.cols, triples.len());
-        let cdfs: Vec<Vec<u16>> = (0..BLK_CONTEXTS)
-            .map(|ctx| input.start.ccso_blk_cdf(plane, ctx))
-            .collect::<core::result::Result<_, _>>()
-            .map_err(coding("ccso_blk CDF"))?;
-        let mut merged_buf = Vec::new();
-        let mut best: Option<PlaneChoice> = None;
-        for &variant in variant_list
-            .iter()
-            .filter(|variant| !forced() || variant.band_log2 > 3)
-        {
-            merge_into(&rows, layout, variant, &mut merged_buf);
-            let choice = evaluate(
-                input,
-                (plane, &cdfs, grid.cols),
-                &merged_buf,
-                (triples, variant),
-                (None, None),
-            )?;
-            if best.as_ref().is_none_or(|best| choice.cost < best.cost) {
-                best = Some(choice);
-            }
-        }
-        let mut reuse = reuse_choices(input, (plane, &cdfs, grid), &reused, &rows)?;
-        for (ref_index, on) in reused.blocks(plane) {
-            for &variant in &variant_list {
-                merge_into(&rows, layout, variant, &mut merged_buf);
-                let mut choice = evaluate(
-                    input,
-                    (plane, &cdfs, grid.cols),
-                    &merged_buf,
-                    (triples, variant),
-                    (None, Some(on)),
-                )?;
-                choice.cost += rd(0, Bits::whole(ref_index_bits(input)), input.lambda);
-                choice.params.sb_reuse_ccso = true;
-                choice.params.ccso_ref_idx = Some(ref_index);
-                reuse.push(choice);
-            }
-        }
-        let force = forced_reuse() && !reuse.is_empty();
+    for (plane, mut state) in states.into_iter().enumerate() {
+        let force = forced_reuse() && !state.reuse_choices.is_empty();
         if force {
-            best = None;
+            state.best = None;
         }
-        for choice in reuse {
-            if best.as_ref().is_none_or(|best| choice.cost < best.cost) {
-                best = Some(choice);
+        for choice in state.reuse_choices {
+            if state.best.as_ref().is_none_or(|b| choice.cost < b.cost) {
+                state.best = Some(choice);
             }
         }
-        if let Some(choice) = best.filter(|choice| choice.cost < 0 || forced() || force) {
+        if let Some(choice) = state.best.filter(|c| c.cost < 0 || forced() || force) {
             params[plane] = choice.params;
             blocks.resize(plane + 1, Vec::new());
             blocks[plane] = choice.on.iter().map(|&on| u8::from(on)).collect();
@@ -228,15 +674,27 @@ pub(super) fn search(
     Ok((params, blocks))
 }
 
+fn active_bo_scales(ladder: &[(u8, u8, u8)], bo_all_scales: bool) -> Vec<u8> {
+    if bo_all_scales && !ladder.is_empty() {
+        return vec![0, 1, 2, 3];
+    }
+    let mut mask = 0u8;
+    for &(ext, scale, quant) in ladder {
+        if (ext, quant) == (0, 0) {
+            mask |= 1u8 << scale;
+        }
+    }
+    (0..4u8).filter(|&s| (mask & (1u8 << s)) != 0).collect()
+}
+
 /// The saved planes that the frame may reuse: per plane, each reference
 /// position whose saved parameters enable that plane, with its saved
-/// `ccso_blk` flags when `sb_reuse_ccso` may load them, and the unit
-/// statistics of the reused triples (in [`FilterFrames::ccso_stats`] layout, one row
-/// of tables per grid row) with their 64-band statistics.
+/// `ccso_blk` flags when `sb_reuse_ccso` may load them, and the unique
+/// non-band-only triples required by those references.
 struct Reused {
     sources: Vec<ReuseSource>,
     triples: Vec<(u8, u8, u8)>,
-    wide: bool,
+    collect_bands: bool,
 }
 
 /// One saved plane of a reference that a plane may reuse.
@@ -244,8 +702,6 @@ struct ReuseSource {
     plane: usize,
     ref_index: u32,
     saved: CcsoPlaneParams,
-    /// The index of its triple in [`Reused::triples`].
-    triple: usize,
     /// Its `ccso_blk` flags, when `sb_reuse_ccso` may load them.
     on: Option<Vec<bool>>,
 }
@@ -279,12 +735,13 @@ fn ref_index_bits(input: &CcsoInput<'_>) -> u32 {
 }
 
 /// The [`Reused`] sources of a regular inter frame with `ccso_reuse`; empty
-/// for intra or switch frames, or without it.
-fn reuse_sources(input: &CcsoInput<'_>, planes: usize, ladder: &[(u8, u8, u8)]) -> Result<Reused> {
+/// for intra or switch frames, or without it. When `input.fast` is true,
+/// keeps only the closest/primary reusable reference per plane.
+fn reuse_sources(input: &CcsoInput<'_>, planes: usize) -> Result<Reused> {
     let mut reused = Reused {
         sources: Vec::new(),
-        triples: ladder.to_vec(),
-        wide: false,
+        triples: Vec::new(),
+        collect_bands: false,
     };
     if input.core.frame_type != Some(FrameType::Inter) {
         return Ok(reused);
@@ -292,101 +749,155 @@ fn reuse_sources(input: &CcsoInput<'_>, planes: usize, ladder: &[(u8, u8, u8)]) 
     let (Some(refs), Some(inter)) = (input.reuse, input.core.inter.as_ref()) else {
         return Ok(reused);
     };
-    for (index, &slot) in inter.ref_frame_idx.iter().enumerate() {
-        let Some(saved) = refs.ccso_params(slot) else {
-            continue;
-        };
-        for (plane, saved) in saved.planes.iter().enumerate().take(planes) {
+    let cur_oh = input.core.order_hint;
+    let view = refs.header_view();
+    for plane in 0..planes {
+        let mut candidates = Vec::new();
+        for (index, &slot) in inter.ref_frame_idx.iter().enumerate() {
             if !refs.ccso_is_reusable(input.core, slot, plane, false) {
                 continue;
             }
-            let triple = (
-                saved.ccso_ext_filter.unwrap_or(0),
-                saved.ccso_scale_idx.unwrap_or(0),
-                saved.ccso_quant_idx.unwrap_or(0),
-            );
-            let position = reused
-                .triples
-                .iter()
-                .position(|&t| t == triple)
-                .unwrap_or_else(|| {
-                    reused.triples.push(triple);
-                    reused.triples.len() - 1
-                });
-            let index = u32::try_from(index).map_err(|_| Error::Unsupported {
+            let Some(saved) = refs.ccso_params(slot) else {
+                continue;
+            };
+            let saved = saved.planes[plane];
+            let index_u32 = u32::try_from(index).map_err(|_| Error::Unsupported {
                 what: "a reference index above u32",
             })?;
             let on = input
                 .reuse_blocks
-                .then(|| refs.ccso_saved_blocks(input.core, index, plane))
+                .then(|| refs.ccso_saved_blocks(input.core, index_u32, plane))
                 .flatten()
                 .map(|blocks| blocks.iter().map(|&value| value != 0).collect());
-            if saved.ccso_max_band_log2.unwrap_or(0) > 3 {
-                reused.wide = true;
+            let dist = cur_oh
+                .zip(view.valid_facts(slot as usize).map(|f| f.order_hint))
+                .map_or(u32::MAX, |(c, r)| c.abs_diff(r));
+            candidates.push(((dist, index), index_u32, saved, on));
+        }
+        if input.fast {
+            if let Some((_, ref_index, saved, on)) = candidates.into_iter().min_by_key(|c| c.0) {
+                add_reused_entry(&mut reused, plane, ref_index, saved, on);
             }
-            reused.sources.push(ReuseSource {
-                plane,
-                ref_index: index,
-                saved: *saved,
-                triple: position,
-                on,
-            });
+        } else {
+            for (_, ref_index, saved, on) in candidates {
+                add_reused_entry(&mut reused, plane, ref_index, saved, on);
+            }
         }
     }
     Ok(reused)
 }
 
+fn add_reused_entry(
+    reused: &mut Reused,
+    plane: usize,
+    ref_index: u32,
+    saved: CcsoPlaneParams,
+    on: Option<Vec<bool>>,
+) {
+    if saved.ccso_bo_only == Some(true) {
+        reused.collect_bands = true;
+    } else {
+        let triple = (
+            saved.ccso_ext_filter.unwrap_or(0),
+            saved.ccso_scale_idx.unwrap_or(0),
+            saved.ccso_quant_idx.unwrap_or(0),
+        );
+        if !reused.triples.contains(&triple) {
+            reused.triples.push(triple);
+        }
+    }
+    reused.sources.push(ReuseSource {
+        plane,
+        ref_index,
+        saved,
+        on,
+    });
+}
+
 /// The cost of reusing each saved plane of `reused` on `plane`: its fixed
 /// parameters and offsets, `ccso_blk` per unit, and the reuse header bits.
+/// Groups sources sharing the same folded statistics variant to fold once.
 fn reuse_choices(
     input: &CcsoInput<'_>,
     (plane, cdfs, grid): (usize, &[Vec<u16>], CcsoGrid),
     reused: &Reused,
+    reused_idx: &[usize],
+    triples: &[(u8, u8, u8)],
     rows: &[UnitRow],
 ) -> Result<Vec<PlaneChoice>> {
     let index_bits = ref_index_bits(input);
+    let mut entries: Vec<(Variant, &ReuseSource)> = reused
+        .sources
+        .iter()
+        .zip(reused_idx)
+        .filter(|(s, _)| s.plane == plane)
+        .map(|(source, &cand_idx)| {
+            let saved = source.saved;
+            let bo_only = saved.ccso_bo_only == Some(true);
+            let variant = Variant {
+                candidate: cand_idx,
+                ext: if bo_only {
+                    0
+                } else {
+                    saved.ccso_ext_filter.unwrap_or(0)
+                },
+                scale: saved.ccso_scale_idx.unwrap_or(0),
+                quant: if bo_only {
+                    0
+                } else {
+                    saved.ccso_quant_idx.unwrap_or(0)
+                },
+                bo_only,
+                edge_clf: saved.ccso_edge_clf == Some(true),
+                band_log2: saved.ccso_max_band_log2.unwrap_or(0),
+            };
+            (variant, source)
+        })
+        .collect();
+    crate::sort_small_by_key(&mut entries, |&(v, s)| {
+        (v.bo_only, v.candidate, v.edge_clf, v.band_log2, s.ref_index)
+    });
+
     let mut choices = Vec::new();
     let mut merged = Vec::new();
-    for source in &reused.sources {
-        let (ref_index, saved, triple) = (source.ref_index, source.saved, source.triple);
-        if source.plane != plane {
-            continue;
-        }
-        let band_log2 = saved.ccso_max_band_log2.unwrap_or(0);
-        let scale = saved.ccso_scale_idx.unwrap_or(0);
-        let variant = Variant {
-            candidate: triple,
-            scale,
-            bo_only: saved.ccso_bo_only == Some(true),
-            edge_clf: saved.ccso_edge_clf == Some(true),
-            band_log2,
-        };
-        merge_into(
-            rows,
-            (plane, grid.cols, reused.triples.len()),
-            variant,
-            &mut merged,
+    let mut last_fold_key: Option<(bool, usize, bool, u8)> = None;
+    for (variant, source) in entries {
+        let fold_key = (
+            variant.bo_only,
+            variant.candidate,
+            variant.edge_clf,
+            variant.band_log2,
         );
+        if last_fold_key != Some(fold_key) {
+            fold_variant(
+                rows,
+                (plane, grid.cols, triples.len()),
+                variant,
+                &mut merged,
+            );
+            last_fold_key = Some(fold_key);
+        }
+        let saved = source.saved;
         let offsets: Vec<(u8, i32)> = saved
             .ccso_offset_idx
             .iter()
-            .map(|&index| (index, ccso_offset(index, scale).unwrap_or(0)))
+            .map(|&index| (index, ccso_offset(index, variant.scale).unwrap_or(0)))
             .collect();
         if offsets.len() != variant.classes() {
             continue;
         }
         let bits = Bits::whole(1 + 2 + index_bits);
         for flags in core::iter::once(None).chain(source.on.as_deref().map(Some)) {
-            let mut choice = evaluate(
+            let mut choice = evaluate_fixed(
                 input,
                 (plane, cdfs, grid.cols),
                 &merged,
-                (&reused.triples, variant),
+                variant,
                 (Some((&offsets, bits)), flags),
             )?;
             choice.params.reuse_ccso = true;
             choice.params.sb_reuse_ccso = flags.is_some();
-            choice.params.ccso_ref_idx = Some(ref_index);
+            choice.params.ccso_ref_idx = Some(source.ref_index);
             choices.push(choice);
         }
     }
@@ -431,25 +942,29 @@ fn forced() -> bool {
     }
 }
 
-/// The first `count` triples: [`LADDER`], then the other values of
-/// `ccso_ext_filter` `0..=6` (its semantics forbid 7), `ccso_scale_idx` `0..=3` and
-/// `ccso_quant_idx` `0..=3`, by ext filter, scale and quant.
-fn ladder(count: usize) -> Vec<(u8, u8, u8)> {
+/// The first `count` triples: the bit-depth and qindex-aware ladder (always
+/// starting with `(0, 0, 0)`), then the remaining triples of `ccso_ext_filter`
+/// `0..=6`, `ccso_scale_idx` `0..=3` and `ccso_quant_idx` `0..=3`.
+fn ladder(count: usize, bit_depth: u32, qindex_8bit: u32) -> Vec<(u8, u8, u8)> {
+    let head = if bit_depth >= 10 {
+        LADDER_10BIT
+    } else if qindex_8bit >= 160 {
+        LADDER_8BIT_HI
+    } else {
+        LADDER_8BIT
+    };
     let rest = (0..7u8)
         .flat_map(|ext| {
             (0..4u8).flat_map(move |scale| (0..4u8).map(move |quant| (ext, scale, quant)))
         })
-        .filter(|entry| !LADDER.contains(entry));
-    LADDER.into_iter().chain(rest).take(count).collect()
+        .filter(|entry| !head.contains(entry));
+    head.into_iter().chain(rest).take(count).collect()
 }
 
-/// Every variant of the ladder: band-offset-only classes of each candidate
-/// with `ccso_ext_filter` and `ccso_quant_idx` `0` (one per scale), and the
-/// band and edge classes of each candidate; then the band offsets of those
-/// candidates with `ccso_max_band_log2` `4..=bo_band_log2`. When
-/// `bo_all_scales` is true, also adds any missing `ccso_scale_idx` in `0..=3`
-/// for band-only mode over candidate `0`'s band statistics.
-#[inline(never)]
+/// Every variant of the ladder: edge+band variants (with `edge_clf = false`,
+/// and `edge_clf = true` when `!fast && quant_step != 0`), plus band-only
+/// variants (enabled even when `fast` up to `bo_band_log2`).
+#[cfg(test)]
 fn variants(
     ladder: &[(u8, u8, u8)],
     bo_band_log2: u8,
@@ -457,189 +972,314 @@ fn variants(
     bo_all_scales: bool,
 ) -> Vec<Variant> {
     let mut out = Vec::with_capacity(ladder.len() * 12);
-    let mut push = |candidate, scale, bo_only, edge_clf, band_log2| {
-        out.push(Variant {
-            candidate,
-            scale,
-            bo_only,
-            edge_clf,
-            band_log2,
-        });
-    };
-    let mut seen_bo_scales = 0u8;
     for (candidate, &(ext, scale, quant)) in ladder.iter().enumerate() {
         let edge = !fast && ccso_quant_step(scale, quant) != 0;
-        let bo_only = !fast && (ext, quant) == (0, 0);
-        if bo_only {
-            seen_bo_scales |= 1u8 << scale;
-        }
         for band_log2 in 0..4u8 {
-            if bo_only {
-                push(candidate, scale, true, false, band_log2);
-            }
-            push(candidate, scale, false, false, band_log2);
+            out.push(Variant {
+                candidate,
+                ext,
+                scale,
+                quant,
+                bo_only: false,
+                edge_clf: false,
+                band_log2,
+            });
             if edge {
-                push(candidate, scale, false, true, band_log2);
+                out.push(Variant {
+                    candidate,
+                    ext,
+                    scale,
+                    quant,
+                    bo_only: false,
+                    edge_clf: true,
+                    band_log2,
+                });
             }
         }
     }
-    if !fast {
-        for (candidate, &(ext, scale, quant)) in ladder.iter().enumerate() {
-            if (ext, quant) == (0, 0) {
-                for band_log2 in 4..=bo_band_log2 {
-                    push(candidate, scale, true, false, band_log2);
-                }
-            }
-        }
-        if bo_all_scales && !ladder.is_empty() {
-            for scale in 0..4u8 {
-                if (seen_bo_scales & (1u8 << scale)) == 0 {
-                    for band_log2 in 0..=bo_band_log2 {
-                        push(0, scale, true, false, band_log2);
-                    }
-                }
-            }
+    let max_bo = if fast {
+        bo_band_log2.min(3)
+    } else {
+        bo_band_log2
+    };
+    for scale in active_bo_scales(ladder, bo_all_scales) {
+        for band_log2 in 0..=max_bo {
+            out.push(Variant {
+                candidate: 0,
+                ext: 0,
+                scale,
+                quant: 0,
+                bo_only: true,
+                edge_clf: false,
+                band_log2,
+            });
         }
     }
     out
 }
 
-/// Paired edge and wide band statistics for one row of CCSO units.
-pub(super) type UnitRow = (Vec<CcsoStats>, Vec<CcsoStats<BO_CLASSES>>);
+/// Copies the 64-band unit statistics (`BO_BANDS` bins per unit) for `plane`
+/// in raster order.
+fn fold_bands_base(rows: &[UnitRow], (plane, cols): (usize, usize), out: &mut Vec<(i64, u32)>) {
+    out.clear();
+    out.reserve(rows.len() * cols * BO_BANDS);
+    let start = plane * cols;
+    for (_, bands) in rows {
+        for unit in &bands[start..start + cols] {
+            for (&sum, &count) in unit.sum.iter().zip(&unit.count) {
+                out.push((sum, count));
+            }
+        }
+    }
+}
 
-/// Read the selected statistics directly in raster order and fold their
-/// classes into the coded set for this variant.
-fn merge_into(
+/// Halves adjacent band pairs in-place across every `(unit, edge)` row.
+fn halve_bands(buf: &mut Vec<(i64, u32)>) {
+    let next = buf.len() / 2;
+    for i in 0..next {
+        buf[i] = (
+            buf[2 * i].0 + buf[2 * i + 1].0,
+            buf[2 * i].1 + buf[2 * i + 1].1,
+        );
+    }
+    buf.truncate(next);
+}
+
+/// Copies the 72-class (`9` edges × `8` bands) unit statistics of `candidate`
+/// for `plane` in raster order.
+fn fold_edge_base(
+    rows: &[UnitRow],
+    (plane, cols, candidates): (usize, usize, usize),
+    candidate: usize,
+    out: &mut Vec<(i64, u32)>,
+) {
+    const EDGES: usize = EDGE_CLASSES * EDGE_CLASSES;
+    out.clear();
+    out.reserve(rows.len() * cols * EDGES * 8);
+    let start = (plane * candidates + candidate) * cols;
+    for (row, _) in rows {
+        for unit in &row[start..start + cols] {
+            for (&sum, &count) in unit.sum.iter().zip(&unit.count) {
+                out.push((sum, count));
+            }
+        }
+    }
+}
+
+/// Collapses `9` edge classes `(0..3, 0..3)` into `4` classes `(0..2, 0..2)`
+/// for `band_log2`.
+fn collapse_edges_to_4(src_edge9: &[(i64, u32)], band_log2: u8, dst_edge4: &mut Vec<(i64, u32)>) {
+    let bands = 1usize << band_log2;
+    let src_stride = EDGE_CLASSES * EDGE_CLASSES * bands;
+    let dst_stride = 4 * bands;
+    dst_edge4.clear();
+    dst_edge4.resize((src_edge9.len() / src_stride) * dst_stride, (0, 0));
+    for (src_unit, dst_unit) in src_edge9
+        .chunks_exact(src_stride)
+        .zip(dst_edge4.chunks_exact_mut(dst_stride))
+    {
+        for pair in 0..(EDGE_CLASSES * EDGE_CLASSES) {
+            let dst_edge =
+                ((pair / EDGE_CLASSES).min(1) * 2 + (pair % EDGE_CLASSES).min(1)) * bands;
+            for band in 0..bands {
+                let s = src_unit[pair * bands + band];
+                let d = &mut dst_unit[dst_edge + band];
+                d.0 += s.0;
+                d.1 += s.1;
+            }
+        }
+    }
+}
+
+/// Folds `rows` into coded-class sums/counts for a single arbitrary `variant`.
+fn fold_variant(
     rows: &[UnitRow],
     (plane, cols, candidates): (usize, usize, usize),
     variant: Variant,
     out: &mut Vec<(i64, u32)>,
 ) {
-    fn merge<'a, const N: usize>(
-        stats: impl Iterator<Item = &'a CcsoStats<N>>,
-        variant: Variant,
-        out: &mut [(i64, u32)],
-    ) {
-        const EDGES: usize = EDGE_CLASSES * EDGE_CLASSES;
-        let bands = N / EDGES;
-        let interval = variant.edge_interval();
-        let edges: [usize; EDGES] = core::array::from_fn(|pair| {
-            let a = (pair / EDGE_CLASSES).min(interval - 1);
-            let b = (pair % EDGE_CLASSES).min(interval - 1);
-            (a * interval + b) << variant.band_log2
-        });
-        let shift = bands.ilog2() - u32::from(variant.band_log2);
-        for (unit, slot) in stats.zip(out.chunks_exact_mut(variant.classes())) {
-            for (edge, &first) in edges.iter().enumerate() {
-                let dst = &mut slot[first..first + (1 << variant.band_log2)];
-                for band in 0..bands {
-                    let target = &mut dst[band >> shift];
-                    target.0 += unit.sum[edge * bands + band];
-                    target.1 += unit.count[edge * bands + band];
-                }
-            }
+    if variant.bo_only {
+        fold_bands_base(rows, (plane, cols), out);
+        for _ in variant.band_log2..6 {
+            halve_bands(out);
+        }
+    } else {
+        fold_edge_base(rows, (plane, cols, candidates), variant.candidate, out);
+        for _ in variant.band_log2..3 {
+            halve_bands(out);
+        }
+        if variant.edge_clf {
+            let mut edge4 = Vec::new();
+            collapse_edges_to_4(out, variant.band_log2, &mut edge4);
+            *out = edge4;
         }
     }
-    out.clear();
-    out.resize(rows.len() * cols * variant.classes(), (0, 0));
-    if variant.band_log2 > 3 {
-        let start = plane * cols;
-        merge(
-            rows.iter()
-                .flat_map(|(_, bands)| &bands[start..start + cols]),
-            variant,
-            out,
-        );
+}
+
+fn min_unit_dist(merged: &[(i64, u32)], classes: usize, scale: u8) -> i64 {
+    let offsets: [i32; OFFSET_INDICES as usize] =
+        core::array::from_fn(|i| ccso_offset(i as u8, scale).unwrap_or(0));
+    merged
+        .chunks_exact(classes)
+        .map(|unit| {
+            unit.iter()
+                .filter(|&&(_, count)| count > 0)
+                .map(|&(sum, count)| {
+                    offsets
+                        .iter()
+                        .fold(0i64, |best, &off| best.min(offset_delta(sum, count, off)))
+                })
+                .sum::<i64>()
+                .min(0)
+        })
+        .sum()
+}
+
+fn base_header_bits(input: &CcsoInput<'_>, variant: Variant) -> Bits {
+    let reuse = if input.core.frame_type == Some(FrameType::Inter) {
+        2
     } else {
-        let start = (plane * candidates + variant.candidate) * cols;
-        merge(
-            rows.iter().flat_map(|(row, _)| &row[start..start + cols]),
-            variant,
-            out,
+        0
+    };
+    let fields = if variant.bo_only {
+        1 + 2 + 3
+    } else {
+        1 + 2 + 2 + 3 + u32::from(ccso_quant_step(variant.scale, variant.quant) != 0) + 2
+    };
+    Bits::whole(1 + reuse + fields)
+}
+
+fn evaluate_fresh(
+    input: &CcsoInput<'_>,
+    (plane, cdfs, grid_cols): (usize, &[Vec<u16>], usize),
+    merged: &[(i64, u32)],
+    variant: Variant,
+    cutoff: Option<i128>,
+) -> Result<EvalOutcome> {
+    #[cfg(test)]
+    super::record_trial(input.trial_counts, |c| &c.ccso_variants);
+    let classes = variant.classes();
+    if let Some(limit) = cutoff {
+        let min_hdr = base_header_bits(input, variant) + Bits::whole(classes as u32);
+        let lb = rd(
+            min_unit_dist(merged, classes, variant.scale),
+            min_hdr,
+            input.lambdas[plane],
         );
+        if lb >= limit {
+            return Ok(EvalOutcome::Pruned(lb));
+        }
     }
+    let choice = evaluate_fixed(
+        input,
+        (plane, cdfs, grid_cols),
+        merged,
+        variant,
+        (None, None),
+    )?;
+    Ok(EvalOutcome::Evaluated(choice))
 }
 
 /// The cost, parameters and unit flags of `variant` on `plane`, whose units
 /// hold the coded-class sums `merged`: with `fixed`, its offsets and header
 /// bits; with `flags`, the unit flags, which then cost no bits.
-fn evaluate(
+fn evaluate_fixed(
     input: &CcsoInput<'_>,
     (plane, cdfs, grid_cols): (usize, &[Vec<u16>], usize),
     merged: &[(i64, u32)],
-    (ladder, variant): (&[(u8, u8, u8)], Variant),
+    variant: Variant,
     (fixed, flags): (FixedParams<'_>, Option<&[bool]>),
 ) -> Result<PlaneChoice> {
-    #[cfg(test)]
-    super::record_trial(input.trial_counts, |c| &c.ccso_variants);
-    let (ext_filter, _, quant) = ladder[variant.candidate];
+    let lambda = input.lambdas[plane];
+    let ext_filter = if variant.bo_only { 0 } else { variant.ext };
+    let quant = if variant.bo_only { 0 } else { variant.quant };
     let scale = variant.scale;
     let classes = variant.classes();
-    let unit_count = merged.len() / classes;
-    let mut on = flags.map_or_else(|| vec![true; unit_count], <[bool]>::to_vec);
-    let mut result = None;
-    for _ in 0..if flags.is_some() { 1 } else { 2 } {
-        let mut totals = vec![(0i64, 0u32); classes];
-        for unit in merged
-            .chunks_exact(classes)
-            .zip(&on)
-            .filter_map(|(unit, &on)| on.then_some(unit))
-        {
-            for (total, &(sum, count)) in totals.iter_mut().zip(unit) {
-                total.0 += sum;
-                total.1 += count;
-            }
-        }
-        let offsets: Vec<(u8, i32)> = if let Some((offsets, _)) = fixed {
-            offsets.to_vec()
-        } else {
-            totals
-                .iter()
-                .map(|&(sum, count)| {
-                    (0..OFFSET_INDICES)
-                        .filter_map(|index| Some((index, ccso_offset(index, scale)?)))
-                        .min_by_key(|&(index, offset)| {
-                            rd(
-                                offset_delta(sum, count, offset),
-                                unary_cost(u32::from(index), 7),
-                                input.lambda,
-                            )
-                        })
-                        .unwrap_or((0, 0))
+
+    let (cost, offsets, on) =
+        if let (Some((fixed_offsets, header)), Some(fixed_on)) = (fixed, flags) {
+            let distortion: i64 = merged
+                .chunks_exact(classes)
+                .zip(fixed_on)
+                .filter(|&(_, &active)| active)
+                .map(|(unit, _)| {
+                    unit.iter()
+                        .zip(fixed_offsets)
+                        .map(|(&(sum, count), &(_, off))| offset_delta(sum, count, off))
+                        .sum::<i64>()
                 })
-                .collect()
+                .sum();
+            (
+                rd(distortion, header, lambda),
+                fixed_offsets.to_vec(),
+                fixed_on.to_vec(),
+            )
+        } else {
+            let unit_count = merged.len() / classes;
+            let mut on = flags.map_or_else(|| vec![true; unit_count], <[bool]>::to_vec);
+            let mut result = None;
+            for _ in 0..if flags.is_some() { 1 } else { 2 } {
+                let mut totals = vec![(0i64, 0u32); classes];
+                for unit in merged
+                    .chunks_exact(classes)
+                    .zip(&on)
+                    .filter_map(|(unit, &on)| on.then_some(unit))
+                {
+                    for (total, &(sum, count)) in totals.iter_mut().zip(unit) {
+                        total.0 += sum;
+                        total.1 += count;
+                    }
+                }
+                let offsets: Vec<(u8, i32)> = if let Some((offsets, _)) = fixed {
+                    offsets.to_vec()
+                } else {
+                    totals
+                        .iter()
+                        .map(|&(sum, count)| {
+                            (0..OFFSET_INDICES)
+                                .filter_map(|index| Some((index, ccso_offset(index, scale)?)))
+                                .min_by_key(|&(index, offset)| {
+                                    rd(
+                                        offset_delta(sum, count, offset),
+                                        unary_cost(u32::from(index), 7),
+                                        lambda,
+                                    )
+                                })
+                                .unwrap_or((0, 0))
+                        })
+                        .collect()
+                };
+                let deltas: Vec<i64> = merged
+                    .chunks_exact(classes)
+                    .map(|unit| {
+                        unit.iter()
+                            .zip(&offsets)
+                            .map(|(&(sum, count), &(_, offset))| offset_delta(sum, count, offset))
+                            .sum()
+                    })
+                    .collect();
+                let (next_flags, flag_bits) = match flags {
+                    Some(flags) => (flags.to_vec(), Bits::default()),
+                    None => decide(input, (plane, cdfs, grid_cols), &deltas, lambda)?,
+                };
+                let header =
+                    fixed.map_or_else(|| header_bits(input, variant, &offsets), |(_, bits)| bits);
+                let distortion = deltas
+                    .iter()
+                    .zip(&next_flags)
+                    .filter_map(|(&delta, &on)| on.then_some(delta))
+                    .sum();
+                let cost = rd(distortion, header + flag_bits, lambda);
+                let unchanged = next_flags == on || !next_flags.iter().any(|&f| f);
+                on = next_flags;
+                result = Some((cost, offsets));
+                if unchanged {
+                    break;
+                }
+            }
+            let (cost, offsets) = result.unwrap_or((i128::MAX, Vec::new()));
+            (cost, offsets, on)
         };
-        let deltas: Vec<i64> = merged
-            .chunks_exact(classes)
-            .map(|unit| {
-                unit.iter()
-                    .zip(&offsets)
-                    .map(|(&(sum, count), &(_, offset))| offset_delta(sum, count, offset))
-                    .sum()
-            })
-            .collect();
-        let (flags, flag_bits) = match flags {
-            Some(flags) => (flags.to_vec(), Bits::default()),
-            None => decide(input, (plane, cdfs, grid_cols), &deltas)?,
-        };
-        let header = fixed.map_or_else(
-            || header_bits(input, variant, ladder, &offsets),
-            |(_, bits)| bits,
-        );
-        let distortion = deltas
-            .iter()
-            .zip(&flags)
-            .filter_map(|(&delta, &on)| on.then_some(delta))
-            .sum();
-        let cost = rd(distortion, header + flag_bits, input.lambda);
-        let unchanged = flags == on || !flags.iter().any(|&f| f);
-        on = flags;
-        result = Some((cost, offsets));
-        if unchanged {
-            break;
-        }
-    }
-    let (cost, offsets) = result.unwrap_or((i128::MAX, Vec::new()));
     let ccso_offset_idx = CcsoOffsets::from_iter_checked(offsets.iter().map(|&(index, _)| index))
         .ok_or(Error::Unsupported {
         what: "more CCSO offsets than a plane codes",
@@ -663,25 +1303,8 @@ fn evaluate(
 }
 
 /// The § 5.18.7.12 bits of a plane coded with `variant` and `offsets`.
-fn header_bits(
-    input: &CcsoInput<'_>,
-    variant: Variant,
-    ladder: &[(u8, u8, u8)],
-    offsets: &[(u8, i32)],
-) -> Bits {
-    let (_, _, quant) = ladder[variant.candidate];
-    let scale = variant.scale;
-    let reuse = if input.core.frame_type == Some(FrameType::Inter) {
-        2
-    } else {
-        0
-    };
-    let fields = if variant.bo_only {
-        1 + 2 + 3
-    } else {
-        1 + 2 + 2 + 3 + u32::from(ccso_quant_step(scale, quant) != 0) + 2
-    };
-    Bits::whole(1 + reuse + fields)
+fn header_bits(input: &CcsoInput<'_>, variant: Variant, offsets: &[(u8, i32)]) -> Bits {
+    base_header_bits(input, variant)
         + offsets
             .iter()
             .map(|&(index, _)| unary_cost(u32::from(index), 7))
@@ -695,6 +1318,7 @@ fn decide(
     input: &CcsoInput<'_>,
     (plane, cdfs, grid_cols): (usize, &[Vec<u16>], usize),
     deltas: &[i64],
+    lambda: Lambda,
 ) -> Result<(Vec<bool>, Bits)> {
     let mut on = vec![false; deltas.len()];
     let mut bits = Bits::default();
@@ -718,7 +1342,7 @@ fn decide(
                 what: "a ccso_blk context without a CDF",
             })?;
             let (off, on_bits) = (symbol_cost(row, 0), symbol_cost(row, 1));
-            let take = rd(delta, on_bits, input.lambda) < rd(0, off, input.lambda);
+            let take = rd(delta, on_bits, lambda) < rd(0, off, lambda);
             adapt_cdf_u16(row, Symbol::new(u8::from(take))).map_err(coding("ccso_blk CDF"))?;
             map.set(plane, unit, take).map_err(coding("ccso map"))?;
             on[unit.0 * grid_cols + unit.1] = take;
@@ -741,10 +1365,13 @@ pub(super) fn class_sums(
         params.ccso_scale_idx.unwrap_or(0),
         params.ccso_quant_idx.unwrap_or(0),
     );
+    let bo_only = params.ccso_bo_only == Some(true);
     let variant = Variant {
         candidate: 0,
+        ext: if bo_only { 0 } else { entry.0 },
         scale: entry.1,
-        bo_only: params.ccso_bo_only == Some(true),
+        quant: if bo_only { 0 } else { entry.2 },
+        bo_only,
         edge_clf: params.ccso_edge_clf == Some(true),
         band_log2: params.ccso_max_band_log2.unwrap_or(0),
     };
@@ -752,10 +1379,10 @@ pub(super) fn class_sums(
     let mut sums = vec![(0, 0); classes];
     let mut merged = Vec::new();
     for row in 0..grid.rows {
-        let wide = variant.band_log2 > 3;
+        let collect_bands = variant.bo_only;
         let (frames, core) = (input.frames, input.core);
-        let stats = frames.ccso_stats(core, (grid, row), (plane + 1, wide), &[entry])?;
-        merge_into(&[stats], (plane, grid.cols, 1), variant, &mut merged);
+        let stats = frames.ccso_stats(core, (grid, row), (plane + 1, collect_bands), &[entry])?;
+        fold_variant(&[stats], (plane, grid.cols, 1), variant, &mut merged);
         for (i, &(s, c)) in merged.iter().enumerate() {
             sums[i % classes].0 += s;
             sums[i % classes].1 += c;
@@ -779,7 +1406,7 @@ mod tests {
     #[test]
     fn bo_all_scales_emits_all_four_scales_without_duplicates() {
         for (count, bo_log2) in [(1, 3), (8, 3), (8, 6), (112, 6)] {
-            let entries = ladder(count);
+            let entries = ladder(count, 8, 128);
             let off = variants(&entries, bo_log2, false, false);
             let on = variants(&entries, bo_log2, false, true);
             let bo_pairs = |list: &[Variant]| -> Vec<(u8, u8)> {
@@ -805,6 +1432,49 @@ mod tests {
                 assert_eq!(bo_pairs(&off).len(), on_bo.len());
             }
         }
+        let fast_on = variants(&ladder(1, 8, 128), 6, true, true);
+        let fast_bo: Vec<_> = fast_on.iter().filter(|v| v.bo_only).collect();
+        assert_eq!(fast_bo.len(), 16);
+        assert!(fast_bo.iter().all(|v| v.band_log2 <= 3));
+        for (bits, q8) in [(10, 150), (8, 200)] {
+            let l = ladder(4, bits, q8);
+            assert_eq!(l[0], (0, 0, 0));
+            assert!(l[1..].iter().any(|&(_, scale, _)| scale >= 1));
+        }
+    }
+
+    fn test_ten_bit_frame(config: &Config) -> SourceFrame {
+        let sizes = config.plane_sizes().unwrap();
+        let planes = core::array::from_fn(|p| {
+            let s = sizes[p];
+            let mut out = vec![0u16; s.width() * s.height()];
+            for y in 0..s.height() {
+                for x in 0..s.width() {
+                    let stripe = if ((x + y) / 4) % 2 == 0 { 120u16 } else { 880 };
+                    let bias = if p == 0 {
+                        (y as u16 * 3) & 63
+                    } else {
+                        ((x + y) as u16 * 5) & 127
+                    };
+                    out[y * s.width() + x] = (stripe + bias).min(1023);
+                }
+            }
+            out
+        });
+        SourceFrame::new(config, 0, planes).unwrap()
+    }
+
+    fn test_sequence_header(temporal_unit: &[u8]) -> SequenceHeader {
+        let parsed = splot_core::annexb::parse_annex_b_obus_partial(temporal_unit);
+        let seq_payload = parsed
+            .obus
+            .iter()
+            .find(|o| o.header.obu_type == splot_core::types::ObuType::SequenceHeader)
+            .unwrap()
+            .payload;
+        let mut seq_r =
+            splot_core::bitio::BitReader::new(seq_payload, splot_core::span::ByteOffset::new(0));
+        splot_core::headers::sequence::parse_sequence_header(&mut seq_r).unwrap()
     }
 
     fn bo_all_scales_stream(
@@ -827,44 +1497,20 @@ mod tests {
         config.chroma = PixelFormat::Yuv420;
         config.rate_control = RateControlMode::ConstantQp { qp: 240 };
         config.threads = splot_parallel::ThreadCount::from(threads);
-        let sizes = config.plane_sizes().unwrap();
-        let planes = core::array::from_fn(|p| {
-            let s = sizes[p];
-            let mut out = vec![0u16; s.width() * s.height()];
-            for y in 0..s.height() {
-                for x in 0..s.width() {
-                    let stripe = if ((x + y) / 4) % 2 == 0 { 120u16 } else { 880 };
-                    let bias = if p == 0 {
-                        (y as u16 * 3) & 63
-                    } else {
-                        ((x + y) as u16 * 5) & 127
-                    };
-                    out[y * s.width() + x] = (stripe + bias).min(1023);
-                }
-            }
-            out
-        });
-        let frame = SourceFrame::new(&config, 0, planes).unwrap();
+        let frame = test_ten_bit_frame(&config);
         let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
         let plan = crate::gop::plan(0, config.keyint);
         let coded = coder.encode_frame(&frame, &plan, 240).unwrap();
+        let seq = test_sequence_header(&coded.temporal_unit);
         let parsed = splot_core::annexb::parse_annex_b_obus_partial(&coded.temporal_unit);
-        let obu = |t| {
-            parsed
-                .obus
-                .iter()
-                .find(|o| o.header.obu_type == t)
-                .unwrap()
-                .payload
-        };
         let zero = splot_core::span::ByteOffset::new(0);
-        let mut seq_r = splot_core::bitio::BitReader::new(
-            obu(splot_core::types::ObuType::SequenceHeader),
-            zero,
-        );
-        let seq = splot_core::headers::sequence::parse_sequence_header(&mut seq_r).unwrap();
-        let mut fh_r =
-            splot_core::bitio::BitReader::new(obu(splot_core::types::ObuType::ClosedLoopKey), zero);
+        let key_payload = parsed
+            .obus
+            .iter()
+            .find(|o| o.header.obu_type == splot_core::types::ObuType::ClosedLoopKey)
+            .unwrap()
+            .payload;
+        let mut fh_r = splot_core::bitio::BitReader::new(key_payload, zero);
         assert_eq!(fh_r.read_bit().unwrap(), 1);
         let core = splot_core::headers::frame::parse_frame_header_core(
             &mut fh_r,
@@ -924,5 +1570,168 @@ mod tests {
         );
         let avm = avm_decode(&avmdec, &units, (128, 128), BitDepth::Ten, "ccso-bo-scales");
         assert!(avm == recon, "ccso bo-all-scales: AVM output differs");
+    }
+
+    #[test]
+    fn stage2_shortlist_index_zero_is_preserved_in_sb_reuse() {
+        let mut config = Config::new(128, 128);
+        config.bit_depth = BitDepth::Ten;
+        config.chroma = PixelFormat::Yuv420;
+        config.rate_control = RateControlMode::ConstantQp { qp: 100 };
+        let preset = Box::leak(Box::new(PresetParams {
+            ccso_candidates: 0,
+            cdef_strengths: 0,
+            wiener_ns: 0,
+            wiener_ns_chroma: 0,
+            gdf_candidates: 0,
+            ..*crate::test_support::tool_row(8)
+        }));
+        let frame = test_ten_bit_frame(&config);
+        let coded = IntraFrameCoder::with_preset(&config, preset)
+            .unwrap()
+            .code_planned(&frame, &crate::gop::plan(0, config.keyint), 100)
+            .unwrap();
+        let seq = test_sequence_header(&coded.temporal_unit);
+        let (_, start, ..) = *coded.reference.unwrap();
+        let filters = crate::headers::FrameFilterParams {
+            ccso: [placeholder_plane(); 3],
+            ..crate::headers::FrameFilterParams::default()
+        };
+        let core = crate::headers::build_key_frame_header(
+            &seq,
+            100,
+            0,
+            &filters,
+            crate::headers::KeyFrameTxParams::default(),
+            &crate::headers::FrameTiles::default(),
+        )
+        .unwrap();
+        let grid = CcsoGrid::new(&seq, &core).unwrap();
+        let units = grid.rows * grid.cols;
+        assert!(units >= 1);
+        let recon = crate::frame::by_depth!(map coded.recon, recon => recon.into_inner().unwrap());
+        let padded = crate::padded_source::Source::new(
+            &frame,
+            config.chroma,
+            config.width as usize + 8,
+            config.height as usize + 8,
+        );
+        let recorder = crate::encoder_syntax::FilterRecorder::new(&seq, &core).unwrap();
+        let tiles = (0..tile_count(&core)).map(|_| recon.tile()).collect();
+        let frames = FilterFrames::new(&seq, &recorder, &padded, None, (&core, tiles)).unwrap();
+        let lambda = Lambda::from_qindex(100, config.bit_depth).unwrap();
+        let input = CcsoInput {
+            seq: &seq,
+            core: &core,
+            start: &start,
+            frames: &frames,
+            lambdas: [lambda; 3],
+            pool: None,
+            reuse: None,
+            reuse_blocks: true,
+            fast: false,
+            luma_only: false,
+            trial_counts: None,
+        };
+        let cdfs = (0..BLK_CONTEXTS)
+            .map(|ctx| start.ccso_blk_cdf(0, ctx).unwrap())
+            .collect();
+        let mut state = PlaneSearch::new(cdfs);
+
+        let triples1 = [(0u8, 0u8, 0u8)];
+        let mut s1 = crate::kernels::ccso::CcsoStats {
+            sum: [0; crate::kernels::ccso::CLASSES],
+            count: [0; crate::kernels::ccso::CLASSES],
+        };
+        s1.sum[0] = 8000;
+        s1.count[0] = 800;
+        let rows1: Vec<UnitRow> = (0..grid.rows)
+            .map(|r| {
+                let mut v = vec![s1.clone(); grid.cols];
+                if r > 0 {
+                    v.fill(crate::kernels::ccso::CcsoStats {
+                        sum: [0; crate::kernels::ccso::CLASSES],
+                        count: [0; crate::kernels::ccso::CLASSES],
+                    });
+                }
+                (v, Vec::new())
+            })
+            .collect();
+        evaluate_fresh_batch(
+            &input,
+            &rows1,
+            (0, grid.cols),
+            &triples1,
+            triples1.len(),
+            true,
+            &mut state,
+        )
+        .unwrap();
+        assert!(
+            state
+                .top_fresh
+                .iter()
+                .any(|&(v, _)| (v.candidate, v.ext, v.scale, v.quant) == (0, 0, 0, 0)),
+            "stage1 candidate=0 missing from top_fresh: {:?}",
+            state.top_fresh
+        );
+
+        let prev_top = state.top_fresh.clone();
+        let stage2_triples = [(0u8, 0u8, 1u8)];
+        let mut s2 = crate::kernels::ccso::CcsoStats {
+            sum: [0; crate::kernels::ccso::CLASSES],
+            count: [0; crate::kernels::ccso::CLASSES],
+        };
+        s2.sum[0] = 40000;
+        s2.count[0] = 4000;
+        let rows2: Vec<UnitRow> = (0..grid.rows)
+            .map(|_| (vec![s2.clone(); grid.cols], Vec::new()))
+            .collect();
+        evaluate_fresh_batch(
+            &input,
+            &rows2,
+            (0, grid.cols),
+            &stage2_triples,
+            stage2_triples.len(),
+            false,
+            &mut state,
+        )
+        .unwrap();
+        let new_top = stage2_new_top(&prev_top, &state.top_fresh);
+        assert!(
+            new_top
+                .iter()
+                .any(|v| (v.candidate, v.ext, v.scale, v.quant) == (0, 0, 0, 1)),
+            "stage2 candidate=0 aliased stage1 in top_fresh: prev={prev_top:?}, cur={:?}",
+            state.top_fresh
+        );
+
+        let reused = Reused {
+            sources: vec![ReuseSource {
+                plane: 0,
+                ref_index: 0,
+                saved: placeholder_plane(),
+                on: Some(vec![true; units]),
+            }],
+            triples: Vec::new(),
+            collect_bands: false,
+        };
+        evaluate_sb_reuse_shortlist(
+            &input,
+            &rows2,
+            (0, grid.cols),
+            stage2_triples.len(),
+            &reused,
+            &new_top,
+            &mut state.reuse_choices,
+        )
+        .unwrap();
+        assert!(
+            state.reuse_choices.iter().any(|c| c.params.sb_reuse_ccso
+                && c.params.ccso_ext_filter == Some(0)
+                && c.params.ccso_scale_idx == Some(0)
+                && c.params.ccso_quant_idx == Some(1)),
+            "stage2 candidate=0 missing from sb_reuse_ccso choices"
+        );
     }
 }

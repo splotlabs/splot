@@ -586,6 +586,33 @@ impl FilterRecorder {
         }
     }
 
+    /// Validates BRU regions and returns `(sb_samples, sb_cols, active)` for
+    /// `use_bru == 1` frames (`None` otherwise), where `active` marks whether
+    /// each superblock is `BRU_ACTIVE` or unset in raster order.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn bru_active_superblocks(
+        &self,
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+    ) -> Result<Option<(usize, usize, Vec<bool>)>> {
+        if core.inter.as_ref().and_then(|inter| inter.use_bru) != Some(true) {
+            return Ok(None);
+        }
+        let frame_facts = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
+        let _ = build_bru_mode_map(&frame_facts, &self.bru_modes)?;
+        let sb4 = frame_facts.sb_size().num_4x4_wide();
+        let sb_cols = frame_facts.mi_cols().div_ceil(sb4);
+        let sb_rows = frame_facts.mi_rows().div_ceil(sb4);
+        let mut active = vec![true; sb_rows * sb_cols];
+        for &(row4, col4, mode) in &self.bru_modes {
+            if let Some(cell) = active.get_mut((row4 / sb4) * sb_cols + col4 / sb4) {
+                *cell = mode == super::BruMode::Active as u8;
+            }
+        }
+        Ok(Some((sb4 * 4, sb_cols, active)))
+    }
+
     /// Records the § 5.20.2.1 `bru_mode` of the superblock at `(row4, col4)`.
     #[cold]
     #[inline(never)]

@@ -63,7 +63,7 @@ pub(crate) fn stripes(mode: IntraMode, angle_delta: i8) -> Vec<u16> {
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
-const TOOL_ROWS: [(&str, [&str; 5]); 66] = [
+const TOOL_ROWS: [(&str, [&str; 5]); 69] = [
     (
         "min_block_log2",
         ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
@@ -110,6 +110,9 @@ const TOOL_ROWS: [(&str, [&str; 5]); 66] = [
     ("bawp", ["true", "false", "false", "false", "false"]),
     ("fast_filter_search", ["0"; 5]),
     ("ccso_candidates", ["4", "2", "2", "1", "1"]),
+    ("ccso_bo_band_log2", ["3"; 5]),
+    ("ccso_bo_all_scales", ["false"; 5]),
+    ("ccso_reuse", ["0"; 5]),
     ("wiener_ns", ["2", "1", "1", "1", "1"]),
     ("wiener_ns_chroma", ["2", "1", "1", "1", "1"]),
     ("gdf_candidates", ["16", "16", "16", "16", "4"]),
@@ -176,7 +179,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 66] = [
 
 /// [`TOOL_ROWS`] overrides for preset 5 so Pass-1 p5 golden tests stay decoupled
 /// from production `PRESETS[5]` ladder tuning.
-const P5_TOOL_OVERRIDES: [(&str, &str); 32] = [
+const P5_TOOL_OVERRIDES: [(&str, &str); 36] = [
     ("min_block_log2", "2"),
     ("fast_partition", "0"),
     ("intra_gate", "255"),
@@ -186,6 +189,10 @@ const P5_TOOL_OVERRIDES: [(&str, &str); 32] = [
     ("lambda_pct", "100"),
     ("fast_me", "0"),
     ("compound_types", "1"),
+    ("ccso_candidates", "4"),
+    ("ccso_bo_band_log2", "3"),
+    ("ccso_bo_all_scales", "false"),
+    ("ccso_reuse", "0"),
     ("cdef_pairs", "0"),
     ("cdef_refine", "false"),
     ("deblock_rd", "false"),

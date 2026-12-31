@@ -37,7 +37,19 @@ pub(crate) fn scale_sse_scalar<T: ReconSample>(
 
 /// Adds squared errors for off and scales 1–4 over the shortest input row,
 /// with `shift = 12 - BitDepth` and `lr` and `src` at most `max`.
+#[cfg(test)]
 pub(crate) fn scale_sse_simd<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
+    rows: (&[T], &[i16], &[T]),
+    range: (u32, u16),
+    sums: &mut [u64; 5],
+) {
+    scale_sse_simd_with::<T, true>(backend, rows, range, sums);
+}
+
+/// Adds squared errors over the shortest input row for scales 1–4, and
+/// additionally for off (`sums[0]`) when `INCLUDE_OFF` is true.
+pub(crate) fn scale_sse_simd_with<T: ReconSample, const INCLUDE_OFF: bool>(
     backend: Option<splot_core::simd::SimdBackend>,
     (lr, err, src): (&[T], &[i16], &[T]),
     (shift, max): (u32, u16),
@@ -52,7 +64,7 @@ pub(crate) fn scale_sse_simd<T: ReconSample>(
             let groups = lr.as_chunks().0.iter().zip(err.as_chunks().0).zip(src.as_chunks().0);
             for ((lr, err), src) in groups {
                 let samples = [T::lanes(simd, lr), T::lanes(simd, src)];
-                add_scales(&mut acc, samples, i16x16::load_array_ref(simd, err), (shift, max));
+                add_scales::<_, INCLUDE_OFF>(&mut acc, samples, i16x16::load_array_ref(simd, err), (shift, max));
             }
             if !lr.len().is_multiple_of(LANES) {
                 let fresh = u16x16::load_array(simd, fresh_lanes(lr.len() % LANES));
@@ -61,10 +73,11 @@ pub(crate) fn scale_sse_simd<T: ReconSample>(
                     |row| load_last16(simd, row) & fresh,
                 );
                 let err = load_last_i16x16(simd, err) & fresh.cast_signed();
-                add_scales(&mut acc, samples, err, (shift, max));
+                add_scales::<_, INCLUDE_OFF>(&mut acc, samples, err, (shift, max));
             }
-            for (sum, acc) in sums.iter_mut().zip(acc) {
-                *sum += sum_pairs(acc);
+            let first = usize::from(!INCLUDE_OFF);
+            for (sum, acc) in sums[first..].iter_mut().zip(&acc[first..]) {
+                *sum += sum_pairs(*acc);
             }
         }
     });
@@ -108,13 +121,15 @@ pub(crate) fn apply_scale<S: Simd, T: ReconSample>(
 /// negative ties away from zero.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn add_scales<S: Simd>(
+fn add_scales<S: Simd, const INCLUDE_OFF: bool>(
     acc: &mut [u32x8<S>; 5],
     [lr, src]: [u16x16<S>; 2],
     err: i16x16<S>,
     (shift, max): (u32, u16),
 ) {
-    acc[0] = add_square_pairs(acc[0], lr, src);
+    if INCLUDE_OFF {
+        acc[0] = add_square_pairs(acc[0], lr, src);
+    }
     let (lr, half) = (lr.cast_signed(), (1i16 << shift) >> 1);
     let mut value = (err >> 15) + half;
     for acc in &mut acc[1..] {
@@ -153,15 +168,27 @@ mod tests {
             .iter()
             .map(|&e| (e as i16).wrapping_sub((1i32 << (error_bits - 1)) as i16))
             .collect();
-        let (mut simd, mut scalar) = ([3u64; 5], [3u64; 5]);
+        let (mut simd, mut simd_no_off, mut scalar) = ([3u64; 5], [9u64; 5], [3u64; 5]);
         scale_sse_simd(
             crate::simd_backend(),
             (&lr, &err, &src),
             (shift, max),
             &mut simd,
         );
+        scale_sse_simd_with::<T, false>(
+            crate::simd_backend(),
+            (&lr, &err, &src),
+            (shift, max),
+            &mut simd_no_off,
+        );
         scale_sse_scalar((&lr, &err, &src), (shift, max), &mut scalar);
         assert_eq!(simd, scalar, "{max}, {len} samples");
+        assert_eq!(simd_no_off[0], 9, "{max}, {len} samples");
+        assert_eq!(
+            simd_no_off[1..].iter().map(|s| s - 6).collect::<Vec<_>>(),
+            scalar[1..],
+            "{max}, {len} samples no-off"
+        );
         for scale in 1..=4 {
             let mut out = lr.clone();
             super::super::encode_simd!(simd=> apply_scale(simd,&mut out,&err,scale,(shift,max)));

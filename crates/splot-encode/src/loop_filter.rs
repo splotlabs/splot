@@ -1896,19 +1896,24 @@ impl Search<'_> {
             ..*params
         })?;
         let fast_ccso = self.fast_level >= 2;
+        let format = self.info.pixel_format();
+        let chroma_lambda = self.lambda.for_chroma(
+            preset.chroma_lambda_pct,
+            format.subsampling_x(),
+            format.subsampling_y(),
+        );
         ccso::search(
             &ccso::CcsoInput {
                 seq: self.seq,
                 core: &core,
                 start: self.start,
                 frames: &self.frames,
-                lambda: self.lambda,
+                lambdas: [self.lambda, chroma_lambda, chroma_lambda],
                 pool: self.pool,
-                reuse: (!fast_ccso && preset.ccso_reuse > 0).then_some(self.refs),
+                reuse: (self.fast_level <= 2 && preset.ccso_reuse > 0).then_some(self.refs),
                 reuse_blocks: !fast_ccso && preset.ccso_reuse > 1,
                 fast: fast_ccso,
-                luma_only: self.fast_level == 1
-                    && matches!(self.kind, FrameKind::Mid | FrameKind::Leaf),
+                luma_only: self.fast_level == 1 && self.kind == FrameKind::Leaf,
                 #[cfg(test)]
                 trial_counts: self.trial_counts.as_ref(),
             },

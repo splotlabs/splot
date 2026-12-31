@@ -670,6 +670,14 @@ impl Config {
         &self,
         record: impl FnMut(&'static str, PresetOrigin),
     ) -> Result<[PresetParams; 2]> {
+        self.resolve_presets(record, |_, _| {})
+    }
+
+    fn resolve_presets(
+        &self,
+        record_normal: impl FnMut(&'static str, PresetOrigin),
+        record_screen: impl FnMut(&'static str, PresetOrigin),
+    ) -> Result<[PresetParams; 2]> {
         if self.denoise_noise_level > Self::MAX_DENOISE_NOISE_LEVEL {
             return Err(Error::InvalidDenoiseNoiseLevel {
                 level: self.denoise_noise_level,
@@ -696,9 +704,9 @@ impl Config {
         } else {
             self.preset.params()
         };
-        let normal = self.apply_preset(base, is_screen, record)?;
+        let normal = self.apply_preset(base, is_screen, record_normal)?;
         let screen = if self.content_class == ContentClass::Auto {
-            self.apply_preset(self.preset.screen_params(), true, |_, _| {})?
+            self.apply_preset(self.preset.screen_params(), true, record_screen)?
         } else {
             normal
         };
@@ -1223,30 +1231,64 @@ impl Config {
         mut record: impl FnMut(&'static str, PresetOrigin),
     ) -> Result<PresetParams> {
         let mut row = *row;
+        let mut origins: BTreeMap<&'static str, (usize, PresetOrigin)> = BTreeMap::new();
+        let mut step = 0usize;
+        let mut note = |field: &'static str, origin: PresetOrigin| {
+            origins.insert(field, (step, origin));
+            step += 1;
+            record(field, origin);
+        };
         for (name, value) in self.tune.overrides() {
-            record(row.set_field(name, value)?, PresetOrigin::Tune);
+            note(row.set_field(name, value)?, PresetOrigin::Tune);
         }
         if self.fast_decode {
             for (name, value) in Self::FAST_DECODE {
-                record(row.set_field(name, value)?, PresetOrigin::FastDecode);
+                note(row.set_field(name, value)?, PresetOrigin::FastDecode);
             }
         }
         let mut explicit_intrabc_inter = false;
         let mut explicit_bitrate_mini_gop = false;
+        let mut explicit_gdf_unit_sb = false;
         for (name, value) in &self.preset_overrides {
             if self.is_lossless() && PresetParams::lossless_refuses(name, value) {
                 return Err(Error::LosslessWith { what: name.clone() });
             }
             let field = row.set_field(name, value)?;
-            record(field, PresetOrigin::Explicit);
+            note(field, PresetOrigin::Explicit);
             explicit_intrabc_inter |= field == "intrabc_inter";
             explicit_bitrate_mini_gop |= field == "bitrate_mini_gop_size";
+            explicit_gdf_unit_sb |= field == "gdf_unit_sb";
         }
-        if screen_row && !row.intrabc_local && !explicit_intrabc_inter {
+        if screen_row && !row.intrabc_local && !explicit_intrabc_inter && row.intrabc_inter {
             row.intrabc_inter = false;
+            if let Some(&(_, origin)) = origins.get("intrabc_local") {
+                record("intrabc_inter", origin);
+            }
         }
-        if !explicit_bitrate_mini_gop {
-            row.bitrate_mini_gop_size = row.bitrate_mini_gop_size.min(row.mini_gop_size);
+        if !explicit_bitrate_mini_gop && row.bitrate_mini_gop_size > row.mini_gop_size {
+            row.bitrate_mini_gop_size = row.mini_gop_size;
+            if let Some(&(_, origin)) = origins.get("mini_gop_size") {
+                record("bitrate_mini_gop_size", origin);
+            }
+        }
+        if (row.gdf_candidates == 0 || row.max_block_log2 > 6)
+            && !explicit_gdf_unit_sb
+            && row.gdf_unit_sb
+        {
+            row.gdf_unit_sb = false;
+            let gdf_src = (row.gdf_candidates == 0)
+                .then(|| origins.get("gdf_candidates").copied())
+                .flatten();
+            let block_src = (row.max_block_log2 > 6)
+                .then(|| origins.get("max_block_log2").copied())
+                .flatten();
+            if let Some((_, origin)) = [gdf_src, block_src]
+                .into_iter()
+                .flatten()
+                .max_by_key(|&(s, _)| s)
+            {
+                record("gdf_unit_sb", origin);
+            }
         }
         if self.is_lossless() {
             row.set_lossless_with(|name| record(name, PresetOrigin::Lossless));
@@ -1264,10 +1306,16 @@ impl Config {
     /// Returns the same configuration errors as [`Self::validate`].
     /// Returns a tile layout or coding error if the encoder cannot set up the coded frame.
     pub fn resolve(&self) -> Result<ResolvedConfig> {
-        let mut overrides = BTreeMap::new();
-        let [normal, screen] = self.validated_presets(|key, origin| {
-            overrides.insert(key, origin);
-        })?;
+        let mut normal_overrides = BTreeMap::new();
+        let mut screen_overrides = BTreeMap::new();
+        let [normal, screen] = self.resolve_presets(
+            |key, origin| {
+                normal_overrides.insert(key, origin);
+            },
+            |key, origin| {
+                screen_overrides.insert(key, origin);
+            },
+        )?;
         let resized = self.resized();
         let coded = resized.as_ref().unwrap_or(self);
         check_frame_setup(coded, &normal)?;
@@ -1284,14 +1332,14 @@ impl Config {
                 params: screen,
                 base,
                 screen_base: Some(self.preset.screen_params()),
-                overrides: overrides.clone(),
+                overrides: screen_overrides,
             }),
             normal: ResolvedPreset {
                 params: normal,
                 base,
                 screen_base: (self.content_class == ContentClass::Screen)
                     .then(|| self.preset.screen_params()),
-                overrides,
+                overrides: normal_overrides,
             },
         })
     }
