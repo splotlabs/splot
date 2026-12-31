@@ -902,6 +902,8 @@ jobs:
           path: ${{ runner.temp }}
 
       - name: Check splot CLI size against base
+        env:
+          CARGO_MANIFEST_DIR: ${{ github.workspace }}/xtask
         run: |
           head="$RUNNER_TEMP/perf-head/splot"
           base="$RUNNER_TEMP/perf-base/splot"
