@@ -148,11 +148,10 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             tip_refinemv: i < 10,
             primary_ref_choose: i < 4,
             loop_filter_search: if i < 5 { 2 } else { natural.loop_filter_search },
-            ccso_candidates: match i {
-                0..=3 => 6,
-                7 => 2,
-                _ => natural.ccso_candidates,
-            },
+            ccso_candidates: [32, 16, 12, 8, 6, 6, 4, 4, 2, 1, 0][i],
+            ccso_bo_band_log2: [6, 6, 6, 5, 5, 4, 3, 3, 3, 3, 3][i],
+            ccso_bo_all_scales: i <= 8,
+            ccso_reuse: [2, 2, 2, 2, 1, 1, 0, 0, 0, 0, 0][i],
             wiener_ns: if i == 7 { 1 } else { natural.wiener_ns },
             wiener_ns_chroma: if i == 7 { 1 } else { natural.wiener_ns_chroma },
             reference_layers: match i {
@@ -193,7 +192,8 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             cdef_refine: i <= 6,
             cdef_damping_search: false,
             cdef_on_skip: false,
-            gdf_candidates: if i < 9 { 8 } else { 0 },
+            gdf_candidates: [16, 16, 16, 16, 8, 8, 8, 8, 4, 0, 0][i],
+            gdf_unit_sb: i <= 8,
             interp_filter_search: 0,
             ..natural
         };

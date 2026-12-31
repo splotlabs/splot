@@ -454,7 +454,7 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
             core: &core,
             start: &start,
             frames: &frames,
-            lambda: Lambda::from_qindex(u32::from(qp), config.bit_depth).unwrap(),
+            lambdas: [Lambda::from_qindex(u32::from(qp), config.bit_depth).unwrap(); 3],
             pool: None,
             reuse: None,
             reuse_blocks: false,

@@ -3,27 +3,28 @@
 
 //! The samples behind the CCSO statistics (§ 7.19).
 
+use core::ops::Range;
+
 use splot_core::headers::frame::{FrameHeaderCore, ccso_quant_step};
 use splot_decode::codec_shared::CodecSample;
 use splot_recon::PlaneId;
 
-use super::{Frames, Stage};
+use super::{Frames, Stage, UnitRow};
 use crate::encoder_syntax::{CcsoGrid, ccso_taps};
 use crate::error::{Error, Result};
-use crate::kernels::ccso::{CcsoAccumulator, CcsoRow, chroma_tap};
-use crate::loop_filter::ccso::UnitRow;
+use crate::kernels::ccso::{BO_BANDS, CcsoAccumulator, CcsoRow, chroma_tap};
 use crate::loop_filter::coding;
 
 impl<T: CodecSample> Frames<'_, T> {
     /// The statistics of row `row` of the CCSO units of `grid`, indexed
     /// `(plane * ladder.len() + candidate) * grid.cols + unit column`, and with
-    /// `wide` the 64-band statistics of each plane at `plane * grid.cols + unit
-    /// column`.
+    /// `collect_bands` the 64-band statistics of each plane at `plane * grid.cols
+    /// + unit column`. Skips `BRU_INACTIVE` and `BRU_SUPPORT` superblocks.
     pub(crate) fn ccso_stats(
         &self,
         core: &FrameHeaderCore,
         (grid, row): (CcsoGrid, usize),
-        (planes, wide): (usize, bool),
+        (planes, collect_bands): (usize, bool),
         ladder: &[(u8, u8, u8)],
     ) -> Result<UnitRow> {
         let missing = || Error::Unsupported {
@@ -43,8 +44,17 @@ impl<T: CodecSample> Frames<'_, T> {
             .map(|&(ext_filter, ..)| ccso_taps(ext_filter))
             .collect::<core::result::Result<_, _>>()
             .map_err(coding("ccso taps"))?;
+        let bru_modes = self
+            .recorder
+            .bru_active_superblocks(self.seq, core)
+            .map_err(coding("bru modes"))?;
+        let unit_luma = 1usize << grid.luma_size_log2;
+        let bru_sb = bru_modes.as_ref().map(|&(sb, ..)| sb);
         let mut stats = vec![CcsoAccumulator::new(); planes * ladder.len() * grid.cols];
-        let mut bands = vec![CcsoAccumulator::new(); if wide { planes * grid.cols } else { 0 }];
+        let mut bands = vec![
+            CcsoAccumulator::<BO_BANDS>::new();
+            if collect_bands { planes * grid.cols } else { 0 }
+        ];
         let tiles = self.tile_starts(core);
         let x_clamps: Vec<(isize, isize)> = (0..grid.cols)
             .map(|col| luma_clamp(tiles.1, col << grid.luma_size_log2, luma_width))
@@ -65,6 +75,7 @@ impl<T: CodecSample> Frames<'_, T> {
             .collect();
         let mut center_buf = Vec::new();
         let mut tap_bufs: Vec<[Vec<T>; 2]> = vec![[Vec::new(), Vec::new()]; unique_taps.len()];
+        let mut active_spans: Vec<(usize, Range<usize>)> = Vec::with_capacity(grid.cols);
         let luma_samples = luma.samples();
         let gather_row = |dst: &mut Vec<T>,
                           y_luma: isize,
@@ -129,11 +140,49 @@ impl<T: CodecSample> Frames<'_, T> {
             let size = source.visible_size();
             let filtered = filtered.plane(id).ok_or_else(missing)?;
             let unit_x = |col: usize| ((col << grid.luma_size_log2) >> sub_x).min(size.width());
+            let step_w = bru_sb.map_or(usize::MAX, |sb| (unit_luma.min(sb) >> sub_x).max(1));
             let top = (row << grid.luma_size_log2) >> sub_y;
             let bottom = (((row + 1) << grid.luma_size_log2) >> sub_y).min(size.height());
             let (min_y, max_y) = luma_clamp(tiles.0, row << grid.luma_size_log2, luma_height);
             for y in top..bottom {
-                let y_luma = (y << sub_y) as isize;
+                let y_luma = y << sub_y;
+                active_spans.clear();
+                for col in 0..grid.cols {
+                    let (x0, x1) = (unit_x(col), unit_x(col + 1));
+                    if x0 >= x1 {
+                        continue;
+                    }
+                    match bru_modes.as_ref() {
+                        None => active_spans.push((col, x0..x1)),
+                        Some(&(sb, sb_cols, ref active)) => {
+                            let sb_row = y_luma / sb;
+                            let mut x = x0;
+                            while x < x1 {
+                                let end = x.saturating_add(step_w).min(x1);
+                                let sb_col = (x << sub_x) / sb;
+                                let is_active = active
+                                    .get(sb_row * sb_cols + sb_col)
+                                    .copied()
+                                    .unwrap_or(true);
+                                if is_active {
+                                    if let Some((last_col, last_span)) = active_spans.last_mut()
+                                        && *last_col == col
+                                        && last_span.end == x
+                                    {
+                                        last_span.end = end;
+                                    } else {
+                                        active_spans.push((col, x..end));
+                                    }
+                                }
+                                x = end;
+                            }
+                        }
+                    }
+                }
+                if active_spans.is_empty() {
+                    continue;
+                }
+                let y_luma = y_luma as isize;
                 gather_row(
                     &mut center_buf,
                     y_luma,
@@ -169,30 +218,35 @@ impl<T: CodecSample> Frames<'_, T> {
                 ) else {
                     return Err(missing());
                 };
+                if collect_bands {
+                    let base = plane * grid.cols;
+                    for (col, span) in &active_spans {
+                        bands[base + col].add_bands(
+                            self.backend,
+                            (
+                                &center_buf[span.clone()],
+                                &source_row[span.clone()],
+                                &filtered_row[span.clone()],
+                            ),
+                            band_shift - 3,
+                        );
+                    }
+                }
                 for (candidate, (&(_, scale, quant), &tap_idx)) in
                     ladder.iter().zip(&tap_indices).enumerate()
                 {
                     let [tap0_buf, tap1_buf] = &tap_bufs[tap_idx];
                     let quant_step = ccso_quant_step(scale, quant);
                     let base = (plane * ladder.len() + candidate) * grid.cols;
-                    for col in 0..grid.cols {
-                        let span = unit_x(col)..unit_x(col + 1);
+                    for (col, span) in &active_spans {
                         let samples = CcsoRow {
                             center: &center_buf[span.clone()],
                             tap0: &tap0_buf[span.clone()],
                             tap1: &tap1_buf[span.clone()],
                             source: &source_row[span.clone()],
-                            filtered: &filtered_row[span],
+                            filtered: &filtered_row[span.clone()],
                         };
                         stats[base + col].add(self.backend, samples, quant_step, band_shift);
-                        if wide && candidate == 0 {
-                            bands[plane * grid.cols + col].add(
-                                self.backend,
-                                samples,
-                                quant_step,
-                                band_shift - 3,
-                            );
-                        }
                     }
                 }
             }

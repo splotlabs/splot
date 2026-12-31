@@ -17,7 +17,6 @@ use splot_recon::{
     ReconSample,
 };
 
-use super::ccso::UnitRow;
 use super::coding;
 use crate::encoder_syntax::{
     CcsoGrid, FilterRecorder, GdfFlags, GdfGrid, LrSourceBlock, LrUnit, LrUnitType,
@@ -26,6 +25,7 @@ use crate::encoder_syntax::{
 };
 use crate::error::{Error, Result};
 use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods};
+use crate::kernels::ccso::{BO_BANDS, CcsoStats};
 use crate::kernels::sse_rows;
 use crate::kernels::wiener::{LumaAccumulator, WienerStats};
 use crate::padded_source::{PaddedSource, Source};
@@ -37,6 +37,9 @@ mod wiener;
 
 pub(super) use cdef::CdefMeasure;
 use gdf::GdfErrors;
+
+/// Paired edge and wide band-only CCSO statistics for one row of CCSO units.
+pub(super) type UnitRow = (Vec<CcsoStats>, Vec<CcsoStats<BO_BANDS>>);
 
 /// A plane and the `(left, top, width, height)` to measure in it.
 pub(super) type Region = (usize, (usize, usize, usize, usize));
