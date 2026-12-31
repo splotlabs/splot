@@ -527,7 +527,7 @@ fn downsample_luma_mode<S: Simd, T: LumaSimdSource + crate::ReconSample, const M
         };
         downsample_luma_row::<S, T, MODE>(simd, out, top, bot)?;
         if let Some(bounds) = clipped {
-            extend_clipped(out, top, bot, bounds, MODE)?;
+            extend_clipped(simd, out, top, bot, bounds, MODE)?;
         }
     }
     Ok(())
@@ -545,7 +545,8 @@ impl ClippedLumaBounds {
 
 #[cold]
 #[inline(never)]
-fn extend_clipped<T: crate::ReconSample>(
+fn extend_clipped<S: Simd, T: LumaSimdSource + crate::ReconSample>(
+    simd: S,
     out: &mut [u16],
     top_row: &[T],
     bot_row: &[T],
@@ -554,7 +555,8 @@ fn extend_clipped<T: crate::ReconSample>(
 ) -> Result<()> {
     let step = if mode == MODE_COPY { 1 } else { 2 };
     let aligned = bounds.luma_start_x.abs_diff(bounds.luma_origin_x) == bounds.start * step;
-    let edge = |x: isize| clamped_edge_sample(top_row, bot_row, x, bounds.luma_origin_x, mode);
+    let edge =
+        |x: isize| clamped_edge_sample(simd, top_row, bot_row, x, bounds.luma_origin_x, mode);
     if bounds.start != 0 {
         let value = if aligned && bounds.start < bounds.end {
             out[bounds.start]
@@ -569,7 +571,8 @@ fn extend_clipped<T: crate::ReconSample>(
     Ok(())
 }
 
-fn clamped_edge_sample<T: crate::ReconSample>(
+fn clamped_edge_sample<S: Simd, T: LumaSimdSource + crate::ReconSample>(
+    simd: S,
     top_row: &[T],
     bottom_row: &[T],
     luma_x: isize,
@@ -591,12 +594,20 @@ fn clamped_edge_sample<T: crate::ReconSample>(
     } else {
         top
     };
-    let (t0, b0) = (u32::from(top[0].to_u16()), u32::from(bot[0].to_u16()));
-    Ok(match mode {
-        MODE_BLEND_VERTICAL => (t0 + b0) >> 1,
-        MODE_BLEND_BOX => (t0 + u32::from(top[1].to_u16()) + b0 + u32::from(bot[1].to_u16())) >> 2,
-        _ => t0,
-    } as u16)
+    let top_pad: [T; 16] = crate::sample_range::zero_padded_group(top);
+    let bot_pad: [T; 16] = crate::sample_range::zero_padded_group(bot);
+    Ok(splot_core::in_scope!(simd, {
+        let (a, b) = (T::widen16(simd, &top_pad), T::widen16(simd, &bot_pad));
+        match mode {
+            MODE_BLEND_VERTICAL => (a + b) >> 1,
+            MODE_BLEND_BOX => {
+                let (even, odd) = (a + b).deinterleave(a + b);
+                (even + odd) >> 2
+            }
+            _ => a,
+        }
+        .as_array()[0]
+    }))
 }
 
 #[expect(

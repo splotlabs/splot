@@ -239,7 +239,7 @@ fn downsample_byte_band<S: fearless_simd::Simd, const MODE: u8, const CLIP: bool
             }
         }
         if CLIP && let Some(bounds) = clipped {
-            super::extend_clipped(out, top, bot, bounds, MODE).ok()?;
+            super::extend_clipped(simd, out, top, bot, bounds, MODE).ok()?;
         }
     }
     Some(())

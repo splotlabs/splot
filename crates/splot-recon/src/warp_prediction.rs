@@ -1548,7 +1548,6 @@ fn tap_sum<S: Simd>(rows: [i16x8<S>; WARP_FILTER_TAPS], weights: &TapWeights<S>)
 mod neon_warp {
     use super::Intermediate;
     use core::arch::aarch64::*;
-    use std::sync::LazyLock;
 
     use fearless_simd::{Neon, SimdBase, SimdCombine, SimdFrom, i16x8, i32x4};
 

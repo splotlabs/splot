@@ -384,8 +384,6 @@ fn synthesize<T: ReconSample>(
                 let plane_sub_y = if plane > 0 { geometry.sub_y } else { 0 };
                 let stripe_shift = 4 + usize::from(model.film_grain_block_size) - plane_sub_y;
                 let blend_rows = if plane_sub_y == 0 { 2 } else { 1 };
-                let (plane_width, stripe_width) =
-                    (geometry.widths[plane], stripes[current].widths[plane]);
                 let params = NoiseParams {
                     shift: model.grain_scaling_minus_8 + 8,
                     min: min_value,
@@ -394,8 +392,10 @@ fn synthesize<T: ReconSample>(
                 };
                 #[cfg(target_arch = "x86_64")]
                 if let Some(v4) = backend.avx512_v4()
-                    && plane_width >= 128
+                    && geometry.widths[plane] >= 128
                 {
+                    let (plane_width, stripe_width) =
+                        (geometry.widths[plane], stripes[current].widths[plane]);
                     let row_start = luma_num << stripe_shift;
                     let rows =
                         (1 << stripe_shift).min(geometry.heights[plane].saturating_sub(row_start));

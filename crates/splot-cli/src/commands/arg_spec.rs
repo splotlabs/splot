@@ -107,20 +107,18 @@ impl TypedValueParser for Validator {
     ) -> Result<String, Error> {
         let kind = self.0;
         StringValueParser::new()
-            .try_map(move |s| {
-                match kind {
-                    Kind::NonZeroU64 => {
-                        s.parse::<NonZeroU64>().map(drop).map_err(|e| e.to_string())
-                    }
-                    Kind::Range(lo, hi) | Kind::CommaRange(lo, hi) => match s.parse::<i64>() {
-                        Ok(n) if (lo..=hi).contains(&n) => Ok(()),
-                        Ok(n) => Err(format!("{n} is not in {lo}..={hi}")),
-                        Err(e) => Err(e.to_string()),
-                    },
-                    Kind::Check(f) | Kind::ManyCheck(f) => f(&s),
-                    _ => Ok(()),
-                }
-                .map(|()| s)
+            .try_map(move |s| match kind {
+                Kind::NonZeroU64 => s
+                    .parse::<NonZeroU64>()
+                    .map(|n| n.to_string())
+                    .map_err(|e| e.to_string()),
+                Kind::Range(lo, hi) | Kind::CommaRange(lo, hi) => match s.parse::<i64>() {
+                    Ok(n) if (lo..=hi).contains(&n) => Ok(n.to_string()),
+                    Ok(n) => Err(format!("{n} is not in {lo}..={hi}")),
+                    Err(e) => Err(e.to_string()),
+                },
+                Kind::Check(f) | Kind::ManyCheck(f) => f(&s).map(|()| s),
+                _ => Ok(s),
             })
             .parse_ref(cmd, arg, val)
     }
@@ -233,5 +231,21 @@ impl<'a> Matches<'a> {
             .get_many::<String>(id)
             .map(|v| v.filter_map(|s| f(s)).collect())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranged_validator_normalizes_signed_zero() {
+        let specs = [arg_spec!("preset", "", kind: Kind::Range(0, 10))];
+        for arg in ["--preset=-0", "--preset=0"] {
+            let m = add_specs(Command::new("t"), &specs)
+                .try_get_matches_from(["t", arg])
+                .expect(arg);
+            assert_eq!(Matches(&m).opt::<u8>("preset"), Some(0), "{arg}");
+        }
     }
 }
