@@ -79,6 +79,27 @@ impl FastZeroCache {
         self.screen
     }
 
+    /// Energy floor below which TCQ cannot produce any non-zero level, derived
+    /// from the § 7.14.4 half-step threshold `qstep / (16 * dq_denom)` with
+    /// integer-kernel slack and bounded by `rdmult`.
+    pub(crate) fn empty_energy_tcq(&self, qstep: u32, area: usize, rdmult: u64) -> u64 {
+        let dq_denom = 1u32 << (u32::from(area > 256) + u32::from(area > 1024));
+        let half_step = f64::from(qstep) / (16.0 * f64::from(dq_denom));
+        let coeff = (half_step * (31.0 / 32.0) - 1.0).max(0.0);
+        let err = coeff * f64::from(dq_denom) / 8.0;
+        let half_energy = (err * err) as u64;
+        let rdmult = if rdmult == 0 {
+            self.luma_lambda_q16
+        } else {
+            rdmult
+        };
+        if rdmult == 0 {
+            return half_energy;
+        }
+        let rd_bound = rdmult.saturating_mul(3) >> 16;
+        half_energy.min(rd_bound.max(half_energy / 2))
+    }
+
     pub(crate) const fn rounding_q8(&self, inter: bool, qindex: u32) -> u32 {
         if !self.enabled {
             96
@@ -89,17 +110,34 @@ impl FastZeroCache {
         }
     }
 
-    /// Clears sparse inter blocks whose transform gain trails `lambda * rate`,
-    /// and then sets the last `eob`. TCQ levels have the coefficient error
-    /// `tcq_error` less the energy: they stay or go as a whole, because each
-    /// level sets the quantizer of the levels before it in the scan.
+    /// Calls [`Self::drop_sparse_inter`] from transform-block parameters and reports
+    /// whether `levels` ended empty.
+    pub(crate) fn drop_sparse_tx(
+        &mut self,
+        syntax: &IntraTileSyntax,
+        tx: &TransformBlock,
+        (coeffs, levels): (&[i32], &mut Vec<i32>),
+        (lossless, params): (bool, &splot_recon::DequantBlockParams),
+    ) -> bool {
+        self.drop_sparse_inter(
+            syntax,
+            tx,
+            coeffs,
+            levels,
+            (lossless, params.dc_quant, params.ac_quant, params.dq_denom),
+        );
+        levels.is_empty()
+    }
+
+    /// Clears sparse deadzone inter blocks whose transform gain trails `lambda * rate`,
+    /// and then sets the last `eob`. Exact TCQ and RDOQ blocks are not passed here.
     pub(crate) fn drop_sparse_inter(
         &mut self,
         syntax: &IntraTileSyntax,
         tx: &TransformBlock,
         coeffs: &[i32],
         levels: &mut Vec<i32>,
-        (lossless, tcq_error, dc_quant, ac_quant, dq_denom): (bool, Option<i64>, u32, u32, u32),
+        (lossless, dc_quant, ac_quant, dq_denom): (bool, u32, u32, u32),
     ) {
         if !self.is_enabled()
             || self.screen
@@ -132,10 +170,7 @@ impl FastZeroCache {
         let tail_mult = if self.non_ref { 14 } else { 8 };
         let eff_rate_q16 = lambda_q16.saturating_mul(tail_mult);
         let dq_sq = u64::from(dq_denom).saturating_mul(u64::from(dq_denom));
-        let (mut new_eob, tail) = match tcq_error {
-            Some(_) => (eob, 1..1),
-            None => (usize::from(levels[0] != 0), 1..eob),
-        };
+        let (mut new_eob, tail) = (usize::from(levels[0] != 0), 1..eob);
         for c in tail.rev() {
             let pos = usize::from(scan[c]);
             let level = levels[pos];
@@ -188,13 +223,8 @@ impl FastZeroCache {
         };
         let est_bits = 4 + 2 * nnz + pos_bits;
         let rate_sse_q16 = lambda_q16.saturating_mul(est_bits);
-        let gain = tcq_error.map_or(sum_gain_q0, |error| -error);
-        let sample_gain_num = (gain.max(0) as u64).saturating_mul(dq_sq);
+        let sample_gain_num = (sum_gain_q0.max(0) as u64).saturating_mul(dq_sq);
         if (sample_gain_num << 10) <= rate_sse_q16 {
-            #[cfg(test)]
-            if tcq_error.is_some() {
-                SPARSE_TCQ.set(SPARSE_TCQ.get() + 1);
-            }
             levels.clear();
             self.last_eob = Some(0);
         }
@@ -207,8 +237,6 @@ thread_local! {
     /// found (tests only).
     pub(crate) static EMPTY_BLOCKS: core::cell::Cell<(bool, usize)> =
         const { core::cell::Cell::new((true, 0)) };
-    /// The TCQ blocks that [`FastZeroCache::drop_sparse_inter`] cleared (tests only).
-    pub(crate) static SPARSE_TCQ: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 impl SourceResidualCoder<'_> {
@@ -240,7 +268,18 @@ impl SourceResidualCoder<'_> {
             crate::rd::qindex_8bit(self.qindex, self.bit_depth),
         );
         let dq_denom = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
-        let limit = Quantizer::empty_energy(dc.min(ac), dq_denom, rounding);
+        let scalar_limit = Quantizer::empty_energy(dc.min(ac), dq_denom, rounding);
+        let limit = if syntax.uses_tcq(tx) {
+            let area = 1usize << (log2_w + log2_h);
+            let tcq_limit = self.fast_zero_cache.empty_energy_tcq(
+                dc.min(ac),
+                area,
+                self.lambda.sse_per_bit_q16(),
+            );
+            scalar_limit.min(tcq_limit as f32)
+        } else {
+            scalar_limit
+        };
         let (block, _) = &mut **self.block.get_or_insert_default();
         let residual = &block.residual[..1 << (log2_w + log2_h)];
         let energy = residual_energy_f32(syntax.samples.backend(), residual);
@@ -252,5 +291,106 @@ impl SourceResidualCoder<'_> {
             cell.set((on, found + usize::from(block.empty)));
         });
         Ok(())
+    }
+
+    /// Exact leaf-level `skip_txfm = 1` vs `0` check for sparse fast-MD inter leaves.
+    pub(crate) fn inter_leaf_skip_rd(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        leaf: &crate::encoder_syntax::LeafBlock,
+        tx_partition: crate::encoder_syntax::TxPartition,
+        blocks: &[TransformBlock],
+        levels: &[Vec<i32>],
+        eobs: &[usize],
+    ) -> core::result::Result<bool, TileWriterError> {
+        if !self.fast_zero_cache.is_enabled()
+            || self.fast_zero_cache.is_screen()
+            || self.lossless
+            || self.trial
+            || self.candidate
+            || !syntax.leaf_is_inter()
+        {
+            return Ok(false);
+        }
+        let total_eob: usize = eobs.iter().sum();
+        if total_eob == 0 || total_eob > 12 {
+            return Ok(false);
+        }
+        let (mut d_y_zero, mut d_y_coded, mut d_uv_zero, mut d_uv_coded) = (0u64, 0u64, 0u64, 0u64);
+        for ((tx, lvls), &eob) in blocks.iter().zip(levels).zip(eobs) {
+            let zero_sse = syntax.samples.block_sse(tx)?;
+            let coded_sse = if eob == 0 {
+                zero_sse
+            } else {
+                self.coded_sse(syntax, tx, lvls, eob)?
+            };
+            if tx.plane == 0 {
+                d_y_zero += zero_sse;
+                d_y_coded += coded_sse;
+            } else {
+                d_uv_zero += zero_sse;
+                d_uv_coded += coded_sse;
+            }
+        }
+        let mut skip_sink = crate::rd::coeff_rate::RateSink::frozen();
+        let mut coded_sink = crate::rd::coeff_rate::RateSink::frozen();
+        let mut uv_sink = crate::rd::coeff_rate::RateSink::frozen();
+        syntax.without_cdf_journal(|syntax| -> core::result::Result<(), TileWriterError> {
+            syntax.write_skip_txfm(leaf, true, &mut skip_sink)?;
+
+            syntax.write_skip_txfm(leaf, false, &mut coded_sink)?;
+            syntax.code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
+                crate::tile_writer::coeffs::write_symbol(&mut coded_sink, cdf, value)
+            })?;
+            let mut eob_u = 0;
+            for ((tx, lvls), &eob) in blocks.iter().zip(levels).zip(eobs) {
+                let sink = if tx.plane == 0 {
+                    &mut coded_sink
+                } else {
+                    &mut uv_sink
+                };
+                crate::tile_writer::coeffs::code_coeffs(
+                    syntax,
+                    sink,
+                    tx,
+                    lvls,
+                    tx.plane == 2 && eob_u != 0,
+                    Some(eob),
+                    None,
+                )?;
+                if tx.plane == 1 {
+                    eob_u = eob;
+                }
+            }
+            Ok(())
+        })?;
+        let lambda_y = if self.fast_zero_cache.non_ref {
+            self.lambda
+        } else {
+            self.lambda.with_scale_pct(57)
+        };
+        let (sx, sy) = self.subsampling;
+        let lambda_uv = lambda_y.for_chroma(self.preset.chroma_lambda_pct, sx, sy);
+        let j_skip = crate::rd::RdCost {
+            distortion: d_y_zero,
+            rate: skip_sink.bits,
+        }
+        .cost(lambda_y)
+            + crate::rd::RdCost {
+                distortion: d_uv_zero,
+                rate: crate::rd::Bits(0),
+            }
+            .cost(lambda_uv);
+        let j_coded = crate::rd::RdCost {
+            distortion: d_y_coded,
+            rate: coded_sink.bits,
+        }
+        .cost(lambda_y)
+            + crate::rd::RdCost {
+                distortion: d_uv_coded,
+                rate: uv_sink.bits,
+            }
+            .cost(lambda_uv);
+        Ok(j_skip <= j_coded)
     }
 }

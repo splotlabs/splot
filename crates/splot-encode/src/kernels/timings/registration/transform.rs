@@ -441,9 +441,12 @@ fn quantize(depth: BitDepth, coefficients: &[i32]) {
 }
 
 fn ist(depth: BitDepth, coefficients: &[i32]) {
+    use crate::kernels::ist;
     for (suffix, side, n, kernel, kind, transpose, scan) in [
         ("", 8, 20, 1, 2, false, TransformClass::TwoD),
         ("/4x4", 4, 8, 0, 1, false, TransformClass::TwoD),
+        ("/8x8/set0-type1", 8, 32, 0, 1, false, TransformClass::TwoD),
+        ("/8x8/set0-type2", 8, 32, 0, 2, false, TransformClass::TwoD),
         ("/8x8/transposed", 8, 20, 1, 2, true, TransformClass::TwoD),
         (
             "/8x8/horizontal",
@@ -488,6 +491,9 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
                     .flat_map(i32::to_le_bytes),
             )
         };
+        let geometry = format!(
+            r#""shape":[{side},{side}],"count":{n},"kernel":{kernel},"secondary_type":{kind},"transpose":{transpose},"scan":"{scan:?}","blocks_per_call":1"#
+        );
         let fields = format!(
             r#""coefficients":{len},"sample_bytes":4,"guard":{},"seeds":[1,7]"#,
             i32::MAX
@@ -496,9 +502,7 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
             depth,
             &name,
             "forward-ist",
-            format_args!(
-                r#"{fields},"shape":[{side},{side}],"count":{n},"kernel":{kernel},"secondary_type":{kind},"transpose":{transpose},"scan":"{scan:?}","blocks_per_call":1"#
-            ),
+            format_args!("{fields},{geometry}"),
             digest,
         );
         let backend = crate::test_simd_backend();
@@ -512,6 +516,51 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
                 )
                 .unwrap();
         });
+
+        let floor = 256_u64;
+        let values = &values[..side * side];
+        let corner = ist::Corner::new(backend, &layout, values).unwrap();
+        let rank = Workload::new(
+            depth,
+            &format!("ist_excess{suffix}"),
+            "ist-excess",
+            format_args!(
+                r#""coefficients":{},"sample_bytes":4,"floor":{floor},{geometry}"#,
+                values.len()
+            ),
+            || fingerprint(values.iter().copied().flat_map(i32::to_le_bytes)),
+        );
+        rank.entry(
+            "encoder-ist-excess",
+            || (),
+            |()| {
+                let mut output = [0; 64];
+                ist::forward_scalar(
+                    backend,
+                    &layout,
+                    black_box(values),
+                    &mut output[..values.len()],
+                )
+                .unwrap();
+                layout
+                    .inputs
+                    .iter()
+                    .take(16)
+                    .map(|&pos| {
+                        let v = i64::from(output[usize::from(pos)]);
+                        (v * v).unsigned_abs().saturating_sub(floor)
+                    })
+                    .sum::<u64>()
+            },
+            |()| {
+                ist::excess(
+                    backend,
+                    black_box(&layout),
+                    black_box(&corner),
+                    black_box(floor),
+                )
+            },
+        );
     }
 }
 

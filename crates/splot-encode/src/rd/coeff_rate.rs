@@ -15,7 +15,9 @@ use splot_decode::codec_shared::tile_payload::cdf::coeff_context::{
 };
 use splot_decode::codec_shared::tile_payload::cdf::{CoeffBaseRow, CoeffCdfRows, CoeffCdfSelector};
 use splot_decode::codec_shared::tile_payload::coeff_loop::tx_class_index;
-use splot_decode::codec_shared::tile_payload::general_intra_residual::txb_skip_tx_size_ctx;
+use splot_decode::codec_shared::tile_payload::general_intra_residual::{
+    LumaTransformTypeContext, txb_skip_tx_size_ctx,
+};
 
 use super::{
     Bits, fill_row_costs_n, row_costs, symbol_cost, symbol_cost_n, symbol_cost_row4, unary_cost,
@@ -189,13 +191,164 @@ struct EobRateCache {
     eob_extra: Option<Result<[u64; 2]>>,
 }
 
+/// Luma transform-type and IST eligibility and frozen symbol rates by `eob`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EobPolicy {
+    pub(crate) eob_1_allowed: bool,
+    pub(crate) type_cost_eob1: u32,
+    pub(crate) type_cost_gt1: [u32; 3],
+    pub(crate) tx_width_log2: u32,
+    pub(crate) max_diag: usize,
+    pub(crate) is_inter_luma: bool,
+    pub(crate) ist_cost: u32,
+    pub(crate) ist_min_eob: usize,
+    pub(crate) ist_max_eob: usize,
+    pub(crate) ist_required: bool,
+}
+
+impl EobPolicy {
+    /// Unconstrained policy with zero transform-type and IST costs.
+    pub(crate) const UNCONSTRAINED: Self = Self {
+        eob_1_allowed: true,
+        type_cost_eob1: 0,
+        type_cost_gt1: [0; 3],
+        tx_width_log2: 0,
+        max_diag: 0,
+        is_inter_luma: false,
+        ist_cost: 0,
+        ist_min_eob: usize::MAX,
+        ist_max_eob: 0,
+        ist_required: false,
+    };
+
+    /// Frozen transform-type and IST symbol cost for `eob`, or `None` when
+    /// the block cannot legally code `eob`.
+    pub(crate) const fn cost_for_eob(&self, eob: usize) -> Option<u32> {
+        if eob == 0 {
+            return Some(0);
+        }
+        let ist_active = eob >= self.ist_min_eob && eob <= self.ist_max_eob;
+        if self.ist_required && !ist_active {
+            return None;
+        }
+        if eob == 1 {
+            return if self.eob_1_allowed {
+                Some(self.type_cost_eob1)
+            } else {
+                None
+            };
+        }
+        let ctx = if self.is_inter_luma {
+            let p = eob - 1;
+            let eoby = p >> self.tx_width_log2;
+            let diag = (p - (eoby << self.tx_width_log2)) + eoby;
+            if diag < 2 {
+                1
+            } else if diag > self.max_diag {
+                2
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let ist = if ist_active { self.ist_cost } else { 0 };
+        Some(self.type_cost_gt1[ctx] + ist)
+    }
+
+    /// Minimum of [`Self::cost_for_eob`] over `1..=max_eob`, or `None` when none is legal.
+    pub(crate) fn min_cost(&self, max_eob: usize) -> Option<u32> {
+        let lo = if self.ist_required {
+            self.ist_min_eob.max(1)
+        } else {
+            1
+        };
+        let hi = if self.ist_required {
+            max_eob.min(self.ist_max_eob)
+        } else {
+            max_eob
+        };
+        if lo > hi {
+            return None;
+        }
+        if !self.is_inter_luma {
+            let mut best = (lo == 1 && self.eob_1_allowed).then_some(self.type_cost_eob1);
+            if hi >= 2 {
+                let ist = if lo.max(2) < self.ist_min_eob || hi > self.ist_max_eob {
+                    0
+                } else {
+                    self.ist_cost
+                };
+                let gt1 = self.type_cost_gt1[0] + ist;
+                best = Some(best.map_or(gt1, |b| b.min(gt1)));
+            }
+            return best;
+        }
+        let mut best = (lo == 1).then(|| self.cost_for_eob(1)).flatten();
+        let start = lo.max(2);
+        if start > hi {
+            return best;
+        }
+        let shift = self.tx_width_log2;
+        let mask = (1usize << shift) - 1;
+        let diag = |p: usize| (p & mask) + (p >> shift);
+        let mut consider_span = |a: usize, b: usize, ist: u32| {
+            if a > b {
+                return;
+            }
+            let (pa, pb) = (a - 1, b - 1);
+            let (ra, rb) = (pa >> shift, pb >> shift);
+            let min_d = if ra == rb {
+                diag(pa)
+            } else {
+                diag(pa).min(ra + 1)
+            };
+            let prev_end = (pb & !mask).saturating_sub(1);
+            let max_d = if prev_end >= pa {
+                diag(pb).max(diag(prev_end))
+            } else {
+                diag(pb)
+            };
+            let mut update = |ctx: usize| {
+                let c = self.type_cost_gt1[ctx] + ist;
+                best = Some(best.map_or(c, |m| m.min(c)));
+            };
+            if min_d < 2 {
+                update(1);
+            }
+            if min_d <= self.max_diag && max_d >= 2 {
+                update(0);
+            }
+            if max_d > self.max_diag {
+                update(2);
+            }
+        };
+        if self.ist_min_eob <= self.ist_max_eob {
+            consider_span(
+                start.max(self.ist_min_eob),
+                hi.min(self.ist_max_eob),
+                self.ist_cost,
+            );
+            if !self.ist_required {
+                consider_span(start, hi.min(self.ist_min_eob.saturating_sub(1)), 0);
+                consider_span(start.max(self.ist_max_eob.saturating_add(1)), hi, 0);
+            }
+        } else if !self.ist_required {
+            consider_span(start, hi, 0);
+        }
+        best
+    }
+}
+
 /// [`CoeffRates`] read from the rows the writer will code `tx` with. The rows
-/// stay frozen until [`RowCaches::invalidate`]. Shortcut: V's `all_zero` is priced
-/// as if U coded nothing; it becomes exact once RDOQ sees U's `eob`.
+/// stay frozen until [`RowCaches::invalidate`]. Defaults to
+/// `eob_u_nonzero = false` and [`EobPolicy::UNCONSTRAINED`].
 pub(crate) struct CdfCoeffRates<'a> {
     syntax: &'a mut IntraTileSyntax,
     tx: &'a TransformBlock,
     tx_size_ctx: usize,
+    eob_u_nonzero: bool,
+    eob_policy: EobPolicy,
     rows: &'a mut RowCaches,
     was_recording: bool,
 }
@@ -207,16 +360,30 @@ impl Drop for CdfCoeffRates<'_> {
     }
 }
 
+/// Cached `(tx_set, tx_size_sqr)` key and per-diagonal-context inter luma type costs.
+pub(crate) type InterTxTypeCosts = [[u32; 16]; 3];
+
+/// Cached coefficient base, base-range, and EOB symbol costs for Level-0 model ranking.
+pub(crate) struct ProxyCoeffTables {
+    pub(crate) base: [[[u32; BASE_SYMBOLS]; 3]; 5],
+    pub(crate) br: [[[u32; BR_SYMBOLS]; 3]; 2],
+    pub(crate) eob: [[u32; BASE_SYMBOLS]; 2],
+}
+
 /// The symbol costs of the rows priced for one transform block. Each quantization
 /// of that block reads them, until [`Self::invalidate`]; another block starts
 /// a new generation, so the tables are reused without clearing.
 pub(crate) struct RowCaches {
     generation: u64,
-    /// The plane, position and size of the block.
-    block: Option<(usize, usize, usize, usize)>,
+    /// The plane, position, size, and `eob_u_nonzero` of the block.
+    block: Option<(usize, usize, usize, usize, bool)>,
     eob: Option<Result<EobRateCache>>,
     dc_signs: Option<[u32; 2]>,
     fsc: Option<FscCosts>,
+    /// Cached intra luma `tx_type` symbol costs by `(tx_size, tx_set, context)`.
+    pub(crate) intra_tx_costs: Option<((usize, usize, LumaTransformTypeContext), [u32; 16])>,
+    /// Cached inter luma `tx_type` symbol costs across all 3 `diag_ctx` values by `(tx_set, tx_size_sqr)`.
+    pub(crate) inter_tx_costs: Option<((usize, usize), InterTxTypeCosts)>,
     /// By [`base_index`] or, for `coeff_base_eob`, from [`EOB_ROWS`] on.
     base: [RowCosts<BASE_SYMBOLS>; 1 << u8::BITS],
     /// By [`br_index`].
@@ -276,6 +443,8 @@ impl Default for RowCaches {
             eob: None,
             dc_signs: None,
             fsc: None,
+            intra_tx_costs: None,
+            inter_tx_costs: None,
             base: [RowCosts::UNPRICED; 1 << u8::BITS],
             br: [RowCosts::UNPRICED; BR_ROWS],
             base_bands: [BandCosts([[0; BAND_LANES]; 2 * BASE_SYMBOLS]); BASE_BANDS.len()],
@@ -288,6 +457,8 @@ impl RowCaches {
     /// Drops the prices, because the rows or the contexts can be different now.
     pub(crate) const fn invalidate(&mut self) {
         self.block = None;
+        self.intra_tx_costs = None;
+        self.inter_tx_costs = None;
     }
 }
 
@@ -333,13 +504,15 @@ impl<'a> CdfCoeffRates<'a> {
         tx: &'a TransformBlock,
         rows: &'a mut RowCaches,
     ) -> Self {
-        let block = Some((tx.plane, tx.x, tx.y, tx.tx_size));
-        if rows.block != block {
+        let same_geom = rows
+            .block
+            .is_some_and(|(p, x, y, s, _)| (p, x, y, s) == (tx.plane, tx.x, tx.y, tx.tx_size));
+        if !same_geom {
             rows.generation += 1;
             rows.eob = None;
             rows.dc_signs = None;
             rows.fsc = None;
-            rows.block = block;
+            rows.block = Some((tx.plane, tx.x, tx.y, tx.tx_size, false));
             rows.base_bands.iter_mut().for_each(|band| band.clear(2));
             rows.br_bands.iter_mut().for_each(|band| band.clear(1));
         }
@@ -348,13 +521,27 @@ impl<'a> CdfCoeffRates<'a> {
             syntax,
             tx,
             tx_size_ctx: txb_skip_tx_size_ctx(tx.tx_size),
+            eob_u_nonzero: false,
+            eob_policy: EobPolicy::UNCONSTRAINED,
             rows,
             was_recording,
         }
     }
 
+    /// Sets whether the U plane at this block position is nonzero (for V's `all_zero` context).
+    pub(crate) const fn with_eob_u(mut self, eob_u_nonzero: bool) -> Self {
+        self.eob_u_nonzero = eob_u_nonzero;
+        self
+    }
+
+    /// Sets the luma transform-type and IST EOB policy for this block.
+    pub(crate) const fn with_eob_policy(mut self, policy: EobPolicy) -> Self {
+        self.eob_policy = policy;
+        self
+    }
+
     fn init_eob_cache(&mut self) -> Result<EobRateCache> {
-        let skip_row = self.syntax.txb_skip_cdf(self.tx, false)?;
+        let skip_row = self.syntax.txb_skip_cdf(self.tx, self.eob_u_nonzero)?;
         let skip_nonzero = symbol_cost_n::<2>(skip_row, 0).0;
         let skip_zero = symbol_cost_n::<2>(skip_row, 1).0;
         let (log2_w, log2_h) = adjusted_log2(self.tx.tx_size)?;
@@ -411,6 +598,32 @@ impl<'a> CdfCoeffRates<'a> {
             None => CoeffBaseSelection::Lf { ctx },
         };
         self.price_base(index, selection, quantizer);
+    }
+
+    pub(crate) fn proxy_coeff_tables(&mut self) -> ProxyCoeffTables {
+        let mut luma = |idx: u8| self.luma_base([idx; TCQ_STATES])[usize::from(idx)].costs;
+        let lf_2d = [luma(32), luma(36), luma(40)];
+        let hf_near_2d = [luma(66), luma(70), luma(74)];
+        let hf_far_2d = [luma(86), luma(90), luma(94)];
+        let lf_1d = [luma(56), luma(60), luma(64)];
+        let hf_1d = [luma(96), luma(100), luma(104)];
+        let br_lf = [
+            *self.br_in(true, 7),
+            *self.br_in(true, 10),
+            *self.br_in(true, 13),
+        ];
+        let br_hf = [
+            *self.br_in(false, 0),
+            *self.br_in(false, 3),
+            *self.br_in(false, 6),
+        ];
+        let eob_lf = *self.base_eob(2, true);
+        let eob_hf = *self.base_eob(2, false);
+        ProxyCoeffTables {
+            base: [lf_2d, hf_near_2d, hf_far_2d, lf_1d, hf_1d],
+            br: [br_lf, br_hf],
+            eob: [eob_lf, eob_hf],
+        }
     }
 
     /// The costs of the `coeff_base` symbols in band `band` of [`BASE_BANDS`]. A row that is
@@ -471,7 +684,7 @@ impl<'a> CdfCoeffRates<'a> {
                 .coeff_base_eob_cdf(plane, tx_size, c, shape, is_lf)
             {
                 for (cost, bits) in costs[1..].iter_mut().zip(row_costs(row)) {
-                    *cost = clamp(bits);
+                    *cost = clamp_rate(bits);
                 }
             }
             self.rows.base[index] = RowCosts { generation, costs };
@@ -517,9 +730,15 @@ impl<'a> CdfCoeffRates<'a> {
     }
 
     /// The mean cost of the two signs at scan index 0.
+    #[cfg(test)]
     pub(crate) fn dc_sign(&mut self) -> u32 {
         let [plus, minus] = self.dc_signs();
         (plus + minus) / 2
+    }
+
+    /// The cost of the sign at scan index 0 when `negative`.
+    pub(crate) fn dc_sign_for(&mut self, negative: bool) -> u32 {
+        self.dc_signs()[usize::from(negative)]
     }
 
     fn dc_signs(&mut self) -> [u32; 2] {
@@ -529,21 +748,21 @@ impl<'a> CdfCoeffRates<'a> {
             .get_or_insert_with(|| sign_costs(self.syntax.sign_cdf_origin(self.tx)))
     }
 
-    /// `rate` with the cost of the sign of the level `dc` at scan index 0 in
-    /// place of the mean cost.
-    pub(crate) fn with_dc_sign(&mut self, rate: Bits, dc: i32) -> Bits {
-        if dc == 0 {
-            return rate;
+    fn sign_pair(&mut self, ctx: &LevelContext<'_>) -> [u32; 2] {
+        if ctx.c == 0 {
+            return self.dc_signs();
         }
-        let sign = self.dc_signs()[usize::from(dc < 0)];
-        Bits(rate.0 + u64::from(sign) - u64::from(self.dc_sign()))
+        sign_costs(
+            self.syntax
+                .sign_cdf(self.tx, ctx.levels, (ctx.row, ctx.col)),
+        )
     }
 }
 
 /// The costs of the two signs in `row`, or of the sign bit without a row.
 fn sign_costs(row: crate::encoder_syntax::Result<Option<&mut [u16]>>) -> [u32; 2] {
     match row {
-        Ok(Some(row)) => [0, 1].map(|sign| clamp(symbol_cost_n::<2>(row, sign))),
+        Ok(Some(row)) => [0, 1].map(|sign| clamp_rate(symbol_cost_n::<2>(row, sign))),
         Ok(None) => [BIT; 2],
         Err(_) => [MAX_QUERY_RATE as u32; 2],
     }
@@ -563,20 +782,28 @@ fn fsc_row_costs<const N: usize>(
     Ok(costs)
 }
 
-fn clamp(bits: Bits) -> u32 {
+pub(crate) fn clamp_rate(bits: Bits) -> u32 {
     bits.0.min(MAX_QUERY_RATE) as u32
 }
 
 impl CoeffRates for CdfCoeffRates<'_> {
     fn eob(&mut self, _block: &RdoqBlock<'_>, eob: usize) -> u32 {
-        if self.rows.eob.is_none() {
+        let key = Some((
+            self.tx.plane,
+            self.tx.x,
+            self.tx.y,
+            self.tx.tx_size,
+            self.eob_u_nonzero,
+        ));
+        if self.rows.block != key || self.rows.eob.is_none() {
+            self.rows.block = key;
             self.rows.eob = Some(self.init_eob_cache());
         }
         let Some(Ok(cache)) = self.rows.eob.as_mut() else {
             return MAX_QUERY_RATE as u32;
         };
         if eob == 0 {
-            return clamp(Bits(cache.skip_zero));
+            return clamp_rate(Bits(cache.skip_zero));
         }
         let eob_pt = if eob <= 2 {
             eob
@@ -607,7 +834,7 @@ impl CoeffRates for CdfCoeffRates<'_> {
             let high = eob_pt - 3;
             bits += Bits(extra[(offset >> high) & 1]) + Bits::whole(high as u32);
         }
-        clamp(bits)
+        clamp_rate(bits)
     }
 
     #[expect(
@@ -640,12 +867,15 @@ impl CoeffRates for CdfCoeffRates<'_> {
     }
 
     fn sign(&mut self, ctx: &LevelContext<'_>) -> u32 {
-        if ctx.c == 0 {
-            return self.dc_sign();
-        }
-        let row = self
-            .syntax
-            .sign_cdf(self.tx, ctx.levels, (ctx.row, ctx.col));
-        sign_costs(row).iter().sum::<u32>() / 2
+        let [plus, minus] = self.sign_pair(ctx);
+        (plus + minus) / 2
+    }
+
+    fn sign_for(&mut self, ctx: &LevelContext<'_>, negative: bool) -> u32 {
+        self.sign_pair(ctx)[usize::from(negative)]
+    }
+
+    fn eob_policy(&self) -> EobPolicy {
+        self.eob_policy
     }
 }

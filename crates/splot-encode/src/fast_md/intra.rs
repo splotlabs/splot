@@ -246,6 +246,35 @@ pub(super) fn choose_intra_leaf(
     {
         m.uv_mode = best_chroma_mode(syntax, coder, leaf, *m)?;
     }
+    if inputs.preset.fast_md.at(inputs.context) >= 2
+        && inputs.preset.tx_partition_search.at(inputs.context)
+        && choice.intra_modes().palette.is_none()
+        && !choice.intra_modes().fsc
+        && choice.intrabc_modes().is_none()
+        && !syntax.dpcm_allowed()
+        && best_satd > 0
+        && let Ok(parts) = syntax.luma_tx_partitions(leaf)
+        && parts.len() >= 2
+    {
+        let (w, h) = leaf.dimensions()?;
+        let mut residual = core::mem::take(&mut coder.scratch[0]);
+        let extracted =
+            crate::tx_partition::choice_luma_residual(syntax, leaf, choice, &mut residual)?;
+        let part_costs = crate::tx_partition::luma_tx_partition_costs(syntax, leaf, &parts)?;
+        if extracted {
+            let ranked = crate::tx_partition::rank_tx_partitions(
+                (&residual, w, (w, h)),
+                &parts,
+                &part_costs,
+                lambda.sse_per_bit_q16(),
+                1,
+            );
+            if let Some(&part) = ranked.first() {
+                choice.tx_partition = part;
+            }
+        }
+        coder.scratch[0] = residual;
+    }
     Ok(choice)
 }
 

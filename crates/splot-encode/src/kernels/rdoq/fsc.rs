@@ -17,6 +17,7 @@ use crate::encoder_syntax::{FSC_MAX_LEVEL, type_scan};
 use crate::kernels::{EncoderKernels, KernelError};
 use crate::rd::Bits;
 use fearless_simd::{Simd, SimdBase, SimdInt, SimdNarrow, i32x4, i32x8};
+use splot_core::coefficient::NUM_BASE_LEVELS;
 use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::tile_payload::cdf::coeff_context::coeff_base_bob_ctx;
 
@@ -188,7 +189,7 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
         let candidate = |level: u32| {
             let own = level.min(FSC_MAX_LEVEL) as u8;
             let mut rate = costs.level(own, left, up);
-            let (mut next, mut error) = (remainder, 0);
+            let (mut next, mut error, mut dq) = (remainder, 0, 0);
             if level > 0 {
                 let context = SIGN_CONTEXTS[usize::from(level > 3)][(sum + 3) as usize];
                 rate += costs.sign[usize::from(context)][usize::from(negative)];
@@ -197,11 +198,17 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
                     rate += golomb_bits(rest, remainder);
                     next = (rest + remainder) >> 1;
                 }
-                let sample = i64::from(if level == nearest {
-                    dequant[pos].unsigned_abs()
+                let signed = if negative {
+                    -(level as i32)
                 } else {
-                    quantizer.dequant_at(pos, level as i32).unsigned_abs()
-                });
+                    level as i32
+                };
+                dq = if level == nearest {
+                    dequant[pos]
+                } else {
+                    quantizer.dequant_at(pos, signed)
+                };
+                let sample = i64::from(dq.unsigned_abs());
                 error = sample * (sample - 2 * magnitude);
             }
             let mut both = rate;
@@ -211,19 +218,30 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
             if let Some((below, before)) = around[1] {
                 both += costs.level(below, before, own);
             }
-            (price(i64::from(both), error), level, rate, error, next)
+            (price(i64::from(both), error), level, rate, error, next, dq)
         };
         let mut best = candidate(nearest);
-        for level in [Some(nearest - 1), (nearest == 2).then_some(0)]
-            .into_iter()
-            .flatten()
+        let cliff = if nearest <= 5 {
+            NUM_BASE_LEVELS
+        } else if nearest <= 8 {
+            FSC_MAX_LEVEL - 1
+        } else {
+            nearest - 2
+        };
+        for level in [
+            Some(nearest - 1),
+            (nearest >= 3 && cliff < nearest - 1).then_some(cliff),
+            (nearest >= 2).then_some(0),
+        ]
+        .into_iter()
+        .flatten()
         {
             let other = candidate(level);
             if other.0 < best.0 {
                 best = other;
             }
         }
-        let (_, level, rate, error, next) = best;
+        let (_, level, rate, error, next, dq) = best;
         remainder = next;
         if level != nearest {
             grid[at] = level.min(FSC_MAX_LEVEL) as u8;
@@ -232,6 +250,7 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
             } else {
                 level as i32
             };
+            dequant[pos] = dq;
         }
         if level > 0 {
             signs[at] = if negative { -1 } else { 1 };
@@ -257,11 +276,14 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
     let start = start.filter(|start| total + start.0 < price(i64::from(empty), 0));
     let Some((_, first, own, before)) = start else {
         levels.fill(0);
+        dequant.fill(0);
         return Ok((0, Some((Bits(u64::from(empty)), 0))));
     };
     if before.levels > 0 {
         for &pos in &scan[..first] {
-            levels[usize::from(pos)] = 0;
+            let p = usize::from(pos);
+            levels[p] = 0;
+            dequant[p] = 0;
         }
     }
     let rate = (sums.rate - before.rate).saturating_add_signed(own);

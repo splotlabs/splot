@@ -34,9 +34,9 @@ use crate::mode_decision::{
 pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
 pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
-pub(crate) use zero::FastZeroCache;
 #[cfg(test)]
-pub(crate) use zero::{EMPTY_BLOCKS, SPARSE_TCQ};
+pub(crate) use zero::EMPTY_BLOCKS;
+pub(crate) use zero::FastZeroCache;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -2065,7 +2065,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 self.inputs,
                 &leaf,
             )?;
-            let tx_split = lw.min(lh) >= 8
+            let tx_split = lw.max(lh) >= 8
                 && self
                     .inputs
                     .preset
@@ -2122,46 +2122,113 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             )?;
             if best_coded
                 && tx_split
-                && (best_choice.inter_pred().is_none()
-                    || (self.inputs.preset.inter_tx_split > 0
-                        && best_rd.distortion > area.saturating_mul(24)))
+                && (best_choice.inter_pred().is_none() || self.inputs.preset.inter_tx_split > 0)
                 && let Ok(parts) = self.syntax.luma_tx_partitions(&leaf)
-                && let Some(&tx_part) = parts.iter().find(|&&p| p == TxPartition::Split)
+                && parts.len() >= 2
             {
-                let split_cand = LeafChoice {
-                    tx_partition: tx_part,
-                    ..best_choice
-                };
                 if best_snap.is_none() {
                     best_snap = Some(self.save(node, before.or(Some(&start)))?);
                 }
                 self.restore(&start)?;
-                let rival = self.rival(best_rd, 0);
-                let prev_cand = self.coder.candidate;
-                self.coder.candidate = true;
-                let res = self.code_leaf_against(node, split_cand, rival);
-                self.coder.candidate = prev_cand;
-                let rd = match res {
-                    Err(TileWriterError::Beaten) => None,
-                    res => codable(res)?,
+                let mut residual = core::mem::take(&mut self.coder.scratch[0]);
+                let extracted = crate::tx_partition::choice_luma_residual(
+                    self.syntax,
+                    &leaf,
+                    best_choice,
+                    &mut residual,
+                )?;
+                let part_costs =
+                    crate::tx_partition::luma_tx_partition_costs(self.syntax, &leaf, &parts)?;
+                let ranked = if extracted {
+                    crate::tx_partition::rank_tx_partitions(
+                        (&residual, lw, (lw, lh)),
+                        &parts,
+                        &part_costs,
+                        self.lambda.sse_per_bit_q16(),
+                        2,
+                    )
+                } else {
+                    splot_core::tile::InlineVec::empty(TxPartition::None)
                 };
-                if let Some(rd) = rd {
-                    let j = rd.cost(self.lambda);
-                    if let Some(trace) = &mut self.coder.trace {
-                        trace.mode_trial(
-                            &leaf,
-                            split_cand,
-                            (0..3, ModeStage::Deadzone),
-                            (rd, self.lambda),
-                        );
+                self.coder.scratch[0] = residual;
+                for &tx_part in &*ranked {
+                    if tx_part == best_choice.tx_partition {
+                        continue;
                     }
-                    if j < best_rd.cost(self.lambda) {
-                        best_rd = rd;
-                        best_choice = split_cand;
-                        best_coded = self.coded;
-                        best_snap = None;
-                        best_trial = Some(recorded);
+                    let split_cand = LeafChoice {
+                        tx_partition: tx_part,
+                        ..best_choice
+                    };
+                    if best_snap.is_none() {
+                        best_snap = Some(self.save(node, before.or(Some(&start)))?);
                     }
+                    self.restore(&start)?;
+                    let rival = self.rival(best_rd, 0);
+                    let p_idx = parts.iter().position(|&p| p == tx_part).unwrap_or(0);
+                    let p_cost = part_costs.get(p_idx).copied().unwrap_or(0);
+                    let total_luma = crate::tx_partition::partition_subblock_count(tx_part);
+                    let rd = if self.coder.trace.is_none() && total_luma > 1 {
+                        let prev_cand = self.coder.candidate;
+                        self.coder.candidate = true;
+                        let mut sink = RateSink::adapting();
+                        let res = {
+                            let mut cutoff = crate::tx_partition::SubBlockCutoff::new(
+                                self.coder,
+                                self.lambda,
+                                best_rd.cost(self.lambda),
+                                p_cost,
+                                total_luma,
+                            );
+                            let mut walk = Walk::trial(self.syntax, &mut sink);
+                            walk.rival = rival;
+                            walk.write_leaf(&leaf, split_cand, &mut cutoff, 0..3)
+                                .map(|blocks| (blocks, walk.coded, walk.distortion))
+                        };
+                        self.coder.candidate = prev_cand;
+                        match res {
+                            Ok((blocks, coded, dist)) => {
+                                self.coded = coded;
+                                let distortion = match dist {
+                                    Some(d) => d,
+                                    None => leaf_distortion(self.syntax, &blocks)?,
+                                };
+                                Some(RdCost {
+                                    distortion,
+                                    rate: sink.bits,
+                                })
+                            }
+                            Err(TileWriterError::Beaten) => None,
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        let prev_cand = self.coder.candidate;
+                        self.coder.candidate = true;
+                        let res = self.code_leaf_against(node, split_cand, rival);
+                        self.coder.candidate = prev_cand;
+                        match res {
+                            Err(TileWriterError::Beaten) => None,
+                            res => codable(res)?,
+                        }
+                    };
+                    if let Some(rd) = rd {
+                        let j = rd.cost(self.lambda);
+                        if let Some(trace) = &mut self.coder.trace {
+                            trace.mode_trial(
+                                &leaf,
+                                split_cand,
+                                (0..3, ModeStage::Deadzone),
+                                (rd, self.lambda),
+                            );
+                        }
+                        if j < best_rd.cost(self.lambda) {
+                            best_rd = rd;
+                            best_choice = split_cand;
+                            best_coded = self.coded;
+                            best_snap = None;
+                            best_trial = Some(recorded);
+                        }
+                    }
+                    recorded += 1;
                 }
             }
             if let Some(trace) = &mut self.coder.trace {
@@ -2174,17 +2241,94 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             self.coded = best_coded;
             (best_rd, best_choice, best_snap)
         } else {
+            let (lw, lh) = leaf.dimensions()?;
+            let allow_tx_split = lw.max(lh) >= 8
+                && self
+                    .inputs
+                    .preset
+                    .tx_partition_search
+                    .at(self.inputs.context)
+                && !self.syntax.dpcm_allowed();
+            let parts = if allow_tx_split {
+                self.syntax.luma_tx_partitions(&leaf)?
+            } else {
+                Vec::new()
+            };
+            let start = if parts.len() >= 2 {
+                Some(self.save_leaf_start(node, before)?)
+            } else {
+                None
+            };
             let mut choice = choose_leaf(self.syntax, self.coder, self.lambda, self.inputs, &leaf)?;
             if let Some(prediction) = choice.inter_pred() {
                 choice.prediction = crate::tile_writer::LeafPrediction::Inter(
                     crate::tile_writer::snap_prediction(self.syntax, &leaf, prediction)?,
                 );
             }
+            let can_split = parts.len() >= 2
+                && (choice.inter_pred().is_none() || self.inputs.preset.inter_tx_split > 0)
+                && choice.intra_modes().palette.is_none()
+                && !choice.intra_modes().fsc
+                && choice.intrabc_modes().is_none();
+            let start = start.filter(|_| can_split);
             let prev_cand = self.coder.candidate;
             self.coder.candidate = true;
-            let rd_cost = self.code_leaf(node, choice);
+            let mut best_rd = self.code_leaf(node, choice)?;
+            let mut best_choice = choice;
+            let mut best_coded = self.coded;
+            let mut best_snap = None;
+            if best_coded && let Some(start) = &start {
+                let end_snap = self.save(node, before.or(Some(start)))?;
+                self.restore(start)?;
+                let alt_part = if choice.tx_partition != TxPartition::None {
+                    Some(TxPartition::None)
+                } else {
+                    let mut residual = core::mem::take(&mut self.coder.scratch[0]);
+                    let extracted = crate::tx_partition::choice_luma_residual(
+                        self.syntax,
+                        &leaf,
+                        choice,
+                        &mut residual,
+                    )?;
+                    let part_costs =
+                        crate::tx_partition::luma_tx_partition_costs(self.syntax, &leaf, &parts)?;
+                    let picked = if extracted {
+                        let ranked = crate::tx_partition::rank_tx_partitions(
+                            (&residual, lw, (lw, lh)),
+                            &parts,
+                            &part_costs,
+                            self.lambda.sse_per_bit_q16(),
+                            1,
+                        );
+                        ranked.first().copied().filter(|&p| p != TxPartition::None)
+                    } else {
+                        None
+                    };
+                    self.coder.scratch[0] = residual;
+                    picked
+                };
+                if let Some(alt_part) = alt_part {
+                    self.restore(start)?;
+                    let alt_choice = LeafChoice {
+                        tx_partition: alt_part,
+                        ..choice
+                    };
+                    if let Ok(alt_rd) = self.code_leaf(node, alt_choice)
+                        && alt_rd.cost(self.lambda) < best_rd.cost(self.lambda)
+                    {
+                        best_rd = alt_rd;
+                        best_choice = alt_choice;
+                        best_coded = self.coded;
+                    } else {
+                        best_snap = Some(end_snap);
+                    }
+                } else {
+                    best_snap = Some(end_snap);
+                }
+            }
             self.coder.candidate = prev_cand;
-            (rd_cost?, choice, None)
+            self.coded = best_coded;
+            (best_rd, best_choice, best_snap)
         };
         self.parts().keep_leaf(&leaf, choice);
         Ok((rd_cost, choice, end))

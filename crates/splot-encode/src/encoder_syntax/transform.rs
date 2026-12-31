@@ -16,6 +16,9 @@ use splot_core::tables::conversion::{
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
 use splot_recon::SecondaryInverseTransform;
 
+use crate::rd::coeff_rate::{EobPolicy, RowCaches, clamp_rate};
+use crate::rd::{Bits, symbol_cost};
+
 use super::{
     EncoderSyntaxError, IntraTileSyntax, LeafBlock, Result, TransformBlock, TxType, rule, tx_log2,
 };
@@ -25,9 +28,9 @@ use splot_decode::codec_shared::tile_payload::CoeffBlock;
 use splot_decode::codec_shared::tile_payload::general_intra_residual::reconstruct::resolve_secondary_inverse_transform;
 use splot_decode::codec_shared::tile_payload::general_intra_residual::{
     GeneralIntraResidualError, IST_DIR_SIZE, IntraIstSyntax, LumaCoeffBlock,
-    LumaTransformPartitionContext, TX_SET_HIGH_32, TX_SET_HIGH_64, TX_SET_INTRA_2, TX_SET_WIDE_32,
-    TX_SET_WIDE_64, TransformTool, block_size_table_usize, dct_forced, inter_tx_type_symbols,
-    ist_eob_limit, long_tx_set_shape, long_tx_type_from_index,
+    LumaTransformPartitionContext, LumaTransformTypeContext, TX_SET_HIGH_32, TX_SET_HIGH_64,
+    TX_SET_INTRA_2, TX_SET_WIDE_32, TX_SET_WIDE_64, TransformTool, block_size_table_usize,
+    dct_forced, inter_tx_type_symbols, ist_eob_limit, long_tx_set_shape, long_tx_type_from_index,
     luma_transform_records_for_partition, luma_tx_partition_allows, md_idx_luma_tx_type,
     transform_set_from_flags,
 };
@@ -307,6 +310,333 @@ impl IntraTileSyntax {
         Ok(())
     }
 
+    /// Frozen transform-type and IST eligibility and symbol rates by `eob` for
+    /// `tx`, matching [`Self::code_luma_tx_type`] bit-for-bit.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for an invalid transform size or
+    /// unsupported transform type/IST state.
+    #[cfg(test)]
+    pub(crate) fn eob_policy(&mut self, tx: &TransformBlock) -> Result<EobPolicy> {
+        if tx.plane > 0 || self.uses_fsc(tx) {
+            return Ok(EobPolicy::UNCONSTRAINED);
+        }
+        self.without_cdf_journal(|syntax| syntax.luma_eob_policy(tx, true, None))
+    }
+
+    /// Quantizer-side EOB policy for `tx`: skips `SecTxType = 0` lookup when `tx.ist == Ist::OFF`.
+    pub(crate) fn quant_eob_policy(
+        &mut self,
+        tx: &TransformBlock,
+        cache: &mut RowCaches,
+    ) -> Result<EobPolicy> {
+        if tx.plane > 0 || self.uses_fsc(tx) {
+            return Ok(EobPolicy::UNCONSTRAINED);
+        }
+        let is_inter = self.leaf_is_inter();
+        if !is_inter
+            && self.tools.reduced_tx_set == 2
+            && !self.tools.lossless
+            && tx.ist == Ist::OFF
+            && tx.tx_type == TxType::DctDct
+        {
+            return Ok(EobPolicy::UNCONSTRAINED);
+        }
+        self.without_cdf_journal(|syntax| {
+            syntax.luma_eob_policy(tx, tx.ist != Ist::OFF, Some(cache))
+        })
+    }
+
+    fn luma_eob_policy(
+        &mut self,
+        tx: &TransformBlock,
+        compute_ist: bool,
+        cache: Option<&mut RowCaches>,
+    ) -> Result<EobPolicy> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (adj_w, adj_h) = (log2_w.min(5), log2_h.min(5));
+        let max_diag = (1usize << adj_w) + (1usize << adj_h) - 4;
+        let is_inter_luma = self.leaf_is_inter();
+        let lossy = !self.tools.lossless && !self.planned_fsc();
+
+        let (eob_1_allowed, type_cost_eob1) = if lossy && !is_inter_luma {
+            (tx.tx_type == TxType::DctDct, 0)
+        } else if self
+            .inferred_luma_tx_type(tx, 1)?
+            .is_none_or(|t| t == tx.tx_type)
+        {
+            match self.luma_type_steps(tx, 1, tx.tx_type)? {
+                Some(steps) => (true, self.tx_steps_cost(steps)?),
+                None => (false, 0),
+            }
+        } else {
+            (false, 0)
+        };
+        let type_cost_gt1 = if is_inter_luma {
+            if lossy && tx.tx_type == TxType::DctDct && self.lossy_tx_set(tx, 3)?.1 {
+                [0; 3]
+            } else if lossy && let Some(cache) = cache {
+                let costs = self.cached_inter_tx_type_costs(tx, cache)?;
+                let idx = tx.tx_type as usize;
+                if costs[0][idx] == u32::MAX {
+                    return Err(EncoderSyntaxError::Unsupported(
+                        "luma transform type for this block and eob",
+                    ));
+                }
+                [costs[0][idx], costs[1][idx], costs[2][idx]]
+            } else {
+                [
+                    self.primary_tx_type_cost(tx, 3)?,
+                    self.primary_tx_type_cost(tx, 2)?,
+                    self.primary_tx_type_cost(tx, 1usize << (adj_w + adj_h))?,
+                ]
+            }
+        } else if lossy && tx.tx_type == TxType::DctDct && self.lossy_tx_set(tx, 2)?.1 {
+            [0; 3]
+        } else if lossy {
+            let cost = if let Some(cache) = cache {
+                self.cached_intra_tx_type_cost(tx, cache)?
+            } else {
+                self.primary_tx_type_cost(tx, 2)?
+            };
+            [cost; 3]
+        } else {
+            [self.primary_tx_type_cost(tx, 2)?; 3]
+        };
+
+        let ist_required = tx.ist != Ist::OFF;
+        let ist_min = if is_inter_luma { 4 } else { 2 };
+        let ist_enabled = if is_inter_luma {
+            self.tools.enable_inter_ist
+        } else {
+            self.tools.enable_intra_ist
+        };
+        let (ist_cost, ist_min_eob, ist_max_eob) =
+            if (compute_ist || ist_required) && ist_enabled && self.ist_coded(tx, ist_min)? {
+                let ist = tx.ist;
+                if ist.sec_tx_type > 3 || (ist.sec_tx_type > 0 && ist.set >= self.ist_sets(tx)?) {
+                    return Err(EncoderSyntaxError::Unsupported("IST type or set"));
+                }
+                let row = TileCdfSelector::SecTxType {
+                    is_inter: usize::from(is_inter_luma),
+                    tx_size_sqr: tx_size_sqr(tx.tx_size)?,
+                };
+                let mut bits = symbol_cost(self.tile_row(row)?, ist.sec_tx_type.into());
+                if ist.sec_tx_type > 0 && !is_inter_luma {
+                    bits += symbol_cost(self.tile_row(Self::ist_set_row(tx)?)?, ist.set.into());
+                }
+                let max_eob =
+                    ist_eob_limit(tx.tx_size, tx.tx_type as usize).map_err(rule("IST limit"))?;
+                (clamp_rate(bits), ist_min, max_eob)
+            } else {
+                (0, usize::MAX, 0)
+            };
+
+        Ok(EobPolicy {
+            eob_1_allowed,
+            type_cost_eob1,
+            type_cost_gt1,
+            tx_width_log2: adj_w,
+            max_diag,
+            is_inter_luma,
+            ist_cost,
+            ist_min_eob,
+            ist_max_eob,
+            ist_required,
+        })
+    }
+
+    /// Cached intra luma transform-type symbol costs for `tx` over all 16 `TxType` indices.
+    pub(crate) fn cached_intra_tx_type_costs(
+        &mut self,
+        tx: &TransformBlock,
+        cache: &mut RowCaches,
+    ) -> Result<[u32; 16]> {
+        let (tx_set, forced) = self.lossy_tx_set(tx, 2)?;
+        if forced {
+            let mut costs = [u32::MAX; 16];
+            costs[TxType::DctDct as usize] = 0;
+            return Ok(costs);
+        }
+        let context = self.planned_luma_context()?;
+        let key = (tx.tx_size, tx_set, context);
+        if let Some((cached_key, costs)) = cache.intra_tx_costs
+            && cached_key == key
+        {
+            return Ok(costs);
+        }
+        let costs = self.intra_tx_type_costs(tx, tx_set, context)?;
+        cache.intra_tx_costs = Some((key, costs));
+        Ok(costs)
+    }
+
+    /// Cached inter luma transform-type symbol costs across `diag_ctx in 0..=2`.
+    pub(crate) fn cached_inter_tx_type_costs(
+        &mut self,
+        tx: &TransformBlock,
+        cache: &mut RowCaches,
+    ) -> Result<[[u32; 16]; 3]> {
+        let (tx_set, forced) = self.lossy_tx_set(tx, 3)?;
+        if forced {
+            let mut row = [u32::MAX; 16];
+            row[TxType::DctDct as usize] = 0;
+            return Ok([row; 3]);
+        }
+        let key = (tx_set, tx_size_sqr(tx.tx_size)?);
+        if let Some((cached_key, costs)) = cache.inter_tx_costs
+            && cached_key == key
+        {
+            return Ok(costs);
+        }
+        let costs = self.inter_tx_type_costs(tx, tx_set)?;
+        cache.inter_tx_costs = Some((key, costs));
+        Ok(costs)
+    }
+
+    fn cached_intra_tx_type_cost(
+        &mut self,
+        tx: &TransformBlock,
+        cache: &mut RowCaches,
+    ) -> Result<u32> {
+        let costs = self.cached_intra_tx_type_costs(tx, cache)?;
+        let cost = costs[tx.tx_type as usize];
+        if cost == u32::MAX {
+            return Err(EncoderSyntaxError::Unsupported(
+                "luma transform type for this block and eob",
+            ));
+        }
+        Ok(cost)
+    }
+
+    /// Inter luma transform-type symbol costs for `tx` across all 3 `diag_ctx` values (`[0, 1, 2]`).
+    pub(crate) fn inter_tx_type_costs(
+        &mut self,
+        tx: &TransformBlock,
+        tx_set: usize,
+    ) -> Result<[[u32; 16]; 3]> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (adj_w, adj_h) = (log2_w.min(5), log2_h.min(5));
+        let probes = [3usize, 2, 1usize << (adj_w + adj_h)];
+        let mut out = [[u32::MAX; 16]; 3];
+        for (ctx, probe) in probes.into_iter().enumerate() {
+            let mut row_error = None;
+            let mut step_error = None;
+            let mut entries = [(NO_STEPS, 0usize); 16];
+            let mut count = 0usize;
+            inter_tx_type_symbols(
+                tx.tx_size,
+                tx_set,
+                probe,
+                |row| {
+                    self.arity(row).unwrap_or_else(|e| {
+                        row_error.get_or_insert(e);
+                        0
+                    })
+                },
+                |tx_type, steps| {
+                    if let Ok(kind) = super::intra::tx_type_from_value(tx_type)
+                        && count < 16
+                    {
+                        match inline_steps(steps) {
+                            Ok(s) => {
+                                entries[count] = (s, kind as usize);
+                                count += 1;
+                            }
+                            Err(e) => {
+                                step_error.get_or_insert(e);
+                            }
+                        }
+                    }
+                },
+            )
+            .map_err(rule("transform type"))?;
+            if let Some(e) = row_error.or(step_error) {
+                return Err(e);
+            }
+            for &(steps, idx) in &entries[..count] {
+                if out[ctx][idx] == u32::MAX {
+                    out[ctx][idx] = self.tx_steps_cost(steps)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn intra_tx_type_costs(
+        &mut self,
+        tx: &TransformBlock,
+        tx_set: usize,
+        context: LumaTransformTypeContext,
+    ) -> Result<[u32; 16]> {
+        let mut costs = [u32::MAX; 16];
+        let tx_size_sqr = tx_size_sqr(tx.tx_size)?;
+        if matches!(
+            tx_set,
+            TX_SET_WIDE_64 | TX_SET_HIGH_64 | TX_SET_WIDE_32 | TX_SET_HIGH_32
+        ) {
+            let shape = long_tx_set_shape(tx_set);
+            let long_side = if shape.long_side_dct_is_forced {
+                [Bits::default(); 2]
+            } else {
+                let row = self.tile_row(TileCdfSelector::IsLongSideDct { is_inter: 0 })?;
+                [symbol_cost(row, 0), symbol_cost(row, 1)]
+            };
+            let cdf = self.tile_row(TileCdfSelector::IntraTxTypeLong { tx_size_sqr })?;
+            let arity = cdf.len().saturating_sub(1);
+            for is_long_side_dct in [1, 0] {
+                if shape.long_side_dct_is_forced && is_long_side_dct == 0 {
+                    continue;
+                }
+                for index in 0..arity {
+                    let kind = super::intra::tx_type_from_value(long_tx_type_from_index(
+                        shape,
+                        is_long_side_dct,
+                        index,
+                    ))?;
+                    let slot = &mut costs[kind as usize];
+                    if *slot == u32::MAX {
+                        *slot = clamp_rate(long_side[is_long_side_dct] + symbol_cost(cdf, index));
+                    }
+                }
+            }
+        } else {
+            let row = if tx_set == TX_SET_INTRA_2 {
+                TileCdfSelector::IntraTxTypeSet2 { tx_size_sqr }
+            } else {
+                TileCdfSelector::IntraTxTypeSet1 { tx_size_sqr }
+            };
+            let cdf = self.tile_row(row)?;
+            let arity = cdf.len().saturating_sub(1);
+            for index in 0..arity {
+                let tx_type = md_idx_luma_tx_type(tx.tx_size, context, index)
+                    .map_err(rule("transform type"))?;
+                let kind = super::intra::tx_type_from_value(tx_type)?;
+                let slot = &mut costs[kind as usize];
+                if *slot == u32::MAX {
+                    *slot = clamp_rate(symbol_cost(cdf, index));
+                }
+            }
+        }
+        Ok(costs)
+    }
+
+    fn primary_tx_type_cost(&mut self, tx: &TransformBlock, eob: usize) -> Result<u32> {
+        let steps =
+            self.luma_type_steps(tx, eob, tx.tx_type)?
+                .ok_or(EncoderSyntaxError::Unsupported(
+                    "luma transform type for this block and eob",
+                ))?;
+        self.tx_steps_cost(steps)
+    }
+
+    fn tx_steps_cost(&mut self, steps: Steps) -> Result<u32> {
+        let mut bits = Bits::default();
+        for (selector, value) in steps.into_iter().flatten() {
+            bits += symbol_cost(self.tile_row(selector)?, value);
+        }
+        Ok(clamp_rate(bits))
+    }
+
     /// The `most_probable_stx_set` values luma block `tx` can code; one for
     /// an inter block, which codes none.
     ///
@@ -480,8 +810,13 @@ impl IntraTileSyntax {
             return Ok(Some(steps));
         }
         if allow_horz && allow_vert {
+            let max_sym = if self.tools.reduced_tx_part_set {
+                4
+            } else {
+                u8::MAX
+            };
             let Some(symbol) =
-                (0..=u8::MAX).find(|&s| TxPartition::from_partition_type_symbol(s) == partition)
+                (0..=max_sym).find(|&s| TxPartition::from_partition_type_symbol(s) == partition)
             else {
                 return Ok(None);
             };
@@ -698,6 +1033,18 @@ impl IntraTileSyntax {
         Ok(out)
     }
 
+    /// Whether TCQ is enabled on the current frame.
+    #[must_use]
+    pub(crate) const fn tcq_enabled(&self) -> bool {
+        self.tools.tcq
+    }
+
+    /// Whether intra secondary transforms (`enable_intra_ist`) are enabled on the sequence.
+    #[must_use]
+    pub(crate) const fn intra_ist_enabled(&self) -> bool {
+        self.tools.enable_intra_ist
+    }
+
     /// The number of symbols a CDF row codes.
     fn arity(&mut self, selector: TileCdfSelector) -> Result<usize> {
         let row = self.cdfs.row_mut(selector);
@@ -745,5 +1092,82 @@ const fn fsc_rows(selector: TileCdfSelector) -> TileCdfSelector {
             }
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameTiles, KeyFrameTxParams,
+        build_encoder_sequence_header, build_key_frame_header,
+    };
+    use crate::test_support::refs_for;
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+    #[test]
+    fn reduced_tx_part_set_rejects_five_way_partitions() {
+        for reduced in [false, true] {
+            let seq = build_encoder_sequence_header(&EncoderStreamParams {
+                width: 64,
+                height: 64,
+                bit_depth: BitDepthIdc::Eight,
+                chroma: ChromaFormatIdc::Yuv420,
+                sb_size: SuperblockSize::Block64x64,
+                tools: EncoderToolFlags {
+                    reduced_tx_part_set: reduced,
+                    ..EncoderToolFlags::default()
+                },
+            })
+            .unwrap();
+            let refs = refs_for(&seq);
+            let frame = build_key_frame_header(
+                &seq,
+                100,
+                0,
+                &crate::headers::FrameFilterParams::default(),
+                KeyFrameTxParams {
+                    tx_mode: splot_core::headers::frame::TxMode::Select,
+                    ..KeyFrameTxParams::default()
+                },
+                &FrameTiles::default(),
+            )
+            .unwrap();
+            let mut syntax = IntraTileSyntax::new(&seq, &frame, &refs, 0).unwrap();
+            let root = syntax.superblock_root(0, 0);
+            syntax.begin_superblock(root);
+            let mut node = root;
+            for part in [
+                super::super::Partition::Horz,
+                super::super::Partition::Vert,
+                super::super::Partition::Horz,
+                super::super::Partition::Vert,
+            ] {
+                node = syntax.children(node, part).unwrap()[0];
+            }
+            let leaf = syntax.leaf(node).unwrap();
+            let _ = syntax
+                .plan_leaf(&leaf, super::super::IntraModes::DC)
+                .unwrap();
+            for part in [
+                TxPartition::Split,
+                TxPartition::Horz,
+                TxPartition::Vert,
+                TxPartition::Horz4,
+                TxPartition::Vert4,
+            ] {
+                assert!(
+                    syntax.tx_partition_steps(&leaf, part).unwrap().is_some(),
+                    "reduced={reduced} must allow {part:?}"
+                );
+            }
+            for part in [TxPartition::Horz5, TxPartition::Vert5] {
+                assert_eq!(
+                    syntax.tx_partition_steps(&leaf, part).unwrap().is_some(),
+                    !reduced,
+                    "reduced={reduced} handling for {part:?}"
+                );
+            }
+        }
     }
 }

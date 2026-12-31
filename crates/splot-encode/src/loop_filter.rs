@@ -131,6 +131,7 @@ pub(crate) struct FrameDecisions {
     superblocks: Vec<(SuperblockDecision, Option<u32>)>,
     transforms: Vec<(TransformDecision, Option<usize>)>,
     palette_maps: Vec<Vec<u8>>,
+    inter_leaf_skips: Vec<bool>,
     skip_recording: bool,
     warp_leaves: usize,
     inter_leaves: usize,
@@ -181,6 +182,7 @@ impl FrameDecisions {
             coder,
             transforms: &mut self.transforms,
             palette_maps: &mut self.palette_maps,
+            inter_leaf_skips: &mut self.inter_leaf_skips,
             last_eob: None,
         }
     }
@@ -219,7 +221,11 @@ impl FrameDecisions {
         write: bool,
     ) -> core::result::Result<(), TileWriterError> {
         if let Some(coded) = coded {
-            let mut replay = Replay::new(&coded.transforms, &coded.palette_maps);
+            let mut replay = Replay::new(
+                &coded.transforms,
+                &coded.palette_maps,
+                &coded.inter_leaf_skips,
+            );
             let entry = (decision, qindex, None);
             self.record_superblock(writer, entry, &mut replay, write)?;
             return replay.finish();
@@ -255,6 +261,7 @@ impl FrameDecisions {
             coder,
             transforms: &mut self.transforms,
             palette_maps: &mut self.palette_maps,
+            inter_leaf_skips: &mut self.inter_leaf_skips,
             last_eob: None,
         };
         if write {
@@ -278,6 +285,7 @@ impl FrameDecisions {
             &committed.superblocks,
             &committed.transforms,
             &committed.palette_maps,
+            &committed.inter_leaf_skips,
         )?;
         self.extend(committed);
         Ok(())
@@ -288,6 +296,7 @@ impl FrameDecisions {
         self.superblocks.extend(other.superblocks);
         self.transforms.extend(other.transforms);
         self.palette_maps.extend(other.palette_maps);
+        self.inter_leaf_skips.extend(other.inter_leaf_skips);
     }
 
     /// Writes the kept decisions again through `writer`.
@@ -297,6 +306,7 @@ impl FrameDecisions {
             &self.superblocks,
             &self.transforms,
             &self.palette_maps,
+            &self.inter_leaf_skips,
         )
     }
 
@@ -305,8 +315,9 @@ impl FrameDecisions {
         superblocks: &[(SuperblockDecision, Option<u32>)],
         transforms: &[(TransformDecision, Option<usize>)],
         palette_maps: &[Vec<u8>],
+        inter_leaf_skips: &[bool],
     ) -> core::result::Result<(), TileWriterError> {
-        let mut replay = Replay::new(transforms, palette_maps);
+        let mut replay = Replay::new(transforms, palette_maps, inter_leaf_skips);
         for (decision, qindex) in superblocks {
             if let Some(qindex) = *qindex {
                 writer.set_superblock_qindex(qindex)?;
@@ -323,6 +334,7 @@ pub(crate) struct Recording<'a, C> {
     coder: &'a mut C,
     transforms: &'a mut Vec<(TransformDecision, Option<usize>)>,
     palette_maps: &'a mut Vec<Vec<u8>>,
+    inter_leaf_skips: &'a mut Vec<bool>,
     last_eob: Option<usize>,
 }
 
@@ -450,12 +462,27 @@ impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
         );
         Ok(decisions)
     }
+
+    fn check_inter_leaf_skip(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        leaf: &LeafBlock,
+        tx_partition: crate::encoder_syntax::TxPartition,
+        blocks: (&[TransformBlock], &[Vec<i32>], &[usize]),
+    ) -> core::result::Result<bool, TileWriterError> {
+        let skip = self
+            .coder
+            .check_inter_leaf_skip(syntax, leaf, tx_partition, blocks)?;
+        self.inter_leaf_skips.push(skip);
+        Ok(skip)
+    }
 }
 
 /// Replays the kept transform decisions and palette maps in coding order.
 struct Replay<'a> {
     transforms: core::slice::Iter<'a, (TransformDecision, Option<usize>)>,
     palette_maps: core::slice::Iter<'a, Vec<u8>>,
+    inter_leaf_skips: core::slice::Iter<'a, bool>,
     last_eob: Option<usize>,
 }
 
@@ -463,17 +490,22 @@ impl<'a> Replay<'a> {
     fn new(
         transforms: &'a [(TransformDecision, Option<usize>)],
         palette_maps: &'a [Vec<u8>],
+        inter_leaf_skips: &'a [bool],
     ) -> Self {
         Self {
             transforms: transforms.iter(),
             palette_maps: palette_maps.iter(),
+            inter_leaf_skips: inter_leaf_skips.iter(),
             last_eob: None,
         }
     }
 
     /// Checks that the coding used every kept decision.
     fn finish(mut self) -> core::result::Result<(), TileWriterError> {
-        if self.transforms.next().is_some() || self.palette_maps.next().is_some() {
+        if self.transforms.next().is_some()
+            || self.palette_maps.next().is_some()
+            || self.inter_leaf_skips.next().is_some()
+        {
             return Err(TileWriterError::Shape("replayed transform count"));
         }
         Ok(())
@@ -538,6 +570,19 @@ impl ResidualCoder for Replay<'_> {
         out: &mut Vec<i32>,
     ) -> core::result::Result<(TxType, crate::encoder_syntax::Ist, u8), TileWriterError> {
         self.code_into(syntax, tx, out)
+    }
+
+    fn check_inter_leaf_skip(
+        &mut self,
+        _syntax: &mut IntraTileSyntax,
+        _leaf: &LeafBlock,
+        _tx_partition: crate::encoder_syntax::TxPartition,
+        _blocks: (&[TransformBlock], &[Vec<i32>], &[usize]),
+    ) -> core::result::Result<bool, TileWriterError> {
+        self.inter_leaf_skips
+            .next()
+            .copied()
+            .ok_or(TileWriterError::Shape("replayed inter leaf skip count"))
     }
 }
 

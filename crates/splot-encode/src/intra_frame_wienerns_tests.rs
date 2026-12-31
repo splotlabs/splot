@@ -351,7 +351,7 @@ fn all_refs_stream(threads: usize, all_refs: bool) -> (Vec<Vec<u8>>, Vec<u8>, Ve
     let frames = [
         panning_frame(&config, 0),
         SourceFrame::new(&config, 1, flat_planes).unwrap(),
-        panning_frame(&config, 3),
+        panning_frame(&config, 0),
     ];
     let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
     let (mut units, mut recon, mut refs_used) = (Vec::new(), Vec::new(), Vec::new());

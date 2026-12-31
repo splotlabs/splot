@@ -312,6 +312,17 @@ pub(crate) trait ResidualCoder {
         Ok([self.code(syntax, u)?, self.code(syntax, v)?])
     }
 
+    /// Checks if skipping the entire inter leaf saves RD cost over the coded blocks.
+    fn check_inter_leaf_skip(
+        &mut self,
+        _syntax: &mut IntraTileSyntax,
+        _leaf: &LeafBlock,
+        _tx_partition: TxPartition,
+        _blocks: (&[TransformBlock], &[Vec<i32>], &[usize]),
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Runs after the writer reconstructs intra block `tx`, before it predicts
     /// the next block of the leaf.
     fn reconstructed(&mut self, _syntax: &mut IntraTileSyntax, _tx: &TransformBlock) -> Result<()> {

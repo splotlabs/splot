@@ -210,7 +210,7 @@ fn interp_filter_search_placement() {
 }
 
 /// The measured placement of IST (p0 to p8, not in screen rows) and inter DDT
-/// (p0 and p3 to p6).
+/// (p0 to p6).
 #[test]
 fn ist_and_ddt_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
@@ -218,7 +218,39 @@ fn ist_and_ddt_placement() {
         assert_eq!(params.intra_ist_trials > 0, p <= 8);
         let screen = &SCREEN_PRESETS[p];
         assert_eq!((screen.intra_ist_trials, screen.inter_ist_trials), (0, 0));
-        assert_eq!(params.inter_ddt, matches!(p, 0 | 3..=6));
+        assert_eq!(params.inter_ddt, p <= 6);
+    }
+}
+
+#[test]
+fn screen_presets_transform_fields_are_monotone() {
+    let type_work = |p: &PresetParams, context| {
+        let offered = crate::tx_choice::tx_type_candidates(p, context);
+        match p.tx_type_model_keep.at(context) {
+            0 => 3 * offered,
+            keep => offered + 3 * offered.min(usize::from(keep)),
+        }
+    };
+    for pair in SCREEN_PRESETS.windows(2) {
+        let (slow, fast) = (&pair[0], &pair[1]);
+        assert!(
+            PresetContext::ALL
+                .iter()
+                .all(|&at| type_work(fast, at) <= type_work(slow, at))
+        );
+        assert!(fast.tx_eob_skip >= slow.tx_eob_skip);
+        assert!(at_most(
+            &fast.tx_partition_search,
+            &slow.tx_partition_search
+        ));
+        assert!(
+            fast.inter_tx_split == 0
+                || (slow.inter_tx_split != 0 && fast.inter_tx_split >= slow.inter_tx_split)
+        );
+        assert!(fast.reduced_tx_part_set >= slow.reduced_tx_part_set);
+    }
+    for params in &SCREEN_PRESETS[7..=10] {
+        assert_eq!(params.tx_eob_skip, 3);
     }
 }
 

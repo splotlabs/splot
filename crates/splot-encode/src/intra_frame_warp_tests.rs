@@ -490,11 +490,11 @@ fn avm_decodes_warp_streams_like_splot() {
     }
 }
 
-/// A tiled qp-40 stream with `warp_interintra` `level`, `compound_local_warp`
+/// A tiled qp-60 stream with `warp_interintra` `level`, `compound_local_warp`
 /// and every inter candidate in the trials, on `threads` threads, and the
 /// `WARPMV` inter-intra and compound `LOCALWARP` leaves it codes.
 fn warp_tools_stream(level: u8, threads: usize) -> (WarpStream, [usize; 2]) {
-    let mut config = config(136, 72, BitDepth::Eight, 6, 40);
+    let mut config = config(136, 72, BitDepth::Eight, 6, 60);
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
         rows_log2: 0,
