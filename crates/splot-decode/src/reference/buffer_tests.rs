@@ -62,7 +62,7 @@ helpers! {
         Arc::new(CcsoUnitGrid::new(true, 2, [true; 3], blks, 2, 3).unwrap())
     }
     fn rgrid(h: Option<&CcsoGridHandle>) -> Option<&Arc<CcsoUnitGrid>> { h.and_then(CcsoGridHandle::product).and_then(Option::as_ref) }
-    fn ref_err<T>(res: Result<T>, exp: &RefE) { assert!(matches!(res, Err(E::ReferenceState { source }) if source == *exp)); }
+    fn ref_err<T>(res: Result<T>, exp: &RefE) { assert!(matches!(res, Err(E::ReferenceState { source }) if *source == *exp)); }
     fn eq_arc<T>(a: Option<&Arc<T>>, b: &Arc<T>) -> bool { Arc::ptr_eq(a.unwrap(), b) }
 }
 
@@ -197,7 +197,7 @@ test_fns! {
         buf.update(3, &inter_upd(1 << 2), false);
         assert!(!buf.retains(1));
         let cap_err = splot_recon::ReconError::InvalidReferenceStoreCapacity { capacity: 0, max_slots: ReferenceSlot::MAX_SLOTS };
-        assert!(matches!(RuntimeReferenceBuffer::new(0), Err(E::Reconstruction { source }) if source == cap_err));
+        assert!(matches!(RuntimeReferenceBuffer::new(0), Err(E::Reconstruction { source }) if *source == cap_err));
         let mut buf = buf8();
         ref_err(buf.frame_index_for_slot(8), &RefE::SlotOutOfRange { slot: 8, slot_count: 8 });
         ref_err(buf.frame_index_for_slot(0), &RefE::MissingFrame { slot: 0 });

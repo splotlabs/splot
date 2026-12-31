@@ -5,13 +5,15 @@
 
 use splot_core::symbol::SymbolDecoder;
 
-use crate::bitstream::tile_payload::general_intra_residual::GeneralIntraResidualError as E;
+use crate::bitstream::tile_payload::general_intra_residual::{
+    GeneralIntraResidualError, GeneralIntraResidualErrorKind as E,
+};
 
 const MIN_M: u32 = 1;
 const MAX_M: u32 = 6;
 pub const MAX_EXP_GOLOMB_PREFIX_BITS: u32 = 21;
 
-type Res<T> = Result<T, E>;
+type Res<T> = Result<T, GeneralIntraResidualError>;
 
 pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,12 +25,8 @@ pub_structs! {
 }
 
 impl CoeffReadQuantState {
-    pub(crate) const fn new(c: CoeffReadQuantConfig) -> Self {
-        Self {
-            is_hidden: c.is_hidden,
-            allow_tcq: c.allow_tcq,
-            hr_level_avg: c.hr_level_avg,
-        }
+    crate_getters! {
+        pub(crate) const fn new(c: CoeffReadQuantConfig) -> Self => Self { is_hidden: c.is_hidden, allow_tcq: c.allow_tcq, hr_level_avg: c.hr_level_avg };
     }
 
     #[inline]
@@ -40,14 +38,13 @@ impl CoeffReadQuantState {
         level: u32,
         max_level: u32,
     ) -> Res<u32> {
-        let thresh =
-            max_level
-                .checked_sub(u32::from(self.allow_tcq))
-                .ok_or(E::InvalidMaxLevel {
-                    index,
-                    max_level,
-                    allow_tcq: self.allow_tcq,
-                })?;
+        let allow_tcq = self.allow_tcq;
+        let err = E::InvalidMaxLevel {
+            index,
+            max_level,
+            allow_tcq,
+        };
+        let thresh = max_level.checked_sub(u32::from(allow_tcq)).ok_or(err)?;
         if level < thresh {
             Ok(level)
         } else {
@@ -64,13 +61,10 @@ impl CoeffReadQuantState {
         level: u32,
     ) -> Res<u32> {
         let lvl_shift = u32::from(pos == 0 && self.is_hidden);
-        let pred = self.hr_level_avg >> lvl_shift;
-        let m = (if pred == 0 {
-            0
-        } else {
-            u32::BITS - 1 - pred.leading_zeros()
-        })
-        .clamp(MIN_M, MAX_M);
+        let m = (self.hr_level_avg >> lvl_shift)
+            .checked_ilog2()
+            .unwrap_or(0)
+            .clamp(MIN_M, MAX_M);
         let c_max = (m + 4).min(6);
         let q = read_bypass(symbols, index, c_max, "q_length", true)?;
         if q < c_max {
@@ -102,7 +96,7 @@ impl CoeffReadQuantState {
             true,
         )?;
         if prefix >= MAX_EXP_GOLOMB_PREFIX_BITS {
-            return Err(E::OverlongGolombPrefix { index });
+            return Err(E::OverlongGolombPrefix { index }.into());
         }
         let k = m + 1;
         let length = prefix + k;
@@ -112,10 +106,11 @@ impl CoeffReadQuantState {
         let sx = u64::from(x) << lvl_shift;
         self.hr_level_avg = ((sx + u64::from(self.hr_level_avg)) >> 1) as u32;
         let quant = u64::from(level) + (u64::from(x) << u32::from(self.allow_tcq));
-        u32::try_from(quant).map_err(|_| E::QuantOverflow {
+        let op = "quant + x << allowTcq";
+        Ok(u32::try_from(quant).map_err(|_| E::QuantOverflow {
             index,
-            operation: "quant + x << allowTcq",
-        })
+            operation: op,
+        })?)
     }
 }
 
@@ -135,11 +130,11 @@ fn read_bypass(
     } else {
         symbols.read_literal(bits)
     };
-    res.map_err(|source| E::CoeffRemainderLiteralRead {
+    Ok(res.map_err(|source| E::CoeffRemainderLiteralRead {
         index,
         syntax,
         source,
-    })
+    })?)
 }
 
 #[cfg(test)]

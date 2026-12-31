@@ -56,11 +56,11 @@ helpers! {
         fn on_error(&mut self, _: SyntaxErrorRef<'_>) {}
     }
     fn assert_header_err(err: &DecodeError, expected: &HdrErr) {
-        assert!(matches!(err, DecodeError::HeaderState { source } if source == expected), "got {err}");
+        assert!(matches!(err, DecodeError::HeaderState { source } if **source == *expected), "got {err}");
         assert!(crate::DecodeDiagnosticReport::from_decode_error(err).is_none());
     }
     fn assert_ref_err(err: &DecodeError, expected: &RefErr) {
-        assert!(matches!(err, DecodeError::ReferenceState { source } if source == expected), "got {err}");
+        assert!(matches!(err, DecodeError::ReferenceState { source } if **source == *expected), "got {err}");
     }
     fn assert_unsupported(err: &DecodeError, reason: &str, spec: &str) {
         let DecodeError::UnsupportedFeature { unsupported } = err else { panic!("expected unsupported feature, got {err}"); };

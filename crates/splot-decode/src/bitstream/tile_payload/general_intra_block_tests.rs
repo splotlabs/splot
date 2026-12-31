@@ -367,7 +367,7 @@ fn chroma_cfl_mhccp_dpcm_and_lossless_tx_size() {
                 .unwrap();
         });
         let (res, cnt) = dec_chroma(&pay, Tools::new(false, false), c0(), B64, (SB, SB));
-        ok! { matches!(res.unwrap_err(), GeneralIntraBlockModeError::InvalidUvMode { uv_mode } if uv_mode == CHROMA_MODE_COUNT - 1 + uv_idx); cnt == 4; }
+        ok! { matches!(res.unwrap_err().into_kind(), GeneralIntraBlockModeErrorKind::InvalidUvMode { uv_mode } if uv_mode == CHROMA_MODE_COUNT - 1 + uv_idx); cnt == 4; }
     }
     let ll420 = Tools::new(true, true).with_lossless(true);
     let ll444 = ll420.with_chroma_subsampling(0, 0);

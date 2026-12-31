@@ -299,8 +299,8 @@ inter_fns! {
         coeff_ctx.reset_chroma_block_context(CoeffContextReset { plane: 1, c: chroma_ref.col(), r: chroma_ref.row(), w4: sz.num_4x4_wide(), h4: sz.num_4x4_high(), sub_x: subsampling.0, sub_y: subsampling.1 }).map_err(|_| residual_geometry_error())
     };
     fn residual_tx_size_read_error(error: &crate::bitstream::tile_payload::GeneralIntraBlockModeError, tile_offset: ByteOffset) -> crate::error::DecodeError => {
-        use crate::bitstream::tile_payload::{BlockSymbolTraceReadError as Bst, GeneralIntraBlockModeError as M};
-        match error {
+        use crate::bitstream::tile_payload::{BlockSymbolTraceReadError as Bst, GeneralIntraBlockModeErrorKind as M};
+        match error.kind() {
             M::SymbolRead { source: Bst::Symbol(splot_core::Error::UnexpectedEof { .. }), .. } => crate::pipeline::malformed_tile_payload(tile_offset, SPEC_TX_SIZE, error),
             M::SymbolRead { .. } => DecodeHeaderStateError::InvalidInterResidualCoefficientEntropyState.into(),
             _ => DecodeHeaderStateError::InvalidInterResidualCoefficientState.into(),
@@ -316,8 +316,8 @@ inter_fns! {
         }
     };
     fn residual_plane_read_error(error: &crate::bitstream::tile_payload::GeneralIntraResidualError, tile_offset: ByteOffset) -> crate::error::DecodeError => {
-        use crate::bitstream::tile_payload::GeneralIntraResidualError as E;
-        let spec = match error {
+        use crate::bitstream::tile_payload::GeneralIntraResidualErrorKind as E;
+        let spec = match error.kind() {
             E::TransformPartitionRead { .. } | E::TransformPartitionGeometry { .. } => "5.20.6.3",
             E::TransformTypeRead { .. } => SPEC_TRANSFORM_TYPE,
             _ => SPEC_RESIDUAL,

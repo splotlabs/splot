@@ -254,7 +254,7 @@ crate_getters! {
     fn dq_denom(pels: usize, use_tcq: bool, tx: usize) -> u32 => 1 << (u32::from(pels > 256) + u32::from(pels > 1024) + u32::from(use_tcq && tx_class(tx) == TransformClass::TwoD));
     #[cfg(feature = "block-evidence")]
     pub(super) fn capture_residual(plane: PlaneId, x: usize, y: usize, size: IntraRectBlockSize) -> bool => stages::captures_block(plane, stages::block_rect(x, y, size));
-    pub(super) fn check_dense_len(block: CoeffBlock<'_>, setup: &ReconstructBlockSetup) -> Res<()> => if block.dense_len() != setup.adjusted { Err(E::QuantLength { expected: setup.adjusted, actual: block.dense_len() }) } else { Ok(()) };
+    pub(super) fn check_dense_len(block: CoeffBlock<'_>, setup: &ReconstructBlockSetup) -> Res<()> => if block.dense_len() != setup.adjusted { Err(super::GeneralIntraResidualErrorKind::QuantLength { expected: setup.adjusted, actual: block.dense_len() }.into()) } else { Ok(()) };
 }
 
 #[inline(never)]

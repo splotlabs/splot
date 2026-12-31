@@ -16,8 +16,7 @@ use crate::DecodeReferenceStateError as RE;
 use crate::bitstream::tile_payload::{
     BlockSize, BlockSymbolTraceReadError, FrameCdfSubset, GeneralIntraTreeWalkError,
     PartitionDecisionError, TileBlockDecodedState, TileCdfSelector as Sel,
-    TilePartitionTraversalError as PartErr, TilePartitionTraversalUnsupported,
-    try_write_symbol as write_symbol,
+    TilePartitionTraversalUnsupported, try_write_symbol as write_symbol,
 };
 use crate::error::{DecodeError as DE, DecodeHeaderStateError as HE};
 use crate::filters::wienerns_lr::intrabc_records::IntrabcRefSelection;
@@ -57,8 +56,8 @@ macro_rules! test_fns { ($(fn $n:ident() $(-> $r:ty)? $b:block)*) => { $(#[test]
 
 helpers! {
     fn mv(row: i32, col: i32) -> MotionVector { MotionVector { row, col } }
-    fn assert_hdr_err(err: &DE, expected: &HE) { assert!(matches!(err, DE::HeaderState { source } if source == expected), "got {err}"); }
-    fn assert_ref_err(err: &DE, expected: &RE) { assert!(matches!(err, DE::ReferenceState { source } if source == expected), "got {err}"); }
+    fn assert_hdr_err(err: &DE, expected: &HE) { assert!(matches!(err, DE::HeaderState { source } if **source == *expected), "got {err}"); }
+    fn assert_ref_err(err: &DE, expected: &RE) { assert!(matches!(err, DE::ReferenceState { source } if **source == *expected), "got {err}"); }
     fn assert_malformed_spec(err: &DE, offset: ByteOffset, spec: &str) {
         assert!(matches!(err, DE::MalformedSource { issue } if issue.offset() == Some(offset) && issue.spec_section() == Some(spec)), "got {err}");
     }
@@ -114,23 +113,24 @@ test_fns! {
     }
 
     fn partition_walk_failures_keep_typed_boundaries() {
+        use crate::bitstream::tile_payload::TilePartitionTraversalErrorKind as Pk;
         let offset = ByteOffset::new(45);
-        let map = |e| map_inter_tree_walk_error(GeneralIntraTreeWalkError::Traversal(e), offset);
-        assert!(matches!(map(PartErr::Unsupported(TilePartitionTraversalUnsupported::ReadLoopRestoration)), DE::UnsupportedFeature { unsupported } if unsupported.reason() == "inter_partition_loop_restoration" && unsupported.byte_offset() == Some(offset) && unsupported.spec_section() == "5.20.10.4"));
-        let sdp = map(PartErr::MissingSdpLumaModeState { r: 7, c: 11 });
+        let map = |e: Pk| map_inter_tree_walk_error(GeneralIntraTreeWalkError::Traversal(e.into()), offset);
+        assert!(matches!(map(Pk::Unsupported(TilePartitionTraversalUnsupported::ReadLoopRestoration)), DE::UnsupportedFeature { unsupported } if unsupported.reason() == "inter_partition_loop_restoration" && unsupported.byte_offset() == Some(offset) && unsupported.spec_section() == "5.20.10.4"));
+        let sdp = map(Pk::MissingSdpLumaModeState { r: 7, c: 11 });
         assert_hdr_err(&sdp, &HE::MissingSdpLumaModeState { mi_row: 7, mi_col: 11 });
         assert!(crate::diagnostic::DecodeDiagnosticReport::from_decode_error(&sdp).is_none());
         let alloc = Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
-        assert!(matches!(map(PartErr::Allocation(alloc)), DE::Reconstruction { source: splot_recon::ReconError::WorkspaceAllocationFailed { context: "inter partition traversal state", .. } }));
+        assert!(matches!(map(Pk::Allocation(alloc)), DE::Reconstruction { source } if matches!(&*source, splot_recon::ReconError::WorkspaceAllocationFailed { context: "inter partition traversal state", .. })));
         let limit = crate::DecodeLimitError::HostAllocationTooLarge { name: crate::DecodeLimitName::MaxTilePartitionSteps, actual: u64::MAX };
-        assert!(matches!(map(PartErr::Limit(limit)), DE::Limit { source } if source == limit));
+        assert!(matches!(map(Pk::Limit(limit)), DE::Limit { source } if *source == limit));
         for e in [
-            PartErr::CoordinateOverflow { coordinate: "partition-test", base: usize::MAX, offset: 1 },
-            PartErr::Decision(PartitionDecisionError::EmptyAllowedSet),
-            PartErr::LoopRestorationSymbol(splot_core::Error::InvalidSymbolCdf { offset: ByteOffset::new(0), bit_offset: BitOffset::from_bits(0), kind: SymbolCdfErrorKind::UnsupportedLength { len: 0 } }),
+            Pk::CoordinateOverflow { coordinate: "partition-test", base: usize::MAX, offset: 1 },
+            Pk::Decision(PartitionDecisionError::EmptyAllowedSet),
+            Pk::LoopRestorationSymbol(splot_core::Error::InvalidSymbolCdf { offset: ByteOffset::new(0), bit_offset: BitOffset::from_bits(0), kind: SymbolCdfErrorKind::UnsupportedLength { len: 0 } }),
         ] { assert_hdr_err(&map(e), &HE::InvalidInterPartitionState); }
         let eof = || splot_core::Error::UnexpectedEof { offset: ByteOffset::new(0), needed: 1 };
-        for (e, spec) in [(PartErr::Decision(PartitionDecisionError::Literal(eof())), "5.20.3.2"), (PartErr::Symbol(eof()), "5.20.3.1"), (PartErr::LoopRestorationSymbol(eof()), "5.20.10.5")] {
+        for (e, spec) in [(Pk::Decision(PartitionDecisionError::Literal(eof())), "5.20.3.2"), (Pk::Symbol(eof()), "5.20.3.1"), (Pk::LoopRestorationSymbol(eof()), "5.20.10.5")] {
             assert_malformed_spec(&map(e), offset, spec);
         }
     }
@@ -206,8 +206,8 @@ test_fns! {
 
         assert_eq!(frame_segment_id_map(2, 3)?.dimensions(), (2, 3));
         for (r, c) in [(0, 1), (1, 0)] { assert_hdr_err(&frame_segment_id_map(r, c).err().unwrap(), &HE::InvalidSegmentIdMapDimensions { mi_rows: r, mi_cols: c }); }
-        assert!(matches!(frame_segment_id_map(usize::MAX, 2), Err(DE::HeaderState { source: HE::SegmentIdMapSizeOverflow { .. } })));
-        assert!(matches!(frame_segment_id_map(usize::MAX, 1), Err(DE::Reconstruction { source: splot_recon::ReconError::WorkspaceAllocationFailed { context: "inter frame segment id map", .. } })));
+        assert!(matches!(frame_segment_id_map(usize::MAX, 2), Err(DE::HeaderState { source }) if matches!(&*source, HE::SegmentIdMapSizeOverflow { .. })));
+        assert!(matches!(frame_segment_id_map(usize::MAX, 1), Err(DE::Reconstruction { source }) if matches!(&*source, splot_recon::ReconError::WorkspaceAllocationFailed { context: "inter frame segment id map", .. })));
 
         let make_refs = |ohs: [u32; 3]| {
             let mut r = ReferenceHeaderState::empty(3);

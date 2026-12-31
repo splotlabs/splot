@@ -32,7 +32,7 @@ pub(crate) const DC_CATEGORY_SHIFT: u32 = 3;
 pub(crate) const CUL_LEVEL_MASK: u8 = (1 << DC_CATEGORY_SHIFT) - 1;
 
 type Res<T> = Result<T, TileCoeffStateError>;
-use TileCoeffStateError as E;
+use TileCoeffStateErrorKind as E;
 
 pub_structs! {
     #[derive(Clone, Debug, Eq, PartialEq, Default)]
@@ -58,9 +58,10 @@ pub_structs! {
     }
 }
 
+boxed_error!(pub struct TileCoeffStateError(TileCoeffStateErrorKind) from [TryReserveError];);
 error_enums! {
     #[derive(thiserror::Error)]
-    pub enum TileCoeffStateError {
+    pub enum TileCoeffStateErrorKind {
         #[error("coefficient context state dimensions must be nonzero, got {mi_rows}x{mi_cols}")]
         EmptyTileDimensions { mi_rows: usize, mi_cols: usize },
         #[error("{operation} overflow: left {left}, right {right}")]
@@ -85,7 +86,7 @@ error_enums! {
 impl TileCoeffContextState {
     crate_getters! {
         pub(crate) fn allocation(mi_rows: usize, mi_cols: usize) -> Res<()> {
-            if mi_rows == 0 || mi_cols == 0 { return Err(E::EmptyTileDimensions { mi_rows, mi_cols }); }
+            if mi_rows == 0 || mi_cols == 0 { return Err(E::EmptyTileDimensions { mi_rows, mi_cols }.into()); }
             let plane_entries = checked_mul("line_entries * planes", checked_add("mi_rows + mi_cols", mi_rows, mi_cols)?, PLANE_COUNT)?;
             checked_add("level_entries + dc_entries", plane_entries, plane_entries)?;
             Ok(())
@@ -100,7 +101,7 @@ impl TileCoeffContextState {
             Ok(())
         }
         pub fn update_after_coeffs(&mut self, input: CoeffContextUpdate) -> Res<()> {
-            if input.dc_category > 2 { return Err(E::InvalidDcCategory { dc_category: input.dc_category }); }
+            if input.dc_category > 2 { return Err(E::InvalidDcCategory { dc_category: input.dc_category }.into()); }
             let lines = self.block_lines(input.plane, [input.x4, input.y4, input.w4, input.h4])?;
             self.commit_block(&lines, input.cul_level, input.dc_category);
             Ok(())
@@ -182,7 +183,7 @@ impl TileCoeffContextState {
         let (levels, nonzero) = self.levels.split_at_mut(LEVEL_WORDS);
         let (Some(levels), Some(nonzero)) = (levels.first_chunk_mut(), nonzero.first_chunk_mut())
         else {
-            return Err(E::InvalidPlane { plane });
+            return Err(E::InvalidPlane { plane }.into());
         };
         Ok((&self.above[plane], &self.left[plane], levels, nonzero))
     }
@@ -262,10 +263,10 @@ impl TileCoeffContextState {
     ) -> Res<CoeffBlockLines> {
         let plane = validate_plane(plane)?;
         if w4 == 0 {
-            return Err(E::EmptyContextRange { axis: "columns" });
+            return Err(E::EmptyContextRange { axis: "columns" }.into());
         }
         if h4 == 0 {
-            return Err(E::EmptyContextRange { axis: "rows" });
+            return Err(E::EmptyContextRange { axis: "rows" }.into());
         }
         let (cols, rows) = (self.plane_cols[plane], self.plane_rows[plane]);
         let x4 = local_coord("above", x4, self.plane_col_origins[plane], cols)?;
@@ -330,22 +331,22 @@ impl TileCoeffContextState {
 }
 
 crate_getters! {
-    fn validate_plane(plane: usize) -> Res<usize> => if plane < PLANE_COUNT { Ok(plane) } else { Err(E::InvalidPlane { plane }) };
-    fn validate_subsampling(axis: &'static str, value: u32) -> Res<()> => if value <= 1 { Ok(()) } else { Err(E::InvalidSubsampling { axis, value }) };
+    fn validate_plane(plane: usize) -> Res<usize> => if plane < PLANE_COUNT { Ok(plane) } else { Err(E::InvalidPlane { plane }.into()) };
+    fn validate_subsampling(axis: &'static str, value: u32) -> Res<()> => if value <= 1 { Ok(()) } else { Err(E::InvalidSubsampling { axis, value }.into()) };
     fn subsampled_context_len(value: usize, shift: u32) -> Res<usize> {
         validate_subsampling("context", shift)?;
         let round = 1usize.checked_shl(shift).and_then(|s| s.checked_sub(1)).ok_or(E::ArithmeticOverflow { operation: "1 << chroma shift - 1", left: 1, right: shift as usize })?;
         Ok(checked_add("context length + chroma round", value, round)? >> shift)
     }
-    fn checked_add(operation: &'static str, left: usize, right: usize) -> Res<usize> => left.checked_add(right).ok_or(E::ArithmeticOverflow { operation, left, right });
-    fn checked_mul(operation: &'static str, left: usize, right: usize) -> Res<usize> => left.checked_mul(right).ok_or(E::ArithmeticOverflow { operation, left, right });
-    fn coord_add(coordinate: &'static str, base: usize, offset: usize) -> Res<usize> => base.checked_add(offset).ok_or(E::CoordinateOverflow { coordinate, base, offset });
-    fn local_coord(context: &'static str, c: usize, origin: usize, len: usize) -> Res<usize> => c.checked_sub(origin).ok_or(E::ContextRangeOutOfBounds { context, start: c, end: c, len });
-    fn edge_range(context: &'static str, start: usize, end: usize, len: usize) -> Res<Range<usize>> => if start > end || start >= len { Err(E::ContextRangeOutOfBounds { context, start, end, len }) } else { Ok(start..end.min(len)) };
-    fn shifted(value: usize, shift: u32) -> Res<usize> => value.checked_shr(shift).ok_or(E::InvalidSubsampling { axis: "shift", value: shift });
+    fn checked_add(operation: &'static str, left: usize, right: usize) -> Res<usize> => left.checked_add(right).ok_or_else(|| E::ArithmeticOverflow { operation, left, right }.into());
+    fn checked_mul(operation: &'static str, left: usize, right: usize) -> Res<usize> => left.checked_mul(right).ok_or_else(|| E::ArithmeticOverflow { operation, left, right }.into());
+    fn coord_add(coordinate: &'static str, base: usize, offset: usize) -> Res<usize> => base.checked_add(offset).ok_or_else(|| E::CoordinateOverflow { coordinate, base, offset }.into());
+    fn local_coord(context: &'static str, c: usize, origin: usize, len: usize) -> Res<usize> => c.checked_sub(origin).ok_or_else(|| E::ContextRangeOutOfBounds { context, start: c, end: c, len }.into());
+    fn edge_range(context: &'static str, start: usize, end: usize, len: usize) -> Res<Range<usize>> => if start > end || start >= len { Err(E::ContextRangeOutOfBounds { context, start, end, len }.into()) } else { Ok(start..end.min(len)) };
+    fn shifted(value: usize, shift: u32) -> Res<usize> => value.checked_shr(shift).ok_or_else(|| E::InvalidSubsampling { axis: "shift", value: shift }.into());
     fn zero_span(line: &mut [u8], range: Range<usize>) -> Res<()> {
         let len = line.len();
-        let Some(span) = line.get_mut(range.clone()) else { return Err(E::ContextRangeOutOfBounds { context: "context line", start: range.start, end: range.end, len }); };
+        let Some(span) = line.get_mut(range.clone()) else { return Err(E::ContextRangeOutOfBounds { context: "context line", start: range.start, end: range.end, len }.into()); };
         crate::support::fill_mi_run(span, 0);
         Ok(())
     }

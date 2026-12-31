@@ -3,6 +3,16 @@
 
 //! Crate-private AV2 tile-payload decode boundary planning.
 
+macro_rules! boxed_error {
+    ($vis:vis struct $name:ident($kind:ident) $(from [$($src:ty),* $(,)?])?;) => {
+        #[derive(thiserror::Error)] #[error(transparent)] $vis struct $name(Box<$kind>);
+        debug_as_display! { $kind }
+        impl $name { #[must_use] $vis fn kind(&self) -> &$kind { &self.0 } #[cfg(test)] #[must_use] $vis fn into_kind(self) -> $kind { *self.0 } }
+        impl From<$kind> for $name { #[cold] #[inline(never)] fn from(k: $kind) -> Self { Self(Box::new(k)) } }
+        $($(impl From<$src> for $name { #[cold] #[inline(never)] fn from(s: $src) -> Self { Self(Box::new($kind::from(s))) } })*)?
+    };
+}
+
 macro_rules! error_enums {
     ($(
         $(#[$meta:meta])*
@@ -105,14 +115,16 @@ pub use cdf::{
     TileCdfSelector, TileCdfSubset, TileCdfWorkUnitBoundary, tile_cdf_save_policy,
 };
 pub(crate) use coeff_loop::{CoeffParseErrorClass, classify_coeff_parse_error};
-pub use coeff_state::{CoeffContextReset, TileCoeffContextState, TileCoeffStateError};
+pub use coeff_state::{
+    CoeffContextReset, TileCoeffContextState, TileCoeffStateError, TileCoeffStateErrorKind,
+};
 #[cfg(test)]
 pub(crate) use general_intra_block::GeneralIntraLumaBlockMode;
 pub(crate) use general_intra_block::{
-    CflMultiDirection, CflParams, GeneralIntraBlockModeError, GeneralIntraBlockModes,
-    GeneralIntraChromaBlockMode, GeneralIntraChromaModeContext, GeneralIntraChromaToolConfig,
-    decode_general_intra_block_modes_with_fsc_context, decode_general_intra_chroma_block_mode,
-    read_lossless_luma_tx_size, read_lossless_tx_size,
+    CflMultiDirection, CflParams, GeneralIntraBlockModeError, GeneralIntraBlockModeErrorKind,
+    GeneralIntraBlockModes, GeneralIntraChromaBlockMode, GeneralIntraChromaModeContext,
+    GeneralIntraChromaToolConfig, decode_general_intra_block_modes_with_fsc_context,
+    decode_general_intra_chroma_block_mode, read_lossless_luma_tx_size, read_lossless_tx_size,
 };
 #[cfg(feature = "block-evidence")]
 pub(crate) use general_intra_residual::FrameQmSegmentScope;
@@ -128,9 +140,9 @@ pub(crate) use general_intra_residual::{
     read_intra_luma_tx_partition, read_luma_tx_partition_type, with_residual_scratch,
 };
 pub use general_intra_residual::{
-    CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock,
-    LumaTransformTypeContext, LumaTxPartition, PositionedLumaCoeffBlock, TransformTool,
-    luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
+    CoeffBlock, GeneralIntraResidualError, GeneralIntraResidualErrorKind, IntraIstSyntax,
+    LumaCoeffBlock, LumaTransformTypeContext, LumaTxPartition, PositionedLumaCoeffBlock,
+    TransformTool, luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
     luma_transform_records_for_partition,
 };
 #[cfg(feature = "block-evidence")]
@@ -169,8 +181,9 @@ pub use partition_traversal::{
     BRU_ACTIVE, BRU_INACTIVE, ChromaRefGeometry, DecodeBlockFrontier, DecodeBlockPart,
     DecodedLeafPublication, GeneralIntraLeafMode, GeneralIntraPartitionTreeCursor,
     GeneralIntraTreeWalkError, LeafNeighbours, LrUnitRestorationType, TilePartitionCall,
-    TilePartitionTraversalError, TilePartitionTraversalUnsupported, TileTraversalStorage,
-    WienerNsLrSourceBlock, WienerNsLrUnitFilter, visit_bridge_partition_leaves,
+    TilePartitionTraversalError, TilePartitionTraversalErrorKind,
+    TilePartitionTraversalUnsupported, TileTraversalStorage, WienerNsLrSourceBlock,
+    WienerNsLrUnitFilter, visit_bridge_partition_leaves,
 };
 #[cfg(test)]
 pub(crate) use test_support::{

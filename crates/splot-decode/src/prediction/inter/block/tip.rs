@@ -581,10 +581,10 @@ mod tests {
             let mut inter = InterControl::default();
             for filter in [None, Some(FrameInterpolationFilter::Bilinear), Some(FrameInterpolationFilter::Switchable)] {
                 inter.tip_interpolation_filter = filter;
-                assert!(matches!(output_interpolation_filter(&inter), Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::IncompleteTipOutput })));
+                assert!(matches!(output_interpolation_filter(&inter), Err(crate::DecodeError::HeaderState { source }) if *source == crate::DecodeHeaderStateError::IncompleteTipOutput));
             }
-            let invalid = |i: InterControl| assert!(matches!(tip_prediction_controls(Some(&i)), Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTipPredictionState })));
-            assert!(matches!(tip_prediction_controls(None), Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::MissingInterControlRegion })));
+            let invalid = |i: InterControl| assert!(matches!(tip_prediction_controls(Some(&i)), Err(crate::DecodeError::HeaderState { source }) if *source == crate::DecodeHeaderStateError::InvalidInterTipPredictionState));
+            assert!(matches!(tip_prediction_controls(None), Err(crate::DecodeError::HeaderState { source }) if *source == crate::DecodeHeaderStateError::MissingInterControlRegion));
             let mut i = InterControl::default();
             invalid(i.clone());
             i.tip_frame_mode = Some(TipFrameMode::AsRef); invalid(i.clone());

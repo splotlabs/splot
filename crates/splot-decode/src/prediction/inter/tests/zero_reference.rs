@@ -90,9 +90,7 @@ fn invalid_inter_reference_maps_are_typed_header_state_errors() {
 
         assert!(matches!(
             error,
-            DecodeError::HeaderState {
-                source: DecodeHeaderStateError::InvalidInterReferenceMap,
-            }
+            DecodeError::HeaderState { source } if *source == DecodeHeaderStateError::InvalidInterReferenceMap
         ));
     }
 }

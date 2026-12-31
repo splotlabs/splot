@@ -300,9 +300,7 @@ mod tests {
             }
             assert!(matches!(
                 handle.fold_unit(*last, &[]),
-                Err(crate::DecodeError::HeaderState {
-                    source: crate::DecodeHeaderStateError::InvalidInterTemporalMotionState
-                })
+                Err(crate::DecodeError::HeaderState { source }) if *source == crate::DecodeHeaderStateError::InvalidInterTemporalMotionState
             ));
             assert!(handle.field().is_none() && (0..3).all(|b| handle.band_settled(b)));
         }

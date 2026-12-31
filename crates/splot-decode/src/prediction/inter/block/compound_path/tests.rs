@@ -27,8 +27,8 @@ macro_rules! test_fns { ($(fn $n:ident() $b:block)*) => { $(#[test] fn $n() $b)*
 
 helpers! {
     fn mv(row: i32, col: i32) -> MotionVector { MotionVector { row, col } }
-    fn assert_ref_err(err: &DE, expected: &RE) { assert!(matches!(err, DE::ReferenceState { source } if source == expected), "got {err}"); }
-    fn assert_hdr_err(err: &DE, expected: &HE) { assert!(matches!(err, DE::HeaderState { source } if source == expected), "got {err}"); }
+    fn assert_ref_err(err: &DE, expected: &RE) { assert!(matches!(err, DE::ReferenceState { source } if **source == *expected), "got {err}"); }
+    fn assert_hdr_err(err: &DE, expected: &HE) { assert!(matches!(err, DE::HeaderState { source } if **source == *expected), "got {err}"); }
     fn facts(reference: &InterReferenceState<u8>, ref_frame_idx: &[u32], current_order_hint: u32, num_total_refs: usize) -> FrameRefFacts {
         FrameRefFacts::from_parts(Some((64, 64)), false, current_order_hint, reference, ref_frame_idx, num_total_refs)
     }

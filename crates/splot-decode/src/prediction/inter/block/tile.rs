@@ -781,7 +781,7 @@ inter_fns! {
         filters.append(tile_filters);
         Ok(())
     };
-    fn inter_tile_coeff_context_error(e: &TileCoeffStateError) -> crate::DecodeError => if matches!(e, TileCoeffStateError::Allocation(_)) { inter_allocation!("inter coefficient context state") } else { DecodeHeaderStateError::InvalidInterTileConstructionState.into() };
+    fn inter_tile_coeff_context_error(e: &TileCoeffStateError) -> crate::DecodeError => if matches!(e.kind(), crate::bitstream::tile_payload::TileCoeffStateErrorKind::Allocation(_)) { inter_allocation!("inter coefficient context state") } else { DecodeHeaderStateError::InvalidInterTileConstructionState.into() };
     fn inter_tile_segment_id_error(e: &TileSegmentIdStateError) -> crate::DecodeError => if matches!(e, TileSegmentIdStateError::Allocation { .. }) { inter_allocation!("inter segment id state") } else { DecodeHeaderStateError::InvalidInterTileConstructionState.into() };
     fn inter_tile_block_decoded_error(_: &TileBlockDecodedStateError) -> crate::DecodeError => DecodeHeaderStateError::InvalidInterTileConstructionState.into();
     fn inter_tile_grid_error(error: &TileGridConstructionError, allocation_context: &'static str) -> crate::DecodeError => match error {

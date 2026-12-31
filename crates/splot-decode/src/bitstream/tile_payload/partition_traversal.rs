@@ -69,8 +69,12 @@ const CALL_EXTENDED_SDP_CHROMA_BLOCK: u8 = 1 << 6;
 const CALL_PARENT_64X64: u8 = 1 << 7;
 
 type Res<T> = Result<T, TilePartitionTraversalError>;
-use TilePartitionTraversalError as E;
+use TilePartitionTraversalErrorKind as E;
 
+boxed_error!(pub struct TilePartitionTraversalError(TilePartitionTraversalErrorKind) from [std::collections::TryReserveError, DecodeLimitError, super::block_decoded_state::TileBlockDecodedStateError, TileIntraFactsStateError, TileMiSizeStateError, PartitionSizeError, PartitionAllowedError, PartitionDecisionError, splot_core::Error, TileCdfError, core::num::TryFromIntError];);
+impl TilePartitionTraversalError {
+    crate_getters! { pub(crate) fn into_inner(self) -> TilePartitionTraversalErrorKind => *self.0; }
+}
 error_enums! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum TilePartitionLoopRestorationState {
@@ -83,7 +87,7 @@ error_enums! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum TilePartitionTraversalUnsupported { ReadLoopRestoration }
     #[derive(thiserror::Error)]
-    pub enum TilePartitionTraversalError {
+    pub enum TilePartitionTraversalErrorKind {
         #[error("partition traversal allocation failed: {0}")] Allocation(#[from] std::collections::TryReserveError),
         #[error("partition traversal rejected by resource limit: {0}")] Limit(#[from] DecodeLimitError),
         #[error("partition traversal block-decoded state failed: {0}")] BlockDecoded(#[from] super::block_decoded_state::TileBlockDecodedStateError),
@@ -165,7 +169,7 @@ impl TilePartitionFrameFacts {
             loop_restoration: TilePartitionLoopRestorationState, features: PartitionFeatureFlags, max_pb_aspect_ratio: usize,
         ) -> Res<Self> {
             if mi_rows.max(mi_cols) > MAX_MI_DIMENSION {
-                return Err(E::CoordinateOverflow { coordinate: "MiRows/MiCols", base: mi_rows.max(mi_cols), offset: 0 });
+                return Err(E::CoordinateOverflow { coordinate: "MiRows/MiCols", base: mi_rows.max(mi_cols), offset: 0 }.into());
             }
             Ok(Self {
                 mi_rows, mi_cols, sb_size: BlockSize::new(sb_size)?, num_planes, subsampling_x, subsampling_y,
@@ -305,17 +309,17 @@ crate_getters! {
     fn ensure_supported_traversal_frame(frame: TilePartitionFrameFacts) -> Res<()> {
         let unsup = matches!(frame.loop_restoration, TilePartitionLoopRestorationState::UnsupportedReadLrSyntax)
             || matches!(frame.loop_restoration, TilePartitionLoopRestorationState::Frame(lr) if (1..frame.num_planes.min(3)).any(|p| lr.plane_tool[p] == TilePartitionLoopRestorationPlaneTool::Switchable));
-        if unsup { Err(E::Unsupported(TilePartitionTraversalUnsupported::ReadLoopRestoration)) } else { Ok(()) }
+        if unsup { Err(E::Unsupported(TilePartitionTraversalUnsupported::ReadLoopRestoration).into()) } else { Ok(()) }
     }
     pub const fn call_in_frame(frame: &TilePartitionFrameFacts, call: TilePartitionCall) -> bool => call.r() < frame.mi_rows && call.c() < frame.mi_cols;
     fn checked_mul_shifted(coord: &'static str, v: usize, scale: usize, shift: usize) -> Res<usize> => Ok(checked_mul(coord, v, scale)? >> shift);
     fn plane_range_for_tree_type(tt: PartitionTreeType, num_planes: usize) -> (usize, usize) => match tt { PartitionTreeType::Shared => (0, num_planes.min(3)), PartitionTreeType::LumaPart => (0, num_planes.min(1)), PartitionTreeType::ChromaPart => (1, num_planes.min(3)) };
-    pub(crate) fn checked_add(coordinate: &'static str, base: usize, offset: usize) -> Res<usize> => base.checked_add(offset).ok_or(E::CoordinateOverflow { coordinate, base, offset });
-    fn checked_sub(coordinate: &'static str, base: usize, offset: usize) -> Res<usize> => base.checked_sub(offset).ok_or(E::CoordinateUnderflow { coordinate, base, offset });
-    fn checked_mul(coordinate: &'static str, left: usize, right: usize) -> Res<usize> => left.checked_mul(right).ok_or(E::CoordinateOffsetOverflow { coordinate, left, right });
+    pub(crate) fn checked_add(coordinate: &'static str, base: usize, offset: usize) -> Res<usize> => base.checked_add(offset).ok_or_else(|| E::CoordinateOverflow { coordinate, base, offset }.into());
+    fn checked_sub(coordinate: &'static str, base: usize, offset: usize) -> Res<usize> => base.checked_sub(offset).ok_or_else(|| E::CoordinateUnderflow { coordinate, base, offset }.into());
+    fn checked_mul(coordinate: &'static str, left: usize, right: usize) -> Res<usize> => left.checked_mul(right).ok_or_else(|| E::CoordinateOffsetOverflow { coordinate, left, right }.into());
     fn checked_shl(coordinate: &'static str, base: usize, shift: usize) -> Res<usize> {
         let s = u32::try_from(shift).map_err(|_| E::CoordinateOverflow { coordinate, base, offset: shift })?;
-        base.checked_shl(s).ok_or(E::CoordinateOverflow { coordinate, base, offset: s as usize })
+        base.checked_shl(s).ok_or_else(|| E::CoordinateOverflow { coordinate, base, offset: s as usize }.into())
     }
     #[cfg(test)] pub(crate) fn checked_scaled_add(coord: &'static str, base: usize, scale: usize, val: usize) -> Res<usize> => checked_add(coord, base, checked_mul(coord, scale, val)?);
 }
@@ -327,7 +331,8 @@ pub(crate) fn symbol_decoder_for_work_unit<'p>(
     let cfg = SymbolDecoderConfig::new()
         .with_cdf_update_mode(wu.cdf().update_mode())
         .with_cdf_validation_mode(CdfValidationMode::Trusted);
-    SymbolDecoder::with_base_and_config(tile_bytes, wu.tile_byte_span().start, cfg).map_err(E::from)
+    SymbolDecoder::with_base_and_config(tile_bytes, wu.tile_byte_span().start, cfg)
+        .map_err(TilePartitionTraversalError::from)
 }
 
 #[cfg(test)]

@@ -6,7 +6,9 @@
 use splot_core::symbol::SymbolDecoder;
 use splot_recon::TransformClass;
 
-use crate::bitstream::tile_payload::general_intra_residual::GeneralIntraResidualError;
+use crate::bitstream::tile_payload::general_intra_residual::{
+    GeneralIntraResidualError, GeneralIntraResidualErrorKind as Ek,
+};
 
 use super::super::cdf::block_read::row_at;
 use super::super::cdf::coeff_context::dc_sign_ctx;
@@ -113,7 +115,7 @@ pub(crate) fn read_preflighted_nonzero_coeff_sign(
             }
             symbols
                 .read_literal(1)
-                .map_err(|source| GeneralIntraResidualError::CoeffSignLiteralRead { source })?
+                .map_err(|source| Ek::CoeffSignLiteralRead { source })?
                 != 0
         }
     })

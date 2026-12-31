@@ -94,7 +94,7 @@ fn fsc_block_overlong_remainder_fails_and_leaves_the_grid_and_context_clean() {
     let before = st.clone();
     let mut syms = symbol_decoder(&pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let res = decode(&mut st, &mut t, &mut syms, &mut quant);
-    ok! { matches!(res, Err(GeneralIntraResidualError::OverlongGolombPrefix { index: 0 })); }
+    ok! { matches!(res.map_err(GeneralIntraResidualError::into_kind), Err(super::super::super::general_intra_residual::GeneralIntraResidualErrorKind::OverlongGolombPrefix { index: 0 })); }
     for p in 0..3 {
         eqs! { st.above_line(p).unwrap() => before.above_line(p).unwrap(); st.left_line(p).unwrap() => before.left_line(p).unwrap(); }
     }

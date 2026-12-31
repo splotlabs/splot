@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(dup.metadata.items().len(), 1);
         let mut missing = base;
         missing.implicit_output_frame = None;
-        assert!(matches!(OutputEffectState::new().prepare_frame(env, &missing, &seq, false, Some(8)), Err(DecodeError::HeaderState { source: DecodeHeaderStateError::MissingFrameOutputClassification })));
+        assert!(matches!(OutputEffectState::new().prepare_frame(env, &missing, &seq, false, Some(8)), Err(DecodeError::HeaderState { source }) if *source == DecodeHeaderStateError::MissingFrameOutputClassification));
         let mut bad_tail = first.clone();
         bad_tail.push(0x80);
         for (payload, off) in [(&first[..0], 30u64), (bad_tail.as_slice(), 40)] {

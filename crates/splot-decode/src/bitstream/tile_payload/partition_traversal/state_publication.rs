@@ -56,10 +56,11 @@ pub fn publish_intra_leaf_state<E>(
             None if leaf_mode.is_intrabc() => Some(IntraFacts::NONE),
             None if frame.frame_is_intra => {
                 return Err(GeneralIntraTreeWalkError::Traversal(
-                    TilePartitionTraversalError::MissingIntraLumaModeState {
+                    super::TilePartitionTraversalErrorKind::MissingIntraLumaModeState {
                         r: call.r(),
                         c: call.c(),
-                    },
+                    }
+                    .into(),
                 ));
             }
             None => None,

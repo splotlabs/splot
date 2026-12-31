@@ -253,7 +253,7 @@ fn luma_prediction_geometry_valid_clamped_and_rejected_cases() {
     let mut missing_size = core.clone();
     missing_size.frame_size = None;
     for err in [derive(&core, 32, 0, 4, 4, mv(0, 0)).unwrap_err(), derive(&small, 4, 0, 4, 4, mv(-64, 0)).unwrap_err(), derive(&missing_size, 8, 8, 4, 4, mv(0, 0)).unwrap_err()] {
-        assert!(matches!(err, DecodeError::HeaderState { source: crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords }));
+        assert!(matches!(err, DecodeError::HeaderState { source } if *source == crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords));
     }
 
     assert_eq!(

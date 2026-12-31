@@ -758,12 +758,12 @@ mod tests {
 
             let tc1 = temporal_case()?;
             let err1 = crate::test_support::with_auto_backend!(b => project_temporal_band(b, &tc1.plan, &tc1.temporal, &tc1.fields, 0)).unwrap_err();
-            assert!(matches!(err1, crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState }) && crate::DecodeDiagnosticReport::from_decode_error(&err1).is_none());
+            assert!(matches!(&err1, crate::DecodeError::HeaderState { source } if **source == crate::DecodeHeaderStateError::InvalidInterTileSchedulingState) && crate::DecodeDiagnosticReport::from_decode_error(&err1).is_none());
 
             let tc2 = temporal_case()?;
             tc2.fields[0].as_ref().ok_or("h")?.fail();
             let err2 = crate::test_support::with_auto_backend!(b => project_temporal_band(b, &tc2.plan, &tc2.temporal, &tc2.fields, 0)).unwrap_err();
-            assert!(matches!(err2, crate::DecodeError::ReferenceState { source: crate::DecodeReferenceStateError::MissingMotionFieldBandPublication { slot: 0, band: 0 } }) && crate::DecodeDiagnosticReport::from_decode_error(&err2).is_none());
+            assert!(matches!(&err2, crate::DecodeError::ReferenceState { source } if **source == crate::DecodeReferenceStateError::MissingMotionFieldBandPublication { slot: 0, band: 0 }) && crate::DecodeDiagnosticReport::from_decode_error(&err2).is_none());
 
             let tc3 = temporal_case()?;
             let h3 = tc3.fields[0].as_ref().ok_or("h")?;
@@ -782,7 +782,7 @@ mod tests {
                 let obs = mh.clone();
                 let res = super::prepare_scheduled_motion(&mut Vec::new(), &[super::GeometryTile { tile_offset: super::ByteOffset::new(0), mi_rows: rr, mi_cols: rc }], 16, field, 0, 1, &mh);
                 if bad {
-                    assert!(matches!(res, Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileConstructionState })) && obs.band(0).is_none() && obs.field().is_none());
+                    assert!(matches!(res, Err(crate::DecodeError::HeaderState { source }) if *source == crate::DecodeHeaderStateError::InvalidInterTileConstructionState) && obs.band(0).is_none() && obs.field().is_none());
                 } else {
                     res?;
                     assert!(obs.band(0).is_some() && obs.field().is_some());
@@ -819,7 +819,7 @@ mod tests {
             assert!(super::pixel_commit::replay_recon_row(backend, &[], &mut super::ReconRow::default(), &mut Vec::new(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
             let mut nonempty = super::ReconRow { ordinal: 1, superblock: Some(super::ReconSuperblock { origin: [0, 0], entries: 0..0, allow_extra_ibc_range: false, bru_inactive: false }), ..Default::default() };
             let res = super::pixel_commit::replay_recon_row(backend, &[], &mut nonempty, &mut Vec::new(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared);
-            assert!(matches!(res, Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState })));
+            assert!(matches!(res, Err(crate::DecodeError::HeaderState { source }) if *source == crate::DecodeHeaderStateError::InvalidInterTileSchedulingState));
             Ok(())
         }
 
@@ -867,7 +867,7 @@ mod tests {
             assert!(weak.strong_count() > 1);
             let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?;
             let err = recon.commit(backend, 0).unwrap_err();
-            assert!(matches!(err, crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileTraversalState }));
+            assert!(matches!(err, crate::DecodeError::HeaderState { source } if *source == crate::DecodeHeaderStateError::InvalidInterTileTraversalState));
             let mut ws = super::ScheduledTileWorkspace::default();
             recon.retire_into(&mut ws);
             assert!(ws.recon_band.is_none() && slot.is_sole_handle() && weak.strong_count() == 1);

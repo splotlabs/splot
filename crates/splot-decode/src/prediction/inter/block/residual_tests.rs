@@ -4,8 +4,7 @@
 use super::super::block_chroma_subsampling;
 use super::*;
 use crate::bitstream::tile_payload::{
-    GeneralIntraBlockModeError, GeneralIntraResidualError, encode_symbol_sequence,
-    make_test_work_unit,
+    GeneralIntraResidualError, encode_symbol_sequence, make_test_work_unit,
 };
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::symbol::{CdfUpdateMode, SymbolDecoderConfig};
@@ -31,33 +30,34 @@ helpers! {
 
 test_fns! {
     fn residual_origins_errors_and_spec_boundaries() {
+        use crate::bitstream::tile_payload::{GeneralIntraBlockModeErrorKind as Mk, GeneralIntraResidualErrorKind as Rk, TileCoeffStateErrorKind as Ck};
         let (last_mi, mut blocks) = ((1 << 14) - 1, Vec::new());
         push_inter_residual_block(&mut blocks, ReconPlaneId::Y, last_mi, last_mi, TX_4X4, LumaCoeffBlock::empty(DCT_DCT, false)).unwrap();
         assert_eq!((blocks[0].x, blocks[0].y), (65532, 65532));
-        assert!(matches!(residual_allocation_error(), crate::DecodeError::Reconstruction { source: splot_recon::ReconError::WorkspaceAllocationFailed { plane: ReconPlaneId::Y, context: "inter residual transform-block list" } }));
-        assert!(matches!(tx_shape(usize::MAX).unwrap_err(), crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterResidualCoefficientState }));
+        assert!(matches!(residual_allocation_error(), crate::DecodeError::Reconstruction { source } if matches!(&*source, splot_recon::ReconError::WorkspaceAllocationFailed { plane: ReconPlaneId::Y, context: "inter residual transform-block list" })));
+        assert!(matches!(tx_shape(usize::MAX).unwrap_err(), crate::DecodeError::HeaderState { source } if *source == crate::DecodeHeaderStateError::InvalidInterResidualCoefficientState));
 
         let check_spec = |err: crate::DecodeError, off: u64, spec: &str| {
             assert!(matches!(err, crate::DecodeError::MalformedSource { issue } if issue.offset() == Some(ByteOffset::new(off)) && issue.spec_section() == Some(spec)));
         };
-        check_spec(residual_plane_read_error(&GeneralIntraResidualError::PaletteSymbolRead { source: BlockSymbolTraceReadError::Symbol(eof_err()) }, ByteOffset::new(19)), 19, SPEC_RESIDUAL);
-        check_spec(residual_plane_read_error(&GeneralIntraResidualError::TransformTypeRead { source: BlockSymbolTraceReadError::Symbol(eof_err()) }, ByteOffset::new(29)), 29, SPEC_TRANSFORM_TYPE);
-        check_spec(residual_plane_read_error(&GeneralIntraResidualError::InvalidPt512EobExtra { eob_pt_extra: 3 }, ByteOffset::new(37)), 37, "6.19.7.23");
-        check_spec(residual_tx_size_read_error(&GeneralIntraBlockModeError::SymbolRead { reason: "lossless_tx_size", source: BlockSymbolTraceReadError::Symbol(eof_err()) }, ByteOffset::new(23)), 23, SPEC_TX_SIZE);
-        check_spec(residual_read_error(&GeneralIntraResidualError::OverlongGolombPrefix { index: 0 }, SPEC_RESIDUAL, ByteOffset::new(41)), 41, "6.19.7.24");
-        check_spec(residual_read_error(&GeneralIntraResidualError::QuantMagnitudeOutOfRange { index: 0, magnitude: 1 << 20 }, SPEC_RESIDUAL, ByteOffset::new(42)), 42, "6.19.7.23");
-        check_spec(residual_read_error(&GeneralIntraResidualError::CoeffRemainderLiteralRead { index: 0, syntax: "golomb_length", source: eof_err() }, SPEC_RESIDUAL, ByteOffset::new(43)), 43, "5.20.7.28");
+        check_spec(residual_plane_read_error(&Rk::PaletteSymbolRead { source: BlockSymbolTraceReadError::Symbol(eof_err()) }.into(), ByteOffset::new(19)), 19, SPEC_RESIDUAL);
+        check_spec(residual_plane_read_error(&Rk::TransformTypeRead { source: BlockSymbolTraceReadError::Symbol(eof_err()) }.into(), ByteOffset::new(29)), 29, SPEC_TRANSFORM_TYPE);
+        check_spec(residual_plane_read_error(&Rk::InvalidPt512EobExtra { eob_pt_extra: 3 }.into(), ByteOffset::new(37)), 37, "6.19.7.23");
+        check_spec(residual_tx_size_read_error(&Mk::SymbolRead { reason: "lossless_tx_size", source: BlockSymbolTraceReadError::Symbol(eof_err()) }.into(), ByteOffset::new(23)), 23, SPEC_TX_SIZE);
+        check_spec(residual_read_error(&Rk::OverlongGolombPrefix { index: 0 }.into(), SPEC_RESIDUAL, ByteOffset::new(41)), 41, "6.19.7.24");
+        check_spec(residual_read_error(&Rk::QuantMagnitudeOutOfRange { index: 0, magnitude: 1 << 20 }.into(), SPEC_RESIDUAL, ByteOffset::new(42)), 42, "6.19.7.23");
+        check_spec(residual_read_error(&Rk::CoeffRemainderLiteralRead { index: 0, syntax: "golomb_length", source: eof_err() }.into(), SPEC_RESIDUAL, ByteOffset::new(43)), 43, "5.20.7.28");
 
         let mut dec = SymbolDecoder::new(&[0x80]).unwrap();
-        let cdf_err = GeneralIntraResidualError::PaletteSymbolRead { source: BlockSymbolTraceReadError::Symbol(dec.read_symbol_u16(&mut [0, 0, 0]).unwrap_err()) };
-        let dec_state = GeneralIntraResidualError::CoeffSignLiteralRead { source: SymbolDecoder::new(&[]).unwrap().finish().unwrap_err() };
+        let cdf_err: GeneralIntraResidualError = Rk::PaletteSymbolRead { source: BlockSymbolTraceReadError::Symbol(dec.read_symbol_u16(&mut [0, 0, 0]).unwrap_err()) }.into();
+        let dec_state: GeneralIntraResidualError = Rk::CoeffSignLiteralRead { source: SymbolDecoder::new(&[]).unwrap().finish().unwrap_err() }.into();
         for err in [&cdf_err, &dec_state] {
-            assert!(matches!(residual_read_error(err, SPEC_RESIDUAL, ByteOffset::new(19)), crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterResidualCoefficientEntropyState }));
+            assert!(matches!(residual_read_error(err, SPEC_RESIDUAL, ByteOffset::new(19)), crate::DecodeError::HeaderState { source } if *source == crate::DecodeHeaderStateError::InvalidInterResidualCoefficientEntropyState));
         }
-        let fallback = GeneralIntraResidualError::TransformPartitionGeometry { table: "test", index: usize::MAX };
-        assert!(matches!(residual_read_error(&fallback, SPEC_RESIDUAL, ByteOffset::new(19)), crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterResidualCoefficientState }));
-        let alloc_err = GeneralIntraResidualError::CoeffParseState(crate::bitstream::tile_payload::TileCoeffStateError::Allocation(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err()));
-        assert!(matches!(residual_read_error(&alloc_err, SPEC_RESIDUAL, ByteOffset::new(19)), crate::DecodeError::Reconstruction { source: splot_recon::ReconError::WorkspaceAllocationFailed { plane: ReconPlaneId::Y, context: "inter residual coefficient parse state" } }));
+        let fallback: GeneralIntraResidualError = Rk::TransformPartitionGeometry { table: "test", index: usize::MAX }.into();
+        assert!(matches!(residual_read_error(&fallback, SPEC_RESIDUAL, ByteOffset::new(19)), crate::DecodeError::HeaderState { source } if *source == crate::DecodeHeaderStateError::InvalidInterResidualCoefficientState));
+        let alloc_err: GeneralIntraResidualError = Rk::CoeffParseState(Ck::Allocation(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err()).into()).into();
+        assert!(matches!(residual_read_error(&alloc_err, SPEC_RESIDUAL, ByteOffset::new(19)), crate::DecodeError::Reconstruction { source } if matches!(&*source, splot_recon::ReconError::WorkspaceAllocationFailed { plane: ReconPlaneId::Y, context: "inter residual coefficient parse state" })));
     }
 
     fn tx_type_map_chroma_groups_and_plane_geometry() {

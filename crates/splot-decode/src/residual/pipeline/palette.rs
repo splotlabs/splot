@@ -58,19 +58,19 @@ impl ResidualPlaneArena {
 }
 
 pal_fns! {
-    const fn bad_state(context: &'static str) -> GeneralIntraResidualError => GeneralIntraResidualError::InvalidReconstructionState { context };
-    fn palette_offset(start: usize) -> Result<NonZeroU32, GeneralIntraResidualError> => u32::try_from(start).ok().and_then(|s| NonZeroU32::MIN.checked_add(s)).ok_or(bad_state("palette color map offset"));
+    fn bad_state(context: &'static str) -> GeneralIntraResidualError => GeneralIntraResidualError::invalid_state(context);
+    fn palette_offset(start: usize) -> Result<NonZeroU32, GeneralIntraResidualError> => u32::try_from(start).ok().and_then(|s| NonZeroU32::MIN.checked_add(s)).ok_or_else(|| bad_state("palette color map offset"));
     fn read_palette_colors(frame: FrameTileCtx, (ox, oy): (usize, usize), (pw, ph): (usize, usize), palette: LumaPalette, work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, color_map: &mut [u8]) -> Result<(), GeneralIntraResidualError> => {
         let cols = pw.min(frame.frame_mi_cols().saturating_mul(4).saturating_sub(ox));
         let rows = ph.min(frame.frame_mi_rows().saturating_mul(4).saturating_sub(oy));
         let dir = pw < 64 && ph < 64 && read_palette_literal(symbols, 1, "palette_direction")? != 0;
         let (ax1_lim, ax2_lim) = if dir { (rows, cols) } else { (cols, rows) };
         let (mut prev_flag, size) = (0usize, palette.size());
-        let sym_err = |source| GeneralIntraResidualError::PaletteSymbolRead { source };
+        let sym_err = |source| GeneralIntraResidualError::from(crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::PaletteSymbolRead { source });
         for ax2 in 0..ax2_lim {
             let ctx = if ax2 == 0 { 3 } else { prev_flag };
             let flag = work_unit.cdf_mut().tile_cdfs_mut().read_block_symbol_trace(TileCdfSelector::IdentityRowY { ctx }, symbols).map(splot_core::symbol::Symbol::get).map_err(sym_err)?;
-            if flag == PALETTE_ROW_COPY_PREVIOUS && ax2 == 0 { return Err(GeneralIntraResidualError::PaletteInvalidIdentityRow); }
+            if flag == PALETTE_ROW_COPY_PREVIOUS && ax2 == 0 { return Err(crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::PaletteInvalidIdentityRow.into()); }
             let line = ax2 * pw;
             if flag == PALETTE_ROW_COPY_PREVIOUS {
                 if dir { for at in (ax2..).step_by(pw).take(rows) { color_map[at] = color_map[at - 1]; } }
@@ -88,7 +88,7 @@ pal_fns! {
                         6 => decode_palette_line(r.palette_size_6_y_color(), symbols, color_map, (pw, dir), (ax2, start, coded)),
                         7 => decode_palette_line(r.palette_size_7_y_color(), symbols, color_map, (pw, dir), (ax2, start, coded)),
                         8 => decode_palette_line(r.palette_size_8_y_color(), symbols, color_map, (pw, dir), (ax2, start, coded)),
-                        _ => return Err(GeneralIntraResidualError::PaletteColorIndex { color_index: 0, palette_size: size }),
+                        _ => return Err(crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::PaletteColorIndex { color_index: 0, palette_size: size }.into()),
                     }
                 }
                 if coded < ax1_lim {
@@ -116,7 +116,7 @@ pal_fns! {
         Ok(if val < thresh { val } else { (val << 1) - thresh + read_palette_literal(symbols, 1, "palette_color_idx_uniform")? as usize })
     };
     fn read_palette_literal(symbols: &mut SymbolDecoder<'_>, bits: u32, reason: &'static str) -> core::result::Result<u32, GeneralIntraResidualError> => {
-        symbols.read_literal(bits).map_err(|source| GeneralIntraResidualError::PaletteLiteral { reason, source })
+        symbols.read_literal(bits).map_err(|source| crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::PaletteLiteral { reason, source }.into())
     };
 }
 

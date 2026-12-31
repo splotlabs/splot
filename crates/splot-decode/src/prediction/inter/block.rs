@@ -779,27 +779,23 @@ inter_fns! {
         GeneralIntraTreeWalkError::Leaf(error) => error,
         GeneralIntraTreeWalkError::Traversal(error) => map_inter_partition_traversal_error(error, tile_offset),
     };
-    fn map_inter_partition_traversal_error(error: TilePartitionTraversalError, tile_offset: ByteOffset) -> crate::error::DecodeError => match error {
-        TilePartitionTraversalError::Allocation(_) => inter_allocation!("inter partition traversal state"),
-        TilePartitionTraversalError::Limit(source) => crate::error::DecodeError::Limit { source },
-        TilePartitionTraversalError::Decision(error) if error.is_source_read_failure() =>
-            crate::pipeline::malformed_tile_payload(tile_offset, "5.20.3.2", error),
-        TilePartitionTraversalError::Unsupported(TilePartitionTraversalUnsupported::ReadLoopRestoration) =>
-            crate::pipeline::unsupported_feature_at("inter_partition_loop_restoration", tile_offset, "inter partition traversal does not support this loop-restoration syntax", "5.20.10.4"),
-        TilePartitionTraversalError::MissingSdpLumaModeState { r, c } =>
-            DecodeHeaderStateError::MissingSdpLumaModeState { mi_row: r, mi_col: c }.into(),
-        TilePartitionTraversalError::Symbol(splot_core::Error::InvalidSymbolCdf { .. })
-        | TilePartitionTraversalError::LoopRestorationSymbol(splot_core::Error::InvalidSymbolCdf { .. })
-        | TilePartitionTraversalError::BlockDecoded(_) | TilePartitionTraversalError::IntraFactsState(_)
-        | TilePartitionTraversalError::MiSizeState(_) | TilePartitionTraversalError::Size(_) | TilePartitionTraversalError::Allowed(_)
-        | TilePartitionTraversalError::Decision(_) | TilePartitionTraversalError::Cdf(_)
-        | TilePartitionTraversalError::CoordinateUnderflow { .. } | TilePartitionTraversalError::CoordinateOverflow { .. }
-        | TilePartitionTraversalError::CoordinateOffsetOverflow { .. } | TilePartitionTraversalError::InvalidLoopRestorationUnitSize { .. } | TilePartitionTraversalError::LoopRestorationRange(_)
-        | TilePartitionTraversalError::InvalidPartitionSubsize { .. } | TilePartitionTraversalError::InvalidRegionType { .. }
-        | TilePartitionTraversalError::TooManyChildCalls | TilePartitionTraversalError::MissingIntraLumaModeState { .. } =>
-            DecodeHeaderStateError::InvalidInterPartitionState.into(),
-        TilePartitionTraversalError::Symbol(error) => crate::pipeline::malformed_tile_payload(tile_offset, "5.20.3.1", error),
-        TilePartitionTraversalError::LoopRestorationSymbol(error) => crate::pipeline::malformed_tile_payload(tile_offset, "5.20.10.5", error),
+    fn map_inter_partition_traversal_error(error: TilePartitionTraversalError, tile_offset: ByteOffset) -> crate::error::DecodeError => {
+        use crate::bitstream::tile_payload::TilePartitionTraversalErrorKind as K;
+        match error.into_inner() {
+            K::Allocation(_) => inter_allocation!("inter partition traversal state"),
+            K::Limit(source) => source.into(),
+            K::Decision(error) if error.is_source_read_failure() =>
+                crate::pipeline::malformed_tile_payload(tile_offset, "5.20.3.2", error),
+            K::Unsupported(TilePartitionTraversalUnsupported::ReadLoopRestoration) =>
+                crate::pipeline::unsupported_feature_at("inter_partition_loop_restoration", tile_offset, "inter partition traversal does not support this loop-restoration syntax", "5.20.10.4"),
+            K::MissingSdpLumaModeState { r, c } =>
+                DecodeHeaderStateError::MissingSdpLumaModeState { mi_row: r, mi_col: c }.into(),
+            K::Symbol(error) if !matches!(error, splot_core::Error::InvalidSymbolCdf { .. }) =>
+                crate::pipeline::malformed_tile_payload(tile_offset, "5.20.3.1", error),
+            K::LoopRestorationSymbol(error) if !matches!(error, splot_core::Error::InvalidSymbolCdf { .. }) =>
+                crate::pipeline::malformed_tile_payload(tile_offset, "5.20.10.5", error),
+            _ => DecodeHeaderStateError::InvalidInterPartitionState.into(),
+        }
     };
 }
 

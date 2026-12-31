@@ -705,8 +705,8 @@ inter_fns! {
         }
         Ok(())
     };
-    fn inter_residual_reconstruction_error(error: &GeneralIntraResidualError) -> DecodeError => match error {
-        GeneralIntraResidualError::Reconstruct { source } => (*source).into(),
+    fn inter_residual_reconstruction_error(error: &GeneralIntraResidualError) -> DecodeError => match error.kind() {
+        crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::Reconstruct { source } => (*source).into(),
         _ => DecodeHeaderStateError::InvalidInterResidualReconstruction.into(),
     };
 }
@@ -715,26 +715,28 @@ inter_fns! {
 #[test]
 fn inter_residual_reconstruction_failures_keep_their_public_error_category() {
     assert!(matches!(
-        inter_residual_reconstruction_error(
-            &GeneralIntraResidualError::InvalidReconstructionState {
-                context: "inter residual test",
-            },
-        ),
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::InvalidInterResidualReconstruction,
-        }
+        inter_residual_reconstruction_error(&GeneralIntraResidualError::invalid_state(
+            "inter residual test",
+        )),
+        DecodeError::HeaderState { source }
+            if *source == DecodeHeaderStateError::InvalidInterResidualReconstruction
     ));
     assert!(matches!(
-        inter_residual_reconstruction_error(&GeneralIntraResidualError::Reconstruct {
-            source: splot_recon::ReconError::ArithmeticOverflow {
-                context: "inter residual test",
-            },
-        }),
-        DecodeError::Reconstruction {
-            source: splot_recon::ReconError::ArithmeticOverflow {
-                context: "inter residual test",
-            },
-        }
+        inter_residual_reconstruction_error(
+            &crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::Reconstruct {
+                source: splot_recon::ReconError::ArithmeticOverflow {
+                    context: "inter residual test",
+                },
+            }
+            .into(),
+        ),
+        DecodeError::Reconstruction { source }
+            if matches!(
+                &*source,
+                splot_recon::ReconError::ArithmeticOverflow {
+                    context: "inter residual test",
+                }
+            )
     ));
 }
 
