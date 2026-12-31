@@ -223,7 +223,7 @@ fn tap_packs<S: Simd, P: Copy, const TAPS: usize>(
 /// [`super::interpolate`] of bytes, 32 at a time, for blocks at least 16 wide.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn interpolate<S: Simd>(
+fn interpolate<S: Simd, const SPECIALIZE_HALF: bool>(
     simd: S,
     src: (&[u8], usize),
     pred: (&[u8], usize),
@@ -237,7 +237,7 @@ fn interpolate<S: Simd>(
     let pair = [0, if yf == 0 { 1 } else { below }];
     let square = [0, 1, below, below + 1];
     match (xf, yf) {
-        (4, 0) | (0, 4) => {
+        (4, 0) | (0, 4) if SPECIALIZE_HALF => {
             let blend = {
                 #[inline(always)]
                 |[a, b]: [_; 2]| average(a, b)
@@ -252,7 +252,7 @@ fn interpolate<S: Simd>(
             };
             tap_packs(simd, src, pred, dims, pair, blend, visit);
         }
-        (4, 4) => {
+        (4, 4) if SPECIALIZE_HALF => {
             let blend = {
                 #[inline(always)]
                 |taps: [_; 4]| average_square(taps)
@@ -282,7 +282,7 @@ pub(super) fn predict<S: Simd>(
     frac: (u32, u32),
 ) {
     let mut out = dst.as_chunks_mut().0.iter_mut();
-    interpolate(
+    interpolate::<_, false>(
         simd,
         pred,
         pred,
@@ -310,7 +310,7 @@ pub(super) fn sad<S: Simd>(
     row_step: usize,
 ) -> u64 {
     let mut acc = u32x8::splat(simd, 0);
-    interpolate(
+    interpolate::<_, true>(
         simd,
         (src, src_stride * row_step),
         (pred, pred_stride * row_step),

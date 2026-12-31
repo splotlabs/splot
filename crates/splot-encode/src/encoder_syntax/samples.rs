@@ -116,7 +116,7 @@ impl Samples {
         pub(crate) fn blocks_sse(&self, blocks: &[TransformBlock]) -> Result<u64>;
         pub(crate) fn blocks_satd(&mut self, blocks: &[TransformBlock]) -> Result<u64>;
         pub(crate) fn quadrant_sse(&mut self, tx: &TransformBlock) -> Result<[u64; 4]>;
-        pub(crate) fn unit_satds(&mut self, tx: &TransformBlock, each: impl FnMut(Size, u64))
+        pub(crate) fn unit_satds(&mut self, tx: &TransformBlock, each: &mut dyn FnMut(Size, u64))
             -> Result<()>;
         pub(crate) fn stores_luma(&self, rect: LumaRect) -> Result<bool>;
         pub(crate) fn luma_satd(&self, rect: LumaRect) -> Result<u64>;
@@ -138,7 +138,7 @@ impl Samples {
             &self,
             search: &BvSearch,
             rect: LumaRect,
-            valid: impl Fn([i32; 2]) -> bool,
+            valid: &dyn Fn([i32; 2]) -> bool,
             small: bool,
             price: Option<(&[MotionVector], Lambda)>
         ) -> Result<Option<BlockCopy>>;
@@ -146,7 +146,7 @@ impl Samples {
             &self,
             search: &BvSearch,
             rect: LumaRect,
-            valid: impl Fn([i32; 2]) -> bool,
+            valid: &dyn Fn([i32; 2]) -> bool,
             small: bool,
             price: Option<(&[MotionVector], Lambda)>
         ) -> Result<Option<BlockCopy>>;
@@ -154,7 +154,7 @@ impl Samples {
             &self,
             search: &BvSearch,
             rect: LumaRect,
-            valid: impl Fn([i32; 2]) -> bool,
+            valid: &dyn Fn([i32; 2]) -> bool,
             price: (&[MotionVector], Lambda),
             seed: Option<[i32; 2]>
         ) -> Result<Option<BlockCopy>>;
@@ -162,12 +162,12 @@ impl Samples {
             &self,
             search: &BvSearch,
             rect: LumaRect,
-            valid: impl Fn([i32; 2]) -> bool
+            valid: &dyn Fn([i32; 2]) -> bool
         ) -> Result<bool>;
         pub(crate) fn bv_refine(
             &mut self,
             rect: LumaRect,
-            valid: impl Fn([i32; 2]) -> bool,
+            valid: &dyn Fn([i32; 2]) -> bool,
             best: BlockCopy
         ) -> Result<BlockCopy>;
         pub(crate) fn bv_sse(&mut self, rect: LumaRect, mv: [i32; 2]) -> Result<Option<u64>>;
@@ -749,7 +749,7 @@ mod tests {
                         }
                         assert_eq!(tile.quadrant_sse(&tx).unwrap(), quadrants, "{tx:?}");
                         let mut units = Vec::new();
-                        tile.unit_satds(&tx, |at, satd| units.push((at, satd)))
+                        tile.unit_satds(&tx, &mut |at, satd| units.push((at, satd)))
                             .unwrap();
                         let expected = (0..w * h / 64).map(|i| {
                             let (dx, dy) = (i % (w / 8) * 8, i / (w / 8) * 8);

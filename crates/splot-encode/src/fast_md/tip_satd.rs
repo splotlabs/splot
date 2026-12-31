@@ -111,7 +111,7 @@ pub(crate) fn tip_satd(
     };
     let mut sum = 0;
     for tx in &blocks {
-        syntax.samples.unit_satds(tx, |(x, y), satd| {
+        syntax.samples.unit_satds(tx, &mut |(x, y), satd| {
             sum += satd;
             units[unit(x, y)] = satd as u32;
         })?;

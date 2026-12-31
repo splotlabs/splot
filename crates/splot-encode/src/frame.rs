@@ -56,14 +56,12 @@ pub(crate) use by_depth;
 macro_rules! depth_methods {
     () => {};
     ($vis:vis fn $name:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?; $($rest:tt)*) => {
-        #[inline]
         $vis fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
             $crate::frame::by_depth!(self, held => held.$name($($arg),*))
         }
         $crate::frame::depth_methods! { $($rest)* }
     };
     ($vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?; $($rest:tt)*) => {
-        #[inline]
         $vis fn $name(&mut self $(, $arg: $ty)*) $(-> $ret)? {
             $crate::frame::by_depth!(self, held => held.$name($($arg),*))
         }
