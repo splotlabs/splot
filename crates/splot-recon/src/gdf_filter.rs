@@ -88,6 +88,9 @@ use crate::intra_dc_math::IntraLaneSample;
 use crate::math::round2_signed_i32;
 use crate::{BitDepth, LoopRestorationPlaneBounds, LoopRestorationSource, ReconSample};
 
+#[cfg(target_arch = "x86_64")]
+#[path = "gdf_filter/avx512.rs"]
+pub(crate) mod avx512;
 #[cfg(any(not(target_arch = "aarch64"), test))]
 #[path = "gdf_filter/inlane.rs"]
 mod inlane;
@@ -105,7 +108,7 @@ const TAP_REACH: usize = GDF_READ_RADIUS - 1;
 const WINDOW_ROWS: usize = 2 * TAP_REACH + 2;
 const TILE_COLS: usize = 256;
 const TILE_STRIDE: usize = TILE_COLS + 32;
-const TILE_SPAN: usize = (WINDOW_ROWS - 1) * TILE_STRIDE + 28;
+pub(crate) const TILE_SPAN: usize = (WINDOW_ROWS - 1) * TILE_STRIDE + 28;
 const _: () =
     assert!(TILE_STRIDE >= TILE_COLS + 2 * GDF_READ_RADIUS && TILE_COLS.is_multiple_of(16));
 
@@ -242,7 +245,7 @@ impl GdfTileScratch {
             external_row,
             |src, cfg, _, cs| {
                 splot_core::with_simd!(backend, simd => {
-                    filter_run_with(simd, TARGET_ROWS, src, cfg, TileOutput::Errors(errors), cs)
+                    filter_run_with(simd, target_rows(backend), src, cfg, TileOutput::Errors(errors), cs)
                 })
             },
         )
@@ -697,7 +700,7 @@ fn zero_limits(block: &GdfRunConfig) -> (i32, i32) {
 }
 
 #[repr(C, align(32))]
-struct GdfSymParams {
+pub(crate) struct GdfSymParams {
     #[cfg(target_arch = "aarch64")]
     neon: neon::LaneParams,
     bias: [i32; 3],
@@ -837,9 +840,21 @@ impl ErrorRows<'_> {
 }
 
 #[cfg(target_arch = "aarch64")]
-const TARGET_ROWS: neon::NativeRough = neon::NativeRough;
+fn target_rows(_backend: SimdBackend) -> neon::NativeRough {
+    neon::NativeRough
+}
 #[cfg(not(target_arch = "aarch64"))]
-const TARGET_ROWS: inlane::InLane<true> = inlane::InLane;
+fn target_rows(backend: SimdBackend) -> inlane::TargetRows {
+    #[cfg(target_arch = "x86_64")]
+    {
+        inlane::TargetRows(backend.avx512_v4())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = backend;
+        inlane::TargetRows()
+    }
+}
 
 #[inline(always)]
 fn copy_shifted_with<S: Simd, T: IntraLaneSample>(simd: S, src: &[T], dst: &mut [u16], shift: u32) {
@@ -1053,7 +1068,7 @@ fn filter_tile(
     scratch: &mut ClassScratch,
 ) -> Option<()> {
     splot_core::with_simd!(backend, simd => filter_run_with(
-        simd, TARGET_ROWS, source, run, TileOutput::Samples(output), scratch,
+        simd, target_rows(backend), source, run, TileOutput::Samples(output), scratch,
     ))
 }
 
