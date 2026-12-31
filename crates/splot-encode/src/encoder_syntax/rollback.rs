@@ -186,10 +186,7 @@ impl CdfJournal {
         self.clear();
     }
 
-    /// Logs `row` of the table at `base`, unless this epoch has.
-    ///
-    /// The row goes to a free place in each case, and stays there when it is
-    /// new: no branch depends on whether a trial has reached the row.
+    /// Logs `row` of the table at `base` on its first visit in this epoch.
     pub(super) fn log(&mut self, base: usize, row: &[u16]) {
         self.log_with(base, row, SavedRow::load);
     }

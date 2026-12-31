@@ -586,10 +586,16 @@ fn try_wide(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if let Some(s) = tx.wide_token(backend) {
-        s.vectorize(
-            #[inline(always)]
-            || wide_dct(s, tx, input, coeffs),
-        );
+        if tx.log2_width == 4 {
+            wide_row_pass::<_, 16>(s, tx, input, coeffs);
+        } else {
+            wide_row_pass::<_, 32>(s, tx, input, coeffs);
+        }
+        if tx.log2_height == 4 {
+            wide_col_pass::<_, 16>(s, tx, coeffs);
+        } else {
+            wide_col_pass::<_, 32>(s, tx, coeffs);
+        }
         return true;
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1277,41 +1283,86 @@ impl<S: Simd> Lanes<S> for i32x16<S> {
 #[cfg(target_arch = "x86_64")]
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn wide_dct<S: Simd>(s: S, tx: &ForwardTransform2d, input: &[i32], coeffs: &mut [i32]) {
-    let (w, h) = (1usize << tx.log2_width, 1usize << tx.log2_height);
-    let input = &input[..w * h];
-    let coeffs = &mut coeffs[..w * h];
+fn dct_wide<S: Simd, const N: usize, const NARROW: bool>(
+    weights: &Weights,
+    vals: &mut [i32x16<S>; N],
+    out: &mut [i32x16<S>; N],
+    shift: Shift,
+) {
+    const { assert!(N == 16 || N == 32) }
+    let mut at = 0;
+    if N == 32 {
+        dct_odd::<S, i32x16<S>, 32, 16, 8>(vals, (weights, at), out, shift);
+        at += 256;
+    }
+    dct_odd::<S, i32x16<S>, 16, 8, 4>(vals, (weights, at), out, shift);
+    at += 64;
+    if let Some(low_in) = vals.first_chunk() {
+        let low = dct8::<S, i32x16<S>, NARROW>(low_in, (weights, at), shift);
+        let step = N / 8;
+        for (dst, v) in out.iter_mut().step_by(step).zip(low) {
+            *dst = v;
+        }
+    }
+}
 
-    let z = i32x16::splat(s, 0);
-    let mut loads = [z; MAX_DIM];
-    let mut freqs = [z; MAX_DIM];
-    for r in 0..h / 16 {
-        let at = r * 16 * w;
-        i32x16::load_columns(s, &input[at..at + 16 * w], w, &mut loads[..w]);
-        transform_in_scope::<S, i32x16<S>>(
-            tx.row,
-            &mut loads[..w],
-            &mut freqs[..w],
-            tx.row_shift,
-            true,
-        );
-        i32x16::store_columns(&freqs[..w], &mut coeffs[at..at + 16 * w], w);
-    }
-    for col in 0..w / 16 {
-        for (v, row) in loads[..h].iter_mut().zip(coeffs.chunks_exact(w)) {
-            *v = i32x16::from_slice(s, &row[col * 16..col * 16 + 16]);
-        }
-        transform_in_scope::<S, i32x16<S>>(
-            tx.col,
-            &mut loads[..h],
-            &mut freqs[..h],
-            tx.col_shift,
-            false,
-        );
-        for (v, row) in freqs[..h].iter().zip(coeffs.chunks_exact_mut(w)) {
-            v.store_slice(&mut row[col * 16..col * 16 + 16]);
-        }
-    }
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn wide_row_pass<S: Simd, const W: usize>(
+    s: S,
+    tx: &ForwardTransform2d,
+    input: &[i32],
+    coeffs: &mut [i32],
+) {
+    const { assert!(W == 16 || W == 32) }
+    let MatrixPlan::Symmetric { weights } = &tx.row.plan else {
+        return;
+    };
+    let h = 1usize << tx.log2_height;
+    let input = &input[..W * h];
+    let coeffs = &mut coeffs[..W * h];
+    s.vectorize(
+        #[inline(always)]
+        || {
+            let z = i32x16::splat(s, 0);
+            let mut loads = [z; W];
+            let mut freqs = [z; W];
+            for r in 0..h / 16 {
+                let at = r * 16 * W;
+                i32x16::load_columns(s, &input[at..at + 16 * W], W, &mut loads);
+                dct_wide::<S, W, true>(weights, &mut loads, &mut freqs, tx.row_shift);
+                i32x16::store_columns(&freqs, &mut coeffs[at..at + 16 * W], W);
+            }
+        },
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn wide_col_pass<S: Simd, const H: usize>(s: S, tx: &ForwardTransform2d, coeffs: &mut [i32]) {
+    const { assert!(H == 16 || H == 32) }
+    let MatrixPlan::Symmetric { weights } = &tx.col.plan else {
+        return;
+    };
+    let w = 1usize << tx.log2_width;
+    let coeffs = &mut coeffs[..w * H];
+    s.vectorize(
+        #[inline(always)]
+        || {
+            let z = i32x16::splat(s, 0);
+            let mut loads = [z; H];
+            let mut freqs = [z; H];
+            for col in 0..w / 16 {
+                for (v, row) in loads.iter_mut().zip(coeffs.chunks_exact(w)) {
+                    *v = i32x16::from_slice(s, &row[col * 16..col * 16 + 16]);
+                }
+                dct_wide::<S, H, false>(weights, &mut loads, &mut freqs, tx.col_shift);
+                for (v, row) in freqs.iter().zip(coeffs.chunks_exact_mut(w)) {
+                    v.store_slice(&mut row[col * 16..col * 16 + 16]);
+                }
+            }
+        },
+    );
 }
 
 /// Runs `f` with two buffers of `len` vectors (4, 8, 16 or 32), so that a small
