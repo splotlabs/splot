@@ -1107,7 +1107,7 @@ impl EncoderInterTile {
                 refs: (block.ref_frame0, block.ref_frame1),
                 mvs: [block.mv, block.mv1],
                 interp: block.interp,
-                warp_params: block.warp_params,
+                warp_params: placed.warp_params,
                 blend: block.compound_blend,
                 optflow_distances: block.optflow_distances,
                 refine: *refine,
@@ -1510,7 +1510,6 @@ impl EncoderInterTile {
             mv: MotionVector::ZERO,
             mv1: MotionVector::ZERO,
             interp,
-            warp_params: [None, None],
             residual: None,
         };
         let syntax = InterBlockSyntax {
@@ -1690,6 +1689,7 @@ impl EncoderInterTile {
             block_size4(frontier),
             self.chroma != ChromaFormatIdc::Monochrome,
             parsed,
+            resolved.warp_params,
         );
         if matches!(syntax.motion, InterMotionSyntax::Compound(_)) {
             placed.interintra_chroma = false;

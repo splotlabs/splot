@@ -76,10 +76,11 @@ helpers! {
             interintra_edges: [IntraEdgeAvailability::new(true, true); 2],
             block: InterBlock {
                 ref_frame0: 0, ref_frame1: None, mv: MotionVector::ZERO, mv1: MotionVector::ZERO,
-                interp: ReconInterpolationFilter::EightTap, warp_params: [None, None], bawp: BawpSyntax::default(),
+                interp: ReconInterpolationFilter::EightTap, bawp: BawpSyntax::default(),
                 interintra: Some(InterIntraPrediction::SmoothMask { mode }),
                 compound_blend: CompoundBlend::default(), optflow_distances: None, residual: None,
             },
+            warp_params: [None, None],
         }
     }
     fn run_interintra(scratch: &mut InterIntraScratch<u8>, workspace: &CurrentFrameWorkspace<u8>, placed: &PlacedInterBlock, bd: &TileBlockDecodedState, mode: IIM, use_edges: bool) -> crate::Result<()> {

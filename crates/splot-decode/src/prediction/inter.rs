@@ -165,6 +165,8 @@ impl CompoundOrderHint {
     }
 }
 
+pub(crate) type WarpParams = [Option<[i32; 6]>; 2];
+
 inter_structs! {
     #[derive(Default)]
     pub(crate) struct EntropyDependencies {
@@ -181,8 +183,6 @@ inter_structs! {
         pub ref_frame0: i8, pub ref_frame1: Option<i8>,
         pub mv: MotionVector, pub mv1: MotionVector,
         pub interp: ReconInterpolationFilter,
-        /// Per-list § 7.13.3.23 warp models; slot 1 is only compound LOCALWARP and a `None` slot uses translational motion compensation.
-        pub warp_params: [Option<[i32; 6]>; 2],
         pub bawp: BawpSyntax, pub interintra: Option<InterIntraPrediction>,
         pub compound_blend: mc::CompoundBlend, pub optflow_distances: Option<[i32; 2]>,
         pub residual: Option<InterResidual>,
@@ -203,14 +203,13 @@ inter_structs! {
         pub(crate) interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability; 2],
     }
     #[derive(Clone, Copy, Debug)]
-    pub(crate) struct PlacedInterRef['a] { pub(crate) geom: PlacedInterGeometry, pub(crate) block: &'a InterBlock }
+    pub(crate) struct PlacedInterRef['a] { pub(crate) geom: PlacedInterGeometry, pub(crate) block: &'a InterBlock, pub(crate) warp_params: &'a WarpParams }
     #[derive(Clone, Debug)]
     pub struct PlacedInterBlock {
         pub(crate) luma: [u32; 4], pub(crate) chroma_luma: [u32; 4],
-        pub predict_chroma: bool, pub(crate) sub8x8_chroma: bool,
-        pub interintra_chroma: bool,
+        pub predict_chroma: bool, pub(crate) sub8x8_chroma: bool, pub interintra_chroma: bool,
         pub(crate) interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability; 2],
-        pub block: InterBlock,
+        pub block: InterBlock, pub warp_params: WarpParams,
     }
     #[derive(Clone, Debug)]
     pub struct InterResidual { pub(crate) block_range: core::ops::Range<u32> }
@@ -280,7 +279,7 @@ impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
         ) -> Result<()> => {
             if let Some(block) = self.compound_block(placed) { return mc::predict_compound_block(backend, sink, &block, offset, mc); }
             let (reference, rect, block) = (self.references[0], placed.geom.motion_compensation_rect(), placed.block);
-            let Some(warp_params) = block.warp_params[0] else {
+            let Some(warp_params) = placed.warp_params[0] else {
                 return mc::motion_compensate_single_block_with_scratch(backend, sink, reference, rect, block.mv, block.interp, placed.geom.predict_chroma, offset, mc);
             };
             mc::motion_compensate_single_warp_block_into(
@@ -291,7 +290,7 @@ impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
             let block = placed.block;
             self.compound.then(|| {
                 mc::CompoundMcBlock::new(self.references, placed.geom.motion_compensation_rect(), [block.mv, block.mv1], block.interp, block.compound_blend)
-                    .with_optflow(block.optflow_distances, None).with_warp(&block.warp_params)
+                    .with_optflow(block.optflow_distances, None).with_warp(placed.warp_params)
                     .with_sub8x8_chroma(placed.geom.sub8x8_chroma).with_chroma(placed.geom.predict_chroma)
             })
         };
@@ -316,7 +315,7 @@ impl PlacedInterGeometry {
 impl PlacedInterBlock {
     inter_fns! {
         pub(crate) const fn geom(&self) -> PlacedInterGeometry => PlacedInterGeometry { luma: self.luma, chroma_luma: self.chroma_luma, predict_chroma: self.predict_chroma, sub8x8_chroma: self.sub8x8_chroma, interintra_chroma: self.interintra_chroma, interintra_edges: self.interintra_edges };
-        pub(crate) const fn as_ref(&self) -> PlacedInterRef<'_> => PlacedInterRef { geom: self.geom(), block: &self.block };
+        pub(crate) const fn as_ref(&self) -> PlacedInterRef<'_> => PlacedInterRef { geom: self.geom(), block: &self.block, warp_params: &self.warp_params };
     }
 }
 

@@ -37,9 +37,10 @@ helpers! {
             interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability::new(true, true); 2],
             block: InterBlock {
                 ref_frame0: 0, ref_frame1: None, mv: MotionVector { row: mv_row, col: 0 }, mv1: MotionVector { row: 0, col: 0 },
-                interp: ReconInterpolationFilter::EightTap, warp_params: [None, None], bawp: BawpSyntax::default(),
+                interp: ReconInterpolationFilter::EightTap, bawp: BawpSyntax::default(),
                 interintra: None, compound_blend: super::super::super::mc::CompoundBlend::default(), optflow_distances: None, residual: None,
             },
+            warp_params: [None, None],
         }
     }
 

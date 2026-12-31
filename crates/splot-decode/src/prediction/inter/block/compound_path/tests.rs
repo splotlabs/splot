@@ -277,7 +277,8 @@ test_fns! {
                 luma: [16, 24, w, h].map(|v| v as u32), chroma_luma: [16, 24, w, h].map(|v| v as u32),
                 predict_chroma: false, sub8x8_chroma: false, interintra_chroma: false,
                 interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability::new(true, true); 2],
-                block: InterBlock { ref_frame0: 0, ref_frame1: Some(1), mv: mv0, mv1, interp: ReconInterpolationFilter::EightTap, warp_params, bawp: BawpSyntax::default(), interintra: None, compound_blend, optflow_distances: None, residual: None },
+                block: InterBlock { ref_frame0: 0, ref_frame1: Some(1), mv: mv0, mv1, interp: ReconInterpolationFilter::EightTap, bawp: BawpSyntax::default(), interintra: None, compound_blend, optflow_distances: None, residual: None },
+                warp_params,
             };
             let mut recs = Vec::new();
             crate::test_support::with_auto_backend!(b => append_temporal_motion(b, &mut recs, &facts, &placed, None)).unwrap();

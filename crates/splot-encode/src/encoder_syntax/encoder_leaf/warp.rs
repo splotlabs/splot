@@ -109,13 +109,13 @@ impl EncoderInterTile {
                 let six_param =
                     self.sequence.inter.enable_six_param_warp_delta && warp.ref_warp_idx == 1;
                 let coded = six_param || warp.ref_warp_idx == 0;
-                let mut deltas = [0; 4];
+                let mut deltas = [0i16; 4];
                 for (delta, &value) in deltas.iter_mut().zip(&values) {
                     let magnitude = u8::try_from(value.unsigned_abs())
                         .ok()
                         .filter(|&m| m <= delta_limit(high_precision))
                         .ok_or(DecodeHeaderStateError::InvalidInterWarpModelState)?;
-                    *delta = warp_delta_scale(magnitude, value < 0, high_precision);
+                    *delta = warp_delta_scale(magnitude, value < 0, high_precision) as i16;
                 }
                 if !coded && values != [0; 4] || !six_param && values[2..] != [0; 2] {
                     return Err(DecodeHeaderStateError::InvalidInterWarpModelState.into());
@@ -313,7 +313,7 @@ impl PlacedWarp {
     /// The vector and the model, `None` for a translation: all that decides
     /// the prediction of one leaf from one reference.
     pub(crate) const fn model(&self) -> (MotionVector, Option<[i32; 6]>) {
-        (self.0.block.mv, self.0.block.warp_params[0])
+        (self.0.block.mv, self.0.warp_params[0])
     }
 
     /// The block, which predicts its luma alone.
@@ -340,6 +340,7 @@ impl EncoderInterTile {
             (block.bw4, block.bh4),
             false,
             parsed,
+            resolved.warp_params,
         )))
     }
 

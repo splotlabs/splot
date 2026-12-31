@@ -125,9 +125,9 @@ helpers! {
         let held = inter::hold_row_references(&reference, (&slots, &facts), |_| true);
         let lists = (&slots[..], &held);
         let frontier = tile_payload::DecodeBlockFrontier::shared_leaf(8, 8, tile_payload::BlockSize::new(6).unwrap());
-        let place = |block| block::prediction::placed_inter_block_at(&frontier, (0, 0), (4, 4), true, block);
+        let place = |block| block::prediction::placed_inter_block_at(&frontier, (0, 0), (4, 4), true, block, [None, None]);
         let single = InterBlock {
-            ref_frame0: 0, ref_frame1: None, mv: mv(-13, 22), mv1: mv(9, -30), interp: InterpolationFilter::EightTap, warp_params: [None, None],
+            ref_frame0: 0, ref_frame1: None, mv: mv(-13, 22), mv1: mv(9, -30), interp: InterpolationFilter::EightTap,
             bawp: BawpSyntax::default(), interintra: None, compound_blend: mc::CompoundBlend::default(), optflow_distances: None, residual: None,
         };
         let compound = InterBlock { ref_frame1: Some(1), ..single.clone() };

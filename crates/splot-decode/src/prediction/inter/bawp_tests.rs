@@ -48,9 +48,10 @@ helpers! {
             interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability::new(true, true); 2],
             block: InterBlock {
                 ref_frame0: 0, ref_frame1: None, mv: MotionVector::ZERO, mv1: MotionVector::ZERO,
-                interp: InterpolationFilter::EightTap, warp_params: [None, None], bawp: BawpSyntax::default(),
+                interp: InterpolationFilter::EightTap, bawp: BawpSyntax::default(),
                 interintra: None, compound_blend: CompoundBlend::default(), optflow_distances: None, residual: None,
             },
+            warp_params: [None, None],
         };
         crate::test_support::with_auto_backend!(b => apply_bawp(b, ws, reference, placed.geom(), syntax, mv, splot_core::span::ByteOffset::new(0)))
     }

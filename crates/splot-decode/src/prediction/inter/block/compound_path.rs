@@ -374,7 +374,7 @@ inter_fns! {
         let refs = facts.temporal_refs([Some(block.ref_frame0), block.ref_frame1]);
         let (mi_row, mi_col, width, height) = (placed.geom.luma_y() / 4, placed.geom.luma_x() / 4, placed.geom.luma_w(), placed.geom.luma_h());
         if motion.is_none() && !matches!(block.compound_blend, mc::CompoundBlend::Wedge { .. }) {
-            TemporalMotionBlock::append(backend, records, [mi_row, mi_col, width / 4, height / 4], refs, [block.mv, block.mv1], block.warp_params);
+            TemporalMotionBlock::append(backend, records, [mi_row, mi_col, width / 4, height / 4], refs, [block.mv, block.mv1], *placed.warp_params);
             return Ok(());
         }
         let allowed = wedge_lists(block.compound_blend, width, height);
@@ -383,7 +383,7 @@ inter_fns! {
                 let mut units = TemporalRecordRow::new(records, [mi_row + y / 4, mi_col, 2]);
                 for x in (0..width).step_by(8) {
                     let mvs = if let Some(motion) = motion { motion.temporal_mvs_at_luma_offset(simd, x, y)? } else {
-                        [(block.warp_params[0], block.mv), (block.warp_params[1], block.mv1)].map(|(params, mv)| params.map_or(mv, |p| super::super::find_mv_stack::warp_sub_mv_at(p, mi_row, mi_col, mi_row + y / 4, mi_col + x / 4)))
+                        [(placed.warp_params[0], block.mv), (placed.warp_params[1], block.mv1)].map(|(params, mv)| params.map_or(mv, |p| super::super::find_mv_stack::warp_sub_mv_at(p, mi_row, mi_col, mi_row + y / 4, mi_col + x / 4)))
                     };
                     let [first, second] = allowed(x, y)?;
                     let refs = if first == second { refs } else { refs.only(u8::from(second)) };
@@ -519,7 +519,7 @@ inter_fns! {
         let base_list = usize::from(first_dist < second_dist || (!r0.is_restricted() && r1.is_restricted()));
         if base_list == 1 { core::mem::swap(&mut first_dist, &mut second_dist); }
         if !compound_references_same_side(current, r0, r1) { second_dist = -second_dist; }
-        CompoundJointMvProjection { base_list: base_list as u8, first_dist, second_dist }
+        CompoundJointMvProjection { base_list: base_list as u8, first_dist: first_dist.clamp(0, 127) as i8, second_dist: second_dist.clamp(-127, 127) as i8 }
     };
     pub(super) fn project_joint_mvd(diff: MotionVector, num: i32, den: i32) -> MotionVector => {
         let frac = i64::from(num.clamp(-31, 31)) * i64::from(MV_PROJECTION_DIV_MULT[den.clamp(1, 31) as usize]);

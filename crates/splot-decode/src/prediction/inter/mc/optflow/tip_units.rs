@@ -128,7 +128,7 @@ mc_fns! {
         for (row, row_cands) in candidates.chunks(columns).enumerate() {
             for (col, &mvs) in row_cands.iter().enumerate() {
                 let at = [block.rect.luma_x + col * unit_size, block.rect.luma_y + row * unit_size].map(|v| v as i32);
-                let out = super::super::refinemv::search_unit(backend, &luma, (at, [unit_size; 2]), (mvs, !block.refinemv_switchable), &mut search.windows, &mut search.predictions)?.0;
+                let out = super::super::refinemv::search_unit(backend, &luma, (at, [unit_size; 2]), (mvs, !block.refinemv_switchable), search)?.0;
                 cells.push(MotionCell::from_refinemv(out));
             }
         }
