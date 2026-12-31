@@ -6,11 +6,11 @@
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, kernel};
 use fearless_simd::{Simd, i16x16, i32x8, prelude::*, u16x16};
-use splot_core::tables::loop_restoration::GDF_BIAS;
+use splot_core::tables::loop_restoration::{GDF_ALPHA, GDF_BIAS, GDF_WEIGHT};
 
 use super::{
     ErrorRows, GDF_COORDS, GdfRunConfig, GdfSymParams, LINEAR_RANGE, ROUGH, RowPairs, TAP_REACH,
-    TILE_SPAN, TILE_STRIDE, TiledWindow, gdf_tables, window_range,
+    TILE_SPAN, TILE_STRIDE, TiledWindow, window_range,
 };
 
 #[repr(C, align(32))]
@@ -36,9 +36,8 @@ const _: () = {
 
 impl SlotParams {
     pub(super) fn new(block: &GdfRunConfig, scale: i16) -> Self {
-        let gdf = gdf_tables();
-        let alpha = &gdf.alpha[block.ref_dst_idx][block.qp_idx];
-        let table = &gdf.weight[block.ref_dst_idx][block.qp_idx];
+        let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
+        let table = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
         let bias = GDF_BIAS[block.ref_dst_idx][block.qp_idx];
         let radix = 2 * scale;
         let mut weight_sums = [0i32; 3];
@@ -128,10 +127,17 @@ const PRODUCTS: [(usize, usize); 15] = [
     (7, 0), (7, 1), (8, 0), (8, 1), (8, 2), (9, 0), (9, 1), (9, 2),
 ];
 
-#[rustfmt::skip]
 const TAP_PAIRS: [(usize, usize); 10] = [
-    (0, 1), (12, 13), (2, 3), (14, 15), (3, 15),
-    (4, 6), (7, 11), (8, 10), (9, 17), (5, 16),
+    (0, 1),
+    (12, 13),
+    (2, 3),
+    (14, 15),
+    (3, 15),
+    (4, 6),
+    (7, 11),
+    (8, 10),
+    (9, 17),
+    (5, 16),
 ];
 
 #[inline(always)]

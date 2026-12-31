@@ -57,16 +57,20 @@ pub(super) fn average<const EDGE: bool>(
 pub(super) fn blend_cdf_store(store: &mut [u16], primary: &[u16], saved: &[u16], state: &[Entry]) {
     for (((entry, &cur), &old), &state) in store.iter_mut().zip(primary).zip(saved).zip(state) {
         let delta = |shift: u32| (old >> shift) as i16 - (cur >> shift) as i16;
-        let prob = delta(3) + (((old & 7) as i16 - (cur & 7) as i16 + 3) >> 3);
+        let probability = delta(3) + (((old & 7) as i16 - (cur & 7) as i16 + 3) >> 3);
         let count = ((delta(CDF_COUNT_SHIFT) + 4) >> 3) << CDF_COUNT_SHIFT;
-        *entry = cur.wrapping_add_signed(if state == Entry::Count { count } else { prob });
+        *entry = cur.wrapping_add_signed(if state == Entry::Count {
+            count
+        } else {
+            probability
+        });
     }
 }
 
 pub(super) fn scale_cdf_store(store: &mut [u16], state: &[Entry]) {
     for (entry, &state) in store.iter_mut().zip(state) {
-        let scaled =
-            *entry % COUNT_STEP + ((((*entry >> CDF_COUNT_SHIFT) * 3) >> 2) << CDF_COUNT_SHIFT);
+        let count = ((*entry >> CDF_COUNT_SHIFT) * 3) >> 2;
+        let scaled = *entry % COUNT_STEP + (count << CDF_COUNT_SHIFT);
         *entry = if state == Entry::Count {
             scaled
         } else {

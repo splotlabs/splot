@@ -134,9 +134,12 @@ impl CoeffBaseContext {
         }
         if self.is_lf {
             let lf_ctx = if class_idx == 0 {
-                let bucket = match self.c {
-                    0 => 0,
-                    _ => 1 + usize::from(self.row + self.col >= 2),
+                let bucket = if self.c == 0 {
+                    0
+                } else if self.row + self.col < 2 {
+                    1
+                } else {
+                    2
                 };
                 let (cap, offset) = LF_2D_CONTEXT_CAP_AND_OFFSET[bucket];
                 ctx.min(cap) + offset
@@ -160,20 +163,18 @@ impl CoeffBaseContext {
     #[inline(always)]
     fn neighbour_mag<const CLASS: usize>(&self, level: &LevelGrid) -> u32 {
         let lf_limit = self.is_lf && !(self.is_hidden && self.c == 0);
-        let (near, far) = (
-            if lf_limit { 5 } else { 3 },
-            if lf_limit && CLASS == 0 { 5 } else { 3 },
-        );
+        let near_limit = if lf_limit { 5 } else { 3 };
+        let far_limit = if lf_limit && CLASS == 0 { 5 } else { 3 };
         let base = self.row.wrapping_mul(self.stride).wrapping_add(self.col);
-        let at = |[dr, dc]: [i32; 2], l| {
-            level_near(level, base, self.stride, dr as usize, dc as usize, l)
+        let at = |[dr, dc]: [i32; 2], limit| {
+            level_near(level, base, self.stride, dr as usize, dc as usize, limit)
         };
         let off = SIG_OFFSETS[CLASS];
-        let mag = at(off[0], near) + at(off[1], near);
+        let mag = at(off[0], near_limit) + at(off[1], near_limit);
         if self.plane == 0 {
-            mag + at(off[2], far) + at(off[3], far) + at(off[4], far)
+            mag + at(off[2], far_limit) + at(off[3], far_limit) + at(off[4], far_limit)
         } else if CLASS == 0 {
-            mag + at(off[2], far)
+            mag + at(off[2], far_limit)
         } else {
             mag
         }
@@ -219,22 +220,29 @@ pub const fn idtx_sign_ctx(
     col: usize,
     stride: usize,
 ) -> usize {
-    let mut signc = 0;
-    if col > 0 {
-        signc += qsign_at(quant_sign, row, col - 1, stride);
-    }
-    if row > 0 {
-        signc += qsign_at(quant_sign, row - 1, col, stride);
-    }
-    if col > 0 && row > 0 {
-        signc += qsign_at(quant_sign, row - 1, col - 1, stride);
-    }
-    let mut ctx = match signc {
-        3.. => 5,
-        ..=-3 => 6,
-        1..=2 => 1,
-        -2..=-1 => 2,
-        0 => 0,
+    let signc = (if col > 0 {
+        qsign_at(quant_sign, row, col - 1, stride)
+    } else {
+        0
+    }) + (if row > 0 {
+        qsign_at(quant_sign, row - 1, col, stride)
+    } else {
+        0
+    }) + if col > 0 && row > 0 {
+        qsign_at(quant_sign, row - 1, col - 1, stride)
+    } else {
+        0
+    };
+    let mut ctx: usize = if signc > 2 {
+        5
+    } else if signc < -2 {
+        6
+    } else if signc > 0 {
+        1
+    } else if signc < 0 {
+        2
+    } else {
+        0
     };
     let lidx = row.saturating_mul(stride).saturating_add(col);
     if lidx < level.len() && level[lidx] > COEFF_BASE_RANGE as u8 && ctx != 0 {

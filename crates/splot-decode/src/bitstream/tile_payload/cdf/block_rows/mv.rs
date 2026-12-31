@@ -4,7 +4,18 @@
 //! SHELL-coded motion-vector CDF rows for AV2 § 5.20.7.20.
 
 use splot_core::symbol::SymbolDecoder;
-use splot_core::tables::cdf as d;
+use splot_core::tables::cdf::{
+    DEFAULT_AMVD_INDICES_CDF, DEFAULT_COL_MV_GREATER_CDF, DEFAULT_COL_MV_INDEX_CDF,
+    DEFAULT_JOINT_SHELL_LAST_TWO_CLASSES_CDF, DEFAULT_JOINT_SHELL_SET_CDF,
+    DEFAULT_JOINT_SHELL0_CLASS0_CDF, DEFAULT_JOINT_SHELL0_CLASS1_CDF,
+    DEFAULT_JOINT_SHELL1_CLASS0_CDF, DEFAULT_JOINT_SHELL1_CLASS1_CDF,
+    DEFAULT_JOINT_SHELL3_CLASS0_CDF, DEFAULT_JOINT_SHELL3_CLASS1_CDF,
+    DEFAULT_JOINT_SHELL4_CLASS0_CDF, DEFAULT_JOINT_SHELL4_CLASS1_CDF,
+    DEFAULT_JOINT_SHELL5_CLASS0_CDF, DEFAULT_JOINT_SHELL5_CLASS1_CDF,
+    DEFAULT_JOINT_SHELL6_CLASS0_CDF, DEFAULT_JOINT_SHELL6_CLASS1_CDF,
+    DEFAULT_MV_JOINT_ADAPTIVE_CDF, DEFAULT_SHELL_OFFSET_CLASS2_CDF,
+    DEFAULT_SHELL_OFFSET_LOW_CLASS_CDF, DEFAULT_SHELL_OFFSET_OTHER_CLASS_CDF,
+};
 
 use super::super::block_read::{read_row, row_at};
 use super::super::util::checked_context;
@@ -36,55 +47,85 @@ pub_enums! {
 cdf_rows! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct MvCdfRows[MvCdfElement]() {
-        joint_shell_set[MV_CONTEXTS]: CDF_ROW_LEN = [d::DEFAULT_JOINT_SHELL_SET_CDF; MV_CONTEXTS],
-        joint_shell0_class0[MV_CONTEXTS]: 6 = [d::DEFAULT_JOINT_SHELL0_CLASS0_CDF; MV_CONTEXTS],
-        joint_shell0_class1[MV_CONTEXTS]: 7 = [d::DEFAULT_JOINT_SHELL0_CLASS1_CDF; MV_CONTEXTS],
-        joint_shell1_class0[MV_CONTEXTS]: 7 = [d::DEFAULT_JOINT_SHELL1_CLASS0_CDF; MV_CONTEXTS],
-        joint_shell1_class1[MV_CONTEXTS]: 7 = [d::DEFAULT_JOINT_SHELL1_CLASS1_CDF; MV_CONTEXTS],
-        joint_shell3_class0[MV_CONTEXTS]: 8 = [d::DEFAULT_JOINT_SHELL3_CLASS0_CDF; MV_CONTEXTS],
-        joint_shell3_class1[MV_CONTEXTS]: 8 = [d::DEFAULT_JOINT_SHELL3_CLASS1_CDF; MV_CONTEXTS],
-        joint_shell4_class0[MV_CONTEXTS]: 8 = [d::DEFAULT_JOINT_SHELL4_CLASS0_CDF; MV_CONTEXTS],
-        joint_shell4_class1[MV_CONTEXTS]: 9 = [d::DEFAULT_JOINT_SHELL4_CLASS1_CDF; MV_CONTEXTS],
-        joint_shell5_class0[MV_CONTEXTS]: 9 = [d::DEFAULT_JOINT_SHELL5_CLASS0_CDF; MV_CONTEXTS],
-        joint_shell5_class1[MV_CONTEXTS]: 9 = [d::DEFAULT_JOINT_SHELL5_CLASS1_CDF; MV_CONTEXTS],
-        joint_shell6_class0[MV_CONTEXTS]: 9 = [d::DEFAULT_JOINT_SHELL6_CLASS0_CDF; MV_CONTEXTS],
-        joint_shell6_class1[MV_CONTEXTS]: 9 = [d::DEFAULT_JOINT_SHELL6_CLASS1_CDF; MV_CONTEXTS],
-        joint_shell_last_two[MV_CONTEXTS]: CDF_ROW_LEN = [d::DEFAULT_JOINT_SHELL_LAST_TWO_CLASSES_CDF; MV_CONTEXTS],
-        shell_offset_low_class[MV_CONTEXTS][SHELL_OFFSET_LOW_CLASS_BANKS]: CDF_ROW_LEN = [d::DEFAULT_SHELL_OFFSET_LOW_CLASS_CDF; MV_CONTEXTS],
-        shell_offset_class2[MV_CONTEXTS]: CDF_ROW_LEN = [d::DEFAULT_SHELL_OFFSET_CLASS2_CDF; MV_CONTEXTS],
-        shell_offset_other_class[MV_CONTEXTS][SHELL_OFFSET_OTHER_CLASS_BANKS]: CDF_ROW_LEN = [d::DEFAULT_SHELL_OFFSET_OTHER_CLASS_CDF; MV_CONTEXTS],
-        col_mv_greater[MV_CONTEXTS][COL_MV_GREATER_BANKS]: CDF_ROW_LEN = [d::DEFAULT_COL_MV_GREATER_CDF; MV_CONTEXTS],
-        col_mv_index[MV_CONTEXTS][COL_MV_INDEX_BANKS]: CDF_ROW_LEN = [d::DEFAULT_COL_MV_INDEX_CDF; MV_CONTEXTS],
-        amvd_joint[1]: 5 = [d::DEFAULT_MV_JOINT_ADAPTIVE_CDF],
-        amvd_index[2]: 9 = d::DEFAULT_AMVD_INDICES_CDF,
+        joint_shell_set[MV_CONTEXTS]: CDF_ROW_LEN = [DEFAULT_JOINT_SHELL_SET_CDF; MV_CONTEXTS],
+        joint_shell0_class0[MV_CONTEXTS]: 6 = [DEFAULT_JOINT_SHELL0_CLASS0_CDF; MV_CONTEXTS],
+        joint_shell0_class1[MV_CONTEXTS]: 7 = [DEFAULT_JOINT_SHELL0_CLASS1_CDF; MV_CONTEXTS],
+        joint_shell1_class0[MV_CONTEXTS]: 7 = [DEFAULT_JOINT_SHELL1_CLASS0_CDF; MV_CONTEXTS],
+        joint_shell1_class1[MV_CONTEXTS]: 7 = [DEFAULT_JOINT_SHELL1_CLASS1_CDF; MV_CONTEXTS],
+        joint_shell3_class0[MV_CONTEXTS]: 8 = [DEFAULT_JOINT_SHELL3_CLASS0_CDF; MV_CONTEXTS],
+        joint_shell3_class1[MV_CONTEXTS]: 8 = [DEFAULT_JOINT_SHELL3_CLASS1_CDF; MV_CONTEXTS],
+        joint_shell4_class0[MV_CONTEXTS]: 8 = [DEFAULT_JOINT_SHELL4_CLASS0_CDF; MV_CONTEXTS],
+        joint_shell4_class1[MV_CONTEXTS]: 9 = [DEFAULT_JOINT_SHELL4_CLASS1_CDF; MV_CONTEXTS],
+        joint_shell5_class0[MV_CONTEXTS]: 9 = [DEFAULT_JOINT_SHELL5_CLASS0_CDF; MV_CONTEXTS],
+        joint_shell5_class1[MV_CONTEXTS]: 9 = [DEFAULT_JOINT_SHELL5_CLASS1_CDF; MV_CONTEXTS],
+        joint_shell6_class0[MV_CONTEXTS]: 9 = [DEFAULT_JOINT_SHELL6_CLASS0_CDF; MV_CONTEXTS],
+        joint_shell6_class1[MV_CONTEXTS]: 9 = [DEFAULT_JOINT_SHELL6_CLASS1_CDF; MV_CONTEXTS],
+        joint_shell_last_two[MV_CONTEXTS]: CDF_ROW_LEN = [DEFAULT_JOINT_SHELL_LAST_TWO_CLASSES_CDF; MV_CONTEXTS],
+        shell_offset_low_class[MV_CONTEXTS][SHELL_OFFSET_LOW_CLASS_BANKS]: CDF_ROW_LEN = [DEFAULT_SHELL_OFFSET_LOW_CLASS_CDF; MV_CONTEXTS],
+        shell_offset_class2[MV_CONTEXTS]: CDF_ROW_LEN = [DEFAULT_SHELL_OFFSET_CLASS2_CDF; MV_CONTEXTS],
+        shell_offset_other_class[MV_CONTEXTS][SHELL_OFFSET_OTHER_CLASS_BANKS]: CDF_ROW_LEN = [DEFAULT_SHELL_OFFSET_OTHER_CLASS_CDF; MV_CONTEXTS],
+        col_mv_greater[MV_CONTEXTS][COL_MV_GREATER_BANKS]: CDF_ROW_LEN = [DEFAULT_COL_MV_GREATER_CDF; MV_CONTEXTS],
+        col_mv_index[MV_CONTEXTS][COL_MV_INDEX_BANKS]: CDF_ROW_LEN = [DEFAULT_COL_MV_INDEX_CDF; MV_CONTEXTS],
+        amvd_joint[1]: 5 = [DEFAULT_MV_JOINT_ADAPTIVE_CDF],
+        amvd_index[2]: 9 = DEFAULT_AMVD_INDICES_CDF,
         ..
     }
 }
 
 macro_rules! shell_class_match {
-    ($s:ident, $p:expr, $set:expr, $s1:pat, |$t:ident| $b:expr, $m:expr) => {{
-        macro_rules! arm {
-            ($f:ident) => {{
-                let $t = $s.$f();
-                $b
-            }};
-        }
+    ($s:ident, $p:expr, $set:expr, $s1:pat, |$t:ident| $b:expr, $m:expr) => {
         match ($p, $set) {
-            (0, 0) => arm!(joint_shell0_class0),
-            (0, $s1) => arm!(joint_shell0_class1),
-            (1, 0) => arm!(joint_shell1_class0),
-            (1, $s1) => arm!(joint_shell1_class1),
-            (3, 0) => arm!(joint_shell3_class0),
-            (3, $s1) => arm!(joint_shell3_class1),
-            (4, 0) => arm!(joint_shell4_class0),
-            (4, $s1) => arm!(joint_shell4_class1),
-            (5, 0) => arm!(joint_shell5_class0),
-            (5, $s1) => arm!(joint_shell5_class1),
-            (6, 0) => arm!(joint_shell6_class0),
-            (6, $s1) => arm!(joint_shell6_class1),
+            (0, 0) => {
+                let $t = $s.joint_shell0_class0();
+                $b
+            }
+            (0, $s1) => {
+                let $t = $s.joint_shell0_class1();
+                $b
+            }
+            (1, 0) => {
+                let $t = $s.joint_shell1_class0();
+                $b
+            }
+            (1, $s1) => {
+                let $t = $s.joint_shell1_class1();
+                $b
+            }
+            (3, 0) => {
+                let $t = $s.joint_shell3_class0();
+                $b
+            }
+            (3, $s1) => {
+                let $t = $s.joint_shell3_class1();
+                $b
+            }
+            (4, 0) => {
+                let $t = $s.joint_shell4_class0();
+                $b
+            }
+            (4, $s1) => {
+                let $t = $s.joint_shell4_class1();
+                $b
+            }
+            (5, 0) => {
+                let $t = $s.joint_shell5_class0();
+                $b
+            }
+            (5, $s1) => {
+                let $t = $s.joint_shell5_class1();
+                $b
+            }
+            (6, 0) => {
+                let $t = $s.joint_shell6_class0();
+                $b
+            }
+            (6, $s1) => {
+                let $t = $s.joint_shell6_class1();
+                $b
+            }
             _ => $m,
         }
-    }};
+    };
 }
 
 impl MvCdfRows {
@@ -148,38 +189,51 @@ impl MvCdfRows {
     }
 
     #[inline(always)]
-    pub(crate) fn read(&mut self, sym: &mut SymbolDecoder<'_>, sel: MvCdfSelector) -> Option<u8> {
+    pub(crate) fn read(
+        &mut self,
+        sym: &mut SymbolDecoder<'_>,
+        selector: MvCdfSelector,
+    ) -> Option<u8> {
         use MvCdfSelector as S;
-        macro_rules! r1 {
-            ($m:ident, $a:expr) => {
-                read_row(sym, row_at(self.$m(), $a))
-            };
-        }
-        macro_rules! r2 {
-            ($m:ident, $a:expr, $b:expr) => {
-                read_row(sym, row_at(row_at(self.$m(), $a), $b))
-            };
-        }
-        let out = match sel {
-            S::JointShellSet { mv_ctx: c } => r1!(joint_shell_set, c),
+        let out = match selector {
+            S::JointShellSet { mv_ctx } => read_row(sym, row_at(self.joint_shell_set(), mv_ctx)),
             S::JointShellClass {
-                precision: p,
-                shell_set: s,
-                mv_ctx: c,
-            } => {
-                shell_class_match!(self, p, s, _, |t| read_row(sym, row_at(t, c)), return None)
+                precision,
+                shell_set,
+                mv_ctx,
+            } => shell_class_match!(
+                self,
+                precision,
+                shell_set,
+                _,
+                |t| read_row(sym, row_at(t, mv_ctx)),
+                return None
+            ),
+            S::JointShellLastTwo { mv_ctx } => {
+                read_row(sym, row_at(self.joint_shell_last_two(), mv_ctx))
             }
-            S::JointShellLastTwo { mv_ctx: c } => r1!(joint_shell_last_two, c),
             S::ShellOffsetLowClass {
-                mv_ctx: c,
-                shell_class: s,
-            } => r2!(shell_offset_low_class, c, s),
-            S::ShellOffsetClass2 { mv_ctx: c } => r1!(shell_offset_class2, c),
-            S::ShellOffsetOtherClass { mv_ctx: c, i } => r2!(shell_offset_other_class, c, i),
-            S::ColMvGreater { mv_ctx: c, i } => r2!(col_mv_greater, c, i),
-            S::ColMvIndex { mv_ctx: c, ctx } => r2!(col_mv_index, c, ctx),
+                mv_ctx,
+                shell_class,
+            } => read_row(
+                sym,
+                row_at(row_at(self.shell_offset_low_class(), mv_ctx), shell_class),
+            ),
+            S::ShellOffsetClass2 { mv_ctx } => {
+                read_row(sym, row_at(self.shell_offset_class2(), mv_ctx))
+            }
+            S::ShellOffsetOtherClass { mv_ctx, i } => read_row(
+                sym,
+                row_at(row_at(self.shell_offset_other_class(), mv_ctx), i),
+            ),
+            S::ColMvGreater { mv_ctx, i } => {
+                read_row(sym, row_at(row_at(self.col_mv_greater(), mv_ctx), i))
+            }
+            S::ColMvIndex { mv_ctx, ctx } => {
+                read_row(sym, row_at(row_at(self.col_mv_index(), mv_ctx), ctx))
+            }
             S::AmvdJoint => read_row(sym, &mut self.amvd_joint()[0]),
-            S::AmvdIndex { comp } => r1!(amvd_index, comp),
+            S::AmvdIndex { comp } => read_row(sym, row_at(self.amvd_index(), comp)),
         };
         Some(out as u8)
     }
@@ -190,9 +244,18 @@ impl MvCdfRows {
         set: usize,
         mv_ctx: usize,
     ) -> Result<&mut [u16], TileCdfError> {
-        use {CdfSelectorAxis as X, TileCdfArray::JointShell6Class as A};
-        checked_context(A, X::ShellSet, set, 2)?;
-        checked_context(A, X::MvCtx, mv_ctx, MV_CONTEXTS)?;
+        checked_context(
+            TileCdfArray::JointShell6Class,
+            CdfSelectorAxis::ShellSet,
+            set,
+            2,
+        )?;
+        checked_context(
+            TileCdfArray::JointShell6Class,
+            CdfSelectorAxis::MvCtx,
+            mv_ctx,
+            MV_CONTEXTS,
+        )?;
         shell_class_match!(
             self,
             prec,
@@ -200,8 +263,8 @@ impl MvCdfRows {
             1,
             |t| Ok(t[mv_ctx].as_mut_slice()),
             Err(TileCdfError::selector_out_of_range(
-                A,
-                X::Precision,
+                TileCdfArray::JointShell6Class,
+                CdfSelectorAxis::Precision,
                 prec,
                 7
             ))
@@ -215,7 +278,9 @@ fn checked_1d<const R: usize, const N: usize>(
     axis: CdfSelectorAxis,
     arr: TileCdfArray,
 ) -> Result<&mut [u16], TileCdfError> {
-    Ok(rows[checked_context(arr, axis, idx, N)?].as_mut_slice())
+    rows.get_mut(idx)
+        .map(<[u16; R]>::as_mut_slice)
+        .ok_or_else(|| TileCdfError::selector_out_of_range(arr, axis, idx, N))
 }
 
 fn checked_2d<const R: usize, const O: usize, const I: usize>(
@@ -224,10 +289,8 @@ fn checked_2d<const R: usize, const O: usize, const I: usize>(
     (inner, i_axis): (usize, CdfSelectorAxis),
     arr: TileCdfArray,
 ) -> Result<&mut [u16], TileCdfError> {
-    checked_1d(
-        &mut rows[checked_context(arr, o_axis, outer, O)?],
-        inner,
-        i_axis,
-        arr,
-    )
+    let bank = rows
+        .get_mut(outer)
+        .ok_or_else(|| TileCdfError::selector_out_of_range(arr, o_axis, outer, O))?;
+    checked_1d(bank, inner, i_axis, arr)
 }

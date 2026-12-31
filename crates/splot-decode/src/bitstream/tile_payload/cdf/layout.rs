@@ -24,12 +24,15 @@ pub(super) struct CdfLayout<const E: usize> {
 }
 
 pub(super) const fn cdf_layout<const E: usize>(shapes: [(usize, usize); E]) -> CdfLayout<E> {
-    let mut spans = [RowSpan {
-        offset: 0,
-        row_len: 0,
-        rows: 0,
-    }; E];
-    let (mut bounds, mut offset, mut placed, mut row_len) = ([0; ROW_LENS + 1], 0, 0, MIN_ROW_LEN);
+    let (mut spans, mut bounds) = (
+        [RowSpan {
+            offset: 0,
+            row_len: 0,
+            rows: 0,
+        }; E],
+        [0; ROW_LENS + 1],
+    );
+    let (mut offset, mut placed, mut row_len) = (0, 0, MIN_ROW_LEN);
     while row_len <= MAX_ROW_LEN {
         let mut el = 0;
         while el < E {
@@ -56,17 +59,24 @@ pub(super) const fn cdf_layout<const E: usize>(shapes: [(usize, usize); E]) -> C
     }
 }
 
-pub_enums! { #[derive(Clone, Copy, Eq, PartialEq)] pub(super) enum Entry { Probability, Count, End } }
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Entry {
+    Probability,
+    Count,
+    End,
+}
 
-pub(super) fn fill_entries(bounds: &RowLenBounds, out: &mut [Entry]) {
-    out.fill(Entry::Probability);
-    for (i, b) in bounds.windows(2).enumerate() {
-        let n = MIN_ROW_LEN + i;
-        for row in out[b[0]..b[1]].chunks_exact_mut(n) {
-            row[n - 2] = Entry::Count;
-            row[n - 1] = Entry::End;
+pub(super) const fn entries<const LEN: usize>(bounds: &RowLenBounds) -> [Entry; LEN] {
+    let (mut state, mut len, mut end) = ([Entry::Probability; LEN], MIN_ROW_LEN, 0);
+    while end < LEN {
+        while end == bounds[len + 1 - MIN_ROW_LEN] {
+            len += 1;
         }
+        end += len;
+        state[end - 2] = Entry::Count;
+        state[end - 1] = Entry::End;
     }
+    state
 }
 
 pub(super) const fn set_rows(store: &mut [u16], span: RowSpan, rows: &[u16]) {
@@ -116,10 +126,19 @@ macro_rules! cdf_rows {
             $($sub_vis $sub: $sub_ty,)*
         }
         impl $name {
-            pub(in crate::bitstream::tile_payload::cdf) const STORE_LEN: usize = $element::LAYOUT.len;
-            pub(in crate::bitstream::tile_payload::cdf) const BOUNDS: $crate::bitstream::tile_payload::cdf::layout::RowLenBounds = $element::LAYOUT.bounds;
-            pub(in crate::bitstream::tile_payload::cdf) const fn zeroed() -> Self {
-                Self { store: [0; $element::LAYOUT.len], $($sub: <$sub_ty>::zeroed(),)* }
+            const ENTRIES: [$crate::bitstream::tile_payload::cdf::layout::Entry; $element::LAYOUT.len] =
+                $crate::bitstream::tile_payload::cdf::layout::entries(&$element::LAYOUT.bounds);
+            pub(in crate::bitstream::tile_payload::cdf) fn average<const EDGE: bool>(&mut self, tile: &Self, index: u32, shift: u8) {
+                $crate::bitstream::tile_payload::cdf::util::average::<EDGE>(&mut self.store, &tile.store, &Self::ENTRIES, index, shift);
+                $(self.$sub.average::<EDGE>(&tile.$sub, index, shift);)*
+            }
+            pub(in crate::bitstream::tile_payload::cdf) fn blend(&mut self, primary: &Self, saved: &Self) {
+                $crate::bitstream::tile_payload::cdf::util::blend_cdf_store(&mut self.store, &primary.store, &saved.store, &Self::ENTRIES);
+                $(self.$sub.blend(&primary.$sub, &saved.$sub);)*
+            }
+            pub(in crate::bitstream::tile_payload::cdf) fn scale_counts_for_frame_end_update(&mut self) {
+                $crate::bitstream::tile_payload::cdf::util::scale_cdf_store(&mut self.store, &Self::ENTRIES);
+                $(self.$sub.scale_counts_for_frame_end_update();)*
             }
             #[cfg(any(debug_assertions, fuzzing, test))]
             pub(crate) fn rows_valid(&self) -> bool {
@@ -157,6 +176,12 @@ mod tests {
         assert_eq!(layout.spans.map(|s| s.offset), [15, 0, 27, 23]);
         assert_eq!(layout.bounds, [0, 15, 27, 27, 27, 27, 27, 36]);
         assert_eq!(layout.len, 36);
+        let state = entries::<36>(&layout.bounds);
+        let rows = [1, 4, 7, 10, 13, 17, 21, 25, 34];
+        for (i, &kind) in state.iter().enumerate() {
+            assert_eq!(kind == Entry::Count, rows.contains(&i));
+            assert_eq!(kind == Entry::End, i > 0 && rows.contains(&(i - 1)));
+        }
         let mut store: [u16; 36] = core::array::from_fn(|entry| entry as u16);
         set_rows(&mut store, layout.spans[3], &[1, 2, 3, 4]);
         assert_eq!(store[23..27], [1, 2, 3, 4]);
