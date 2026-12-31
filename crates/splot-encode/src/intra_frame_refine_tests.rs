@@ -200,12 +200,12 @@ fn with_typed(on: bool) -> &'static PresetParams {
 /// refined references and the dropped types that the typed search counted.
 fn typed_counts(preset: &'static PresetParams) -> [usize; 2] {
     use crate::mode_decision::{TYPED_DROPPED, TYPED_REFINED};
-    let mut config = config(72, 40, BitDepth::Eight, 6, 200);
+    let mut config = config(72, 40, BitDepth::Eight, 6, 96);
     config.threads = splot_parallel::ThreadCount::from(1);
     TYPED_REFINED.set(0);
     TYPED_DROPPED.set(0);
     let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
-    super::carry::planned_stream_of(&config, coder, panning_frame, 200);
+    super::carry::planned_stream_of(&config, coder, panning_frame, 96);
     [TYPED_REFINED.get(), TYPED_DROPPED.get()]
 }
 
@@ -299,19 +299,19 @@ fn mixed_zoom_flash_frame(config: &Config, index: u32) -> SourceFrame {
 /// and 8 threads.
 #[test]
 fn opfl_refine_choose_emits_mixed_frame_types_and_matches_recon() {
-    for (chroma, bit_depth, opfl) in [
-        (PixelFormat::Yuv420, BitDepth::Ten, true),
-        (PixelFormat::Yuv422, BitDepth::Eight, false),
-        (PixelFormat::Yuv444, BitDepth::Ten, true),
+    for (chroma, bit_depth, qp, opfl) in [
+        (PixelFormat::Yuv420, BitDepth::Ten, 160, true),
+        (PixelFormat::Yuv422, BitDepth::Eight, 112, false),
+        (PixelFormat::Yuv444, BitDepth::Ten, 160, true),
     ] {
-        let mut config = config(72, 40, bit_depth, 6, 180);
+        let mut config = config(72, 40, bit_depth, 6, qp);
         config.chroma = chroma;
         config.threads = splot_parallel::ThreadCount::from(1);
         crate::mode_decision::RANKED_REFINED.set([0; 3]);
         crate::mode_decision::TYPED_REFINED.set(0);
         let coder = IntraFrameCoder::with_preset(&config, with_refine_choose(opfl, 2)).unwrap();
         let (units, expected, cores, coder) =
-            super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 180, 9);
+            super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, qp, 9);
         let inter = coder.sequence.inter;
         assert_eq!(inter.enable_opfl_refine, 3, "{chroma:?}");
         let types: Vec<u32> = cores
@@ -348,14 +348,14 @@ fn opfl_refine_choose_emits_mixed_frame_types_and_matches_recon() {
     }
 
     let stream = |threads: usize| {
-        let mut config = config(136, 72, BitDepth::Eight, 6, 120);
+        let mut config = config(136, 72, BitDepth::Eight, 6, 160);
         config.tiles = TileLayout::Uniform {
             cols_log2: 1,
             rows_log2: 0,
         };
         config.threads = splot_parallel::ThreadCount::from(threads);
         let coder = IntraFrameCoder::with_preset(&config, with_refine_choose(true, 1)).unwrap();
-        super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 120, 9)
+        super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 160, 9)
     };
     let (one, expected, cores, _) = stream(1);
     let types: Vec<u32> = cores
@@ -446,16 +446,16 @@ fn opfl_refine_choose_handles_tip_disabled_multi_ref_frames() {
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_opfl_refine_choose_streams_like_splot() {
     let avmdec = required_avm_decoder();
-    for (chroma, bit_depth) in [
-        (PixelFormat::Yuv420, BitDepth::Ten),
-        (PixelFormat::Yuv422, BitDepth::Eight),
-        (PixelFormat::Yuv444, BitDepth::Ten),
+    for (chroma, bit_depth, qp) in [
+        (PixelFormat::Yuv420, BitDepth::Ten, 160),
+        (PixelFormat::Yuv422, BitDepth::Eight, 112),
+        (PixelFormat::Yuv444, BitDepth::Ten, 160),
     ] {
-        let mut config = config(72, 40, bit_depth, 6, 180);
+        let mut config = config(72, 40, bit_depth, 6, qp);
         config.chroma = chroma;
         let coder = IntraFrameCoder::with_preset(&config, with_refine_choose(true, 2)).unwrap();
         let (units, expected, cores, _) =
-            super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 180, 9);
+            super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, qp, 9);
         let types: Vec<u32> = cores
             .iter()
             .filter_map(|core| core.inter.as_ref())

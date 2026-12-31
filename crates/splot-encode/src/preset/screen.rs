@@ -135,6 +135,13 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             eighth_pel_max_qindex: if i == 0 { 128 } else { 0 },
             compound_candidates: [6, 6, 6, 6, 4, 4, 3, 2, 1, 1, 1][i],
             compound_types: if i < 7 { 2 } else { 0 },
+            implicit_mask: true,
+            jmvd_scales: 1,
+            same_ref_modes: false,
+            interintra: false,
+            interintra_search: 0,
+            warp_interintra: 0,
+            compound_local_warp: false,
             fast_me: match i {
                 0..=3 => Levels::all(0),
                 9 | 10 => Levels::all(2),

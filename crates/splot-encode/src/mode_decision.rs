@@ -654,7 +654,7 @@ impl TrialCoder<'_, '_> {
             }
         };
         let mut searched = Vec::new();
-        let mut bases: Vec<(u64, MotionVector, InterModes)> = Vec::new();
+        let mut bases: Vec<(u64, u64, MotionVector, InterModes)> = Vec::new();
         let (all_mvs, hme_mask, searches) = self.search_references(leaf)?;
         let bru_ref = self.syntax.bru_ref();
         let rect = leaf_rect(leaf)?;
@@ -747,11 +747,12 @@ impl TrialCoder<'_, '_> {
                 new_pool.push((alt.mv, alt));
             }
             if (self.preset.warp > 0 || self.preset.interintra || self.preset.bawp)
-                && let Some(cost) = self.newmv_cost(leaf, motion, coded)?
+                && let Some((cost, satd)) = self.newmv_cost(leaf, motion, coded)?
             {
-                bases.push((cost, raw_found, coded));
+                bases.push((cost, satd, raw_found, coded));
             }
         }
+        let mut best_mvp: Option<(u64, u64, InterModes)> = None;
         let k_near = match self.preset.fast_me.at(self.coder.context) {
             0 => 4,
             1 => 3,
@@ -777,6 +778,9 @@ impl TrialCoder<'_, '_> {
                     )?
                 };
                 let cost = satd.saturating_add(motion.satd_bits_cost(dims, bits));
+                if modes.mode == InterMode::Near && best_mvp.is_none_or(|(bc, ..)| cost < bc) {
+                    best_mvp = Some((cost, satd, modes));
+                }
                 scored_mvp.push((cost, idx));
             }
             crate::sort_small_by_key(&mut scored_mvp, |&(cost, _)| cost);
@@ -792,6 +796,25 @@ impl TrialCoder<'_, '_> {
                 }
             }
         } else {
+            if let Some(motion) = self.motion
+                && self.preset.interintra
+            {
+                let dims = (rect.2, rect.3);
+                for &((ref_frame, mv), bits, modes, _) in &mvp_pool {
+                    if modes.mode == InterMode::Near {
+                        let satd = motion.prediction_satd(
+                            self.syntax,
+                            &[(ref_frame, mv)],
+                            InterpolationFilter::EightTap,
+                            rect,
+                        )?;
+                        let cost = satd.saturating_add(motion.satd_bits_cost(dims, bits));
+                        if best_mvp.is_none_or(|(bc, ..)| cost < bc) {
+                            best_mvp = Some((cost, satd, modes));
+                        }
+                    }
+                }
+            }
             for ((_, mv), _, modes, _) in mvp_pool {
                 push_choice(mv, modes, syntax_global_warp(self.syntax, modes));
             }
@@ -826,25 +849,35 @@ impl TrialCoder<'_, '_> {
             }
         }
         crate::sort_small_by_key(&mut bases, |&(cost, ..)| cost);
-        let interintra_base = bases.first().map(|&(.., modes)| modes);
+        let interintra_base = bases
+            .first()
+            .map(|&(cost, satd, _, modes)| (cost, satd, modes));
         let mut choices: Vec<LeafChoice> = out.into_iter().map(|(_, choice)| choice).collect();
-        if let (Some(motion), Some(base), true) =
-            (self.motion, interintra_base, self.preset.interintra)
-        {
-            let interintra = self.interintra_choice(leaf, motion, base)?;
-            #[cfg(test)]
-            if let (Some(modes), true) = (interintra[0], FORCE_INTERINTRA.get()) {
-                return Ok(vec![LeafChoice::inter(InterPrediction::Single(modes))]);
+        let mvp_eligible = best_mvp
+            .filter(|&(mvp_cost, ..)| {
+                interintra_base.is_none_or(|(nc, ..)| mvp_cost * 16 < nc * 17)
+            })
+            .map(|(_, satd, base)| (satd, base));
+        if let (Some(motion), true) = (self.motion, self.preset.interintra) {
+            for (satd, base) in [interintra_base.map(|(_, s, b)| (s, b)), mvp_eligible]
+                .into_iter()
+                .flatten()
+            {
+                let interintra = self.interintra_choice(leaf, motion, base, satd)?;
+                #[cfg(test)]
+                if let (Some(modes), true) = (interintra[0], FORCE_INTERINTRA.get()) {
+                    return Ok(vec![LeafChoice::inter(InterPrediction::Single(modes))]);
+                }
+                choices.extend(
+                    interintra
+                        .into_iter()
+                        .flatten()
+                        .map(|modes| LeafChoice::inter(InterPrediction::Single(modes))),
+                );
             }
-            choices.extend(
-                interintra
-                    .into_iter()
-                    .flatten()
-                    .map(|modes| LeafChoice::inter(InterPrediction::Single(modes))),
-            );
         }
         if let (Some(motion), true) = (self.motion, self.preset.bawp) {
-            let mut bases: Vec<InterModes> = interintra_base.into_iter().collect();
+            let mut bases: Vec<InterModes> = interintra_base.map(|(.., m)| m).into_iter().collect();
             if self.preset.bawp_search >= 2 {
                 let references = self.syntax.reference_count();
                 bases.extend(
@@ -877,7 +910,7 @@ impl TrialCoder<'_, '_> {
             _ => usize::MAX,
         });
         let beat = bases.first().map_or(0, |&(cost, ..)| cost);
-        for (index, &(_, found, modes)) in bases.iter().enumerate() {
+        for (index, &(_, _, found, modes)) in bases.iter().enumerate() {
             let Some(motion) = self.motion else { break };
             let mut warps = crate::warp::search(
                 self.syntax,
@@ -927,13 +960,13 @@ impl TrialCoder<'_, '_> {
         Ok(choices)
     }
 
-    /// Luma SATD plus the mode, vector and filter rate for a codable `NEWMV`.
+    /// Luma SATD plus the mode, vector and filter rate `(cost, satd)` for a codable `NEWMV`.
     fn newmv_cost(
         &mut self,
         leaf: &LeafBlock,
         motion: &MotionSearch,
         modes: InterModes,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(u64, u64)>> {
         let prediction = InterPrediction::Single(modes);
         let mut sink = RateSink::adapting();
         let priced = self.syntax.price_inter_modes(leaf, prediction, &mut sink);
@@ -950,7 +983,7 @@ impl TrialCoder<'_, '_> {
             InterpolationFilter::EightTap,
             rect,
         )?;
-        Ok(Some(satd + rate))
+        Ok(Some((satd + rate, satd)))
     }
 
     /// `choice`, the leaf's winner of trial cost `cost`, refined via two-tier

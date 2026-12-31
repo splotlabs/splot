@@ -356,7 +356,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.mv_traj,
             p0.primary_ref_choose,
         ),
-        (1, 0, false, 5, true, true, true)
+        (5, 3, true, 5, true, true, true)
     );
     assert_eq!(
         (
@@ -368,7 +368,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.interintra_search,
             p0.tip_newmv,
         ),
-        (2, false, 2, true, true, 0, true)
+        (2, false, 2, true, true, 1, true)
     );
     assert_eq!(
         (

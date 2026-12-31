@@ -298,6 +298,7 @@ mod compound;
 mod intrabc;
 mod warp;
 
+pub(crate) use blend::{CompoundBlendBits, InterIntraBlendBits};
 pub(crate) use compound::{CompoundRefinement, EncoderCompoundMotion, MvdCoding};
 pub use compound::{JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES};
 pub(crate) use warp::{EncoderWarpMotion, EncoderWarpSource, PlacedWarp};

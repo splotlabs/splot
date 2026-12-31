@@ -5,24 +5,27 @@
 
 use splot_recon::InterpolationFilter;
 
+use super::compound::{
+    analytic_jmvd_seed, eval_compound_blend_rd, eval_fast_interintra, price_inter_bits,
+    refine_compound_mvs,
+};
 use super::intra::{
     IntraRates, PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
     score_intra_modes, try_intrabc_leaf, widen_intra_modes,
 };
 use super::{BlockCosts, FastMdInputs, single_inter_modes, tip_satd, trace_estimated};
 use crate::encoder_syntax::{
-    Bawp, CompoundBound, CompoundMode, CompoundModes, CompoundQuery, CompoundType, CompoundTypes,
-    InterPrediction, IntraTileSyntax, LeafBlock, MotionVector,
+    Bawp, CompoundMode, CompoundModes, CompoundType, InterPrediction, IntraTileSyntax, LeafBlock,
+    MotionVector,
 };
 use crate::intra_frame::SourceResidualCoder;
 use crate::mode_decision::{codable, luma_prediction_satd};
-use crate::motion_search::{MotionSearch, one_sided_steps};
+use crate::motion_search::MotionSearch;
 use crate::mvd_interp_search::{
     choose_compound_precision, mvd_choice_scored, rank_filters_fast, reselect_single_drl,
     select_drl_bases,
 };
 use crate::preset::FrameKind;
-use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda};
 use crate::tile_writer::{InterMode, InterModes, LeafChoice, snap_leaf_prediction, snap_mv};
 use crate::trace::{LeafCandidate, ModeOutcome, SearchTrace};
@@ -34,6 +37,8 @@ pub(super) struct ScoredCandidate {
     pub(super) choice: LeafChoice,
 }
 
+type CompoundRefineCandidate = (u64, u64, CompoundModes, [MotionVector; 2]);
+
 #[derive(Default)]
 struct Slots {
     best_mvp: Option<ScoredCandidate>,
@@ -41,6 +46,7 @@ struct Slots {
     best_new: Option<ScoredCandidate>,
     second_new: Option<ScoredCandidate>,
     best_comp: Option<ScoredCandidate>,
+    second_comp: Option<ScoredCandidate>,
     second_filter: Option<ScoredCandidate>,
     best_intra: Option<ScoredCandidate>,
 }
@@ -151,18 +157,13 @@ impl Slots {
             }
         }
 
-        let mut secondary = [self.second_mvp, self.second_new, self.second_filter];
-        if secondary[1].map_or(u64::MAX, |x| x.cost) < secondary[0].map_or(u64::MAX, |x| x.cost) {
-            secondary.swap(0, 1);
-        }
-        if let Some(f) = secondary[2] {
-            if f.cost < secondary[0].map_or(u64::MAX, |x| x.cost) {
-                secondary.swap(1, 2);
-                secondary.swap(0, 1);
-            } else if f.cost < secondary[1].map_or(u64::MAX, |x| x.cost) {
-                secondary.swap(1, 2);
-            }
-        }
+        let mut secondary = [
+            self.second_mvp,
+            self.second_new,
+            self.second_comp,
+            self.second_filter,
+        ];
+        crate::sort_small_by_key(&mut secondary, |c| c.map_or(u64::MAX, |x| x.cost));
 
         let best = primary[0];
         let limit = if best.is_some_and(|b| b.satd <= (area >> 2)) {
@@ -270,64 +271,6 @@ pub(crate) fn choose_leaf_shortlist(
 
     let choice = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, None)?;
     Ok(single_list(choice))
-}
-
-/// `comp` with one new vector moved by up to a quarter of a sample to where its
-/// average with the other list has the least SATD, below `satd`. Of two new
-/// vectors, the one whose own prediction is worse moves. `None` without a gain
-/// and for other modes.
-#[inline(never)]
-fn refine_new_vector(
-    syntax: &mut IntraTileSyntax,
-    costs: &mut BlockCosts<'_>,
-    leaf: &LeafBlock,
-    mut comp: CompoundModes,
-    satd: u64,
-) -> crate::tile_writer::Result<Option<(CompoundModes, u64)>> {
-    let steps: &[i32] = match syntax.mv_step() {
-        1 => &[2, 1],
-        2 => &[2],
-        _ => return Ok(None),
-    };
-    let mvs = syntax.inter_mvs(leaf, InterPrediction::Compound(comp));
-    let Some(mvs) = codable(mvs.map_err(Into::into))? else {
-        return Ok(None);
-    };
-    let mut lists = [(comp.refs.0, mvs[0]), (comp.refs.1, mvs[1])];
-    let moving = match comp.mode {
-        CompoundMode::NewNear => 0,
-        CompoundMode::NearNew => 1,
-        CompoundMode::NewNew => {
-            usize::from(costs.satd(syntax, lists[1])? > costs.satd(syntax, lists[0])?)
-        }
-        _ => return Ok(None),
-    };
-    let mut best = (satd, lists[moving].1);
-    one_sided_steps(steps, &mut best, |best, mv| {
-        lists[moving].1 = mv;
-        let satd = costs.average_satd(syntax, lists)?;
-        if satd < best.0 {
-            *best = (satd, mv);
-        }
-        Ok(satd)
-    })?;
-    comp.mvs[moving] = best.1;
-    Ok((best.0 < satd).then_some((comp, best.0)))
-}
-
-#[inline(never)]
-fn price_inter_bits(
-    syntax: &mut IntraTileSyntax,
-    leaf: &LeafBlock,
-    pred: InterPrediction,
-    fallback_bits: u32,
-) -> crate::tile_writer::Result<Bits> {
-    let mut sink = RateSink::adapting();
-    let priced = syntax.price_inter_modes(leaf, pred, &mut sink);
-    Ok(match codable(priced.map_err(Into::into))? {
-        Some(()) => sink.bits,
-        None => Bits::whole(fallback_bits),
-    })
 }
 
 /// `modes` with a BAWP scale, and its luma SATD; `None` where `leaf` does not
@@ -658,11 +601,12 @@ fn inter_shortlist(
         } else {
             usize::from(inputs.preset.compound_refs).clamp(1, 2)
         };
+        let mut refine_pool: [Option<CompoundRefineCandidate>; 2] = [None; 2];
         for (r0, r1) in pairs {
             if bru_ref == Some(r0) || bru_ref == Some(r1) {
                 continue;
             }
-            if r0 == r1 && !inputs.preset.same_ref_modes {
+            if r0 == r1 && (!inputs.preset.same_ref_modes || r0 != 0) {
                 continue;
             }
             if pairs_tried >= max_pairs {
@@ -691,15 +635,30 @@ fn inter_shortlist(
              -> crate::tile_writer::Result<()> {
                 let pred = InterPrediction::Compound(comp);
                 let satd = costs.average_satd(syntax, [(r0, mvs[0]), (r1, mvs[1])])?;
-                Slots::push_inter(
+                let cost = Slots::push_inter(
                     &mut slots.best_comp,
-                    None,
+                    Some(&mut slots.second_comp),
                     (syntax, motion, leaf, rate_scale),
                     coder.trace.as_mut().map(|t| (t, lambda)),
                     pred,
                     (satd, 0),
                     6,
                 )?;
+                if cost < u64::MAX
+                    && satd > (area >> 2)
+                    && matches!(
+                        comp.mode,
+                        CompoundMode::NewNear | CompoundMode::NearNew | CompoundMode::NewNew
+                    )
+                {
+                    let entry = (cost, satd, comp, mvs);
+                    if refine_pool[1].is_none_or(|(c, ..)| cost < c) {
+                        refine_pool[1] = Some(entry);
+                        if refine_pool[0].is_none_or(|(c, ..)| cost < c) {
+                            refine_pool.swap(0, 1);
+                        }
+                    }
+                }
                 Ok(())
             };
 
@@ -726,7 +685,7 @@ fn inter_shortlist(
                 )?;
             }
 
-            if r0 == 0 && r1 == 1 {
+            if (r0 == 0 && r1 == 1) || (r0 == r1) {
                 let gg = CompoundModes {
                     mode: CompoundMode::GlobalGlobal,
                     ..base_comp
@@ -739,6 +698,23 @@ fn inter_shortlist(
 
             let mv0 = searched_mvs.get(r0).and_then(|x| *x).map(|(m, _)| m);
             let mv1 = searched_mvs.get(r1).and_then(|x| *x).map(|(m, _)| m);
+            if r0 == r1 {
+                if let Some(first) = mv0 {
+                    for drl in 0..syntax.drl_count().min(2) {
+                        let c = CompoundModes {
+                            mode: CompoundMode::NearNew,
+                            drl: [drl, 0],
+                            mvs: [MotionVector::default(), first],
+                            ..base_comp
+                        };
+                        let mvs = syntax.inter_mvs(leaf, InterPrediction::Compound(c));
+                        if let Some(resolved) = codable(mvs.map_err(Into::into))? {
+                            score_comp(syntax, (&mut costs, &mut slots), c, resolved)?;
+                        }
+                    }
+                }
+                continue;
+            }
             for (ok, mode, mvs) in [
                 (
                     mv0.is_some(),
@@ -755,11 +731,6 @@ fn inter_shortlist(
                     CompoundMode::NewNew,
                     [mv0.unwrap_or_default(), mv1.unwrap_or_default()],
                 ),
-                (
-                    mv0.is_some() && mv1.is_some(),
-                    CompoundMode::JointNew,
-                    [mv0.unwrap_or_default(), mv1.unwrap_or_default()],
-                ),
             ] {
                 if ok {
                     let c = CompoundModes {
@@ -773,23 +744,130 @@ fn inter_shortlist(
                     }
                 }
             }
+            if let (Some(mv0), Some(mv1)) = (mv0, mv1) {
+                let mut try_jmvd =
+                    |syntax: &mut IntraTileSyntax,
+                     (costs, slots): (&mut BlockCosts<'_>, &mut Slots),
+                     scale: u8,
+                     mvs: [MotionVector; 2]|
+                     -> crate::tile_writer::Result<Option<[MotionVector; 2]>> {
+                        let c = CompoundModes {
+                            mode: CompoundMode::JointNew,
+                            jmvd_scale_mode: scale,
+                            mvs,
+                            ..base_comp
+                        };
+                        let resolved = codable(
+                            syntax
+                                .inter_mvs(leaf, InterPrediction::Compound(c))
+                                .map_err(Into::into),
+                        )?;
+                        if let Some(resolved) = resolved {
+                            score_comp(syntax, (costs, slots), c, resolved)?;
+                        }
+                        Ok(resolved)
+                    };
+                if inputs.preset.jmvd_scales > 1
+                    && let Some((coded_list, d1, d2)) = codable(
+                        syntax
+                            .compound_joint_projection((r0, r1))
+                            .map_err(Into::into),
+                    )?
+                    && let Some(bases) = codable(
+                        syntax
+                            .compound_bases(
+                                leaf,
+                                &CompoundModes {
+                                    mode: CompoundMode::JointNew,
+                                    ..base_comp
+                                },
+                            )
+                            .map_err(Into::into),
+                    )?
+                    && let Some(base_c) = bases[coded_list]
+                {
+                    let base_other = codable(
+                        syntax
+                            .inter_mvs(
+                                leaf,
+                                InterPrediction::Compound(CompoundModes {
+                                    mode: CompoundMode::JointNew,
+                                    mvs: [base_c; 2],
+                                    ..base_comp
+                                }),
+                            )
+                            .map_err(Into::into),
+                    )?
+                    .map_or([mv0, mv1][1 - coded_list], |r| r[1 - coded_list]);
+                    let step = syntax.mv_step();
+                    let raw = [mv0, mv1];
+                    let (seed0, _) = analytic_jmvd_seed(
+                        (d1, d2),
+                        (0, false, step),
+                        (raw[coded_list], base_c),
+                        (raw[1 - coded_list], base_other),
+                    );
+                    let mut mvs0 = raw;
+                    mvs0[coded_list] = seed0;
+                    let resolved0 = try_jmvd(syntax, (&mut costs, &mut slots), 0, mvs0)?;
+                    let mut best_nz: Option<(i64, u8, MotionVector)> = None;
+                    for scale in 1..inputs
+                        .preset
+                        .jmvd_scales
+                        .min(crate::encoder_syntax::JMVD_SCALE_MODES)
+                    {
+                        let (seed, res) = analytic_jmvd_seed(
+                            (d1, d2),
+                            (scale, false, step),
+                            (raw[coded_list], base_c),
+                            (raw[1 - coded_list], base_other),
+                        );
+                        if best_nz.is_none_or(|(best_res, ..)| res < best_res) {
+                            best_nz = Some((res, scale, seed));
+                        }
+                    }
+                    if let Some((_, scale, seed)) = best_nz {
+                        let mut mvs_nz = raw;
+                        mvs_nz[coded_list] = seed;
+                        let c_nz = CompoundModes {
+                            mode: CompoundMode::JointNew,
+                            jmvd_scale_mode: scale,
+                            mvs: mvs_nz,
+                            ..base_comp
+                        };
+                        if let Some(res_nz) = codable(
+                            syntax
+                                .inter_mvs(leaf, InterPrediction::Compound(c_nz))
+                                .map_err(Into::into),
+                        )? && resolved0 != Some(res_nz)
+                        {
+                            score_comp(syntax, (&mut costs, &mut slots), c_nz, res_nz)?;
+                        }
+                    }
+                } else {
+                    try_jmvd(syntax, (&mut costs, &mut slots), 0, [mv0, mv1])?;
+                }
+            }
         }
 
-        if let Some(ScoredCandidate { cost, satd, choice }) = slots.best_comp
-            && satd > area >> 1
-            && slots.best_inter().is_some_and(|best| best.cost == cost)
-            && let Some(InterPrediction::Compound(comp)) = choice.inter_pred()
-            && let Some((refined, satd)) = refine_new_vector(syntax, &mut costs, leaf, comp, satd)?
-        {
-            Slots::push_inter(
-                &mut slots.best_comp,
-                None,
-                (syntax, motion, leaf, rate_scale),
-                coder.trace.as_mut().map(|t| (t, lambda)),
-                InterPrediction::Compound(refined),
-                (satd, 0),
-                6,
-            )?;
+        for (_, satd, comp, resolved) in refine_pool.into_iter().flatten() {
+            if let Some((refined_mvs, refined_satd, _)) =
+                refine_compound_mvs(syntax, motion, leaf, comp, resolved, satd)?
+            {
+                let refined = CompoundModes {
+                    mvs: refined_mvs,
+                    ..comp
+                };
+                Slots::push_inter(
+                    &mut slots.best_comp,
+                    Some(&mut slots.second_comp),
+                    (syntax, motion, leaf, rate_scale),
+                    coder.trace.as_mut().map(|t| (t, lambda)),
+                    InterPrediction::Compound(refined),
+                    (refined_satd, 0),
+                    6,
+                )?;
+            }
         }
 
         if let Some(ScoredCandidate {
@@ -807,7 +885,7 @@ fn inter_shortlist(
                 if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
                     Slots::push_inter(
                         &mut slots.best_comp,
-                        None,
+                        Some(&mut slots.second_comp),
                         (syntax, motion, leaf, rate_scale),
                         coder.trace.as_mut().map(|t| (t, lambda)),
                         pred,
@@ -848,7 +926,13 @@ fn inter_shortlist(
 
             if inputs.preset.compound_types > 0
                 && best_comp_satd > (area >> 1)
-                && let Some(blend) = eval_compound_blend(syntax, leaf, best_comp, best_comp_satd)?
+                && let Some(blend) = eval_compound_blend_rd(
+                    syntax,
+                    motion,
+                    leaf,
+                    best_comp,
+                    (lambda, best_comp_satd),
+                )?
             {
                 try_comp(
                     syntax,
@@ -881,8 +965,9 @@ fn inter_shortlist(
             let (prec_comp, prec, prec_cost, prec_satd) =
                 choose_compound_precision(syntax, motion, leaf, comp)?;
             if prec.is_some() && prec_cost < comp_cost {
-                Slots::update(
+                Slots::update_pair(
                     &mut slots.best_comp,
+                    &mut slots.second_comp,
                     ScoredCandidate {
                         cost: prec_cost,
                         satd: prec_satd,
@@ -893,6 +978,29 @@ fn inter_shortlist(
                     },
                 );
             }
+        }
+    }
+
+    if let Some(top_single) = [slots.best_new, slots.best_mvp]
+        .into_iter()
+        .flatten()
+        .min_by_key(|c| c.cost)
+        && let Some(InterPrediction::Single(single)) = top_single.choice.inter_pred()
+    {
+        for (pred, satd) in
+            eval_fast_interintra(syntax, inputs, leaf, lambda, single, top_single.satd)?
+                .into_iter()
+                .flatten()
+        {
+            Slots::push_inter(
+                &mut slots.best_new,
+                Some(&mut slots.second_new),
+                (syntax, motion, leaf, rate_scale),
+                coder.trace.as_mut().map(|t| (t, lambda)),
+                pred,
+                (satd, 0),
+                6,
+            )?;
         }
     }
 
@@ -1071,43 +1179,6 @@ fn inter_shortlist(
     )
 }
 
-/// The compound type that predicts the luma of `leaf` with the least squared
-/// error, `None` if that is the average. `satd` is that of the average: wedges
-/// need more than two per sample.
-#[inline(never)]
-pub(super) fn eval_compound_blend(
-    syntax: &mut IntraTileSyntax,
-    leaf: &LeafBlock,
-    best_comp: CompoundModes,
-    satd: u64,
-) -> crate::tile_writer::Result<Option<CompoundType>> {
-    let (w, h) = leaf.dimensions()?;
-    let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
-    let types = syntax.compound_types(leaf, best_comp);
-    let Some(types) = codable(types.map_err(Into::into))? else {
-        return Ok(None);
-    };
-    if !(types.masked || types.wedge || types.cwp.iter().flatten().nth(1).is_some()) {
-        return Ok(None);
-    }
-    let mvs = syntax.inter_mvs(leaf, InterPrediction::Compound(best_comp));
-    let Some(mvs) = codable(mvs.map_err(Into::into))? else {
-        return Ok(None);
-    };
-    let costs = syntax.compound_costs(&CompoundQuery {
-        rect,
-        lists: [(best_comp.refs.0, mvs[0]), (best_comp.refs.1, mvs[1])],
-        filter: best_comp.filter,
-        types: CompoundTypes {
-            wedge: types.wedge && satd > 2 * (w * h) as u64,
-            ..types
-        },
-        bound: CompoundBound::Average,
-    })?;
-    let best = costs.types.into_iter().flatten();
-    Ok(best.min_by_key(|&(cost, _)| cost).map(|(_, blend)| blend))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1195,15 +1266,17 @@ mod tests {
                     col: motion.col + dc,
                 };
                 let mut refine = |comp: CompoundModes| {
-                    let mvs = syntax.inter_mvs(&leaf, InterPrediction::Compound(comp));
-                    let mvs = mvs.unwrap();
+                    let mvs = syntax
+                        .inter_mvs(&leaf, InterPrediction::Compound(comp))
+                        .unwrap();
                     let satd = costs
                         .average_satd(&syntax, [(0, mvs[0]), (1, mvs[1])])
                         .unwrap();
-                    let refined = refine_new_vector(&mut syntax, &mut costs, &leaf, comp, satd);
-                    refined
+                    refine_compound_mvs(&mut syntax, &search, &leaf, comp, mvs, satd)
                         .unwrap()
-                        .map(|(comp, cost)| (comp.mvs[list], cost < satd))
+                        .map(|(refined_mvs, refined_satd, _)| {
+                            (refined_mvs[list], refined_satd < satd)
+                        })
                 };
                 let found = ((dr, dc) != (0, 0)).then_some((motion, true));
                 assert_eq!(refine(comp), found, "{mode:?} {dr} {dc}");
@@ -1211,5 +1284,63 @@ mod tests {
                 assert_eq!(refine(comp), None);
             }
         }
+
+        let target = [
+            MotionVector { row: 4, col: -2 },
+            MotionVector { row: -3, col: 4 },
+        ];
+        let src_newnew = frame(2, &|i, width| {
+            let p0 = texture(
+                periods[0],
+                i,
+                width,
+                (
+                    f64::from(target[0].col) / 8.0,
+                    f64::from(target[0].row) / 8.0,
+                ),
+            );
+            let p1 = texture(
+                periods[1],
+                i,
+                width,
+                (
+                    f64::from(target[1].col) / 8.0,
+                    f64::from(target[1].row) / 8.0,
+                ),
+            );
+            f64::midpoint(p0, p1)
+        });
+        let src_newnew = Source::for_tile(&src_newnew, config.chroma, &syntax);
+        let search_nn = MotionSearch::new(&syntax, &src_newnew, (row, params), lambda, Vec::new())
+            .unwrap()
+            .unwrap();
+        let mut costs_nn = BlockCosts::new(&search_nn, (0, 0, 64, 64));
+        let init_mvs = [
+            MotionVector { row: 2, col: -2 },
+            MotionVector { row: -3, col: 2 },
+        ];
+        let comp_nn = CompoundModes {
+            refs: (0, 1),
+            mode: CompoundMode::NewNew,
+            drl: [0, 0],
+            mvs: init_mvs,
+            jmvd_scale_mode: 0,
+            amvd: false,
+            filter: InterpolationFilter::EightTap,
+            optflow: false,
+            refinemv: false,
+            local_warp: false,
+            blend: CompoundType::default(),
+        };
+        let init_satd = costs_nn
+            .average_satd(&syntax, [(0, init_mvs[0]), (1, init_mvs[1])])
+            .unwrap();
+        let (refined_mvs, refined_satd, _) =
+            refine_compound_mvs(&mut syntax, &search_nn, &leaf, comp_nn, init_mvs, init_satd)
+                .unwrap()
+                .expect("expected alternating NewNew refinement");
+        assert!(refined_satd < init_satd, "{refined_satd} < {init_satd}");
+        assert_ne!(refined_mvs[0], init_mvs[0]);
+        assert_ne!(refined_mvs[1], init_mvs[1]);
     }
 }

@@ -10,7 +10,11 @@ use splot_recon::InterpolationFilter;
 
 use super::encoder_leaf::{EncoderCompoundMotion, EncoderMotion};
 pub use super::encoder_leaf::{JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES};
-use super::{EncoderSyntaxError, IntraTileSyntax, LeafBlock, MotionVector, Result, rule};
+use super::samples::{InterIntraCosts, InterIntraQuery};
+use super::{
+    EncoderSyntaxError, IntraTileSyntax, LeafBlock, MotionVector, Result, WarpModes, rule,
+};
+use crate::tile_writer::{InterMode, InterModes};
 pub use splot_decode::encoder_syntax::{
     CompoundMode, CompoundModes, CompoundType, InterPrediction, MAX_CWP_NUM,
 };
@@ -280,14 +284,23 @@ impl IntraTileSyntax {
 
     /// The § 7.12.2.4 `base_list` (`0` or `1`) of `JOINT_NEWMV` for `refs`.
     pub(crate) fn compound_joint_base_list(&self, refs: (usize, usize)) -> Result<usize> {
+        let (base_list, ..) = self.compound_joint_projection(refs)?;
+        Ok(base_list)
+    }
+
+    /// `(base_list, first_dist, second_dist)` for § 5.20.7.13 `JOINT_NEWMV`
+    /// motion vector projection over `refs`.
+    pub(crate) fn compound_joint_projection(
+        &self,
+        refs: (usize, usize),
+    ) -> Result<(usize, i8, i8)> {
         let (Ok(r0), Ok(r1)) = (i8::try_from(refs.0), i8::try_from(refs.1)) else {
             return Err(EncoderSyntaxError::Unsupported("compound reference index"));
         };
         self.inter_ref()?
             .tile
-            .joint_base_list((r0, r1))
-            .map(usize::from)
-            .map_err(rule("joint base list"))
+            .joint_projection_hints((r0, r1), &self.samples.reference_metadata().header_state)
+            .map_err(rule("joint projection"))
     }
 
     pub(super) fn motion_with_prec(
@@ -478,6 +491,226 @@ impl IntraTileSyntax {
             wedge: masked && reads.wedge,
             cwp: reads.cwp_weights(),
         })
+    }
+
+    /// Whether `enable_imp_msk_bld` is enabled for the frame.
+    #[must_use]
+    pub fn implicit_mask_enabled(&self) -> bool {
+        self.inter
+            .as_ref()
+            .is_some_and(|inter| inter.tile.implicit_mask())
+    }
+
+    /// Tile storage luma dimensions `(width, height)` in samples.
+    #[must_use]
+    pub(crate) fn storage_luma_size(&self) -> (usize, usize) {
+        let size = self.samples.info().storage_luma_size();
+        (size.width(), size.height())
+    }
+
+    /// Cached Q8 symbol bit costs of all blend candidates of `modes` at `leaf`
+    /// without mutating CDFs or allocating.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for modes `leaf` cannot code.
+    pub(crate) fn compound_blend_costs(
+        &mut self,
+        leaf: &LeafBlock,
+        modes: CompoundModes,
+    ) -> Result<super::encoder_leaf::CompoundBlendBits> {
+        let motion = self.compound_choice(
+            leaf,
+            &CompoundModes {
+                blend: CompoundType::default(),
+                ..modes
+            },
+        )?;
+        let refinement = self
+            .inter_ref()?
+            .tile
+            .compound_refinement(&leaf.frontier, motion)
+            .map_err(rule("compound type"))?;
+        let reads = refinement.type_reads;
+        let optflow_ctx = refinement.reads_optflow.then(|| {
+            splot_decode::codec_shared::prediction::inter::block::compound_path::use_optflow_ctx(
+                motion.y_mode,
+            )
+        });
+        let inter = self
+            .inter
+            .as_ref()
+            .ok_or(EncoderSyntaxError::Unsupported("not an inter frame"))?;
+        let bits = inter
+            .tile
+            .compound_blend_bits(&mut self.cdfs, reads, optflow_ctx)
+            .map_err(rule("compound blend bits"))?;
+        #[cfg(test)]
+        debug_assert_eq!(
+            bits.average as u64,
+            inter
+                .tile
+                .compound_type_bits(&mut self.cdfs, motion, reads)
+                .map_err(rule("compound type bits"))?
+                .0
+        );
+        Ok(bits)
+    }
+
+    /// Tile border availability `(avail_up, avail_left)` for `interintra`
+    /// (§ 7.13.3.30).
+    #[must_use]
+    pub fn interintra_availability(&self, leaf: &LeafBlock) -> (bool, bool) {
+        let (tile_rows, tile_cols) = self.tile_ranges();
+        (
+            leaf.frontier.r > tile_rows.start,
+            leaf.frontier.c > tile_cols.start,
+        )
+    }
+
+    /// Whether a `WARPMV` candidate at `leaf` reads `warp_inter_intra`, and
+    /// whether it reads `wedge_interintra` (§ 5.20.7.15).
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] outside an inter frame.
+    pub fn warp_interintra_reads(&self, leaf: &LeafBlock) -> Result<(bool, bool)> {
+        let _ = self.inter_ref()?;
+        Ok(super::encoder_leaf::EncoderInterTile::warp_interintra_reads(&leaf.frontier))
+    }
+
+    /// Closed-form `interintra` smooth and wedge winners for a single-ref
+    /// [`InterModes`] or a [`WarpModes`], strictly beating plain inter (or
+    /// unconstrained when `forced`).
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] when the block cannot code `interintra`
+    /// or lacks its references or source.
+    pub(crate) fn interintra_costs(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+        lambda: crate::rd::Lambda,
+        search_wedge: bool,
+        forced: bool,
+    ) -> crate::tile_writer::Result<InterIntraCosts> {
+        let (w, h) = leaf.dimensions()?;
+        let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
+        let (avail_up, avail_left) = self.interintra_availability(leaf);
+        let sb_mask = self.sb_size4.saturating_sub(1);
+        let (col4, row4) = (leaf.col4() & sb_mask, leaf.row4() & sb_mask);
+        let (w4, h4) = ((w / 4).max(1), (h / 4).max(1));
+        let has_above_right = self
+            .recon
+            .block_decoded
+            .count_top_right_avail(0, col4, row4, w4)
+            > 0;
+        let has_below_left = self
+            .recon
+            .block_decoded
+            .count_bottom_left_avail(0, col4, row4, h4)
+            > 0;
+        let enable_ibp = self.tools.enable_ibp;
+        match prediction {
+            InterPrediction::Single(modes) => {
+                let clean = InterModes {
+                    interintra: None,
+                    bawp: None,
+                    ..modes
+                };
+                let [mv, _] = self.inter_mvs(leaf, InterPrediction::Single(clean))?;
+                let sign_penalty = if clean.mode == InterMode::New
+                    && !clean.amvd
+                    && let Some((_, mut ctx)) = self.mv_rate()
+                {
+                    let pred = self.single_mvs(leaf, clean.ref_frame)?;
+                    let base = pred.near.get(clean.drl).copied().unwrap_or_default();
+                    let nnz = usize::from(mv.row != base.row) + usize::from(mv.col != base.col);
+                    ctx.motion_simple = true;
+                    let prec = clean.precision.unwrap_or(ctx.frame_precision);
+                    super::mv_rate::MvRateLut::sign_derive_discount_q8(ctx, prec, 1, nnz)
+                } else {
+                    0
+                };
+                let (bits, reads_wedge, lists) = {
+                    let inter = self
+                        .inter
+                        .as_ref()
+                        .ok_or(EncoderSyntaxError::Unsupported("not an inter frame"))?;
+                    let (bits, reads_wedge) = inter
+                        .tile
+                        .interintra_blend_bits(&mut self.cdfs, &leaf.frontier, false, search_wedge)
+                        .map_err(rule("interintra bits"))?
+                        .ok_or(EncoderSyntaxError::Unsupported("interintra not read"))?;
+                    (bits, reads_wedge, inter.tile.lists())
+                };
+                let query = InterIntraQuery {
+                    rect,
+                    avail_up,
+                    avail_left,
+                    has_above_right,
+                    has_below_left,
+                    enable_ibp,
+                    search_wedge,
+                    reads_wedge,
+                    sign_penalty,
+                    lambda,
+                    bits,
+                };
+                self.samples.single_interintra_costs(
+                    lists,
+                    (clean.ref_frame, mv, clean.filter),
+                    &query,
+                    forced,
+                )
+            }
+            InterPrediction::Warp(warp) => {
+                let clean = WarpModes {
+                    interintra: None,
+                    ..warp
+                };
+                let (bits, reads_wedge) = {
+                    let inter = self
+                        .inter
+                        .as_ref()
+                        .ok_or(EncoderSyntaxError::Unsupported("not an inter frame"))?;
+                    inter
+                        .tile
+                        .interintra_blend_bits(&mut self.cdfs, &leaf.frontier, true, search_wedge)
+                        .map_err(rule("warp interintra bits"))?
+                        .ok_or(EncoderSyntaxError::Unsupported("warp interintra not read"))?
+                };
+                let query = InterIntraQuery {
+                    rect,
+                    avail_up,
+                    avail_left,
+                    has_above_right,
+                    has_below_left,
+                    enable_ibp,
+                    search_wedge,
+                    reads_wedge,
+                    sign_penalty: 0,
+                    lambda,
+                    bits,
+                };
+                let warp_motion = self.warp_motion(leaf, clean)?;
+                {
+                    let inter = self
+                        .inter
+                        .as_mut()
+                        .ok_or(EncoderSyntaxError::Unsupported("not an inter frame"))?;
+                    inter
+                        .tile
+                        .predict(
+                            &leaf.frontier,
+                            EncoderMotion::Warp(warp_motion),
+                            &mut self.samples,
+                            (&self.recon.block_decoded, false),
+                        )
+                        .map_err(rule("warp interintra predict"))?;
+                }
+                self.samples.warp_interintra_from_workspace(&query, forced)
+            }
+            _ => Err(EncoderSyntaxError::Unsupported("interintra only for single or warp").into()),
+        }
     }
 
     fn compound_tool(&self, leaf: &LeafBlock, tool: impl Fn((bool, bool)) -> bool) -> bool {

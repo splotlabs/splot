@@ -205,7 +205,7 @@ fn lossless_inter_chroma_follows_each_luma_rule() {
         crate::tile_writer::LOSSLESS_IDTX_CODED.set([0; 5]);
         let every_layer = [overrides, &[("reference_layers", "255")]].concat();
         let (units, source) =
-            lossless_stream_of(super::warp::zooming_frame, case, 1, 4, &every_layer);
+            lossless_stream_of(super::warp::zooming_frame, case, 1, 6, &every_layer);
         let [_, _, coded @ ..] = crate::tile_writer::LOSSLESS_IDTX_CODED.get();
         for (rule, coded) in rules.iter_mut().zip(coded) {
             *rule += coded;

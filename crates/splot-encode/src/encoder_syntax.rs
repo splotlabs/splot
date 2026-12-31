@@ -94,6 +94,7 @@ mod warp;
 pub use bru::BruMode;
 pub use compound::{COMPOUND_MODES, CompoundTypes, JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES};
 pub use dpcm::Dpcm;
+pub(crate) use encoder_leaf::CompoundBlendBits;
 pub use fsc::FSC_MAX_LEVEL;
 pub(crate) use fsc::fsc_tx_size_ctx;
 pub use inter::{

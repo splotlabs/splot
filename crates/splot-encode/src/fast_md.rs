@@ -7,6 +7,7 @@
 //! camera content.
 
 mod block_costs;
+mod compound;
 mod first_pass;
 mod intra;
 mod partition;
@@ -17,6 +18,7 @@ mod tip_satd;
 mod zero;
 
 use block_costs::BlockCosts;
+pub(crate) use compound::{analytic_jmvd_seed, refine_compound_mvs};
 pub(crate) use first_pass::FirstPass;
 use intra::{
     IntraRates, PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
@@ -29,7 +31,7 @@ pub(crate) use residual_model::kernel_gain_bounds;
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
 use crate::mode_decision::{
     Guide, SearchedLeaves, ShapeParts, ShapeSearch, SharesShapes, codable, guided_partition,
-    luma_prediction_satd, node_hash, replays, run_search, two_pass_partition,
+    node_hash, replays, run_search, two_pass_partition,
 };
 use crate::mvd_interp_search::{
     FastInterCandidate, mvd_choice_scored, pick_filter_fast, select_matching_drl,
@@ -48,8 +50,8 @@ use splot_recon::{BitDepth, InterpolationFilter, secondary_transform_layout};
 
 use crate::coded_state::{IntraCells, intra_leaves};
 use crate::encoder_syntax::{
-    CompoundMode, CompoundModes, CompoundType, IntraTileSyntax, Ist, LeafBlock, MotionVector,
-    PartitionNode, SyntaxSnapshot, TransformBlock, TxPartition, TxType,
+    IntraTileSyntax, Ist, LeafBlock, MotionVector, PartitionNode, SyntaxSnapshot, TransformBlock,
+    TxPartition, TxType,
 };
 use crate::error::{Error, Result, coding};
 use crate::fast_hash::FastMap;
@@ -689,7 +691,9 @@ const INTRA_SCREEN_LAMBDA_PCT: u16 = 25;
 
 /// Inter candidates of a camera leaf that get a real trial. On the leaves of
 /// eight clips the best estimate costs 4.2% more than the best of six trials.
-const TRIALS: usize = 3;
+pub(super) const TRIALS: usize = 3;
+pub(super) type FastRankedList = [Option<(u64, u64, LeafChoice)>; TRIALS];
+pub(super) type FastScoreState<'a> = (&'a mut Option<FastInterCandidate>, &'a mut FastRankedList);
 /// Least estimated cost of the residual of a camera leaf with trials, in 1/256
 /// bit per sample. The leaves below it hold 60% of the trials and a third of
 /// the gain.
@@ -993,12 +997,12 @@ fn choose_inter_leaf_inner(
     let mut best: Option<FastInterCandidate> = None;
     let mut ranked = [None; TRIALS];
     let ranks = trials.is_some() && !screen_tools;
-    let mut consider = |best: &mut Option<FastInterCandidate>,
-                        trace: Option<&mut SearchTrace>,
-                        dist: u64,
-                        bits_whole: u32,
-                        extra_sad: u64,
-                        choice: LeafChoice| {
+    let consider = |(best, ranked): FastScoreState<'_>,
+                    trace: Option<&mut SearchTrace>,
+                    dist: u64,
+                    bits_whole: u32,
+                    extra_sad: u64,
+                    choice: LeafChoice| {
         let rate_sad = rate_scale * (motion.bits_cost(Bits::whole(bits_whole)) + extra_sad);
         let cost = dist.saturating_add(rate_sad);
         if let Some(trace) = trace {
@@ -1009,7 +1013,7 @@ fn choose_inter_leaf_inner(
             *best = Some((cost, dist, bits_whole, choice));
         }
         if ranks {
-            rank_trial(&mut ranked, (cost, dist, choice));
+            rank_trial(ranked, (cost, dist, choice));
         }
         cost
     };
@@ -1023,7 +1027,14 @@ fn choose_inter_leaf_inner(
             let lists = [(refs.0, mvs[0]), (refs.1, mvs[1])];
             let score = costs.average_satd(syntax, lists)?;
             let choice = LeafChoice::inter(pred);
-            consider(&mut best, coder.trace.as_mut(), score, 2, 0, choice);
+            consider(
+                (&mut best, &mut ranked),
+                coder.trace.as_mut(),
+                score,
+                2,
+                0,
+                choice,
+            );
             if score == 0 {
                 return Ok(choice);
             }
@@ -1063,7 +1074,7 @@ fn choose_inter_leaf_inner(
             }
             let prev_best_cost = best.map_or(u64::MAX, |(c, ..)| c);
             consider(
-                &mut best,
+                (&mut best, &mut ranked),
                 coder.trace.as_mut(),
                 score,
                 bits,
@@ -1093,7 +1104,7 @@ fn choose_inter_leaf_inner(
                         let satd = costs.average_satd(syntax, lists)?;
                         let choice = LeafChoice::inter(pred);
                         consider(
-                            &mut best,
+                            (&mut best, &mut ranked),
                             coder.trace.as_mut(),
                             satd,
                             2 + drl as u32,
@@ -1119,7 +1130,7 @@ fn choose_inter_leaf_inner(
                 let score = costs.satd(syntax, (0, mvs.global))?;
                 let prev_best_cost = best.map_or(u64::MAX, |(c, ..)| c);
                 consider(
-                    &mut best,
+                    (&mut best, &mut ranked),
                     coder.trace.as_mut(),
                     score,
                     4,
@@ -1199,7 +1210,7 @@ fn choose_inter_leaf_inner(
             };
             if !win_dup {
                 consider(
-                    &mut best,
+                    (&mut best, &mut ranked),
                     coder.trace.as_mut(),
                     win_satd,
                     4,
@@ -1231,7 +1242,7 @@ fn choose_inter_leaf_inner(
                     single_inter_modes(ref_frame, InterMode::Near, drl, MotionVector::default());
                 let score = costs.satd(syntax, (ref_frame, mv))?;
                 consider(
-                    &mut best,
+                    (&mut best, &mut ranked),
                     coder.trace.as_mut(),
                     score,
                     4 + ref_penalty + drl as u32,
@@ -1279,7 +1290,7 @@ fn choose_inter_leaf_inner(
                 let new_modes = single_inter_modes(ref_frame, InterMode::New, drl, snapped);
                 let score = costs.satd(syntax, (ref_frame, snapped))?;
                 consider(
-                    &mut best,
+                    (&mut best, &mut ranked),
                     coder.trace.as_mut(),
                     score,
                     5 + ref_penalty,
@@ -1302,7 +1313,7 @@ fn choose_inter_leaf_inner(
             let pred = InterPrediction::Single(modes);
             if let Some(satd) = tip_satd(syntax, coder, (leaf, rect), (pred, mv))? {
                 consider(
-                    &mut best,
+                    (&mut best, &mut ranked),
                     coder.trace.as_mut(),
                     satd,
                     4 + drl as u32,
@@ -1320,138 +1331,38 @@ fn choose_inter_leaf_inner(
     let has_compound = inputs.preset.compound_candidates > 0
         && (inputs.context.frame == FrameKind::Leaf || has_future)
         && ref_count >= 2
-        && bru_ref != Some(0)
-        && bru_ref != Some(1)
         && syntax.compound_allowed(leaf);
 
-    if has_compound
-        && !screen_tools
-        && !alone
-        && let Some(first_list) = &ref0_mvs
+    if has_compound && !screen_tools && !alone {
+        compound::score_fast_compound(
+            syntax,
+            coder,
+            motion,
+            inputs,
+            leaf,
+            &mut costs,
+            searched,
+            (lambda, rate_scale),
+            (&mut best, &mut ranked, ranks),
+        )?;
+    }
+
+    if let Some((_, best_satd, _, best_choice)) = best
+        && let Some(InterPrediction::Single(single)) = best_choice.inter_pred()
     {
-        let second_list = syntax.single_mvs(leaf, 1)?;
-        let base_comp = CompoundModes {
-            refs: (0, 1),
-            mode: CompoundMode::NearNear,
-            drl: [0, 0],
-            mvs: [MotionVector::default(); 2],
-            jmvd_scale_mode: 0,
-            amvd: false,
-            filter: InterpolationFilter::EightTap,
-            optflow: false,
-            refinemv: false,
-            local_warp: false,
-            blend: CompoundType::default(),
-        };
-        let mut best_comp: Option<(u64, u64, u32, u64, CompoundModes)> = None;
-        let mut try_comp = |syntax: &mut IntraTileSyntax,
-                            trace: Option<&mut SearchTrace>,
-                            comp: CompoundModes,
-                            known: Option<[MotionVector; 2]>,
-                            bits: u32,
-                            vectors: u64| {
-            let pred = InterPrediction::Compound(comp);
-            if let Some(mvs) = known.or_else(|| syntax.inter_mvs(leaf, pred).ok()) {
-                let lists = [(0, mvs[0]), (1, mvs[1])];
-                let dist = costs.average_satd(syntax, lists)?;
-                let cost = consider(
-                    &mut best,
-                    trace,
-                    dist,
-                    bits,
-                    vectors,
-                    LeafChoice::inter(pred),
-                );
-                if best_comp.is_none_or(|(least, ..)| cost < least) {
-                    best_comp = Some((cost, dist, bits, vectors, comp));
-                }
-            }
-            Ok::<(), TileWriterError>(())
-        };
-        let searches = inputs.preset.compound_candidates > 1;
-        let pairs = [([0, 0], 4), ([0, 1], 5), ([1, 0], 5), ([1, 1], 6)];
-        for (drl, bits) in pairs.into_iter().take(3 + usize::from(searches)) {
-            let lists = (first_list.near.get(drl[0]), second_list.near.get(drl[1]));
-            if let (Some(&first), Some(&second)) = lists {
-                let comp = CompoundModes { drl, ..base_comp };
-                try_comp(
-                    syntax,
-                    coder.trace.as_mut(),
-                    comp,
-                    Some([first, second]),
-                    bits,
-                    0,
-                )?;
-            }
-        }
-        let global = CompoundModes {
-            mode: CompoundMode::GlobalGlobal,
-            ..base_comp
-        };
-        let global_mvs = [first_list.global, second_list.global];
-        try_comp(syntax, coder.trace.as_mut(), global, Some(global_mvs), 4, 0)?;
-        if searches {
-            let [first, second] = searched;
-            let near = MotionVector::default();
-            let both = first.zip(second);
-            for (mode, mvs, vectors) in [
-                first.map(|(mv, rate)| (CompoundMode::NewNear, [mv, near], rate)),
-                second.map(|(mv, rate)| (CompoundMode::NearNew, [near, mv], rate)),
-                both.map(|((a, r), (b, s))| (CompoundMode::NewNew, [a, b], r + s)),
-                both.map(|((a, r), (b, s))| (CompoundMode::JointNew, [a, b], r.min(s))),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let comp = CompoundModes {
-                    mode,
-                    mvs,
-                    ..base_comp
-                };
-                try_comp(syntax, coder.trace.as_mut(), comp, None, 6, vectors)?;
-            }
-        }
-        if coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
-            && let Some((_, dist, bits, vectors, comp)) = best_comp
-            && best.is_some_and(|(_, d, ..)| dist <= d.saturating_mul(5) / 4)
+        for (pred, satd) in
+            compound::eval_fast_interintra(syntax, inputs, leaf, lambda, single, best_satd)?
+                .into_iter()
+                .flatten()
         {
-            let pred = InterPrediction::Compound(CompoundModes {
-                optflow: true,
-                ..comp
-            });
-            if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
-                let choice = LeafChoice::inter(pred);
-                consider(
-                    &mut best,
-                    coder.trace.as_mut(),
-                    satd,
-                    bits + 1,
-                    vectors,
-                    choice,
-                );
-            }
-        }
-        if inputs.preset.compound_types > 0
-            && let Some((_, dist, bits, vectors, comp)) = best_comp
-            && best.is_some_and(|(_, d, ..)| dist <= d.saturating_mul(3) / 2)
-            && let Some(blend) = staged::eval_compound_blend(syntax, leaf, comp, dist)?
-        {
-            let type_bits = match blend {
-                CompoundType::Wedge { .. } => 7,
-                _ => 2,
-            };
-            let pred = InterPrediction::Compound(CompoundModes { blend, ..comp });
-            if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
-                let choice = LeafChoice::inter(pred);
-                consider(
-                    &mut best,
-                    coder.trace.as_mut(),
-                    satd,
-                    bits + type_bits,
-                    vectors,
-                    choice,
-                );
-            }
+            consider(
+                (&mut best, &mut ranked),
+                coder.trace.as_mut(),
+                satd,
+                6,
+                0,
+                LeafChoice::inter(pred),
+            );
         }
     }
 
@@ -1472,7 +1383,14 @@ fn choose_inter_leaf_inner(
                     5
                 };
                 let choice = LeafChoice::inter(pred);
-                consider(&mut best, coder.trace.as_mut(), satd, bits, rate, choice);
+                consider(
+                    (&mut best, &mut ranked),
+                    coder.trace.as_mut(),
+                    satd,
+                    bits,
+                    rate,
+                    choice,
+                );
             }
         }
     }
@@ -1629,7 +1547,7 @@ fn choose_inter_leaf_inner(
 /// Inserts `candidate`, a cost, a SATD and a choice, into `ranked` in the order
 /// of the costs. Two with one SATD mostly have one prediction: only the cheaper
 /// stays.
-fn rank_trial(
+pub(super) fn rank_trial(
     ranked: &mut [Option<(u64, u64, LeafChoice)>; TRIALS],
     candidate: (u64, u64, LeafChoice),
 ) {

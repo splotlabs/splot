@@ -6,7 +6,9 @@
 //! ([`IntraTileSyntax::compound_costs`]), and the best of each family that
 //! beats `COMPOUND_AVERAGE` goes to the exact trial of the caller.
 
-use crate::encoder_syntax::{CompoundBound, CompoundQuery, EncoderReferences, tile_count};
+use crate::encoder_syntax::{
+    CompoundBound, CompoundQuery, EncoderReferences, JMVD_SCALE_MODES, tile_count,
+};
 use splot_core::headers::frame::{FrameHeaderCore, FrameType};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_recon::{BitDepth, PixelFormat};
@@ -86,6 +88,17 @@ impl TrialCoder<'_, '_> {
         } else {
             None
         };
+        let Some(blend_bits) = codable(
+            self.syntax
+                .compound_blend_costs(leaf, base)
+                .map_err(Into::into),
+        )?
+        else {
+            return none();
+        };
+        let scaled = self.motion.map_or([false; 2], |motion| {
+            [motion.scaled(base.refs.0), motion.scaled(base.refs.1)]
+        });
         let query = CompoundQuery {
             rect: leaf_rect(leaf)?,
             lists: [(base.refs.0, mvs[0]), (base.refs.1, mvs[1])],
@@ -96,6 +109,10 @@ impl TrialCoder<'_, '_> {
                 (None, Some(sse)) => CompoundBound::Either(sse),
                 (None, None) => CompoundBound::Average,
             },
+            rate: Some((self.lambda, blend_bits)),
+            allow_imp_msk: base.mode != CompoundMode::GlobalGlobal
+                && self.syntax.implicit_mask_enabled(),
+            scaled,
         };
         let costs = self.syntax.compound_costs(&query)?;
         #[cfg(test)]
@@ -188,20 +205,14 @@ impl TrialCoder<'_, '_> {
         )))
     }
 
-    /// The list-1 vector of a same-reference `NEW_NEWMV` whose list 0 is
-    /// `first`: the neighbour of `first` at one or one half sample whose
-    /// two-vector average has the least luma SATD and strictly beats
-    /// single-reference `first` by at least the exact mode and difference rate
-    /// delta over single-reference `NEWMV`; `None` otherwise or without one
-    /// inside the reference.
-    pub(super) fn same_ref_partner(
+    fn same_ref_best_single(
         &mut self,
         leaf: &LeafBlock,
         motion: &MotionSearch,
+        rect: (usize, usize, usize, usize),
         ref_frame: usize,
         first: MotionVector,
-    ) -> Result<Option<MotionVector>> {
-        let rect = leaf_rect(leaf)?;
+    ) -> Result<Option<(u64, u64)>> {
         let mut best_single: Option<(u64, u64)> = None;
         let mut cached_satd: Option<(MotionVector, u64)> = None;
         for drl in 0..self.syntax.drl_count() {
@@ -256,42 +267,101 @@ impl TrialCoder<'_, '_> {
                 best_single = Some((cost, satd));
             }
         }
-        let Some((single_cost, single_satd)) = best_single else {
+        Ok(best_single)
+    }
+
+    /// The list-1 vector of a same-reference `NEW_NEWMV` whose list 0 is
+    /// `first`: searches around `first` via rate-aware `one_sided_steps` over
+    /// `[FULL_PEL, FULL_PEL / 2, FULL_PEL / 4]` (`>= mv_step`, `partner != first`),
+    /// pre-gating when single-ref SATD `<= area >> 2` and validating exact
+    /// `compound_cost < single_cost`.
+    pub(super) fn same_ref_partner(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: &MotionSearch,
+        ref_frame: usize,
+        first: MotionVector,
+        best_single: Option<(u64, u64)>,
+    ) -> Result<Option<MotionVector>> {
+        let rect = leaf_rect(leaf)?;
+        let area = (rect.2 * rect.3) as u64;
+        let Some((single_cost, single_satd)) = (match best_single {
+            Some(best) => Some(best),
+            None => self.same_ref_best_single(leaf, motion, rect, ref_frame, first)?,
+        }) else {
             return Ok(None);
         };
-        let mv_step = self.syntax.mv_step();
-        let mut best: Option<(u64, MotionVector)> = None;
-        for step in [FULL_PEL, FULL_PEL / 2] {
-            if step < mv_step {
-                continue;
-            }
-            for (dr, dc) in crate::motion_search::NEIGHBOURS {
-                let partner = MotionVector {
-                    row: first.row.saturating_add(dr * step),
-                    col: first.col.saturating_add(dc * step),
-                };
-                let lists = [(ref_frame, first), (ref_frame, partner)];
-                let Some(satd) = codable(motion.prediction_satd(
-                    self.syntax,
-                    &lists,
-                    InterpolationFilter::EightTap,
-                    rect,
-                ))?
-                else {
-                    continue;
-                };
-                if satd < single_satd && best.is_none_or(|(cost, _)| satd < cost) {
-                    best = Some((satd, partner));
-                }
-            }
-        }
-        let Some((best_satd, partner)) = best else {
+        if single_satd <= (area >> 2) {
             #[cfg(test)]
             SAME_REF_PARTNER_STATS.set({
                 let [accepted, pre_rej, rate_rej] = SAME_REF_PARTNER_STATS.get();
                 [accepted, pre_rej + 1, rate_rej]
             });
             return Ok(None);
+        }
+        let mv_step = self.syntax.mv_step();
+        let steps: &[i32] = match mv_step {
+            1 | 2 => &[FULL_PEL, FULL_PEL / 2, FULL_PEL / 4],
+            4 => &[FULL_PEL, FULL_PEL / 2],
+            _ => &[FULL_PEL],
+        };
+        let probe_modes = probe_compound_modes((ref_frame, ref_frame), [first; 2]);
+        let base1 = codable(
+            self.syntax
+                .compound_bases(leaf, &probe_modes)
+                .map_err(Into::into),
+        )?
+        .and_then(|bases| bases[1])
+        .unwrap_or(first);
+        let mv_rate = self.syntax.mv_rate().map(|(lut, mut ctx)| {
+            ctx.is_compound = true;
+            ctx.motion_simple = true;
+            (lut, ctx)
+        });
+        let rate_scale = crate::kernels::satd_tile(rect.2, rect.3);
+        let mut best_satd_partner: Option<(u64, MotionVector)> = None;
+        let mut best = (u64::MAX, first);
+        crate::motion_search::one_sided_steps(steps, &mut best, |best, partner| {
+            if partner == first {
+                return Ok(u64::MAX);
+            }
+            let lists = [(ref_frame, first), (ref_frame, partner)];
+            let Some(satd) = codable(motion.prediction_satd(
+                self.syntax,
+                &lists,
+                InterpolationFilter::EightTap,
+                rect,
+            ))?
+            else {
+                return Ok(u64::MAX);
+            };
+            if satd < single_satd && best_satd_partner.is_none_or(|(best_satd, _)| satd < best_satd)
+            {
+                best_satd_partner = Some((satd, partner));
+            }
+            let cost = satd.saturating_add(
+                rate_scale.saturating_mul(motion.exact_rate_with(mv_rate, partner, base1)),
+            );
+            if cost < best.0 {
+                *best = (cost, partner);
+            }
+            Ok(cost)
+        })?;
+        let Some((best_satd, _)) = best_satd_partner else {
+            #[cfg(test)]
+            SAME_REF_PARTNER_STATS.set({
+                let [accepted, pre_rej, rate_rej] = SAME_REF_PARTNER_STATS.get();
+                [accepted, pre_rej + 1, rate_rej]
+            });
+            return Ok(None);
+        };
+        let (partner, fallback_satd) = if best.1 != first && best.0 < u64::MAX {
+            (best.1, None)
+        } else {
+            (
+                best_satd_partner.unwrap_or((best_satd, first)).1,
+                Some(best_satd),
+            )
         };
         let compound = InterPrediction::Compound(probe_compound_modes(
             (ref_frame, ref_frame),
@@ -316,8 +386,10 @@ impl TrialCoder<'_, '_> {
             });
             return Ok(None);
         }
-        let pair_satd = if mvs == [first, partner] {
-            best_satd
+        let pair_satd = if mvs == [first, partner]
+            && let Some(satd) = fallback_satd
+        {
+            satd
         } else {
             let Some(satd) = codable(motion.prediction_satd(
                 self.syntax,
@@ -416,9 +488,10 @@ impl TrialCoder<'_, '_> {
     }
 
     /// Appends `JOINT_NEWMV` trials for `refs` across `0..self.preset.jmvd_scales`,
-    /// refining the coded list's vector over `±1/2` and `±1/4` pel around the
-    /// single-reference vector when a neighbour lowers joint SATD plus exact
-    /// mode and difference rate.
+    /// pre-screening analytic L2 least-squares seeds for each scale (deduplicating
+    /// identical resolved vector pairs), refining `scale 0` and the top non-zero
+    /// scale via `one_sided_steps([4, 2, 1])`, and retaining both when CWP slack
+    /// allows `scale 0 + CWP` to compete cleanly.
     pub(super) fn push_refined_joint_new(
         &mut self,
         leaf: &LeafBlock,
@@ -439,64 +512,116 @@ impl TrialCoder<'_, '_> {
         else {
             return Ok(());
         };
-        let coded_list = if bases[0].is_some() {
-            0
-        } else if bases[1].is_some() {
-            1
-        } else {
+        let Some((coded_list, first_dist, second_dist)) = codable(
+            self.syntax
+                .compound_joint_projection(refs)
+                .map_err(Into::into),
+        )?
+        else {
             return Ok(());
         };
+        let Some(base_coded) = bases[coded_list] else {
+            return Ok(());
+        };
+        let zero_trial = CompoundModes {
+            jmvd_scale_mode: 0,
+            mvs: [base_coded; 2],
+            ..base_trial
+        };
+        let base_other = codable(
+            self.syntax
+                .inter_mvs(leaf, InterPrediction::Compound(zero_trial))
+                .map_err(Into::into),
+        )?
+        .map_or(mvs[1 - coded_list], |resolved| resolved[1 - coded_list]);
         let rect = leaf_rect(leaf)?;
         let step = self.syntax.mv_step();
+        let steps: &[i32] = match step {
+            1 => &[4, 2, 1],
+            2 => &[4, 2],
+            4 => &[4],
+            _ => &[],
+        };
+        let mut seen_mvs: Vec<[MotionVector; 2]> = Vec::new();
         let mut scale0: Option<(u64, [MotionVector; 2], CompoundModes)> = None;
-        let mut best_nonzero: Option<(u64, [MotionVector; 2], CompoundModes)> = None;
-        for jmvd_scale_mode in 0..self.preset.jmvd_scales {
-            let initial = CompoundModes {
+        let mut top_nz: Option<(u64, [MotionVector; 2], CompoundModes)> = None;
+        for jmvd_scale_mode in 0..self.preset.jmvd_scales.min(JMVD_SCALE_MODES) {
+            let (seed_c, _) = crate::fast_md::analytic_jmvd_seed(
+                (first_dist, second_dist),
+                (jmvd_scale_mode, false, step),
+                (mvs[coded_list], base_coded),
+                (mvs[1 - coded_list], base_other),
+            );
+            let mut initial = CompoundModes {
                 jmvd_scale_mode,
                 ..base_trial
             };
-            let Some((mut best_cost, mut best_mvs, mut best_trial)) =
+            initial.mvs[coded_list] = seed_c;
+            let Some((cost, cand_mvs, cand_trial)) =
                 self.eval_joint_new(leaf, motion, rect, initial, None)?
             else {
                 continue;
             };
-            for radius in [FULL_PEL / 2, FULL_PEL / 4] {
-                if radius < step {
-                    continue;
-                }
-                let center = best_mvs[coded_list];
-                for (dr, dc) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                    let mut cand = best_trial;
-                    cand.mvs[coded_list] = MotionVector {
-                        row: center.row.saturating_add(dr * radius),
-                        col: center.col.saturating_add(dc * radius),
-                    };
-                    let Some((cost, cand_mvs, cand_trial)) =
-                        self.eval_joint_new(leaf, motion, rect, cand, Some(best_mvs))?
-                    else {
-                        continue;
-                    };
-                    if cost < best_cost {
-                        (best_cost, best_mvs, best_trial) = (cost, cand_mvs, cand_trial);
-                    }
-                }
+            if seen_mvs.contains(&cand_mvs) {
+                continue;
             }
+            seen_mvs.push(cand_mvs);
             if jmvd_scale_mode == 0 {
-                scale0 = Some((best_cost, best_mvs, best_trial));
-            } else if scale0.is_none_or(|(_, mvs0, _)| best_mvs != mvs0)
-                && best_nonzero.is_none_or(|(cost, ..)| best_cost < cost)
-            {
-                best_nonzero = Some((best_cost, best_mvs, best_trial));
+                scale0 = Some((cost, cand_mvs, cand_trial));
+            } else if top_nz.is_none_or(|(best_cost, ..)| cost < best_cost) {
+                top_nz = Some((cost, cand_mvs, cand_trial));
             }
         }
-        if let Some((cost0, _, trial0)) = scale0 {
+        let refine_scale = |this: &mut Self,
+                            mut cand: (u64, [MotionVector; 2], CompoundModes),
+                            forbid: Option<[MotionVector; 2]>|
+         -> Result<(u64, [MotionVector; 2], CompoundModes)> {
+            if !steps.is_empty() {
+                let mut best = (cand.0, cand.1[coded_list]);
+                crate::motion_search::one_sided_steps(steps, &mut best, |best, mv| {
+                    let mut probe = cand.2;
+                    probe.mvs[coded_list] = mv;
+                    let Some((cost, probe_mvs, probe_trial)) =
+                        this.eval_joint_new(leaf, motion, rect, probe, Some(cand.1))?
+                    else {
+                        return Ok(u64::MAX);
+                    };
+                    if forbid == Some(probe_mvs) {
+                        return Ok(u64::MAX);
+                    }
+                    if cost < best.0 {
+                        *best = (cost, probe_mvs[coded_list]);
+                        cand = (cost, probe_mvs, probe_trial);
+                    }
+                    Ok(cost)
+                })?;
+            }
+            Ok(cand)
+        };
+        let scale0 = scale0.map(|c| refine_scale(self, c, None)).transpose()?;
+        let mvs0 = scale0.map(|(_, m, _)| m);
+        let top_nz = top_nz.map(|c| refine_scale(self, c, mvs0)).transpose()?;
+        let cwp_slack = if self.preset.compound_types >= 2
+            && codable(
+                self.syntax
+                    .compound_types(leaf, base_trial)
+                    .map_err(Into::into),
+            )?
+            .is_some_and(|t| t.cwp.is_some())
+        {
+            motion.satd_bits_cost((rect.2, rect.3), Bits::whole(4))
+        } else {
+            0
+        };
+        if let Some((cost0, mvs0, trial0)) = scale0 {
             trials.push(trial0);
-            if let Some((cost_nz, _, trial_nz)) = best_nonzero
-                && cost_nz < cost0
+            if let Some((cost_nz, mvs_nz, trial_nz)) = top_nz
+                && mvs_nz != mvs0
+                && cost_nz < cost0.saturating_add(cwp_slack)
             {
                 trials.push(trial_nz);
             }
-        } else if let Some((_, _, trial_nz)) = best_nonzero {
+        } else if let Some((_, _, trial_nz)) = top_nz {
             trials.push(trial_nz);
         }
         Ok(())
@@ -537,9 +662,10 @@ impl TrialCoder<'_, '_> {
             {
                 return Ok(());
             }
-            let (satd, replace) = if self.preset.implicit_mask
-                || self.coder.opfl_refine_type == crate::gop::REFINE_ALL
-            {
+            let use_luma = self.coder.opfl_refine_type == crate::gop::REFINE_ALL
+                || (self.preset.implicit_mask
+                    && !self.is_interior_unscaled_compound(leaf, motion, trial, mvs)?);
+            let (satd, replace) = if use_luma {
                 let Some(satd) = self.compound_candidate_satd(leaf, motion, trial, mvs)? else {
                     return Ok(());
                 };
@@ -582,8 +708,8 @@ const PRICED_COMPOUND_SHARE: usize = 2;
 const REFINEMV_MARGIN_PCT: u64 = 97;
 
 /// The shortlist cost `cost` of a compound candidate scaled by the ratio of
-/// the squared error `best` of its best compound type to that of its
-/// average, `average`.
+/// the blend RD score `best` of its best compound type to that of its average,
+/// `average`.
 fn scaled_cost(cost: u64, best: i64, average: i64) -> u64 {
     match (u128::try_from(best), u128::try_from(average)) {
         (Ok(best), Ok(average)) if average > 0 => {
@@ -594,9 +720,39 @@ fn scaled_cost(cost: u64, best: i64, average: i64) -> u64 {
 }
 
 impl<'a> TrialCoder<'a, '_> {
+    /// Whether `trial` with `mvs` is an unrefined, unscaled translational
+    /// average block whose both reference prediction windows lie completely
+    /// inside `storage_luma_size()`, guaranteeing uniform `(32, 32)` luma
+    /// implicit-mask weights.
+    fn is_interior_unscaled_compound(
+        &self,
+        leaf: &LeafBlock,
+        motion: &MotionSearch,
+        trial: CompoundModes,
+        mvs: [MotionVector; 2],
+    ) -> Result<bool> {
+        if trial.blend != CompoundType::default()
+            || trial.optflow
+            || trial.refinemv
+            || trial.local_warp
+            || trial.mode == CompoundMode::GlobalGlobal
+            || motion.scaled(trial.refs.0)
+            || motion.scaled(trial.refs.1)
+        {
+            return Ok(false);
+        }
+        let (left, top, w, h) = leaf_rect(leaf)?;
+        let (fw, fh) = self.syntax.storage_luma_size();
+        Ok(mvs.into_iter().all(|mv| {
+            let x = ((left as i32) * 8 + mv.col) >> 3;
+            let y = ((top as i32) * 8 + mv.row) >> 3;
+            x >= 0 && y >= 0 && x + w as i32 <= fw as i32 && y + h as i32 <= fh as i32
+        }))
+    }
+
     /// Luma SATD of compound candidate `trial` with derived vectors `mvs`
-    /// (the decoder's prediction with `preset.implicit_mask` or `REFINE_ALL`
-    /// optical flow; the plain average otherwise).
+    /// (the decoder's prediction with boundary `preset.implicit_mask` or
+    /// `REFINE_ALL` optical flow; fast `prediction_satd` average otherwise).
     pub(super) fn compound_candidate_satd(
         &mut self,
         leaf: &LeafBlock,
@@ -621,7 +777,10 @@ impl<'a> TrialCoder<'a, '_> {
                 global_yes + usize::from(refined && global),
             ]
         });
-        if self.preset.implicit_mask || refined {
+        if (self.preset.implicit_mask
+            && !self.is_interior_unscaled_compound(leaf, motion, trial, mvs)?)
+            || refined
+        {
             let prediction = InterPrediction::Compound(trial);
             Ok(self.luma_score(leaf, prediction)?.map(|(satd, _)| satd))
         } else {
@@ -720,10 +879,86 @@ impl<'a> TrialCoder<'a, '_> {
                     }
                 }
             } else if let (true, Some(&Some(first))) = (self.preset.same_ref_modes, found.0) {
+                let rect = leaf_rect(leaf)?;
+                let area = (rect.2 * rect.3) as u64;
+                let best_single = self.same_ref_best_single(leaf, motion, rect, refs.0, first)?;
+                let refine_near = best_single.is_some_and(|(_, satd)| satd > (area >> 2));
+                let near_list = if refine_near {
+                    Some(self.syntax.single_mvs(leaf, refs.0)?)
+                } else {
+                    None
+                };
+                let mv_step = self.syntax.mv_step();
+                let near_steps: &[i32] = match mv_step {
+                    1 | 2 | 4 => &[FULL_PEL, FULL_PEL / 2],
+                    _ => &[FULL_PEL],
+                };
+                let rate_scale = crate::kernels::satd_tile(rect.2, rect.3);
                 for drl in 0..self.syntax.drl_count() {
-                    trials.push(modes(CompoundMode::NearNew, [drl, 0], [first; 2]));
+                    let base_nn = modes(CompoundMode::NearNew, [drl, 0], [first; 2]);
+                    trials.push(base_nn);
+                    if drl < 2
+                        && let Some(ref single) = near_list
+                        && let Some(&near_mv) = single.near.get(drl)
+                        && near_mv != first
+                    {
+                        let base1 = codable(
+                            self.syntax
+                                .compound_bases(leaf, &base_nn)
+                                .map_err(Into::into),
+                        )?
+                        .and_then(|b| b[1])
+                        .unwrap_or(first);
+                        let init_satd = codable(motion.prediction_satd(
+                            self.syntax,
+                            &[(refs.0, near_mv), (refs.1, first)],
+                            InterpolationFilter::EightTap,
+                            rect,
+                        ))?;
+                        if let Some(s0) = init_satd {
+                            let mvd_rate = |syntax: &IntraTileSyntax, mv: MotionVector| {
+                                let mv_rate = syntax.mv_rate().map(|(lut, mut ctx)| {
+                                    ctx.is_compound = true;
+                                    ctx.motion_simple = true;
+                                    (lut, ctx)
+                                });
+                                rate_scale
+                                    .saturating_mul(motion.exact_rate_with(mv_rate, mv, base1))
+                            };
+                            let mut best = (s0.saturating_add(mvd_rate(self.syntax, first)), first);
+                            crate::motion_search::one_sided_steps(
+                                near_steps,
+                                &mut best,
+                                |best, partner| {
+                                    let Some(satd) = codable(motion.prediction_satd(
+                                        self.syntax,
+                                        &[(refs.0, near_mv), (refs.1, partner)],
+                                        InterpolationFilter::EightTap,
+                                        rect,
+                                    ))?
+                                    else {
+                                        return Ok(u64::MAX);
+                                    };
+                                    let cost = satd.saturating_add(mvd_rate(self.syntax, partner));
+                                    if cost < best.0 {
+                                        *best = (cost, partner);
+                                    }
+                                    Ok(cost)
+                                },
+                            )?;
+                            if best.1 != first {
+                                trials.push(modes(
+                                    CompoundMode::NearNew,
+                                    [drl, 0],
+                                    [first, best.1],
+                                ));
+                            }
+                        }
+                    }
                 }
-                if let Some(partner) = self.same_ref_partner(leaf, motion, refs.0, first)? {
+                if let Some(partner) =
+                    self.same_ref_partner(leaf, motion, refs.0, first, best_single)?
+                {
                     trials.push(modes(CompoundMode::NewNew, [0; 2], [first, partner]));
                 }
             }
@@ -802,9 +1037,69 @@ impl<'a> TrialCoder<'a, '_> {
         }
         let keep = usize::from(self.preset.compound_candidates);
         crate::sort_small_by_key(&mut ranked, |&(cost, ..)| cost);
+        let dims = leaf.dimensions()?;
+        let mut refined_slots = 0usize;
+        for idx in 0..ranked.len() {
+            if refined_slots >= 3 {
+                break;
+            }
+            let trial = ranked[idx].2;
+            if trial.amvd
+                || !matches!(
+                    trial.mode,
+                    CompoundMode::NewNear | CompoundMode::NearNew | CompoundMode::NewNew
+                )
+            {
+                continue;
+            }
+            refined_slots += 1;
+            let mvs = ranked[idx].1;
+            let Some(cur_satd) = self.compound_candidate_satd(leaf, motion, trial, mvs)? else {
+                continue;
+            };
+            if let Some((refined_mvs, refined_satd, _)) = crate::fast_md::refine_compound_mvs(
+                self.syntax,
+                motion,
+                leaf,
+                trial,
+                mvs,
+                cur_satd,
+            )? {
+                let dup = ranked.iter().enumerate().any(|(j, (_, seen, other))| {
+                    j != idx
+                        && *seen == refined_mvs
+                        && other.refs == trial.refs
+                        && other.amvd == trial.amvd
+                });
+                if !dup {
+                    let updated = CompoundModes {
+                        mvs: refined_mvs,
+                        ..trial
+                    };
+                    let pred = InterPrediction::Compound(updated);
+                    if let Some(resolved) =
+                        codable(self.syntax.inter_mvs(leaf, pred).map_err(Into::into))?
+                    {
+                        let cand_satd = self
+                            .compound_candidate_satd(leaf, motion, updated, resolved)?
+                            .unwrap_or(refined_satd);
+                        let cost = if rate_aware {
+                            let mut sink = RateSink::adapting();
+                            self.syntax.price_inter_modes(leaf, pred, &mut sink)?;
+                            cand_satd + motion.satd_bits_cost(dims, sink.bits)
+                        } else {
+                            cand_satd
+                        };
+                        if cost < ranked[idx].0 {
+                            ranked[idx] = (cost, resolved, updated);
+                        }
+                    }
+                }
+            }
+        }
+        crate::sort_small_by_key(&mut ranked, |&(cost, ..)| cost);
         ranked.truncate(keep * PRICED_COMPOUND_SHARE);
         let mut priced = Vec::with_capacity(ranked.len());
-        let dims = leaf.dimensions()?;
         for (mut cost, _, trial) in ranked {
             if !rate_aware {
                 let mut sink = RateSink::adapting();
@@ -834,44 +1129,105 @@ impl<'a> TrialCoder<'a, '_> {
         crate::sort_small_by_key(&mut priced, |&(cost, ..)| cost);
         priced.truncate(keep);
         let mut out = Vec::with_capacity(priced.len());
+        let rect = leaf_rect(leaf)?;
+        let area = (dims.0 * dims.1) as u64;
+        let mut tried_local_warp = false;
         for (_, trial, typed) in priced {
-            let local = InterPrediction::Compound(CompoundModes {
-                local_warp: true,
-                filter: InterpolationFilter::EightTap,
-                optflow: false,
-                refinemv: false,
-                blend: CompoundType::default(),
-                ..trial
-            });
             if self.preset.compound_local_warp
+                && !tried_local_warp
                 && trial.mode == CompoundMode::NewNew
-                && codable(self.syntax.inter_mvs(leaf, local).map_err(Into::into))?.is_some()
             {
-                out.push(LeafChoice::inter(local));
+                tried_local_warp = true;
+                let local = InterPrediction::Compound(CompoundModes {
+                    local_warp: true,
+                    filter: InterpolationFilter::EightTap,
+                    optflow: false,
+                    refinemv: false,
+                    blend: CompoundType::default(),
+                    ..trial
+                });
+                if codable(self.syntax.inter_mvs(leaf, local).map_err(Into::into))?.is_some()
+                    && let Some(avg_satd) = codable(motion.prediction_satd(
+                        self.syntax,
+                        &[(trial.refs.0, trial.mvs[0]), (trial.refs.1, trial.mvs[1])],
+                        InterpolationFilter::EightTap,
+                        rect,
+                    ))?
+                    && avg_satd > (area >> 1)
+                    && let Some(local_satd) = luma_prediction_satd(self.syntax, leaf, local)?
+                {
+                    let mut local_sink = RateSink::adapting();
+                    self.syntax
+                        .price_inter_modes(leaf, local, &mut local_sink)?;
+                    let local_cost = local_satd + motion.satd_bits_cost(dims, local_sink.bits);
+                    let plain = InterPrediction::Compound(CompoundModes {
+                        blend: CompoundType::default(),
+                        ..trial
+                    });
+                    let mut plain_sink = RateSink::adapting();
+                    self.syntax
+                        .price_inter_modes(leaf, plain, &mut plain_sink)?;
+                    let plain_cost = avg_satd + motion.satd_bits_cost(dims, plain_sink.bits);
+                    if local_cost < plain_cost {
+                        out.push(LeafChoice::inter(local));
+                    }
+                }
             }
-            let trial = self.refined(leaf, motion, trial, &typed)?;
+            let (first, second) = self.refined(leaf, motion, trial, &typed)?;
             #[cfg(test)]
-            let trial = self.forced_type(leaf, trial)?;
-            let (trial, prec) = if !trial.amvd
-                && !trial.local_warp
-                && trial.mode.has_newmv()
-                && self.syntax.per_block_mv_precision()
-                && trial.drl[0] == 0
-            {
-                let (t, p, ..) = crate::mvd_interp_search::choose_compound_precision(
-                    self.syntax,
-                    motion,
-                    leaf,
-                    trial,
-                )?;
-                (t, p)
+            let forced_only = self.preset.compound_types == FORCED_COMPOUND_TYPES;
+            #[cfg(not(test))]
+            let forced_only = false;
+            if forced_only {
+                #[cfg(test)]
+                let forced = self.forced_type(leaf, first)?;
+                #[cfg(not(test))]
+                let forced = first;
+                let (trial, prec) = if !forced.amvd
+                    && !forced.local_warp
+                    && forced.mode.has_newmv()
+                    && self.syntax.per_block_mv_precision()
+                    && forced.drl[0] == 0
+                {
+                    let (t, p, ..) = crate::mvd_interp_search::choose_compound_precision(
+                        self.syntax,
+                        motion,
+                        leaf,
+                        forced,
+                    )?;
+                    (t, p)
+                } else {
+                    (forced, None)
+                };
+                out.push(LeafChoice::compound_with_prec(
+                    InterPrediction::Compound(trial),
+                    prec,
+                ));
             } else {
-                (trial, None)
-            };
-            out.push(LeafChoice::compound_with_prec(
-                InterPrediction::Compound(trial),
-                prec,
-            ));
+                for cand in [Some(first), second].into_iter().flatten() {
+                    let (trial, prec) = if !cand.amvd
+                        && !cand.local_warp
+                        && cand.mode.has_newmv()
+                        && self.syntax.per_block_mv_precision()
+                        && cand.drl[0] == 0
+                    {
+                        let (t, p, ..) = crate::mvd_interp_search::choose_compound_precision(
+                            self.syntax,
+                            motion,
+                            leaf,
+                            cand,
+                        )?;
+                        (t, p)
+                    } else {
+                        (cand, None)
+                    };
+                    let choice =
+                        LeafChoice::compound_with_prec(InterPrediction::Compound(trial), prec);
+                    if !out.contains(&choice) {
+                        out.push(choice);
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -972,17 +1328,17 @@ impl<'a> TrialCoder<'a, '_> {
             .map_or(trial, |blend| CompoundModes { blend, ..base }))
     }
 
-    /// `trial` with the `use_optflow` and `use_refinemv` it reads, or one of
-    /// its [`Self::typed_variants`], whose decoder prediction has the least
-    /// luma SATD plus mode and filter rate; each variant is predicted once,
-    /// by the decoder's own refinement and blend.
+    /// Up to two survivors for `trial`: the SATD+rate winner across its
+    /// unmasked/refinement and [`Self::typed_variants`] options, plus the best
+    /// runner-up from the complementary family (masked vs unmasked/refinement)
+    /// when within `1.04x` of the winner's SATD+rate cost.
     fn refined(
         &mut self,
         leaf: &LeafBlock,
         motion: &MotionSearch,
         trial: CompoundModes,
         typed: &[(i64, CompoundModes)],
-    ) -> Result<CompoundModes> {
+    ) -> Result<(CompoundModes, Option<CompoundModes>)> {
         let mut variants = [trial; 7];
         let mut len = 1;
         if self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE || self.preset.refinemv {
@@ -1013,10 +1369,11 @@ impl<'a> TrialCoder<'a, '_> {
             }
         }
         if len == 1 {
-            return Ok(trial);
+            return Ok((trial, None));
         }
         let dims = leaf.dimensions()?;
-        let mut best = (u64::MAX, trial, 0, Bits::default());
+        let mut best_unmasked: Option<(u64, CompoundModes, u64, Bits)> = None;
+        let mut best_masked: Option<(u64, CompoundModes, u64, Bits)> = None;
         for &variant in &variants[..len] {
             let prediction = InterPrediction::Compound(variant);
             let Some(satd) = luma_prediction_satd(self.syntax, leaf, prediction)? else {
@@ -1032,15 +1389,37 @@ impl<'a> TrialCoder<'a, '_> {
             } else {
                 cost
             };
-            if cost < best.0 {
-                best = (cost, variant, satd, sink.bits);
+            let slot = if matches!(variant.blend, CompoundType::Average { .. }) {
+                &mut best_unmasked
+            } else {
+                &mut best_masked
+            };
+            if slot.is_none_or(|(best_cost, ..)| cost < best_cost) {
+                *slot = Some((cost, variant, satd, sink.bits));
             }
         }
-        if best.0 < u64::MAX {
+        let (first, second) = match (best_unmasked, best_masked) {
+            (Some(u), Some(m)) => {
+                let (win, alt) = if m.0 < u.0 { (m, u) } else { (u, m) };
+                let second = (alt.0 <= win.0.saturating_mul(104) / 100).then_some(alt);
+                (Some(win), second)
+            }
+            (Some(u), None) => (Some(u), None),
+            (None, Some(m)) => (Some(m), None),
+            (None, None) => (None, None),
+        };
+        if let Some((_, v, satd, bits)) = first {
             self.scored
-                .push((InterPrediction::Compound(best.1), None, best.2, best.3));
+                .push((InterPrediction::Compound(v), None, satd, bits));
         }
-        Ok(best.1)
+        if let Some((_, v, satd, bits)) = second {
+            self.scored
+                .push((InterPrediction::Compound(v), None, satd, bits));
+        }
+        Ok((
+            first.map_or(trial, |(_, v, ..)| v),
+            second.map(|(_, v, ..)| v),
+        ))
     }
 }
 

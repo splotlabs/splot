@@ -19,7 +19,9 @@ mod saved;
 mod source;
 
 use block_copy::BlockCopy;
-pub(crate) use compound::{CompoundBound, CompoundCosts, CompoundQuery};
+pub(crate) use compound::{
+    CompoundBound, CompoundCosts, CompoundQuery, InterIntraCosts, InterIntraQuery,
+};
 use fast_intra::SourceDirections;
 pub(crate) use fast_intra::{Direction, FastIntraBlock};
 pub(super) use reconstruct::LeafContext;
@@ -174,6 +176,18 @@ impl Samples {
 
         pub(super) fn compound_costs(&mut self, lists: Lists<'_>, query: &CompoundQuery)
             -> crate::tile_writer::Result<CompoundCosts>;
+        pub(super) fn single_interintra_costs(
+            &mut self,
+            lists: Lists<'_>,
+            single: (usize, MotionVector, splot_recon::InterpolationFilter),
+            query: &InterIntraQuery,
+            forced: bool
+        ) -> crate::tile_writer::Result<InterIntraCosts>;
+        pub(super) fn warp_interintra_from_workspace(
+            &mut self,
+            query: &InterIntraQuery,
+            forced: bool
+        ) -> crate::tile_writer::Result<InterIntraCosts>;
 
         pub(super) fn reconstruct_unit(
             &mut self,

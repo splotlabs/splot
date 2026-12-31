@@ -328,17 +328,17 @@ preset_table! {
         "Number of closest references to use in compound pairs." [1, 7]
         compound_refs:         [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Number of joint motion-vector difference scales to test." [1, 5]
-        jmvd_scales:           [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        jmvd_scales:           [    5,     5,     5,     3,     3,     2,     1,     1,     1,     1,     1],
         "Test more compound modes that use the same reference twice."
-        same_ref_modes:        [ true, false, false, false, false, false, false, false, false, false, false],
+        same_ref_modes:        [ true,  true,  true,  true,  true, false, false, false, false, false, false],
         "Test adaptive motion-vector differences for compound motion. Requires the first mvd_tools flag."
         compound_amvd:         [ true,  true,  true, false, false, false, false, false, false, false, false],
         "Test adaptive motion-vector differences for TIP NEWMV. Requires the first mvd_tools flag and tip_newmv."
         tip_amvd:              [ true, false, false, false, false, false, false, false, false, false, false],
         "Test warp with smooth inter-intra masks, wedge masks at level 2, and wedge mode re-search at level 3. Requires warp." [0, 3]
-        warp_interintra:       [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        warp_interintra:       [    3,     2,     2,     1,     0,     0,     0,     0,     0,     0,     0],
         "Test local warp for compound NEW_NEWMV. Requires warp."
-        compound_local_warp:   [false, false, false, false, false, false, false, false, false, false, false],
+        compound_local_warp:   [ true,  true,  true, false, false, false, false, false, false, false, false],
         "Allow inter searches on large leaves."
         large_inter:           [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Predict motion vectors from projected reference motion fields."
@@ -427,11 +427,11 @@ preset_table! {
         "Number of compound prediction types to search beyond the basic type." [0, super::MAX_COMPOUND_TYPES as i32]
         compound_types:        [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Allow implicit masks in compound prediction."
-        implicit_mask:         [false, false, false, false, false, false, false, false, false, false, false],
+        implicit_mask:         [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Test a blend of inter and intra predictions."
-        interintra:            [ true, false, false, false, false, false, false, false, false, false, false],
+        interintra:            [ true,  true,  true,  true,  true,  true, false, false, false, false, false],
         "Test wedge masks as well as smooth inter-intra masks. Requires interintra." [0, 1]
-        interintra_search:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        interintra_search:     [    1,     1,     1,     1,     1,     0,     0,     0,     0,     0,     0],
         "Allow block adaptive weighted prediction."
         bawp:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Search extra block adaptive weights. Requires bawp." [0, 2]

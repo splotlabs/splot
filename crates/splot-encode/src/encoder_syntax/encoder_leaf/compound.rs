@@ -965,6 +965,51 @@ impl EncoderInterTile {
         compound_joint_mv_projection(&self.ref_facts, ref0, ref1)
     }
 
+    pub(crate) fn joint_projection_hints(
+        &self,
+        refs: (i8, i8),
+        header_state: &splot_core::headers::frame::ReferenceHeaderState,
+    ) -> Result<(usize, i8, i8)> {
+        let base_list = usize::from(self.joint_base_list(refs)?);
+        let cur_hint = self.core.display_order_hint().unwrap_or(0) as i64;
+        let Some(ref_idx) = self.core.inter.as_ref().map(|i| &i.ref_frame_idx) else {
+            return Ok((base_list, 0, 0));
+        };
+        let ref_hint = |idx: i8| {
+            usize::try_from(idx)
+                .ok()
+                .and_then(|i| ref_idx.get(i))
+                .and_then(|&slot| header_state.slot_facts_or_default(slot as usize))
+                .map_or(splot_core::headers::frame::RESTRICTED_ORDER_HINT, |f| {
+                    f.order_hint
+                })
+        };
+        let rel = |hint: u32| -> (bool, i32) {
+            if hint == splot_core::headers::frame::RESTRICTED_ORDER_HINT {
+                (true, -127)
+            } else {
+                (false, (hint as i64 - cur_hint).clamp(-127, 127) as i32)
+            }
+        };
+        let (r0_rest, d0_raw) = rel(ref_hint(refs.0));
+        let (r1_rest, d1_raw) = rel(ref_hint(refs.1));
+        let abs0 = if r0_rest { 127 } else { d0_raw.abs() };
+        let abs1 = if r1_rest { 127 } else { d1_raw.abs() };
+        let (first_dist, second_dist) = if base_list == 0 {
+            (abs0, abs1)
+        } else {
+            (abs1, abs0)
+        };
+        let cur_to_r = |rest: bool, r_minus_cur: i32| if rest { 127 } else { -r_minus_cur };
+        let same_side = (cur_to_r(r0_rest, d0_raw) <= 0) == (cur_to_r(r1_rest, d1_raw) <= 0);
+        let signed_second = if same_side { second_dist } else { -second_dist };
+        Ok((
+            base_list,
+            first_dist.clamp(0, 127) as i8,
+            signed_second.clamp(-127, 127) as i8,
+        ))
+    }
+
     fn compound_input(
         &self,
         ref_counts: u32,
