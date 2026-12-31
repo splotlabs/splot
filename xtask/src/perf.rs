@@ -226,10 +226,7 @@ pub(crate) fn fetch_streams(
     run_status("python3", &[], &args).with_context(|| format!("fetching the {corpus} files failed"))
 }
 
-fn build_base(root: &Path, sha: &str, cached: Option<&Path>) -> Result<PathBuf> {
-    if let Some(bin) = cached.filter(|p| p.is_file()) {
-        return Ok(bin.to_owned());
-    }
+pub(crate) fn checkout_base_worktree(root: &Path, sha: &str) -> Result<PathBuf> {
     let tree = root.join("target/perf-base/source");
     if tree.join(".git").is_file() {
         run_git(&tree, &["checkout", "--quiet", "--force", "--detach", sha])?;
@@ -238,6 +235,14 @@ fn build_base(root: &Path, sha: &str, cached: Option<&Path>) -> Result<PathBuf> 
         let t = tree.to_string_lossy();
         run_git(root, &["worktree", "add", "--quiet", "--detach", &t, sha])?;
     }
+    Ok(tree)
+}
+
+fn build_base(root: &Path, sha: &str, cached: Option<&Path>) -> Result<PathBuf> {
+    if let Some(bin) = cached.filter(|p| p.is_file()) {
+        return Ok(bin.to_owned());
+    }
+    let tree = checkout_base_worktree(root, sha)?;
     build_splot_binary(&tree, &["--release", "--target-dir", "../target"])
 }
 

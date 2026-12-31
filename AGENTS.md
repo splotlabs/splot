@@ -140,8 +140,8 @@ reserved space without changing sizes or existing offsets.
   [crates/splot-recon/AGENTS.md](crates/splot-recon/AGENTS.md) and
   [crates/splot-decode/AGENTS.md](crates/splot-decode/AGENTS.md) for SIMD and
   runtime rules.
-- Binary size is gated by `check-binary-size` (`tests/perf/binary-size.toml`)
-  for `splot` and `libsplot_capi.so` (`x86-64-v3` and portable `x86-64`). Keep
+- Binary size is gated against base by `check-binary-size` (`Size-Accept:
+  <cli|capi|all> +N <reason>`) for `splot` and `libsplot_capi.so`. Keep
   `Result<T, E>` and high-fanout header/tile/worker/RD structs small (box rare
   payloads, narrow bounded ints/bitmasks, collapse exclusive states), forward
   `thiserror` `Debug` via `debug_as_display!`, pass `&dyn Fn`/`&mut dyn FnMut`

@@ -199,11 +199,8 @@ enum Task {
     },
     /// Run the networked cargo-deny advisory check.
     Audit,
-    /// Build and check release binary sizes.
-    CheckBinarySize {
-        #[arg(long)]
-        artifact: Option<binary_size::Artifact>,
-    },
+    /// Build and check release binary sizes against a base revision.
+    CheckBinarySize(binary_size::BinarySizeOptions),
 }
 
 #[derive(Subcommand, Debug)]
@@ -262,7 +259,7 @@ fn main() -> Result<()> {
         Task::Perf(opts) => perf::run_perf(&root, &opts),
         Task::EncodePerf(opts) => encode_perf::run_encode_perf(&root, &opts),
         Task::BdRate(opts) => bd_rate::run_bd_rate(&root, &opts),
-        Task::CheckBinarySize { artifact } => binary_size::check_binary_size(&root, artifact),
+        Task::CheckBinarySize(opts) => binary_size::check_binary_size(&root, &opts),
     }
 }
 
