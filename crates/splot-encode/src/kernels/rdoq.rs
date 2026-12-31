@@ -337,8 +337,8 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     let eob = eob::end(backend, block, scan, levels, nonzero)?;
     let policy = rates.eob_policy();
     let skip = rates.eob(block, 0);
-    if eob == 1 && policy.cost_for_eob(1).is_none() {
-        eob::clear(backend, block, scan, 0..1, levels, dequant)?;
+    if policy.cost_for_eob(eob).is_none() && (1..=eob).all(|c| policy.cost_for_eob(c).is_none()) {
+        eob::clear(backend, block, scan, 0..eob, levels, dequant)?;
         return Ok((0, Some((Bits(u64::from(skip)), 0))));
     }
 

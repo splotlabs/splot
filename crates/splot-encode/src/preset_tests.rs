@@ -157,7 +157,14 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.large_inter <= slow.large_inter);
         assert!(fast.gdf_candidates <= slow.gdf_candidates);
         assert!(fast.cdef_strengths <= slow.cdef_strengths);
+        assert!(fast.cdef_pairs <= slow.cdef_pairs);
+        assert!(fast.cdef_damping_search <= slow.cdef_damping_search);
+        assert!(fast.cdef_refine <= slow.cdef_refine);
         assert!(fast.cdef_on_skip <= slow.cdef_on_skip);
+        assert!(fast.deblock_luma_split <= slow.deblock_luma_split);
+        assert!(fast.deblock_rd <= slow.deblock_rd);
+        assert!(fast.deblock_offset_bits <= slow.deblock_offset_bits);
+        assert!(fast.df_sub_pu <= slow.df_sub_pu);
         assert!(fast.inter_ist_trials <= slow.inter_ist_trials);
         assert!(fast.tip <= slow.tip);
         assert!(fast.warp <= slow.warp);
@@ -209,15 +216,22 @@ fn interp_filter_search_placement() {
     }
 }
 
-/// The measured placement of IST (p0 to p8, not in screen rows) and inter DDT
-/// (p0 to p6).
+/// The measured placement of IST (`p0` to `p9` intra, `p0` to `p8` inter,
+/// not in screen rows) and inter DDT (`p0` to `p6`).
 #[test]
 fn ist_and_ddt_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
         assert_eq!(params.inter_ist_trials > 0, p <= 8);
-        assert_eq!(params.intra_ist_trials > 0, p <= 8);
+        assert_eq!(params.intra_ist_trials > 0, p <= 9);
         let screen = &SCREEN_PRESETS[p];
-        assert_eq!((screen.intra_ist_trials, screen.inter_ist_trials), (0, 0));
+        assert_eq!(
+            (
+                screen.intra_ist_trials,
+                screen.intra_ist_mode_trials,
+                screen.inter_ist_trials,
+            ),
+            (0, 0, 0)
+        );
         assert_eq!(params.inter_ddt, p <= 6);
     }
 }
@@ -238,6 +252,9 @@ fn screen_presets_transform_fields_are_monotone() {
                 .iter()
                 .all(|&at| type_work(fast, at) <= type_work(slow, at))
         );
+        assert!(fast.intra_ist_trials <= slow.intra_ist_trials);
+        assert!(fast.intra_ist_mode_trials <= slow.intra_ist_mode_trials);
+        assert!(fast.inter_ist_trials <= slow.inter_ist_trials);
         assert!(fast.tx_eob_skip >= slow.tx_eob_skip);
         assert!(at_most(
             &fast.tx_partition_search,
@@ -346,10 +363,11 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.cdef_damping_search,
             p0.df_sub_pu,
         ),
-        (0, 4, 4, 16, false, false)
+        (0, 4, 4, 64, false, true)
     );
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
         assert_eq!(row.sdp_chroma_search, u8::from(i < 2));
+        assert!(!row.cdef_damping_search && !row.cdef_on_skip);
     }
     assert_eq!(SCREEN_PRESETS[0].extended_sdp, 0);
 }

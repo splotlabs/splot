@@ -390,27 +390,119 @@ impl FilterRecorder {
         units.iter().map(|unit| unit.map(|_| 0)).collect()
     }
 
-    /// Whether CDEF filters each 8x8 block of a frame of `rows` by `cols` 4x4
-    /// units, in raster order: every block `on_skip`, else each one that a
-    /// block without `skip` covers (§ 7.18).
-    pub(crate) fn cdef_blocks(&self, on_skip: bool, (rows, cols): (usize, usize)) -> Vec<bool> {
-        let (rows, cols) = (rows.div_ceil(2), cols.div_ceil(2));
-        let mut blocks = vec![on_skip; rows * cols];
-        for tx in self.tx_skip.iter().filter(|tx| !tx.skip_flag && !on_skip) {
-            let (row, col) = (usize::from(tx.row), usize::from(tx.col));
-            let right = (col + usize::from(tx.cols)).div_ceil(2).min(cols);
-            for row in row / 2..(row + usize::from(tx.rows)).div_ceil(2).min(rows) {
-                if let Some(blocks) = blocks.get_mut(row * cols + col / 2..row * cols + right) {
-                    blocks.fill(true);
+    /// Whether any coded luma or chroma block carries a sub-prediction-unit deblocking size.
+    pub(crate) fn has_sub_pu_edges(&self) -> bool {
+        self.deblock_blocks.iter().any(|b| b.sub_pu_size.is_some())
+            || self.chroma_blocks.iter().any(|b| b.sub_pu_size.is_some())
+    }
+
+    /// Builds immutable § 7.17 deblocking facts reused across deblock trials.
+    pub(crate) fn deblock_facts_cache(
+        &self,
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+        allow_df_sub_pu: bool,
+    ) -> Result<splot_decode::codec_shared::filters::deblock::DeblockFactsCache> {
+        let frame_facts = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
+        let bru_modes = self.bru_mode_map(seq, core)?;
+        splot_decode::codec_shared::filters::deblock::DeblockFactsCache::new(
+            &self.deblock_blocks,
+            &self.chroma_blocks,
+            frame_facts.mi_rows(),
+            frame_facts.mi_cols(),
+            seq.general.chroma_format_idc,
+            allow_df_sub_pu,
+            bru_modes,
+            core.tile_info.clone(),
+            seq.filter.disable_loopfilters_across_tiles,
+        )
+        .map_err(rule("deblock facts"))
+    }
+
+    /// Packs 3-bit CDEF block masks per 8x8 block in raster order:
+    /// bit 0 (`0x01`) `!luma_lossless && bru_active`,
+    /// bit 1 (`0x02`) `(mask & 0x01 != 0) && !chroma_lossless`,
+    /// bit 2 (`0x04`) `all_4x4_skipped`.
+    pub(crate) fn cdef_block_mask(
+        &self,
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+        (mi_rows, mi_cols): (usize, usize),
+    ) -> Result<Vec<u8>> {
+        let (b_rows, b_cols) = (mi_rows.div_ceil(2), mi_cols.div_ceil(2));
+        let mut masks = vec![0x07u8; b_rows * b_cols];
+        let set_rect = |masks: &mut [u8],
+                        (r, c, n4h, n4w): (usize, usize, usize, usize),
+                        update: &dyn Fn(&mut u8)| {
+            if r >= mi_rows || c >= mi_cols || n4h == 0 || n4w == 0 {
+                return;
+            }
+            let r_end = r.saturating_add(n4h).min(mi_rows).div_ceil(2);
+            let c_end = c.saturating_add(n4w).min(mi_cols).div_ceil(2);
+            for br in r / 2..r_end {
+                if let Some(row) = masks.get_mut(br * b_cols + c / 2..br * b_cols + c_end) {
+                    for cell in row {
+                        update(cell);
+                    }
                 }
             }
+        };
+        if core.inter.as_ref().and_then(|inter| inter.use_bru) == Some(true) {
+            let facts = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
+            let _ = build_bru_mode_map(&facts, &self.bru_modes)?;
+            let sb4 = facts.sb_size().num_4x4_wide();
+            for &(row4, col4, mode) in &self.bru_modes {
+                let active = mode == super::BruMode::Active as u8;
+                set_rect(&mut masks, (row4, col4, sb4, sb4), &|m| {
+                    *m = if active { *m | 0x03 } else { *m & !0x03 };
+                });
+            }
         }
-        blocks
+        if core
+            .lossless_info
+            .as_ref()
+            .is_some_and(|info| info.has_lossless_segment)
+        {
+            for block in self.deblock_blocks.iter().filter(|b| b.lossless()) {
+                set_rect(&mut masks, block.rect_mi(), &|m| *m &= !0x03);
+            }
+            for block in self.chroma_blocks.iter().filter(|b| b.lossless()) {
+                set_rect(&mut masks, block.rect_mi(), &|m| *m &= !0x02);
+            }
+        }
+        for tx in self.tx_skip.iter().filter(|tx| !tx.skip_flag) {
+            set_rect(
+                &mut masks,
+                (
+                    usize::from(tx.row),
+                    usize::from(tx.col),
+                    usize::from(tx.rows),
+                    usize::from(tx.cols),
+                ),
+                &|m| *m &= !0x04,
+            );
+        }
+        Ok(masks)
     }
 
     /// Whether a block has `skip` equal to `skipped`.
     pub(crate) fn has_blocks(&self, skipped: bool) -> bool {
         self.tx_skip.iter().any(|tx| tx.skip_flag == skipped)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_records_mut(
+        &mut self,
+    ) -> (
+        &mut Vec<DeblockBlock>,
+        &mut ChromaDeblockRecords,
+        &mut Vec<WienerNsLrTxSkipTransformRecord>,
+    ) {
+        (
+            &mut self.deblock_blocks,
+            &mut self.chroma_blocks,
+            &mut self.tx_skip,
+        )
     }
 
     /// Records one coded leaf: `transforms` are all its transform blocks in

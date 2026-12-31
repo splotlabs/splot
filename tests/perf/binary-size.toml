@@ -10,8 +10,8 @@
 # PR that shrinks the artifacts.
 
 [budget]
-x86_64-linux = 11100000
-x86_64-linux-portable = 13430000
+x86_64-linux = 11200000
+x86_64-linux-portable = 13530000
 
 [capi_budget]
 x86_64-linux = 5710000

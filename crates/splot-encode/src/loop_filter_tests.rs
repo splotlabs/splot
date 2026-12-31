@@ -1138,12 +1138,33 @@ fn deblocking_header_bits_matches_bit_writer_and_prunes_costly_offsets() {
     let ladder = [0, 3];
     let tiny_gain = [vec![90_000, 49_999, 50_000], vec![89_999, 49_998, 50_000]];
     assert_eq!(
-        super::choose_deblock_planes_rd(&off, &ladder, &tiny_gain, (true, 5), lambda).0,
+        super::choose_deblock_planes_rd(&off, &ladder, &tiny_gain, (true, 5), (lambda, lambda)).0,
         [Some(0), Some(0), None, None]
     );
     let large_gain = [vec![90_000, 40_000, 50_000], vec![50_000, 20_000, 50_000]];
     assert_eq!(
-        super::choose_deblock_planes_rd(&off, &ladder, &large_gain, (true, 5), lambda).0,
+        super::choose_deblock_planes_rd(&off, &ladder, &large_gain, (true, 5), (lambda, lambda)).0,
+        [Some(3), Some(3), Some(3), None]
+    );
+    let bit1 = (lambda.sse_per_bit_q16() >> 16).max(1);
+    let chroma_edge = [
+        vec![90_000, 50_000, 50_000],
+        vec![50_000, 50_000 - 3 * bit1, 50_000],
+    ];
+    assert_eq!(
+        super::choose_deblock_planes_rd(&off, &ladder, &chroma_edge, (true, 5), (lambda, lambda)).0,
+        [Some(3), Some(3), None, None]
+    );
+    let low_chroma = lambda.for_chroma(25, 1, 1);
+    assert_eq!(
+        super::choose_deblock_planes_rd(
+            &off,
+            &ladder,
+            &chroma_edge,
+            (true, 5),
+            (lambda, low_chroma)
+        )
+        .0,
         [Some(3), Some(3), Some(3), None]
     );
 }
@@ -1157,6 +1178,75 @@ fn deblock_rd_frames_decode_bit_exact_across_thread_counts() {
         "1t vs 2t determinism"
     );
     assert!(!decode(&units_1t.concat()).is_empty());
+}
+
+#[test]
+fn cdef_pairs_places_secondary_only_after_ladder() {
+    assert_eq!(super::cdef_pairs(16), super::CDEF_LADDER);
+    let pairs20 = super::cdef_pairs(20);
+    assert_eq!(pairs20.len(), 20);
+    assert_eq!(&pairs20[..16], &super::CDEF_LADDER);
+    assert_eq!(&pairs20[16..19], &[(0, 1), (0, 2), (0, 4)]);
+    assert_eq!(super::cdef_pairs(64).len(), 64);
+}
+
+#[test]
+fn sota_deblock_and_cdef_are_bit_exact_across_threads_and_formats() {
+    let overrides = &[
+        ("mini_gop_size", "4"),
+        ("loop_filter_search", "3"),
+        ("deblock_rd", "1"),
+        ("deblock_luma_split", "1"),
+        ("deblock_offset_bits", "5"),
+        ("cdef_pairs", "20"),
+        ("cdef_refine", "1"),
+        ("cdef_damping_search", "1"),
+        ("cdef_on_skip", "1"),
+    ];
+    for (bd, fmt, qp, label) in [
+        (
+            BitDepth::Eight,
+            splot_recon::PixelFormat::Yuv420,
+            180,
+            "420_8b",
+        ),
+        (
+            BitDepth::Ten,
+            splot_recon::PixelFormat::Yuv422,
+            220,
+            "422_10b",
+        ),
+        (
+            BitDepth::Eight,
+            splot_recon::PixelFormat::Yuv444,
+            180,
+            "444_8b",
+        ),
+    ] {
+        let case = (96, 72, bd, fmt, 6, qp);
+        let (u1, _) = encode_stream_with_counts(case, 3, 1, overrides);
+        assert!(!decode(&u1.concat()).is_empty(), "{label} decode failed");
+        for threads in [2, 8] {
+            let (ut, _) = encode_stream_with_counts(case, 3, threads, overrides);
+            assert_eq!(ut, u1, "{label} {threads}T differs from 1T");
+        }
+    }
+    let base_fast = (
+        136,
+        72,
+        BitDepth::Eight,
+        splot_recon::PixelFormat::Yuv420,
+        8,
+        170,
+    );
+    let fast_ovr = &[
+        ("mini_gop_size", "4"),
+        ("fast_md", "2"),
+        ("fast_filter_search", "3"),
+    ];
+    let (f1, fc) = encode_stream_with_counts(base_fast, 5, 1, fast_ovr);
+    assert!(fc.cdef > 0 && !decode(&f1.concat()).is_empty());
+    assert_eq!(f1, encode_stream_with_counts(base_fast, 5, 2, fast_ovr).0);
 }
 
 #[test]

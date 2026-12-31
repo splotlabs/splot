@@ -262,6 +262,7 @@ impl<'b> TrialCoder<'_, 'b> {
             let choice = candidates[index];
             let cost = coder.staged_trial_cost(leaf, choice, planes.clone(), &start, candidate)?;
             let types = coder.coder.types.take();
+            coder.coder.ist_mode_trial = false;
             coder.syntax.restore(&start)?;
             workers.put(worker);
             Ok((cost, types.map(|mut types| types.take_log())))

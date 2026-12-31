@@ -282,15 +282,15 @@ preset_table! {
         "Residual threshold for testing inter transform splits. Zero disables this test."
         inter_tx_split:        [   24,    24,    24,    24,    24,    24,    24,    24,     0,     0,     0],
         "Number of secondary transforms to test for each intra luma transform type. Zero disables them." [0, 12]
-        intra_ist_trials:      [   12,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
+        intra_ist_trials:      [   12,     4,     4,     4,     4,     4,     4,     3,     3,     1,     0],
         "Limit for intra_ist_trials in a mode trial." [0, 12]
-        intra_ist_mode_trials: [   12,     1,     1,     1,     1,     1,     1,     1,     1,     0,     0],
+        intra_ist_mode_trials: [   12,     2,     2,     2,     2,     1,     1,     1,     1,     1,     0],
         "Test cross-chroma transform rotation in the final leaf trial."
         cctx:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Number of cross-chroma transform candidates to test."
         cctx_candidates:       [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Number of secondary transforms to test for each inter luma block with DCT_DCT. Zero disables them." [0, 3]
-        inter_ist_trials:      [    3,     1,     1,     1,     1,     1,     1,     1,     1,     0,     0],
+        inter_ist_trials:      [    3,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Allow data-driven transforms on inter blocks."
         inter_ddt:             [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
     }
@@ -479,23 +479,23 @@ preset_table! {
         "Maximum number of CDEF strength sets to signal in a frame. Zero disables CDEF." [0, 8]
         cdef_strengths:        [    8,     8,     8,     8,     8,     8,     8,     8,     8,     4,     4],
         "Number of CDEF primary and secondary strength pairs to test. Zero uses loop_filter_search." [0, 64]
-        cdef_pairs:            [   16,    16,    16,    16,    16,    16,    16,     0,     0,     0,     0],
+        cdef_pairs:            [   64,    64,    20,    20,    20,    20,    20,     0,     0,     0,     0],
         "Search all allowed CDEF damping values."
         cdef_damping_search:   [false, false, false, false, false, false, false, false, false, false, false],
         "Move each CDEF strength set to the best strengths of the units that use it."
-        cdef_refine:           [false, false, false, false, false, false, false, false, false, false, false],
+        cdef_refine:           [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Code CdefOnSkipTxfm: 0 adaptive (cdef_on_skip chooses), 1 always on, 2 disabled." [0, 2]
         cdef_on_skip_mode:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test applying CDEF to skipped transform blocks."
         cdef_on_skip:          [false, false, false, false, false, false, false, false, false, false, false],
         "Search separate vertical and horizontal luma deblocking offsets. Requires loop_filter_search."
-        deblock_luma_split:    [false, false, false, false, false, false, false, false, false, false, false],
+        deblock_luma_split:    [ true,  true,  true,  true, false, false, false, false, false, false, false],
         "Price deblocking header bits with lambda instead of minimizing raw SSE alone."
-        deblock_rd:            [false, false, false, false, false, false, false, false, false, false, false],
+        deblock_rd:            [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Number of bits available for deblocking offsets." [3, 5]
-        deblock_offset_bits:   [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
+        deblock_offset_bits:   [    5,     5,     5,     3,     3,     3,     3,     3,     3,     3,     3],
         "Deblock edges inside prediction units."
-        df_sub_pu:             [false, false, false, false, false, false, false, false, false, false, false],
+        df_sub_pu:             [ true,  true,  true,  true,  true, false, false, false, false, false, false],
     }
     ScreenContent {
         "Test forward skip coding on the best intra luma mode."

@@ -54,6 +54,15 @@ gen_structs! {
     pub(crate) struct DirectDeblockFacts { pub(crate) mi_rows: usize, pub(crate) mi_cols: usize, pub(crate) luma_active: bool, pub(crate) chroma_sub: Option<(usize, usize)>, pub(crate) allow_df_sub_pu: bool }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct DeblockQuantDeltas { u_ac: i32, v_ac: i32 }
+    /// Precomputed immutable § 7.17 deblocking facts reused across encoder trials.
+    pub struct DeblockFactsCache {
+        layout: DirectDeblockFacts, facts: [PlaneFacts; 2],
+        bru_modes: Option<std::sync::Arc<BruModeMap>>, tile_info: Option<TileInfo>,
+        disable_loopfilters_across_tiles: bool,
+    }
+    /// Per-worker scratch buffers for [`CodecSample::deblock_plane_pass`](crate::codec_shared::CodecSample::deblock_plane_pass).
+    #[derive(Default)]
+    pub struct DeblockPassScratch { edges: [PassEdges; 2] }
     pub(crate) struct FrameDeblock {
         records: OwnedDeblockRecords, layout: DirectDeblockFacts,
         facts: [PlaneFacts; 2], streamed: bool, facts_initialized: bool, laid_out: [usize; 2],
@@ -83,7 +92,10 @@ impl DeblockBlock {
         pub(crate) const fn flags(empty_if_coded: Option<bool>, lossless: bool) -> u8 =>
             (if lossless { facts::LOSSLESS as u8 } else { 0 }) | match empty_if_coded { Some(empty) => empty as u8, None => facts::SKIP as u8 };
         pub(crate) const fn skipped(&self) -> bool => self.flags & facts::SKIP as u8 != 0;
-        pub(crate) const fn lossless(&self) -> bool => self.flags & facts::LOSSLESS as u8 != 0;
+        /// Whether this transform block is lossless (§ 7.17.2).
+        pub const fn lossless(&self) -> bool => self.flags & facts::LOSSLESS as u8 != 0;
+        /// Returns `(r, c, n4h, n4w)` in 4x4 MI units.
+        pub const fn rect_mi(&self) -> (usize, usize, usize, usize) => (self.r as usize, self.c as usize, self.n4h as usize, self.n4w as usize);
         pub(crate) const fn coded_skip(&self) -> WienerNsLrTxSkipTransformRecord =>
             WienerNsLrTxSkipTransformRecord { row: self.r, col: self.c, rows: self.n4h, cols: self.n4w, skip_flag: false, empty: self.flags & 1 != 0 };
     }
@@ -110,7 +122,8 @@ impl DeblockQuantDeltas {
     def_fns! {
         pub(crate) const fn from_frame_quant(quant: QuantizationParams, base_uv_ac_delta_q: i32) -> Self =>
             Self { u_ac: quant.delta_q_u_ac + base_uv_ac_delta_q, v_ac: quant.delta_q_v_ac + base_uv_ac_delta_q };
-        const fn ac_delta(self, plane: usize) -> i32 => match plane { 1 => self.u_ac, 2 => self.v_ac, _ => 0 };
+        /// Returns the per-plane AC delta QP for `plane` (`1` = U, `2` = V, `0` = Y).
+        pub const fn ac_delta(self, plane: usize) -> i32 => match plane { 1 => self.u_ac, 2 => self.v_ac, _ => 0 };
     }
 }
 
@@ -154,6 +167,29 @@ impl DirectDeblockFacts {
             if self.luma_active { facts[0].paint_records(blocks, (self.mi_rows, self.mi_cols), (0, 0), self.allow_df_sub_pu); }
             if let Some(sub) = self.chroma_sub { facts[1].paint_records(chroma, (self.mi_rows, self.mi_cols), sub, self.allow_df_sub_pu); }
         };
+    }
+}
+
+impl DeblockFactsCache {
+    def_fns! {
+        /// Builds immutable § 7.17 deblocking facts for `blocks` and `chroma_blocks`.
+        pub fn new(
+            blocks: &[DeblockBlock], chroma_blocks: &[DeblockBlock], mi_rows: usize, mi_cols: usize,
+            chroma: ChromaFormatIdc, allow_df_sub_pu: bool, bru_modes: Option<std::sync::Arc<BruModeMap>>,
+            tile_info: Option<TileInfo>, disable_loopfilters_across_tiles: bool,
+        ) -> crate::Result<Self> => {
+            let layout = DirectDeblockFacts { mi_rows, mi_cols, luma_active: true, chroma_sub: chroma_subsampling(chroma), allow_df_sub_pu };
+            let mut facts = <[PlaneFacts; 2]>::default();
+            layout.init_facts(&mut facts).map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))?;
+            layout.paint_facts(&mut facts, blocks, chroma_blocks);
+            Ok(Self { layout, facts, bru_modes, tile_info, disable_loopfilters_across_tiles })
+        };
+        /// Coded `(mi_rows, mi_cols)` dimensions of the cached frame.
+        pub const fn mi_size(&self) -> (usize, usize) => (self.layout.mi_rows, self.layout.mi_cols);
+        /// Chroma `(sub_x, sub_y)` subsampling shifts, or `None` for monochrome.
+        pub const fn chroma_subsampling(&self) -> Option<(usize, usize)> => self.layout.chroma_sub;
+        /// Whether `allow_df_sub_pu` was enabled when painting these facts.
+        pub const fn allow_df_sub_pu(&self) -> bool => self.layout.allow_df_sub_pu;
     }
 }
 
@@ -252,19 +288,8 @@ impl FrameDeblock {
         };
         fn run_plane_passes[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, ctx: &mut PlaneCtx<'_, T>, facts: &PlaneFacts, passes: [Option<PlanePass>; 2], edges: &mut [PassEdges; 2], reuse: bool) -> Result<(), DeblockError> => {
             for plane_pass in passes.into_iter().flatten() {
-                let geometry = PassGeometry {
-                    mi_rows: self.layout.mi_rows, mi_cols: self.layout.mi_cols,
-                    tile_starts: pass_tile_starts(self.tile_info(), plane_pass.pass),
-                    disable_loopfilters_across_tiles: self.disable_loopfilters_across_tiles,
-                    width: ctx.width, height: ctx.height,
-                };
-                let edges = &mut edges[plane_pass.pass];
-                if !reuse {
-                    edges.build(backend, facts, &plane_pass, &geometry)?;
-                    if let Some(modes) = &self.records.bru_modes { edges.clear_bru_inactive(modes, &plane_pass); }
-                }
-                if plane_pass.pass == 0 { edges.apply::<T, 0>(backend, ctx, plane_pass.bit_depth)?; }
-                else { edges.apply::<T, 1>(backend, ctx, plane_pass.bit_depth)?; }
+                let geometry = PassGeometry { mi_rows: self.layout.mi_rows, mi_cols: self.layout.mi_cols, tile_starts: pass_tile_starts(self.tile_info(), plane_pass.pass), disable_loopfilters_across_tiles: self.disable_loopfilters_across_tiles, width: ctx.width, height: ctx.height };
+                run_one_pass(backend, ctx, facts, &plane_pass, &geometry, self.records.bru_modes.as_deref(), &mut edges[plane_pass.pass], reuse)?;
             }
             Ok(())
         };
@@ -417,6 +442,36 @@ impl PlanePass {
 }
 
 def_fns! {
+    fn run_one_pass[T: ReconSample](
+        backend: splot_core::simd::SimdBackend, ctx: &mut PlaneCtx<'_, T>, facts: &PlaneFacts, plane_pass: &PlanePass,
+        geometry: &PassGeometry<'_>, bru_modes: Option<&BruModeMap>, edges: &mut PassEdges, reuse: bool,
+    ) -> Result<(), DeblockError> => {
+        if !reuse {
+            edges.build(backend, facts, plane_pass, geometry)?;
+            if let Some(modes) = bru_modes { edges.clear_bru_inactive(modes, plane_pass); }
+        }
+        if plane_pass.pass == 0 { edges.apply::<T, 0>(backend, ctx, plane_pass.bit_depth) } else { edges.apply::<T, 1>(backend, ctx, plane_pass.bit_depth) }
+    };
+    pub(crate) fn deblock_plane_pass[T: ReconSample](
+        backend: splot_core::simd::SimdBackend, cache: &DeblockFactsCache, scratch: &mut DeblockPassScratch,
+        (plane, pass, df_delta_q, quant_delta, bit_depth, pixel_format): (usize, usize, i32, i32, BitDepth, PixelFormat),
+        (samples, stride, width, height): (&mut [T], usize, usize, usize), live_out: &mut Vec<bool>,
+    ) -> crate::Result<()> => {
+        let mut run = || -> Result<(), DeblockError> {
+            if plane >= 3 || pass >= 2 { return Err(DeblockError::Workspace); }
+            if plane != 0 && cache.layout.chroma_sub.is_none() { live_out.clear(); return Ok(()); }
+            let (plane_sub_x, plane_sub_y) = if plane == 0 { (0, 0) } else { (usize::from(pixel_format.subsampling_x()), usize::from(pixel_format.subsampling_y())) };
+            let plane_pass = PlanePass { plane, mi_row_range: (0, cache.layout.mi_rows), pass, plane_sub_x, plane_sub_y, row_step: 1 << plane_sub_y, df_delta_q, quant_delta, bit_depth };
+            let mut ctx = PlaneCtx::new(samples, stride, width, height, 0, height)?;
+            let tile_info = cache.tile_info.as_ref().filter(|i| i.mi_col_starts.len() > 2 || i.mi_row_starts.len() > 2);
+            let geometry = PassGeometry { mi_rows: cache.layout.mi_rows, mi_cols: cache.layout.mi_cols, tile_starts: pass_tile_starts(tile_info, pass), disable_loopfilters_across_tiles: cache.disable_loopfilters_across_tiles, width, height };
+            let edges = &mut scratch.edges[pass];
+            run_one_pass(backend, &mut ctx, &cache.facts[plane.min(1)], &plane_pass, &geometry, cache.bru_modes.as_deref(), edges, false)?;
+            live_out.clone_from(&edges.live);
+            Ok(())
+        };
+        run().map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))
+    };
     pub(crate) fn chroma_subsampling(chroma: ChromaFormatIdc) -> Option<(usize, usize)> =>
         (chroma != ChromaFormatIdc::Monochrome).then(|| { let (sx, sy) = chroma.subsampling(); (usize::from(sx), usize::from(sy)) });
     fn pass_tile_starts(tile_info: Option<&TileInfo>, pass: usize) -> Option<&[u32]> => tile_info.and_then(|t| {

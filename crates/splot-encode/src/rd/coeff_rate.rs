@@ -5,7 +5,7 @@
 //! own walk into a [`RateSink`], and the CDF-backed RDOQ rate model.
 
 use crate::encoder_syntax::{
-    IntraTileSyntax, TCQ_STATES, TransformBlock, fsc_tx_size_ctx, tcq_quantizer,
+    IntraTileSyntax, TCQ_STATES, TransformBlock, TxType, fsc_tx_size_ctx, tcq_quantizer,
 };
 use crate::symbol_encoder::{SymbolSink, adapt_cdf_u16, adapt_cdf_u16_arity, adapt_row4};
 use crate::write::WriteResult;
@@ -360,6 +360,14 @@ impl Drop for CdfCoeffRates<'_> {
     }
 }
 
+/// Frozen tile header symbol costs and truncation lower bound for IST evaluation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IstHeaderCosts {
+    pub(crate) sec_delta: [i32; 4],
+    pub(crate) mps: [u32; 7],
+    pub(crate) min_floor_bits: u32,
+}
+
 /// Cached `(tx_set, tx_size_sqr)` key and per-diagonal-context inter luma type costs.
 pub(crate) type InterTxTypeCosts = [[u32; 16]; 3];
 
@@ -384,6 +392,8 @@ pub(crate) struct RowCaches {
     pub(crate) intra_tx_costs: Option<((usize, usize, LumaTransformTypeContext), [u32; 16])>,
     /// Cached inter luma `tx_type` symbol costs across all 3 `diag_ctx` values by `(tx_set, tx_size_sqr)`.
     pub(crate) inter_tx_costs: Option<((usize, usize), InterTxTypeCosts)>,
+    /// Cached frozen IST header costs by `(generation, tx_type, ist_probe, is_inter)`.
+    pub(crate) ist_header: Option<(u64, TxType, usize, bool, IstHeaderCosts)>,
     /// By [`base_index`] or, for `coeff_base_eob`, from [`EOB_ROWS`] on.
     base: [RowCosts<BASE_SYMBOLS>; 1 << u8::BITS],
     /// By [`br_index`].
@@ -445,6 +455,7 @@ impl Default for RowCaches {
             fsc: None,
             intra_tx_costs: None,
             inter_tx_costs: None,
+            ist_header: None,
             base: [RowCosts::UNPRICED; 1 << u8::BITS],
             br: [RowCosts::UNPRICED; BR_ROWS],
             base_bands: [BandCosts([[0; BAND_LANES]; 2 * BASE_SYMBOLS]); BASE_BANDS.len()],
@@ -459,6 +470,29 @@ impl RowCaches {
         self.block = None;
         self.intra_tx_costs = None;
         self.inter_tx_costs = None;
+        self.ist_header = None;
+    }
+
+    /// Synchronizes per-block caches with `tx`, returning `true` if `tx` matches the active block.
+    pub(crate) fn sync_block(&mut self, tx: &TransformBlock) -> bool {
+        let same = self
+            .block
+            .is_some_and(|(p, x, y, s, _)| (p, x, y, s) == (tx.plane, tx.x, tx.y, tx.tx_size));
+        if !same {
+            self.generation += 1;
+            self.eob = None;
+            self.dc_signs = None;
+            self.fsc = None;
+            self.ist_header = None;
+            self.block = Some((tx.plane, tx.x, tx.y, tx.tx_size, false));
+            self.base_bands.iter_mut().for_each(|band| band.clear(2));
+            self.br_bands.iter_mut().for_each(|band| band.clear(1));
+        }
+        same
+    }
+
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -504,18 +538,7 @@ impl<'a> CdfCoeffRates<'a> {
         tx: &'a TransformBlock,
         rows: &'a mut RowCaches,
     ) -> Self {
-        let same_geom = rows
-            .block
-            .is_some_and(|(p, x, y, s, _)| (p, x, y, s) == (tx.plane, tx.x, tx.y, tx.tx_size));
-        if !same_geom {
-            rows.generation += 1;
-            rows.eob = None;
-            rows.dc_signs = None;
-            rows.fsc = None;
-            rows.block = Some((tx.plane, tx.x, tx.y, tx.tx_size, false));
-            rows.base_bands.iter_mut().for_each(|band| band.clear(2));
-            rows.br_bands.iter_mut().for_each(|band| band.clear(1));
-        }
+        rows.sync_block(tx);
         let was_recording = syntax.set_cdf_journal_recording(false);
         Self {
             syntax,
@@ -624,6 +647,13 @@ impl<'a> CdfCoeffRates<'a> {
             br: [br_lf, br_hf],
             eob: [eob_lf, eob_hf],
         }
+    }
+
+    /// Frozen LF (`c < 4`) and HF (`c >= 4`) `coeff_base(1) + sign` costs in `1/256`-bit (`q8`) units.
+    pub(crate) fn ist_base_sign_q8(&mut self) -> [u32; 2] {
+        let lf = self.luma_base([32; TCQ_STATES])[32].costs[1];
+        let hf = self.luma_base([66; TCQ_STATES])[66].costs[1];
+        [lf.saturating_add(BIT), hf.saturating_add(BIT)]
     }
 
     /// The costs of the `coeff_base` symbols in band `band` of [`BASE_BANDS`]. A row that is

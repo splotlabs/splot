@@ -391,7 +391,10 @@ impl TrialCoder<'_, '_> {
             {
                 self.best_diverse_luma(leaf, luma, start)?
             } else {
-                (self.best(leaf, luma, LUMA, start)?, None)
+                self.coder.ist_mode_trial = true;
+                let res = self.best(leaf, luma, LUMA, start);
+                self.coder.ist_mode_trial = false;
+                (res?, None)
             };
             if screen {
                 self.estimate = prev_estimate;
@@ -510,38 +513,43 @@ impl TrialCoder<'_, '_> {
         candidates: Vec<LeafChoice>,
         start: &SyntaxSnapshot,
     ) -> Result<(LeafChoice, Option<LeafChoice>)> {
-        let candidates = self.mds1(leaf, candidates, LUMA, start)?;
-        if let [only] = candidates.as_slice() {
+        self.coder.ist_mode_trial = true;
+        let res = (|| {
+            let candidates = self.mds1(leaf, candidates, LUMA, start)?;
+            if let [only] = candidates.as_slice() {
+                self.syntax.restore(start)?;
+                return Ok((*only, None));
+            }
+            let candidate = self.preset.full_trials.at(self.coder.context) == 0;
+            let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
+            let costs = self.trial_costs(leaf, &candidates, &LUMA, start, candidate)?;
+            let mut best: Option<(u128, LeafChoice)> = None;
+            let mut winner = 0usize;
+            for (index, (&choice, &cost)) in candidates.iter().zip(&costs).enumerate() {
+                if best.is_none_or(|(best_j, _)| cost < best_j) {
+                    best = Some((cost, choice));
+                    winner = index;
+                }
+            }
+            let (_, best_choice) = best.ok_or(TileWriterError::Shape("no leaf candidate"))?;
+            let best_smooth = is_smooth_intra(best_choice.intra_modes().y_mode);
+            let mut alt: Option<(u128, LeafChoice)> = None;
+            for (&choice, &cost) in candidates.iter().zip(&costs) {
+                if is_smooth_intra(choice.intra_modes().y_mode) != best_smooth
+                    && alt.is_none_or(|(alt_j, _)| cost < alt_j)
+                {
+                    alt = Some((cost, choice));
+                }
+            }
+            if let Some(trace) = &mut self.coder.trace {
+                let outcomes = (ModeOutcome::Selected, ModeOutcome::Rejected);
+                trace.settle(traced, [winner], outcomes);
+            }
             self.syntax.restore(start)?;
-            return Ok((*only, None));
-        }
-        let candidate = self.preset.full_trials.at(self.coder.context) == 0;
-        let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
-        let costs = self.trial_costs(leaf, &candidates, &LUMA, start, candidate)?;
-        let mut best: Option<(u128, LeafChoice)> = None;
-        let mut winner = 0usize;
-        for (index, (&choice, &cost)) in candidates.iter().zip(&costs).enumerate() {
-            if best.is_none_or(|(best_j, _)| cost < best_j) {
-                best = Some((cost, choice));
-                winner = index;
-            }
-        }
-        let (_, best_choice) = best.ok_or(TileWriterError::Shape("no leaf candidate"))?;
-        let best_smooth = is_smooth_intra(best_choice.intra_modes().y_mode);
-        let mut alt: Option<(u128, LeafChoice)> = None;
-        for (&choice, &cost) in candidates.iter().zip(&costs) {
-            if is_smooth_intra(choice.intra_modes().y_mode) != best_smooth
-                && alt.is_none_or(|(alt_j, _)| cost < alt_j)
-            {
-                alt = Some((cost, choice));
-            }
-        }
-        if let Some(trace) = &mut self.coder.trace {
-            let outcomes = (ModeOutcome::Selected, ModeOutcome::Rejected);
-            trace.settle(traced, [winner], outcomes);
-        }
-        self.syntax.restore(start)?;
-        Ok((best_choice, alt.map(|(_, choice)| choice)))
+            Ok((best_choice, alt.map(|(_, choice)| choice)))
+        })();
+        self.coder.ist_mode_trial = false;
+        res
     }
 
     fn search_intra_tx_partitions(

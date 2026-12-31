@@ -299,6 +299,7 @@ impl IntraFrameCoder {
             tools.seq_lcr_id = LcrId::from_bits(0);
             tools.implicit_output = false;
             tools.extended_sdp = false;
+            tools.cdef_on_skip_txfm = CdefOnSkipTxfm::Adaptive;
             tools.gdf &= config.width > 128 || config.height > 128;
         }
         crate::level::choose_level(config, preset, &mut params)?;
@@ -1454,6 +1455,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// A mode trial that prices plain levels: a block that hides the other
     /// parity moves its scan index 0 level instead of pricing every move.
     pub(crate) trial: bool,
+    /// Clamp intra IST trials to `intra_ist_mode_trials` without disabling TCQ.
+    pub(crate) ist_mode_trial: bool,
     /// Price TCQ blocks as plain levels ([`IntraTileSyntax::set_scalar_trial`]).
     pub(crate) scalar: bool,
     pub(crate) fast_zero_cache: crate::fast_md::FastZeroCache,
@@ -1526,6 +1529,7 @@ impl<'a> SourceResidualCoder<'a> {
             importance: None,
             candidate: false,
             trial: false,
+            ist_mode_trial: false,
             scalar: false,
             tip_satds: crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS),
             fast_zero_cache: crate::fast_md::FastZeroCache::for_frame(preset, lambda, subsampling),
@@ -1561,6 +1565,7 @@ impl<'a> SourceResidualCoder<'a> {
         self.fast_zero_cache.clone_from(&from.fast_zero_cache);
         self.importance = from.importance;
         self.scalar = from.scalar;
+        self.ist_mode_trial = from.ist_mode_trial;
         self.types = from.types.as_ref().map(tx_choice::TypeMemo::for_trials);
     }
 }
@@ -1580,7 +1585,7 @@ thread_local! {
         const { core::cell::Cell::new(0) };
     /// Luma blocks outside mode trials whose RD-chosen IST kernel is
     /// not the first of its candidates, by `most_probable_stx_set` (tests only).
-    pub(crate) static IST_LATER_KERNELS: core::cell::Cell<[usize; 4]> = const { core::cell::Cell::new([0; 4]) };
+    pub(crate) static IST_LATER_KERNELS: core::cell::Cell<[usize; 7]> = const { core::cell::Cell::new([0; 7]) };
 }
 
 impl ResidualCoder for SourceResidualCoder<'_> {
