@@ -79,6 +79,27 @@ impl FastZeroCache {
         self.screen
     }
 
+    /// Energy floor below which TCQ cannot produce any non-zero level, derived
+    /// from the § 7.14.4 half-step threshold `qstep / (16 * dq_denom)` with
+    /// integer-kernel slack and bounded by `rdmult`.
+    pub(crate) fn empty_energy_tcq(&self, qstep: u32, area: usize, rdmult: u64) -> u64 {
+        let dq_denom = 1u32 << (u32::from(area > 256) + u32::from(area > 1024));
+        let half_step = f64::from(qstep) / (16.0 * f64::from(dq_denom));
+        let coeff = (half_step * (31.0 / 32.0) - 1.0).max(0.0);
+        let err = coeff * f64::from(dq_denom) / 8.0;
+        let half_energy = (err * err) as u64;
+        let rdmult = if rdmult == 0 {
+            self.luma_lambda_q16
+        } else {
+            rdmult
+        };
+        if rdmult == 0 {
+            return half_energy;
+        }
+        let rd_bound = rdmult.saturating_mul(3) >> 16;
+        half_energy.min(rd_bound.max(half_energy / 2))
+    }
+
     pub(crate) const fn rounding_q8(&self, inter: bool, qindex: u32) -> u32 {
         if !self.enabled {
             96
@@ -247,7 +268,18 @@ impl SourceResidualCoder<'_> {
             crate::rd::qindex_8bit(self.qindex, self.bit_depth),
         );
         let dq_denom = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
-        let limit = Quantizer::empty_energy(dc.min(ac), dq_denom, rounding);
+        let scalar_limit = Quantizer::empty_energy(dc.min(ac), dq_denom, rounding);
+        let limit = if syntax.uses_tcq(tx) {
+            let area = 1usize << (log2_w + log2_h);
+            let tcq_limit = self.fast_zero_cache.empty_energy_tcq(
+                dc.min(ac),
+                area,
+                self.lambda.sse_per_bit_q16(),
+            );
+            scalar_limit.min(tcq_limit as f32)
+        } else {
+            scalar_limit
+        };
         let (block, _) = &mut **self.block.get_or_insert_default();
         let residual = &block.residual[..1 << (log2_w + log2_h)];
         let energy = residual_energy_f32(syntax.samples.backend(), residual);

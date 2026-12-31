@@ -1278,3 +1278,1207 @@ fn p10_key_frame_keeps_shaded_text_like_the_search_of_p9() {
         );
     }
 }
+
+#[test]
+fn a_trial_merges_only_while_the_memo_has_what_it_read() {
+    use crate::encoder_syntax::{Ist, TxType};
+    use crate::tx_choice::TypeMemo;
+
+    let (dct, idtx) = ((TxType::DctDct, Ist::OFF), (TxType::Idtx, Ist::OFF));
+    let mut memo = TypeMemo::default();
+    memo.insert(1, dct).unwrap();
+    let [mut first, mut second, mut third] = [(); 3].map(|()| memo.for_trials());
+    let known = |trial: &mut TypeMemo, key| trial.get(key).unwrap();
+    assert_eq!([1, 2].map(|key| known(&mut first, key)), [Some(dct), None]);
+    first.insert(2, idtx).unwrap();
+    assert_eq!(known(&mut first, 2), Some(idtx));
+    assert_eq!(known(&mut second, 2), None);
+    assert_eq!(known(&mut third, 1), Some(dct));
+    third.insert(3, dct).unwrap();
+    assert!(memo.insert(4, dct).is_err(), "trials still read the memo");
+    let [first, second, third] = [first, second, third].map(|mut trial| trial.take_log());
+    assert!(memo.merge(&first, true).unwrap());
+    assert!(
+        !memo.merge(&second, true).unwrap(),
+        "a miss that is now a hit"
+    );
+    assert!(memo.merge(&third, true).unwrap());
+    assert_eq!(
+        [1, 2, 3].map(|key| known(&mut memo, key)),
+        [dct, idtx, dct].map(Some)
+    );
+}
+
+#[test]
+fn tx_eob_skip_thresholds_and_plan_guard() {
+    use crate::encoder_syntax::TxType;
+    use crate::preset::PRESETS;
+    use crate::tx_choice::{plan_luma_types, tx_eob_skip_accepts};
+
+    assert!(!tx_eob_skip_accepts(0, 0));
+    assert!(!tx_eob_skip_accepts(0, 1));
+    assert!(tx_eob_skip_accepts(1, 0));
+    assert!(!tx_eob_skip_accepts(1, 1));
+    assert!(!tx_eob_skip_accepts(1, 2));
+    assert!(tx_eob_skip_accepts(2, 0));
+    assert!(tx_eob_skip_accepts(2, 1));
+    assert!(!tx_eob_skip_accepts(2, 2));
+    assert!(tx_eob_skip_accepts(3, 1));
+    assert!(!tx_eob_skip_accepts(3, 2));
+
+    let (mut params, context) = (PRESETS[6], PresetContext::default());
+    let offered = [TxType::AdstAdst, TxType::DctDct, TxType::FlipadstDct];
+    assert!(!plan_luma_types((&params, context), &offered, false, false).can_eob_skip());
+
+    params.tx_eob_skip = 1;
+    assert!(plan_luma_types((&params, context), &offered, false, false).can_eob_skip());
+    assert!(!plan_luma_types((&params, context), &[TxType::DctDct], false, false).can_eob_skip());
+    assert!(
+        !plan_luma_types(
+            (&params, context),
+            &[TxType::AdstAdst, TxType::Idtx],
+            false,
+            false
+        )
+        .can_eob_skip()
+    );
+}
+
+#[test]
+fn tcq_empty_energy_guard_prevents_false_suppression() {
+    use crate::encoder_syntax::{
+        EncoderReferences, IntraModes, IntraTileSyntax, TransformBlock, tx_log2,
+    };
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+        build_encoder_sequence_header, build_key_frame_header,
+    };
+    use crate::kernels::Quantizer;
+    use crate::tile_writer::coeffs::eob;
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+    let mut cfg = Config::new(64, 64);
+    cfg.preset = Preset::new(10).unwrap();
+    let qp = 140u32;
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 64,
+        height: 64,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            tcq: true,
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let core = build_key_frame_header(
+        &seq,
+        qp,
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams {
+            allow_tcq: true,
+            ..KeyFrameTxParams::default()
+        },
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    let refs = EncoderReferences::new(&seq).unwrap();
+    let mut syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let mut node = root;
+    for part in [
+        crate::encoder_syntax::Partition::Horz,
+        crate::encoder_syntax::Partition::Vert,
+        crate::encoder_syntax::Partition::Horz,
+        crate::encoder_syntax::Partition::Vert,
+    ] {
+        node = syntax.children(node, part).unwrap()[0];
+    }
+    let leaf = syntax.leaf(node).unwrap();
+    let luma: TransformBlock = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap()[0];
+    assert!(syntax.uses_tcq(&luma));
+
+    let (log2_w, log2_h) = tx_log2(luma.tx_size).unwrap();
+    let area = 1usize << (log2_w + log2_h);
+    assert_eq!(area, 256);
+    let q2 = splot_recon::ac_quantizer(
+        splot_recon::PlaneId::Y,
+        qp,
+        syntax.quantizer_deltas(),
+        BitDepth::Eight,
+    );
+    let dq_denom = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
+    let lambda = Lambda::from_qindex(qp, BitDepth::Eight).unwrap();
+    let mut cache =
+        crate::fast_md::FastZeroCache::for_frame(&crate::preset::PRESETS[9], lambda, (1, 1));
+    cache.configure(true, false);
+    let rounding = cache.rounding_q8(false, qp);
+    let scalar_limit = Quantizer::empty_energy(q2, dq_denom, rounding);
+    let tcq_limit = cache.empty_energy_tcq(q2, area, lambda.sse_per_bit_q16());
+    assert!(
+        (tcq_limit as f32) < scalar_limit,
+        "tcq_limit={tcq_limit} scalar_limit={scalar_limit}"
+    );
+
+    let zero_src = SourceFrame::new(
+        &cfg,
+        0,
+        [vec![0; 64 * 64], vec![0; 32 * 32], vec![0; 32 * 32]],
+    )
+    .unwrap();
+    let zero_tile = crate::padded_source::Source::for_tile(&zero_src, cfg.chroma, &syntax);
+    syntax.samples.set_source(&zero_tile).unwrap();
+    let mut pred = Vec::new();
+    syntax.samples.block_residual(&luma, &mut pred).unwrap();
+    let base_y = (-pred[0]).clamp(0, 253) as u16;
+
+    let mut y = vec![base_y; 64 * 64];
+    for row in 0..16 {
+        for col in 0..16 {
+            y[row * 64 + col] = base_y + if row < 3 { 2 } else { 1 };
+        }
+    }
+    let test_src = SourceFrame::new(&cfg, 1, [y, vec![128; 32 * 32], vec![128; 32 * 32]]).unwrap();
+    let test_tile = crate::padded_source::Source::for_tile(&test_src, cfg.chroma, &syntax);
+    syntax.samples.set_source(&test_tile).unwrap();
+    syntax.txb_skip_cdf(&luma, false).unwrap()[0] = 32_760;
+
+    let mut coder = crate::intra_frame::SourceResidualCoder::new(
+        test_tile.subsampling(),
+        qp,
+        BitDepth::Eight,
+        &crate::preset::PRESETS[9],
+        lambda,
+    );
+    coder.fast_zero_cache.configure(true, false);
+    coder.start_block(&mut syntax, &luma).unwrap();
+    let energy: f32 = coder.block.as_ref().unwrap().0.residual[..area]
+        .iter()
+        .map(|&v| (v as f32) * (v as f32))
+        .sum();
+    assert!(
+        energy >= tcq_limit as f32 && energy < scalar_limit,
+        "energy={energy} tcq_limit={tcq_limit} scalar_limit={scalar_limit}"
+    );
+    assert!(
+        !coder.block.as_ref().unwrap().0.empty,
+        "TCQ block between tcq_limit and scalar_limit must not be marked empty"
+    );
+
+    let d = coder.code_type(&mut syntax, &luma).unwrap();
+    let d_eob = eob(syntax.samples.backend(), &luma, &d.levels).unwrap();
+    assert!(d_eob > 0, "trellis_into must produce eob > 0");
+    let coded_cost = coder
+        .luma_cost(
+            &mut syntax,
+            &luma,
+            (&d.levels, Some(d_eob)),
+            (u128::MAX, None),
+        )
+        .unwrap()
+        .unwrap();
+    coder.coded = None;
+    let zero_cost = coder
+        .luma_cost(&mut syntax, &luma, (&[], Some(0)), (u128::MAX, None))
+        .unwrap()
+        .unwrap();
+    assert!(
+        coded_cost < zero_cost,
+        "coded_cost={coded_cost} zero_cost={zero_cost}"
+    );
+
+    coder.fast_zero_cache.set_screen(true);
+    let zero_only = SourceFrame::new(
+        &cfg,
+        2,
+        [
+            vec![base_y; 64 * 64],
+            vec![128; 32 * 32],
+            vec![128; 32 * 32],
+        ],
+    )
+    .unwrap();
+    let zero_only_tile = crate::padded_source::Source::for_tile(&zero_only, cfg.chroma, &syntax);
+    syntax.samples.set_source(&zero_only_tile).unwrap();
+    coder.start_block(&mut syntax, &luma).unwrap();
+    assert!(
+        !coder.block.as_ref().unwrap().0.empty,
+        "screen_rdoq guard must keep intra block non-empty"
+    );
+}
+
+#[test]
+fn post_tcq_scalar_winner_falls_back_to_dct_or_zero() {
+    use crate::encoder_syntax::{
+        InterMode, InterModes, InterPrediction, IntraTileSyntax, Ist, ReconFrame, TxType,
+    };
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameTiles, KeyFrameTxParams,
+        build_encoder_sequence_header,
+    };
+    use crate::tile_writer::coeffs::eob;
+    use crate::tx_choice::codes_type;
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+    let mut cfg = Config::new(64, 64);
+    cfg.preset = Preset::new(4).unwrap();
+    cfg.preset_overrides = vec![
+        ("tcq".to_owned(), "true".to_owned()),
+        ("tcq_type_trellis".to_owned(), "false".to_owned()),
+        ("rdoq".to_owned(), "false".to_owned()),
+        ("tx_type_depth".to_owned(), "7".to_owned()),
+        ("tx_type_model_keep".to_owned(), "0".to_owned()),
+        ("reduced_tx_set".to_owned(), "0".to_owned()),
+        ("tx_eob_skip".to_owned(), "0".to_owned()),
+        ("inter_ist_trials".to_owned(), "1".to_owned()),
+    ];
+    let resolved = cfg.resolve().unwrap();
+    let preset = &resolved.normal.params;
+
+    let qp = 190u32;
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 64,
+        height: 64,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            tcq: true,
+            inter_ist: true,
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let mut refs = crate::test_support::refs_for(&seq);
+    let ref_core = crate::headers::build_key_frame_header(
+        &seq,
+        qp,
+        0,
+        &crate::headers::FrameFilterParams::default(),
+        KeyFrameTxParams::default(),
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    let key_start = refs.frame_start(&ref_core).unwrap();
+    let key_syntax = IntraTileSyntax::with_start(&seq, &ref_core, &refs, &key_start, 0).unwrap();
+    let (_, tile_end) = key_syntax.finish();
+    let recon = ReconFrame::of_words(
+        BitDepth::Eight,
+        PixelFormat::Yuv420,
+        64,
+        [vec![128; 64 * 64], vec![128; 32 * 32], vec![128; 32 * 32]],
+    );
+    let settled = refs
+        .settled(
+            ref_core,
+            crate::encoder_syntax::SharedRecon::new(recon),
+            &key_start,
+            &[tile_end],
+            &[],
+        )
+        .unwrap();
+    refs.store(settled, Default::default()).unwrap();
+    let inter_core = crate::headers::build_inter_frame_header(
+        &seq,
+        refs.header_view(),
+        &crate::headers::InterFrameParams {
+            base_q_idx: qp,
+            order_hint: 1,
+            refresh_frame_flags: 1 << 1,
+            show_frame: true,
+            tx: KeyFrameTxParams {
+                allow_tcq: true,
+                reduced_tx_set: 0,
+                ..KeyFrameTxParams::default()
+            },
+            ..crate::headers::InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    let mut syntax = IntraTileSyntax::new(&seq, &inter_core.core, &refs, 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let mut node = root;
+    for part in [
+        crate::encoder_syntax::Partition::Horz,
+        crate::encoder_syntax::Partition::Vert,
+        crate::encoder_syntax::Partition::Horz,
+        crate::encoder_syntax::Partition::Vert,
+        crate::encoder_syntax::Partition::Horz,
+        crate::encoder_syntax::Partition::Vert,
+    ] {
+        node = syntax.children(node, part).unwrap()[0];
+    }
+    let leaf = syntax.leaf(node).unwrap();
+    let pred = InterPrediction::Single(InterModes {
+        ref_frame: 0,
+        mode: InterMode::Global,
+        drl: 0,
+        mv: crate::encoder_syntax::MotionVector::default(),
+        filter: InterpolationFilter::EightTap,
+        precision: None,
+        amvd: false,
+        interintra: None,
+        bawp: None,
+    });
+    let luma = syntax.plan_inter_leaf(&leaf, pred).unwrap()[0];
+    let offered = syntax.allowed_luma_tx_types(&luma).unwrap();
+    let lambda = Lambda::from_qindex(qp, BitDepth::Eight).unwrap();
+    let mut coder =
+        crate::intra_frame::SourceResidualCoder::new((1, 1), qp, BitDepth::Eight, preset, lambda);
+
+    let mut found_fallback = false;
+    for amp in (4i32..=60).step_by(2) {
+        let mut y = vec![128u16; 64 * 64];
+        for row in 0..8 {
+            for col in 0..8 {
+                let d = if row >= 5 && col >= 5 {
+                    amp
+                } else if row < 3 && col < 3 {
+                    -amp
+                } else {
+                    0
+                };
+                y[row * 64 + col] = (128 + d).clamp(0, 255) as u16;
+            }
+        }
+        let src = SourceFrame::new(
+            &cfg,
+            amp as u64,
+            [y, vec![128; 32 * 32], vec![128; 32 * 32]],
+        )
+        .unwrap();
+        let tile = crate::padded_source::Source::for_tile(&src, cfg.chroma, &syntax);
+        syntax.samples.set_source(&tile).unwrap();
+
+        coder.scalar = true;
+        let scalar_dec = coder.choose_luma(&mut syntax, &luma, &offered).unwrap();
+        coder.scalar = false;
+        let decision = coder.choose_luma(&mut syntax, &luma, &offered).unwrap();
+        let final_tx = crate::encoder_syntax::TransformBlock {
+            tx_type: decision.tx_type,
+            ist: decision.ist,
+            ..luma
+        };
+        let dec_eob = eob(syntax.samples.backend(), &final_tx, &decision.levels).unwrap();
+        assert!(
+            codes_type(&mut syntax, &final_tx, dec_eob).unwrap(),
+            "amp={amp}: chosen {:?} {:?} at eob={dec_eob} must be legal",
+            decision.tx_type,
+            decision.ist
+        );
+        if (scalar_dec.tx_type != TxType::DctDct || scalar_dec.ist != Ist::OFF)
+            && decision.tx_type == TxType::DctDct
+            && decision.ist == Ist::OFF
+            && dec_eob > 0
+        {
+            found_fallback = true;
+        }
+    }
+    assert!(found_fallback);
+
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 160 };
+    let frames = moving_frames(&cfg, 3);
+    let (units, recons) = encode_base_layer(&cfg, frames);
+    assert_same_samples(
+        &decode(&units.concat()),
+        &recons.concat(),
+        "post_tcq_fallback",
+    );
+}
+
+#[test]
+fn reduced_tx_part_set_roundtrip_decodes_to_recon() {
+    let mut cfg = Config::new(72, 48);
+    cfg.preset = Preset::new(6).unwrap();
+    cfg.preset_overrides = vec![
+        ("reduced_tx_part_set".to_owned(), "true".to_owned()),
+        ("tx_partition_search".to_owned(), "true".to_owned()),
+    ];
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+    let frames = moving_frames(&cfg, 3);
+    let (units, recons) = encode_base_layer(&cfg, frames);
+    assert_same_samples(
+        &decode(&units.concat()),
+        &recons.concat(),
+        "reduced_tx_part_set",
+    );
+}
+
+#[test]
+fn parseval_luma_cost_bound_never_falsely_prunes() {
+    use crate::encoder_syntax::{
+        InterMode, InterModes, InterPrediction, IntraTileSyntax, Partition, ReconFrame,
+        SharedRecon, TransformBlock, TxType,
+    };
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameTiles, InterFrameParams, KeyFrameTxParams,
+        build_encoder_sequence_header, build_inter_frame_header, build_key_frame_header,
+    };
+    use crate::tile_writer::coeffs::eob;
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+    use splot_recon::InterpolationFilter;
+
+    for use_ddt in [false, true] {
+        let mut cfg = Config::new(64, 64);
+        cfg.preset = Preset::new(5).unwrap();
+        let resolved = cfg.resolve().unwrap();
+        let preset = &resolved.normal.params;
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: 64,
+            height: 64,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags {
+                tcq: true,
+                inter_ddt: use_ddt,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let mut refs = crate::test_support::refs_for(&seq);
+        let key = build_key_frame_header(
+            &seq,
+            120,
+            0,
+            &crate::headers::FrameFilterParams::default(),
+            KeyFrameTxParams {
+                tx_mode: splot_core::headers::frame::TxMode::Select,
+                ..KeyFrameTxParams::default()
+            },
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let key_start = refs.frame_start(&key).unwrap();
+        let key_syntax = IntraTileSyntax::with_start(&seq, &key, &refs, &key_start, 0).unwrap();
+        let (_, tile_end) = key_syntax.finish();
+        let recon = ReconFrame::of_words(
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            64,
+            [vec![128; 64 * 64], vec![128; 32 * 32], vec![128; 32 * 32]],
+        );
+        let settled = refs
+            .settled(key, SharedRecon::new(recon), &key_start, &[tile_end], &[])
+            .unwrap();
+        refs.store(settled, Default::default()).unwrap();
+        let inter = build_inter_frame_header(
+            &seq,
+            refs.header_view(),
+            &InterFrameParams {
+                base_q_idx: 120,
+                order_hint: 1,
+                refresh_frame_flags: 1 << 1,
+                show_frame: true,
+                tx: KeyFrameTxParams {
+                    allow_tcq: true,
+                    reduced_tx_set: 0,
+                    ..KeyFrameTxParams::default()
+                },
+                ..InterFrameParams::default()
+            },
+        )
+        .unwrap();
+        let mut syntax = IntraTileSyntax::new(&seq, &inter.core, &refs, 0).unwrap();
+        let root = syntax.superblock_root(0, 0);
+        syntax.begin_superblock(root);
+        let mut node = root;
+        for part in [
+            Partition::Horz,
+            Partition::Vert,
+            Partition::Horz,
+            Partition::Vert,
+            Partition::Horz,
+            Partition::Vert,
+        ] {
+            node = syntax.children(node, part).unwrap()[0];
+        }
+        let leaf = syntax.leaf(node).unwrap();
+        let pred = InterPrediction::Single(InterModes {
+            ref_frame: 0,
+            mode: InterMode::Global,
+            drl: 0,
+            mv: crate::encoder_syntax::MotionVector::default(),
+            filter: InterpolationFilter::EightTap,
+            precision: None,
+            amvd: false,
+            interintra: None,
+            bawp: None,
+        });
+        let base_tx = syntax.plan_inter_leaf(&leaf, pred).unwrap()[0];
+        let qp = 120u32;
+        let lambda = Lambda::from_qindex(qp, BitDepth::Eight).unwrap();
+        let mut coder = crate::intra_frame::SourceResidualCoder::new(
+            (1, 1),
+            qp,
+            BitDepth::Eight,
+            preset,
+            lambda,
+        );
+        let mut y = vec![128u16; 64 * 64];
+        for r in 0..8 {
+            for c in 0..8 {
+                let d = ((r as i32 * 13 - c as i32 * 9) % 45) - 20;
+                y[r * 64 + c] = (128 + d) as u16;
+            }
+        }
+        let src = SourceFrame::new(&cfg, 1, [y, vec![128; 32 * 32], vec![128; 32 * 32]]).unwrap();
+        let tile = crate::padded_source::Source::for_tile(&src, cfg.chroma, &syntax);
+        syntax.samples.set_source(&tile).unwrap();
+        let whole = syntax.samples.whole_sse(&base_tx).unwrap();
+        coder.start_block(&mut syntax, &base_tx).unwrap();
+        for tx_type in [
+            TxType::DctDct,
+            TxType::AdstAdst,
+            TxType::Idtx,
+            TxType::FlipadstAdst,
+        ] {
+            let tx = TransformBlock { tx_type, ..base_tx };
+            let decision = coder.code_type(&mut syntax, &tx).unwrap();
+            let last = coder.fast_zero_cache.take_last_eob();
+            let eob_val = eob(syntax.samples.backend(), &tx, &decision.levels).unwrap();
+            let exact = coder
+                .luma_cost(
+                    &mut syntax,
+                    &tx,
+                    (&decision.levels, last.or(Some(eob_val))),
+                    (u128::MAX, None),
+                )
+                .unwrap()
+                .unwrap();
+            let bounded = coder
+                .luma_cost(
+                    &mut syntax,
+                    &tx,
+                    (&decision.levels, Some(eob_val)),
+                    (exact + 1, whole),
+                )
+                .unwrap();
+            assert_eq!(
+                bounded,
+                Some(exact),
+                "use_ddt={use_ddt} tx_type={tx_type:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn model_ranking_top3_recall_on_mixed_blocks() {
+    use crate::encoder_syntax::{
+        InterMode, InterModes, InterPrediction, IntraTileSyntax, Partition, ReconFrame,
+        SharedRecon, TransformBlock, TxType,
+    };
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameTiles, InterFrameParams, KeyFrameTxParams,
+        build_encoder_sequence_header, build_inter_frame_header, build_key_frame_header,
+    };
+    use crate::tile_writer::coeffs::eob;
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+    use splot_recon::InterpolationFilter;
+
+    let mut cfg = Config::new(64, 64);
+    cfg.preset = Preset::new(5).unwrap();
+    let resolved = cfg.resolve().unwrap();
+    let preset = &resolved.normal.params;
+
+    let mut hits = 0usize;
+    let mut total = 0usize;
+    for (tcq, use_ddt) in [(true, true), (true, false), (false, false)] {
+        for qp in [96u32, 160, 224] {
+            let seq = build_encoder_sequence_header(&EncoderStreamParams {
+                width: 64,
+                height: 64,
+                bit_depth: BitDepthIdc::Eight,
+                chroma: ChromaFormatIdc::Yuv420,
+                sb_size: SuperblockSize::Block64x64,
+                tools: EncoderToolFlags {
+                    tcq,
+                    inter_ddt: use_ddt,
+                    ..EncoderToolFlags::default()
+                },
+            })
+            .unwrap();
+            let mut refs = crate::test_support::refs_for(&seq);
+            let key = build_key_frame_header(
+                &seq,
+                qp,
+                0,
+                &crate::headers::FrameFilterParams::default(),
+                KeyFrameTxParams::default(),
+                &FrameTiles::default(),
+            )
+            .unwrap();
+            let key_start = refs.frame_start(&key).unwrap();
+            let key_syntax = IntraTileSyntax::with_start(&seq, &key, &refs, &key_start, 0).unwrap();
+            let (_, tile_end) = key_syntax.finish();
+            let recon = ReconFrame::of_words(
+                BitDepth::Eight,
+                PixelFormat::Yuv420,
+                64,
+                [vec![128; 64 * 64], vec![128; 32 * 32], vec![128; 32 * 32]],
+            );
+            let settled = refs
+                .settled(key, SharedRecon::new(recon), &key_start, &[tile_end], &[])
+                .unwrap();
+            refs.store(settled, Default::default()).unwrap();
+            let inter = build_inter_frame_header(
+                &seq,
+                refs.header_view(),
+                &InterFrameParams {
+                    base_q_idx: qp,
+                    order_hint: 1,
+                    refresh_frame_flags: 1 << 1,
+                    show_frame: true,
+                    tx: KeyFrameTxParams {
+                        allow_tcq: tcq,
+                        reduced_tx_set: 0,
+                        ..KeyFrameTxParams::default()
+                    },
+                    ..InterFrameParams::default()
+                },
+            )
+            .unwrap();
+            let mut syntax = IntraTileSyntax::new(&seq, &inter.core, &refs, 0).unwrap();
+            let root = syntax.superblock_root(0, 0);
+            syntax.begin_superblock(root);
+            let mut node = root;
+            for part in [
+                Partition::Horz,
+                Partition::Vert,
+                Partition::Horz,
+                Partition::Vert,
+                Partition::Horz,
+                Partition::Vert,
+            ] {
+                node = syntax.children(node, part).unwrap()[0];
+            }
+            let leaf = syntax.leaf(node).unwrap();
+            let pred = InterPrediction::Single(InterModes {
+                ref_frame: 0,
+                mode: InterMode::Global,
+                drl: 0,
+                mv: crate::encoder_syntax::MotionVector::default(),
+                filter: InterpolationFilter::EightTap,
+                precision: None,
+                amvd: false,
+                interintra: None,
+                bawp: None,
+            });
+            let base_tx = syntax.plan_inter_leaf(&leaf, pred).unwrap()[0];
+            let offered = syntax.allowed_luma_tx_types(&base_tx).unwrap();
+            let lambda = Lambda::from_qindex(qp, BitDepth::Eight).unwrap();
+            let mut coder = crate::intra_frame::SourceResidualCoder::new(
+                (1, 1),
+                qp,
+                BitDepth::Eight,
+                preset,
+                lambda,
+            );
+            coder.scalar = !tcq;
+            for pat in 0..8 {
+                let mut y = vec![128u16; 64 * 64];
+                for r in 0..8 {
+                    for c in 0..8 {
+                        let d = match pat {
+                            0 => r as i32 * 5 - 16,
+                            1 => c as i32 * 6 - 18,
+                            2 => (7 - r as i32) * 5 - 16,
+                            3 => (7 - c as i32) * 6 - 18,
+                            4 => {
+                                if r == 3 || c == 4 {
+                                    40
+                                } else {
+                                    -8
+                                }
+                            }
+                            5 => {
+                                if (r + c) % 3 == 0 {
+                                    30
+                                } else {
+                                    -10
+                                }
+                            }
+                            6 => ((r * 7 + c * 11) % 32) as i32 - 16,
+                            _ => (r as i32 - 3) * (c as i32 - 3) * 3,
+                        };
+                        y[r * 64 + c] = (128 + d) as u16;
+                    }
+                }
+                let src = SourceFrame::new(
+                    &cfg,
+                    pat as u64 + 1,
+                    [y, vec![128; 32 * 32], vec![128; 32 * 32]],
+                )
+                .unwrap();
+                let tile = crate::padded_source::Source::for_tile(&src, cfg.chroma, &syntax);
+                syntax.samples.set_source(&tile).unwrap();
+                coder.start_block(&mut syntax, &base_tx).unwrap();
+                let ranked = coder
+                    .model_ranking(&mut syntax, &base_tx, &offered)
+                    .unwrap();
+                let mut best: Option<(u128, TxType)> = None;
+                for &tx_type in &*offered {
+                    let tx = TransformBlock { tx_type, ..base_tx };
+                    let d = coder.code_type(&mut syntax, &tx).unwrap();
+                    let last = coder.fast_zero_cache.take_last_eob();
+                    let e = eob(syntax.samples.backend(), &tx, &d.levels).unwrap();
+                    if let Some(cost) = coder
+                        .luma_cost(
+                            &mut syntax,
+                            &tx,
+                            (&d.levels, last.or(Some(e))),
+                            (u128::MAX, None),
+                        )
+                        .unwrap()
+                        && best.is_none_or(|(b, _)| cost < b)
+                    {
+                        best = Some((cost, tx_type));
+                    }
+                }
+                if let Some((_, win)) = best {
+                    total += 1;
+                    if ranked.iter().take(3).any(|&(_, i)| offered[i] == win) {
+                        hits += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(total >= 50);
+    assert!(hits * 100 >= total * 98, "top-3 recall {hits}/{total}");
+}
+
+fn inter_mc_test_setup(
+    recon_planes: [Vec<u16>; 3],
+    src_planes: [Vec<u16>; 3],
+) -> (
+    splot_core::headers::sequence::SequenceHeader,
+    crate::encoder_syntax::EncoderReferences,
+    crate::headers::EncodedFrameHeader,
+    SourceFrame,
+    crate::encoder_syntax::InterPrediction,
+) {
+    use crate::encoder_syntax::{
+        InterMode, InterModes, InterPrediction, IntraTileSyntax, ReconFrame, SharedRecon,
+    };
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, InterFrameParams,
+        KeyFrameTxParams, build_encoder_sequence_header, build_inter_frame_header,
+        build_key_frame_header,
+    };
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+    use splot_recon::InterpolationFilter;
+
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 64,
+        height: 64,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags::default(),
+    })
+    .unwrap();
+    let mut refs = crate::test_support::refs_for(&seq);
+    let key = build_key_frame_header(
+        &seq,
+        120,
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams::default(),
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    let key_start = refs.frame_start(&key).unwrap();
+    let (_, tile_end) = IntraTileSyntax::with_start(&seq, &key, &refs, &key_start, 0)
+        .unwrap()
+        .finish();
+    let recon = ReconFrame::of_words(BitDepth::Eight, PixelFormat::Yuv420, 64, recon_planes);
+    let settled = refs
+        .settled(key, SharedRecon::new(recon), &key_start, &[tile_end], &[])
+        .unwrap();
+    refs.store(settled, Default::default()).unwrap();
+    let tx = KeyFrameTxParams {
+        tx_mode: splot_core::headers::frame::TxMode::Select,
+        ..KeyFrameTxParams::default()
+    };
+    let inter = build_inter_frame_header(
+        &seq,
+        refs.header_view(),
+        &InterFrameParams {
+            base_q_idx: 120,
+            order_hint: 1,
+            refresh_frame_flags: 1 << 1,
+            show_frame: true,
+            tx,
+            ..InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    let src = SourceFrame::new(&Config::new(64, 64), 1, src_planes).unwrap();
+    let pred = InterPrediction::Single(InterModes {
+        ref_frame: 0,
+        mode: InterMode::Global,
+        drl: 0,
+        mv: crate::encoder_syntax::MotionVector::default(),
+        filter: InterpolationFilter::EightTap,
+        precision: None,
+        amvd: false,
+        interintra: None,
+        bawp: None,
+    });
+    (seq, refs, inter, src, pred)
+}
+
+#[test]
+fn inter_mc_cache_reuses_single_prediction_across_tx_partitions() {
+    use crate::encoder_syntax::{IntraTileSyntax, Partition, TxPartition};
+
+    let mut src_y = vec![128u16; 64 * 64];
+    for r in 0..32 {
+        for c in 0..32 {
+            src_y[r * 64 + c] = if r < 16 { 180 } else { 90 };
+        }
+    }
+    let (seq, refs, inter, src, pred) = inter_mc_test_setup(
+        [vec![128; 64 * 64], vec![128; 32 * 32], vec![128; 32 * 32]],
+        [src_y, vec![128; 32 * 32], vec![128; 32 * 32]],
+    );
+    let mut syntax = IntraTileSyntax::new(&seq, &inter.core, &refs, 0).unwrap();
+    let tile = crate::padded_source::Source::for_tile(&src, PixelFormat::Yuv420, &syntax);
+    syntax.samples.set_source(&tile).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let node_32x16 = syntax.children(root, Partition::Horz).unwrap()[0];
+    let node_32x32 = syntax.children(node_32x16, Partition::Vert).unwrap()[0];
+    let leaf = syntax.leaf(node_32x32).unwrap();
+    let choice = crate::tile_writer::LeafChoice::inter(pred);
+    let start = syntax.snapshot(node_32x32).unwrap();
+    let parts = syntax.luma_tx_partitions(&leaf).unwrap();
+    assert!(parts.len() >= 4);
+    syntax.reset_inter_mc_predict_count();
+    let mut blocks = Vec::new();
+    syntax
+        .plan_inter_leaf_into(&leaf, pred, TxPartition::None, &mut blocks)
+        .unwrap();
+    assert_eq!(syntax.inter_mc_predict_count(), 1);
+    syntax.restore(&start).unwrap();
+    let mut residual = Vec::new();
+    assert!(
+        crate::tx_partition::choice_luma_residual(&mut syntax, &leaf, choice, &mut residual)
+            .unwrap()
+    );
+    assert_eq!(syntax.inter_mc_predict_count(), 1);
+    for part in parts {
+        syntax.restore(&start).unwrap();
+        syntax
+            .plan_inter_leaf_into(&leaf, pred, part, &mut blocks)
+            .unwrap();
+        assert_eq!(syntax.inter_mc_predict_count(), 1, "part={part:?}");
+    }
+    syntax.restore(&start).unwrap();
+    syntax
+        .plan_inter_leaf_into(&leaf, pred, TxPartition::Split, &mut blocks)
+        .unwrap();
+    assert_eq!(syntax.inter_mc_predict_count(), 1);
+}
+
+#[test]
+fn tx_partition_conformance_across_rect_and_64pt_blocks() {
+    use crate::encoder_syntax::{IntraTileSyntax, Partition};
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameTiles, KeyFrameTxParams,
+        build_encoder_sequence_header, build_key_frame_header,
+    };
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+    for reduced in [false, true] {
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: 128,
+            height: 128,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags {
+                reduced_tx_part_set: reduced,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let refs = crate::test_support::refs_for(&seq);
+        let key = build_key_frame_header(
+            &seq,
+            120,
+            0,
+            &crate::headers::FrameFilterParams::default(),
+            KeyFrameTxParams {
+                tx_mode: splot_core::headers::frame::TxMode::Select,
+                ..KeyFrameTxParams::default()
+            },
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let key_start = refs.frame_start(&key).unwrap();
+        let syntax = IntraTileSyntax::with_start(&seq, &key, &refs, &key_start, 0).unwrap();
+        let root = syntax.superblock_root(0, 0);
+        let shape_nodes = [
+            ("64x64", vec![]),
+            ("64x16", vec![Partition::Horz, Partition::Horz]),
+            ("16x64", vec![Partition::Vert, Partition::Vert]),
+            (
+                "32x4",
+                vec![
+                    Partition::Horz,
+                    Partition::Vert,
+                    Partition::Horz,
+                    Partition::Horz,
+                    Partition::Horz,
+                ],
+            ),
+            (
+                "4x32",
+                vec![
+                    Partition::Vert,
+                    Partition::Horz,
+                    Partition::Vert,
+                    Partition::Vert,
+                    Partition::Vert,
+                ],
+            ),
+            (
+                "16x4",
+                vec![
+                    Partition::Horz,
+                    Partition::Vert,
+                    Partition::Vert,
+                    Partition::Horz,
+                    Partition::Horz,
+                ],
+            ),
+            (
+                "4x16",
+                vec![
+                    Partition::Horz,
+                    Partition::Vert,
+                    Partition::Horz,
+                    Partition::Vert,
+                    Partition::Vert,
+                ],
+            ),
+            (
+                "8x8",
+                vec![
+                    Partition::Horz,
+                    Partition::Vert,
+                    Partition::Horz,
+                    Partition::Vert,
+                    Partition::Horz,
+                    Partition::Vert,
+                ],
+            ),
+        ];
+        for (name, path) in shape_nodes {
+            let mut node = root;
+            for part in path {
+                node = syntax.children(node, part).unwrap()[0];
+            }
+            let leaf = syntax.leaf(node).unwrap();
+            let (w, h) = leaf.dimensions().unwrap();
+            let allowed = syntax.luma_tx_partitions(&leaf).unwrap();
+            assert!(!allowed.is_empty(), "{name}");
+            let mut res = vec![0i32; w * h];
+            for r in 0..h {
+                for c in 0..w {
+                    res[r * w + c] = if r < h / 2 && c < w / 2 { 50 } else { -10 };
+                }
+            }
+            let costs = vec![256u32; allowed.len()];
+            let ranked = crate::tx_partition::rank_tx_partitions(
+                (&res, w, (w, h)),
+                &allowed,
+                &costs,
+                300 << 16,
+                2,
+            );
+            assert!(!ranked.is_empty(), "{name}");
+            if reduced {
+                assert!(!allowed.contains(&crate::encoder_syntax::TxPartition::Horz5));
+                assert!(!allowed.contains(&crate::encoder_syntax::TxPartition::Vert5));
+            }
+        }
+    }
+
+    for reduced in ["false", "true"] {
+        for preset in [2, 5, 6] {
+            let mut cfg = Config::new(136, 72);
+            cfg.preset = Preset::new(preset).unwrap();
+            cfg.preset_overrides = vec![
+                ("reduced_tx_part_set".to_owned(), reduced.to_owned()),
+                ("tx_partition_search".to_owned(), "true".to_owned()),
+                ("inter_tx_split".to_owned(), "16".to_owned()),
+            ];
+            cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+            let frames = moving_frames(&cfg, 3);
+            let (units, recons) = encode_base_layer(&cfg, frames);
+            let label = format!("tx_part_p{preset}_red_{reduced}");
+            assert_same_samples(&decode(&units.concat()), &recons.concat(), &label);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires avmdec oracle"]
+fn avm_decodes_tx_partition_rect_and_64pt_like_splot() {
+    let avmdec = required_avm_decoder();
+    for reduced in ["false", "true"] {
+        for preset in [2, 5, 6] {
+            let mut cfg = Config::new(136, 72);
+            cfg.preset = Preset::new(preset).unwrap();
+            cfg.preset_overrides = vec![
+                ("reduced_tx_part_set".to_owned(), reduced.to_owned()),
+                ("tx_partition_search".to_owned(), "true".to_owned()),
+                ("inter_tx_split".to_owned(), "16".to_owned()),
+            ];
+            cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+            let units = encode_units(&cfg, moving_frames(&cfg, 3));
+            let name = format!("avm_tx_part_p{preset}_red_{reduced}");
+            let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Eight, &name);
+            assert_same_samples(&avm, &decode(&units.concat()), &name);
+        }
+    }
+}
+
+#[test]
+fn residual_stats_ranks_directional_and_64pt_splits_on_all_shapes() {
+    use crate::encoder_syntax::TxPartition;
+    use crate::tx_partition::rank_tx_partitions;
+
+    let top = |res: &[i32], shape: (usize, usize), allowed: &[TxPartition], costs: &[u32]| {
+        rank_tx_partitions((res, shape.0, shape), allowed, costs, 400 << 16, 2)[0]
+    };
+    let allowed_16x4 = [TxPartition::None, TxPartition::Vert, TxPartition::Vert4];
+    let costs_3 = [256u32, 512, 768];
+    let mut res_16x4 = vec![0i32; 16 * 4];
+    for r in 0..4 {
+        res_16x4[r * 16..r * 16 + 4].fill(80);
+    }
+    assert_ne!(
+        top(&res_16x4, (16, 4), &allowed_16x4, &costs_3),
+        TxPartition::None
+    );
+
+    let allowed_4x16 = [TxPartition::None, TxPartition::Horz, TxPartition::Horz4];
+    let mut res_4x16 = vec![0i32; 4 * 16];
+    res_4x16[..16].fill(80);
+    assert_ne!(
+        top(&res_4x16, (4, 16), &allowed_4x16, &costs_3),
+        TxPartition::None
+    );
+
+    let allowed_sq = [
+        TxPartition::None,
+        TxPartition::Split,
+        TxPartition::Horz,
+        TxPartition::Vert,
+    ];
+    let costs_4 = [256u32, 768, 512, 512];
+    let mut res_horz = vec![0i32; 16 * 16];
+    res_horz[..8 * 16].fill(60);
+    assert_eq!(
+        top(&res_horz, (16, 16), &allowed_sq, &costs_4),
+        TxPartition::Horz
+    );
+
+    let res_flat = vec![2i32; 16 * 16];
+    assert_eq!(
+        top(&res_flat, (16, 16), &allowed_sq, &costs_4),
+        TxPartition::None
+    );
+
+    let mut res_64x64 = vec![0i32; 64 * 64];
+    for r in 0..64 {
+        for c in 0..64 {
+            res_64x64[r * 64 + c] = if (r + c) & 1 == 0 { 40 } else { -40 };
+        }
+    }
+    assert_eq!(
+        top(&res_64x64, (64, 64), &allowed_sq, &costs_4),
+        TxPartition::Split
+    );
+}
+
+#[test]
+fn mc_cache_preserves_shared_chroma_across_horz3_rollback() {
+    use crate::encoder_syntax::{IntraTileSyntax, Partition, TxPartition};
+
+    let (mut ref_u, mut ref_v) = (vec![128u16; 32 * 32], vec![128u16; 32 * 32]);
+    for r in 0..8 {
+        for c in 0..8 {
+            ref_u[r * 32 + c] = 40 + (r as u16 * 13 + c as u16 * 5);
+            ref_v[r * 32 + c] = 210 - (r as u16 * 9 + c as u16 * 7);
+        }
+    }
+    let (seq, refs, inter, src, pred) = inter_mc_test_setup(
+        [vec![128; 64 * 64], ref_u, ref_v],
+        [vec![150; 64 * 64], vec![100; 32 * 32], vec![160; 32 * 32]],
+    );
+    let setup = || {
+        let mut s = IntraTileSyntax::new(&seq, &inter.core, &refs, 0).unwrap();
+        let tile = crate::padded_source::Source::for_tile(&src, PixelFormat::Yuv420, &s);
+        s.samples.set_source(&tile).unwrap();
+        let mut node = s.superblock_root(0, 0);
+        s.begin_superblock(node);
+        for part in [
+            Partition::Horz,
+            Partition::Vert,
+            Partition::Horz,
+            Partition::Vert,
+        ] {
+            node = s.children(node, part).unwrap()[0];
+        }
+        let children = s.children(node, Partition::Horz3).unwrap();
+        assert_eq!(children.len(), 4);
+        let mut blk = Vec::new();
+        for &child in &children[..3] {
+            let l = s.leaf(child).unwrap();
+            s.plan_inter_leaf_into(&l, pred, TxPartition::None, &mut blk)
+                .unwrap();
+            s.publish_inter_leaf(&l, true).unwrap();
+        }
+        let last_leaf = s.leaf(children[3]).unwrap();
+        assert_eq!(last_leaf.dimensions().unwrap(), (16, 4));
+        assert!(last_leaf.has_chroma());
+        let snap = s.snapshot(children[3]).unwrap();
+        (s, last_leaf, snap)
+    };
+
+    let (mut cached, leaf_c, snap_c) = setup();
+    let base_mc = cached.inter_mc_predict_count();
+    let mut blk_c = Vec::new();
+    cached
+        .plan_inter_leaf_into(&leaf_c, pred, TxPartition::None, &mut blk_c)
+        .unwrap();
+    assert_eq!(cached.inter_mc_predict_count(), base_mc);
+    cached.restore(&snap_c).unwrap();
+    cached
+        .plan_inter_leaf_into(&leaf_c, pred, TxPartition::Vert, &mut blk_c)
+        .unwrap();
+    assert_eq!(cached.inter_mc_predict_count(), base_mc);
+
+    let (mut uncached, leaf_u, _) = setup();
+    let mut blk_u = Vec::new();
+    uncached
+        .plan_inter_leaf_into(&leaf_u, pred, TxPartition::Vert, &mut blk_u)
+        .unwrap();
+    assert_eq!(blk_c.len(), blk_u.len());
+    for (tx_c, tx_u) in blk_c.iter().zip(&blk_u) {
+        let (mut res_c, mut res_u) = (Vec::new(), Vec::new());
+        cached.samples.block_residual(tx_c, &mut res_c).unwrap();
+        uncached.samples.block_residual(tx_u, &mut res_u).unwrap();
+        assert_eq!(res_c, res_u, "plane {} mismatch", tx_c.plane);
+    }
+}

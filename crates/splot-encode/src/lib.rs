@@ -156,6 +156,7 @@ mod tip_frame;
 mod tpl;
 pub mod trace;
 mod tx_choice;
+mod tx_partition;
 mod user_qm;
 mod warp;
 mod wavefront;

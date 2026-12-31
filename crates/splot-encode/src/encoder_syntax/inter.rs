@@ -809,6 +809,22 @@ pub(super) struct InterLeafState {
     pub(super) tile: EncoderInterTile,
     planned: Option<PlannedInter>,
     residual_cache: EncoderInterResidual,
+    mc_cache: Option<McPredCache>,
+    #[cfg(test)]
+    mc_predict_count: usize,
+}
+
+struct McPredCache {
+    r: usize,
+    c: usize,
+    block_size: usize,
+    has_chroma: bool,
+    luma_only: bool,
+    segment: u8,
+    stamps_version: u64,
+    motion: EncoderMotion,
+    intrabc: Option<(MotionVector, bool)>,
+    saved: super::samples::Saved,
 }
 
 /// The inter leaf being coded.
@@ -857,6 +873,9 @@ impl InterLeafState {
                 tile,
                 planned: None,
                 residual_cache: EncoderInterResidual::default(),
+                mc_cache: None,
+                #[cfg(test)]
+                mc_predict_count: 0,
             }));
         }
         let tile = EncoderInterTile::new(
@@ -872,6 +891,9 @@ impl InterLeafState {
             tile,
             planned: None,
             residual_cache: EncoderInterResidual::default(),
+            mc_cache: None,
+            #[cfg(test)]
+            mc_predict_count: 0,
         }))
     }
 
@@ -891,6 +913,7 @@ impl InterLeafState {
         qindex: u32,
     ) -> Result<()> {
         self.planned = None;
+        self.mc_cache = None;
         self.tile
             .reset_for_row(rows, cols, qindex)
             .map_err(EncoderSyntaxError::Unsupported)
@@ -928,6 +951,18 @@ impl IntraTileSyntax {
     }
 
     /// Whether a TIP block of `(width, height)` samples predicts in units of
+    #[cfg(test)]
+    pub(crate) fn inter_mc_predict_count(&self) -> usize {
+        self.inter.as_ref().map_or(0, |s| s.mc_predict_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_inter_mc_predict_count(&mut self) {
+        if let Some(s) = &mut self.inter {
+            s.mc_predict_count = 0;
+        }
+    }
+
     /// 16x16, not 8x8, samples (§ 7.13.3.1).
     pub(crate) fn tip_16x16_units(&self, (width, height): (usize, usize)) -> bool {
         (self.inter.as_ref()).is_some_and(|inter| inter.tile.tip_16x16_units(width / 4, height / 4))
@@ -979,6 +1014,17 @@ impl IntraTileSyntax {
         self.predict_luma(leaf, motion)
     }
 
+    pub(crate) fn luma_prediction_for_split(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+    ) -> Result<Vec<TransformBlock>> {
+        let mut blocks = self.plan_inter_leaf(leaf, prediction)?;
+        blocks.retain(|tx| tx.plane == 0);
+        self.inter_state()?.recycle_planned();
+        Ok(blocks)
+    }
+
     /// The motion of `prediction` at `leaf`, which must allow an inter block.
     fn allowed_motion(
         &mut self,
@@ -1004,7 +1050,7 @@ impl IntraTileSyntax {
         self.inter_state()?.tile.luma_only = false;
         planned?;
         blocks.retain(|tx| tx.plane == 0);
-        self.clear_inter_plan();
+        self.inter_state()?.recycle_planned();
         Ok(blocks)
     }
 
@@ -1263,12 +1309,17 @@ impl IntraTileSyntax {
         blocks: &mut Vec<TransformBlock>,
     ) -> Result<()> {
         let (mi_rows, mi_cols) = self.mi_dimensions();
+        let stamps_version = self.stamps.version;
+        let segment = self.leaf_segment();
+        let (w, h) = leaf.dimensions()?;
         self.recon.set_leaf(None);
         self.plan_stamps(leaf);
         self.plan_cctx(leaf);
         self.fsc_leaf = false;
         self.dpcm_leaf = [None; 2];
         let chroma = self.chroma;
+        let chroma_ref = leaf.frontier.chroma_ref_geometry();
+        let luma_rect = (leaf.frontier.c * 4, leaf.frontier.r * 4, w, h);
         let state = self.inter.as_mut().ok_or(INTRA_FRAME)?;
         state.recycle_planned();
         let mvs = if self.skip_pixel_recon {
@@ -1276,21 +1327,80 @@ impl IntraTileSyntax {
                 None => state.tile.resolve_mvs(&leaf.frontier, motion),
                 Some((mv, _)) => Ok([mv, MotionVector::default()]),
             }
+            .map_err(rule("inter prediction"))?
         } else {
-            match intrabc {
-                None => state.tile.predict(
-                    &leaf.frontier,
+            let luma_only = state.tile.luma_only;
+            let block_size = leaf.block_size();
+            let chroma_shared = leaf.frontier.has_chroma
+                && (chroma_ref.row() != leaf.frontier.r
+                    || chroma_ref.col() != leaf.frontier.c
+                    || chroma_ref.size().num_4x4_wide() != w / 4
+                    || chroma_ref.size().num_4x4_high() != h / 4);
+            let pure_single = !self.tools.lossless
+                && intrabc.is_none()
+                && !chroma_shared
+                && matches!(
                     motion,
-                    &mut self.samples,
-                    (&self.recon.block_decoded, self.tools.enable_ibp),
-                ),
-                Some((mv, morph)) => state
+                    EncoderMotion::Single(s)
+                        if !s.tip && s.interintra.is_none() && s.bawp.is_none()
+                );
+            let hit = state.mc_cache.as_ref().is_some_and(|c| {
+                pure_single
+                    && c.r == leaf.frontier.r
+                    && c.c == leaf.frontier.c
+                    && c.block_size == block_size
+                    && c.has_chroma == leaf.frontier.has_chroma
+                    && (!c.luma_only || luma_only)
+                    && c.segment == segment
+                    && c.stamps_version == stamps_version
+                    && c.motion == motion
+                    && c.intrabc == intrabc
+            });
+            if hit && let Some(cache) = state.mc_cache.as_ref() {
+                let resolved_mvs = state
                     .tile
-                    .predict_intrabc(&leaf.frontier, mv, morph, &mut self.samples)
-                    .map(|()| [mv, MotionVector::default()]),
+                    .resolve_mvs(&leaf.frontier, motion)
+                    .map_err(rule("inter prediction"))?;
+                self.samples.restore(&cache.saved)?;
+                resolved_mvs
+            } else {
+                let mvs = match intrabc {
+                    None => state.tile.predict(
+                        &leaf.frontier,
+                        motion,
+                        &mut self.samples,
+                        (&self.recon.block_decoded, self.tools.enable_ibp),
+                    ),
+                    Some((mv, morph)) => state
+                        .tile
+                        .predict_intrabc(&leaf.frontier, mv, morph, &mut self.samples)
+                        .map(|()| [mv, MotionVector::default()]),
+                }
+                .map_err(rule("inter prediction"))?;
+                if pure_single {
+                    #[cfg(test)]
+                    {
+                        state.mc_predict_count += 1;
+                    }
+                    let spare = state.mc_cache.take().map(|c| c.saved);
+                    let kept = [true, !luma_only, !luma_only];
+                    let saved = self.samples.save(luma_rect, kept, spare)?;
+                    state.mc_cache = Some(McPredCache {
+                        r: leaf.frontier.r,
+                        c: leaf.frontier.c,
+                        block_size,
+                        has_chroma: leaf.frontier.has_chroma,
+                        luma_only,
+                        segment,
+                        stamps_version,
+                        motion,
+                        intrabc,
+                        saved,
+                    });
+                }
+                mvs
             }
-        }
-        .map_err(rule("inter prediction"))?;
+        };
         let units = inter_residual_units(&leaf.frontier, chroma, self.tools.lossless)
             .map_err(rule("inter residual"))?;
         let (sub_x, sub_y) = chroma.subsampling();
@@ -1989,6 +2099,7 @@ impl IntraTileSyntax {
     pub(super) fn clear_inter_plan(&mut self) {
         if let Some(inter) = &mut self.inter {
             inter.recycle_planned();
+            inter.mc_cache = None;
         }
     }
 

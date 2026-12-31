@@ -360,6 +360,16 @@ impl Drop for CdfCoeffRates<'_> {
     }
 }
 
+/// Cached `(tx_set, tx_size_sqr)` key and per-diagonal-context inter luma type costs.
+pub(crate) type InterTxTypeCosts = [[u32; 16]; 3];
+
+/// Cached coefficient base, base-range, and EOB symbol costs for Level-0 model ranking.
+pub(crate) struct ProxyCoeffTables {
+    pub(crate) base: [[[u32; BASE_SYMBOLS]; 3]; 5],
+    pub(crate) br: [[[u32; BR_SYMBOLS]; 3]; 2],
+    pub(crate) eob: [[u32; BASE_SYMBOLS]; 2],
+}
+
 /// The symbol costs of the rows priced for one transform block. Each quantization
 /// of that block reads them, until [`Self::invalidate`]; another block starts
 /// a new generation, so the tables are reused without clearing.
@@ -372,6 +382,8 @@ pub(crate) struct RowCaches {
     fsc: Option<FscCosts>,
     /// Cached intra luma `tx_type` symbol costs by `(tx_size, tx_set, context)`.
     pub(crate) intra_tx_costs: Option<((usize, usize, LumaTransformTypeContext), [u32; 16])>,
+    /// Cached inter luma `tx_type` symbol costs across all 3 `diag_ctx` values by `(tx_set, tx_size_sqr)`.
+    pub(crate) inter_tx_costs: Option<((usize, usize), InterTxTypeCosts)>,
     /// By [`base_index`] or, for `coeff_base_eob`, from [`EOB_ROWS`] on.
     base: [RowCosts<BASE_SYMBOLS>; 1 << u8::BITS],
     /// By [`br_index`].
@@ -432,6 +444,7 @@ impl Default for RowCaches {
             dc_signs: None,
             fsc: None,
             intra_tx_costs: None,
+            inter_tx_costs: None,
             base: [RowCosts::UNPRICED; 1 << u8::BITS],
             br: [RowCosts::UNPRICED; BR_ROWS],
             base_bands: [BandCosts([[0; BAND_LANES]; 2 * BASE_SYMBOLS]); BASE_BANDS.len()],
@@ -445,6 +458,7 @@ impl RowCaches {
     pub(crate) const fn invalidate(&mut self) {
         self.block = None;
         self.intra_tx_costs = None;
+        self.inter_tx_costs = None;
     }
 }
 
@@ -584,6 +598,32 @@ impl<'a> CdfCoeffRates<'a> {
             None => CoeffBaseSelection::Lf { ctx },
         };
         self.price_base(index, selection, quantizer);
+    }
+
+    pub(crate) fn proxy_coeff_tables(&mut self) -> ProxyCoeffTables {
+        let mut luma = |idx: u8| self.luma_base([idx; TCQ_STATES])[usize::from(idx)].costs;
+        let lf_2d = [luma(32), luma(36), luma(40)];
+        let hf_near_2d = [luma(66), luma(70), luma(74)];
+        let hf_far_2d = [luma(86), luma(90), luma(94)];
+        let lf_1d = [luma(56), luma(60), luma(64)];
+        let hf_1d = [luma(96), luma(100), luma(104)];
+        let br_lf = [
+            *self.br_in(true, 7),
+            *self.br_in(true, 10),
+            *self.br_in(true, 13),
+        ];
+        let br_hf = [
+            *self.br_in(false, 0),
+            *self.br_in(false, 3),
+            *self.br_in(false, 6),
+        ];
+        let eob_lf = *self.base_eob(2, true);
+        let eob_hf = *self.base_eob(2, false);
+        ProxyCoeffTables {
+            base: [lf_2d, hf_near_2d, hf_far_2d, lf_1d, hf_1d],
+            br: [br_lf, br_hf],
+            eob: [eob_lf, eob_hf],
+        }
     }
 
     /// The costs of the `coeff_base` symbols in band `band` of [`BASE_BANDS`]. A row that is

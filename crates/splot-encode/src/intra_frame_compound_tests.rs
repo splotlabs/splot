@@ -308,7 +308,7 @@ fn forced_interintra_at_tile_edges_decodes() {
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_interintra_like_splot() {
     let avmdec = required_avm_decoder();
-    let mut config = config(136, 72, BitDepth::Ten, 6, 180);
+    let mut config = config(136, 72, BitDepth::Ten, 6, 220);
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
         rows_log2: 0,
@@ -317,7 +317,7 @@ fn avm_decodes_interintra_like_splot() {
     let coder = IntraFrameCoder::with_preset(&config, interintra_preset()).unwrap();
     crate::tile_writer::CODED_WEDGE_INTERINTRA.set(0);
     let (units, ..) =
-        super::carry::planned_stream_frames(&config, coder, noisy_panning_frame, 180, 9);
+        super::carry::planned_stream_frames(&config, coder, noisy_panning_frame, 220, 9);
     assert!(
         crate::tile_writer::CODED_WEDGE_INTERINTRA.get() > 0,
         "no wedge inter-intra leaf"

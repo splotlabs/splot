@@ -145,10 +145,10 @@ pub(crate) struct TrialScratch {
 
 /// Codes partition and leaf trials into the facade of one superblock search.
 pub(crate) struct TrialCoder<'a, 'b> {
-    syntax: &'a mut IntraTileSyntax,
-    coder: &'a mut SourceResidualCoder<'b>,
-    preset: &'a PresetParams,
-    lambda: Lambda,
+    pub(crate) syntax: &'a mut IntraTileSyntax,
+    pub(crate) coder: &'a mut SourceResidualCoder<'b>,
+    pub(crate) preset: &'a PresetParams,
+    pub(crate) lambda: Lambda,
     motion: Option<&'a MotionSearch>,
     /// The partition of each node of the coded luma tree, by key, while a
     /// chroma tree is searched.
@@ -160,9 +160,9 @@ pub(crate) struct TrialCoder<'a, 'b> {
     /// and has none near skips the intra search.
     pub(crate) reference_intra: Option<&'a IntraCells>,
     /// Whether the last trial coded a nonzero coefficient.
-    coded: bool,
+    pub(crate) coded: bool,
     /// Whether trials estimate the residual (`preset.estimate_residual`).
-    estimate: bool,
+    pub(crate) estimate: bool,
     /// The decisions of the last [`Self::code_leaf`], which then codes as the
     /// tile writer does. `None` in a search that keeps none.
     kept: Option<FrameDecisions>,
@@ -454,7 +454,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
     /// The trial `D + lambda * R` of `choice` over `planes` from `start`,
     /// a deadzone trial when `preset.full_trials` is 0 and a full trial
     /// otherwise; the state is the trial's after.
-    fn trial_cost(
+    pub(crate) fn trial_cost(
         &mut self,
         leaf: &LeafBlock,
         choice: LeafChoice,
@@ -1011,51 +1011,6 @@ impl<'a> TrialCoder<'a, '_> {
         let other_cost = self.trial_cost(leaf, other, ALL, start)?;
         self.syntax.restore(start)?;
         Ok(if other_cost < cost { other } else { choice })
-    }
-
-    /// The best luma transform partition of the inter `choice` when one
-    /// quadrant of its luma prediction residual holds more than
-    /// `preset.inter_tx_split / 64` of the energy: a leaf of a frame with luma
-    /// transform partitions, both sides at least 8, whose largest luma
-    /// transform fills it; `choice` otherwise. The gate reads the prediction
-    /// before the leaf's final trial, so that trial runs once.
-    fn uneven_split(
-        &mut self,
-        leaf: &LeafBlock,
-        choice: LeafChoice,
-        start: &SyntaxSnapshot,
-    ) -> Result<LeafChoice> {
-        let (w, h) = leaf.dimensions()?;
-        let Some(prediction) = choice.inter.filter(|_| {
-            self.preset.inter_tx_split > 0
-                && w.min(h) >= 8
-                && choice.tx_partition == TxPartition::None
-        }) else {
-            return Ok(choice);
-        };
-        let partitions = self.syntax.luma_tx_partitions(leaf)?;
-        if partitions.len() < 2 {
-            return Ok(choice);
-        }
-        let prediction = snap_prediction(self.syntax, leaf, prediction)?;
-        let blocks = self.syntax.luma_prediction(leaf, prediction)?;
-        let Some(tx) = blocks.iter().find(|tx| tx.fills_block) else {
-            return Ok(choice);
-        };
-        let quadrants = self.syntax.samples.quadrant_sse(tx)?;
-        let total: u64 = quadrants.iter().sum();
-        let max = quadrants.iter().copied().max().unwrap_or(0);
-        if max * 64 <= total * u64::from(self.preset.inter_tx_split) {
-            return Ok(choice);
-        }
-        let candidates = partitions
-            .into_iter()
-            .map(|tx_partition| LeafChoice {
-                tx_partition,
-                ..choice
-            })
-            .collect();
-        self.best(leaf, candidates, ALL, start)
     }
 
     /// The cheaper of the inter or IntraBC `choice` and `choice` with

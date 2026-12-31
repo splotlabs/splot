@@ -392,8 +392,18 @@ impl TrialCoder<'_, '_> {
         {
             self.estimate = true;
         }
-        let mut choice = {
-            let mut choice = self.best(leaf, luma, LUMA, start)?;
+        let tx_search = self.preset.tx_partition_search.at(self.coder.context);
+        let (mut choice, alt_mode) = {
+            let (mut choice, alt_mode) = if tx_search
+                && !self.estimate
+                && self.preset.full_trials.at(self.coder.context) > 0
+                && luma.len() > 1
+                && !screen
+            {
+                self.best_diverse_luma(leaf, luma, start)?
+            } else {
+                (self.best(leaf, luma, LUMA, start)?, None)
+            };
             if screen {
                 self.estimate = prev_estimate;
             }
@@ -451,50 +461,24 @@ impl TrialCoder<'_, '_> {
                 }
                 choice = self.best(leaf, candidates, LUMA, start)?;
             }
-            choice
+            (choice, alt_mode)
         };
         if self.preset.lossless_dpcm && self.syntax.dpcm_allowed() {
             let mut candidates = vec![choice];
             self.push_dpcm(&mut candidates, LeafChoice::DC, true);
             choice = self.best(leaf, candidates, LUMA, start)?;
         }
-        if choice.modes.palette.is_none() && self.preset.tx_partition_search.at(self.coder.context)
-        {
+        if choice.modes.palette.is_none() && tx_search {
             let partitions = self.syntax.luma_tx_partitions(leaf)?;
-            if staged && partitions.len() > 1 {
-                let base = LeafChoice {
-                    tx_partition: partitions[0],
-                    ..choice
-                };
-                let base_cost = self.trial_cost(leaf, base, LUMA, start)?;
-                let base_coded = self.coded;
-                self.syntax.restore(start)?;
-                if !base_coded {
-                    choice = base;
-                } else {
-                    let mut best = (base_cost, base);
-                    for &tx_partition in &partitions[1..] {
-                        let cand = LeafChoice {
-                            tx_partition,
-                            ..choice
-                        };
-                        let cost = self.trial_cost(leaf, cand, LUMA, start)?;
-                        if cost < best.0 {
-                            best = (cost, cand);
-                        }
-                    }
-                    self.syntax.restore(start)?;
-                    choice = best.1;
-                }
-            } else {
-                let candidates = partitions
-                    .into_iter()
-                    .map(|tx_partition| LeafChoice {
-                        tx_partition,
-                        ..choice
-                    })
-                    .collect();
-                choice = self.best(leaf, candidates, LUMA, start)?;
+            if partitions.len() > 1 {
+                choice = self.search_intra_tx_partitions(
+                    leaf,
+                    choice,
+                    alt_mode,
+                    &partitions,
+                    staged,
+                    start,
+                )?;
             }
         }
         if leaf.has_chroma() {
@@ -533,4 +517,148 @@ impl TrialCoder<'_, '_> {
         self.estimate = prev_estimate;
         Ok(Some(choice))
     }
+
+    fn best_diverse_luma(
+        &mut self,
+        leaf: &LeafBlock,
+        candidates: Vec<LeafChoice>,
+        start: &SyntaxSnapshot,
+    ) -> Result<(LeafChoice, Option<LeafChoice>)> {
+        let candidates = self.mds1(leaf, candidates, LUMA, start)?;
+        if let [only] = candidates.as_slice() {
+            self.syntax.restore(start)?;
+            return Ok((*only, None));
+        }
+        let candidate = self.preset.full_trials.at(self.coder.context) == 0;
+        let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
+        let costs = self.trial_costs(leaf, &candidates, &LUMA, start, candidate)?;
+        let mut best: Option<(u128, LeafChoice)> = None;
+        let mut winner = 0usize;
+        for (index, (&choice, &cost)) in candidates.iter().zip(&costs).enumerate() {
+            if best.is_none_or(|(best_j, _)| cost < best_j) {
+                best = Some((cost, choice));
+                winner = index;
+            }
+        }
+        let (_, best_choice) = best.ok_or(TileWriterError::Shape("no leaf candidate"))?;
+        let best_smooth = is_smooth_intra(best_choice.modes.y_mode);
+        let mut alt: Option<(u128, LeafChoice)> = None;
+        for (&choice, &cost) in candidates.iter().zip(&costs) {
+            if is_smooth_intra(choice.modes.y_mode) != best_smooth
+                && alt.is_none_or(|(alt_j, _)| cost < alt_j)
+            {
+                alt = Some((cost, choice));
+            }
+        }
+        if let Some(trace) = &mut self.coder.trace {
+            let outcomes = (ModeOutcome::Selected, ModeOutcome::Rejected);
+            trace.settle(traced, [winner], outcomes);
+        }
+        self.syntax.restore(start)?;
+        Ok((best_choice, alt.map(|(_, choice)| choice)))
+    }
+
+    fn search_intra_tx_partitions(
+        &mut self,
+        leaf: &LeafBlock,
+        choice: LeafChoice,
+        alt_mode: Option<LeafChoice>,
+        partitions: &[TxPartition],
+        staged: bool,
+        start: &SyntaxSnapshot,
+    ) -> Result<LeafChoice> {
+        let base = LeafChoice {
+            tx_partition: partitions[0],
+            ..choice
+        };
+        let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
+        let mut best_rd = self.trial_cost(leaf, base, LUMA, start)?;
+        if staged && !self.coded {
+            if let Some(trace) = &mut self.coder.trace {
+                trace.settle(traced, [0], (ModeOutcome::Selected, ModeOutcome::Rejected));
+            }
+            self.syntax.restore(start)?;
+            return Ok(base);
+        }
+        let mut best_choice = base;
+        let mut best_trial = 0usize;
+        let mut trial_idx = 1usize;
+        let (w, h) = leaf.dimensions()?;
+        let part_costs =
+            crate::tx_partition::luma_tx_partition_costs(self.syntax, leaf, partitions)?;
+        let alt = alt_mode.filter(|a| {
+            a.modes != choice.modes
+                && is_smooth_intra(choice.modes.y_mode)
+                && !is_smooth_intra(a.modes.y_mode)
+                && !choice.modes.fsc
+                && choice.dpcm == crate::encoder_syntax::Dpcm::OFF
+        });
+        let max_keep = if staged { 3 } else { partitions.len() };
+        for mode_cand in [Some(choice), alt].into_iter().flatten() {
+            self.syntax.restore(start)?;
+            let mut residual = core::mem::take(&mut self.coder.scratch[0]);
+            let extracted = crate::tx_partition::choice_luma_residual(
+                self.syntax,
+                leaf,
+                mode_cand,
+                &mut residual,
+            )?;
+            let ranked = if extracted {
+                crate::tx_partition::rank_tx_partitions(
+                    (&residual, w, (w, h)),
+                    partitions,
+                    &part_costs,
+                    self.lambda.sse_per_bit_q16(),
+                    max_keep,
+                )
+            } else {
+                splot_core::tile::InlineVec::empty(TxPartition::None)
+            };
+            self.coder.scratch[0] = residual;
+            let iter_parts: &[TxPartition] = if ranked.is_empty() {
+                partitions
+            } else {
+                &ranked
+            };
+            for &tx_partition in iter_parts {
+                if mode_cand == choice && tx_partition == partitions[0] {
+                    continue;
+                }
+                let p_idx = partitions
+                    .iter()
+                    .position(|&p| p == tx_partition)
+                    .unwrap_or(0);
+                let p_cost = part_costs.get(p_idx).copied().unwrap_or(0);
+                let total_luma = crate::tx_partition::partition_subblock_count(tx_partition);
+                let cand = LeafChoice {
+                    tx_partition,
+                    ..mode_cand
+                };
+                let trial = trial_idx;
+                trial_idx += 1;
+                if let Some(cost) = self.coded_trial_with_cutoff(
+                    leaf,
+                    cand,
+                    LUMA,
+                    start,
+                    (best_rd, p_cost, total_luma),
+                )? && cost < best_rd
+                {
+                    best_rd = cost;
+                    best_choice = cand;
+                    best_trial = trial;
+                }
+            }
+        }
+        if let Some(trace) = &mut self.coder.trace {
+            let outcomes = (ModeOutcome::Selected, ModeOutcome::Rejected);
+            trace.settle(traced, [best_trial], outcomes);
+        }
+        self.syntax.restore(start)?;
+        Ok(best_choice)
+    }
+}
+
+const fn is_smooth_intra(mode: IntraMode) -> bool {
+    !mode.is_directional() && !mode.is_paeth()
 }

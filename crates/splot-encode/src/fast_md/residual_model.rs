@@ -3,15 +3,23 @@
 
 //! Fast transform-type and secondary-transform model ranking helpers.
 
+use std::sync::OnceLock;
+
 use splot_core::tile::InlineVec;
+use splot_recon::{
+    BitDepth, InverseTransform1dType, InverseTransform2dDim, TransformClass, TransformPass,
+    get_transform_1d_type, inverse_transform_1d, tx_class,
+};
 
 use super::first_pass::{LEVEL_COST, coefficient_cost, coefficient_unit};
 use super::*;
-use crate::encoder_syntax::{ParityHiding, tx_log2};
+use crate::encoder_syntax::{ParityHiding, coefficient_scan, tx_log2};
 use crate::intra_frame::PrimaryBlock;
-use crate::kernels::Quantizer;
 use crate::kernels::ist::{self, Corner};
-use crate::tx_choice::{self, IST_KERNELS, RANKED_IST_SETS};
+use crate::kernels::{ForwardTransform2d, Quantizer};
+use crate::rd::coeff_rate::ProxyCoeffTables;
+use crate::rd::symbol_cost;
+use crate::tx_choice::{self, IST_KERNELS, RANKED_IST_SETS, is_protected_tx};
 
 /// The price of a luma type other than `DCT_DCT` in 1/256 bit. Preset 10 gives
 /// the same rate within 0.1% for each value from 0 to 2048 (two clips).
@@ -24,8 +32,198 @@ const DCT_COST: f32 = TYPE_COST + 10.0 * LEVEL_COST as f32;
 /// The price of a step to the next `most_probable_stx_set` value in 1/256 bit.
 const SET_COST: f32 = 256.0;
 
+/// `(min_eig, max_eig, mean_eig)` of normalized 1D inverse transform Gram matrices `B^T B / 2^(12 + log2n)`.
+type EigBounds = (f64, f64, f64);
+
+const KERNEL_KINDS: [InverseTransform2dDim; 6] = [
+    InverseTransform2dDim::Identity,
+    InverseTransform2dDim::Kernel(InverseTransform1dType::Dct),
+    InverseTransform2dDim::Kernel(InverseTransform1dType::Adst),
+    InverseTransform2dDim::Kernel(InverseTransform1dType::Fdst),
+    InverseTransform2dDim::Kernel(InverseTransform1dType::Ddtx),
+    InverseTransform2dDim::Kernel(InverseTransform1dType::Fddt),
+];
+
+fn eig_bounds_for_1d(kind: InverseTransform2dDim, log2n: u32) -> EigBounds {
+    static TABLE: OnceLock<[EigBounds; 24]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut out = [(1.0, 1.0, 1.0); 24];
+        for (k_idx, &kind) in KERNEL_KINDS.iter().enumerate() {
+            for log2n in 2..=5u32 {
+                let size = 1usize << log2n;
+                let denom = f64::from(1u32 << (12 + log2n));
+                let mut bounds = (1.0, 1.0, 1.0);
+                if matches!(kind, InverseTransform2dDim::Identity) {
+                    let s = match log2n {
+                        2 => 128.0_f64,
+                        3 => 181.0_f64,
+                        4 => 256.0_f64,
+                        _ => 362.0_f64,
+                    };
+                    let eig = (s * s) / denom;
+                    bounds = (eig, eig, eig);
+                } else if let InverseTransform2dDim::Kernel(k1d) = kind {
+                    let mut basis = vec![0.0f64; size * size];
+                    let mut unit = [0i32; 32];
+                    let mut row = [0i32; 32];
+                    for j in 0..size {
+                        unit[j] = 1;
+                        let _ = inverse_transform_1d(
+                            &unit[..size],
+                            k1d,
+                            0,
+                            false,
+                            BitDepth::Eight,
+                            &mut row[..size],
+                        );
+                        unit[j] = 0;
+                        for i in 0..size {
+                            basis[j * size + i] = f64::from(row[i]);
+                        }
+                    }
+                    let mut gram = vec![0.0f64; size * size];
+                    for p in 0..size {
+                        for q in p..size {
+                            let dot: f64 = (0..size)
+                                .map(|i| basis[p * size + i] * basis[q * size + i])
+                                .sum();
+                            let v = dot / denom;
+                            gram[p * size + q] = v;
+                            gram[q * size + p] = v;
+                        }
+                    }
+                    for _ in 0..12 {
+                        for p in 0..size {
+                            for q in p + 1..size {
+                                let apq = gram[p * size + q];
+                                if apq.abs() < 1e-13 {
+                                    continue;
+                                }
+                                let tau = (gram[q * size + q] - gram[p * size + p]) / (2.0 * apq);
+                                let tangent = if tau >= 0.0 {
+                                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                                } else {
+                                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                                };
+                                let cosine = 1.0 / (1.0 + tangent * tangent).sqrt();
+                                let sine = tangent * cosine;
+                                let (app, aqq) = (gram[p * size + p], gram[q * size + q]);
+                                gram[p * size + p] = app - tangent * apq;
+                                gram[q * size + q] = aqq + tangent * apq;
+                                gram[p * size + q] = 0.0;
+                                gram[q * size + p] = 0.0;
+                                for r in 0..size {
+                                    if r != p && r != q {
+                                        let (arp, arq) = (gram[r * size + p], gram[r * size + q]);
+                                        gram[r * size + p] = cosine * arp - sine * arq;
+                                        gram[p * size + r] = gram[r * size + p];
+                                        gram[r * size + q] = sine * arp + cosine * arq;
+                                        gram[q * size + r] = gram[r * size + q];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let (mut mn, mut mx, mut sum) = (f64::INFINITY, 0.0f64, 0.0f64);
+                    for i in 0..size {
+                        let ev = gram[i * size + i].max(0.0);
+                        mn = mn.min(ev);
+                        mx = mx.max(ev);
+                        sum += ev;
+                    }
+                    bounds = (mn, mx, sum / size as f64);
+                }
+                out[k_idx * 4 + (log2n as usize - 2)] = bounds;
+            }
+        }
+        out
+    });
+    let k_idx = KERNEL_KINDS.iter().position(|&k| k == kind).unwrap_or(1);
+    let sz_idx = (log2n.clamp(2, 5) - 2) as usize;
+    table[k_idx * 4 + sz_idx]
+}
+
+pub(crate) fn kernel_gain_bounds(
+    tx_type: TxType,
+    log2_w: u32,
+    log2_h: u32,
+    use_ddt: bool,
+) -> EigBounds {
+    let lw = log2_w.min(5);
+    let lh = log2_h.min(5);
+    let row = get_transform_1d_type(tx_type as usize, TransformPass::Row, 1 << lw, use_ddt)
+        .unwrap_or(InverseTransform2dDim::Kernel(InverseTransform1dType::Dct));
+    let col = get_transform_1d_type(tx_type as usize, TransformPass::Col, 1 << lh, use_ddt)
+        .unwrap_or(InverseTransform2dDim::Kernel(InverseTransform1dType::Dct));
+    let (r_min, r_max, r_mean) = eig_bounds_for_1d(row, lw);
+    let (c_min, c_max, c_mean) = eig_bounds_for_1d(col, lh);
+    let rect = if log2_w.abs_diff(log2_h) % 2 == 1 {
+        let r = 2896.0_f64 / 4096.0_f64;
+        2.0 * r * r
+    } else {
+        1.0
+    };
+    (
+        r_min * c_min * rect,
+        r_max * c_max * rect,
+        r_mean * c_mean * rect,
+    )
+}
+
+fn is_near_binary_or_sparse(residual: &[i32]) -> bool {
+    let mut distinct = [0i32; 4];
+    let mut count = 0usize;
+    let mut overflow = false;
+    let mut nonzero = 0usize;
+    for &v in residual {
+        if v != 0 {
+            nonzero += 1;
+        }
+        if !overflow && !distinct[..count].contains(&v) {
+            if count == 4 {
+                overflow = true;
+            } else {
+                distinct[count] = v;
+                count += 1;
+            }
+        }
+    }
+    !overflow && count <= 3 || nonzero * 8 <= residual.len()
+}
+
 /// Secondary transforms with their energy above [`LEVEL_COST`].
 type IstCandidates = InlineVec<(u64, Ist), IST_KERNELS>;
+
+enum TypeCostTable {
+    Intra([u32; 16]),
+    Inter([[u32; 16]; 3]),
+}
+
+impl TypeCostTable {
+    fn base_cost(&self, tx_type: TxType) -> u32 {
+        let idx = tx_type as usize;
+        let v = match self {
+            Self::Intra(c) => c[idx],
+            Self::Inter(c) => c[0][idx],
+        };
+        if v == u32::MAX { 0 } else { v }
+    }
+}
+
+struct ProxyContext<'a> {
+    log2_w: u32,
+    log2_h: u32,
+    eob_multisize: u32,
+    fsc: bool,
+    use_ddt: bool,
+    tcq_frame: bool,
+    skip_zero_bits: u64,
+    skip_nonzero_bits: u64,
+    eob_pt_costs: [u64; 8],
+    eob_extra_costs: [u64; 2],
+    tables: ProxyCoeffTables,
+    type_costs: Option<&'a TypeCostTable>,
+}
 
 impl SourceResidualCoder<'_> {
     /// The luma type of `types` whose coefficients of the started
@@ -89,19 +287,35 @@ impl SourceResidualCoder<'_> {
     }
 
     /// The offered luma `types` of `tx`: the `keep` with the lowest
-    /// [`Self::model_cost`] in symbol order, then the others in symbol order.
-    pub(crate) fn model_order(
+    /// [`Self::proxy_model_cost`] (protected types first, then sorted by proxy cost),
+    /// then the others in symbol order, along with per-`TxType` proxy costs.
+    pub(crate) fn model_order_with_costs(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
         types: &[TxType],
         keep: usize,
-    ) -> core::result::Result<splot_core::tile::InlineVec<TxType, 16>, TileWriterError> {
+        eob_skip: u8,
+    ) -> core::result::Result<(splot_core::tile::InlineVec<TxType, 16>, [u128; 16]), TileWriterError>
+    {
         #[cfg(test)]
         tx_choice::record_tx_evals(types.len());
-        let mut ranked = self.model_ranking(syntax, tx, types)?;
+        let mut ranked = self.model_ranking_for(syntax, tx, types, eob_skip)?;
+        let mut costs = [u128::MAX; 16];
+        for &(cost, index) in &ranked {
+            costs[types[index] as usize] = cost;
+        }
         let (best, rest) = ranked.split_at_mut(keep);
-        crate::sort_small_by_key(best, |&(_, index)| index);
+        crate::sort_small_by(best, |&(c_a, i_a), &(c_b, i_b)| {
+            let p_a = is_protected_tx(syntax, types[i_a], eob_skip);
+            let p_b = is_protected_tx(syntax, types[i_b], eob_skip);
+            match (p_a, p_b) {
+                (true, true) => i_a < i_b,
+                (true, false) => true,
+                (false, true) => false,
+                (false, false) => (c_a, i_a) < (c_b, i_b),
+            }
+        });
         crate::sort_small_by_key(rest, |&(_, index)| index);
         let mut ordered = splot_core::tile::InlineVec::empty(TxType::DctDct);
         for &(_, index) in &ranked {
@@ -109,31 +323,108 @@ impl SourceResidualCoder<'_> {
                 .push(types[index])
                 .ok_or(TileWriterError::Shape("more luma transform types than 16"))?;
         }
-        Ok(ordered)
+        Ok((ordered, costs))
     }
 
-    /// `(model cost, index)` of each of `types` for the started block `tx`,
-    /// lowest cost first (ties in symbol order). `DCT_DCT`, the most frequent
-    /// winner, comes last, because the coding that follows can use its transform.
+    #[cfg(test)]
     pub(crate) fn model_ranking(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
         types: &[TxType],
     ) -> core::result::Result<splot_core::tile::InlineVec<(u128, usize), 16>, TileWriterError> {
+        self.model_ranking_for(syntax, tx, types, self.preset.tx_eob_skip)
+    }
+
+    fn model_ranking_for(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        types: &[TxType],
+        eob_skip: u8,
+    ) -> core::result::Result<splot_core::tile::InlineVec<(u128, usize), 16>, TileWriterError> {
         let mut ranked = splot_core::tile::InlineVec::empty((0u128, 0usize));
         if types.is_empty() {
             return Ok(ranked);
         }
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let is_inter = syntax.leaf_is_inter();
+        let fsc = syntax.uses_fsc(tx);
+        let use_ddt = syntax.uses_ddt();
+        let tcq_frame = syntax.tcq_enabled() && !self.candidate && !self.trial && !fsc;
+        let type_costs = if !self.lossless && !fsc {
+            if is_inter {
+                Some(TypeCostTable::Inter(
+                    syntax.cached_inter_tx_type_costs(tx, &mut self.rates.0)?,
+                ))
+            } else {
+                Some(TypeCostTable::Intra(
+                    syntax.cached_intra_tx_type_costs(tx, &mut self.rates.0)?,
+                ))
+            }
+        } else {
+            None
+        };
+        let skip_row = syntax.txb_skip_cdf(tx, false)?;
+        let skip_zero_bits = symbol_cost(skip_row, 1).0;
+        let skip_nonzero_bits = symbol_cost(skip_row, 0).0;
+        let eob_pt_row = syntax.eob_pt_cdf(tx.plane, tx.tx_size)?;
+        let mut eob_pt_costs = [0u64; 8];
+        for (i, slot) in eob_pt_costs.iter_mut().enumerate() {
+            if i + 1 < eob_pt_row.len() {
+                *slot = symbol_cost(eob_pt_row, i).0;
+            }
+        }
+        let eob_extra_row = syntax.eob_extra_cdf()?;
+        let eob_extra_costs = [
+            symbol_cost(eob_extra_row, 0).0,
+            symbol_cost(eob_extra_row, 1).0,
+        ];
+        let eob_multisize = log2_w.min(5) + log2_h.min(5) - 4;
+
+        let tables = {
+            let mut coeff_rates = CdfCoeffRates::new(syntax, tx, &mut self.rates.0);
+            coeff_rates.proxy_coeff_tables()
+        };
+
         let mut buffers = self.block.take().unwrap_or_default();
+        let keep_mask = if is_inter && types.len() >= 8 && log2_w <= 4 && log2_h <= 4 {
+            self.separable_pre_prune(
+                syntax,
+                tx,
+                types,
+                &mut buffers,
+                (eob_skip, tcq_frame, use_ddt, type_costs.as_ref()),
+            )?
+        } else {
+            u16::MAX
+        };
         syntax.set_scalar_trial(true);
+        let ctx = ProxyContext {
+            log2_w,
+            log2_h,
+            eob_multisize,
+            fsc,
+            use_ddt,
+            tcq_frame,
+            skip_zero_bits,
+            skip_nonzero_bits,
+            eob_pt_costs,
+            eob_extra_costs,
+            tables,
+            type_costs: type_costs.as_ref(),
+        };
         let found = types
             .iter()
             .enumerate()
             .rev()
             .try_for_each(|(index, &tx_type)| {
-                let tx = TransformBlock { tx_type, ..*tx };
-                let cost = self.model_cost(syntax, &tx, &mut buffers)?;
+                let cost = if (keep_mask >> index) & 1 != 0 {
+                    let tx = TransformBlock { tx_type, ..*tx };
+                    self.proxy_model_cost(syntax, &tx, &mut buffers, &ctx)?
+                } else {
+                    None
+                };
                 ranked
                     .push((cost.unwrap_or(u128::MAX), index))
                     .ok_or(TileWriterError::Shape("more luma transform types than 16"))
@@ -142,22 +433,179 @@ impl SourceResidualCoder<'_> {
         self.block = Some(buffers);
         found?;
         crate::sort_small(&mut ranked);
+        if is_inter && ranked.len() >= 3 && ranked[0].0 < u128::MAX {
+            let first_class = tx_class(types[ranked[0].1] as usize);
+            if tx_class(types[ranked[1].1] as usize) == first_class
+                && let Some(swap_idx) = (2..ranked.len()).find(|&k| {
+                    ranked[k].0 < u128::MAX
+                        && tx_class(types[ranked[k].1] as usize) != first_class
+                        && ranked[k].0.saturating_mul(100) <= ranked[1].0.saturating_mul(103)
+                })
+            {
+                ranked[1..=swap_idx].rotate_right(1);
+            }
+        }
         Ok(ranked)
     }
 
-    /// Model cost in RDOQ units for one transform of the started block.
-    fn model_cost(
+    fn separable_pre_prune(
+        &self,
+        syntax: &IntraTileSyntax,
+        tx: &TransformBlock,
+        types: &[TxType],
+        (block, [_, work]): &mut (PrimaryBlock, [Vec<i32>; 2]),
+        (eob_skip, tcq_frame, use_ddt, type_costs): (u8, bool, bool, Option<&TypeCostTable>),
+    ) -> core::result::Result<u16, TileWriterError> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let area = 1usize << (log2_w + log2_h);
+        if work.len() < area {
+            work.resize(area, 0);
+        }
+        let residual = &block.residual[..area];
+        let coeffs = &mut work[..area];
+        let backend = syntax.samples.backend();
+        let (w, h) = (1usize << log2_w, 1usize << log2_h);
+        let sparse = is_near_binary_or_sparse(residual);
+
+        let mut row_dims: InlineVec<InverseTransform2dDim, 4> =
+            InlineVec::empty(InverseTransform2dDim::Identity);
+        let mut col_dims: InlineVec<InverseTransform2dDim, 4> =
+            InlineVec::empty(InverseTransform2dDim::Identity);
+        let mut cand_dims = [(
+            InverseTransform2dDim::Identity,
+            InverseTransform2dDim::Identity,
+        ); 16];
+        for (i, &tx_type) in types.iter().enumerate() {
+            let r = get_transform_1d_type(tx_type as usize, TransformPass::Row, w, use_ddt)
+                .map_err(|_| TileWriterError::Unsupported("1d row transform"))?;
+            let c = get_transform_1d_type(tx_type as usize, TransformPass::Col, h, use_ddt)
+                .map_err(|_| TileWriterError::Unsupported("1d col transform"))?;
+            cand_dims[i] = (r, c);
+            if !row_dims.contains(&r) {
+                let _ = row_dims.push(r);
+            }
+            if !col_dims.contains(&c) {
+                let _ = col_dims.push(c);
+            }
+        }
+        let mut row_scores = [0.0f32; 4];
+        for (i, &r) in row_dims.iter().enumerate() {
+            let fwd = ForwardTransform2d::new(
+                log2_w,
+                log2_h,
+                r,
+                InverseTransform2dDim::Identity,
+                self.bit_depth,
+            )
+            .map_err(kernel)?;
+            kernels()
+                .forward_transform_2d(backend, &fwd, residual, coeffs)
+                .map_err(kernel)?;
+            row_scores[i] = coefficient_cost(backend, coeffs, self.lambda, (log2_w, log2_h))[0];
+        }
+        let mut col_scores = [0.0f32; 4];
+        for (i, &c) in col_dims.iter().enumerate() {
+            let fwd = ForwardTransform2d::new(
+                log2_w,
+                log2_h,
+                InverseTransform2dDim::Identity,
+                c,
+                self.bit_depth,
+            )
+            .map_err(kernel)?;
+            kernels()
+                .forward_transform_2d(backend, &fwd, residual, coeffs)
+                .map_err(kernel)?;
+            col_scores[i] = coefficient_cost(backend, coeffs, self.lambda, (log2_w, log2_h))[0];
+        }
+        let mut row_order: InlineVec<(f32, InverseTransform2dDim), 4> =
+            InlineVec::empty((0.0, InverseTransform2dDim::Identity));
+        for (i, &r) in row_dims.iter().enumerate() {
+            if r != InverseTransform2dDim::Identity {
+                let _ = row_order.push((row_scores[i], r));
+            }
+        }
+        crate::sort_small_by(&mut row_order, |a, b| a.0 < b.0);
+        let mut col_order: InlineVec<(f32, InverseTransform2dDim), 4> =
+            InlineVec::empty((0.0, InverseTransform2dDim::Identity));
+        for (i, &c) in col_dims.iter().enumerate() {
+            if c != InverseTransform2dDim::Identity {
+                let _ = col_order.push((col_scores[i], c));
+            }
+        }
+        crate::sort_small_by(&mut col_order, |a, b| a.0 < b.0);
+
+        let row_limit = row_order.first().map_or(0.0, |&(s, _)| s * 1.35);
+        let col_limit = col_order.first().map_or(0.0, |&(s, _)| s * 1.35);
+        let mut id_1d: InlineVec<(f32, usize), 8> = InlineVec::empty((0.0, 0));
+        let mut mask = 0u16;
+        for (i, &tx_type) in types.iter().enumerate() {
+            let (r, c) = cand_dims[i];
+            let r_score = row_dims
+                .iter()
+                .position(|&x| x == r)
+                .map_or(0.0, |p| row_scores[p]);
+            let c_score = col_dims
+                .iter()
+                .position(|&x| x == c)
+                .map_or(0.0, |p| col_scores[p]);
+            let t_cost = type_costs.map_or(0.0, |tc| tc.base_cost(tx_type) as f32);
+            let mut sep = r_score + c_score + t_cost;
+            if tcq_frame && tx_class(tx_type as usize) == TransformClass::TwoD {
+                sep *= 0.95;
+            }
+            let r_ok = row_order
+                .iter()
+                .enumerate()
+                .any(|(k, &(s, tr))| tr == r && (k < 2 || s <= row_limit));
+            let c_ok = col_order
+                .iter()
+                .enumerate()
+                .any(|(k, &(s, tc))| tc == c && (k < 2 || s <= col_limit));
+            let protected = is_protected_tx(syntax, tx_type, eob_skip)
+                || (tx_type == TxType::Idtx && sparse)
+                || (r != InverseTransform2dDim::Identity && r == c)
+                || (r != InverseTransform2dDim::Identity
+                    && c != InverseTransform2dDim::Identity
+                    && r_ok
+                    && c_ok)
+                || (r != InverseTransform2dDim::Identity
+                    && c != InverseTransform2dDim::Identity
+                    && types
+                        .iter()
+                        .enumerate()
+                        .all(|(j, _)| !(cand_dims[j].0 == c && cand_dims[j].1 == r)));
+            if protected {
+                mask |= 1 << i;
+            } else if r == InverseTransform2dDim::Identity || c == InverseTransform2dDim::Identity {
+                let _ = id_1d.push((sep, i));
+            }
+        }
+        crate::sort_small_by(&mut id_1d, |a, b| a.0 < b.0);
+        let id_limit = id_1d.first().map_or(0.0, |&(s, _)| s * 1.15);
+        for (k, &(s, i)) in id_1d.iter().enumerate() {
+            if k < 2 || s <= id_limit {
+                mask |= 1 << i;
+            }
+        }
+        Ok(mask)
+    }
+
+    /// Analytical Level-0 RD proxy in sample Q24 units for one transform of the started block.
+    fn proxy_model_cost(
         &self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
         (block, [levels, dequant]): &mut (PrimaryBlock, [Vec<i32>; 2]),
+        ctx: &ProxyContext<'_>,
     ) -> core::result::Result<Option<u128>, TileWriterError> {
         let (params, forward, coeffs) = self.primary(syntax, tx, block)?;
         let len = coeffs.len();
         let mut user_4x4 = [0u8; 16];
-        let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
+        let rdoq_block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let lambda_q8 = self.coeff_lambda_q8(tx)?;
-        let quantizer = block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
+        let tcq_2d = ctx.tcq_frame && tx_class(tx.tx_type as usize) == TransformClass::TwoD;
+        let quantizer = rdoq_block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
         levels.resize(len, 0);
         if dequant.len() < len {
             dequant.resize(len, 0);
@@ -172,34 +620,219 @@ impl SourceResidualCoder<'_> {
                 dequant_slice,
             )
             .map_err(kernel)?;
+        let dq = Quantizer::dq_denom_without_tcq(ctx.log2_w, ctx.log2_h);
+        let dq_sq_4 = 4 * u128::from(dq) * u128::from(dq);
+        let (_, _, mean_gain) = kernel_gain_bounds(tx.tx_type, ctx.log2_w, ctx.log2_h, ctx.use_ddt);
+        let gain_q16 = (mean_gain * 65536.0).round().max(1.0) as u128;
         let parity = syntax
             .parity_hiding(tx)
             .filter(|_| nonzero >= ParityHiding::MIN_AC as usize);
         let moved = hide::<CdfCoeffRates>(
             parity,
-            (&block, coeffs, lambda_q8),
+            (&rdoq_block, coeffs, lambda_q8),
             None,
             (levels, dequant_slice),
         )?;
-        let eob = match nonzero {
-            0 => 0,
+        if nonzero == 0 {
+            if tx.tx_type != TxType::DctDct {
+                return Ok(None);
+            }
+            let scaled_err_q16 = (u128::from(error) * gain_q16).saturating_add_signed(moved);
+            let rd =
+                (scaled_err_q16 + u128::from(lambda_q8) * u128::from(ctx.skip_zero_bits)) * dq_sq_4;
+            return Ok(Some(rd));
+        }
+        let eob_nz = match nonzero {
             1 if levels[0] != 0 => 1,
             _ => eob(syntax.samples.backend(), tx, levels)?,
         };
-        if eob > 0
-            && syntax
-                .inferred_luma_tx_type(tx, eob)?
-                .is_some_and(|t| t != tx.tx_type)
-        {
+        let mut type_cost_for =
+            |cand_eob: usize| -> core::result::Result<Option<u32>, TileWriterError> {
+                if cand_eob > 0
+                    && syntax
+                        .inferred_luma_tx_type(tx, cand_eob)?
+                        .is_some_and(|t| t != tx.tx_type)
+                {
+                    return Ok(None);
+                }
+                if self.lossless || ctx.fsc {
+                    return Ok(Some(0));
+                }
+                let Some(costs) = ctx.type_costs else {
+                    return Ok(Some(0));
+                };
+                let cost = match costs {
+                    TypeCostTable::Intra(c) => {
+                        if cand_eob == 1 {
+                            0
+                        } else {
+                            c[tx.tx_type as usize]
+                        }
+                    }
+                    TypeCostTable::Inter(c) => {
+                        if cand_eob == 1
+                            && syntax.inferred_luma_tx_type(tx, 1)? == Some(TxType::DctDct)
+                        {
+                            0
+                        } else {
+                            let (adj_w, adj_h) = (ctx.log2_w.min(5), ctx.log2_h.min(5));
+                            let max_diag = (1usize << adj_w) + (1usize << adj_h) - 4;
+                            let p = cand_eob - 1;
+                            let eoby = p >> adj_w;
+                            let diag = (p - (eoby << adj_w)) + eoby;
+                            let diag_ctx = if diag < 2 {
+                                1
+                            } else if diag > max_diag {
+                                2
+                            } else {
+                                0
+                            };
+                            c[diag_ctx][tx.tx_type as usize]
+                        }
+                    }
+                };
+                Ok((cost != u32::MAX).then_some(cost))
+            };
+        let scan = coefficient_scan(tx)?;
+        let Some(type_cost) = type_cost_for(eob_nz)? else {
             return Ok(None);
+        };
+        let scaled_err_q16 = (u128::from(error) * gain_q16).saturating_add_signed(moved);
+        let adj_w = ctx.log2_w.min(5);
+        let w_stride = 1usize << adj_w;
+        let w_mask = w_stride - 1;
+        let h_limit = levels.len() >> adj_w;
+        let class = tx_class(tx.tx_type as usize);
+        let tcq_shift = u32::from(syntax.uses_tcq(tx));
+        let mut hr_level_avg = 0u32;
+        let mut mag_bits = 0u64;
+        let mut zero_bits = 0u64;
+        for (idx, &pos_u16) in scan[..eob_nz].iter().enumerate() {
+            let pos = usize::from(pos_u16);
+            let row = pos >> adj_w;
+            let col = pos & w_mask;
+            let right = if col + 1 < w_stride {
+                levels[pos + 1].unsigned_abs().min(3)
+            } else {
+                0
+            };
+            let down = if row + 1 < h_limit {
+                levels[pos + w_stride].unsigned_abs().min(3)
+            } else {
+                0
+            };
+            let diag_nb = if col + 1 < w_stride && row + 1 < h_limit {
+                levels[pos + w_stride + 1].unsigned_abs().min(3)
+            } else {
+                0
+            };
+            let right2 = if col + 2 < w_stride {
+                levels[pos + 2].unsigned_abs().min(3)
+            } else {
+                0
+            };
+            let down2 = if row + 2 < h_limit {
+                levels[pos + (w_stride << 1)].unsigned_abs().min(3)
+            } else {
+                0
+            };
+            let local_mag = right + down + diag_nb + right2 + down2;
+            let tier = if local_mag == 0 {
+                0
+            } else if local_mag <= 6 {
+                1
+            } else {
+                2
+            };
+            let is_lf = match class {
+                TransformClass::TwoD => row + col < 4,
+                TransformClass::Horizontal => col < 2,
+                TransformClass::Vertical => row < 2,
+            };
+            let is_last = idx + 1 == eob_nz;
+            let base = if is_last {
+                &ctx.tables.eob[usize::from(!is_lf)]
+            } else {
+                let band = match (class == TransformClass::TwoD, is_lf) {
+                    (true, true) => 0,
+                    (true, false) => {
+                        if row + col >= 8 {
+                            2
+                        } else {
+                            1
+                        }
+                    }
+                    (false, true) => 3,
+                    (false, false) => 4,
+                };
+                &ctx.tables.base[band][tier]
+            };
+            let abs = levels[pos].unsigned_abs();
+            if abs == 0 {
+                zero_bits += u64::from(base[0]);
+                continue;
+            }
+            let base_lim = if is_lf { 4u32 } else { 2u32 };
+            let br_row = &ctx.tables.br[usize::from(!is_lf)][tier];
+            if abs <= base_lim {
+                mag_bits += u64::from(base[abs as usize]) + 256;
+            } else {
+                let th = base_lim + 1;
+                let max_level = if is_lf { 18 } else { 16 } - tcq_shift;
+                let mut cost = u64::from(base[th as usize]) + 256;
+                if abs < max_level {
+                    let mut rem = abs - th;
+                    for _ in 0..4 {
+                        if rem < 3 {
+                            cost += u64::from(br_row[rem as usize]);
+                            break;
+                        }
+                        cost += u64::from(br_row[3]);
+                        rem -= 3;
+                    }
+                } else {
+                    let rem_x = (abs - max_level) >> tcq_shift;
+                    let rice_m = hr_level_avg.checked_ilog2().unwrap_or(0).clamp(1, 6);
+                    let rice_k = rice_m + 1;
+                    let c_max = (rice_m + 4).min(6);
+                    let quot = rem_x >> rice_m;
+                    let golomb_bits = if quot < c_max {
+                        (quot + 1).min(c_max) + rice_m
+                    } else {
+                        let shifted = rem_x - (c_max << rice_m) + (1 << rice_k);
+                        let length = shifted.ilog2();
+                        c_max
+                            + (length - rice_k + 1)
+                                .min(crate::encoder_syntax::MAX_GOLOMB_PREFIX_BITS)
+                            + length
+                    };
+                    hr_level_avg = (rem_x + hr_level_avg) >> 1;
+                    cost += 4 * u64::from(br_row[3]) + (u64::from(golomb_bits) << 8);
+                }
+                mag_bits += cost;
+            }
         }
-        let mut sink = RateSink::frozen();
-        let rate = block_rate(syntax, &mut sink, tx, levels, false, Some(eob))?;
-        if rate == Bits::IMPOSSIBLE {
-            return Ok(None);
+        let eob_pt = if eob_nz <= 2 {
+            eob_nz
+        } else {
+            (eob_nz - 1).ilog2() as usize + 2
+        };
+        let sym = (eob_pt - 1).min(7);
+        let mut eob_bits = ctx.skip_nonzero_bits + ctx.eob_pt_costs[sym];
+        if ctx.eob_multisize >= 4 && sym == 7 {
+            eob_bits += if ctx.eob_multisize == 4 { 256 } else { 512 };
         }
-        let error = u128::try_from((i128::from(error) << 16) + moved).unwrap_or(0);
-        Ok(Some(error + u128::from(lambda_q8) * u128::from(rate.0)))
+        if eob_pt >= 3 {
+            let offset = eob_nz - ((1 << (eob_pt - 2)) + 1);
+            let high = eob_pt - 3;
+            eob_bits += ctx.eob_extra_costs[(offset >> high) & 1] + (u64::from(high as u32) << 8);
+        }
+        let rate_q8 = eob_bits + mag_bits + zero_bits + u64::from(type_cost);
+        let mut rd = (scaled_err_q16 + u128::from(lambda_q8) * u128::from(rate_q8)) * dq_sq_4;
+        if tcq_2d {
+            rd = rd * 95 / 100;
+        }
+        Ok(Some(rd))
     }
 
     /// The `trials` secondary transforms of the started block `tx` whose outputs
@@ -299,9 +932,22 @@ impl SourceResidualCoder<'_> {
             (Some((_, error)), Some(energy)) => {
                 let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
                 let dq = i64::from(Quantizer::dq_denom_without_tcq(log2_w, log2_h));
-                let error = energy.saturating_add_signed(error * dq * dq / 64);
-                let rounding = energy / 128 + (1 << (log2_w + log2_h)) / 4;
-                (error / 8 * 7).saturating_sub(rounding)
+                let (min_gain, max_gain, _) =
+                    kernel_gain_bounds(tx.tx_type, log2_w, log2_h, syntax.uses_ddt());
+                let ratio_q16 = ((min_gain / max_gain) * 65536.0).floor().max(0.0) as u64;
+                let err_gain_q16 = if error <= 0 {
+                    (min_gain * 65536.0).ceil()
+                } else {
+                    (min_gain * 65536.0).floor()
+                }
+                .max(0.0) as i64;
+                let scaled_energy = (u128::from(energy) * u128::from(ratio_q16)) >> 16;
+                let scaled_err = i128::from(error) * i128::from(dq * dq) * i128::from(err_gain_q16)
+                    / (64 * 65536);
+                let sse_est =
+                    u64::try_from((scaled_energy as i128 + scaled_err).max(0)).unwrap_or(u64::MAX);
+                let rounding = energy / 128 + (1 << (log2_w + log2_h)) / 4 + 8;
+                (sse_est / 8 * 7).saturating_sub(rounding)
             }
             _ => 0,
         };
