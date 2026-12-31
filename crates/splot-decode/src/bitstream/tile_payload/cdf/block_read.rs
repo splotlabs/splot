@@ -201,20 +201,16 @@ impl TileCdfSubset {
 fn annotate_symbol(symbols: &SymbolDecoder<'_>, selector: TileCdfSelector) {
     use {TileCdfSelector as S, splot_core::symbol::EntropySyntax};
     let (key, context, values) = match selector {
-        S::Skip { ctx } => ("skip", "ctx", [ctx as u16, 0, 0]),
-        S::Intrabc { ctx } => ("intrabc", "ctx", [ctx as u16, 0, 0]),
-        S::UseDip { ctx } => ("use_dip", "ctx", [ctx as u16, 0, 0]),
-        S::UseAmvd { index, ctx } => ("use_amvd", "index,ctx", [index as u16, ctx as u16, 0]),
-        S::MrlIndex { ctx } => ("mrl_index", "ctx", [ctx as u16, 0, 0]),
-        S::MrlSecIndex { ctx } => ("mrl_sec_index", "ctx", [ctx as u16, 0, 0]),
-        S::IsCfl { ctx } => ("is_cfl", "ctx", [ctx as u16, 0, 0]),
-        S::FscMode { ctx, bsize_group } => (
-            "fsc_mode",
-            "ctx,bsize_group",
-            [ctx as u16, bsize_group as u16, 0],
-        ),
-        S::UseExtendWarp { ctx } => ("use_extend_warp", "ctx", [ctx as u16, 0, 0]),
-        S::UseLocalWarp { ctx } => ("use_local_warp", "ctx", [ctx as u16, 0, 0]),
+        S::Skip { ctx } => ("skip", "ctx", [ctx, 0, 0]),
+        S::Intrabc { ctx } => ("intrabc", "ctx", [ctx, 0, 0]),
+        S::UseDip { ctx } => ("use_dip", "ctx", [ctx, 0, 0]),
+        S::UseAmvd { index, ctx } => ("use_amvd", "index,ctx", [index, ctx, 0]),
+        S::MrlIndex { ctx } => ("mrl_index", "ctx", [ctx, 0, 0]),
+        S::MrlSecIndex { ctx } => ("mrl_sec_index", "ctx", [ctx, 0, 0]),
+        S::IsCfl { ctx } => ("is_cfl", "ctx", [ctx, 0, 0]),
+        S::FscMode { ctx, bsize_group } => ("fsc_mode", "ctx,bsize_group", [ctx, bsize_group, 0]),
+        S::UseExtendWarp { ctx } => ("use_extend_warp", "ctx", [ctx, 0, 0]),
+        S::UseLocalWarp { ctx } => ("use_local_warp", "ctx", [ctx, 0, 0]),
         S::UseDpcmY => ("use_dpcm_y", "", [0; 3]),
         S::UseDpcmUv => ("use_dpcm_uv", "", [0; 3]),
         S::SecTxType {
@@ -223,11 +219,11 @@ fn annotate_symbol(symbols: &SymbolDecoder<'_>, selector: TileCdfSelector) {
         } => (
             "sec_tx_type",
             "is_inter,tx_size_sqr",
-            [is_inter as u16, tx_size_sqr as u16, 0],
+            [is_inter, tx_size_sqr, 0],
         ),
         _ => return,
     };
-    symbols.annotate_entropy(EntropySyntax::new(key, context, values));
+    symbols.annotate_entropy(EntropySyntax::new(key, context, values.map(|v| v as u16)));
 }
 
 /// Trusted read of a decoder-owned row in the tile's update mode.

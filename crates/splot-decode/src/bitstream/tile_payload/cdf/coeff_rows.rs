@@ -3,16 +3,7 @@
 
 //! Coefficient base/base-EOB/base-range and IDTX CDF rows.
 
-use splot_core::tables::cdf::{
-    DEFAULT_COEFF_BASE_BOB_CDF, DEFAULT_COEFF_BASE_CDF, DEFAULT_COEFF_BASE_EOB_CDF,
-    DEFAULT_COEFF_BASE_EOB_UV_CDF, DEFAULT_COEFF_BASE_IDTX_CDF, DEFAULT_COEFF_BASE_LF_CDF,
-    DEFAULT_COEFF_BASE_LF_EOB_CDF, DEFAULT_COEFF_BASE_LF_EOB_UV_CDF, DEFAULT_COEFF_BASE_LF_UV_CDF,
-    DEFAULT_COEFF_BASE_PH_CDF, DEFAULT_COEFF_BASE_UV_CDF, DEFAULT_COEFF_BR_CDF,
-    DEFAULT_COEFF_BR_IDTX_CDF, DEFAULT_COEFF_BR_LF_CDF, DEFAULT_COEFF_BR_UV_CDF,
-    DEFAULT_DC_SIGN_CDF, DEFAULT_EOB_EXTRA_CDF, DEFAULT_EOB_PT_16_CDF, DEFAULT_EOB_PT_32_CDF,
-    DEFAULT_EOB_PT_64_CDF, DEFAULT_EOB_PT_128_CDF, DEFAULT_EOB_PT_256_CDF, DEFAULT_EOB_PT_512_CDF,
-    DEFAULT_EOB_PT_1024_CDF, DEFAULT_IDTX_SIGN_CDF, DEFAULT_TXB_SKIP_CDF, DEFAULT_V_TXB_SKIP_CDF,
-};
+use splot_core::tables::cdf as d;
 
 use super::block_read::row_at;
 use super::coeff_context::CoeffBaseSelection;
@@ -56,33 +47,33 @@ cdf_rows! {
     /// Coefficient CDF rows initialized from `Default_*_Cdf` for q context `q`.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct CoeffCdfRows[CoeffCdfElement](q: CoeffCdfQContext) {
-        txb_skip[PLANE_TYPES][TX_SIZE_CONTEXTS][TXB_SKIP_CONTEXTS]: CDF_ROW_LEN = DEFAULT_TXB_SKIP_CDF[q.index()],
-        v_txb_skip[V_TXB_SKIP_CONTEXTS]: CDF_ROW_LEN = DEFAULT_V_TXB_SKIP_CDF[q.index()],
-        eob_extra: CDF_ROW_LEN = DEFAULT_EOB_EXTRA_CDF[q.index()],
-        eob_pt_16[EOB_PLANE_CTXS]: 6 = DEFAULT_EOB_PT_16_CDF[q.index()],
-        eob_pt_32[EOB_PLANE_CTXS]: 7 = DEFAULT_EOB_PT_32_CDF[q.index()],
-        eob_pt_64[EOB_PLANE_CTXS]: 8 = DEFAULT_EOB_PT_64_CDF[q.index()],
-        eob_pt_128[EOB_PLANE_CTXS]: 9 = DEFAULT_EOB_PT_128_CDF[q.index()],
-        eob_pt_256[EOB_PLANE_CTXS]: 9 = DEFAULT_EOB_PT_256_CDF[q.index()],
-        eob_pt_512[EOB_PLANE_CTXS]: 9 = DEFAULT_EOB_PT_512_CDF[q.index()],
-        eob_pt_1024[EOB_PLANE_CTXS]: 9 = DEFAULT_EOB_PT_1024_CDF[q.index()],
-        dc_sign[PLANE_TYPES][DC_SIGN_GROUPS][DC_SIGN_CONTEXTS]: CDF_ROW_LEN = DEFAULT_DC_SIGN_CDF[q.index()],
-        coeff_base[TX_SIZE_CONTEXTS][COEFF_BASE_CONTEXTS][COEFF_BASE_TCQ_CONTEXTS]: COEFF_BASE_ROW_LEN = DEFAULT_COEFF_BASE_CDF[q.index()],
-        coeff_base_ph[COEFF_BASE_PH_CONTEXTS]: COEFF_BASE_ROW_LEN = DEFAULT_COEFF_BASE_PH_CDF[q.index()],
-        coeff_base_uv[COEFF_BASE_UV_CONTEXTS]: COEFF_BASE_ROW_LEN = DEFAULT_COEFF_BASE_UV_CDF[q.index()],
-        coeff_base_lf[TX_SIZE_CONTEXTS][COEFF_BASE_LF_CONTEXTS][COEFF_BASE_TCQ_CONTEXTS]: COEFF_BASE_LF_ROW_LEN = DEFAULT_COEFF_BASE_LF_CDF[q.index()],
-        coeff_base_lf_uv[COEFF_BASE_LF_UV_CONTEXTS]: COEFF_BASE_LF_ROW_LEN = DEFAULT_COEFF_BASE_LF_UV_CDF[q.index()],
-        coeff_base_eob[TX_SIZE_CONTEXTS][COEFF_BASE_EOB_CONTEXTS]: COEFF_BASE_EOB_ROW_LEN = DEFAULT_COEFF_BASE_EOB_CDF[q.index()],
-        coeff_base_eob_uv[COEFF_BASE_EOB_CONTEXTS]: COEFF_BASE_EOB_ROW_LEN = DEFAULT_COEFF_BASE_EOB_UV_CDF[q.index()],
-        coeff_base_bob[FSC_TX_SIZE_CONTEXTS][COEFF_BASE_BOB_CONTEXTS]: COEFF_BASE_BOB_ROW_LEN = DEFAULT_COEFF_BASE_BOB_CDF[q.index()],
-        coeff_base_idtx[FSC_TX_SIZE_CONTEXTS][IDTX_SIG_COEF_CONTEXTS]: COEFF_BASE_ROW_LEN = DEFAULT_COEFF_BASE_IDTX_CDF[q.index()],
-        coeff_base_lf_eob[TX_SIZE_CONTEXTS][COEFF_BASE_EOB_CONTEXTS]: COEFF_BASE_LF_EOB_ROW_LEN = DEFAULT_COEFF_BASE_LF_EOB_CDF[q.index()],
-        coeff_base_lf_eob_uv[COEFF_BASE_EOB_CONTEXTS]: COEFF_BASE_LF_EOB_ROW_LEN = DEFAULT_COEFF_BASE_LF_EOB_UV_CDF[q.index()],
-        coeff_br[COEFF_BR_CONTEXTS]: COEFF_BR_ROW_LEN = DEFAULT_COEFF_BR_CDF[q.index()],
-        coeff_br_uv[COEFF_BR_UV_CONTEXTS]: COEFF_BR_ROW_LEN = DEFAULT_COEFF_BR_UV_CDF[q.index()],
-        coeff_br_lf[COEFF_BR_LF_CONTEXTS]: COEFF_BR_ROW_LEN = DEFAULT_COEFF_BR_LF_CDF[q.index()],
-        coeff_br_idtx[FSC_TX_SIZE_CONTEXTS][IDTX_LEVEL_CONTEXTS]: COEFF_BR_ROW_LEN = DEFAULT_COEFF_BR_IDTX_CDF[q.index()],
-        idtx_sign[FSC_TX_SIZE_CONTEXTS][IDTX_SIGN_CONTEXTS]: IDTX_SIGN_ROW_LEN = DEFAULT_IDTX_SIGN_CDF[q.index()],
+        txb_skip[PLANE_TYPES][TX_SIZE_CONTEXTS][TXB_SKIP_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_TXB_SKIP_CDF[q.index()],
+        v_txb_skip[V_TXB_SKIP_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_V_TXB_SKIP_CDF[q.index()],
+        eob_extra: CDF_ROW_LEN = d::DEFAULT_EOB_EXTRA_CDF[q.index()],
+        eob_pt_16[EOB_PLANE_CTXS]: 6 = d::DEFAULT_EOB_PT_16_CDF[q.index()],
+        eob_pt_32[EOB_PLANE_CTXS]: 7 = d::DEFAULT_EOB_PT_32_CDF[q.index()],
+        eob_pt_64[EOB_PLANE_CTXS]: 8 = d::DEFAULT_EOB_PT_64_CDF[q.index()],
+        eob_pt_128[EOB_PLANE_CTXS]: 9 = d::DEFAULT_EOB_PT_128_CDF[q.index()],
+        eob_pt_256[EOB_PLANE_CTXS]: 9 = d::DEFAULT_EOB_PT_256_CDF[q.index()],
+        eob_pt_512[EOB_PLANE_CTXS]: 9 = d::DEFAULT_EOB_PT_512_CDF[q.index()],
+        eob_pt_1024[EOB_PLANE_CTXS]: 9 = d::DEFAULT_EOB_PT_1024_CDF[q.index()],
+        dc_sign[PLANE_TYPES][DC_SIGN_GROUPS][DC_SIGN_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_DC_SIGN_CDF[q.index()],
+        coeff_base[TX_SIZE_CONTEXTS][COEFF_BASE_CONTEXTS][COEFF_BASE_TCQ_CONTEXTS]: COEFF_BASE_ROW_LEN = d::DEFAULT_COEFF_BASE_CDF[q.index()],
+        coeff_base_ph[COEFF_BASE_PH_CONTEXTS]: COEFF_BASE_ROW_LEN = d::DEFAULT_COEFF_BASE_PH_CDF[q.index()],
+        coeff_base_uv[COEFF_BASE_UV_CONTEXTS]: COEFF_BASE_ROW_LEN = d::DEFAULT_COEFF_BASE_UV_CDF[q.index()],
+        coeff_base_lf[TX_SIZE_CONTEXTS][COEFF_BASE_LF_CONTEXTS][COEFF_BASE_TCQ_CONTEXTS]: COEFF_BASE_LF_ROW_LEN = d::DEFAULT_COEFF_BASE_LF_CDF[q.index()],
+        coeff_base_lf_uv[COEFF_BASE_LF_UV_CONTEXTS]: COEFF_BASE_LF_ROW_LEN = d::DEFAULT_COEFF_BASE_LF_UV_CDF[q.index()],
+        coeff_base_eob[TX_SIZE_CONTEXTS][COEFF_BASE_EOB_CONTEXTS]: COEFF_BASE_EOB_ROW_LEN = d::DEFAULT_COEFF_BASE_EOB_CDF[q.index()],
+        coeff_base_eob_uv[COEFF_BASE_EOB_CONTEXTS]: COEFF_BASE_EOB_ROW_LEN = d::DEFAULT_COEFF_BASE_EOB_UV_CDF[q.index()],
+        coeff_base_bob[FSC_TX_SIZE_CONTEXTS][COEFF_BASE_BOB_CONTEXTS]: COEFF_BASE_BOB_ROW_LEN = d::DEFAULT_COEFF_BASE_BOB_CDF[q.index()],
+        coeff_base_idtx[FSC_TX_SIZE_CONTEXTS][IDTX_SIG_COEF_CONTEXTS]: COEFF_BASE_ROW_LEN = d::DEFAULT_COEFF_BASE_IDTX_CDF[q.index()],
+        coeff_base_lf_eob[TX_SIZE_CONTEXTS][COEFF_BASE_EOB_CONTEXTS]: COEFF_BASE_LF_EOB_ROW_LEN = d::DEFAULT_COEFF_BASE_LF_EOB_CDF[q.index()],
+        coeff_base_lf_eob_uv[COEFF_BASE_EOB_CONTEXTS]: COEFF_BASE_LF_EOB_ROW_LEN = d::DEFAULT_COEFF_BASE_LF_EOB_UV_CDF[q.index()],
+        coeff_br[COEFF_BR_CONTEXTS]: COEFF_BR_ROW_LEN = d::DEFAULT_COEFF_BR_CDF[q.index()],
+        coeff_br_uv[COEFF_BR_UV_CONTEXTS]: COEFF_BR_ROW_LEN = d::DEFAULT_COEFF_BR_UV_CDF[q.index()],
+        coeff_br_lf[COEFF_BR_LF_CONTEXTS]: COEFF_BR_ROW_LEN = d::DEFAULT_COEFF_BR_LF_CDF[q.index()],
+        coeff_br_idtx[FSC_TX_SIZE_CONTEXTS][IDTX_LEVEL_CONTEXTS]: COEFF_BR_ROW_LEN = d::DEFAULT_COEFF_BR_IDTX_CDF[q.index()],
+        idtx_sign[FSC_TX_SIZE_CONTEXTS][IDTX_SIGN_CONTEXTS]: IDTX_SIGN_ROW_LEN = d::DEFAULT_IDTX_SIGN_CDF[q.index()],
         ..
     }
 }
@@ -160,6 +151,11 @@ impl CoeffCdfRows {
     #[inline]
     pub fn row_mut(&mut self, selector: CoeffCdfSelector) -> Result<&mut [u16], TileCdfError> {
         use {CoeffCdfSelector as S, TileCdfArray as A};
+        macro_rules! r2 {
+            ($m:ident, $a:ident, $c:expr) => {
+                row2(self.$m(), A::$a, $c)?.as_mut_slice()
+            };
+        }
         Ok(match selector {
             #[cfg(test)]
             S::Base {
@@ -168,9 +164,9 @@ impl CoeffCdfRows {
                 tcq_ctx,
             } => row4(self.coeff_base(), A::CoeffBase, [tx_size, ctx, tcq_ctx])?.as_mut_slice(),
             #[cfg(test)]
-            S::BasePh { ctx } => row2(self.coeff_base_ph(), A::CoeffBasePh, ctx)?.as_mut_slice(),
+            S::BasePh { ctx } => r2!(coeff_base_ph, CoeffBasePh, ctx),
             #[cfg(test)]
-            S::BaseUv { ctx } => row2(self.coeff_base_uv(), A::CoeffBaseUv, ctx)?.as_mut_slice(),
+            S::BaseUv { ctx } => r2!(coeff_base_uv, CoeffBaseUv, ctx),
             #[cfg(test)]
             S::BaseLf {
                 tx_size,
@@ -183,15 +179,11 @@ impl CoeffCdfRows {
             )?
             .as_mut_slice(),
             #[cfg(test)]
-            S::BaseLfUv { ctx } => {
-                row2(self.coeff_base_lf_uv(), A::CoeffBaseLfUv, ctx)?.as_mut_slice()
-            }
+            S::BaseLfUv { ctx } => r2!(coeff_base_lf_uv, CoeffBaseLfUv, ctx),
             S::BaseEob { tx_size, ctx } => {
                 row_tx_ctx(self.coeff_base_eob(), A::CoeffBaseEob, tx_size, ctx)?
             }
-            S::BaseEobUv { ctx } => {
-                row2(self.coeff_base_eob_uv(), A::CoeffBaseEobUv, ctx)?.as_mut_slice()
-            }
+            S::BaseEobUv { ctx } => r2!(coeff_base_eob_uv, CoeffBaseEobUv, ctx),
             S::BaseBob { tx_size_ctx, ctx } => {
                 row_fsc_ctx(self.coeff_base_bob(), A::CoeffBaseBob, tx_size_ctx, ctx)?
             }
@@ -201,15 +193,13 @@ impl CoeffCdfRows {
             S::BaseLfEob { tx_size, ctx } => {
                 row_tx_ctx(self.coeff_base_lf_eob(), A::CoeffBaseLfEob, tx_size, ctx)?
             }
-            S::BaseLfEobUv { ctx } => {
-                row2(self.coeff_base_lf_eob_uv(), A::CoeffBaseLfEobUv, ctx)?.as_mut_slice()
-            }
+            S::BaseLfEobUv { ctx } => r2!(coeff_base_lf_eob_uv, CoeffBaseLfEobUv, ctx),
             #[cfg(test)]
-            S::Br { ctx } => row2(self.coeff_br(), A::CoeffBr, ctx)?.as_mut_slice(),
+            S::Br { ctx } => r2!(coeff_br, CoeffBr, ctx),
             #[cfg(test)]
-            S::BrUv { ctx } => row2(self.coeff_br_uv(), A::CoeffBrUv, ctx)?.as_mut_slice(),
+            S::BrUv { ctx } => r2!(coeff_br_uv, CoeffBrUv, ctx),
             #[cfg(test)]
-            S::BrLf { ctx } => row2(self.coeff_br_lf(), A::CoeffBrLf, ctx)?.as_mut_slice(),
+            S::BrLf { ctx } => r2!(coeff_br_lf, CoeffBrLf, ctx),
             S::BrIdtx { tx_size_ctx, ctx } => {
                 row_fsc_ctx(self.coeff_br_idtx(), A::CoeffBrIdtx, tx_size_ctx, ctx)?
             }

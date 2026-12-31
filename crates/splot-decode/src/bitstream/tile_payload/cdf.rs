@@ -17,25 +17,11 @@ pub(crate) mod partition_read;
 mod util;
 
 use core::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use splot_core::headers::frame::{MAX_CDEF_STRENGTH_SETS, floor_log2_u32};
 use splot_core::symbol::CdfUpdateMode;
-use splot_core::tables::cdf::{
-    DEFAULT_BRU_MODE_CDF, DEFAULT_CCSO_BLK_CDF, DEFAULT_CDEF_INDEX_MINUS1_WITH3_CDF,
-    DEFAULT_CDEF_INDEX_MINUS1_WITH4_CDF, DEFAULT_CDEF_INDEX_MINUS1_WITH5_CDF,
-    DEFAULT_CDEF_INDEX_MINUS1_WITH6_CDF, DEFAULT_CDEF_INDEX_MINUS1_WITH7_CDF,
-    DEFAULT_CDEF_INDEX_MINUS1_WITH8_CDF, DEFAULT_CDEF_INDEX0_CDF, DEFAULT_DELTA_Q_CDF,
-    DEFAULT_DO_EXT_PARTITION_CDF, DEFAULT_DO_SPLIT_CDF, DEFAULT_DO_SQUARE_SPLIT_CDF,
-    DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF, DEFAULT_FSC_MODE_CDF, DEFAULT_INTRABC_CDF,
-    DEFAULT_INTRABC_MODE_CDF, DEFAULT_INTRABC_PRECISION_CDF, DEFAULT_LOSSLESS_INTER_TX_TYPE_CDF,
-    DEFAULT_LOSSLESS_TX_SIZE_CDF, DEFAULT_MORPH_PRED_CDF, DEFAULT_MRL_INDEX_CDF,
-    DEFAULT_MRL_SEC_INDEX_CDF, DEFAULT_RECT_TYPE_CDF, DEFAULT_REGION_TYPE_CDF,
-    DEFAULT_SEG_ID_EXT_FLAG_CDF, DEFAULT_SEGMENT_ID_CDF, DEFAULT_SEGMENT_ID_EXT_CDF,
-    DEFAULT_SEGMENT_ID_PREDICTED_CDF, DEFAULT_TX_2OR3_PARTITION_TYPE_CDF,
-    DEFAULT_TX_DO_PARTITION_CDF, DEFAULT_TX_PARTITION_TYPE_CDF,
-    DEFAULT_TX_PARTITION_TYPE_REDUCED_CDF, DEFAULT_USE_GDF_CDF,
-};
+use splot_core::tables::cdf as d;
 
 pub use self::block_rows::{
     BlockCdfRows, COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN, COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN,
@@ -117,18 +103,25 @@ impl FrameCdfSubset {
         "Copies the frame CDFs for one tile." #[must_use] fn tile_copy(&self) -> TileCdfSubset => TileCdfSubset { rows: self.rows.clone() };
     }
     pub(crate) fn default_for_base_q(base_q_idx: u32) -> Self {
-        let mut rows = Box::new(DEFAULT_TILE_CDF_ROWS);
-        let q = CoeffCdfQContext::from_base_q_idx(base_q_idx).index();
-        if q > 0 {
-            rows.block.coeff = DEFAULT_COEFF_CDF_ROWS[q - 1];
+        let mut s = Self {
+            rows: Box::new(default_cdfs().tile),
+        };
+        if let Some(q) = CoeffCdfQContext::from_base_q_idx(base_q_idx)
+            .index()
+            .checked_sub(1)
+        {
+            s.rows.block.coeff = default_cdfs().coeff[q];
         }
-        Self { rows }
+        s
     }
     pub(crate) fn reset_to_defaults(&mut self, base_q_idx: u32) {
-        *self.rows = DEFAULT_TILE_CDF_ROWS;
-        let q = CoeffCdfQContext::from_base_q_idx(base_q_idx).index();
-        if q > 0 {
-            self.rows.block.coeff = DEFAULT_COEFF_CDF_ROWS[q - 1];
+        let d = default_cdfs();
+        *self.rows = d.tile;
+        if let Some(q) = CoeffCdfQContext::from_base_q_idx(base_q_idx)
+            .index()
+            .checked_sub(1)
+        {
+            self.rows.block.coeff = d.coeff[q];
         }
     }
     pub(crate) fn blend(&mut self, primary: &Self, saved: &Self) {
@@ -163,25 +156,12 @@ impl TileCdfSubset {
         })
     }
     fn stores_mut(&mut self) -> [&mut [u16]; 4] {
-        let TileCdfRows { store, block } = &mut *self.rows;
-        [
-            &mut block.coeff.store,
-            &mut block.store,
-            &mut block.read_mv.store,
-            store,
-        ]
+        self.rows.stores_mut()
     }
     /// Copies the parts of the row table that `differ` names from `other`, each of `part` entries.
     pub fn copy_parts(&mut self, other: &Self, part: usize, differ: impl Fn(usize) -> bool) {
-        let (base, _) = self.rows_span();
-        let TileCdfRows { store, block } = &*other.rows;
-        let from: [&[u16]; 4] = [
-            &block.coeff.store,
-            &block.store,
-            &block.read_mv.store,
-            store,
-        ];
-        for (to, from) in self.stores_mut().into_iter().zip(from) {
+        let base = self.rows_span().0;
+        for (to, from) in self.rows.stores_mut().into_iter().zip(other.rows.stores()) {
             let first = to.as_ptr().addr().wrapping_sub(base) / size_of::<u16>();
             for index in first / part..(first + to.len()).div_ceil(part) {
                 let entries = (index * part).saturating_sub(first)
@@ -208,10 +188,13 @@ impl TileCdfWorkUnitBoundary {
         frame_cdfs: Arc<FrameCdfSubset>,
         mut tile_cdfs: Option<TileCdfSubset>,
     ) -> Self {
-        if let Some(cdfs) = tile_cdfs.as_mut() {
-            cdfs.reset_from_frame(&frame_cdfs);
-        }
-        let tile_cdfs = tile_cdfs.unwrap_or_else(|| frame_cdfs.tile_copy());
+        let tile_cdfs = tile_cdfs.take().map_or_else(
+            || frame_cdfs.tile_copy(),
+            |mut c| {
+                c.reset_from_frame(&frame_cdfs);
+                c
+            },
+        );
         Self {
             update_mode,
             save_policy,
@@ -460,13 +443,14 @@ pub fn tile_cdf_save_policy(
     if input.enable_avg_cdf && input.avg_cdf_type {
         avg_cdf = tile_num < (1u32 << num_log2);
     } else {
-        if input.context_update_tile_id >= tile_count {
+        let context_update_tile_id = input.context_update_tile_id;
+        if context_update_tile_id >= tile_count {
             return Err(E::ContextUpdateTileOutOfRange {
-                context_update_tile_id: input.context_update_tile_id,
+                context_update_tile_id,
                 tile_count,
             });
         }
-        copy_cdf = tile_num == input.context_update_tile_id;
+        copy_cdf = tile_num == context_update_tile_id;
     }
     Ok(TileCdfSavePolicy {
         num_log2,
@@ -479,40 +463,40 @@ cdf_rows! {
     /// `Copy` so resetting a boxed table is one copy into place.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct TileCdfRows[TileCdfElement]() {
-        do_split[DO_SPLIT_PLANE_CONTEXTS][DO_SPLIT_CONTEXTS]: CDF_ROW_LEN = DEFAULT_DO_SPLIT_CDF,
-        do_ext_partition[DO_SPLIT_PLANE_CONTEXTS][DO_EXT_PARTITION_CONTEXTS]: CDF_ROW_LEN = DEFAULT_DO_EXT_PARTITION_CDF,
-        do_square_split[DO_SPLIT_PLANE_CONTEXTS][DO_SQUARE_SPLIT_CONTEXTS]: CDF_ROW_LEN = DEFAULT_DO_SQUARE_SPLIT_CDF,
-        rect_type[DO_SPLIT_PLANE_CONTEXTS][RECT_TYPE_CONTEXTS]: CDF_ROW_LEN = DEFAULT_RECT_TYPE_CDF,
-        do_uneven_4way_partition[DO_SPLIT_PLANE_CONTEXTS][DO_UNEVEN_4WAY_PARTITION_CONTEXTS]: CDF_ROW_LEN = DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF,
-        tx_do_partition[TX_FSC_CONTEXTS][TX_IS_INTER_CONTEXTS][TXFM_SPLIT_GROUPS]: CDF_ROW_LEN = DEFAULT_TX_DO_PARTITION_CDF,
-        tx_2or3_partition_type[TX_FSC_CONTEXTS][TX_IS_INTER_CONTEXTS][TX_2OR3_PARTITION_TYPE_CONTEXTS]: CDF_ROW_LEN = DEFAULT_TX_2OR3_PARTITION_TYPE_CDF,
-        tx_partition_type[TX_FSC_CONTEXTS][TX_IS_INTER_CONTEXTS][TX_PARTITION_TYPE_CONTEXTS]: TX_PARTITION_TYPE_ROW_LEN = DEFAULT_TX_PARTITION_TYPE_CDF,
-        tx_partition_type_reduced[TX_FSC_CONTEXTS][TX_IS_INTER_CONTEXTS][TX_PARTITION_TYPE_CONTEXTS]: TX_PARTITION_TYPE_ROW_LEN = DEFAULT_TX_PARTITION_TYPE_REDUCED_CDF,
-        lossless_tx_size[LOSSLESS_TX_SIZE_GROUPS][LOSSLESS_TX_SIZE_IS_INTER_CONTEXTS]: CDF_ROW_LEN = DEFAULT_LOSSLESS_TX_SIZE_CDF,
-        lossless_inter_tx_type: CDF_ROW_LEN = DEFAULT_LOSSLESS_INTER_TX_TYPE_CDF,
-        delta_q: DELTA_Q_CDF_ROW_LEN = DEFAULT_DELTA_Q_CDF,
-        use_gdf: CDF_ROW_LEN = DEFAULT_USE_GDF_CDF,
-        bru_mode: 4 = DEFAULT_BRU_MODE_CDF,
-        cdef_index0[CDEF_STRENGTH_INDEX0_CONTEXTS]: CDF_ROW_LEN = DEFAULT_CDEF_INDEX0_CDF,
-        ccso_blk[CCSO_PLANES][CCSO_CONTEXTS]: CDF_ROW_LEN = DEFAULT_CCSO_BLK_CDF,
-        cdef_index_minus1_with3: CDEF_INDEX_MINUS1_WITH3_ROW_LEN = DEFAULT_CDEF_INDEX_MINUS1_WITH3_CDF,
-        cdef_index_minus1_with4: CDEF_INDEX_MINUS1_WITH4_ROW_LEN = DEFAULT_CDEF_INDEX_MINUS1_WITH4_CDF,
-        cdef_index_minus1_with5: CDEF_INDEX_MINUS1_WITH5_ROW_LEN = DEFAULT_CDEF_INDEX_MINUS1_WITH5_CDF,
-        cdef_index_minus1_with6: CDEF_INDEX_MINUS1_WITH6_ROW_LEN = DEFAULT_CDEF_INDEX_MINUS1_WITH6_CDF,
-        cdef_index_minus1_with7: CDEF_INDEX_MINUS1_WITH7_ROW_LEN = DEFAULT_CDEF_INDEX_MINUS1_WITH7_CDF,
-        cdef_index_minus1_with8: CDEF_INDEX_MINUS1_WITH8_ROW_LEN = DEFAULT_CDEF_INDEX_MINUS1_WITH8_CDF,
-        intrabc[INTRABC_CONTEXTS]: CDF_ROW_LEN = DEFAULT_INTRABC_CDF,
-        intrabc_mode: CDF_ROW_LEN = DEFAULT_INTRABC_MODE_CDF,
-        intrabc_precision: CDF_ROW_LEN = DEFAULT_INTRABC_PRECISION_CDF,
-        morph_pred[MORPH_PRED_CONTEXTS]: CDF_ROW_LEN = DEFAULT_MORPH_PRED_CDF,
-        fsc_mode[FSC_MODE_CONTEXTS][FSC_BSIZE_CONTEXTS]: CDF_ROW_LEN = DEFAULT_FSC_MODE_CDF,
-        mrl_index[MRL_INDEX_CONTEXTS]: MRL_INDEX_ROW_LEN = DEFAULT_MRL_INDEX_CDF,
-        mrl_sec_index[MRL_INDEX_CONTEXTS]: MRL_SEC_INDEX_ROW_LEN = DEFAULT_MRL_SEC_INDEX_CDF,
-        seg_id_ext_flag[SEGMENT_ID_CONTEXTS]: SEG_ID_EXT_FLAG_ROW_LEN = DEFAULT_SEG_ID_EXT_FLAG_CDF,
-        segment_id[SEGMENT_ID_CONTEXTS]: SEGMENT_ID_ROW_LEN = DEFAULT_SEGMENT_ID_CDF,
-        segment_id_ext[SEGMENT_ID_CONTEXTS]: SEGMENT_ID_ROW_LEN = DEFAULT_SEGMENT_ID_EXT_CDF,
-        segment_id_predicted[SEGMENT_ID_CONTEXTS]: CDF_ROW_LEN = DEFAULT_SEGMENT_ID_PREDICTED_CDF,
-        region_type[INTER_SDP_BSIZE_GROUPS]: CDF_ROW_LEN = DEFAULT_REGION_TYPE_CDF,
+        do_split[DO_SPLIT_PLANE_CONTEXTS][DO_SPLIT_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_DO_SPLIT_CDF,
+        do_ext_partition[DO_SPLIT_PLANE_CONTEXTS][DO_EXT_PARTITION_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_DO_EXT_PARTITION_CDF,
+        do_square_split[DO_SPLIT_PLANE_CONTEXTS][DO_SQUARE_SPLIT_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_DO_SQUARE_SPLIT_CDF,
+        rect_type[DO_SPLIT_PLANE_CONTEXTS][RECT_TYPE_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_RECT_TYPE_CDF,
+        do_uneven_4way_partition[DO_SPLIT_PLANE_CONTEXTS][DO_UNEVEN_4WAY_PARTITION_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF,
+        tx_do_partition[TX_FSC_CONTEXTS][TX_IS_INTER_CONTEXTS][TXFM_SPLIT_GROUPS]: CDF_ROW_LEN = d::DEFAULT_TX_DO_PARTITION_CDF,
+        tx_2or3_partition_type[TX_FSC_CONTEXTS][TX_IS_INTER_CONTEXTS][TX_2OR3_PARTITION_TYPE_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_TX_2OR3_PARTITION_TYPE_CDF,
+        tx_partition_type[TX_FSC_CONTEXTS][TX_IS_INTER_CONTEXTS][TX_PARTITION_TYPE_CONTEXTS]: TX_PARTITION_TYPE_ROW_LEN = d::DEFAULT_TX_PARTITION_TYPE_CDF,
+        tx_partition_type_reduced[TX_FSC_CONTEXTS][TX_IS_INTER_CONTEXTS][TX_PARTITION_TYPE_CONTEXTS]: TX_PARTITION_TYPE_ROW_LEN = d::DEFAULT_TX_PARTITION_TYPE_REDUCED_CDF,
+        lossless_tx_size[LOSSLESS_TX_SIZE_GROUPS][LOSSLESS_TX_SIZE_IS_INTER_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_LOSSLESS_TX_SIZE_CDF,
+        lossless_inter_tx_type: CDF_ROW_LEN = d::DEFAULT_LOSSLESS_INTER_TX_TYPE_CDF,
+        delta_q: DELTA_Q_CDF_ROW_LEN = d::DEFAULT_DELTA_Q_CDF,
+        use_gdf: CDF_ROW_LEN = d::DEFAULT_USE_GDF_CDF,
+        bru_mode: 4 = d::DEFAULT_BRU_MODE_CDF,
+        cdef_index0[CDEF_STRENGTH_INDEX0_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_CDEF_INDEX0_CDF,
+        ccso_blk[CCSO_PLANES][CCSO_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_CCSO_BLK_CDF,
+        cdef_index_minus1_with3: CDEF_INDEX_MINUS1_WITH3_ROW_LEN = d::DEFAULT_CDEF_INDEX_MINUS1_WITH3_CDF,
+        cdef_index_minus1_with4: CDEF_INDEX_MINUS1_WITH4_ROW_LEN = d::DEFAULT_CDEF_INDEX_MINUS1_WITH4_CDF,
+        cdef_index_minus1_with5: CDEF_INDEX_MINUS1_WITH5_ROW_LEN = d::DEFAULT_CDEF_INDEX_MINUS1_WITH5_CDF,
+        cdef_index_minus1_with6: CDEF_INDEX_MINUS1_WITH6_ROW_LEN = d::DEFAULT_CDEF_INDEX_MINUS1_WITH6_CDF,
+        cdef_index_minus1_with7: CDEF_INDEX_MINUS1_WITH7_ROW_LEN = d::DEFAULT_CDEF_INDEX_MINUS1_WITH7_CDF,
+        cdef_index_minus1_with8: CDEF_INDEX_MINUS1_WITH8_ROW_LEN = d::DEFAULT_CDEF_INDEX_MINUS1_WITH8_CDF,
+        intrabc[INTRABC_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_INTRABC_CDF,
+        intrabc_mode: CDF_ROW_LEN = d::DEFAULT_INTRABC_MODE_CDF,
+        intrabc_precision: CDF_ROW_LEN = d::DEFAULT_INTRABC_PRECISION_CDF,
+        morph_pred[MORPH_PRED_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_MORPH_PRED_CDF,
+        fsc_mode[FSC_MODE_CONTEXTS][FSC_BSIZE_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_FSC_MODE_CDF,
+        mrl_index[MRL_INDEX_CONTEXTS]: MRL_INDEX_ROW_LEN = d::DEFAULT_MRL_INDEX_CDF,
+        mrl_sec_index[MRL_INDEX_CONTEXTS]: MRL_SEC_INDEX_ROW_LEN = d::DEFAULT_MRL_SEC_INDEX_CDF,
+        seg_id_ext_flag[SEGMENT_ID_CONTEXTS]: SEG_ID_EXT_FLAG_ROW_LEN = d::DEFAULT_SEG_ID_EXT_FLAG_CDF,
+        segment_id[SEGMENT_ID_CONTEXTS]: SEGMENT_ID_ROW_LEN = d::DEFAULT_SEGMENT_ID_CDF,
+        segment_id_ext[SEGMENT_ID_CONTEXTS]: SEGMENT_ID_ROW_LEN = d::DEFAULT_SEGMENT_ID_EXT_CDF,
+        segment_id_predicted[SEGMENT_ID_CONTEXTS]: CDF_ROW_LEN = d::DEFAULT_SEGMENT_ID_PREDICTED_CDF,
+        region_type[INTER_SDP_BSIZE_GROUPS]: CDF_ROW_LEN = d::DEFAULT_REGION_TYPE_CDF,
         ..
         block: BlockCdfRows = BlockCdfRows::from_defaults(),
     }
@@ -558,14 +542,175 @@ macro_rules! tile_row_match {
     };
 }
 
-static DEFAULT_TILE_CDF_ROWS: TileCdfRows = TileCdfRows::from_defaults();
-static DEFAULT_COEFF_CDF_ROWS: [CoeffCdfRows; 3] = [
-    CoeffCdfRows::from_defaults(CoeffCdfQContext::Q1),
-    CoeffCdfRows::from_defaults(CoeffCdfQContext::Q2),
-    CoeffCdfRows::from_defaults(CoeffCdfQContext::Q3),
-];
+const ENTRY_OFFS: [usize; 5] = {
+    let l = [
+        CoeffCdfRows::STORE_LEN,
+        BlockCdfRows::STORE_LEN,
+        block_rows::MvCdfRows::STORE_LEN,
+        TileCdfRows::STORE_LEN,
+    ];
+    [
+        0,
+        l[0],
+        l[0] + l[1],
+        l[0] + l[1] + l[2],
+        l[0] + l[1] + l[2] + l[3],
+    ]
+};
+pub_structs! { struct DefaultCdfs { tile: TileCdfRows, coeff: [CoeffCdfRows; 3], entries: [layout::Entry; ENTRY_OFFS[4]] } }
+impl DefaultCdfs {
+    crate_getters! {
+        fn entries(&self) -> [&[layout::Entry]; 4] => core::array::from_fn(|i| &self.entries[ENTRY_OFFS[i]..ENTRY_OFFS[i + 1]]);
+    }
+}
+const fn emit_byte(out: &mut [u8], pos: &mut usize, b: u8) {
+    if !out.is_empty() {
+        out[*pos] = b;
+    }
+    *pos += 1;
+}
+const fn pack_store(out: &mut [u8], pos: &mut usize, src: &[u16], prev: &[u16]) {
+    let mut i = 0;
+    while i < src.len() {
+        let mut run = 0;
+        while i + run < src.len()
+            && run < 64
+            && src[i + run] == if prev.is_empty() { 0 } else { prev[i + run] }
+        {
+            run += 1;
+        }
+        if run > 0 {
+            emit_byte(out, pos, (run - 1) as u8);
+            i += run;
+            continue;
+        }
+        let (v, base) = (src[i], if prev.is_empty() { 0 } else { prev[i] });
+        let d = v as i32 - base as i32;
+        assert!(v <= 32768);
+        match d {
+            -31..=30 => emit_byte(out, pos, (d + 95) as u8),
+            _ if v == 0 => emit_byte(out, pos, 126),
+            _ if v == 16384 => emit_byte(out, pos, 127),
+            _ => {
+                emit_byte(out, pos, 0x80 | ((v - 1) >> 8) as u8);
+                emit_byte(out, pos, (v - 1) as u8);
+            }
+        }
+        i += 1;
+    }
+}
+const fn pack_default_cdfs(out: &mut [u8]) -> usize {
+    let (tile, mut pos) = (TileCdfRows::from_defaults(), 0);
+    let q1 = CoeffCdfRows::from_defaults(CoeffCdfQContext::Q1);
+    let q2 = CoeffCdfRows::from_defaults(CoeffCdfQContext::Q2);
+    let q3 = CoeffCdfRows::from_defaults(CoeffCdfQContext::Q3);
+    let pairs: [(&[u16], &[u16]); 7] = [
+        (&tile.block.coeff.store, &[]),
+        (&tile.block.store, &[]),
+        (&tile.block.read_mv.store, &[]),
+        (&tile.store, &[]),
+        (&q1.store, &tile.block.coeff.store),
+        (&q2.store, &q1.store),
+        (&q3.store, &q2.store),
+    ];
+    let mut i = 0;
+    while i < 7 {
+        pack_store(out, &mut pos, pairs[i].0, pairs[i].1);
+        i += 1;
+    }
+    pos
+}
+const PACKED_CDFS_LEN: usize = pack_default_cdfs(&mut []);
+static PACKED_CDFS: [u8; PACKED_CDFS_LEN] = {
+    let mut b = [0; PACKED_CDFS_LEN];
+    pack_default_cdfs(&mut b);
+    b
+};
+#[inline(never)]
+fn unpack_store(pos: &mut usize, dst: &mut [u16], prev: &[u16]) {
+    let (mut i, mut p) = (0, *pos);
+    while i < dst.len() {
+        let b = PACKED_CDFS[p];
+        p += 1;
+        if b < 64 {
+            let run = usize::from(b) + 1;
+            if !prev.is_empty() {
+                dst[i..i + run].copy_from_slice(&prev[i..i + run]);
+            }
+            i += run;
+        } else {
+            dst[i] = match b {
+                64..=125 => {
+                    (if prev.is_empty() {
+                        0
+                    } else {
+                        i32::from(prev[i])
+                    } + i32::from(b)
+                        - 95) as u16
+                }
+                126 => 0,
+                127 => 16384,
+                _ => {
+                    let lo = PACKED_CDFS[p];
+                    p += 1;
+                    ((u16::from(b & 0x7f) << 8) | u16::from(lo)) + 1
+                }
+            };
+            i += 1;
+        }
+    }
+    *pos = p;
+}
+fn default_cdfs() -> &'static DefaultCdfs {
+    static CDFS: LazyLock<Box<DefaultCdfs>> = LazyLock::new(|| {
+        let mut pos = 0;
+        let mut out = Box::new(DefaultCdfs {
+            tile: TileCdfRows::zeroed(),
+            coeff: [CoeffCdfRows::zeroed(); 3],
+            entries: [layout::Entry::Probability; ENTRY_OFFS[4]],
+        });
+        for s in out.tile.stores_mut() {
+            unpack_store(&mut pos, s, &[]);
+        }
+        let [c0, c1, c2] = &mut out.coeff;
+        unpack_store(&mut pos, &mut c0.store, &out.tile.block.coeff.store);
+        unpack_store(&mut pos, &mut c1.store, &c0.store);
+        unpack_store(&mut pos, &mut c2.store, &c1.store);
+        let b = [
+            &CoeffCdfRows::BOUNDS,
+            &BlockCdfRows::BOUNDS,
+            &block_rows::MvCdfRows::BOUNDS,
+            &TileCdfRows::BOUNDS,
+        ];
+        for i in 0..4 {
+            layout::fill_entries(b[i], &mut out.entries[ENTRY_OFFS[i]..ENTRY_OFFS[i + 1]]);
+        }
+        out
+    });
+    &CDFS
+}
 
 impl TileCdfRows {
+    crate_getters! {
+        fn stores(&self) -> [&[u16]; 4] => [&self.block.coeff.store, &self.block.store, &self.block.read_mv.store, &self.store];
+        fn stores_mut(&mut self) -> [&mut [u16]; 4] => [&mut self.block.coeff.store, &mut self.block.store, &mut self.block.read_mv.store, &mut self.store];
+        pub(super) fn blend(&mut self, p: &Self, s: &Self) {
+            for (((d, p), s), e) in self.stores_mut().into_iter().zip(p.stores()).zip(s.stores()).zip(default_cdfs().entries()) { util::blend_cdf_store(d, p, s, e); }
+        }
+        pub(super) fn scale_counts_for_frame_end_update(&mut self) {
+            for (d, e) in self.stores_mut().into_iter().zip(default_cdfs().entries()) { util::scale_cdf_store(d, e); }
+        }
+    }
+    pub(super) fn average<const EDGE: bool>(&mut self, tile: &Self, index: u32, shift: u8) {
+        for ((d, s), e) in self
+            .stores_mut()
+            .into_iter()
+            .zip(tile.stores())
+            .zip(default_cdfs().entries())
+        {
+            util::average::<EDGE>(d, s, e, index, shift);
+        }
+    }
     #[inline(always)]
     fn row_mut(&mut self, selector: TileCdfSelector) -> Result<&mut [u16], TileCdfError> {
         use {CdfSelectorAxis as X, TileCdfArray as A, TileCdfSelector as S};
@@ -585,35 +730,25 @@ impl TileCdfRows {
                     selected_cdf_row!(self.do_square_split()[p], ctx, A::DoSquareSplit, X::Ctx)
                 }
                 S::TxDoPartition { fsc_mode, is_inter, txfm_split_group } => {
-                    let f = checked_context(A::TxDoPartition, X::FscMode, fsc_mode, TX_FSC_CONTEXTS)?;
-                    let i = checked_context(A::TxDoPartition, X::IsInter, is_inter, TX_IS_INTER_CONTEXTS)?;
+                    let (f, i) = (checked_context(A::TxDoPartition, X::FscMode, fsc_mode, TX_FSC_CONTEXTS)?, checked_context(A::TxDoPartition, X::IsInter, is_inter, TX_IS_INTER_CONTEXTS)?);
                     selected_cdf_row!(self.tx_do_partition()[f][i], txfm_split_group, A::TxDoPartition, X::TxfmSplitGroup)
                 }
                 S::Tx2Or3PartitionType { fsc_mode, is_inter, ctx } => {
-                    let f = checked_context(A::Tx2Or3PartitionType, X::FscMode, fsc_mode, TX_FSC_CONTEXTS)?;
-                    let i = checked_context(A::Tx2Or3PartitionType, X::IsInter, is_inter, TX_IS_INTER_CONTEXTS)?;
+                    let (f, i) = (checked_context(A::Tx2Or3PartitionType, X::FscMode, fsc_mode, TX_FSC_CONTEXTS)?, checked_context(A::Tx2Or3PartitionType, X::IsInter, is_inter, TX_IS_INTER_CONTEXTS)?);
                     selected_cdf_row!(self.tx_2or3_partition_type()[f][i], ctx, A::Tx2Or3PartitionType, X::Ctx)
                 }
                 S::TxPartitionType { fsc_mode, is_inter, ctx, reduced } => {
                     let a = tx_partition_type_array(reduced);
-                    let f = checked_context(a, X::FscMode, fsc_mode, TX_FSC_CONTEXTS)?;
-                    let i = checked_context(a, X::IsInter, is_inter, TX_IS_INTER_CONTEXTS)?;
-                    let rows = if reduced { self.tx_partition_type_reduced() } else { self.tx_partition_type() };
-                    selected_cdf_row!(rows[f][i], ctx, a, X::Ctx)
+                    let (f, i) = (checked_context(a, X::FscMode, fsc_mode, TX_FSC_CONTEXTS)?, checked_context(a, X::IsInter, is_inter, TX_IS_INTER_CONTEXTS)?);
+                    selected_cdf_row!(if reduced { self.tx_partition_type_reduced() } else { self.tx_partition_type() }[f][i], ctx, a, X::Ctx)
                 }
-                S::CdefIndexMinus1 { strengths } => match strengths {
-                    3 => Ok(self.cdef_index_minus1_with3().as_mut_slice()),
-                    4 => Ok(self.cdef_index_minus1_with4().as_mut_slice()),
-                    5 => Ok(self.cdef_index_minus1_with5().as_mut_slice()),
-                    6 => Ok(self.cdef_index_minus1_with6().as_mut_slice()),
-                    7 => Ok(self.cdef_index_minus1_with7().as_mut_slice()),
-                    MAX_CDEF_STRENGTH_SETS => Ok(self.cdef_index_minus1_with8().as_mut_slice()),
-                    actual => Err(TileCdfError::selector_out_of_range(A::CdefIndexMinus1, X::Strengths, actual, MAX_CDEF_STRENGTH_SETS + 1)),
-                },
-                S::SegmentId { ctx, ext } => {
-                    let rows = if ext { self.segment_id_ext() } else { self.segment_id() };
-                    selected_cdf_row!(rows, ctx, A::SegmentId, X::Ctx)
-                }
+                S::CdefIndexMinus1 { strengths } => Ok(match strengths {
+                    3 => self.cdef_index_minus1_with3().as_mut_slice(), 4 => self.cdef_index_minus1_with4().as_mut_slice(),
+                    5 => self.cdef_index_minus1_with5().as_mut_slice(), 6 => self.cdef_index_minus1_with6().as_mut_slice(),
+                    7 => self.cdef_index_minus1_with7().as_mut_slice(), MAX_CDEF_STRENGTH_SETS => self.cdef_index_minus1_with8().as_mut_slice(),
+                    actual => return Err(TileCdfError::selector_out_of_range(A::CdefIndexMinus1, X::Strengths, actual, MAX_CDEF_STRENGTH_SETS + 1)),
+                }),
+                S::SegmentId { ctx, ext } => selected_cdf_row!(if ext { self.segment_id_ext() } else { self.segment_id() }, ctx, A::SegmentId, X::Ctx),
                 sel => self.block.row_mut(sel),
             }
         }

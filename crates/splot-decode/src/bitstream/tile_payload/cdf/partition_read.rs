@@ -33,17 +33,26 @@ impl TileCdfSubset {
         }
         let rows = &mut self.rows;
         let row = match selector {
-            S::DoSplit { plane_start, ctx } => get2!(rows.do_split(), plane_start, ctx),
-            S::DoSquareSplit { plane_start, ctx } => {
-                get2!(rows.do_square_split(), plane_start, ctx)
-            }
-            S::DoExtPartition { plane_start, ctx } => {
-                get2!(rows.do_ext_partition(), plane_start, ctx)
-            }
-            S::RectType { plane_start, ctx } => get2!(rows.rect_type(), plane_start, ctx),
-            S::DoUneven4WayPartition { plane_start, ctx } => {
-                get2!(rows.do_uneven_4way_partition(), plane_start, ctx)
-            }
+            S::DoSplit {
+                plane_start: p,
+                ctx: c,
+            } => get2!(rows.do_split(), p, c),
+            S::DoSquareSplit {
+                plane_start: p,
+                ctx: c,
+            } => get2!(rows.do_square_split(), p, c),
+            S::DoExtPartition {
+                plane_start: p,
+                ctx: c,
+            } => get2!(rows.do_ext_partition(), p, c),
+            S::RectType {
+                plane_start: p,
+                ctx: c,
+            } => get2!(rows.rect_type(), p, c),
+            S::DoUneven4WayPartition {
+                plane_start: p,
+                ctx: c,
+            } => get2!(rows.do_uneven_4way_partition(), p, c),
             _ => None,
         };
         if let Some(row) = row {
