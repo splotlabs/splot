@@ -24,9 +24,7 @@ use splot_core::headers::sequence::{
 };
 use splot_core::types::ExtendedLayerId;
 use splot_parallel::{Background, WorkerPool};
-use splot_recon::{
-    BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId, secondary_transform_layout,
-};
+use splot_recon::{BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId};
 
 use crate::bru::{self, BruPrepared};
 use crate::cfl_filter::cfl_ds_filter;
@@ -58,7 +56,7 @@ use crate::rate_control::FrameType;
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, RowCaches, block_rate};
 use crate::rd::{Lambda, RdCost};
 use crate::screen::SourceHashTables;
-use crate::tile_writer::coeffs::{eob, known_eob};
+use crate::tile_writer::coeffs::eob;
 use crate::tile_writer::{
     KeyFrameTileWriter, ResidualCoder, SuperblockDecision, TileWriterError, TransformDecision,
 };
@@ -1472,11 +1470,11 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// The rate and the error of the block quantized last, when RDOQ or the
     /// trellis finds them.
     pub(crate) coded: Option<Coded>,
-    eob_u_nonzero: bool,
+    pub(crate) eob_u_nonzero: bool,
     /// The U and V coefficients of a CCTX trial.
     pub(crate) pair: [Vec<i32>; 2],
     /// The row costs and the trellis buffers reused across blocks.
-    rates: (RowCaches, TcqScratch),
+    pub(crate) rates: (RowCaches, TcqScratch),
     /// The memo of the current superblock, in a coder that searches trees and
     /// transform partitions.
     pub(crate) types: Option<tx_choice::TypeMemo>,
@@ -1629,18 +1627,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         tx_types: &[TxType],
         out: &mut Vec<i32>,
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
-        let plan = tx_choice::plan_luma_types(
-            (self.preset, self.context),
-            tx_types,
-            syntax.leaf_is_inter(),
-            self.trial,
-        );
-        if let Some(tx) = plan.direct(self.candidate, tx) {
-            return self.code_into(syntax, &tx, out);
-        }
-        let d = self.code_luma(syntax, tx, tx_types)?;
-        self.lost_levels = core::mem::replace(out, d.levels);
-        Ok((d.tx_type, d.ist, d.cctx))
+        self.choose_luma_into(syntax, tx, tx_types, out)
     }
 
     /// The offered type of the preset's leading `tx_types` with the lowest
@@ -1651,177 +1638,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         tx: &TransformBlock,
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let mut plan = tx_choice::plan_luma_types(
-            (self.preset, self.context),
-            tx_types,
-            syntax.leaf_is_inter(),
-            self.trial,
-        );
-        if let Some(tx) = plan.direct(self.candidate, tx) {
-            return self.code(syntax, &tx);
-        }
-        let cheapest;
-        if plan.keep == 1 && plan.offered.len() > 1 {
-            self.start_block(syntax, tx)?;
-            cheapest = [self.cheapest_type(syntax, tx, plan.offered)?];
-            plan.offered = &cheapest;
-            if let Some(tx) = plan.direct(false, tx) {
-                return self.code_type(syntax, &tx);
-            }
-        }
-        let key = self.type_key(syntax, tx, &plan)?;
-        if let Some(known) = self.code_known_type(syntax, tx, (key, &plan))? {
-            return Ok(known);
-        }
-        self.start_block(syntax, tx)?;
-        let scalar = self.scalar;
-        self.scalar |= plan.scalar_types;
-        let (mut dct_cached, mut idtx_cached) = (None, None);
-        if plan.can_eob_skip() {
-            match self.probe_eob_skip(syntax, tx, &mut plan, key, scalar)? {
-                tx_choice::EobProbe::Accept(decision) => return Ok(decision),
-                tx_choice::EobProbe::Search(dct, idtx) => {
-                    dct_cached = Some(dct);
-                    idtx_cached = idtx;
-                }
-            }
-        }
-        let mut energy: Option<Option<u64>> = None;
-        let mut best: Option<(u128, TransformDecision, Option<usize>)> = None;
-        let ranked;
-        let order = if plan.keep < plan.offered.len() {
-            ranked = self.model_order(syntax, tx, plan.offered, plan.keep)?;
-            &*ranked
-        } else {
-            plan.offered
-        };
-        #[cfg(test)]
-        let mut exact = Vec::new();
-        for (tried, &tx_type) in order.iter().enumerate() {
-            if tried >= plan.keep && best.is_some() {
-                break;
-            }
-            let tx = TransformBlock { tx_type, ..*tx };
-            let (decision, cand_eob) = if tx_type == TxType::DctDct
-                && let Some((decision, eob, coded)) = dct_cached.take()
-            {
-                self.coded = coded;
-                (decision, eob)
-            } else if tx_type == TxType::Idtx
-                && let Some((decision, eob, coded)) = idtx_cached.take()
-            {
-                self.coded = coded;
-                (decision, eob)
-            } else {
-                #[cfg(test)]
-                tx_choice::record_tx_evals(1);
-                let d = self.code_type(syntax, &tx)?;
-                (d, self.fast_zero_cache.take_last_eob())
-            };
-            let ist = plan.ist_trials > 0
-                && known_eob(syntax.samples.backend(), &tx, &decision.levels, cand_eob)? > 1
-                && syntax.ist_coded(&tx, plan.ist_probe)?;
-            if plan.offered.len() == 1 && !ist {
-                self.scalar = scalar;
-                if plan.scalar_types {
-                    return self.code_type(syntax, &tx);
-                }
-                self.fast_zero_cache.set_last_eob(cand_eob);
-                return Ok(decision);
-            }
-            let mut consider = |coder: &mut Self,
-                                syntax: &mut IntraTileSyntax,
-                                decision: TransformDecision,
-                                cand_eob: Option<usize>| {
-                let coded = TransformBlock {
-                    ist: decision.ist,
-                    ..tx
-                };
-                let levels = (&*decision.levels, cand_eob);
-                #[cfg(test)]
-                exact.extend(
-                    coder
-                        .luma_cost(syntax, &coded, levels, (u128::MAX, None))?
-                        .map(|cost| (tx_type, cost)),
-                );
-                let both_empty = cand_eob == Some(0) && matches!(best, Some((.., Some(0))));
-                let cost = if both_empty {
-                    None
-                } else {
-                    let limit = best.as_ref().map_or(u128::MAX, |&(cost, ..)| cost);
-                    let block_energy = if coder.coded.is_some() {
-                        match energy {
-                            Some(e) => e,
-                            None => *energy.insert(syntax.samples.whole_sse(&tx)?),
-                        }
-                    } else {
-                        None
-                    };
-                    coder.luma_cost(syntax, &coded, levels, (limit, block_energy))?
-                };
-                let lost = match cost {
-                    Some(cost) => best.replace((cost, decision, cand_eob)).map(|(_, d, _)| d),
-                    None => Some(decision),
-                };
-                if let Some(lost) = lost {
-                    coder.lost_levels = lost.levels;
-                }
-                Ok::<_, TileWriterError>(())
-            };
-            consider(self, syntax, decision, cand_eob)?;
-            if ist {
-                for &(_, ist) in &*self.ist_candidates(syntax, &tx, plan.ist_trials.into())? {
-                    let d = self.code_type(syntax, &TransformBlock { ist, ..tx })?;
-                    let cand_eob = self.fast_zero_cache.take_last_eob();
-                    consider(self, syntax, d, cand_eob)?;
-                }
-            }
-        }
-        self.scalar = scalar;
-        let (_, decision, winner_eob) =
-            best.ok_or(TileWriterError::Shape("no luma transform type"))?;
-        let chosen = TransformBlock {
-            tx_type: decision.tx_type,
-            ist: decision.ist,
-            ..*tx
-        };
-        self.remember_type(key, &chosen)?;
-        #[cfg(test)]
-        if !self.trial && decision.ist != Ist::OFF {
-            let plain = TransformBlock {
-                tx_type: decision.tx_type,
-                ..*tx
-            };
-            if self.ist_candidates(syntax, &plain, 1)?.first().map(|k| k.1) != Some(decision.ist) {
-                let mut later = IST_LATER_KERNELS.get();
-                later[usize::from(decision.ist.set)] += 1;
-                IST_LATER_KERNELS.set(later);
-            }
-        }
-        #[cfg(test)]
-        if plan.keep == plan.offered.len() && plan.offered.len() > 1 {
-            let ranked = self.model_ranking(syntax, tx, plan.offered)?;
-            let rank = ranked
-                .iter()
-                .position(|&(_, index)| plan.offered[index] == decision.tx_type);
-            let best_of = |top: usize| {
-                exact
-                    .iter()
-                    .filter(|(t, _)| ranked[..top].iter().any(|&(_, i)| plan.offered[i] == *t))
-                    .map(|&(_, cost)| cost)
-                    .min()
-            };
-            if let (Some(all), Some(two)) = (best_of(plan.offered.len()), best_of(2)) {
-                MODEL_RANKS.with_borrow_mut(|ranks| {
-                    ranks.push((rank.unwrap_or(plan.offered.len()), all, two));
-                });
-            }
-        }
-        if plan.scalar_types {
-            return self.code_type(syntax, &chosen);
-        }
-        self.fast_zero_cache.set_last_eob(winner_eob);
-        Ok(decision)
+        self.choose_luma(syntax, tx, tx_types)
     }
 
     fn code(
@@ -1909,87 +1726,6 @@ impl ResidualCoder for SourceResidualCoder<'_> {
 }
 
 impl SourceResidualCoder<'_> {
-    /// Reads the residual of `tx` for the [`Self::code_type`] calls that follow.
-    fn start_block(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-    ) -> core::result::Result<(), TileWriterError> {
-        self.rates.0.invalidate();
-        let (block, _) = &mut **self.block.get_or_insert_default();
-        (block.kind, block.empty) = (None, false);
-        syntax.samples.block_residual(tx, &mut block.residual)?;
-        if self.fast_zero_cache.is_enabled() {
-            self.find_empty(syntax, tx)?;
-        }
-        Ok(())
-    }
-
-    /// The started block `tx` coded with its type and secondary transform.
-    pub(crate) fn code_type(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-    ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let mut levels = core::mem::take(&mut self.lost_levels);
-        let (tx_type, ist, cctx) = self.code_type_into(syntax, tx, &mut levels)?;
-        Ok(TransformDecision {
-            tx_type,
-            ist,
-            cctx,
-            levels,
-        })
-    }
-
-    fn code_type_into(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-        out: &mut Vec<i32>,
-    ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
-        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
-        let mut buffers = self.block.take().unwrap_or_default();
-        let (block, [secondary, dequant]) = &mut *buffers;
-        let tcq_on = syntax.uses_tcq(tx);
-        if block.empty && !tcq_on {
-            self.block = Some(buffers);
-            self.coded = None;
-            if tx.plane == 1 {
-                self.eob_u_nonzero = false;
-            }
-            self.fast_zero_cache.set_last_eob(Some(0));
-            out.clear();
-            return Ok((tx.tx_type, tx.ist, 0));
-        }
-        let res = self.primary(syntax, tx, block).and_then(|primary| {
-            let (params, forward, mut coeffs) = primary;
-            if let Some(params) = syntax.secondary_transform(tx)? {
-                if secondary.len() < coeffs.len() {
-                    secondary.resize(coeffs.len(), 0);
-                }
-                let out = &mut secondary[..coeffs.len()];
-                kernels()
-                    .forward_ist(
-                        syntax.samples.backend(),
-                        &secondary_transform_layout(&params)?,
-                        coeffs,
-                        out,
-                    )
-                    .map_err(kernel)?;
-                coeffs = out;
-            }
-            if tcq_on {
-                self.trellis_into(syntax, tx, (params, forward), coeffs, out)?;
-            } else {
-                self.levels_into(syntax, tx, (params, forward), coeffs, dequant, out)?;
-            }
-            Ok(())
-        });
-        self.block = Some(buffers);
-        res?;
-        Ok((tx.tx_type, tx.ist, 0))
-    }
-
     /// Codes plain `u` and `v` and their rotated CCTX candidates from a single
     /// forward transform of each plane.
     fn code_and_rotate_chroma_pair(
@@ -2110,7 +1846,7 @@ impl SourceResidualCoder<'_> {
     }
 
     /// Writes the TCQ levels of the forward coefficients `coeffs` of `tx` into `out`.
-    fn trellis_into(
+    pub(crate) fn trellis_into(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
@@ -2140,7 +1876,7 @@ impl SourceResidualCoder<'_> {
     }
 
     /// Writes the scalar or lossless levels of the forward coefficients `coeffs` of `tx` into `out`.
-    fn levels_into(
+    pub(crate) fn levels_into(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
@@ -2159,7 +1895,7 @@ impl SourceResidualCoder<'_> {
     }
 
     /// [`Self::levels_into`] of a lossy block.
-    fn quantize_into(
+    pub(crate) fn quantize_into(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,

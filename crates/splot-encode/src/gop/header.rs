@@ -14,7 +14,7 @@ use crate::headers::{
     encode_tip_output_frame_obu,
 };
 use splot_core::headers::frame::{
-    FrameHeaderCore, FrameSize, InterpolationFilter, REFS_PER_FRAME, TipGlobalMv,
+    FrameHeaderCore, FrameSize, InterpolationFilter, REFS_PER_FRAME, TipGlobalMv, TxMode,
 };
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileStarts};
@@ -22,7 +22,7 @@ use splot_core::types::{ExtendedLayerId, TemporalLayerId};
 
 use crate::config::{Config, TileLayout};
 use crate::error::{Error, Result, coding};
-use crate::preset::{PresetContext, PresetParams};
+use crate::preset::{FrameKind, PresetContext, PresetParams};
 use crate::rate_control::FrameType;
 
 use super::{GopFrame, ShowExistingFlags, SwitchKind};
@@ -110,7 +110,7 @@ pub(crate) fn frame_tools(
     qindex: u32,
 ) -> FrameTools {
     (
-        crate::tx_choice::key_frame_tx_params(preset, context),
+        adaptive_tx_params(preset, context, qindex),
         preset.compound_candidates > 0,
         (
             !preset.integer_mv
@@ -714,4 +714,150 @@ fn ras_params(refs: &EncoderReferences, ref_slots: u32) -> Result<SwitchFramePar
 
 fn header_error<E: std::error::Error + Send + Sync + 'static>(source: E) -> Error {
     coding("frame header")(source)
+}
+
+fn adaptive_tx_params(
+    preset: &PresetParams,
+    context: PresetContext,
+    qindex: u32,
+) -> KeyFrameTxParams {
+    let mut tx = crate::tx_choice::key_frame_tx_params(preset, context);
+    if qindex == 0 {
+        return tx;
+    }
+    if tx.tx_mode == TxMode::Select
+        && context.frame == FrameKind::Leaf
+        && (qindex >= 193 || (preset.fast_md.at(context) >= 1 && qindex >= 176))
+    {
+        tx.tx_mode = TxMode::Largest;
+    }
+    let depth = preset.tx_type_depth.at(context);
+    let keep_idtx = preset.fsc || preset.idtx_intra;
+    if preset.reduced_tx_set >= 4 && depth > 0 && !keep_idtx {
+        tx.reduced_tx_set = match context.frame {
+            FrameKind::Key => 0,
+            FrameKind::Base => {
+                if qindex >= 193 && preset.fast_md.at(context) >= 1 {
+                    3
+                } else {
+                    0
+                }
+            }
+            FrameKind::Mid => {
+                if qindex >= 180 || (depth <= 3 && qindex >= 150) {
+                    3
+                } else {
+                    0
+                }
+            }
+            FrameKind::Leaf => {
+                if depth <= 2 && qindex >= 193 {
+                    2
+                } else if qindex >= 165 || depth <= 3 {
+                    1
+                } else if qindex >= 105 {
+                    3
+                } else {
+                    0
+                }
+            }
+        };
+    }
+    tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preset::{PRESETS, ResolutionClass, SCREEN_PRESETS};
+    use crate::test_support::{checked_stream, decode, encode_units, mixed_frames};
+    use crate::{Config, Preset, RateControlMode};
+    use splot_recon::BitDepth;
+
+    #[test]
+    fn adaptive_frame_tx_mode_and_reduced_set_respect_lossy_and_layer_rules() {
+        let tiles = FrameTiles::default();
+        let preset = &PRESETS[6];
+        let hd_leaf = PresetContext {
+            resolution: ResolutionClass::Hd,
+            frame: FrameKind::Leaf,
+            coeff: crate::preset::CoeffLevel::Low,
+        };
+        let hd_key = PresetContext {
+            frame: FrameKind::Key,
+            ..hd_leaf
+        };
+        let (key_tx, ..) = frame_tools((preset, hd_key), &tiles, 210);
+        assert_eq!((key_tx.tx_mode, key_tx.reduced_tx_set), (TxMode::Select, 0));
+
+        let (leaf_hi_tx, ..) = frame_tools((preset, hd_leaf), &tiles, 210);
+        assert_eq!(leaf_hi_tx.tx_mode, TxMode::Largest);
+        assert_eq!(leaf_hi_tx.reduced_tx_set, 1);
+
+        let (leaf_lo_tx, ..) = frame_tools((preset, hd_leaf), &tiles, 80);
+        assert_eq!(leaf_lo_tx.tx_mode, TxMode::Select);
+        assert_eq!(leaf_lo_tx.reduced_tx_set, 0);
+
+        let screen = &SCREEN_PRESETS[9];
+        let (screen_leaf, ..) = frame_tools((screen, hd_leaf), &tiles, 210);
+        assert_eq!(screen_leaf.reduced_tx_set, 0);
+        assert_ne!(screen_leaf.tx_mode, TxMode::Only4x4);
+    }
+
+    #[test]
+    fn dynamic_per_frame_tx_mode_and_reduced_tx_set_conform_in_multi_frame_gop() {
+        let mut config = Config::new(128, 96);
+        config.preset = Preset::new(6).unwrap();
+        config.bit_depth = BitDepth::Eight;
+        config.rate_control = RateControlMode::ConstantQp { qp: 200 };
+        let frames = mixed_frames(&config, 9, 42);
+        checked_stream(&config, &frames);
+        let units = encode_units(&config, frames.clone());
+        let stream = units.concat();
+        let recon = decode(&stream);
+
+        let preset = &PRESETS[6];
+        let mut planner = crate::encoder::gop_planner(&config, preset).unwrap();
+        let mut tx_modes = Vec::new();
+        let mut tx_sets = Vec::new();
+        let mut idx = 0usize;
+        while idx < frames.len() {
+            let len = planner.next_len(frames.len() - idx, true).unwrap();
+            let batch = planner.plan(len).unwrap();
+            for step in batch {
+                if let crate::gop::GopStep::Code(item) = step {
+                    let context = PresetContext {
+                        resolution: ResolutionClass::of(config.width, config.height),
+                        frame: crate::preset::FrameKind::of(
+                            item.frame_type == FrameType::Key,
+                            item.layer,
+                            item.refresh_frame_flags,
+                        ),
+                        coeff: crate::preset::CoeffLevel::of(200),
+                    };
+                    let (tx, ..) = frame_tools((preset, context), &FrameTiles::default(), 200);
+                    assert_ne!(tx.tx_mode, TxMode::Only4x4);
+                    tx_modes.push(tx.tx_mode);
+                    tx_sets.push(tx.reduced_tx_set);
+                }
+            }
+            idx += len;
+        }
+        assert!(
+            tx_modes.contains(&TxMode::Select) && tx_modes.contains(&TxMode::Largest),
+            "tx_modes={tx_modes:?} tx_sets={tx_sets:?}"
+        );
+        assert!(tx_sets.contains(&0) && tx_sets.iter().any(|&s| s > 0));
+
+        if let Some(avmdec) = std::env::var_os("SPLOT_AVM_DECODER") {
+            let avm = crate::test_support::avm_decode(
+                std::path::Path::new(&avmdec),
+                &units,
+                (128, 96),
+                BitDepth::Eight,
+                "adaptive_tx_gop",
+            );
+            assert_eq!(avm, recon);
+        }
+    }
 }

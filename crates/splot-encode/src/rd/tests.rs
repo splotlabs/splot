@@ -1130,3 +1130,119 @@ fn cdf_coeff_rates_models_asymmetric_signs_and_v_eob_u() {
     assert_eq!(skip_true, expected_true);
     assert_eq!(skip_false_again, expected_false);
 }
+
+#[test]
+fn inter_tx_type_costs_matches_primary_cost_and_invalidates() {
+    use crate::PixelFormat;
+    use crate::encoder_syntax::{
+        InterMode, InterModes, InterPrediction, IntraTileSyntax, Partition, ReconFrame,
+        SharedRecon, TransformBlock, TxType,
+    };
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, InterFrameParams,
+        KeyFrameTxParams, build_encoder_sequence_header, build_inter_frame_header,
+        build_key_frame_header,
+    };
+    use crate::rd::coeff_rate::RowCaches;
+    use crate::test_support::refs_for;
+    use crate::tile_writer::coeffs::write_symbol;
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+    use splot_recon::InterpolationFilter;
+
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 64,
+        height: 64,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags::default(),
+    })
+    .unwrap();
+    let mut refs = refs_for(&seq);
+    let key = build_key_frame_header(
+        &seq,
+        120,
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams::default(),
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    let key_start = refs.frame_start(&key).unwrap();
+    let key_syntax = IntraTileSyntax::with_start(&seq, &key, &refs, &key_start, 0).unwrap();
+    let (_, tile_end) = key_syntax.finish();
+    let recon = ReconFrame::of_words(
+        BitDepth::Eight,
+        PixelFormat::Yuv420,
+        64,
+        [vec![128; 64 * 64], vec![128; 32 * 32], vec![128; 32 * 32]],
+    );
+    let settled = refs
+        .settled(key, SharedRecon::new(recon), &key_start, &[tile_end], &[])
+        .unwrap();
+    refs.store(settled, Default::default()).unwrap();
+    let inter = build_inter_frame_header(
+        &seq,
+        refs.header_view(),
+        &InterFrameParams {
+            base_q_idx: 120,
+            order_hint: 1,
+            refresh_frame_flags: 1 << 1,
+            show_frame: true,
+            ..InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    let mut syntax = IntraTileSyntax::new(&seq, &inter.core, &refs, 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let mut node = root;
+    for part in [
+        Partition::Horz,
+        Partition::Vert,
+        Partition::Horz,
+        Partition::Vert,
+        Partition::Horz,
+        Partition::Vert,
+    ] {
+        node = syntax.children(node, part).unwrap()[0];
+    }
+    let leaf = syntax.leaf(node).unwrap();
+    let pred = InterPrediction::Single(InterModes {
+        ref_frame: 0,
+        mode: InterMode::Global,
+        drl: 0,
+        mv: crate::encoder_syntax::MotionVector::default(),
+        filter: InterpolationFilter::EightTap,
+        precision: None,
+        amvd: false,
+        interintra: None,
+        bawp: None,
+    });
+    let tx = syntax.plan_inter_leaf(&leaf, pred).unwrap()[0];
+    let mut caches = RowCaches::default();
+    let cached = syntax.cached_inter_tx_type_costs(&tx, &mut caches).unwrap();
+    assert!(caches.inter_tx_costs.is_some());
+    let allowed = syntax.allowed_luma_tx_types(&tx).unwrap();
+    for (ctx, probe) in [(0usize, 3usize), (1, 2), (2, 64)] {
+        for &tx_type in &*allowed {
+            let cand = TransformBlock { tx_type, ..tx };
+            let mut sink = RateSink::frozen();
+            syntax
+                .code_luma_tx_type(&cand, probe, |cdf, value| {
+                    write_symbol(&mut sink, cdf, value)
+                })
+                .unwrap();
+            assert_eq!(
+                u64::from(cached[ctx][tx_type as usize]),
+                sink.bits.0,
+                "ctx={ctx} tx_type={tx_type:?}"
+            );
+        }
+        assert!(cached[ctx][TxType::DctDct as usize] != u32::MAX);
+    }
+    let cached_again = syntax.cached_inter_tx_type_costs(&tx, &mut caches).unwrap();
+    assert_eq!(cached, cached_again);
+    caches.invalidate();
+    assert!(caches.inter_tx_costs.is_none());
+}

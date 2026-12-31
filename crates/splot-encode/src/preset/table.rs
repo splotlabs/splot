@@ -292,7 +292,7 @@ preset_table! {
         "Number of secondary transforms to test for each inter luma block with DCT_DCT. Zero disables them." [0, 3]
         inter_ist_trials:      [    3,     1,     1,     1,     1,     1,     1,     1,     1,     0,     0],
         "Allow data-driven transforms on inter blocks."
-        inter_ddt:             [ true, false, false,  true,  true,  true,  true, false, false, false, false],
+        inter_ddt:             [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
     }
     Inter {
         "Full-pel motion search radius in luma samples. Values of 128 or more have the same effect."
