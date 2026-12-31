@@ -65,6 +65,9 @@ codec_sample! {
         /// Runs the loop filters of the frame `core` (§ 7.2) on the samples of `sink`, on the threads of `workers` or, without them, on this one.
         fn filter_frame(backend: SimdBackend, sink: WienerNsLrReconSink<Self>, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: deblock::DeblockQuantDeltas, workers: Option<&WorkerPool>) -> Result<DecodedFrame<Self>> =>
             sink.into_filtered_frame(backend, core, disable_loopfilters_across_tiles, deblock_quant_deltas, None, workers).and_then(frozen_frame);
+        /// Runs one deblocking pass (`pass`: 0 vertical, 1 horizontal) of `plane` over storage dimensions `(width, height)` and writes active-line flags to `live_out`.
+        fn deblock_plane_pass(backend: SimdBackend, cache: &deblock::DeblockFactsCache, scratch: &mut deblock::DeblockPassScratch, params: (usize, usize, i32, i32, BitDepth, splot_recon::PixelFormat), plane_buf: (&mut [Self], usize, usize, usize), live_out: &mut Vec<bool>) -> Result<()> =>
+            deblock::deblock_plane_pass(backend, cache, scratch, params, plane_buf, live_out);
         /// Runs only the loop restoration of the frame `core` on the post-CDEF/CCSO samples of `sink`, with the § 7.20.2 rows outside a stripe from `deblocked`, on the same threads.
         fn restore_frame(backend: SimdBackend, sink: WienerNsLrReconSink<Self>, core: FrameHeaderCore, disable_loopfilters_across_tiles: bool, deblocked: &DecodedFrame<Self>, workers: Option<&WorkerPool>) -> Result<DecodedFrame<Self>> =>
             sink.into_restored_frame(backend, core, disable_loopfilters_across_tiles, deblocked, workers).and_then(frozen_frame);

@@ -41,7 +41,7 @@ gen_structs! {
     #[derive(Default)]
     pub(crate) struct PassEdges {
         edges: Vec<DeblockEdge>, rows: usize, cols: usize, stride: usize, first_row: usize,
-        controls: [(Vec<u16>, ControlKey); 2], marks: Vec<u16>, live: Vec<bool>,
+        controls: [(Vec<u16>, ControlKey); 2], marks: Vec<u16>, pub(super) live: Vec<bool>,
         strengths: [Option<Box<StrengthCache>>; 3],
     }
     pub(super) struct PassGeometry['a] {
