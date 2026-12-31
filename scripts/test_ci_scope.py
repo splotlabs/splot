@@ -127,6 +127,16 @@ class CiScopeTest(unittest.TestCase):
         self.assertFalse(scope["encode"])
         self.assertFalse(scope["fuzz"])
 
+    def test_binary_size_xtask_edit_triggers_capi_and_release_cli(self):
+        scope = ci_scope.compute_scope(REPO_ROOT, "pull_request", ["xtask/src/binary_size.rs"])
+        self.assertTrue(scope["workspace-tests"])
+        self.assertTrue(scope["capi"])
+        self.assertTrue(scope["release-cli"])
+        self.assertFalse(scope["decode"])
+        self.assertFalse(scope["encode"])
+        self.assertFalse(scope["bd-rate"])
+        self.assertFalse(scope["fuzz"])
+
     def test_unknown_file_fails_open_to_full_ci(self):
         scope = ci_scope.compute_scope(REPO_ROOT, "pull_request", ["mystery-top-level.txt"])
         self.assertTrue(scope["decode"])

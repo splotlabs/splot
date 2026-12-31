@@ -224,6 +224,7 @@ def compute_scope(
     encoder_avm_direct = False
     perf_spec = False
     bd_rate_spec = False
+    binary_size_spec = False
     supply_chain = False
     direct_fuzz_groups: set[str] = set()
 
@@ -251,6 +252,8 @@ def compute_scope(
                     supply_chain = True
                 if path == "xtask/src/bd_rate.rs":
                     bd_rate_spec = True
+                elif path == "xtask/src/binary_size.rs":
+                    binary_size_spec = True
                 elif path in ("xtask/src/perf.rs", "xtask/src/encode_perf.rs") or path.startswith(
                     "xtask/perf-client/"
                 ):
@@ -339,14 +342,16 @@ def compute_scope(
         generic_x86.append(GENERIC_X86_PARITY)
 
     fuzz_groups, fuzz_pairs = build_fuzz_matrices(fuzz_all, selected_fuzz)
-    release_cli = "splot-cli" in affected or ewouth or encoder_avm_clips or perf or bd_rate
+    release_cli = (
+        "splot-cli" in affected or ewouth or encoder_avm_clips or perf or bd_rate or binary_size_spec
+    )
 
     return {
         "workspace-tests": bool(affected & WORKSPACE_TEST_CRATES),
         "decode": "splot-decode" in affected,
         "cli": "splot-cli" in affected,
         "encode": "splot-encode" in affected,
-        "capi": "splot-capi" in affected,
+        "capi": "splot-capi" in affected or binary_size_spec,
         "coverage": bool(affected & {"splot-validate", "splot-tables"}),
         "clippy-arm": any_workspace_crate,
         "arm-suites": arm_suites,
