@@ -85,45 +85,80 @@ const QM_RECT: [(usize, usize, usize, usize); 3] = [
     (4, 32, 3344, 3472),
 ];
 
-static COMPACT_QM: [[[u8; 1246]; 2]; 15] = {
-    let (mut out, mut lp) = ([[[0u8; 1246]; 2]; 15], 0);
+const fn pack_qm(nibs: &mut [u8], esc: &mut [u8]) -> usize {
+    let (mut prev, mut ni, mut ei, mut lp) = ([[0u8; 1246]; 2], 0usize, 0usize, 0);
     while lp < 30 {
-        let (src, dst) = (&QUANTIZER_MATRIX[lp / 2][lp % 2], &mut out[lp / 2][lp % 2]);
-        let (mut p, mut k) = (0, 0);
-        while k < 3 {
-            let ((n, off), (rw, rh, roff, _)) = (QM_SQ[k], QM_RECT[k]);
-            let (mut x, mut i) = (0, 0);
-            while x < n * n {
-                if x % n >= x / n {
-                    (dst[p], p) = (src[off + x], p + 1);
+        let (src, pl) = (&QUANTIZER_MATRIX[lp / 2][lp % 2], &mut prev[lp % 2]);
+        let (mut pos, mut sz, mut prev_cur) = (0, 0, 0i32);
+        while sz < 3 {
+            let ((side, off), (rw, rh, roff, _)) = (QM_SQ[sz], QM_RECT[sz]);
+            let mut idx = 0;
+            while idx < side * side + rw * rh {
+                let val = if idx < side * side {
+                    if idx % side < idx / side {
+                        idx += 1;
+                        continue;
+                    }
+                    src[off + idx]
+                } else {
+                    src[roff + idx - side * side]
+                };
+                let cur = val as i32 - pl[pos] as i32;
+                let nib = if matches!(cur - prev_cur, -7..=7) {
+                    (cur - prev_cur + 7) as u8
+                } else {
+                    if !esc.is_empty() {
+                        esc[ei] = val;
+                    }
+                    ei += 1;
+                    15
+                };
+                if !nibs.is_empty() {
+                    nibs[ni >> 1] |= nib << ((ni & 1) << 2);
                 }
-                x += 1;
+                (pl[pos], prev_cur, pos, idx, ni) = (val, cur, pos + 1, idx + 1, ni + 1);
             }
-            while i < rw * rh {
-                (dst[p], p, i) = (src[roff + i], p + 1, i + 1);
-            }
-            k += 1;
+            sz += 1;
         }
         lp += 1;
     }
-    out
+    ei
+}
+
+const QM_ESC_LEN: usize = pack_qm(&mut [], &mut []);
+static QM_PACKED: ([u8; 30 * 1246 / 2], [u8; QM_ESC_LEN]) = {
+    let (mut nibs, mut esc) = ([0; 30 * 1246 / 2], [0; QM_ESC_LEN]);
+    pack_qm(&mut nibs, &mut esc);
+    (nibs, esc)
 };
 
 static EXPANDED_QM: LazyLock<Box<[[[u8; 3600]; 2]; 15]>> = LazyLock::new(|| {
     let mut out = Box::new([[[0u8; 3600]; 2]; 15]);
-    for (dst, src) in out
-        .as_flattened_mut()
-        .iter_mut()
-        .zip(COMPACT_QM.as_flattened())
-    {
-        let mut it = src.iter().copied();
+    let (mut prev, mut ni, mut ei) = ([[0u8; 1246]; 2], 0usize, 0usize);
+    for (lp, dst) in out.as_flattened_mut().iter_mut().enumerate() {
+        let (pl, mut prev_cur, mut pos) = (&mut prev[lp % 2], 0i32, 0usize);
+        let mut next_val = || {
+            let nib = (QM_PACKED.0[ni >> 1] >> ((ni & 1) << 2)) & 0xF;
+            let val = if nib < 15 {
+                prev_cur += i32::from(nib) - 7;
+                (i32::from(pl[pos]) + prev_cur) as u8
+            } else {
+                let raw = QM_PACKED.1[ei];
+                (ei, prev_cur) = (ei + 1, i32::from(raw) - i32::from(pl[pos]));
+                raw
+            };
+            (pl[pos], pos, ni) = (val, pos + 1, ni + 1);
+            val
+        };
         for ((n, off), (w, h, o1, o2)) in QM_SQ.into_iter().zip(QM_RECT) {
             for y in 0..n {
-                for (x, v) in (y..n).zip(&mut it) {
+                for x in y..n {
+                    let v = next_val();
                     (dst[off + y * n + x], dst[off + x * n + y]) = (v, v);
                 }
             }
-            for (i, v) in (0..w * h).zip(&mut it) {
+            for i in 0..w * h {
+                let v = next_val();
                 (dst[o1 + i], dst[o2 + (i % w) * h + i / w]) = (v, v);
             }
         }
