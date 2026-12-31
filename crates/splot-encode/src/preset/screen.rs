@@ -157,6 +157,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             ccso_reuse: [2, 2, 2, 2, 1, 1, 0, 0, 0, 0, 0][i],
             wiener_ns: if i == 7 { 1 } else { natural.wiener_ns },
             wiener_ns_chroma: if i == 7 { 1 } else { natural.wiener_ns_chroma },
+            wiener_ns_all_refs: false,
             reference_layers: match i {
                 0 | 1 => 255,
                 2..=7 => 1,

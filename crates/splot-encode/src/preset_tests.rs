@@ -151,6 +151,9 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.wiener_ns <= slow.wiener_ns);
         assert!(fast.wiener_ns_chroma <= slow.wiener_ns_chroma);
         assert!(fast.wiener_ns_classes <= slow.wiener_ns_classes);
+        assert!(fast.wiener_ns_all_refs <= slow.wiener_ns_all_refs);
+        assert!(fast.lr_unit_sizes <= slow.lr_unit_sizes);
+        assert!(fast.lr_chroma_unit_sizes <= slow.lr_chroma_unit_sizes);
         assert!(fast.mrl_trials <= slow.mrl_trials);
         assert!(fast.intra_ist_trials <= slow.intra_ist_trials);
         assert!(fast.intra_ist_mode_trials <= slow.intra_ist_mode_trials);
@@ -372,15 +375,16 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.ccso_reuse,
             p0.lr_unit_sizes,
             p0.lr_chroma_unit_sizes,
+            p0.wiener_ns_all_refs,
             p0.cdef_pairs,
             p0.cdef_damping_search,
             p0.df_sub_pu,
         ),
-        (2, 4, 4, 64, false, true)
+        (2, 4, 4, true, 64, false, true)
     );
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
         assert_eq!(row.sdp_chroma_search, u8::from(i < 2));
-        assert!(!row.cdef_damping_search && !row.cdef_on_skip);
+        assert!(!row.cdef_damping_search && !row.cdef_on_skip && !row.wiener_ns_all_refs);
     }
     assert_eq!(SCREEN_PRESETS[0].extended_sdp, 0);
 }

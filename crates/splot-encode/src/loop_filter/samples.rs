@@ -19,7 +19,7 @@ use splot_recon::{
 
 use super::coding;
 use crate::encoder_syntax::{
-    CcsoGrid, FilterRecorder, GdfFlags, GdfGrid, LrSourceBlock, LrUnit, LrUnitType,
+    CcsoGrid, FilterRecorder, GdfFlags, GdfGrid, LrSampleMask, LrSourceBlock, LrUnit, LrUnitType,
     PcWienerClassMap, ReconFrame, RestorationSources, TileRecon, apply_loop_filters,
     apply_loop_restoration, frame_workspace, merge_tiles_with, recycle,
 };
@@ -251,6 +251,25 @@ impl<'a> FilterFrames<'a> {
         by_depth!(self, frames => frames.prepare_deblock(core, allow_df_sub_pu))
     }
 
+    pub(crate) fn add_luma_unit_masked(
+        &self,
+        blocks: &[LrSourceBlock],
+        mask: Option<&LrSampleMask>,
+        class: &dyn Fn(usize, usize) -> Option<u8>,
+        accumulators: &mut [LumaAccumulator],
+    ) -> Result<()> {
+        by_depth!(self, frames => frames.add_luma_unit_masked(blocks, mask, class, accumulators))
+    }
+
+    pub(crate) fn chroma_unit_stats_masked(
+        &self,
+        blocks: &[LrSourceBlock],
+        mask: Option<&LrSampleMask>,
+        planes: [bool; 2],
+    ) -> Result<[WienerStats; 2]> {
+        by_depth!(self, frames => frames.chroma_unit_stats_masked(blocks, mask, planes))
+    }
+
     depth_methods! {
         pub(super) fn info(&self) -> DecodedFrameInfo;
         pub(super) fn has(&self, stage: Stage) -> bool;
@@ -287,14 +306,6 @@ impl<'a> FilterFrames<'a> {
 
         pub(crate) fn pc_wiener_classes(&self, core: &FrameHeaderCore)
             -> Result<PcWienerClassMap>;
-        pub(crate) fn add_luma_unit(
-            &self,
-            blocks: &[LrSourceBlock],
-            class: &dyn Fn(usize, usize) -> Option<u8>,
-            accumulators: &mut [LumaAccumulator]
-        ) -> Result<()>;
-        pub(crate) fn chroma_unit_stats(&self, blocks: &[LrSourceBlock], planes: [bool; 2])
-            -> Result<[WienerStats; 2]>;
     }
 }
 

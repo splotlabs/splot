@@ -1254,3 +1254,89 @@ fn sota_deblock_and_cdef_are_bit_exact_across_threads_and_formats() {
 fn avm_decodes_deblock_rd_like_splot() {
     assert_avm_decodes_filter_overrides("deblock-rd", DEBLOCK_RD_OVERRIDES);
 }
+
+/// `may_need_tile_replay` enables replay when only chroma Wiener-NS is active
+/// (`wiener_ns == 0 && wiener_ns_chroma > 0 && lr_tools_disable = [true, true, false]`),
+/// and multi-tile `disable_loopfilters_across_tiles` frames decode bit-exact and
+/// deterministically across threads.
+#[test]
+fn may_need_tile_replay_respects_chroma_only_wiener_ns_and_tile_across() {
+    use splot_core::headers::sequence::{BitDepthIdc, SuperblockSize};
+    let seq = crate::headers::build_encoder_sequence_header(&crate::headers::EncoderStreamParams {
+        width: 128,
+        height: 128,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: crate::headers::EncoderToolFlags {
+            loop_restoration: true,
+            lr_tools_disable: [true, true, false],
+            ..crate::headers::EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let mut base = *crate::preset::Preset::new(6).unwrap().params();
+    base.cdef_strengths = 0;
+    base.ccso_candidates = 0;
+    base.gdf_candidates = 0;
+    base.wiener_ns = 0;
+    base.wiener_ns_chroma = 2;
+    let ctx = super::PresetContext {
+        resolution: crate::preset::ResolutionClass::of(128, 128),
+        frame: crate::preset::FrameKind::Key,
+        coeff: crate::preset::CoeffLevel::of(180),
+    };
+    assert!(super::may_need_tile_replay(&seq, &base, ctx, 180));
+    base.wiener_ns_chroma = 0;
+    assert!(!super::may_need_tile_replay(&seq, &base, ctx, 180));
+
+    let mut config = Config::new(128, 128);
+    config.preset = Preset::new(6).unwrap();
+    config.rate_control = RateControlMode::ConstantQp { qp: 180 };
+    config.disable_loopfilters_across_tiles = true;
+    config.tiles = TileLayout::Uniform {
+        cols_log2: 1,
+        rows_log2: 1,
+    };
+    let mut encode_tiles = |threads: usize| {
+        config.threads = ThreadCount::from(threads);
+        let mut coder = IntraFrameCoder::new(&config).unwrap();
+        assert!(coder.sequence.filter.disable_loopfilters_across_tiles);
+        let coded = coder
+            .encode_frame(
+                &source(&config, 19),
+                &crate::gop::plan(0, config.keyint),
+                180,
+            )
+            .unwrap();
+        (
+            coded.temporal_unit.clone(),
+            recon_bytes(&coded, config.bit_depth),
+        )
+    };
+    let (u1, r1) = encode_tiles(1);
+    assert_same_samples(&decode(&u1), &r1, "disable_loopfilters_across_tiles");
+    assert_eq!(encode_tiles(2).0, u1, "2T determinism across tiles");
+
+    super::wienerns::FORCE_LARGE_CHROMA.with(|f| f.set(true));
+    let mut c444 = Config::new(512, 512);
+    c444.chroma = splot_recon::PixelFormat::Yuv444;
+    c444.preset = Preset::new(6).unwrap();
+    c444.rate_control = RateControlMode::ConstantQp { qp: 195 };
+    c444.preset_overrides = vec![("lr_chroma_unit_sizes".into(), "4".into())];
+    let coded444 = IntraFrameCoder::new(&c444)
+        .unwrap()
+        .encode_frame(&source(&c444, 23), &crate::gop::plan(0, c444.keyint), 195)
+        .unwrap();
+    super::wienerns::FORCE_LARGE_CHROMA.with(|f| f.set(false));
+    let lr444 = headers(&coded444.temporal_unit).1.lr_params.unwrap();
+    assert!(
+        lr444.uses_lr && lr444.loop_restoration_size[1] == 512,
+        "{lr444:?}"
+    );
+    assert_same_samples(
+        &decode(&coded444.temporal_unit),
+        &recon_bytes(&coded444, c444.bit_depth),
+        "4:4:4 widen 512",
+    );
+}

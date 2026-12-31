@@ -310,6 +310,7 @@ pub struct FilterRecorder {
     chroma_blocks: ChromaDeblockRecords,
     tx_skip: Vec<WienerNsLrTxSkipTransformRecord>,
     bru_modes: Vec<(usize, usize, u8)>,
+    lossless_spans: Vec<(usize, usize, usize, usize, u8)>,
     /// The storage for the filtered frames.
     pub(crate) pool: Arc<PlanePool>,
 }
@@ -350,6 +351,7 @@ impl FilterRecorder {
             chroma_blocks: ChromaDeblockRecords::new(),
             tx_skip: Vec::new(),
             bru_modes: Vec::new(),
+            lossless_spans: Vec::new(),
             pool: Arc::default(),
         })
     }
@@ -525,6 +527,10 @@ impl FilterRecorder {
             ));
         }
         self.record_cdef(leaf, false);
+        let lossless = syntax.qindex() == 0;
+        if lossless {
+            self.record_lossless_leaf(leaf);
+        }
         let mut recorder = splot_decode::codec_shared::residual::pipeline::DeblockRecorder {
             needs: splot_decode::codec_shared::filters::wienerns_lr::FilterRecordNeeds::ALL,
             blocks: &mut self.deblock_blocks,
@@ -534,7 +540,7 @@ impl FilterRecorder {
             block_c: leaf.col4(),
             chroma_subsampling: self.subsampling,
             qindex: syntax.qindex() as u16,
-            lossless: false,
+            lossless,
         };
         for (tx, &eob) in transforms.iter().zip(eobs) {
             if tx.plane == 0 {
@@ -566,6 +572,7 @@ impl FilterRecorder {
         self.chroma_blocks.append(&mut other.chroma_blocks);
         self.tx_skip.append(&mut other.tx_skip);
         self.bru_modes.append(&mut other.bru_modes);
+        self.lossless_spans.append(&mut other.lossless_spans);
     }
 
     /// Builds and validates the § 7.2 [`BruModeMap`] for `core` when
@@ -613,6 +620,98 @@ impl FilterRecorder {
         Ok(Some((sb4 * 4, sb_cols, active)))
     }
 
+    fn record_lossless_leaf(&mut self, leaf: &LeafBlock) {
+        if !leaf.is_chroma_part() {
+            let [n4h, n4w] = leaf.frontier.b_size.num_4x4();
+            self.lossless_spans
+                .push((leaf.row4(), leaf.col4(), n4h, n4w, LR_MASK_LOSSLESS_LUMA));
+        }
+        if leaf.has_chroma() {
+            let cref = leaf.frontier.chroma_ref_geometry();
+            let [cn4h, cn4w] = cref.size().num_4x4();
+            self.lossless_spans
+                .push((cref.row(), cref.col(), cn4h, cn4w, LR_MASK_LOSSLESS_CHROMA));
+        }
+    }
+
+    /// Builds optional § 7.20.2 BRU stripe and lossless block masks for
+    /// loop-restoration statistics accumulation (`None` when neither applies).
+    pub(crate) fn lr_sample_mask(
+        &self,
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+    ) -> Result<Option<LrSampleMask>> {
+        let use_bru = core.inter.as_ref().and_then(|inter| inter.use_bru) == Some(true);
+        let has_lossless_seg = core
+            .lossless_info
+            .as_ref()
+            .is_some_and(|info| info.has_lossless_segment);
+        let has_lossless = !self.lossless_spans.is_empty()
+            || (has_lossless_seg
+                && (self.deblock_blocks.iter().any(DeblockBlock::lossless)
+                    || self.chroma_blocks.iter().any(DeblockBlock::lossless)));
+        if !use_bru && !has_lossless {
+            return Ok(None);
+        }
+        let facts = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
+        let (mi_rows, mi_cols, sb4) = (
+            facts.mi_rows(),
+            facts.mi_cols(),
+            facts.sb_size().num_4x4_wide(),
+        );
+        let (sb_shift, sb_cols) = (sb4.ilog2(), mi_cols.div_ceil(sb4));
+        let (bru_active, tile_row_end) =
+            if let Some((_, _, active)) = self.bru_active_superblocks(seq, core)? {
+                let mut row_end = vec![mi_rows; mi_rows];
+                for tile in 0..tile_count(core) {
+                    let (rows, _) = tile_ranges(core, tile)?;
+                    row_end[rows.start.min(mi_rows)..rows.end.min(mi_rows)].fill(rows.end);
+                }
+                (Some(active), row_end)
+            } else {
+                (None, Vec::new())
+            };
+        let mut lossless = Vec::new();
+        let mut lossless_bits = 0u8;
+        if has_lossless {
+            lossless.resize(mi_rows * mi_cols, 0);
+            let mut mark = |(r, c, h, w): (usize, usize, usize, usize), bit: u8| {
+                let r_end = r.saturating_add(h).min(mi_rows);
+                let c_end = c.saturating_add(w).min(mi_cols);
+                if r >= r_end || c >= c_end {
+                    return;
+                }
+                lossless_bits |= bit;
+                for row in r..r_end {
+                    for cell in &mut lossless[row * mi_cols + c..row * mi_cols + c_end] {
+                        *cell |= bit;
+                    }
+                }
+            };
+            for &(r, c, h, w, bit) in &self.lossless_spans {
+                mark((r, c, h, w), bit);
+            }
+            if has_lossless_seg {
+                for block in self.deblock_blocks.iter().filter(|b| b.lossless()) {
+                    mark(block.rect_mi(), LR_MASK_LOSSLESS_LUMA);
+                }
+                for block in self.chroma_blocks.iter().filter(|b| b.lossless()) {
+                    mark(block.rect_mi(), LR_MASK_LOSSLESS_CHROMA);
+                }
+            }
+        }
+        Ok(Some(LrSampleMask {
+            mi_rows,
+            mi_cols,
+            sb_shift,
+            sb_cols,
+            bru_active,
+            tile_row_end,
+            lossless,
+            lossless_bits,
+        }))
+    }
+
     /// Records the § 5.20.2.1 `bru_mode` of the superblock at `(row4, col4)`.
     #[cold]
     #[inline(never)]
@@ -629,6 +728,9 @@ impl FilterRecorder {
         syntax: &IntraTileSyntax,
         leaf: &LeafBlock,
     ) -> Result<()> {
+        if syntax.qindex() == 0 {
+            self.record_lossless_leaf(leaf);
+        }
         syntax.record_bru_filters(
             leaf,
             (
@@ -651,6 +753,9 @@ impl FilterRecorder {
         skip: bool,
     ) -> Result<()> {
         self.record_cdef(leaf, skip);
+        if syntax.qindex() == 0 {
+            self.record_lossless_leaf(leaf);
+        }
         syntax.record_inter_filters(
             leaf,
             skip,
@@ -660,6 +765,105 @@ impl FilterRecorder {
                 &mut self.tx_skip,
             ),
         )
+    }
+}
+
+/// Bit flag in [`LrSampleMask`] for lossless luma 4x4 MI cells.
+pub(crate) const LR_MASK_LOSSLESS_LUMA: u8 = 1;
+/// Bit flag in [`LrSampleMask`] for lossless chroma 4x4 MI cells.
+pub(crate) const LR_MASK_LOSSLESS_CHROMA: u8 = 2;
+
+/// Per-frame BRU stripe and lossless block masks for loop-restoration
+/// normal-equation accumulation (§ 7.20.2).
+#[derive(Clone)]
+pub(crate) struct LrSampleMask {
+    mi_rows: usize,
+    mi_cols: usize,
+    sb_shift: u32,
+    sb_cols: usize,
+    bru_active: Option<Vec<bool>>,
+    tile_row_end: Vec<usize>,
+    lossless: Vec<u8>,
+    lossless_bits: u8,
+}
+
+impl LrSampleMask {
+    pub(crate) fn has_lossless(&self, plane_bit: u8) -> bool {
+        (self.lossless_bits & plane_bit) != 0
+    }
+
+    pub(crate) fn is_lossless(&self, mi_row: usize, mi_col: usize, plane_bit: u8) -> bool {
+        !self.lossless.is_empty()
+            && mi_row < self.mi_rows
+            && mi_col < self.mi_cols
+            && (self.lossless[mi_row * self.mi_cols + mi_col] & plane_bit) != 0
+    }
+
+    pub(crate) fn lr_stripe_active(&self, mi_row: usize, mi_col: usize) -> bool {
+        let Some(active) = self.bru_active.as_deref() else {
+            return true;
+        };
+        let tile_end = self
+            .tile_row_end
+            .get(mi_row)
+            .copied()
+            .unwrap_or(self.mi_rows);
+        let anchor_row = tile_end.saturating_sub(1).min(((mi_row + 2) >> 4) << 4);
+        let sb_row = anchor_row >> self.sb_shift;
+        let sb_col = mi_col >> self.sb_shift;
+        active
+            .get(sb_row * self.sb_cols + sb_col)
+            .copied()
+            .unwrap_or(true)
+    }
+
+    /// Splits `block` into active § 7.20.2 BRU stripe/superblock sub-blocks
+    /// (dropping inactive BRU regions without sample copies).
+    pub(crate) fn active_bru_blocks(
+        &self,
+        block: LrSourceBlock,
+        (sub_x, sub_y): (usize, usize),
+        out: &mut Vec<LrSourceBlock>,
+    ) {
+        const MI_SIZE: usize = 4;
+        if self.bru_active.is_none() {
+            out.push(block);
+            return;
+        }
+        let sb_w = (((1usize << self.sb_shift) * MI_SIZE) >> sub_x).max(1);
+        let (end_x, end_y) = (
+            block.rect.x() + block.rect.width(),
+            block.rect.y() + block.rect.height(),
+        );
+        let mut cur_y = block.rect.y();
+        while cur_y < end_y {
+            let cur_mi = (cur_y << sub_y) / MI_SIZE;
+            let next_y = ((((((cur_mi + 2) >> 4) + 1) * 16 - 2) * MI_SIZE) >> sub_y)
+                .min(end_y)
+                .max(cur_y + 1);
+            let (mut cur_x, mut active_start) = (block.rect.x(), None);
+            let mut push = |sx, ex| {
+                if let Ok(rect) = PlaneRect::new(sx, cur_y, ex - sx, next_y - cur_y) {
+                    out.push(LrSourceBlock {
+                        rect,
+                        bounds: block.bounds,
+                    });
+                }
+            };
+            while cur_x < end_x {
+                let next_x = ((cur_x / sb_w + 1) * sb_w).min(end_x);
+                if self.lr_stripe_active(cur_mi, (cur_x << sub_x) / MI_SIZE) {
+                    active_start.get_or_insert(cur_x);
+                } else if let Some(sx) = active_start.take() {
+                    push(sx, cur_x);
+                }
+                cur_x = next_x;
+            }
+            if let Some(sx) = active_start {
+                push(sx, end_x);
+            }
+            cur_y = next_y;
+        }
     }
 }
 

@@ -388,10 +388,11 @@ fn leaf_lambda_streams_are_thread_count_invariant() {
     each_case([8, 10], |preset| {
         let mut config = config(136, 136, BitDepth::Eight, preset, 0);
         config.tune = crate::Tune::Psnr;
+        config.rate_control = RateControlMode::Crf { crf: 42 };
         let stream =
             |strength, threads| tpl_stream_of(config.clone(), strength, threads, half_flat_frame);
-        let (units, _, tools) = stream(4, 1);
-        assert!(stream(4, 2).0 == units, "{preset}: 2 threads");
+        let (units, _, tools) = stream(5, 1);
+        assert!(stream(5, 2).0 == units, "{preset}: 2 threads");
         assert!(tools.iter().all(|t| !t[0]), "{tools:?}");
         assert!(stream(0, 1).0 != units, "{preset}: no leaf moves");
     });
