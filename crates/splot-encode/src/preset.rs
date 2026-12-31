@@ -220,9 +220,9 @@ pub struct PresetParams {
     /// chroma strength, skips Wiener-NS least-squares fitting, and evaluates at
     /// most 2 GDF candidates and the first CCSO candidate, or neither tool on
     /// mid frames from `fast_md` 2; `3` uses qindex-default deblocking and one
-    /// CDEF strength of the qindex, always on in base frames from `fast_md` 2
-    /// and checked against no CDEF in the others, and skips CCSO, restoration
-    /// and GDF on leaf frames and from `fast_md` 2; `4` leaves out CDEF too.
+    /// CDEF strength of the qindex checked against no CDEF across all frame
+    /// kinds, and skips CCSO, restoration and GDF on leaf frames and from
+    /// `fast_md` 2; `4` leaves out CDEF too.
     pub fast_filter_search: Levels<u8>,
     /// Frames per mini-GOP, `1..=32`: `1` codes every frame shown (IPPP);
     /// larger sizes code the last frame first as a hidden alt-ref and the

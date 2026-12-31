@@ -23,8 +23,14 @@ pub(crate) struct CdefMeasure<'a> {
     pub(crate) search: CdefSearch,
     /// The number of strengths of `search`.
     pub(crate) strengths: usize,
-    /// Whether CDEF filters each 8x8 block, in raster order.
-    pub(crate) blocks: Vec<bool>,
+    /// Frame `CdefDamping` values (`3..=6`) to evaluate jointly.
+    pub(crate) dampings: &'a [i32],
+    /// 3-bit per-8x8-block masks from `FilterRecorder::cdef_block_mask`.
+    pub(crate) block_masks: &'a [u8],
+    /// Whether skipped blocks are filtered when `split_skip` is false.
+    pub(crate) on_skip: bool,
+    /// Whether to separate skipped-block deltas into the second output buffer.
+    pub(crate) split_skip: bool,
     /// The three plane regions of each 64x64 unit, in raster order.
     pub(crate) regions: &'a [Region],
     /// The 64x64 units of a row.
@@ -86,20 +92,31 @@ impl<T: CodecSample> Frames<'_, T> {
     }
 }
 
+/// Per-unit `(luma_sse, chroma_sse)` squared errors for one row of 64x64 units.
+pub(crate) type CdefUnitErrors = Vec<(u64, u64)>;
+
 impl FilterFrames<'_> {
-    /// The luma and chroma squared error of the units of row `row` of
-    /// `measure` after CDEF of the deblocked frame by each strength: those of
-    /// all units with the first strength, then with the next.
+    /// Multi-damping, split-skip CDEF unit squared errors for row `row`.
+    /// Returns `(coded, skip)` buffers indexed
+    /// `((damping_idx * strengths + strength_idx) * cols + unit)`.
     pub(crate) fn cdef_errors(
         &self,
         core: &FrameHeaderCore,
         measure: &CdefMeasure<'_>,
         row: usize,
-    ) -> Result<Vec<(u64, u64)>> {
+    ) -> Result<(CdefUnitErrors, CdefUnitErrors)> {
+        let (search, strengths) = (&measure.search, measure.strengths);
+        let (dampings, block_masks, on_skip, split_skip) = (
+            measure.dampings,
+            measure.block_masks,
+            measure.on_skip,
+            measure.split_skip,
+        );
+        let (regions, cols) = (measure.regions, measure.cols);
         let outside = || Error::Unsupported {
             what: "a CDEF block that is not whole in the frame",
         };
-        let (info, cols) = (self.info(), measure.cols);
+        let info = self.info();
         let (format, luma) = (info.pixel_format(), info.storage_luma_size());
         let sub = [format.subsampling_x(), format.subsampling_y()].map(usize::from);
         let (size, shown) = ([luma.width(), luma.height()], info.visible_luma_rect());
@@ -109,28 +126,56 @@ impl FilterFrames<'_> {
             .filter(|_| size.iter().all(|size| size % 8 == 0));
         let backend = backend.ok_or_else(outside)?;
         let (row_starts, col_starts) = by_depth!(self, frames => frames.tile_starts(core));
-        let regions = measure.regions.get(3 * row * cols..3 * (row + 1) * cols);
+        let regions = regions.get(3 * row * cols..3 * (row + 1) * cols);
         let regions = regions.ok_or_else(outside)?;
         let base = self.sse(Stage::Deblocked, regions);
-        let mut errors = vec![(0, 0); measure.strengths * cols];
+        let total = dampings.len() * strengths;
+        let mut coded = vec![(0, 0); total * cols];
+        let mut skip = if split_skip {
+            vec![(0, 0); total * cols]
+        } else {
+            Vec::new()
+        };
         let mut block = CdefBlock {
             pad: [0; CDEF_PADDED_AREA],
             source: [0; CDEF_PADDED_AREA],
             pair: false,
             rows: 8,
         };
+        let b_cols = size[0] / 8;
+        let mut coded_changes = vec![[0; 2]; total];
+        let mut skip_changes = if split_skip {
+            vec![[0; 2]; total]
+        } else {
+            Vec::new()
+        };
         for unit in (0..cols).filter(|unit| regions[3 * unit].1.3 != 0) {
-            let mut changes = vec![[0; 2]; measure.strengths];
-            let across = 8 * unit..(8 * unit + 8).min(size[0] / 8);
+            coded_changes.fill([0; 2]);
+            if split_skip {
+                skip_changes.fill([0; 2]);
+            }
+            let across = 8 * unit..(8 * unit + 8).min(b_cols);
             let blocks = (8 * row..(8 * row + 8).min(size[1] / 8))
-                .flat_map(|row| across.clone().map(move |col| [col, row]))
-                .filter(|&[col, row]| measure.blocks[row * (size[0] / 8) + col]);
-            for at in blocks {
-                let at = at.map(|at| 8 * at);
+                .flat_map(|row| across.clone().map(move |col| [col, row]));
+            for [col, b_row] in blocks {
+                let mask = block_masks.get(b_row * b_cols + col).copied().unwrap_or(0);
+                let is_skipped = mask & 0x04 != 0;
+                if mask & 0x01 == 0 || (!on_skip && !split_skip && is_skipped) {
+                    continue;
+                }
+                let changes = if split_skip && is_skipped {
+                    &mut skip_changes
+                } else {
+                    &mut coded_changes
+                };
+                let at = [col * 8, b_row * 8];
                 let starts = [col_starts, row_starts];
                 let tile = [0, 1].map(|axis| luma_clamp(starts[axis], at[axis], size[axis]));
                 let mut direction = (0, 0);
                 for plane in 0..if format.is_monochrome() { 1 } else { 3 } {
+                    if plane > 0 && (mask & 0x02 == 0) {
+                        break;
+                    }
                     let sub = if plane == 0 { [0; 2] } else { sub };
                     let span =
                         [0, 1].map(|axis| at[axis] >> sub[axis]..(at[axis] + 8) >> sub[axis]);
@@ -156,20 +201,207 @@ impl FilterFrames<'_> {
                         direction = cdef_direction_padded_with(backend, &block.pad, coeff_shift);
                     }
                     let place = (plane.min(1), direction);
-                    measure
-                        .search
-                        .add_changes(Some(backend), &block, place, &mut changes);
+                    search.add_changes_dampings(Some(backend), &block, place, dampings, changes);
                     if block.pair {
                         break;
                     }
                 }
             }
             let [y, u, v] = [0, 1, 2].map(|plane| base[3 * unit + plane]);
-            for (at, [luma, chroma]) in changes.into_iter().enumerate() {
-                let luma = y.saturating_add_signed(luma);
-                errors[at * cols + unit] = (luma, (u + v).saturating_add_signed(chroma));
+            for at in 0..total {
+                let [cl, cc] = coded_changes[at];
+                coded[at * cols + unit] = (
+                    y.saturating_add_signed(cl),
+                    (u + v).saturating_add_signed(cc),
+                );
+                if split_skip {
+                    let [sl, sc] = skip_changes[at];
+                    skip[at * cols + unit] = (
+                        y.saturating_add_signed(cl + sl),
+                        (u + v).saturating_add_signed(cc + sc),
+                    );
+                }
             }
         }
-        Ok(errors)
+        Ok((coded, skip))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{CaseSpec, build_case, make_filter_frames, run_full_frame_sse};
+    use super::*;
+    use crate::encoder_syntax::cdef_unit_grid;
+    use splot_core::headers::frame::{CdefParams, CdefStrengthSet, CdefStrengthSets};
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc};
+    use splot_recon::{CDEF_UV_DIR, CdefStrengths};
+
+    #[test]
+    fn cdef_errors_dampings_matches_apply_loop_filters_exact_sse() {
+        let cases = [
+            CaseSpec {
+                width: 130,
+                height: 66,
+                bit_depth: BitDepthIdc::Eight,
+                chroma: ChromaFormatIdc::Yuv420,
+                tiled: true,
+                across: true,
+                bru: false,
+                sub_pu: false,
+                lossless: true,
+            },
+            CaseSpec {
+                width: 64,
+                height: 64,
+                bit_depth: BitDepthIdc::Ten,
+                chroma: ChromaFormatIdc::Yuv422,
+                tiled: false,
+                across: false,
+                bru: false,
+                sub_pu: false,
+                lossless: true,
+            },
+            CaseSpec {
+                width: 192,
+                height: 192,
+                bit_depth: BitDepthIdc::Eight,
+                chroma: ChromaFormatIdc::Yuv444,
+                tiled: false,
+                across: false,
+                bru: true,
+                sub_pu: false,
+                lossless: false,
+            },
+            CaseSpec {
+                width: 64,
+                height: 64,
+                bit_depth: BitDepthIdc::Eight,
+                chroma: ChromaFormatIdc::Monochrome,
+                tiled: false,
+                across: false,
+                bru: false,
+                sub_pu: false,
+                lossless: false,
+            },
+        ];
+        let pairs = [(0u8, 0u8), (4, 0), (0, 2), (6, 2), (15, 4)];
+        let dampings = [3i32, 4, 5, 6];
+        for (idx, spec) in cases.iter().enumerate() {
+            let case = build_case(spec);
+            let frames = make_filter_frames(&case);
+            let info = frames.info();
+            let fmt = info.pixel_format();
+            let luma = info.storage_luma_size();
+            let mi_size = (luma.height() / 4, luma.width() / 4);
+            let (rows, cols) = cdef_unit_grid(mi_size);
+            let masks = case
+                .recorder
+                .cdef_block_mask(&case.seq, &case.core, mi_size)
+                .unwrap();
+            let chroma_sub = (64 >> fmt.subsampling_x(), 64 >> fmt.subsampling_y());
+            let regions: Vec<Region> = (0..rows * cols)
+                .flat_map(|unit| {
+                    let (ur, uc) = (unit / cols, unit % cols);
+                    (0..3).map(move |plane| {
+                        let (w, h) = if plane == 0 { (64, 64) } else { chroma_sub };
+                        (plane, (uc * w, ur * h, w, h))
+                    })
+                })
+                .collect();
+            let strengths: Vec<CdefStrengths> = pairs
+                .iter()
+                .map(|&(pri, sec)| CdefStrengths {
+                    y_pri: i32::from(pri),
+                    y_sec: i32::from(sec),
+                    uv_pri: i32::from(pri),
+                    uv_sec: i32::from(sec),
+                    damping: 5,
+                    coeff_shift: u32::from(info.bit_depth().bits()) - 8,
+                    uv_dir: CDEF_UV_DIR[usize::from(fmt.subsampling_x())]
+                        [usize::from(fmt.subsampling_y())],
+                })
+                .collect();
+            let mut all_coded = Vec::new();
+            let mut all_skip = Vec::new();
+            let run_measure = |on_skip, split_skip| {
+                let measure = CdefMeasure {
+                    search: CdefSearch::new(&strengths),
+                    strengths: strengths.len(),
+                    dampings: &dampings,
+                    block_masks: &masks,
+                    on_skip,
+                    split_skip,
+                    regions: &regions,
+                    cols,
+                };
+                (0..rows)
+                    .map(|r| frames.cdef_errors(&case.core, &measure, r))
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap()
+            };
+            let split_rows = run_measure(true, true);
+            let coded_only_rows = run_measure(false, false);
+            let all_on_rows = run_measure(true, false);
+            for ((r, (coded, skip)), ((coded_only, _), (all_on, _))) in split_rows
+                .into_iter()
+                .enumerate()
+                .zip(coded_only_rows.into_iter().zip(all_on_rows))
+            {
+                assert_eq!(coded, coded_only, "case {idx} row {r}");
+                assert_eq!(skip, all_on, "case {idx} row {r}");
+                all_coded.push(coded);
+                all_skip.push(skip);
+            }
+            let cdef_indices: Vec<Option<usize>> = if spec.bru {
+                (0..rows * cols)
+                    .map(|u| {
+                        let (ur, uc) = (u / cols, u % cols);
+                        (uc == 0 && ur == 0).then_some(0)
+                    })
+                    .collect()
+            } else {
+                vec![Some(0); rows * cols]
+            };
+            let has_chroma = fmt != splot_recon::PixelFormat::Monochrome;
+            for (d_idx, &damping) in dampings.iter().enumerate() {
+                for (s_idx, &(pri, sec)) in pairs.iter().enumerate() {
+                    let (uv_pri, uv_sec) = if has_chroma { (pri, sec) } else { (0, 0) };
+                    let set = CdefStrengthSet {
+                        y_pri_strength: pri,
+                        y_sec_strength: sec,
+                        uv_pri_strength: uv_pri,
+                        uv_sec_strength: uv_sec,
+                    };
+                    for (on_skip, rows_buf) in [(false, &all_coded), (true, &all_skip)] {
+                        let mut oracle_core = case.core.clone();
+                        oracle_core.cdef_params = Some(CdefParams {
+                            cdef_frame_enable: true,
+                            cdef_damping: Some(damping as u8),
+                            cdef_strengths: Some(1),
+                            cdef_on_skip_txfm_frame_enable: Some(on_skip),
+                            strengths: CdefStrengthSets::from_slice(&[set]).unwrap(),
+                        });
+                        let expected_totals =
+                            run_full_frame_sse(&case, &oracle_core, &cdef_indices);
+                        let mut got_y = 0u64;
+                        let mut got_uv = 0u64;
+                        for (r, row_vals) in rows_buf.iter().enumerate() {
+                            for c in 0..cols {
+                                let (ly, lc) =
+                                    row_vals[(d_idx * strengths.len() + s_idx) * cols + c];
+                                got_y += ly;
+                                got_uv += lc;
+                            }
+                            let _ = r;
+                        }
+                        assert_eq!(
+                            (got_y, got_uv),
+                            (expected_totals[0], expected_totals[1] + expected_totals[2]),
+                            "case {idx} d={damping} ({pri},{sec}) on_skip={on_skip}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

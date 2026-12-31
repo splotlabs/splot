@@ -157,7 +157,14 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.large_inter <= slow.large_inter);
         assert!(fast.gdf_candidates <= slow.gdf_candidates);
         assert!(fast.cdef_strengths <= slow.cdef_strengths);
+        assert!(fast.cdef_pairs <= slow.cdef_pairs);
+        assert!(fast.cdef_damping_search <= slow.cdef_damping_search);
+        assert!(fast.cdef_refine <= slow.cdef_refine);
         assert!(fast.cdef_on_skip <= slow.cdef_on_skip);
+        assert!(fast.deblock_luma_split <= slow.deblock_luma_split);
+        assert!(fast.deblock_rd <= slow.deblock_rd);
+        assert!(fast.deblock_offset_bits <= slow.deblock_offset_bits);
+        assert!(fast.df_sub_pu <= slow.df_sub_pu);
         assert!(fast.inter_ist_trials <= slow.inter_ist_trials);
         assert!(fast.tip <= slow.tip);
         assert!(fast.warp <= slow.warp);
@@ -356,10 +363,11 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.cdef_damping_search,
             p0.df_sub_pu,
         ),
-        (0, 4, 4, 16, false, false)
+        (0, 4, 4, 64, false, true)
     );
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
         assert_eq!(row.sdp_chroma_search, u8::from(i < 2));
+        assert!(!row.cdef_damping_search && !row.cdef_on_skip);
     }
     assert_eq!(SCREEN_PRESETS[0].extended_sdp, 0);
 }
