@@ -71,12 +71,50 @@ impl WienerStats {
         self.sums[self.pair(i, self.n)]
     }
 
+    /// Fixed-point precision bits (`WIENER_NS_PREC_BITS = 7`).
+    pub(crate) const PREC_BITS: u32 = 7;
+
     /// Adds the samples of `other`, which has the same coefficients.
     pub(crate) fn add(&mut self, other: &Self) {
         for (sum, value) in self.sums.iter_mut().zip(&other.sums) {
             *sum += value;
         }
         self.samples += other.samples;
+    }
+
+    /// Exact quadratic squared-error change
+    /// `(t^T A t - 2 * 128 * b^T t) / 128^2` for `WIENER_NS_PREC_BITS = 7`
+    /// fixed-point `taps`, computed directly from `(A, b)`.
+    pub(crate) fn sse_delta(&self, taps: &[i16]) -> i128 {
+        const DENOM: i128 = 1i128 << (2 * WienerStats::PREC_BITS);
+        const HALF: i128 = DENOM / 2;
+        let n = taps.len().min(self.n);
+        if taps[..n].iter().all(|&t| t == 0) {
+            return 0;
+        }
+        let (mut diag, mut cross, mut linear) = (0i128, 0i128, 0i128);
+        for (i, &ti_i16) in taps[..n].iter().enumerate() {
+            let ti = i128::from(ti_i16);
+            if ti == 0 {
+                continue;
+            }
+            linear += ti * i128::from(self.b(i));
+            diag += ti * ti * i128::from(self.a(i, i));
+            let mut row_cross = 0i128;
+            for (j, &tj_i16) in taps[i + 1..n].iter().enumerate() {
+                let tj = i128::from(tj_i16);
+                if tj != 0 {
+                    row_cross += tj * i128::from(self.a(i, i + 1 + j));
+                }
+            }
+            cross += ti * row_cross;
+        }
+        let num = diag + (cross << 1) - (linear << (Self::PREC_BITS + 1));
+        if num >= 0 {
+            (num + HALF) / DENOM
+        } else {
+            -((HALF - num) / DENOM)
+        }
     }
 }
 
@@ -295,21 +333,44 @@ fn each_tap(taps: &[(isize, isize, usize)], mut visit: impl FnMut(usize, (isize,
     call(15);
 }
 
-/// Clears the samples of `cell` past its `columns` and `rows`.
+/// Bitmask of the `(columns, rows)` visible samples inside a 4x4 cell.
+#[inline]
+const fn visible_mask((columns, rows): (usize, usize)) -> u16 {
+    let cols = match columns {
+        0 => 0u16,
+        1 => 0x1111,
+        2 => 0x3333,
+        3 => 0x7777,
+        _ => 0xFFFF,
+    };
+    let rows = match rows {
+        0 => 0u16,
+        1 => 0x000F,
+        2 => 0x00FF,
+        3 => 0x0FFF,
+        _ => 0xFFFF,
+    };
+    cols & rows
+}
+
+/// Clears the samples of `cell` outside `visible` or cleared in `mask_bits`.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn hide<S: Simd, const ROWS: usize>(
     simd: S,
-    (columns, rows): (usize, usize),
+    visible: (usize, usize),
+    mask_bits: u16,
     cell: &mut Cell<ROWS>,
 ) {
-    if (columns, rows) == (CELL, CELL) {
+    if visible == (CELL, CELL) && mask_bits == u16::MAX {
         return;
     }
-    let visible = |i: usize| -i16::from(i % CELL < columns && i / CELL < rows);
-    let visible = i16x16::load_array(simd, core::array::from_fn(visible));
+    let keep = |i: usize| {
+        -i16::from(i % CELL < visible.0 && i / CELL < visible.1 && ((mask_bits >> i) & 1) != 0)
+    };
+    let keep = i16x16::load_array(simd, core::array::from_fn(keep));
     for signal in cell {
-        (i16x16::load_array_ref(simd, signal) & visible).store_array(signal);
+        (i16x16::load_array_ref(simd, signal) & keep).store_array(signal);
     }
 }
 
@@ -320,13 +381,29 @@ pub(crate) fn add_luma<T: ReconSample>(
     classes: &[u8],
     accumulators: &mut [LumaAccumulator],
 ) {
+    add_luma_masked(row, classes, None, accumulators);
+}
+
+/// [`add_luma`] keeping only the 4x4 cell samples set in `cell_masks[cell]`
+/// when provided.
+pub(crate) fn add_luma_masked<T: ReconSample>(
+    row: &CellRow<'_, T, 12>,
+    classes: &[u8],
+    cell_masks: Option<&[u16]>,
+    accumulators: &mut [LumaAccumulator],
+) {
     let backend = accumulators
         .first()
         .and_then(|accumulator| accumulator.backend);
     super::encode_simd!(backend, simd => row.for_each(
         #[inline(always)]
         |i, window, source, visible| {
-            let cell = accumulators[usize::from(classes[i])].next(visible.0 * visible.1);
+            let mask_bits = cell_masks.map_or(u16::MAX, |masks| masks[i]);
+            let samples = (visible_mask(visible) & mask_bits).count_ones() as usize;
+            if samples == 0 {
+                return;
+            }
+            let cell = accumulators[usize::from(classes[i])].next(samples);
             let centre = tap(simd, &window, (0, 0));
             each_tap(
                 &WIENER_NS_CONFIG_Y_PAIRS,
@@ -337,7 +414,7 @@ pub(crate) fn add_luma<T: ReconSample>(
                 },
             );
             put::<_, 16, 25>(cell, 16, load4x4(simd, source) - centre);
-            hide(simd, visible, cell);
+            hide(simd, visible, mask_bits, cell);
         },
     ));
 }
@@ -351,10 +428,26 @@ pub(crate) fn add_chroma<T: ReconSample>(
     luma: [&[u16]; 8],
     accumulator: &mut ChromaAccumulator,
 ) {
+    add_chroma_masked(row, luma, None, accumulator);
+}
+
+/// [`add_chroma`] keeping only the 4x4 cell samples set in `cell_masks[cell]`
+/// when provided.
+pub(crate) fn add_chroma_masked<T: ReconSample>(
+    row: &CellRow<'_, T, 8>,
+    luma: [&[u16]; 8],
+    cell_masks: Option<&[u16]>,
+    accumulator: &mut ChromaAccumulator,
+) {
     super::encode_simd!(accumulator.backend, simd => row.for_each(
         #[inline(always)]
         |i, window, source, visible| {
-            let cell = accumulator.next(visible.0 * visible.1);
+            let mask_bits = cell_masks.map_or(u16::MAX, |masks| masks[i]);
+            let samples = (visible_mask(visible) & mask_bits).count_ones() as usize;
+            if samples == 0 {
+                return;
+            }
+            let cell = accumulator.next(samples);
             let luma = cells_at(luma, CELL * i);
             let (centre, luma_centre) = (tap(simd, &window, (0, 0)), tap(simd, &luma, (0, 0)));
             each_tap(
@@ -369,7 +462,7 @@ pub(crate) fn add_chroma<T: ReconSample>(
                 },
             );
             put::<_, 18, 28>(cell, 18, load4x4(simd, source) - centre);
-            hide(simd, visible, cell);
+            hide(simd, visible, mask_bits, cell);
         },
     ));
 }
@@ -577,5 +670,126 @@ mod tests {
             }
             assert_eq!(stats.b(i), if i < 9 { -largest } else { largest });
         }
+    }
+
+    /// `WienerStats::sse_delta` matches direct pixel-domain SSE changes on
+    /// 8-bit and 10-bit 16-coeff luma and 18-coeff chroma filters.
+    #[test]
+    fn sse_delta_matches_pixel_domain_luma_and_chroma() {
+        fn verify_depth<T: ReconSample>(bits: u8, luma_taps: &[i16; 16], chroma_taps: &[i16; 18]) {
+            let classes = [0u8, 0, 1];
+            let width = CELL * classes.len();
+            let mk = |side: usize, seed: u32| -> Vec<T> {
+                test_samples(side * (width + side - CELL), u32::from(bits), seed)
+                    .into_iter()
+                    .map(|x| T::try_from_u16(x).unwrap())
+                    .collect()
+            };
+            let (luma_w, chroma_w, src_p) = (mk(12, 11), mk(8, 22), mk(CELL, 33));
+            let cl_u16: Vec<u16> = mk(8, 44).into_iter().map(T::to_u16).collect();
+            let visible = (width - 1, CELL - 1);
+
+            let lrow = CellRow {
+                window: rows(&luma_w),
+                source: rows(&src_p),
+                visible,
+            };
+            let mut lacc = [
+                LumaAccumulator::new(crate::simd_backend()),
+                LumaAccumulator::new(crate::simd_backend()),
+            ];
+            add_luma_masked(&lrow, &classes, Some(&[0x0F3F, 0xFFFF, 0x55AA]), &mut lacc);
+            let lstats = lacc[0].take();
+            assert_eq!(lstats.sse_delta(&[0; 16]), 0);
+            let (mut exact_num, mut pixel_delta, mut err_abs_sum, mut count) =
+                (0i128, 0i64, 0i64, 0u64);
+            let masks = [0x0F3Fu16, 0xFFFF, 0x55AA];
+            each_sample(&lrow, |source, (y, x)| {
+                let ci = x / CELL;
+                let bit = (y % CELL) * CELL + (x % CELL);
+                if classes[ci] != 0 || ((masks[ci] >> bit) & 1) == 0 {
+                    return;
+                }
+                count += 1;
+                let tap = taps_at(&lrow.window, (y, x));
+                let c = tap(0, 0);
+                let fsum: i64 = WIENER_NS_CONFIG_Y_PAIRS
+                    .iter()
+                    .zip(luma_taps)
+                    .map(|(&(dy, dx, _), &w)| {
+                        i64::from(tap(dy, dx) + tap(-dy, -dx) - 2 * c) * i64::from(w)
+                    })
+                    .sum();
+                let err = i64::from(source - c);
+                exact_num += i128::from(fsum - (err << 7)).pow(2) - i128::from(err << 7).pow(2);
+                let pred = c + ((fsum + 64) >> 7) as i32;
+                pixel_delta += i64::from(source - pred).pow(2) - err.pow(2);
+                err_abs_sum += err.abs() + (fsum.abs() >> 7) + 1;
+            });
+            assert_eq!(lstats.samples, count);
+            let want = if exact_num >= 0 {
+                (exact_num + 8192) / 16384
+            } else {
+                -((8192 - exact_num) / 16384)
+            };
+            assert_eq!(lstats.sse_delta(luma_taps), want);
+            assert!(
+                (lstats.sse_delta(luma_taps) as i64 - pixel_delta).abs() <= err_abs_sum,
+                "luma {bits}-bit: {} vs {pixel_delta} (bound {err_abs_sum})",
+                lstats.sse_delta(luma_taps)
+            );
+
+            let crow = CellRow {
+                window: rows(&chroma_w),
+                source: rows(&src_p),
+                visible,
+            };
+            let cl_rows = rows::<u16, 8>(&cl_u16);
+            let mut cacc = ChromaAccumulator::new(crate::simd_backend());
+            add_chroma_masked(&crow, cl_rows, Some(&masks), &mut cacc);
+            let cstats = cacc.take();
+            assert_eq!(cstats.sse_delta(&[0; 18]), 0);
+            let (mut exact_num, mut pixel_delta, mut err_abs_sum, mut count) =
+                (0i128, 0i64, 0i64, 0u64);
+            each_sample(&crow, |source, (y, x)| {
+                let ci = x / CELL;
+                let bit = (y % CELL) * CELL + (x % CELL);
+                if ((masks[ci] >> bit) & 1) == 0 {
+                    return;
+                }
+                count += 1;
+                let (ctap, ltap) = (taps_at(&crow.window, (y, x)), taps_at(&cl_rows, (y, x)));
+                let (cc, lc) = (ctap(0, 0), ltap(0, 0));
+                let mut fsum = 0i64;
+                for (k, &(dy, dx, _)) in WIENER_NS_CONFIG_UV.iter().enumerate().step_by(2) {
+                    fsum += i64::from(ctap(dy, dx) + ctap(-dy, -dx) - 2 * cc)
+                        * i64::from(chroma_taps[k / 2]);
+                }
+                for (k, &(dy, dx, _)) in WIENER_NS_CONFIG_UV.iter().enumerate() {
+                    fsum += i64::from(ltap(dy, dx) - lc) * i64::from(chroma_taps[6 + k]);
+                }
+                let err = i64::from(source - cc);
+                exact_num += i128::from(fsum - (err << 7)).pow(2) - i128::from(err << 7).pow(2);
+                let pred = cc + ((fsum + 64) >> 7) as i32;
+                pixel_delta += i64::from(source - pred).pow(2) - err.pow(2);
+                err_abs_sum += err.abs() + (fsum.abs() >> 7) + 1;
+            });
+            assert_eq!(cstats.samples, count);
+            let want = if exact_num >= 0 {
+                (exact_num + 8192) / 16384
+            } else {
+                -((8192 - exact_num) / 16384)
+            };
+            assert_eq!(cstats.sse_delta(chroma_taps), want);
+            assert!(
+                (cstats.sse_delta(chroma_taps) as i64 - pixel_delta).abs() <= err_abs_sum,
+                "chroma {bits}-bit: {} vs {pixel_delta} (bound {err_abs_sum})",
+                cstats.sse_delta(chroma_taps)
+            );
+        }
+        let luma_taps: [i16; 16] = [5, -3, 2, 0, -4, 1, 2, 0, -1, 2, 0, -2, 3, -1, 0, 1];
+        let chroma_taps: [i16; 18] = [4, -2, 3, 1, -3, 2, -2, 1, 3, -1, 2, -2, 1, 0, -1, 2, 1, -1];
+        verify_depth::<u8>(8, &luma_taps, &chroma_taps);
+        verify_depth::<u16>(10, &luma_taps, &chroma_taps);
     }
 }

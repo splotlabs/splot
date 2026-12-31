@@ -872,7 +872,7 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 /// The FNV-1a hash of the 8-bit `dip` stream of one trial, recorded with the
 /// quadrants that both binary partition paths share, again for the TCQ
 /// multiplier, for `explicit_ref_frame_map`, and for CCTX.
-const DIP_ONE_TRIAL_GOLDEN: u64 = 409_419_189_056_694_513;
+const DIP_ONE_TRIAL_GOLDEN: u64 = 2_803_166_961_574_693_495;
 
 /// TCQ off codes no TCQ syntax. Natural content uses TCQ in all frames, screen
 /// content in key and base frames. The three fastest screen rows never use it.

@@ -412,3 +412,198 @@ fn avm_decodes_wiener_ns_all_refs_like_splot() {
     );
     assert!(avm == recon, "wiener-ns all-refs: AVM output differs");
 }
+
+/// Hybrid `wiener_ns == 0 && wiener_ns_chroma > 0` selects `PC-Wiener` (or `None`)
+/// on luma and `WienerNonsep` on chroma, and monochrome `Monochrome` encodes cleanly
+/// with LR active on luma only, deterministic across threads.
+#[test]
+fn hybrid_pc_wiener_luma_and_wiener_ns_chroma_and_monochrome() {
+    let hybrid = with_wiener_ns(full_split(), (0, 2));
+    let (units, recon, lr) = wiener_stream((1, PixelFormat::Yuv420), hybrid);
+    assert!(
+        lr.iter().all(|f| !matches!(
+            f[0].0,
+            FrameRestorationType::WienerNonsep | FrameRestorationType::Switchable
+        )),
+        "wiener_ns=0 must not emit luma Wiener-NS: {lr:?}"
+    );
+    assert!(
+        codes_wiener_ns(&lr, 1..3),
+        "chroma Wiener-NS expected: {lr:?}"
+    );
+    assert_same_samples(&decode(&units.concat()), &recon, "hybrid (0, 2)");
+    assert_eq!(wiener_stream((2, PixelFormat::Yuv420), hybrid).0, units);
+
+    let encode_mono = |threads: usize| {
+        let mut cfg = config(200, 96, BitDepth::Ten, 6, 198);
+        cfg.chroma = PixelFormat::Monochrome;
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        let mut coder = IntraFrameCoder::with_preset(&cfg, full_split()).unwrap();
+        let mut coded = coder
+            .code_frame(
+                &panning_frame(&cfg, 0),
+                &crate::gop::plan(0, cfg.keyint),
+                198,
+                &[],
+            )
+            .unwrap();
+        let lr = coded
+            .reference
+            .as_ref()
+            .unwrap()
+            .0
+            .lr_params
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert_eq!(lr.planes.len(), 1);
+        assert!(lr.uses_lr, "{lr:?}");
+        coder.commit(&mut coded).unwrap();
+        (
+            coded.temporal_unit.clone(),
+            recon_bytes(&coded, cfg.bit_depth),
+        )
+    };
+    let (m1, mr) = encode_mono(1);
+    assert_same_samples(&decode(&m1), &mr, "Monochrome LR");
+    assert_eq!(encode_mono(2).0, m1);
+}
+
+/// Drive `count` frames through `GopPlanner` and `IntraFrameCoder`.
+fn gop_stream(
+    cfg: &Config,
+    planner: &mut crate::gop::GopPlanner,
+    preset: &'static PresetParams,
+    count: usize,
+) -> (Vec<Vec<u8>>, Vec<u8>, Vec<FrameHeaderCore>) {
+    let qp = match cfg.rate_control {
+        RateControlMode::ConstantQp { qp } => qp,
+        _ => 185,
+    };
+    let mut coder = IntraFrameCoder::with_preset(cfg, preset).unwrap();
+    let (mut units, mut recon, mut cores) = (Vec::new(), Vec::new(), Vec::new());
+    let mut queued = count;
+    while let Some(len) = planner.next_len(queued, true) {
+        queued -= len;
+        for step in planner.plan(len).unwrap() {
+            if let crate::gop::GopStep::Code(plan) = step {
+                coder.start_wave(&plan).unwrap();
+                let mut coded = coder
+                    .code_frame(
+                        &panning_frame(cfg, plan.display_index as u32),
+                        &plan,
+                        qp,
+                        &[],
+                    )
+                    .unwrap();
+                cores.push(coded.reference.as_ref().unwrap().0.clone());
+                coder.commit(&mut coded).unwrap();
+                recon.extend(recon_bytes(&coded, cfg.bit_depth));
+                units.push(coded.temporal_unit);
+            }
+        }
+    }
+    (units, recon, cores)
+}
+
+/// `single_picture`, `use_bru`, `Switch` frames, and `fast_level = 2` DPB reuse
+/// with LR enabled all decode bit-exact and deterministically across worker threads.
+#[test]
+fn switchable_bru_single_picture_and_switch_frames_decode_cleanly() {
+    let mut sp_cfg = config(200, 96, BitDepth::Eight, 6, 185);
+    sp_cfg.single_picture = true;
+    let sp_coded = IntraFrameCoder::with_preset(&sp_cfg, full_split())
+        .unwrap()
+        .encode_frame(
+            &panning_frame(&sp_cfg, 2),
+            &crate::gop::plan(0, sp_cfg.keyint),
+            185,
+        )
+        .unwrap();
+    assert_same_samples(
+        &decode(&sp_coded.temporal_unit),
+        &recon_bytes(&sp_coded, sp_cfg.bit_depth),
+        "single_picture LR",
+    );
+
+    let encode_bru = |threads: usize| {
+        let mut bru_cfg = config(192, 128, BitDepth::Eight, 6, 190);
+        bru_cfg.bru = true;
+        bru_cfg.threads = splot_parallel::ThreadCount::from(threads);
+        let mut planner = crate::gop::GopPlanner::new(bru_cfg.keyint, 0).with_bru(true);
+        gop_stream(&bru_cfg, &mut planner, full_split(), 2)
+    };
+    let (b1, br, _) = encode_bru(1);
+    assert_same_samples(&decode(&b1.concat()), &br, "bru LR");
+    assert_eq!(encode_bru(2).0, b1);
+
+    let fast2 = Box::leak(Box::new(PresetParams {
+        fast_filter_search: Levels::all(2),
+        ..*full_split()
+    }));
+    let (f_units, f_recon, _) = pan_stream((1, PixelFormat::Yuv420), fast2, 0);
+    assert_same_samples(&decode(&f_units.concat()), &f_recon, "fast2 LR");
+    assert_eq!(pan_stream((2, PixelFormat::Yuv420), fast2, 0).0, f_units);
+
+    let sw_cfg = config(160, 96, BitDepth::Eight, 6, 185);
+    let mut sw_planner = crate::gop::GopPlanner::new(sw_cfg.keyint, 0)
+        .with_switch_frames(1, crate::gop::SwitchKind::Switch);
+    let (sw_units, sw_recon, sw_cores) = gop_stream(&sw_cfg, &mut sw_planner, full_split(), 2);
+    assert_eq!(
+        sw_cores[1].frame_type,
+        Some(splot_core::headers::frame::FrameType::Switch)
+    );
+    assert_same_samples(&decode(&sw_units.concat()), &sw_recon, "switch frame LR");
+}
+
+/// AVM decodes hybrid `(0, 2)` and `bru` Wiener-NS streams identically to splot.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_sota_lr_modes_like_splot() {
+    let avmdec = required_avm_decoder();
+    let hybrid = with_wiener_ns(full_split(), (0, 2));
+    let (h_units, h_recon, _) = wiener_stream((1, PixelFormat::Yuv420), hybrid);
+    assert!(
+        avm_decode(&avmdec, &h_units, (200, 96), BitDepth::Ten, "lr-hybrid") == h_recon,
+        "hybrid (0, 2): AVM output differs"
+    );
+    let mut bru_cfg = config(192, 128, BitDepth::Eight, 6, 190);
+    bru_cfg.bru = true;
+    let mut planner = crate::gop::GopPlanner::new(bru_cfg.keyint, 0).with_bru(true);
+    let (b_units, b_recon, _) = gop_stream(&bru_cfg, &mut planner, full_split(), 2);
+    assert!(
+        avm_decode(&avmdec, &b_units, (192, 128), BitDepth::Eight, "lr-bru") == b_recon,
+        "bru LR: AVM output differs"
+    );
+}
+
+/// Disabling `PC-Wiener` (`lr_tools_disable = [true, false, false]`) at
+/// `fast_level == 0` (`preset 2`) keeps post-widen refit headers canonical and
+/// decodes bit-exact without failing header serialization.
+#[test]
+fn pc_wiener_disabled_fast_level_zero_widens_and_decodes_cleanly() {
+    let base_p2 = crate::preset::Preset::new(2).unwrap().params();
+    let p2_no_pc = Box::leak(Box::new(PresetParams {
+        lr_tools_disable: [true, false, false],
+        ..*base_p2
+    }));
+    for (w, h, qp) in [(128, 96, 170), (192, 128, 160)] {
+        let mut cfg = config(w, h, BitDepth::Eight, 2, qp);
+        cfg.threads = splot_parallel::ThreadCount::from(1);
+        let mut planner = crate::gop::GopPlanner::new(cfg.keyint, 0);
+        let (units, recon, cores) = gop_stream(&cfg, &mut planner, p2_no_pc, 2);
+        assert_eq!(cores.len(), 2);
+        for core in &cores {
+            if let Some(lr) = core.lr_params.as_ref() {
+                assert!(
+                    lr.planes
+                        .iter()
+                        .all(|p| p.restoration_type != FrameRestorationType::PcWiener),
+                    "{w}x{h}: coded PC-Wiener while disabled: {:?}",
+                    lr.planes
+                );
+            }
+        }
+        assert_same_samples(&decode(&units.concat()), &recon, &format!("{w}x{h}"));
+    }
+}

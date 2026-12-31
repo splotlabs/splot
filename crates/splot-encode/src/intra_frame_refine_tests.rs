@@ -304,14 +304,14 @@ fn opfl_refine_choose_emits_mixed_frame_types_and_matches_recon() {
         (PixelFormat::Yuv422, BitDepth::Eight, false),
         (PixelFormat::Yuv444, BitDepth::Ten, true),
     ] {
-        let mut config = config(72, 40, bit_depth, 6, 160);
+        let mut config = config(72, 40, bit_depth, 6, 180);
         config.chroma = chroma;
         config.threads = splot_parallel::ThreadCount::from(1);
         crate::mode_decision::RANKED_REFINED.set([0; 3]);
         crate::mode_decision::TYPED_REFINED.set(0);
         let coder = IntraFrameCoder::with_preset(&config, with_refine_choose(opfl, 2)).unwrap();
         let (units, expected, cores, coder) =
-            super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 160, 9);
+            super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 180, 9);
         let inter = coder.sequence.inter;
         assert_eq!(inter.enable_opfl_refine, 3, "{chroma:?}");
         let types: Vec<u32> = cores
@@ -451,11 +451,11 @@ fn avm_decodes_opfl_refine_choose_streams_like_splot() {
         (PixelFormat::Yuv422, BitDepth::Eight),
         (PixelFormat::Yuv444, BitDepth::Ten),
     ] {
-        let mut config = config(72, 40, bit_depth, 6, 160);
+        let mut config = config(72, 40, bit_depth, 6, 180);
         config.chroma = chroma;
         let coder = IntraFrameCoder::with_preset(&config, with_refine_choose(true, 2)).unwrap();
         let (units, expected, cores, _) =
-            super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 160, 9);
+            super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 180, 9);
         let types: Vec<u32> = cores
             .iter()
             .filter_map(|core| core.inter.as_ref())

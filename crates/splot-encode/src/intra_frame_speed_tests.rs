@@ -55,7 +55,7 @@ fn fast_rows_code_more_frames_than_the_order_hint_window() {
 
 /// Presets 8 to 10 deblock every coded frame of a panning clip. Its leaf
 /// frames code CDEF at presets 8 and 9, but those of a still clip do not. Its
-/// middle frame uses restoration at preset 8 only.
+/// middle frame uses restoration at presets 8 and 9.
 #[test]
 fn fast_rows_filter_their_mid_and_leaf_frames() {
     let still_frame: fn(&Config, u32) -> SourceFrame = |config, _| panning_frame(config, 0);
@@ -87,7 +87,7 @@ fn fast_rows_filter_their_mid_and_leaf_frames() {
         };
         assert_eq!(
             filters(panning_frame),
-            (true, preset < 10, preset == 8),
+            (true, preset < 10, preset < 10),
             "p{preset}"
         );
         assert!(!filters(still_frame).1, "p{preset}");

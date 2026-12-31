@@ -63,7 +63,7 @@ pub(crate) fn stripes(mode: IntraMode, angle_delta: i8) -> Vec<u16> {
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
-const TOOL_ROWS: [(&str, [&str; 5]); 73] = [
+const TOOL_ROWS: [(&str, [&str; 5]); 74] = [
     (
         "min_block_log2",
         ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
@@ -115,6 +115,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 73] = [
     ("ccso_reuse", ["0"; 5]),
     ("wiener_ns", ["2", "1", "1", "1", "1"]),
     ("wiener_ns_chroma", ["2", "1", "1", "1", "1"]),
+    ("wiener_ns_classes", ["16", "4", "4", "4", "4"]),
     ("gdf_candidates", ["16", "16", "16", "16", "4"]),
     ("cdef_strengths", ["8"; 5]),
     ("reference_layers", ["255"; 5]),

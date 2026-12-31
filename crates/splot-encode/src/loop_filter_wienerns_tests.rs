@@ -591,9 +591,24 @@ fn candidates_restore_like_the_full_chain() {
     )
     .unwrap();
     let units = Units::new(&seq, &full_core, cdef_out.info()).unwrap();
+    let mixed: Vec<(LrUnit, LrUnitType)> = units
+        .coded
+        .iter()
+        .filter(|(_, u)| u.plane == 0)
+        .enumerate()
+        .map(|(i, &(_, u))| {
+            let kind = if i % 2 == 0 {
+                LrUnitType::PcWiener
+            } else {
+                LrUnitType::WienerNs
+            };
+            (u, kind)
+        })
+        .collect();
     for (label, lr_on) in [
         ("pc_wiener", units.all(0, LrUnitType::PcWiener)),
         ("luma_wiener_ns", units.all(0, LrUnitType::WienerNs)),
+        ("switchable_mixed", mixed),
         ("chroma_u_wiener_ns", units.all(1, LrUnitType::WienerNs)),
         ("chroma_v_wiener_ns", units.all(2, LrUnitType::WienerNs)),
     ] {
@@ -652,25 +667,61 @@ fn candidates_restore_like_the_full_chain() {
 }
 
 #[test]
-fn chroma_sse_enough_checks_relative_floor_without_overflow() {
-    let denom = super::CHROMA_MIN_GAIN_DENOM as u64;
-    let cases = [
-        (0, 0, false),
-        (1, 0, false),
-        (0, 1000, false),
-        (denom - 1, denom * denom, false),
-        (denom, denom * denom, true),
-        (225, 100_000, false),
-        (1500, 100_000, true),
-        (u64::MAX / denom + 1, u64::MAX, true),
-    ];
-    for (gain, base, expected) in cases {
-        assert_eq!(
-            super::chroma_sse_enough(gain, base),
-            expected,
-            "{gain}/{base}"
-        );
-    }
+fn weight_distortion_scales_chroma_sse_without_overflow() {
+    let luma = Lambda::from_qindex(120, BitDepth::Eight).unwrap();
+    let chroma = luma.for_chroma(50, 1, 1);
+    assert_eq!(super::weight_distortion(-1000, luma, luma), -1000);
+    let weighted = super::weight_distortion(-1000, chroma, luma);
+    assert!(weighted < -1000, "{weighted}");
+    assert_eq!(super::weight_distortion(i64::MIN, chroma, luma), i64::MIN);
+    assert_eq!(super::weight_distortion(i64::MAX, chroma, luma), i64::MAX);
+}
+
+/// [`Choice::off`] clears all LR unit sizes and filter banks, and legal
+/// tile bounds (`check_ru_size`) allow `512` on `4:4:4` and `256` on `4:2:0`.
+#[test]
+fn choice_off_clears_lr_params_and_check_ru_size_allows_444_512() {
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 512,
+        height: 512,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv444,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            loop_restoration: true,
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let off = Choice::off(&FrameFilterParams {
+        lr_luma_unit_size: Some(64),
+        lr_luma_wiener_ns: Some(luma_probe().unwrap()),
+        lr_chroma_unit_size: Some(64),
+        ..FrameFilterParams::default()
+    });
+    assert!(off.lr_on.is_empty() && off.params.lr_luma_unit_size.is_none());
+    assert!(off.params.lr_chroma_unit_size.is_none() && off.params.lr_luma_wiener_ns.is_none());
+    let zero = one_class_bank(0, false, &[0; CHROMA_COEFFS]).unwrap();
+    let core = build_key_frame_header(
+        &seq,
+        120,
+        0,
+        &FrameFilterParams {
+            lr_luma_unit_size: Some(512),
+            lr_luma_wiener_ns: Some(luma_probe().unwrap()),
+            lr_chroma_unit_size: Some(512),
+            lr_chroma_wiener_ns: [Some(choice(None, &zero)); 2],
+            ..FrameFilterParams::default()
+        },
+        KeyFrameTxParams::default(),
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    assert!(units_fit_tiles(&core, 512));
+    assert_eq!(
+        core.lr_params.unwrap().loop_restoration_size,
+        [512, 512, 512]
+    );
 }
 
 /// In frames whose sides leave a rest of a unit, with one tile and with several, the
@@ -746,5 +797,95 @@ fn larger_units_take_the_sums_of_the_units_they_cover() {
             sizes += 1;
         }
         assert!(sizes > 0, "{width}x{height}");
+    }
+}
+
+/// Merging 64-px luma unit stats and per-class stats into 256-px units on
+/// wide (`512x128`) and tall (`128x512`) frames uses the unit-size `ratio = 4`
+/// rather than a square-root unit-count approximation.
+#[test]
+fn merge_unit_stats_and_classes_preserve_exact_ratio_on_wide_grids() {
+    for (width, height) in [(512, 128), (128, 512)] {
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width,
+            height,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags {
+                loop_restoration: true,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let info = DecodedFrameInfo::new(
+            OutputIndex::new(0),
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            PlaneSize::new(width as usize, height as usize).unwrap(),
+            PlaneRect::new(0, 0, width as usize, height as usize).unwrap(),
+        )
+        .unwrap();
+        let make_units = |unit_size: u32| {
+            let filters = FrameFilterParams {
+                lr_luma_unit_size: Some(unit_size),
+                lr_luma_wiener_ns: Some(luma_probe().unwrap()),
+                lr_chroma_unit_size: None,
+                ..FrameFilterParams::default()
+            };
+            let core = build_key_frame_header(
+                &seq,
+                120,
+                0,
+                &filters,
+                KeyFrameTxParams::default(),
+                &FrameTiles::default(),
+            )
+            .unwrap();
+            Units::new(&seq, &core, info).unwrap()
+        };
+        let (small, large) = (make_units(64), make_units(256));
+        let large_luma: Vec<_> = large.coded.iter().filter(|(_, u)| u.plane == 0).collect();
+        assert_eq!(large_luma.len(), 2, "{width}x{height}");
+        let mut small_stats = Vec::new();
+        let mut small_classes = Vec::new();
+        let mut expected_singles = vec![crate::kernels::wiener::WienerStats::new(16); 2];
+        let mut expected_class0 = vec![crate::kernels::wiener::WienerStats::new(16); 2];
+        for &(_, u) in small.coded.iter().filter(|(_, u)| u.plane == 0) {
+            let mut st = crate::kernels::wiener::WienerStats::new(16);
+            let sample = i32::try_from(u.row * 17 + u.col * 3 + 5).unwrap();
+            let feat = [sample];
+            let features = [&feat[..]; 16];
+            crate::kernels::wiener::accumulate_scalar(&features, &[sample + 1], &mut st);
+            let dst_idx = usize::from(u.row >= 4 || u.col >= 4);
+            expected_singles[dst_idx].add(&st);
+            let raw = u8::try_from((u.row + u.col) % 2).unwrap();
+            if raw == 0 {
+                expected_class0[dst_idx].add(&st);
+            }
+            small_classes.push(vec![(raw, st.clone())]);
+            small_stats.push(st);
+        }
+        let merged = merge_unit_stats(&small.coded, &small_stats, &large.coded, 4);
+        assert_eq!(merged, expected_singles, "{width}x{height}");
+        let (c_singles, totals, c_merged) =
+            merge_unit_class_stats(&small.coded, &small_stats, &small_classes, &large.coded, 4);
+        assert_eq!(c_singles, expected_singles, "{width}x{height}");
+        for (dst_idx, unit_classes) in c_merged.iter().enumerate() {
+            let found0 = unit_classes
+                .iter()
+                .find(|(k, _)| *k == 0)
+                .map(|(_, st)| st.clone())
+                .unwrap_or_else(|| crate::kernels::wiener::WienerStats::new(16));
+            assert_eq!(
+                found0, expected_class0[dst_idx],
+                "{width}x{height} {dst_idx}"
+            );
+        }
+        let mut total0 = crate::kernels::wiener::WienerStats::new(16);
+        for st in &expected_class0 {
+            total0.add(st);
+        }
+        assert_eq!(totals[0], total0, "{width}x{height}");
     }
 }

@@ -17,8 +17,6 @@
 //!    filter syntax. The unfiltered reconstruction does not change between
 //!    the passes.
 
-use std::collections::BTreeMap;
-
 use crate::encoder_syntax::{
     CdefLayout, EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax,
     LeafBlock, Palette, ReconFrame, Samples, TileEnd, TileRecon, TransformBlock, cdef_unit_grid,
@@ -1008,16 +1006,15 @@ impl Search<'_> {
                 ..params
             };
             let mut restored = Vec::new();
-            let (chosen, lr_on) = if preset.wiener_ns > 0 {
-                let best = self.restoration_luma_rd(&candidate(unit), preset, &mut restored)?;
-                let best = self.restoration_chroma_rd(best, preset, unit, &mut restored)?;
-                (best.params, best.lr_on)
+            let best = if preset.wiener_ns > 0 {
+                self.restoration_luma_rd(&candidate(unit), preset, &mut restored)?
             } else if filter.lr_pc_wiener_disabled {
-                (candidate(unit), BTreeMap::new())
+                wienerns::Choice::off(&params)
             } else {
-                let lr_on = self.restoration(&candidate(unit), &mut restored)?;
-                (candidate(unit), lr_on)
+                self.restoration_pc_wiener_rd(&candidate(unit), preset, &mut restored)?
             };
+            let best = self.restoration_chroma_rd(best, preset, unit, &mut restored)?;
+            let (chosen, lr_on) = (best.params, best.lr_on);
             if !lr_on.is_empty() {
                 params = chosen;
                 self.keep_restored(&params, &lr_on, &restored)?;
@@ -1989,7 +1986,7 @@ pub(crate) fn may_need_tile_replay(
     let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_offsets;
     let lr_luma = !filter.lr_pc_wiener_disabled
         || (!filter.lr_wiener_nonsep_disabled && preset.wiener_ns > 0);
-    let lr_chroma = !filter.lr_uv_wiener_nonsep_disabled && preset.wiener_ns > 0;
+    let lr_chroma = !filter.lr_uv_wiener_nonsep_disabled && preset.wiener_ns_chroma > 0;
     let lr = filter.enable_restoration && !skip_restoration && (lr_luma || lr_chroma);
     let gdf = filter.enable_gdf && preset.gdf_candidates > 0 && !skip_offsets;
     cdef || ccso || lr || gdf
