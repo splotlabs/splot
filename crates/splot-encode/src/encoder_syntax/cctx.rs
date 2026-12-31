@@ -29,10 +29,29 @@ impl IntraTileSyntax {
     #[must_use]
     pub fn cctx_coded(&self, tx: &TransformBlock, eob: usize) -> bool {
         self.tools.enable_cctx
+            && !self.tools.lossless
             && tx.plane == 1
             && self.cctx_leaf
             && eob > 0
             && (self.leaf_is_inter() || eob != 1)
+    }
+
+    /// Frozen `TileCdfSelector::CctxType` symbol costs in 1/256 bit.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] if the tile's `CctxType` row is unavailable.
+    pub(crate) fn cctx_type_costs(&mut self) -> Result<[u32; 7]> {
+        self.without_cdf_journal(|syntax| {
+            let row = syntax.tile_row(TileCdfSelector::CctxType)?;
+            let max = crate::rd::coeff_rate::clamp_rate(crate::rd::Bits::IMPOSSIBLE);
+            let mut costs = [max; 7];
+            if !crate::rd::fill_row_costs_n::<7>(row, &mut costs, max) {
+                for (s, slot) in costs.iter_mut().enumerate() {
+                    *slot = crate::rd::coeff_rate::clamp_rate(crate::rd::symbol_cost(row, s));
+                }
+            }
+            Ok(costs)
+        })
     }
 
     /// Sends the `cctx_type` of U block `tx` with `eob` to `put` as `(CDF row,
@@ -95,7 +114,7 @@ impl IntraTileSyntax {
             self.tools.qindex,
             tx_log2(u.tx_size)?,
             u.cctx.into(),
-            false,
+            self.uses_ddt(),
             self.tools.bit_depth,
         )
         .map_err(rule("CCTX reconstruction"))

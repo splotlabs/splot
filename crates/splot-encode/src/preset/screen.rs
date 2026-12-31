@@ -102,6 +102,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             reduced_tx_part_set: false,
             tcq: Levels::by_frame([!fast, !fast, false, false]),
             cctx: true,
+            cctx_candidates: [6, 4, 4, 4, 3, 3, 2, 2, 1, 1, 1][i],
             cfl_zero_alpha: i == 0,
             df_sub_pu: i < 3,
             deblock_rd: i <= 8,

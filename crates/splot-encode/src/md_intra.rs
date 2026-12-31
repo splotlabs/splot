@@ -337,7 +337,20 @@ impl TrialCoder<'_, '_> {
         self.rank_chroma(leaf, modes, &mut ranked)?;
         let mut candidates = self.shortlist(ranked);
         self.push_dpcm(&mut candidates, LeafChoice::DC, false);
-        self.best(leaf, candidates, CHROMA, start)
+        self.best_chroma(leaf, candidates, start)
+    }
+
+    fn best_chroma(
+        &mut self,
+        leaf: &LeafBlock,
+        candidates: Vec<LeafChoice>,
+        start: &SyntaxSnapshot,
+    ) -> Result<LeafChoice> {
+        let prev = self.coder.cctx_mode_trial;
+        self.coder.cctx_mode_trial = true;
+        let res = self.best(leaf, candidates, CHROMA, start);
+        self.coder.cctx_mode_trial = prev;
+        res
     }
 
     /// The best intra choice of `leaf`: luma modes on luma alone, FSC
@@ -500,7 +513,7 @@ impl TrialCoder<'_, '_> {
             {
                 self.estimate = true;
             }
-            choice = self.best(leaf, chroma, CHROMA, &luma)?;
+            choice = self.best_chroma(leaf, chroma, &luma)?;
             self.syntax.restore(start)?;
         }
         self.estimate = prev_estimate;

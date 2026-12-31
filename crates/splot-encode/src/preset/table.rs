@@ -287,8 +287,8 @@ preset_table! {
         intra_ist_mode_trials: [   12,     2,     2,     2,     2,     1,     1,     1,     1,     1,     0],
         "Test cross-chroma transform rotation in the final leaf trial."
         cctx:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
-        "Number of cross-chroma transform candidates to test."
-        cctx_candidates:       [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        "Number of cross-chroma transform candidates to test." [1, 6]
+        cctx_candidates:       [    4,     4,     4,     4,     3,     3,     3,     2,     2,     1,     1],
         "Number of secondary transforms to test for each inter luma block with DCT_DCT. Zero disables them." [0, 3]
         inter_ist_trials:      [    3,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Allow data-driven transforms on inter blocks."

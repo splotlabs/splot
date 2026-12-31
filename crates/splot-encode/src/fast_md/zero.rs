@@ -145,6 +145,7 @@ impl FastZeroCache {
             || lossless
             || !syntax.leaf_is_inter()
             || tx.ist != crate::encoder_syntax::Ist::default()
+            || tx.cctx != 0
             || syntax.parity_hiding(tx).is_some()
             || dq_denom == 0
         {
@@ -293,6 +294,61 @@ impl SourceResidualCoder<'_> {
         Ok(())
     }
 
+    /// Whether both chroma planes of `[u, v]` have combined residual energy
+    /// below any possible CCTX or plain non-zero level threshold.
+    pub(crate) fn find_empty_pair(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        [u, v]: [&TransformBlock; 2],
+    ) -> core::result::Result<bool, TileWriterError> {
+        let screen_rdoq = self.fast_zero_cache.is_screen()
+            && !self.candidate
+            && !self.trial
+            && !syntax.leaf_is_inter();
+        if screen_rdoq
+            || self.lossless
+            || syntax.quant_matrices().is_some()
+            || syntax.user_quant_matrices().is_some()
+        {
+            return Ok(false);
+        }
+        let deltas = syntax.quantizer_deltas();
+        let (log2_w, log2_h) = tx_log2(u.tx_size)?;
+        let len = 1usize << (log2_w + log2_h);
+        let dq_denom = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
+        let rounding = self.fast_zero_cache.rounding_q8(
+            syntax.leaf_is_inter(),
+            crate::rd::qindex_8bit(self.qindex, self.bit_depth),
+        );
+        let u_q = dc_quantizer(plane_id(u.plane)?, self.qindex, deltas, self.bit_depth).min(
+            ac_quantizer(plane_id(u.plane)?, self.qindex, deltas, self.bit_depth),
+        );
+        let v_q = dc_quantizer(plane_id(v.plane)?, self.qindex, deltas, self.bit_depth).min(
+            ac_quantizer(plane_id(v.plane)?, self.qindex, deltas, self.bit_depth),
+        );
+        let limit = Quantizer::empty_energy(u_q, dq_denom, rounding)
+            .min(Quantizer::empty_energy(v_q, dq_denom, rounding));
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let res = (|| -> core::result::Result<f32, TileWriterError> {
+            let mut sum = 0.0f32;
+            for tx in [u, v] {
+                syntax.samples.block_residual(tx, &mut scratch[0])?;
+                sum += residual_energy_f32(syntax.samples.backend(), &scratch[0][..len]);
+            }
+            Ok(sum)
+        })();
+        self.scratch = scratch;
+        let empty = res? * 1.02 < limit;
+        #[cfg(test)]
+        let empty = EMPTY_BLOCKS.with(|cell| {
+            let (on, found) = cell.get();
+            let active = empty & on;
+            cell.set((on, found + usize::from(active) * 2));
+            active
+        });
+        Ok(empty)
+    }
+
     /// Exact leaf-level `skip_txfm = 1` vs `0` check for sparse fast-MD inter leaves.
     pub(crate) fn inter_leaf_skip_rd(
         &mut self,
@@ -318,6 +374,25 @@ impl SourceResidualCoder<'_> {
         }
         let (mut d_y_zero, mut d_y_coded, mut d_uv_zero, mut d_uv_coded) = (0u64, 0u64, 0u64, 0u64);
         for ((tx, lvls), &eob) in blocks.iter().zip(levels).zip(eobs) {
+            if tx.plane == 1
+                && tx.cctx != 0
+                && eob > 0
+                && let Some(v_idx) = crate::tile_writer::chroma_partner(blocks, tx)
+            {
+                let v = &blocks[v_idx];
+                d_uv_zero += syntax.samples.block_sse(tx)? + syntax.samples.block_sse(v)?;
+                let [u_res, v_res] = syntax.cctx_residuals([tx, v], [lvls, &levels[v_idx]])?;
+                d_uv_coded += syntax.samples.residual_sse(tx, &u_res)?
+                    + syntax.samples.residual_sse(v, &v_res)?;
+                continue;
+            }
+            if tx.plane == 2
+                && blocks.iter().any(|u| {
+                    u.plane == 1 && u.cctx != 0 && (u.x, u.y, u.tx_size) == (tx.x, tx.y, tx.tx_size)
+                })
+            {
+                continue;
+            }
             let zero_sse = syntax.samples.block_sse(tx)?;
             let coded_sse = if eob == 0 {
                 zero_sse

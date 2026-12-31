@@ -605,8 +605,22 @@ fn screen_frame(cfg: &Config, index: u64, scroll_rows: bool) -> SourceFrame {
         for at in 0..width * height {
             let (x, y) = (at % width, at / width);
             let val = if p_idx != 0 {
-                if (x >= box_x && x < box_x + 24) && (y >= box_y && y < box_y + 16) {
-                    160
+                let cx = if p_idx == 2 {
+                    box_x.saturating_add(12).min(width.saturating_sub(24))
+                } else {
+                    box_x
+                };
+                let cy = if p_idx == 2 {
+                    box_y.saturating_add(8).min(height.saturating_sub(24))
+                } else {
+                    box_y
+                };
+                if (x >= cx && x < cx + 28) && (y >= cy && y < cy + 24) {
+                    if p_idx == 1 {
+                        184 + ((x / 2 + y / 2) % 2) * 16
+                    } else {
+                        72 - ((x / 2 + y / 2) % 2) * 16
+                    }
                 } else {
                     128
                 }

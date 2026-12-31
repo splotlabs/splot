@@ -71,6 +71,7 @@ pub(crate) mod tcq;
 pub(crate) mod temporal_filter;
 pub(crate) mod wiener;
 
+pub(crate) use cctx::{CctxAngleProxy, CctxPlaneProxy};
 pub(crate) use colours::{colour_runs, screen_block};
 pub(crate) use distortion::{
     abs_diff_row, add_products, copy_moments, intra_costs, intra_costs8x8, line_variances,
@@ -881,6 +882,21 @@ define_encoder_kernels! {
         rotation: [i32; 2],
     )
         => (cctx::rotate_scalar, cctx::rotate_simd);
+
+    /// Coefficient-domain proxy metrics across plain (`0`) and the six
+    /// § 7.14.6 cross-chroma rotations (`1..=6`), without heap allocation.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidQuantizer`] or
+    /// [`KernelError::InvalidRounding`] for invalid quantization parameters.
+    fn cctx_proxy_metrics(
+        backend: splot_core::simd::SimdBackend,
+        u: &[i32],
+        v: &[i32],
+        quant: (u32, u32, u32, u32, u32, splot_recon::BitDepth, u32),
+        qm: [Option<&[u8]>; 2],
+    ) -> Result<[CctxAngleProxy; 7], KernelError>
+        => (cctx::proxy_metrics_scalar, cctx::proxy_metrics_simd);
 
     /// The index of the color of `colors`, ascending and at most 8, nearest
     /// each sample of `samples` into `out` ([`colours::nearest_simd`]).

@@ -1608,7 +1608,16 @@ impl IntraTileSyntax {
             } else {
                 levels
             };
-            let tx_type = if eob == 0 { TxType::DctDct } else { tx.tx_type };
+            if tx.cctx != 0 && eob == 0 {
+                return Err(EncoderSyntaxError::Unsupported(
+                    "CCTX for this block and eob",
+                ));
+            }
+            let tx_type = if eob > 0 || EncoderInterResidual::is_cctx_partner(blocks, tx) {
+                tx.tx_type
+            } else {
+                TxType::DctDct
+            };
             planned
                 .residual
                 .push(
@@ -1617,10 +1626,14 @@ impl IntraTileSyntax {
                     dense,
                     eob,
                     (tx_type as usize, use_tcq, self.tools.lossless),
-                    tx.ist.syntax(true).filter(|_| eob > 0),
+                    (tx.ist.syntax(true).filter(|_| eob > 0), tx.cctx),
                 )
                 .map_err(rule("inter residual"))?;
         }
+        planned
+            .residual
+            .link_cctx_pairs(blocks)
+            .map_err(rule("inter residual"))?;
         let _quant = self.tools.quant_scopes(segment);
         state
             .tile

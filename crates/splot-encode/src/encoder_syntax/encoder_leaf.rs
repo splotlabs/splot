@@ -23,7 +23,7 @@ use splot_recon::{BitDepth, InterpolationFilter as ReconInterpolationFilter};
 
 use splot_decode::codec_shared::prediction::inter::block::filter_records::record_inter_deblock_leaf;
 use splot_decode::codec_shared::prediction::inter::block::residual::{
-    InterLumaTxTypeMap, push_inter_residual_block,
+    InterLumaTxTypeMap, push_inter_residual_block, record_inter_residual_chroma_pair,
 };
 use splot_decode::codec_shared::prediction::inter::block::resolve::{
     CompoundMotionSyntax, InterBlockSyntax, InterMotionSyntax, MvResolutionState,
@@ -1780,7 +1780,7 @@ impl EncoderInterResidual {
         levels: &[i32],
         eob: usize,
         (tx_type, use_tcq, lossless): (usize, bool, bool),
-        intra_ist: Option<IntraIstSyntax>,
+        (intra_ist, cctx): (Option<IntraIstSyntax>, u8),
     ) -> Result<()> {
         let plane = [ReconPlaneId::Y, ReconPlaneId::U, ReconPlaneId::V]
             .get(plane)
@@ -1791,19 +1791,18 @@ impl EncoderInterResidual {
         } else {
             crate::kernels::rdoq::coded_len(backend, levels, eob)
         };
+        let tool = if cctx != 0 {
+            TransformTool::Cctx(cctx)
+        } else {
+            intra_ist.map_or(TransformTool::None, TransformTool::Ist)
+        };
         let start = self.coeffs.len();
         let coeffs = LumaCoeffBlock {
             eob: eob as u16,
             quant_start: start as u32,
             quant_len: coded as u16,
             zero_tail: (levels.len() - coded) as u16,
-            ..LumaCoeffBlock::new(
-                tx_type,
-                lossless,
-                use_tcq,
-                false,
-                intra_ist.map_or(TransformTool::None, TransformTool::Ist),
-            )
+            ..LumaCoeffBlock::new(tx_type, lossless, use_tcq, false, tool)
         };
         push_inter_residual_block(
             &mut self.blocks,
@@ -1815,6 +1814,31 @@ impl EncoderInterResidual {
         )?;
         self.coeffs.extend_from_slice(&levels[..coded]);
         Ok(())
+    }
+
+    /// Links every `cctx != 0` U block in `blocks` to its matching V partner
+    /// for joint cross-chroma reconstruction.
+    pub(crate) fn link_cctx_pairs(&mut self, blocks: &[super::TransformBlock]) -> Result<()> {
+        for (u_index, u) in blocks.iter().enumerate() {
+            if u.plane != 1 || u.cctx == 0 {
+                continue;
+            }
+            let v_index = crate::tile_writer::chroma_partner(blocks, u)
+                .filter(|&v| v > u_index)
+                .ok_or(DecodeHeaderStateError::MissingInterResidualCctxPair)?;
+            record_inter_residual_chroma_pair(&mut self.blocks, u_index, v_index)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_cctx_partner(
+        blocks: &[super::TransformBlock],
+        tx: &super::TransformBlock,
+    ) -> bool {
+        tx.plane == 2
+            && blocks.iter().any(|u| {
+                u.plane == 1 && u.cctx != 0 && (u.x, u.y, u.tx_size) == (tx.x, tx.y, tx.tx_size)
+            })
     }
 
     fn range(&self) -> InterResidual {

@@ -5776,11 +5776,11 @@ kind = "encoder-tool"
 spec_sections = ["5.20.7.27", "7.14.6"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
 crate = "splot-encode"
-module = "crates/splot-encode/src/kernels/cctx.rs"
+module = "crates/splot-encode/src/intra_frame/cctx.rs"
 change_id = "enc-cctx-rd-all"
 owner = "encoder"
 risk = "medium"
-notes = "PresetParams::cctx_candidates (2026-11-21, 1 in every row = the old single-rotation search): a chroma pair compares that many CCTX rotations by RD, least V energy first; 6 compares every cctx_type. Implemented, ON at p0-p9 (p8 and p9 since 2026-12-26: seven clips of 720p and 1080p, 33 frames, together with the TIP rule of ENC-TIP: -1.29% 6:1:1 / -0.08% luma at 0.997x at p8, -0.92% / -0.19% at 0.994x at p9; ten clips of 720p, 65 frames: -0.64% / +0.03% at 0.995x and -0.22% / +0.03% at 0.988x; p10 +0.14% / +0.06% on the seven, off; p0-p7: change enc-cctx-rows, 2026-11-21, judged on 6:1:1 PSNR BD with luma, U and V reported: p6 paris f30 -0.71% 6:1:1 / -0.27% luma at 1.005x instructions, niklas f30 -0.39% / -0.07%, rush_hour_444 f60 -0.27% / +0.07%, park_joy f10 -0.19% / +0.10%; p3 paris -0.42% / +0.18%, p8 paris -0.28% / -0.04%). PresetParams::cctx (off disables enable_cctx): a chroma pair in a leaf's final trial takes the Cctx_Mtx rotation that leaves V the least energy (closed form over the U/V energy sums of the primary coefficients) when it leaves less than the smaller plain plane, and keeps it if one RD trial beats the plain pair. SIMD and scalar energy and rotation kernels. The encoder_syntax facade carries cctx in TransformBlock, writes cctx_type after the U eob, reconstructs the pair with the decoder's paired reconstruction and offers cctx_residuals for RD. Fixed 2026-10-31: the final write (loop_filter::Recording) coded every chroma pair without CCTX, so the stream had no cctx_type that the search chose. Off writes the old stream byte-identically."
+notes = "PresetParams::cctx_candidates ([1, 6], PRESETS [4, 4, 4, 4, 3, 3, 3, 2, 2, 1, 1], SCREEN_PRESETS [6, 4, 4, 4, 3, 3, 2, 2, 1, 1, 1]): a chroma pair runs a two-stage 6-angle joint RD search with Stage 0 u128 energy bailouts at Lambda::for_chroma, Stage 1 8-lane SIMD coefficient-domain proxy (cctx_proxy_metrics pricing cctx_type, txb_skip, EobU, eob_pt, nnz/gt1/gt3/golomb_bits, non-IntraBC intra eob == 1 legality, and err_sum * dq^2 / 64), Stage 2 early u_eob skip before V RDOQ (requiring u_eob >= 2 when rdoq is enabled), Parseval lower-bound pair_cost pruning, and cctx_mode_trial throttling during mode trials. Works across intra, inter (RDOQ presets and screen presets), and IntraBC (tile_writer::code_inter_residual_in, use_ddt, FastZeroCache paired zero check and skip RD). Off disables enable_cctx and writes the non-CCTX stream cleanly."
 
 [feature.status]
 mapped = "done"
@@ -5795,7 +5795,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/intra_frame_tests.rs", "crates/splot-encode/src/tile_writer/tests.rs", "crates/splot-encode/src/kernels/cctx.rs", "crates/splot-encode/src/intra_tools_tests.rs"]
+tests = ["crates/splot-encode/src/intra_frame_tests.rs", "crates/splot-encode/src/intra_frame_cctx_tests.rs", "crates/splot-encode/src/tile_writer/tests.rs", "crates/splot-encode/src/kernels/cctx.rs", "crates/splot-encode/src/intra_tools_tests.rs"]
 fixtures = []
 diagnostics = []
 
