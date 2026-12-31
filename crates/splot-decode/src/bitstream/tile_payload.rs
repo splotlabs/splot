@@ -6,6 +6,7 @@
 macro_rules! boxed_error {
     ($vis:vis struct $name:ident($kind:ident) $(from [$($src:ty),* $(,)?])?;) => {
         #[derive(thiserror::Error)] #[error(transparent)] $vis struct $name(Box<$kind>);
+        const _: () = assert!(core::mem::size_of::<$name>() <= core::mem::size_of::<usize>());
         debug_as_display! { $kind }
         impl $name { #[must_use] $vis fn kind(&self) -> &$kind { &self.0 } #[cfg(test)] #[must_use] $vis fn into_kind(self) -> $kind { *self.0 } }
         impl From<$kind> for $name { #[cold] #[inline(never)] fn from(k: $kind) -> Self { Self(Box::new(k)) } }
