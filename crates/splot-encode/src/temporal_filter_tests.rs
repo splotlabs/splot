@@ -204,7 +204,7 @@ fn chroma_follows_luma_across_a_brightness_cut() {
     };
     let cut = clip(&config, 2, make, None);
     let filtered = cut.filter(&plan(0, FrameType::Key), NOISE, 1, None);
-    assert_eq!(filtered.unwrap().planes(), cut.frames[0].planes());
+    assert!(filtered.is_none_or(|filtered| filtered.planes() == cut.frames[0].planes()));
 }
 
 /// The filter reads the nearest frames first, both sides of a base frame
@@ -362,4 +362,27 @@ fn a_block_replicates_the_edges_of_its_plane() -> splot_recon::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Rejecting every neighbour as a DC flash/cut returns `None` directly instead
+/// of synthesizing an unfiltered copy.
+#[test]
+fn all_cut_neighbours_return_none_without_filtering() {
+    let config = Config::new(64, 64);
+    let sizes = config.plane_sizes().unwrap();
+    let solid = |index: u32, sample: u16| {
+        let planes = core::array::from_fn(|plane| {
+            let size = sizes[plane];
+            vec![sample; size.width() * size.height()]
+        });
+        SourceFrame::new(&config, u64::from(index), planes).unwrap()
+    };
+    let filtered = clip(
+        &config,
+        3,
+        |i| solid(i, if i == 0 { 16 } else { 235 }),
+        None,
+    )
+    .filter(&plan(0, FrameType::Key), NOISE, 2, None);
+    assert!(filtered.is_none());
 }

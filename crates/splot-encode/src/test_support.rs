@@ -63,7 +63,7 @@ pub(crate) fn stripes(mode: IntraMode, angle_delta: i8) -> Vec<u16> {
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
-const TOOL_ROWS: [(&str, [&str; 5]); 83] = [
+const TOOL_ROWS: [(&str, [&str; 5]); 85] = [
     (
         "min_block_log2",
         ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
@@ -189,11 +189,16 @@ const TOOL_ROWS: [(&str, [&str; 5]); 83] = [
         "key_qindex_boost",
         ["4,0,0,0", "4,0,0,0", "4,0,0,0", "0", "0"],
     ),
+    (
+        "cdf_avg_across_tiles",
+        ["false", "false", "true", "true", "true"],
+    ),
+    ("primary_ref_choose", ["false"; 5]),
 ];
 
 /// [`TOOL_ROWS`] overrides for preset 5 so Pass-1 p5 golden tests stay decoupled
 /// from production `PRESETS[5]` ladder tuning.
-const P5_TOOL_OVERRIDES: [(&str, &str); 49] = [
+const P5_TOOL_OVERRIDES: [(&str, &str); 51] = [
     ("min_block_log2", "2"),
     ("fast_partition", "0"),
     ("intra_gate", "255"),
@@ -243,6 +248,8 @@ const P5_TOOL_OVERRIDES: [(&str, &str); 49] = [
     ("global_motion", "0"),
     ("warp", "0"),
     ("wavefront", "false"),
+    ("cdf_avg_across_tiles", "false"),
+    ("primary_ref_choose", "false"),
 ];
 
 /// The [`TOOL_ROWS`] overrides of `preset`.

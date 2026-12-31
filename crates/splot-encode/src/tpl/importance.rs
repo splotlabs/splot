@@ -27,6 +27,8 @@ pub(crate) struct FrameImportance<'a> {
     /// The `xpsnr_aq` strength in percent.
     pub(crate) xpsnr_aq: u8,
     pub(crate) is_screen: bool,
+    /// Estimated 8-bit quantizer index for high-QP `xpsnr_aq` damping.
+    pub(crate) q8: Option<u8>,
 }
 
 /// The weighted sums of the logs of some blocks, each with the sum of its weights.
@@ -73,6 +75,19 @@ impl FrameImportance<'_> {
         self.blocks(blocks).fold(Sums::default(), Sums::with)
     }
 
+    fn eff_xpsnr_aq(&self) -> u8 {
+        if self.is_screen {
+            return self.xpsnr_aq;
+        }
+        match self.q8 {
+            Some(q8) if q8 >= 160 => {
+                let scale = (280 - i32::from(q8)).clamp(40, 100);
+                (i32::from(self.xpsnr_aq) * scale / 100) as u8
+            }
+            _ => self.xpsnr_aq,
+        }
+    }
+
     /// The [`Sums`] of `superblock` for the step that its blocks share. The best one goes
     /// with their mean visibility by coded share, and not by area: a smooth part costs no
     /// bits, so it must not refine the step of a busy one. On a screen all blocks count:
@@ -84,7 +99,7 @@ impl FrameImportance<'_> {
         if self.is_screen {
             return self.sums(superblock);
         }
-        let strength = i32::from(self.xpsnr_aq);
+        let strength = i32::from(self.eff_xpsnr_aq());
         let mut sums = Sums::default();
         let (mut weighted, mut shares) = (0, 0);
         for block in self.blocks(superblock) {
@@ -127,7 +142,14 @@ impl FrameImportance<'_> {
             ((sum / weights) as i32 - outer) * i32::from(strength) / 100
         };
         let importance = above(blocks.importance, outer.0, self.strength);
-        let visibility = above(blocks.visibility, outer.1, self.xpsnr_aq);
+        let mut visibility = above(blocks.visibility, outer.1, self.eff_xpsnr_aq());
+        if !self.is_screen
+            && let Some(q8) = self.q8.filter(|&q8| q8 >= 160)
+        {
+            let max_drop = (240 - i32::from(q8)).clamp(8, 16);
+            let max_log2 = max_drop * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i32;
+            visibility = visibility.min(max_log2);
+        }
         -importance.clamp(-MAX_LOG2, MAX_LOG2) - visibility
     }
 
@@ -171,17 +193,21 @@ impl FrameImportance<'_> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SuperblockImportance<'a> {
     frame: FrameImportance<'a>,
+    frame_visibility: i32,
     /// The [`Sums::means`] of the superblock.
     superblock: (i32, i32),
     lambda: Lambda,
+    seg_lambda_log2: i32,
 }
 
 impl<'a> SuperblockImportance<'a> {
     pub(crate) fn new(frame: FrameImportance<'a>, lambda: Lambda) -> Self {
         Self {
+            frame_visibility: frame.visibility(),
             frame,
             superblock: (0, 0),
             lambda,
+            seg_lambda_log2: 0,
         }
     }
 
@@ -189,6 +215,14 @@ impl<'a> SuperblockImportance<'a> {
     pub(crate) fn start(&mut self, superblock: Rectangle, lambda: Lambda) {
         self.superblock = self.frame.superblock_sums(superblock).means();
         self.lambda = lambda;
+        self.seg_lambda_log2 = 0;
+    }
+
+    /// Anchors visibility relative to the frame mean and subtracts the segment's
+    /// `ALT_Q` lambda offset so [`Self::leaf_lambda`] avoids double-counting it.
+    pub(crate) fn set_segment_lambda_log2(&mut self, seg_lambda_log2: i32) {
+        self.seg_lambda_log2 = seg_lambda_log2;
+        self.superblock.1 = self.frame_visibility;
     }
 
     /// The lambda of the leaf at the luma rectangle `leaf`: it moves with its
@@ -196,7 +230,7 @@ impl<'a> SuperblockImportance<'a> {
     pub(crate) fn leaf_lambda(&self, leaf: Rectangle) -> Lambda {
         let blocks = self.frame.sums(leaf);
         self.lambda
-            .scaled(self.frame.lambda_log2(blocks, self.superblock))
+            .scaled(self.frame.lambda_log2(blocks, self.superblock) - self.seg_lambda_log2)
     }
 }
 
@@ -210,7 +244,21 @@ impl SourceResidualCoder<'_> {
     ) {
         self.set_quantizer(qindex, lambda);
         if let Some(importance) = &mut self.importance {
+            if self.preset.psnr_aq > 0 && self.preset.xpsnr_aq == 0 {
+                importance.frame.xpsnr_aq = 0;
+                importance.frame.q8 = None;
+            } else {
+                importance.frame.q8 =
+                    Some(crate::rd::qindex_8bit(qindex, self.bit_depth).min(255) as u8);
+            }
             importance.start((root.col4() * 4, root.row4() * 4, side, side), lambda);
+        }
+    }
+
+    /// Records the active segment's `ALT_Q` lambda offset on [`Self::importance`].
+    pub(crate) fn set_segment_lambda_log2(&mut self, seg_lambda_log2: i32) {
+        if let Some(importance) = &mut self.importance {
+            importance.set_segment_lambda_log2(seg_lambda_log2);
         }
     }
 }
@@ -223,14 +271,47 @@ pub(crate) fn superblock_quant(
     grid: (usize, usize, usize),
     preset: &PresetParams,
 ) -> Vec<(i16, i16)> {
+    superblock_quant_with_mask(importance, grid, preset, None, &[])
+}
+
+/// Like [`superblock_quant`], applying high-QP `xpsnr_aq` damping at `q8` and
+/// preserving `CurrentQIndex` across unsplit `SKIP_SEGMENT` superblocks flagged
+/// in `skip_mask`.
+pub(crate) fn superblock_quant_with_mask(
+    importance: Option<FrameImportance<'_>>,
+    grid: (usize, usize, usize),
+    preset: &PresetParams,
+    q8: Option<u8>,
+    skip_mask: &[bool],
+) -> Vec<(i16, i16)> {
     let Some(mut importance) = importance else {
         return Vec::new();
     };
+    let psnr_aq_only = preset.psnr_aq > 0 && preset.xpsnr_aq == 0;
+    if psnr_aq_only {
+        importance.q8 = None;
+    } else if let Some(q8) = q8 {
+        importance.q8 = Some(q8);
+    }
     if preset.segmentation > 0 {
         importance.xpsnr_aq = 0;
     }
     let mut quant = importance.superblock_quant(grid);
-    snap_delta_q_grid(&mut quant, preset.delta_q_res, importance.xpsnr_aq > 0);
+    if psnr_aq_only && importance.xpsnr_aq > 0 {
+        let tpl_only = FrameImportance {
+            xpsnr_aq: 0,
+            ..importance
+        };
+        for (q, (_, tpl_lambda)) in quant.iter_mut().zip(tpl_only.superblock_quant(grid)) {
+            q.1 = tpl_lambda;
+        }
+    }
+    snap_delta_q_grid(
+        &mut quant,
+        preset.delta_q_res,
+        importance.xpsnr_aq > 0 || psnr_aq_only,
+        skip_mask,
+    );
     if quant.iter().all(|&moves| moves == (0, 0)) {
         quant.clear();
     }
@@ -266,6 +347,7 @@ mod tests {
                 strength,
                 xpsnr_aq: 0,
                 is_screen: false,
+                q8: None,
             };
             frame.superblock_quant((2, 1, 32))
         };
@@ -285,6 +367,7 @@ mod tests {
             strength: 100,
             xpsnr_aq: 0,
             is_screen: false,
+            q8: None,
         };
         assert_eq!(empty.superblock_quant((1, 1, 64)), [(0, 0)]);
     }
@@ -304,6 +387,7 @@ mod tests {
             strength: 0,
             xpsnr_aq: 200,
             is_screen: false,
+            q8: None,
         };
         assert_eq!(frame.superblock_sums((0, 0, 32, 32)).visibility, (3072, 1));
     }
@@ -325,6 +409,7 @@ mod tests {
             strength: 0,
             xpsnr_aq: 50,
             is_screen,
+            q8: None,
         };
         let frame = on(false);
         let mean = frame.means();
@@ -361,6 +446,7 @@ mod tests {
                 strength: 80,
                 xpsnr_aq,
                 is_screen,
+                q8: None,
             };
             frame.moved_complexity(&costs)
         };
@@ -395,6 +481,7 @@ mod tests {
                 strength,
                 xpsnr_aq: 0,
                 is_screen: false,
+                q8: None,
             };
             let mut superblock = SuperblockImportance::new(frame, lambda);
             superblock.start((0, 0, 32, 32), lambda);

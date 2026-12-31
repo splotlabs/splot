@@ -160,7 +160,7 @@ impl Activity {
     /// luma samples: the mean weight of its samples, as the integer `2^32` over the
     /// activity in Q8. A block without activity, as in black bars or a screen
     /// background, has no error to weigh and the visibility 0.
-    pub(crate) fn visibility(&self, (columns, rows, side): (usize, usize, usize)) -> Vec<u32> {
+    pub(crate) fn visibility(&self, grid: (usize, usize, usize)) -> Vec<u32> {
         let least = 256 << (self.bit_depth.bits() - 6);
         let mut weights = self.block_weights(|[spatial, temporal], samples, filtered| {
             let spatial = spatial * 256 / u64::from(filtered.max(1));
@@ -170,6 +170,23 @@ impl Activity {
         for (weight, sums) in weights.iter_mut().zip(&self.sums) {
             *weight *= u64::from(*sums != [0; 2]);
         }
+        self.grid_means(&weights, grid)
+    }
+
+    /// Spatial high-pass energy per block over `grid` for PSNR-tuned AQ.
+    pub(crate) fn spatial_energy(&self, grid: (usize, usize, usize)) -> Vec<u32> {
+        let least = 256 << (self.bit_depth.bits() - 6);
+        let weights = self.block_weights(|[spatial, _], _, filtered| {
+            (spatial * 256 / u64::from(filtered.max(1))).max(least)
+        });
+        self.grid_means(&weights, grid)
+    }
+
+    fn grid_means(
+        &self,
+        weights: &[u64],
+        (columns, rows, side): (usize, usize, usize),
+    ) -> Vec<u32> {
         let block = self.block.max(1);
         let overlaps = |count: usize, size: usize| {
             (0..count).flat_map(move |at| {
@@ -192,8 +209,8 @@ impl Activity {
                 *samples += width * height;
             }
         }
-        let means = means.into_iter();
         means
+            .into_iter()
             .map(|(sum, samples)| (sum / samples.max(1)) as u32)
             .collect()
     }

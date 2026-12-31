@@ -453,6 +453,7 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
             strength,
             xpsnr_aq: 0,
             is_screen: false,
+            q8: None,
         };
         let model = importance.superblock_quant((4, 3, 64));
         let snaps_to_zero = model.iter().all(|&(offset, _)| offset.abs() <= half_step);
@@ -641,4 +642,98 @@ fn sub_half_step_offsets_snap_lambda_to_zero_under_step_two() {
             assert_eq!(lambda_log2, 0);
         }
     }
+}
+
+/// Under `psnr_aq > 0 && xpsnr_aq == 0`, high-spatial-energy superblocks take
+/// negative `delta_q` while lambda remains at frame MSE lambda plus TPL-only
+/// moves, and under `segmentation > 0 && xpsnr_aq > 0`, `SuperblockImportance`
+/// subtracts the segment's `ALT_Q` lambda move rather than double-counting it.
+#[test]
+fn psnr_aq_and_segmentation_decouple_lambda_from_segment_alt_q() {
+    let mut cfg = config(192, 64, BitDepth::Eight, 9, 150);
+    cfg.tune = crate::Tune::Psnr;
+    cfg.preset_overrides = vec![
+        ("segmentation".into(), "1".into()),
+        ("delta_q_res".into(), "0".into()),
+    ];
+    let resolved = cfg.resolve().unwrap().normal.params;
+    assert_eq!((resolved.xpsnr_aq, resolved.psnr_aq), (0, 30));
+
+    let logs = [
+        crate::tpl::BlockLog {
+            log2: 0,
+            weight: 1,
+            visibility: 4096,
+        },
+        crate::tpl::BlockLog {
+            log2: 0,
+            weight: 1,
+            visibility: 1024,
+        },
+    ];
+    let no_seg = crate::preset::PresetParams {
+        segmentation: 0,
+        ..resolved
+    };
+    let imp = crate::tpl::FrameImportance {
+        logs: &logs,
+        grid: (2, 1, 16),
+        strength: 0,
+        xpsnr_aq: 30,
+        is_screen: false,
+        q8: None,
+    };
+    let psnr_q = crate::tpl::superblock_quant_with_mask(Some(imp), (2, 1, 16), &no_seg, None, &[]);
+    assert!(psnr_q[0].0 < 0 && psnr_q[1].0 > 0, "{psnr_q:?}");
+    assert_eq!((psnr_q[0].1, psnr_q[1].1), (0, 0));
+
+    let base_lambda = crate::rd::Lambda::from_qindex(150, BitDepth::Eight).unwrap();
+    let mut sb_imp = crate::tpl::SuperblockImportance::new(
+        crate::tpl::FrameImportance {
+            xpsnr_aq: 100,
+            ..imp
+        },
+        base_lambda.scaled(-192),
+    );
+    sb_imp.start((0, 0, 16, 16), base_lambda.scaled(-192));
+    sb_imp.set_segment_lambda_log2(-192);
+    let leaf = sb_imp.leaf_lambda((0, 0, 16, 16));
+    let expected = base_lambda.scaled(-1536);
+    let ratio = leaf.sse_per_bit_q16() as f64 / expected.sse_per_bit_q16() as f64;
+    assert!((ratio - 1.0).abs() < 0.02, "{ratio}");
+
+    let mut seg_cfg = config(192, 64, BitDepth::Eight, 9, 150);
+    seg_cfg.tune = crate::Tune::Psnr;
+    seg_cfg
+        .preset_overrides
+        .push(("segmentation".into(), "1".into()));
+    let (units, recon, tools) = tpl_stream_of(seg_cfg, 80, 1, half_quiet_frame);
+    assert_same_samples(&decode(&units.concat()), &recon, "psnr-aq-seg");
+    assert!(tools.iter().any(|t| t[6]), "{tools:?}");
+}
+
+/// Clipped `ALT_Q` segments subtract only the surviving clamped delta so
+/// [`SuperblockImportance::leaf_lambda`] does not over-subtract the unclipped
+/// nominal segment shift.
+#[test]
+fn clipped_segment_aq_subtracts_only_surviving_lambda_delta() {
+    assert_eq!(
+        crate::fast_md::clamp_aq_lambda(120, 120, 96, 1, -512, -512),
+        (-512, -512)
+    );
+    assert_eq!(
+        crate::fast_md::clamp_aq_lambda(22, 22, 1, 1, -4096, -4096),
+        (-480, -480)
+    );
+    assert_eq!(
+        crate::fast_md::clamp_aq_lambda(22, 1, 1, 1, -4608, -4096),
+        (-480, 0)
+    );
+
+    let mut seg_cfg = config(192, 64, BitDepth::Eight, 9, 22);
+    seg_cfg
+        .preset_overrides
+        .push(("segmentation".into(), "1".into()));
+    let (units, recon, _) = tpl_stream_of(seg_cfg, 80, 1, half_quiet_frame);
+    assert_same_samples(&decode(&units.concat()), &recon, "clipped-seg-aq");
 }

@@ -48,6 +48,7 @@ impl PresetParams {
             tpl_delta_q = 0;
             tpl_pyramid = false;
             xpsnr_aq = 0;
+            psnr_aq = 0;
             segmentation = 0;
             quant_matrices = 0;
             tf_frames = Levels::all(0);
@@ -267,11 +268,15 @@ impl PresetParams {
         )?;
         check!(tpl_delta_q)?;
         check!(xpsnr_aq)?;
+        check!(psnr_aq)?;
         check(
             "segmentation",
             self.segmentation,
-            PresetIntegerRange::new(0, ranges::segmentation.max * i32::from(self.xpsnr_aq > 0)),
-            " (1 and 2 need xpsnr_aq, the activity of the map)",
+            PresetIntegerRange::new(
+                0,
+                ranges::segmentation.max * i32::from(self.xpsnr_aq > 0 || self.psnr_aq > 0),
+            ),
+            " (1 and 2 need xpsnr_aq or psnr_aq, the activity of the map)",
         )?;
         check!(chroma_lambda_pct)?;
         check!(lambda_pct)?;

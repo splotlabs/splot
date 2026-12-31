@@ -24,7 +24,7 @@ use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 use splot_recon::PixelFormat;
 
 use super::{
-    CHROMA_INDEX, GrainInput, GrainModes, ar, estimate_obu, estimate_with_original, merged,
+    CHROMA_INDEX, GrainInput, GrainModes, ar, estimate_with_cache, estimate_with_original, merged,
     scaling_at,
 };
 use crate::config::Config;
@@ -80,8 +80,11 @@ pub(crate) struct GrainSession {
     modes: GrainModes,
     xlayer: ExtendedLayerId,
     update: bool,
-    /// The model of the last planned key frame; empty when that frame has no noise.
+    /// The model of the last planned key or reset frame; empty when silent.
     key_obu: Option<Vec<u8>>,
+    /// Decoded model corresponding to [`Self::key_obu`], used to avoid
+    /// re-emitting identical `OBU_FILM_GRAIN` payloads on `intra_only` resets.
+    key_model: Option<FilmGrainModel>,
     slots: GrainSlotTable,
     /// The planned frames that are not committed, with their [`GopFrame::frame_index`].
     frames: VecDeque<(u64, PlannedGrain)>,
@@ -89,6 +92,8 @@ pub(crate) struct GrainSession {
     shown: VecDeque<PlannedGrain>,
     /// The number of show-existing frames with grain so far, which seeds it.
     shown_count: u64,
+    /// Cached flat mid-grey calibration frames.
+    cache: ar::CalibrationCache,
 }
 
 impl GrainSession {
@@ -100,10 +105,12 @@ impl GrainSession {
             xlayer: ExtendedLayerId::from_bits(config.extended_layer),
             update: config.film_grain_update,
             key_obu: None,
+            key_model: None,
             slots: GrainSlotTable::default(),
             frames: VecDeque::new(),
             shown: VecDeque::new(),
             shown_count: 0,
+            cache: ar::CalibrationCache::default(),
         }
     }
 
@@ -143,17 +150,50 @@ impl GrainSession {
                 (None, Vec::new())
             }
         } else {
+            let mut emit_reset = false;
             if plan.frame_type == FrameType::Key {
-                self.key_obu = Some(estimate_obu(
+                let model = estimate_with_cache(
                     self.backend,
                     input,
                     chroma,
-                    chroma_idc,
                     self.modes,
-                    self.xlayer,
-                )?);
+                    Some(&mut self.cache),
+                )?;
+                let obu = match &model {
+                    Some(m) => crate::headers::encode_film_grain_obu(chroma_idc, m, self.xlayer)
+                        .map_err(coding("film grain"))?,
+                    None => Vec::new(),
+                };
+                self.key_model = model;
+                self.key_obu = Some(obu);
+            } else if plan.intra_only {
+                let model = estimate_with_cache(
+                    self.backend,
+                    input,
+                    chroma,
+                    self.modes,
+                    Some(&mut self.cache),
+                )?;
+                let changed = match (&self.key_model, &model) {
+                    (Some(prev), Some(curr)) => model_distance(prev, curr).is_none(),
+                    (None, Some(_)) => true,
+                    (_, None) => false,
+                };
+                if model.is_none() {
+                    self.key_model = None;
+                    self.key_obu = Some(Vec::new());
+                } else if changed {
+                    let m = model.as_ref().ok_or(Error::Unsupported {
+                        what: "missing film grain model",
+                    })?;
+                    let obu = crate::headers::encode_film_grain_obu(chroma_idc, m, self.xlayer)
+                        .map_err(coding("film grain"))?;
+                    self.key_model = model;
+                    self.key_obu = Some(obu);
+                    emit_reset = true;
+                }
             }
-            let obu = if plan.is_random_access() {
+            let obu = if plan.is_random_access() || emit_reset {
                 self.key_obu.clone().ok_or(Error::Unsupported {
                     what: "a random access point without a planned grain model",
                 })?
@@ -227,7 +267,14 @@ impl GrainSession {
         layers: (EmbeddedLayerId, TemporalLayerId),
         leading: bool,
     ) -> Result<(Option<u8>, Vec<u8>)> {
-        let Some(model) = self.estimate(input, chroma)? else {
+        let Some(model) = estimate_with_cache(
+            self.backend,
+            input,
+            chroma,
+            self.modes,
+            Some(&mut self.cache),
+        )?
+        else {
             return Ok((None, Vec::new()));
         };
         let (fgm_id, obu) = self.slots.select(

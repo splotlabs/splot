@@ -266,8 +266,14 @@ pub struct PresetParams {
     /// (`tpl::BlockLog::visibility`). It adds to `tpl_delta_q`. `50` in every row;
     /// `Tune::Psnr` sets 0.
     pub xpsnr_aq: u8,
+    /// Spatial variance adaptive quantization in percent under [`crate::Tune::Psnr`]:
+    /// allocates finer steps to high-spatial-energy blocks while keeping lambda at
+    /// frame MSE lambda plus TPL-only moves. `0` in every row by default;
+    /// [`crate::Tune::Psnr`] sets `30` when `segmentation > 0` and `xpsnr_aq == 0`.
+    pub psnr_aq: u8,
     /// Segmentation (§ 5.18.7.1), `0..=2`: `0` off; `1` codes the moves by
-    /// `xpsnr_aq`, which it needs, as a map of 4 `SEG_LVL_ALT_Q` segments; `2` enables
+    /// `xpsnr_aq` or `psnr_aq` (one of which it needs), as a map of 4
+    /// `SEG_LVL_ALT_Q` segments; `2` enables
     /// `enable_ext_seg` (16 segments), `SEG_LVL_GLOBALMV` / `SEG_LVL_SKIP` on
     /// static inter superblocks, `segmentation_temporal_update` over a
     /// compatible primary reference, and per-segment quantizer matrices
@@ -357,7 +363,9 @@ pub struct PresetParams {
     pub disable_cdf_update: bool,
     /// The tile whose CDFs a frame of several tiles saves without
     /// `avg_cdf_type = 1` (§ 5.18.7.2 `context_update_tile_id`), `0..=1`:
-    /// `0` the first tile, `1` the middle tile (`TileCols * TileRows / 2`).
+    /// `0` selects the highest-importance tile automatically (falling back to
+    /// tile `0` when importance is unavailable or equal), `1` the middle tile
+    /// (`TileCols * TileRows / 2`).
     pub cdf_update_tile: u8,
     /// Inter frames code `signal_primary_ref_frame = 0` (`PRIMARY_REF_CHOOSE`,
     /// § 5.18.2) when the reference the decoder derives is their primary

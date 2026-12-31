@@ -43,6 +43,8 @@ const SAMPLES_PER_TAP: usize = 32;
 const CLIP_SIGMAS: f64 = 3.0;
 /// Luma side of the flat calibration frame.
 const CALIBRATION_SIZE: usize = 256;
+/// Luma side of the fast calibration frame (`film_grain_update && preset >= 4`).
+const CALIBRATION_SIZE_FAST: usize = 128;
 /// Scaling of the calibration points: the noise stays far from the sample
 /// range and far above the rounding step.
 const CALIBRATION_SCALING: u32 = 64;
@@ -53,6 +55,66 @@ const CALIBRATION_SEED: u16 = 0x2b67;
 const CALIBRATION_TILE: usize = 32;
 /// Bias-correction rounds of the taps.
 const CORRECTIONS: usize = 2;
+/// Bias-correction rounds for fast calibration.
+const CORRECTIONS_FAST: usize = 1;
+
+/// Cached flat mid-grey calibration frames reused across grain estimates.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CalibrationCache {
+    eight: Option<(usize, PixelFormat, std::sync::Arc<DecodedFrame<u8>>)>,
+    ten: Option<(
+        usize,
+        PixelFormat,
+        BitDepth,
+        std::sync::Arc<DecodedFrame<u16>>,
+    )>,
+}
+
+impl CalibrationCache {
+    pub(super) fn get_eight(
+        &mut self,
+        backend: SimdBackend,
+        format: PixelFormat,
+        side: usize,
+    ) -> Result<std::sync::Arc<DecodedFrame<u8>>> {
+        if let Some((cached_side, cached_fmt, ref frame)) = self.eight
+            && cached_side == side
+            && cached_fmt == format
+        {
+            return Ok(std::sync::Arc::clone(frame));
+        }
+        let frame = std::sync::Arc::new(flat_frame::<u8>(backend, format, BitDepth::Eight, side)?);
+        self.eight = Some((side, format, std::sync::Arc::clone(&frame)));
+        Ok(frame)
+    }
+
+    pub(super) fn get_ten(
+        &mut self,
+        backend: SimdBackend,
+        format: PixelFormat,
+        bit_depth: BitDepth,
+        side: usize,
+    ) -> Result<std::sync::Arc<DecodedFrame<u16>>> {
+        if let Some((cached_side, cached_fmt, cached_bd, ref frame)) = self.ten
+            && cached_side == side
+            && cached_fmt == format
+            && cached_bd == bit_depth
+        {
+            return Ok(std::sync::Arc::clone(frame));
+        }
+        let frame = std::sync::Arc::new(flat_frame::<u16>(backend, format, bit_depth, side)?);
+        self.ten = Some((side, format, bit_depth, std::sync::Arc::clone(&frame)));
+        Ok(frame)
+    }
+}
+
+pub(super) fn calibration_side(fast: bool) -> usize {
+    if fast {
+        CALIBRATION_SIZE_FAST
+    } else {
+        CALIBRATION_SIZE
+    }
+}
 
 /// A fitted filter: the lag, the taps of each plane in § 7.21.7.3 order for
 /// that lag, the luma tap of each chroma plane on the normalized noise, and
@@ -318,7 +380,8 @@ pub(super) fn fit(
                 } else {
                     normal.solve(&set).map(|(_, error)| error)
                 };
-                error.map(|error| error * (count + taps) / (count - taps))
+                let bic = 1.0 + taps * count.ln() / count.max(1.0);
+                error.map(|error| error * bic)
             });
             let best = errors.iter().flatten().copied().reduce(f64::min)?;
             errors
@@ -356,7 +419,7 @@ fn calibrate_with(
     backend: SimdBackend,
     model: &mut FilmGrainModel,
     fit: &ArFit,
-    bit_depth: BitDepth,
+    (bit_depth, fast): (BitDepth, bool),
     run: CalibrateRun<'_>,
 ) -> Result<[f64; 3]> {
     let choose_shift = |taps: &[Vec<f64>; 3], luma: &[f64; 3], ratio: [f64; 3]| {
@@ -376,13 +439,14 @@ fn calibrate_with(
             .unwrap_or(6)
     };
     let grain_max = f64::from((128u32 << (bit_depth.bits() - 8)) - 1);
+    let corrections = if fast { CORRECTIONS_FAST } else { CORRECTIONS };
     let (mut taps, mut luma) = (fit.taps.clone(), fit.luma);
     let mut ratio = [0.0; 3];
-    for round in 0..=CORRECTIONS {
+    for round in 0..=corrections {
         let shift = choose_shift(&taps, &luma, ratio);
         model.ar_coeff_shift_minus_6 = shift - 6;
         code_taps(model, (&taps, &luma), ratio, shift);
-        let (template, noise) = run(model, true, round < CORRECTIONS)?;
+        let (template, noise) = run(model, true, round < corrections)?;
         if CLIP_SIGMAS * template.iter().fold(0.0f64, |a, &b| a.max(b)) * 256.0 > grain_max
             && model.grain_scale_shift < 3
         {
@@ -391,7 +455,7 @@ fn calibrate_with(
         if template[0] > 0.0 {
             ratio = template.map(|deviation| deviation / template[0]);
         }
-        if round < CORRECTIONS {
+        if round < corrections {
             let tile = Some(CALIBRATION_TILE);
             let (fitted, fitted_luma) = taps_at(
                 &normals(backend, &noise, fit.noisy, fit.sub, tile),
@@ -419,25 +483,24 @@ pub(super) fn calibrate<T: ReconSample>(
     backend: SimdBackend,
     model: &mut FilmGrainModel,
     fit: &ArFit,
-    format: PixelFormat,
-    bit_depth: BitDepth,
-    from_residual: bool,
+    flat: &DecodedFrame<T>,
+    (format, bit_depth, side): (PixelFormat, BitDepth, usize),
+    (from_residual, fast): (bool, bool),
 ) -> Result<[f64; 3]> {
-    let flat = flat_frame::<T>(backend, format, bit_depth)?;
     calibrate_with(
         backend,
         model,
         fit,
-        bit_depth,
+        (bit_depth, fast),
         &mut |model, full, want_noise| {
-            let planes = synthesize(backend, &flat, model, full)?;
+            let planes = synthesize(backend, flat, model, full)?;
             let template = if full {
                 template_deviations(backend, &planes, bit_depth)
             } else {
                 [0.0; 3]
             };
             let noise = if want_noise {
-                grain_noise(backend, &planes, format, bit_depth, from_residual)
+                grain_noise(backend, &planes, format, bit_depth, side, from_residual)
             } else {
                 Vec::new()
             };
@@ -552,14 +615,14 @@ fn apply_with_backend<T: ReconSample>(
 }
 
 /// The flat mid-grey frame shared by the calibration passes.
-fn flat_frame<T: ReconSample>(
+pub(super) fn flat_frame<T: ReconSample>(
     backend: SimdBackend,
     format: PixelFormat,
     bit_depth: BitDepth,
+    side: usize,
 ) -> Result<DecodedFrame<T>> {
-    let size = PlaneSize::new(CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding("film grain"))?;
-    let rect =
-        PlaneRect::new(0, 0, CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding("film grain"))?;
+    let size = PlaneSize::new(side, side).map_err(coding("film grain"))?;
+    let rect = PlaneRect::new(0, 0, side, side).map_err(coding("film grain"))?;
     let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, format, size, rect)
         .map_err(coding("film grain"))?;
     let mid = T::try_from_u16(mid(info.bit_depth())).map_err(coding("film grain"))?;
@@ -596,9 +659,10 @@ fn grain_noise<T: ReconSample>(
     planes: &[Vec<T>; 3],
     format: PixelFormat,
     bit_depth: BitDepth,
+    side: usize,
     from_residual: bool,
 ) -> Vec<PlaneNoise> {
-    let grid = (CALIBRATION_SIZE / BLOCK, CALIBRATION_SIZE / BLOCK);
+    let grid = (side / BLOCK, side / BLOCK);
     let unit = f64::from(1u32 << (bit_depth.bits() - 8));
     let mut noise: Vec<PlaneNoise> = Vec::with_capacity(3);
     for (index, samples) in planes
@@ -618,7 +682,7 @@ fn grain_noise<T: ReconSample>(
         } else {
             Detrend::Plane
         };
-        let src = (samples.as_slice(), CALIBRATION_SIZE >> sub_x);
+        let src = (samples.as_slice(), side >> sub_x);
         noise.push(plane_noise(backend, src, block, grid, unit, luma, mode));
     }
     noise

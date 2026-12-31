@@ -37,6 +37,7 @@
 
 mod importance;
 
+pub(crate) use importance::superblock_quant_with_mask;
 pub(crate) use importance::{FrameImportance, SuperblockImportance, superblock_quant};
 
 use std::collections::BTreeMap;
@@ -167,12 +168,14 @@ impl BlockImportance {
     /// The importance of the blocks of `plan`. Only a key or base frame moves them by
     /// what later frames predict from them.
     pub(crate) fn frame(&self, plan: &GopFrame) -> Option<FrameImportance<'_>> {
+        let strength = if plan.layer == 0 { self.strength } else { 0 };
         Some(FrameImportance {
             logs: self.frames.get(&plan.display_index)?,
             grid: self.grid,
-            strength: if plan.layer == 0 { self.strength } else { 0 },
+            strength,
             xpsnr_aq: self.xpsnr_aq,
             is_screen: self.is_screen,
+            q8: None,
         })
     }
 }
@@ -187,10 +190,16 @@ pub(crate) fn quantization_noise(qindex: u16, bit_depth: BitDepth) -> u32 {
     u32::try_from(step_q6 * step_q6 * 16 / (12 << 12)).unwrap_or(u32::MAX)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TplOptions {
     pub(crate) dpb_multi_ref: bool,
     pub(crate) base_q8: Option<u8>,
+    pub(crate) base_q: Option<u16>,
+    pub(crate) bit_depth: BitDepth,
+    /// Whether frames in the window take per-layer qindex offsets instead of one fixed qp.
+    pub(crate) per_layer_noise: bool,
+    /// Remaining frames to the next scene/key boundary after the planned window.
+    pub(crate) window_remaining: Option<usize>,
     /// Whether the mini-GOPs have layers. Without them all frames count alike.
     pub(crate) layered: bool,
     /// Whether low-delay (`mini_gop_size == 1`) uses a cyclic 4-frame hierarchy.
@@ -202,6 +211,24 @@ pub(crate) struct TplOptions {
     pub(crate) noise: u32,
     /// The `xpsnr_aq` strength in percent.
     pub(crate) xpsnr_aq: u8,
+}
+
+impl Default for TplOptions {
+    fn default() -> Self {
+        Self {
+            dpb_multi_ref: false,
+            base_q8: None,
+            base_q: None,
+            bit_depth: BitDepth::Eight,
+            per_layer_noise: false,
+            window_remaining: None,
+            layered: false,
+            low_delay: false,
+            goes_on: false,
+            noise: 0,
+            xpsnr_aq: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -316,14 +343,7 @@ pub(crate) fn analyze(
         references.push(refs);
     }
     lookahead.prefetch_pairs(&pairs);
-    let window = Window {
-        lookahead,
-        plan,
-        references: &references,
-        coded_before,
-        noise: options.noise,
-    };
-    propagate(&window, options)
+    propagate(lookahead, plan, &references, coded_before, options)
 }
 
 /// The base frame that ends a window with frames after it. Without them it would
@@ -333,17 +353,79 @@ fn cut_off_base(plan: &[GopFrame], goes_on: bool) -> Option<usize> {
     (goes_on && !plan[last].is_intra()).then_some(last)
 }
 
+/// Walks the plan backwards with per-slot quantization noise, optionally running
+/// one refinement pass when `fast_md < 2`.
+fn propagate(
+    lookahead: &Lookahead,
+    plan: &[GopFrame],
+    references: &[[Option<u64>; 4]],
+    coded_before: Option<u64>,
+    options: TplOptions,
+) -> Vec<TplFrame> {
+    let slot_noise = match options.base_q {
+        Some(base_q) if base_q > 0 && options.noise > 0 && options.per_layer_noise => {
+            let max_q = i32::from(crate::rate_control::max_qindex(options.bit_depth));
+            plan.iter()
+                .map(|frame| {
+                    let bias = if frame.is_intra() {
+                        -8
+                    } else if !options.layered && !options.low_delay {
+                        0
+                    } else {
+                        match frame.layer {
+                            0 => -4,
+                            1 => 0,
+                            _ => 4,
+                        }
+                    };
+                    let est = (i32::from(base_q) + bias).clamp(1, max_q) as u16;
+                    quantization_noise(est, options.bit_depth)
+                })
+                .collect()
+        }
+        _ => vec![options.noise; plan.len()],
+    };
+    run_propagate(
+        lookahead,
+        plan,
+        references,
+        coded_before,
+        &slot_noise,
+        options,
+    )
+}
+
 /// Walks the plan backwards, with one grid of [`Received`] for each frame and a
 /// last one for the frame coded before the window.
-fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
-    let (lookahead, plan) = (window.lookahead, window.plan);
+fn run_propagate(
+    lookahead: &Lookahead,
+    plan: &[GopFrame],
+    references: &[[Option<u64>; 4]],
+    coded_before: Option<u64>,
+    slot_noise: &[u32],
+    options: TplOptions,
+) -> Vec<TplFrame> {
+    let window = Window {
+        lookahead,
+        plan,
+        references,
+        coded_before,
+        slot_noise,
+        intra_spatial: options.dpb_multi_ref,
+    };
     let (cols, rows) = lookahead.grid();
     let blocks = cols * rows;
     let mut received = vec![vec![Received::default(); blocks]; plan.len() + 1];
     if let Some(last) = cut_off_base(plan, options.goes_on) {
+        let span = (plan.len() - last).max(1);
+        let replays = options
+            .window_remaining
+            .map_or(MINI_GOPS_AFTER_WINDOW, |rem| {
+                ((rem + span / 2) / span).min(MINI_GOPS_AFTER_WINDOW)
+            });
         let before = plan[..last].iter().rposition(|frame| frame.layer == 0);
         let before = before.unwrap_or(plan.len());
-        for _ in 0..MINI_GOPS_AFTER_WINDOW {
+        for _ in 0..replays {
             for slot in (last..plan.len()).rev() {
                 window.pass_on(slot, &mut received);
             }
@@ -379,6 +461,9 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
             } else {
                 qindex_offset(decrease, frame, raise, options.low_delay, options.base_q8)
             };
+            let est_q8 = options
+                .base_q8
+                .map(|q8| (i32::from(q8) + offset).clamp(1, 255) as u8);
             let complexity = passed.costs.iter().map(|&cost| u64::from(cost)).sum();
             let (cols, rows) = lookahead.grid();
             let importance = FrameImportance {
@@ -387,6 +472,7 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                 strength: 0,
                 xpsnr_aq: options.xpsnr_aq,
                 is_screen: lookahead.is_screen,
+                q8: est_q8,
             };
             TplFrame {
                 display_index: frame.display_index,
@@ -399,7 +485,7 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
                 intra_complexity: intra,
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
                 qindex_offset: offset as i16,
-                visibility: if lookahead.has_past(frame.display_index) {
+                visibility: if options.xpsnr_aq > 0 && lookahead.has_past(frame.display_index) {
                     importance.visibility()
                 } else {
                     0
@@ -429,7 +515,8 @@ struct Window<'a> {
     plan: &'a [GopFrame],
     references: &'a [[Option<u64>; 4]],
     coded_before: Option<u64>,
-    noise: u32,
+    slot_noise: &'a [u32],
+    intra_spatial: bool,
 }
 
 impl Window<'_> {
@@ -438,6 +525,42 @@ impl Window<'_> {
     fn target(&self, display: u64) -> Option<usize> {
         let place = self.plan.iter().position(|f| f.display_index == display);
         place.or((Some(display) == self.coded_before).then_some(self.plan.len()))
+    }
+
+    /// Runs causal spatial noise propagation across an unreferenced intra frame
+    /// (`left`, `above`, `above-left`) so all-intra frames retain block AQ spread.
+    fn propagate_intra_spatial(&self, slot: usize, intra: &[u32], received: &mut [Vec<Received>]) {
+        let (cols, rows) = self.lookahead.grid();
+        let noise = self.slot_noise[slot];
+        if noise == 0 || cols == 0 || rows == 0 {
+            return;
+        }
+        let visibility = self.lookahead.visibility(self.plan[slot].display_index);
+        for row in (0..rows).rev() {
+            for col in (0..cols).rev() {
+                let index = row * cols + col;
+                let own = received[slot][index];
+                let error = satd_error(u64::from(intra[index]));
+                let share = noise_share(own.noise, noise, error);
+                let vis_here = u64::from(visibility.get(index).copied().unwrap_or(0));
+                let visible = (ONE * vis_here + own.visible_noise) / (ONE + own.noise);
+                let mut add = |target_idx: usize, amount: u64| {
+                    let dst = &mut received[slot][target_idx];
+                    dst.noise += amount;
+                    dst.visible_noise += amount * visible;
+                };
+                let cardinal = share * 3 / 16;
+                if col > 0 {
+                    add(index - 1, cardinal);
+                }
+                if row > 0 {
+                    add(index - cols, cardinal);
+                }
+                if col > 0 && row > 0 {
+                    add(index - cols - 1, share * 5 / 32);
+                }
+            }
+        }
     }
 
     /// Adds to `received` what the blocks of the frame at `slot` pass on to their
@@ -451,6 +574,13 @@ impl Window<'_> {
                 importance: Vec::new(),
             };
         };
+        let slot_noise = self.slot_noise[slot];
+        if self.intra_spatial
+            && self.plan[slot].is_intra()
+            && received[slot].iter().all(|r| r.cost == 0 && r.noise == 0)
+        {
+            self.propagate_intra_spatial(slot, intra, received);
+        }
         let motion = self.references[slot].map(|reference| {
             let reference = reference?;
             let motion = self.lookahead.motion_blocks_only(display, reference)?;
@@ -477,7 +607,7 @@ impl Window<'_> {
             let visible = (ONE * visible + own.visible_noise) / (ONE + own.noise);
             passed.importance.push(BlockLog {
                 log2: log2_ratio((ONE + own.noise) >> 8),
-                weight: coded_weight(coded_error, self.noise),
+                weight: coded_weight(coded_error, slot_noise),
                 visibility: log2_q8((visible as u32).max(1)) as u16,
             });
             let Some((_, block)) = first else {
@@ -486,7 +616,7 @@ impl Window<'_> {
             let error = second.map_or(block.error, |(_, other)| block.error.min(other.error));
             let tied = second.is_some_and(|(_, other)| other.cost == best_cost);
             let cost_share = block_share(cost, best_cost, own.cost) >> u32::from(tied);
-            let noise = noise_share(own.noise, self.noise, error);
+            let noise = noise_share(own.noise, slot_noise, error);
             let noise = noise >> if second.is_some() { 2 } else { 0 };
             let origin = ((index % cols) as i32, (index / cols) as i32);
             for (target, block) in [first, second].into_iter().flatten() {
@@ -647,14 +777,22 @@ pub(crate) fn quant_of(lambda_log2: i32) -> (i16, i16) {
 }
 
 /// Rounds each qindex offset to the `delta_q_res` steps from the one before it, as
-/// `delta_q_abs` codes them; half a step stays. The lambda, whose move costs no bits,
-/// follows a rounded offset unless `keeps_lambda`.
-fn snap_delta_q_grid(quant: &mut [(i16, i16)], delta_q_res: u8, keeps_lambda: bool) {
+/// `delta_q_abs` codes them; half a step stays. Superblocks with `skip_mask[i]` omit
+/// `delta_q_abs` and preserve `coded`. The lambda, whose move costs no bits, follows
+/// a rounded offset unless `keeps_lambda`.
+pub(crate) fn snap_delta_q_grid(
+    quant: &mut [(i16, i16)],
+    delta_q_res: u8,
+    keeps_lambda: bool,
+    skip_mask: &[bool],
+) {
     let step = 1i16 << delta_q_res;
     let mut coded = 0i16;
-    for (offset, lambda_log2) in quant {
-        let diff = *offset - coded;
-        coded += (diff + diff.signum() * ((step - 1) / 2)) / step * step;
+    for (idx, (offset, lambda_log2)) in quant.iter_mut().enumerate() {
+        if !skip_mask.get(idx).copied().unwrap_or(false) {
+            let diff = *offset - coded;
+            coded += (diff + diff.signum() * ((step - 1) / 2)) / step * step;
+        }
         if !keeps_lambda && (coded == 0 || coded != *offset) {
             *lambda_log2 = quant_of(i32::from(coded) * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i32).1;
         }
@@ -939,6 +1077,7 @@ mod tests {
         let options = TplOptions {
             goes_on,
             noise,
+            xpsnr_aq,
             ..TplOptions::default()
         };
         let model = analyze(&mut lookahead, &plan, None, options);
@@ -946,12 +1085,57 @@ mod tests {
     }
 
     /// The picture of a new page is new in its first frame, which hides errors, and
-    /// stands still in the later frames, which show them. The page takes the mean of
-    /// the frames that copy it, and only its own without copies.
+    /// stands still in the later frames, which show them. Frame 0 without history has
+    /// `visibility` compared against black (`!has_past` -> `means[0] == 0`), while a
+    /// frame with a differing past takes the weighted mean of the frames that copy it,
+    /// and only its own without copies.
     #[test]
     fn blocks_take_the_visibility_of_the_frames_that_copy_them() {
-        let (model, [new, still, last]) = still_model(100, 100, false);
+        let config = Config::new(64, 64);
+        let still_src = frame(&config, 0, 0, 0);
+        let other_src = frame(&config, 0, 0, 1);
+
+        let (model_no_past, [new, still, last]) = still_model(100, 100, false);
         assert_eq!(still, last);
+        assert!(new.iter().zip(&still).all(|(n, s)| n < s));
+        let means = [0, 1, 2].map(|i| model_no_past[i].visibility);
+        assert_eq!((means[0], means[1]), (0, means[2]));
+        assert!(means[1] > 0);
+
+        let params = PresetParams {
+            xpsnr_aq: 100,
+            ..*config.preset.params()
+        };
+        let mut lookahead = Lookahead::new(&config, &params, None);
+        for i in 0..3 {
+            let mut f = still_src.clone();
+            let past = if i == 0 {
+                Some(&other_src)
+            } else {
+                Some(&still_src)
+            };
+            let act = Activity::new(crate::simd_backend(), &still_src, [past; 2], (30, 1)).unwrap();
+            f.activity = Some(act.into());
+            lookahead.push(&f, i);
+        }
+        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 2);
+        let plan: Vec<GopFrame> = [1, 2]
+            .into_iter()
+            .flat_map(|len| planner.plan(len).unwrap())
+            .filter_map(|step| match step {
+                GopStep::Code(frame) => Some(frame),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let run = |lookahead: &mut Lookahead, noise| {
+            let options = TplOptions {
+                noise,
+                ..TplOptions::default()
+            };
+            analyze(lookahead, &plan, None, options)
+        };
+        let model = run(&mut lookahead, 100);
+        let new = lookahead.visibility(0).to_vec();
         assert!(new.iter().zip(&still).all(|(new, still)| new < still));
         let log = |visible: u64| log2_q8(visible as u32) as u16;
         let logs = |model: &TplFrame| {
@@ -968,10 +1152,7 @@ mod tests {
                 still.iter().map(|&v| log(v.into())).collect::<Vec<_>>()
             );
         }
-        let means = [0, 1, 2].map(|i| model[i].visibility);
-        assert_eq!((means[0], means[1]), (0, means[2]));
-        assert!(means[1] > 0);
-        let (alone, _) = still_model(100, 0, false);
+        let alone = run(&mut lookahead, 0);
         assert_eq!(
             logs(&alone[0]),
             new.iter().map(|&v| log(v.into())).collect::<Vec<_>>()
@@ -1087,12 +1268,9 @@ mod tests {
             .collect();
         let options = TplOptions {
             dpb_multi_ref: true,
-            base_q8: None,
             layered: true,
-            low_delay: false,
-            goes_on: false,
             noise: quantization_noise(128, BitDepth::Eight),
-            xpsnr_aq: 0,
+            ..TplOptions::default()
         };
         let res = analyze(&mut lookahead, &plan, None, options);
         assert_eq!(res.len(), plan.len());
@@ -1211,8 +1389,8 @@ mod tests {
         let snapped = |offsets: [i16; 5], res| {
             let quant = offsets.map(|offset| (offset, 7));
             let [mut kept, mut follows] = [quant; 2];
-            snap_delta_q_grid(&mut kept, res, true);
-            snap_delta_q_grid(&mut follows, res, false);
+            snap_delta_q_grid(&mut kept, res, true, &[]);
+            snap_delta_q_grid(&mut follows, res, false, &[]);
             assert_eq!(kept.map(|(_, lambda)| lambda), [7; 5]);
             for ((was, _), (offset, lambda)) in quant.into_iter().zip(follows) {
                 let moved = quant_of(i32::from(offset) * 256 / 12).1;
@@ -1225,5 +1403,118 @@ mod tests {
         assert_eq!(snapped([0, -1, 0, 5, 4], 0), [0, -1, 0, 5, 4]);
         assert_eq!(snapped([2, 3, 2, -1, -2], 2), [0, 4, 4, 0, 0]);
         assert_eq!(snapped([-3, -6, -7, 9, 6], 2), [-4, -4, -8, 8, 8]);
+
+        let mut masked = [(-4, 0), (-8, 0), (0, 0), (4, 0)];
+        snap_delta_q_grid(&mut masked, 2, false, &[false, true, false, false]);
+        assert_eq!(masked.map(|q| q.0), [-4, -4, 0, 4]);
+    }
+
+    /// Unreferenced intra frames propagate noise causally (`left`, `above`,
+    /// `above-left`), leaving referenced key frames untouched, and
+    /// `window_remaining = Some(0)` zeroes `cut_off_base` tail replay.
+    #[test]
+    fn unreferenced_intra_propagates_spatially_and_window_remaining_caps_replay() {
+        let config = Config::new(64, 64);
+        let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
+        let flat = {
+            let sizes = config.plane_sizes().unwrap();
+            let planes =
+                core::array::from_fn(|p| vec![128u16; sizes[p].width() * sizes[p].height()]);
+            crate::SourceFrame::new(&config, 0, planes).unwrap()
+        };
+        lookahead.push(&flat, 0);
+        let key_plan = [crate::gop::plan(0, NonZeroU32::new(1).unwrap())];
+        let off = analyze(
+            &mut lookahead,
+            &key_plan,
+            None,
+            TplOptions {
+                noise: 100,
+                ..TplOptions::default()
+            },
+        );
+        assert!(off[0].block_importance.iter().all(|b| b.log2 == 0));
+
+        let options = TplOptions {
+            dpb_multi_ref: true,
+            noise: 100,
+            ..TplOptions::default()
+        };
+        let model = analyze(&mut lookahead, &key_plan, None, options);
+        let logs: Vec<u16> = model[0].block_importance.iter().map(|b| b.log2).collect();
+        assert!(logs[0] > logs[15], "{logs:?}");
+
+        let still = frame(&config, 0, 0, 0);
+        let mut la2 = Lookahead::new(&config, config.preset.params(), None);
+        for i in 0..3 {
+            la2.push(&still, i);
+        }
+        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 2);
+        let plan: Vec<GopFrame> = [1, 2]
+            .into_iter()
+            .flat_map(|len| planner.plan(len).unwrap())
+            .filter_map(|step| match step {
+                GopStep::Code(frame) => Some(frame),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let no_replay = analyze(
+            &mut la2,
+            &plan,
+            None,
+            TplOptions {
+                goes_on: true,
+                noise: 100,
+                window_remaining: Some(0),
+                ..TplOptions::default()
+            },
+        );
+        let bounded = analyze(
+            &mut la2,
+            &plan,
+            None,
+            TplOptions {
+                goes_on: false,
+                noise: 100,
+                ..TplOptions::default()
+            },
+        );
+        assert_eq!(no_replay[0].block_importance, bounded[0].block_importance);
+    }
+
+    /// High-QP damping reduces effective `xpsnr_aq` and caps negative AQ
+    /// `delta_q` drops above `q8 = 160`.
+    #[test]
+    fn high_qp_damping_limits_negative_aq_drop() {
+        let config = Config::new(64, 64);
+        let params = PresetParams {
+            xpsnr_aq: 100,
+            delta_q_res: 0,
+            ..*config.preset.params()
+        };
+        let logs = [
+            BlockLog {
+                log2: 0,
+                weight: 1,
+                visibility: 4096,
+            },
+            BlockLog {
+                log2: 0,
+                weight: 1,
+                visibility: 1024,
+            },
+        ];
+        let imp = FrameImportance {
+            logs: &logs,
+            grid: (2, 1, 16),
+            strength: 0,
+            xpsnr_aq: 100,
+            is_screen: false,
+            q8: None,
+        };
+        let low = superblock_quant_with_mask(Some(imp), (2, 1, 16), &params, Some(120), &[]);
+        let high = superblock_quant_with_mask(Some(imp), (2, 1, 16), &params, Some(240), &[]);
+        assert!(low[0].0 < -16, "{low:?}");
+        assert!(high[0].0 >= -8 && high[0].0 < 0, "{high:?}");
     }
 }

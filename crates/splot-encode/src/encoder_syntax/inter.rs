@@ -491,6 +491,15 @@ impl EncoderReferences {
         self.compatible_primary_segment_map(core).is_some()
     }
 
+    /// The cached segment-id map of `core`'s compatible primary reference,
+    /// when available.
+    pub(crate) fn primary_segment_map(
+        &self,
+        core: &FrameHeaderCore,
+    ) -> Option<Arc<FrameSegmentIdMap>> {
+        self.compatible_primary_segment_map(core)
+    }
+
     /// `(list_ref_idx, slot)` of the `skip_segment_ref` (§ 5.20.7.10) of inter
     /// frame `core` when that reference has the same coded dimensions as `core`.
     #[cold]

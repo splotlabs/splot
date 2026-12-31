@@ -85,36 +85,49 @@ impl UserQmConfig {
         Self::default_for_with_defaults(chroma, &[])
     }
 
-    /// Like [`Self::default_for`], additionally declaring `extra_defaults`
-    /// (`qm_is_default_flag = 1`, § 5.13) so per-segment QM headers satisfy
-    /// § 7.3.8.9 availability.
+    /// Like [`Self::default_for`], additionally declaring radial
+    /// [`QuantizerMatrixLevel::user_defined`] matrices at each distinct level in
+    /// `extra_defaults` below `15` so per-segment QM headers satisfy § 7.3.8.9
+    /// availability.
     #[cold]
     #[inline(never)]
     fn default_for_with_defaults(chroma: ChromaFormatIdc, extra_defaults: &[u8]) -> Result<Self> {
         let chroma_present = !chroma.is_monochrome();
-        let transforms = FundamentalQmTransform::ALL
-            .into_iter()
-            .map(|transform| {
-                let (w, h) = transform.dimensions();
-                let y = radial_plane(usize::from(w), usize::from(h), LUMA_RADIAL_SLOPE);
-                let planes = if chroma_present {
-                    let uv = radial_plane(usize::from(w), usize::from(h), CHROMA_RADIAL_SLOPE);
-                    vec![y, uv.clone(), uv]
-                } else {
-                    vec![y]
-                };
-                UserDefinedQmTransform::new(transform, planes)
-            })
-            .collect();
+        let radial_transforms =
+            |luma_slope: usize, chroma_slope: usize| -> Vec<UserDefinedQmTransform> {
+                FundamentalQmTransform::ALL
+                    .into_iter()
+                    .map(|transform| {
+                        let (w, h) = transform.dimensions();
+                        let y = radial_plane(usize::from(w), usize::from(h), luma_slope);
+                        let planes = if chroma_present {
+                            let uv = radial_plane(usize::from(w), usize::from(h), chroma_slope);
+                            vec![y, uv.clone(), uv]
+                        } else {
+                            vec![y]
+                        };
+                        UserDefinedQmTransform::new(transform, planes)
+                    })
+                    .collect()
+            };
         let mut bit_map = 1u16 << USER_QM_LEVEL;
         let mut levels = vec![QuantizerMatrixLevel::user_defined(
             USER_QM_LEVEL,
-            transforms,
+            radial_transforms(LUMA_RADIAL_SLOPE, CHROMA_RADIAL_SLOPE),
         )];
+        let base_span = usize::from(15 - USER_QM_LEVEL);
         for &level in extra_defaults {
-            if level != USER_QM_LEVEL && bit_map & (1u16 << level) == 0 {
+            if level != USER_QM_LEVEL && level < 15 && bit_map & (1u16 << level) == 0 {
                 bit_map |= 1u16 << level;
-                levels.push(QuantizerMatrixLevel::default_level(level));
+                let span = 15usize.saturating_sub(usize::from(level)).max(1);
+                let luma_slope = (LUMA_RADIAL_SLOPE * span).div_ceil(base_span).clamp(4, 24);
+                let chroma_slope = (CHROMA_RADIAL_SLOPE * span)
+                    .div_ceil(base_span)
+                    .clamp(3, 18);
+                levels.push(QuantizerMatrixLevel::user_defined(
+                    level,
+                    radial_transforms(luma_slope, chroma_slope),
+                ));
             }
         }
         for i in 1..levels.len() {
@@ -162,6 +175,9 @@ pub(crate) fn frame_qm_level(
     qindex: u32,
     bit_depth: splot_recon::BitDepth,
 ) -> Option<u8> {
+    if qindex == 0 {
+        return None;
+    }
     user_qm.map_or_else(
         || crate::tx_choice::qm_level(preset, qindex, bit_depth),
         |qm| Some(qm.level),

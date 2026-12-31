@@ -397,3 +397,22 @@ fn a_size_change_starts_a_new_history() {
     assert_eq!(changed, measure(&[(first, 1)]));
     assert_ne!(changed, measure(&[(first, 0), (first, 1)]));
 }
+
+/// [`Activity::spatial_energy`] increases on textured blocks relative to flat blocks.
+#[test]
+fn spatial_energy_tracks_texture_over_flat_frames() {
+    let config = Config::new(96, 80);
+    let f0 = crate::lookahead::tests::frame(&config, 0, 0, 0);
+    let grid = (6, 5, 16);
+    let act0 = Activity::new(crate::simd_backend(), &f0, [None, None], (30, 1)).unwrap();
+
+    let flat = {
+        let sizes = config.plane_sizes().unwrap();
+        let planes = core::array::from_fn(|p| vec![128u16; sizes[p].width() * sizes[p].height()]);
+        SourceFrame::new(&config, 0, planes).unwrap()
+    };
+    let act_flat = Activity::new(crate::simd_backend(), &flat, [None, None], (30, 1)).unwrap();
+    let energy_tex = act0.spatial_energy(grid);
+    let energy_flat = act_flat.spatial_energy(grid);
+    assert!(energy_tex.iter().zip(&energy_flat).all(|(t, f)| t > f));
+}

@@ -159,7 +159,8 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             opfl_refine_choose: i < 7,
             optflow_typed_rank: i < 7,
             tip_refinemv: i < 10,
-            primary_ref_choose: i < 4,
+            primary_ref_choose: true,
+            cdf_avg_across_tiles: true,
             loop_filter_search: if i < 5 { 2 } else { natural.loop_filter_search },
             ccso_candidates: [32, 16, 12, 8, 6, 6, 4, 4, 2, 1, 0][i],
             ccso_bo_band_log2: [6, 6, 6, 5, 5, 4, 3, 3, 3, 3, 3][i],
@@ -189,6 +190,8 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 _ => PRESETS[i].bitrate_mini_gop_size,
             },
             xpsnr_aq: natural.xpsnr_aq,
+            psnr_aq: 0,
+            segmentation: 0,
             delta_q_res: 1,
             mds0_budgets: Levels::all(match i {
                 0..=5 => [255; 3],

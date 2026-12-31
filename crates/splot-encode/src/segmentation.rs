@@ -21,6 +21,7 @@ use crate::headers::{EncoderSegmentation, SegmentQmLevels};
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::segment::MAX_SEGMENTS;
+use splot_decode::codec_shared::tile_payload::FrameSegmentIdMap;
 use splot_recon::{BitDepth, DecodedFrame, InterpolationFilter, PlaneId, PlaneSlice, ReconSample};
 
 use crate::error::{Result, coding};
@@ -36,10 +37,6 @@ pub(crate) const GLOBALMV_SEGMENT: u8 = 8;
 /// Segment id carrying `SEG_LVL_SKIP` on inter frames under
 /// `segmentation == 2`.
 pub(crate) const SKIP_SEGMENT: u8 = 9;
-
-/// Lambda moves in Q8 octaves of the 9 activity `SEG_LVL_ALT_Q` segments under
-/// `segmentation == 2`.
-const EXT_LAMBDA_LOG2: [i32; 9] = [-224, -168, -112, -56, 0, 56, 112, 168, 224];
 
 /// Frame-level segmentation plan produced before header construction.
 pub(crate) struct FrameSegmentationPlan {
@@ -77,18 +74,20 @@ pub(crate) fn configure_frame(
     ),
     tools: &mut crate::gop::FrameTools,
 ) -> crate::error::Result<Vec<u8>> {
-    let probe =
-        (preset.segmentation == 2 && !plan.is_intra() && plan.switch.is_none() && !bru_enabled)
-            .then(|| {
-                plan.header(
-                    view,
-                    refs,
-                    qindex,
-                    &crate::headers::FrameFilterParams::default(),
-                    *tools,
-                )
-            })
-            .transpose()?;
+    if qindex == 0 {
+        return Ok(Vec::new());
+    }
+    let probe = (preset.segmentation == 2 && !plan.is_intra() && plan.switch.is_none())
+        .then(|| {
+            plan.header(
+                view,
+                refs,
+                qindex,
+                &crate::headers::FrameFilterParams::default(),
+                *tools,
+            )
+        })
+        .transpose()?;
     let Some(seg) = plan_frame(
         preset,
         plan,
@@ -111,6 +110,27 @@ pub(crate) fn configure_frame(
         tools.0.segment_qm = Some(seg_qm);
     }
     Ok(seg.map)
+}
+
+/// Superblocks whose unsplit `SKIP_SEGMENT` leaf omits `delta_q_abs` and
+/// preserves `CurrentQIndex` per § 5.20.5.11.
+pub(crate) fn skip_delta_q_mask(
+    segments: &[u8],
+    (sb_cols, sb_rows, sb_size): (usize, usize, usize),
+    (frame_w, frame_h): (usize, usize),
+    preset: &PresetParams,
+) -> Vec<bool> {
+    if segments.is_empty() || (!preset.large_inter && sb_size > 64) {
+        return vec![false; sb_cols * sb_rows];
+    }
+    (0..sb_rows * sb_cols)
+        .map(|idx| {
+            let col = idx % sb_cols;
+            let row = idx / sb_cols;
+            let full_sb = (col + 1) * sb_size <= frame_w && (row + 1) * sb_size <= frame_h;
+            full_sb && segments.get(idx).copied() == Some(SKIP_SEGMENT)
+        })
+        .collect()
 }
 
 /// Plans segmentation and optional per-segment QM for one frame; returns `None`
@@ -160,39 +180,65 @@ pub(crate) fn plan_frame(
         }));
     }
 
-    let inter_eligible = !plan.is_intra() && plan.switch.is_none() && !bru_enabled;
-    let skip_ref = if inter_eligible {
-        probe
-            .and_then(|core| refs.skip_segment_ref_slot(core))
-            .filter(|&(list_idx, _)| global_models.get(list_idx).is_none_or(Option::is_none))
-            .and_then(|(_, slot)| refs.reference_slot_frame(slot))
+    let inter_eligible = !plan.is_intra() && plan.switch.is_none();
+    let skip_ref = if inter_eligible && !bru_enabled {
+        probe.and_then(|core| {
+            let (list_idx, slot) = refs.skip_segment_ref_slot(core)?;
+            Some((
+                global_models.get(list_idx).copied().flatten(),
+                refs.reference_slot_frame(slot)?,
+            ))
+        })
     } else {
         None
     };
-    let temporal_update =
-        inter_eligible && probe.is_some_and(|core| refs.has_compatible_primary_segment_map(core));
 
-    let mut alt_q = [None; MAX_SEGMENTS];
-    let activity_bins = if skip_ref.is_some() { 8 } else { 9 };
-    for (slot, &log2) in alt_q.iter_mut().zip(&EXT_LAMBDA_LOG2).take(activity_bins) {
-        *slot = Some(tpl::quant_of(log2).0.max(floor));
-    }
-
-    let mut map: Vec<u8> = activity
-        .into_iter()
-        .map(|log2| ext_activity_segment(log2, activity_bins as u8))
-        .collect();
-
-    let (skip_mask, globalmv_mask) = if let Some(ref_frame) = skip_ref {
+    let mut map = vec![0u8; activity.len()];
+    if let Some((model, ref_frame)) = skip_ref {
         let quant = (qindex, bit_depth, chroma);
         let pair = source.depth_views().zip(ref_frame.as_ref());
         by_depth!(pair.map_err(coding("segmentation reference"))?, (source, ref_frame) => {
-            assign_static_segments(refs.backend, &mut map, source, ref_frame, grid, quant);
+            assign_static_segments(refs.backend, &mut map, source, ref_frame, grid, quant, model);
         });
-        (1u16 << SKIP_SEGMENT, 1u16 << GLOBALMV_SEGMENT)
+    }
+    let (mut skip_count, mut gmv_count) = (0usize, 0usize);
+    for &seg in &map {
+        skip_count += usize::from(seg == SKIP_SEGMENT);
+        gmv_count += usize::from(seg == GLOBALMV_SEGMENT);
+    }
+    let use_static = skip_count + gmv_count > 0 && (skip_count * 4 + gmv_count * 3) >= map.len();
+    let (skip_mask, globalmv_mask) = if use_static {
+        (
+            if skip_count > 0 {
+                1u16 << SKIP_SEGMENT
+            } else {
+                0
+            },
+            if gmv_count > 0 {
+                1u16 << GLOBALMV_SEGMENT
+            } else {
+                0
+            },
+        )
     } else {
+        map.fill(0);
         (0, 0)
     };
+
+    let activity_bins = if skip_mask != 0 || globalmv_mask != 0 {
+        8usize
+    } else {
+        9usize
+    };
+    let (alt_q, has_spread) = assign_quantile_segments(&activity, &mut map, activity_bins, floor);
+    if !has_spread && skip_mask == 0 && globalmv_mask == 0 && frame_qm_level.is_none() {
+        return Ok(None);
+    }
+
+    let temporal_update = inter_eligible
+        && probe
+            .and_then(|core| refs.primary_segment_map(core))
+            .is_some_and(|prev| temporal_match_count(&map, &prev, grid) * 100 >= map.len() * 55);
 
     let qm = frame_qm_level.map(segment_qm_levels);
     Ok(Some(FrameSegmentationPlan {
@@ -207,32 +253,112 @@ pub(crate) fn plan_frame(
     }))
 }
 
-/// Maps the lambda move `log2` of a superblock into `0..bins` (`bins` is 8 or 9) across `-256..=256`.
+/// Maps active superblocks (`map[i] < GLOBALMV_SEGMENT`) across `0..bins` by
+/// range-adaptive quantile spread and returns `[Option<i16>; MAX_SEGMENTS]`
+/// plus whether active activity had non-zero spread.
 #[cold]
 #[inline(never)]
-const fn ext_activity_segment(log2: i32, bins: u8) -> u8 {
-    let clamped = if log2 < -256 {
-        -256
-    } else if log2 > 256 {
-        256
-    } else {
-        log2
-    };
-    let scaled = ((clamped + 256) * (bins as i32) / 513) as u8;
-    if scaled >= bins { bins - 1 } else { scaled }
+fn assign_quantile_segments(
+    activity: &[i32],
+    map: &mut [u8],
+    bins: usize,
+    floor: i16,
+) -> ([Option<i16>; MAX_SEGMENTS], bool) {
+    let mut active_vals: Vec<i32> = activity
+        .iter()
+        .zip(map.iter())
+        .filter(|&(_, &seg)| seg < GLOBALMV_SEGMENT)
+        .map(|(&act, _)| act)
+        .collect();
+    let mut alt_q = [None; MAX_SEGMENTS];
+    if active_vals.is_empty() {
+        return (alt_q, false);
+    }
+    active_vals.sort_unstable();
+    let n = active_vals.len();
+    let (min_act, max_act) = (active_vals[0], active_vals[n - 1]);
+    if min_act == max_act {
+        for seg in map.iter_mut() {
+            if *seg < GLOBALMV_SEGMENT {
+                *seg = 0;
+            }
+        }
+        for slot in alt_q.iter_mut().take(bins) {
+            *slot = Some(0);
+        }
+        return (alt_q, false);
+    }
+    let distinct = active_vals.windows(2).filter(|w| w[0] != w[1]).count() + 1;
+    let span = i64::from(max_act) - i64::from(min_act);
+    let mut sums = [0i64; 9];
+    let mut counts = [0usize; 9];
+    for (&act, seg) in activity.iter().zip(map.iter_mut()) {
+        if *seg >= GLOBALMV_SEGMENT {
+            continue;
+        }
+        let bin = if distinct >= bins {
+            if act == min_act {
+                0
+            } else if act == max_act {
+                bins - 1
+            } else {
+                let lo = active_vals.partition_point(|&v| v < act);
+                let hi = active_vals.partition_point(|&v| v <= act);
+                let mid = lo + (hi - lo) / 2;
+                (mid * bins / n).min(bins - 1)
+            }
+        } else {
+            (((i64::from(act) - i64::from(min_act)) * (bins as i64 - 1) + span / 2) / span)
+                .clamp(0, bins as i64 - 1) as usize
+        };
+        *seg = bin as u8;
+        sums[bin] += i64::from(act);
+        counts[bin] += 1;
+    }
+    for (bin, slot) in alt_q.iter_mut().enumerate().take(bins) {
+        let log2 = if counts[bin] > 0 {
+            (sums[bin] / counts[bin] as i64) as i32
+        } else {
+            (i64::from(min_act) + span * bin as i64 / (bins as i64 - 1).max(1)) as i32
+        };
+        *slot = Some(tpl::quant_of(log2).0.max(floor));
+    }
+    (alt_q, true)
 }
 
-/// Computes block SAD with the reference backend.
+#[cold]
+#[inline(never)]
+fn temporal_match_count(
+    map: &[u8],
+    prev: &FrameSegmentIdMap,
+    (sb_cols, sb_rows, sb_size): (usize, usize, usize),
+) -> usize {
+    let sb_mi = (sb_size >> 2).max(1);
+    let mut matches = 0usize;
+    for sb_row in 0..sb_rows {
+        for sb_col in 0..sb_cols {
+            let idx = sb_row * sb_cols + sb_col;
+            if prev.block_min(sb_row * sb_mi, sb_col * sb_mi, sb_mi, sb_mi) == map[idx] {
+                matches += 1;
+            }
+        }
+    }
+    matches
+}
+
+/// Computes block `(SAD, SATD)` with the reference backend.
 /// Returns `None` if the region is not a valid power-of-two `BlockDims` or
 /// falls outside `src`/`ref_plane`.
 #[cold]
 #[inline(never)]
-fn plane_sad<T: ReconSample>(
+fn plane_dist<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     src: PlaneSlice<'_, T>,
     ref_plane: splot_recon::PlaneRef<'_, T>,
-    (x0, y0, w, h): (usize, usize, usize, usize),
-) -> Option<u64> {
+    (x0, y0): (usize, usize),
+    (rx0, ry0): (usize, usize),
+    (w, h): (usize, usize),
+) -> Option<(u64, u64)> {
     let dims = crate::kernels::BlockDims::new(w, h).ok()?;
     let rect = ref_plane.visible_rect();
     let (src_stride, ref_stride) = (src.stride_samples(), ref_plane.stride_samples());
@@ -243,25 +369,87 @@ fn plane_sad<T: ReconSample>(
         .get(src_start..src_start.checked_add(src_need)?)?;
     let ref_start = rect
         .y()
-        .checked_add(y0)?
+        .checked_add(ry0)?
         .checked_mul(ref_stride)?
-        .checked_add(rect.x().checked_add(x0)?)?;
+        .checked_add(rect.x().checked_add(rx0)?)?;
     let ref_need = (h - 1).checked_mul(ref_stride)?.checked_add(w)?;
     let ref_slice = ref_plane
         .samples()
         .get(ref_start..ref_start.checked_add(ref_need)?)?;
-    Some(u64::from(crate::kernels::sad_with(
+    let sad = u64::from(crate::kernels::sad_with(
         Some(backend),
         (src_slice, src_stride),
         (ref_slice, ref_stride),
         dims,
-    )))
+    ));
+    let satd = if sad == 0 {
+        0
+    } else {
+        crate::kernels::satd_with(
+            Some(backend),
+            (src_slice, src_stride),
+            (ref_slice, ref_stride),
+            dims,
+        )
+    };
+    Some((sad, satd))
 }
 
-/// Assigns static / low-SAD superblocks on an inter frame to
+/// Computes the warped integer displacement `(dx, dy)` at `(cx, cy)` for
+/// an active global motion model `[tx, ty, m2, m3, m4, m5]`.
+fn global_displacement(model: [i32; 6], cx: usize, cy: usize) -> (isize, isize) {
+    let [tx, ty, m2, m3, m4, m5] = model;
+    let (cx, cy) = (cx as i64, cy as i64);
+    let u = (i64::from(m2) * cx + i64::from(m3) * cy + i64::from(tx) + (1 << 15)) >> 16;
+    let v = (i64::from(m4) * cx + i64::from(m5) * cy + i64::from(ty) + (1 << 15)) >> 16;
+    ((u - cx) as isize, (v - cy) as isize)
+}
+
+/// Computes mean-removed (AC) SAD in 8-bit sample scale across `(w, h)`.
+fn centered_sad_8<T: ReconSample>(
+    src: PlaneSlice<'_, T>,
+    ref_plane: splot_recon::PlaneRef<'_, T>,
+    (x0, y0): (usize, usize),
+    (rx0, ry0): (usize, usize),
+    (w, h): (usize, usize),
+    shift: u32,
+) -> Option<u64> {
+    let rect = ref_plane.visible_rect();
+    let (src_stride, ref_stride) = (src.stride_samples(), ref_plane.stride_samples());
+    let src_samples = src.samples();
+    let ref_samples = ref_plane.samples();
+    let mut sum_diff = 0i64;
+    let count = (w * h) as i64;
+    if count == 0 {
+        return Some(0);
+    }
+    for dy in 0..h {
+        let s_row =
+            src_samples.get((y0 + dy) * src_stride + x0..(y0 + dy) * src_stride + x0 + w)?;
+        let r_base = (rect.y() + ry0 + dy) * ref_stride + rect.x() + rx0;
+        let r_row = ref_samples.get(r_base..r_base + w)?;
+        for (&s, &r) in s_row.iter().zip(r_row) {
+            sum_diff += i64::from(s.to_u16()) - i64::from(r.to_u16());
+        }
+    }
+    let mean_diff = sum_diff / count;
+    let mut ac_sad = 0u64;
+    for dy in 0..h {
+        let s_row = &src_samples[(y0 + dy) * src_stride + x0..(y0 + dy) * src_stride + x0 + w];
+        let r_base = (rect.y() + ry0 + dy) * ref_stride + rect.x() + rx0;
+        let r_row = &ref_samples[r_base..r_base + w];
+        for (&s, &r) in s_row.iter().zip(r_row) {
+            let err = i64::from(s.to_u16()) - i64::from(r.to_u16()) - mean_diff;
+            ac_sad += err.unsigned_abs();
+        }
+    }
+    Some(ac_sad >> shift)
+}
+
+/// Assigns static / low-distortion superblocks on an inter frame to
 /// [`SKIP_SEGMENT`] (`SEG_LVL_SKIP`) or [`GLOBALMV_SEGMENT`]
-/// (`SEG_LVL_GLOBALMV`) based on luma and chroma SAD against
-/// `skip_segment_ref`.
+/// (`SEG_LVL_GLOBALMV`) based on luma and chroma SAD/SATD against
+/// `skip_segment_ref`, using warped coordinates when `global_model` is active.
 #[cold]
 #[inline(never)]
 fn assign_static_segments<T: ReconSample>(
@@ -271,6 +459,7 @@ fn assign_static_segments<T: ReconSample>(
     ref_frame: &DecodedFrame<T>,
     (sb_cols, sb_rows, sb_size): (usize, usize, usize),
     (qindex, bit_depth, chroma): (u32, BitDepth, ChromaFormatIdc),
+    global_model: Option<[i32; 6]>,
 ) {
     let frame_ref = ref_frame.as_frame_ref();
     let Some(ref_y) = frame_ref.plane(PlaneId::Y) else {
@@ -286,11 +475,21 @@ fn assign_static_segments<T: ReconSample>(
     }
     let shift = u32::from(bit_depth.bits().saturating_sub(8));
     let q8 = crate::rd::qindex_8bit(qindex, bit_depth).max(1);
-    if q8 < 115 {
+    if q8 < 48 {
         return;
     }
-    let skip_thresh = u64::from((q8 / 64).clamp(1, 2));
-    let globalmv_thresh = u64::from((q8 / 12).clamp(4, 12));
+    let zero_motion = global_model.is_none_or(|m| m == [0, 0, 1 << 16, 0, 0, 1 << 16]);
+    let skip_sad_x8 = if q8 < 96 {
+        2u64
+    } else if q8 < 144 {
+        4u64
+    } else {
+        8u64
+    };
+    let skip_satd_px = u64::from((q8 / 16).clamp(4, 16));
+    let globalmv_sad_px = u64::from((q8 / 64).clamp(1, 2));
+    let globalmv_satd_px = u64::from((q8 / 12).clamp(6, 20));
+    let uniform_dc_sad_px = u64::from((q8 / 8).clamp(4, 16));
     let (sub_x_flag, sub_y_flag) = chroma.subsampling();
     let (sub_x, sub_y) = (usize::from(sub_x_flag), usize::from(sub_y_flag));
     let chroma_planes = [(PlaneId::U, source[1]), (PlaneId::V, source[2])];
@@ -306,13 +505,82 @@ fn assign_static_segments<T: ReconSample>(
             if pixels == 0 {
                 continue;
             }
-            let Some(sad) = plane_sad(backend, luma, ref_y, (x0, y0, bw, bh)) else {
+            let (dx, dy) = if zero_motion {
+                (0, 0)
+            } else if let Some(model) = global_model {
+                global_displacement(model, x0 + bw / 2, y0 + bh / 2)
+            } else {
+                (0, 0)
+            };
+            let (rx0, ry0) = (x0 as isize + dx, y0 as isize + dy);
+            if rx0 < 0
+                || ry0 < 0
+                || rx0 as usize + bw > vis.width()
+                || ry0 as usize + bh > vis.height()
+            {
+                continue;
+            }
+            let Some((sad, satd)) = plane_dist(
+                backend,
+                luma,
+                ref_y,
+                (x0, y0),
+                (rx0 as usize, ry0 as usize),
+                (bw, bh),
+            ) else {
                 continue;
             };
-            let sad_8 = sad >> shift;
-            let mut allow_skip =
-                sad == 0 || sad_8.saturating_mul(2) <= pixels.saturating_mul(skip_thresh);
-            let mut allow_globalmv = allow_skip || sad_8 <= pixels.saturating_mul(globalmv_thresh);
+            let (sad_8, satd_8) = (sad >> shift, satd >> (shift + 4));
+            let mut allow_skip = zero_motion
+                && (sad == 0
+                    || (sad_8.saturating_mul(8) <= pixels.saturating_mul(skip_sad_x8)
+                        && satd_8 <= pixels.saturating_mul(skip_satd_px)));
+            let mut allow_globalmv = allow_skip
+                || (sad_8 <= pixels.saturating_mul(globalmv_sad_px)
+                    && satd_8 <= pixels.saturating_mul(globalmv_satd_px))
+                || (sad_8 <= pixels.saturating_mul(uniform_dc_sad_px)
+                    && centered_sad_8(
+                        luma,
+                        ref_y,
+                        (x0, y0),
+                        (rx0 as usize, ry0 as usize),
+                        (bw, bh),
+                        shift,
+                    )
+                    .is_some_and(|ac| ac <= pixels.saturating_mul(uniform_dc_sad_px / 2)));
+            if allow_globalmv && sad > 0 && (bw > 16 || bh > 16) {
+                let is_uniform_dc = sad_8 > pixels.saturating_mul(globalmv_sad_px);
+                for qy in (0..bh).step_by(16) {
+                    let qh = 16.min(bh - qy);
+                    for qx in (0..bw).step_by(16) {
+                        let qw = 16.min(bw - qx);
+                        let q_pixels = (qw * qh) as u64;
+                        let Some((qsad, qsatd)) = plane_dist(
+                            backend,
+                            luma,
+                            ref_y,
+                            (x0 + qx, y0 + qy),
+                            (rx0 as usize + qx, ry0 as usize + qy),
+                            (qw, qh),
+                        ) else {
+                            allow_skip = false;
+                            allow_globalmv = false;
+                            break;
+                        };
+                        let (qsad_8, qsatd_8) = (qsad >> shift, qsatd >> (shift + 4));
+                        allow_skip &= qsad == 0
+                            || (qsad_8.saturating_mul(4) <= q_pixels.saturating_mul(skip_sad_x8)
+                                && qsatd_8 <= q_pixels.saturating_mul(skip_satd_px * 2));
+                        if !is_uniform_dc {
+                            allow_globalmv &= qsad_8 <= q_pixels.saturating_mul(uniform_dc_sad_px)
+                                && qsatd_8 <= q_pixels.saturating_mul(globalmv_satd_px * 2);
+                        }
+                    }
+                    if !allow_globalmv {
+                        break;
+                    }
+                }
+            }
             if allow_globalmv {
                 for (plane_id, view) in chroma_planes {
                     let (Some(samples), Some(ref_c)) = (view, frame_ref.plane(plane_id)) else {
@@ -335,16 +603,46 @@ fn assign_static_segments<T: ReconSample>(
                     if c_pixels == 0 {
                         continue;
                     }
-                    let Some(c_sad) = plane_sad(backend, samples, ref_c, (cx0, cy0, cbw, cbh))
-                    else {
+                    let (crx0, cry0) = (cx0 as isize + (dx >> sub_x), cy0 as isize + (dy >> sub_y));
+                    if crx0 < 0
+                        || cry0 < 0
+                        || crx0 as usize + cbw > c_vis.width()
+                        || cry0 as usize + cbh > c_vis.height()
+                    {
+                        allow_skip = false;
+                        allow_globalmv = false;
+                        break;
+                    }
+                    let Some((c_sad, c_satd)) = plane_dist(
+                        backend,
+                        samples,
+                        ref_c,
+                        (cx0, cy0),
+                        (crx0 as usize, cry0 as usize),
+                        (cbw, cbh),
+                    ) else {
                         allow_skip = false;
                         allow_globalmv = false;
                         break;
                     };
-                    let c_sad_8 = c_sad >> shift;
+                    let (c_sad_8, c_satd_8) = (c_sad >> shift, c_satd >> (shift + 4));
                     allow_skip &= c_sad == 0
-                        || c_sad_8.saturating_mul(2) <= c_pixels.saturating_mul(skip_thresh);
-                    allow_globalmv &= c_sad_8 <= c_pixels.saturating_mul(globalmv_thresh);
+                        || (c_sad_8.saturating_mul(8) <= c_pixels.saturating_mul(skip_sad_x8)
+                            && c_satd_8 <= c_pixels.saturating_mul(skip_satd_px));
+                    allow_globalmv &= (c_sad_8 <= c_pixels.saturating_mul(globalmv_sad_px)
+                        && c_satd_8 <= c_pixels.saturating_mul(globalmv_satd_px))
+                        || (c_sad_8 <= c_pixels.saturating_mul(uniform_dc_sad_px)
+                            && centered_sad_8(
+                                samples,
+                                ref_c,
+                                (cx0, cy0),
+                                (crx0 as usize, cry0 as usize),
+                                (cbw, cbh),
+                                shift,
+                            )
+                            .is_some_and(|ac| {
+                                ac <= c_pixels.saturating_mul(uniform_dc_sad_px / 2)
+                            }));
                 }
             }
             let idx = sb_row * sb_cols + sb_col;
@@ -381,6 +679,7 @@ pub(crate) fn segment_qm_levels(base_level: u8) -> SegmentQmLevels {
     seg_indices[5] = 2;
     seg_indices[6] = 1;
     seg_indices[7] = 1;
+    seg_indices[8] = 1;
     SegmentQmLevels {
         count: 4,
         levels,
@@ -388,9 +687,8 @@ pub(crate) fn segment_qm_levels(base_level: u8) -> SegmentQmLevels {
     }
 }
 
-/// Lambda move in Q8 octaves for `segment` under `preset.segmentation`.
-/// Segments without `SEG_LVL_ALT_Q` (including reserved `SEG_LVL_GLOBALMV` /
-/// `SEG_LVL_SKIP` segments on inter frames) keep a neutral lambda (`0`).
+/// Derives the `lambda_log2` offset in Q8 octaves from `header.alt_q[segment]`,
+/// returning `0` when disabled or when `psnr_aq > 0 && xpsnr_aq == 0`.
 #[cold]
 #[inline(never)]
 pub(crate) fn segment_lambda_log2(
@@ -398,14 +696,17 @@ pub(crate) fn segment_lambda_log2(
     header: Option<&EncoderSegmentation>,
     segment: u8,
 ) -> i32 {
-    let idx = usize::from(segment);
-    if header.is_some_and(|seg| seg.alt_q.get(idx).copied().flatten().is_none()) {
+    if preset.psnr_aq > 0 && preset.xpsnr_aq == 0 {
         return 0;
     }
+    let idx = usize::from(segment);
+    let Some(dq) = header.and_then(|seg| seg.alt_q.get(idx).copied().flatten()) else {
+        return 0;
+    };
     if preset.segmentation == 1 {
         tpl::SEGMENT_LAMBDA_LOG2.get(idx).copied().unwrap_or(0)
     } else if preset.segmentation >= 2 {
-        EXT_LAMBDA_LOG2.get(idx).copied().unwrap_or(0)
+        i32::from(tpl::quant_of(i32::from(dq) * 256 / tpl::QINDEX_PER_IMPORTANCE_OCTAVE as i32).1)
     } else {
         0
     }

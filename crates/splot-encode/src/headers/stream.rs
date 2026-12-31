@@ -660,6 +660,9 @@ pub struct FrameTiles {
     /// `context_update_tile_id = TileCols * TileRows / 2` (§ 5.18.7.2), the
     /// middle tile, instead of `0` in a frame that codes it.
     pub middle_cdf_update_tile: bool,
+    /// Optional explicit `context_update_tile_id` when `avg_cdf_type == 0`
+    /// and `middle_cdf_update_tile == false`.
+    pub cdf_update_tile_id: Option<u32>,
     /// `reuse_tile_info` of a frame that codes it (`allow_tile_info_change`
     /// and an eligible sequence layout, § 5.18.7.2).
     pub reuse_tile_info: bool,
@@ -678,8 +681,45 @@ impl Default for FrameTiles {
             rows_log2: 0,
             size_bytes: 4,
             middle_cdf_update_tile: false,
+            cdf_update_tile_id: None,
             reuse_tile_info: true,
             explicit: None,
+        }
+    }
+}
+
+impl FrameTiles {
+    /// Resolves the column and row tile spacings and `sbShift2` of this layout
+    /// for `frame_size` in `seq`.
+    pub fn tile_layout(
+        &self,
+        seq: &SequenceHeader,
+        frame_is_intra: bool,
+        frame_size: FrameSize,
+    ) -> Option<([TileSpacing; 2], u32)> {
+        let sb_size = seq.frame_sb_size(frame_is_intra);
+        match reusable_tile_params(seq, sb_size, frame_size) {
+            Some((params, seq_sb_size, allow_change)) if !allow_change || self.reuse_tile_info => {
+                let layout = [
+                    (params.tile_cols_log2, frame_size.width),
+                    (params.tile_rows_log2, frame_size.height),
+                ]
+                .map(|(log2, frame)| {
+                    splot_core::tile::uniform_spacing(log2, 2 * frame.div_ceil(8), seq_sb_size)
+                });
+                Some((layout, splot_core::tile::mi_width_log2(seq_sb_size)))
+            }
+            _ => {
+                let (layout, _) = frame_tile_layout(seq, self, sb_size, frame_size).ok()?;
+                let spacing = |starts, count| TileSpacing { starts, count };
+                Some((
+                    [
+                        spacing(layout.sb_col_starts, layout.params.tile_cols),
+                        spacing(layout.sb_row_starts, layout.params.tile_rows),
+                    ],
+                    layout.sb_shift2,
+                ))
+            }
         }
     }
 }
@@ -1933,7 +1973,10 @@ pub(super) fn write_encoder_tile_info(
             let id = if tiles.middle_cdf_update_tile {
                 middle
             } else {
-                0
+                tiles
+                    .cdf_update_tile_id
+                    .filter(|&id| id < cols.count * rows.count)
+                    .unwrap_or(0)
             };
             w.write_bits(id, u32::from(bits))?; // context_update_tile_id
         }
@@ -1975,16 +2018,12 @@ fn reusable_tile_params(
     ))
 }
 
-/// The § 5.18.7.3 `tile_params()` bits of `tiles` over a `frame_size` frame of
-/// `seq` in superblocks of `sb_size`; returns the column and row spacing and
-/// `sbShift2`.
-fn write_frame_tile_params(
-    w: &mut BitWriter,
+fn frame_tile_layout(
     seq: &SequenceHeader,
     tiles: &FrameTiles,
     sb_size: SuperblockSize,
     frame_size: FrameSize,
-) -> Result<([TileSpacing; 2], u32), WriteError> {
+) -> Result<(splot_core::tile::TileLayout, TileParamsInput), WriteError> {
     let input = TileParamsInput {
         frame_width: frame_size.width,
         frame_height: frame_size.height,
@@ -2012,6 +2051,20 @@ fn write_frame_tile_params(
             explicit_tile_layout(&input, &cols, &rows)?
         }
     };
+    Ok((layout, input))
+}
+
+/// The § 5.18.7.3 `tile_params()` bits of `tiles` over a `frame_size` frame of
+/// `seq` in superblocks of `sb_size`; returns the column and row spacing and
+/// `sbShift2`.
+fn write_frame_tile_params(
+    w: &mut BitWriter,
+    seq: &SequenceHeader,
+    tiles: &FrameTiles,
+    sb_size: SuperblockSize,
+    frame_size: FrameSize,
+) -> Result<([TileSpacing; 2], u32), WriteError> {
+    let (layout, input) = frame_tile_layout(seq, tiles, sb_size, frame_size)?;
     write_tile_params(
         w,
         &layout.params,
