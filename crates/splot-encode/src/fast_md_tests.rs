@@ -988,12 +988,13 @@ fn blocks_without_a_level_are_found_before_the_transform() {
     }
 }
 
-/// The few levels of a block in a still clip with weak noise gain less than
-/// they cost: a TCQ block loses them all, and the stream decodes to the encoder
-/// recon.
+/// `FastZeroCache::drop_sparse_inter` drops weak deadzone inter blocks while
+/// leaving exact TCQ/RDOQ decisions untouched, and `fast_md >= 2` streams with
+/// noisy pans decode bit-exactly to the encoder reconstruction.
 #[test]
-fn sparse_tcq_blocks_lose_their_levels() {
-    use crate::fast_md::SPARSE_TCQ;
+fn sparse_inter_drop_skips_tcq_and_rdoq() {
+    use crate::tile_writer::ResidualCoder as _;
+
     for (preset, bit_depth) in [
         (8, BitDepth::Eight),
         (9, BitDepth::Ten),
@@ -1004,12 +1005,156 @@ fn sparse_tcq_blocks_lose_their_levels() {
         cfg.bit_depth = bit_depth;
         cfg.rate_control = RateControlMode::ConstantQp { qp: 90 };
         cfg.threads = splot_parallel::ThreadCount::from(1);
-        SPARSE_TCQ.set(0);
         let (units, recons) = encode_base_layer(&cfg, noisy_pan(&cfg, 0, 6).to_vec());
-        assert!(SPARSE_TCQ.get() > 0, "preset {preset}");
         let name = format!("sparse_tcq_p{preset}");
         assert_same_samples(&decode(&units.concat()), &recons.concat(), &name);
     }
+
+    let mut cfg = Config::new(64, 64);
+    cfg.preset = Preset::new(9).unwrap();
+    let qp = 180u32;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: qp as u16 };
+    let seq = crate::headers::build_encoder_sequence_header(&crate::headers::EncoderStreamParams {
+        width: 64,
+        height: 64,
+        bit_depth: splot_core::headers::sequence::BitDepthIdc::Eight,
+        chroma: splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
+        sb_size: splot_core::headers::sequence::SuperblockSize::Block64x64,
+        tools: crate::headers::EncoderToolFlags {
+            tcq: true,
+            ..crate::headers::EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let mut refs = crate::test_support::refs_for(&seq);
+    let key_core = crate::headers::build_key_frame_header(
+        &seq,
+        qp,
+        0,
+        &crate::headers::FrameFilterParams::default(),
+        crate::headers::KeyFrameTxParams::default(),
+        &crate::headers::FrameTiles::default(),
+    )
+    .unwrap();
+    let key_start = refs.frame_start(&key_core).unwrap();
+    let key_syntax =
+        crate::encoder_syntax::IntraTileSyntax::with_start(&seq, &key_core, &refs, &key_start, 0)
+            .unwrap();
+    let (recon, tile_end) = key_syntax.finish();
+    let settled = refs
+        .settled(
+            key_core,
+            crate::encoder_syntax::SharedRecon::new(recon.freeze()),
+            &key_start,
+            &[tile_end],
+            &[],
+        )
+        .unwrap();
+    refs.store(settled, Default::default()).unwrap();
+    let inter_core = crate::headers::build_inter_frame_header(
+        &seq,
+        refs.header_view(),
+        &crate::headers::InterFrameParams {
+            base_q_idx: qp,
+            order_hint: 1,
+            refresh_frame_flags: 1 << 1,
+            show_frame: true,
+            tx: crate::headers::KeyFrameTxParams {
+                allow_tcq: true,
+                ..crate::headers::KeyFrameTxParams::default()
+            },
+            ..crate::headers::InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    let mut syntax =
+        crate::encoder_syntax::IntraTileSyntax::new(&seq, &inter_core.core, &refs, 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let leaf = syntax.leaf(root).unwrap();
+    let pred = crate::encoder_syntax::InterPrediction::Single(crate::encoder_syntax::InterModes {
+        ref_frame: 0,
+        mode: crate::encoder_syntax::InterMode::Global,
+        drl: 0,
+        mv: crate::encoder_syntax::MotionVector::default(),
+        filter: splot_recon::InterpolationFilter::EightTap,
+        precision: None,
+        amvd: false,
+        interintra: None,
+        bawp: None,
+    });
+    let blocks = syntax.plan_inter_leaf(&leaf, pred).unwrap();
+    let (luma, chroma) = (blocks[0], blocks[1]);
+    let zero_frame = SourceFrame::new(
+        &cfg,
+        0,
+        [vec![0; 64 * 64], vec![0; 32 * 32], vec![0; 32 * 32]],
+    )
+    .unwrap();
+    let zero_source = crate::padded_source::Source::for_tile(&zero_frame, cfg.chroma, &syntax);
+    syntax.samples.set_source(&zero_source).unwrap();
+    let mut res = Vec::new();
+    syntax.samples.block_residual(&luma, &mut res).unwrap();
+    let ref_y = (-res[0]).clamp(0, 253) as u16;
+    syntax.samples.block_residual(&chroma, &mut res).unwrap();
+    let ref_u = (-res[0]).clamp(0, 253) as u16;
+    let source_frame = SourceFrame::new(
+        &cfg,
+        1,
+        [
+            vec![ref_y + 2; 64 * 64],
+            vec![ref_u + 2; 32 * 32],
+            vec![ref_u + 2; 32 * 32],
+        ],
+    )
+    .unwrap();
+    let source = crate::padded_source::Source::for_tile(&source_frame, cfg.chroma, &syntax);
+    syntax.samples.set_source(&source).unwrap();
+    assert!(syntax.uses_tcq(&luma));
+    assert!(!syntax.uses_tcq(&chroma));
+    syntax.txb_skip_cdf(&luma, false).unwrap()[0] = 32_760;
+    syntax.txb_skip_cdf(&chroma, false).unwrap()[0] = 32_760;
+
+    let lambda = crate::rd::Lambda::from_qindex(qp, BitDepth::Eight).unwrap();
+    let mut rdoq_coder = crate::intra_frame::SourceResidualCoder::new(
+        source.subsampling(),
+        qp,
+        BitDepth::Eight,
+        &crate::preset::PRESETS[9],
+        lambda,
+    );
+    let rdoq_decision = rdoq_coder.code(&mut syntax, &chroma).unwrap();
+    assert!(!rdoq_decision.levels.is_empty() && rdoq_decision.levels[0] != 0);
+
+    let mut coder = crate::intra_frame::SourceResidualCoder::new(
+        source.subsampling(),
+        qp,
+        BitDepth::Eight,
+        &crate::preset::PRESETS[9],
+        lambda,
+    );
+    coder.fast_zero_cache.configure(true, false);
+
+    let tcq_decision = coder.code(&mut syntax, &luma).unwrap();
+    assert!(!tcq_decision.levels.is_empty() && tcq_decision.levels[0] != 0);
+
+    let fast_deadzone = coder.code(&mut syntax, &chroma).unwrap();
+    assert!(fast_deadzone.levels.is_empty());
+
+    coder.candidate = true;
+    let cand_deadzone = coder.code(&mut syntax, &chroma).unwrap();
+    assert!(cand_deadzone.levels.is_empty());
+
+    let mut cache =
+        crate::fast_md::FastZeroCache::for_frame(&crate::preset::PRESETS[9], lambda, (1, 1));
+    cache.configure(true, false);
+    let mut coeffs = vec![0i32; 1024];
+    coeffs[0] = 4;
+    let mut deadzone = vec![0i32; 1024];
+    deadzone[0] = 1;
+    cache.set_last_eob(Some(1));
+    cache.drop_sparse_inter(&syntax, &luma, &coeffs, &mut deadzone, (false, 320, 320, 8));
+    assert!(deadzone.is_empty());
 }
 
 #[test]

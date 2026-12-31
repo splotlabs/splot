@@ -34,9 +34,9 @@ use crate::mode_decision::{
 pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
 pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
-pub(crate) use zero::FastZeroCache;
 #[cfg(test)]
-pub(crate) use zero::{EMPTY_BLOCKS, SPARSE_TCQ};
+pub(crate) use zero::EMPTY_BLOCKS;
+pub(crate) use zero::FastZeroCache;
 
 use std::ops::Range;
 use std::sync::Arc;

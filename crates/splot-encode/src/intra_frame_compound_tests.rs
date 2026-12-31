@@ -177,7 +177,7 @@ fn searched_stream(
 /// encoder recon, the first with the same bytes on 1 and 2 threads.
 #[test]
 fn searched_compound_types_decode_on_any_thread_count() {
-    let (one, expected, cores, coded) = searched_stream(150, 1, 5);
+    let (one, expected, cores, coded) = searched_stream(144, 1, 5);
     assert!(coded.iter().all(|&count| count > 0), "{coded:?}");
     let compound_frames = cores
         .iter()
@@ -194,7 +194,7 @@ fn searched_compound_types_decode_on_any_thread_count() {
             .any(|core| core.cdef_params.is_some_and(|cdef| cdef.cdef_frame_enable))
     );
     assert_same_samples(&decode(&one), &expected, "searched compound types");
-    assert!(searched_stream(150, 2, 5).0 == one, "2 threads");
+    assert!(searched_stream(144, 2, 5).0 == one, "2 threads");
     let (coarse, expected, cores, coded) = searched_stream(240, 1, 9);
     assert!(coded[1] + coded[2] > 0, "{coded:?}");
     assert!(cores.iter().any(|core| {
@@ -308,7 +308,7 @@ fn forced_interintra_at_tile_edges_decodes() {
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_interintra_like_splot() {
     let avmdec = required_avm_decoder();
-    let mut config = config(136, 72, BitDepth::Ten, 6, 200);
+    let mut config = config(136, 72, BitDepth::Ten, 6, 180);
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
         rows_log2: 0,
@@ -317,7 +317,7 @@ fn avm_decodes_interintra_like_splot() {
     let coder = IntraFrameCoder::with_preset(&config, interintra_preset()).unwrap();
     crate::tile_writer::CODED_WEDGE_INTERINTRA.set(0);
     let (units, ..) =
-        super::carry::planned_stream_frames(&config, coder, noisy_panning_frame, 200, 9);
+        super::carry::planned_stream_frames(&config, coder, noisy_panning_frame, 180, 9);
     assert!(
         crate::tile_writer::CODED_WEDGE_INTERINTRA.get() > 0,
         "no wedge inter-intra leaf"

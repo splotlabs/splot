@@ -753,3 +753,380 @@ fn log2_q8_covers_every_argument() {
         assert_eq!(super::log2_q8(x), log2, "{x}");
     }
 }
+
+/// Checks `syntax.eob_policy(tx)` against frozen `code_luma_tx_type` across
+/// representative EOBs covering `eob = 1`, `inter_tx_type_long_ctx` buckets,
+/// and IST EOB limits.
+fn assert_policy_matches_writer(syntax: &mut IntraTileSyntax, tx: &TransformBlock) {
+    let policy = syntax.eob_policy(tx).unwrap();
+    let (log2_w, log2_h) = adjusted_log2(tx.tx_size).unwrap();
+    let max_eob = 1usize << (log2_w + log2_h);
+    let mut eobs = vec![1, 2, 3, 4, 8, 9, 16, 20, 21, 32, 33, max_eob];
+    eobs.retain(|&eob| eob <= max_eob);
+    for eob in eobs {
+        let mut sink = RateSink::frozen();
+        let coded = syntax.without_cdf_journal(|s| {
+            s.code_luma_tx_type(tx, eob, |cdf, value| {
+                crate::tile_writer::coeffs::write_symbol(&mut sink, cdf, value)
+            })
+        });
+        match (policy.cost_for_eob(eob), coded) {
+            (Some(cost), Ok(())) => {
+                assert_eq!(
+                    Bits(u64::from(cost)),
+                    sink.bits,
+                    "tx={tx:?} eob={eob} inter={}",
+                    syntax.leaf_is_inter()
+                );
+            }
+            (None, Err(_)) => {}
+            (policy_res, writer_res) => panic!(
+                "mismatch for tx={tx:?} eob={eob} inter={}: policy={policy_res:?} writer={writer_res:?}",
+                syntax.leaf_is_inter()
+            ),
+        }
+    }
+}
+
+#[test]
+fn eob_policy_matches_code_luma_tx_type_bit_for_bit() {
+    use crate::encoder_syntax::{InterMode, InterModes, InterPrediction, IntraMode, Ist};
+    use crate::headers::{InterFrameParams, build_inter_frame_header};
+
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 128,
+        height: 128,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            intra_ist: true,
+            inter_ist: true,
+            fsc: true,
+            idtx_intra: true,
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let key_core = build_key_frame_header(
+        &seq,
+        90,
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams::default(),
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    let mut refs = refs_for(&seq);
+    let key_start = refs.frame_start(&key_core).unwrap();
+    let mut key_syntax =
+        IntraTileSyntax::with_start(&seq, &key_core, &refs, &key_start, 0).unwrap();
+    let root = key_syntax.superblock_root(0, 0);
+    key_syntax.begin_superblock(root);
+
+    let half_node = |syntax: &IntraTileSyntax, mut node| {
+        for half in [Partition::Horz, Partition::Vert] {
+            node = syntax.children(node, half).unwrap()[0];
+        }
+        node
+    };
+    let sub32 = half_node(&key_syntax, root);
+    let sub16 = half_node(&key_syntax, sub32);
+    let sub8 = half_node(&key_syntax, sub16);
+    let leaf64 = key_syntax.leaf(root).unwrap();
+    let leaf16 = key_syntax.leaf(sub16).unwrap();
+    let leaf8 = key_syntax.leaf(sub8).unwrap();
+
+    for (leaf, y_mode) in [
+        (leaf8, IntraMode::Dc),
+        (leaf8, IntraMode::Paeth),
+        (leaf16, IntraMode::Vertical),
+        (leaf64, IntraMode::Dc),
+    ] {
+        let blocks = key_syntax
+            .plan_leaf(
+                &leaf,
+                IntraModes {
+                    y_mode,
+                    ..IntraModes::DC
+                },
+            )
+            .unwrap();
+        let luma = blocks[0];
+        for &tx_type in &[
+            TxType::DctDct,
+            TxType::AdstAdst,
+            TxType::DctAdst,
+            TxType::Idtx,
+        ] {
+            for &ist in &[
+                Ist::OFF,
+                Ist {
+                    sec_tx_type: 2,
+                    set: 1,
+                },
+            ] {
+                let tx = TransformBlock {
+                    tx_type,
+                    ist,
+                    ..luma
+                };
+                if key_syntax
+                    .allowed_luma_tx_types(&luma)
+                    .unwrap()
+                    .contains(&tx_type)
+                {
+                    assert_policy_matches_writer(&mut key_syntax, &tx);
+                }
+            }
+        }
+        for tx in blocks.iter().skip(1) {
+            assert_eq!(
+                key_syntax.eob_policy(tx).unwrap(),
+                super::coeff_rate::EobPolicy::UNCONSTRAINED
+            );
+        }
+    }
+
+    let fsc_blocks = key_syntax
+        .plan_leaf(
+            &leaf16,
+            IntraModes {
+                fsc: true,
+                ..IntraModes::DC
+            },
+        )
+        .unwrap();
+    assert!(key_syntax.uses_fsc(&fsc_blocks[0]));
+    assert_eq!(
+        key_syntax.eob_policy(&fsc_blocks[0]).unwrap(),
+        super::coeff_rate::EobPolicy::UNCONSTRAINED
+    );
+
+    let (recon, tile_end) = key_syntax.finish();
+    let settled = refs
+        .settled(
+            key_core,
+            crate::encoder_syntax::SharedRecon::new(recon.freeze()),
+            &key_start,
+            &[tile_end],
+            &[],
+        )
+        .unwrap();
+    refs.store(settled, Default::default()).unwrap();
+
+    let inter_core = build_inter_frame_header(
+        &seq,
+        refs.header_view(),
+        &InterFrameParams {
+            base_q_idx: 90,
+            order_hint: 1,
+            refresh_frame_flags: 1 << 1,
+            show_frame: true,
+            ..InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    let mut inter_syntax = IntraTileSyntax::new(&seq, &inter_core.core, &refs, 0).unwrap();
+    let inter_root = inter_syntax.superblock_root(0, 0);
+    inter_syntax.begin_superblock(inter_root);
+    let pred = InterPrediction::Single(InterModes {
+        ref_frame: 0,
+        mode: InterMode::Global,
+        drl: 0,
+        mv: crate::encoder_syntax::MotionVector::default(),
+        filter: splot_recon::InterpolationFilter::EightTap,
+        precision: None,
+        amvd: false,
+        interintra: None,
+        bawp: None,
+    });
+    let inter_64x32 = inter_syntax.children(inter_root, Partition::Horz).unwrap()[0];
+    let inter_64x16_node = inter_syntax.children(inter_64x32, Partition::Horz).unwrap()[0];
+    let inter_32x64 = inter_syntax.children(inter_root, Partition::Vert).unwrap()[0];
+    let inter_16x64_node = inter_syntax.children(inter_32x64, Partition::Vert).unwrap()[0];
+    let inter32_node = half_node(&inter_syntax, inter_root);
+    let inter16_node = half_node(&inter_syntax, inter32_node);
+    let inter8_node = half_node(&inter_syntax, inter16_node);
+    let inter_rect_node = inter_syntax
+        .children(inter32_node, Partition::Horz)
+        .unwrap()[0];
+    for node in [
+        inter_64x16_node,
+        inter_16x64_node,
+        inter32_node,
+        inter_rect_node,
+        inter16_node,
+        inter8_node,
+    ] {
+        let leaf = inter_syntax.leaf(node).unwrap();
+        let blocks = inter_syntax.plan_inter_leaf(&leaf, pred).unwrap();
+        let luma = blocks[0];
+        let allowed = inter_syntax.allowed_luma_tx_types(&luma).unwrap();
+        for &tx_type in &*allowed {
+            let candidate = TransformBlock { tx_type, ..luma };
+            if inter_syntax.uses_fsc(&candidate) {
+                assert_eq!(
+                    inter_syntax.eob_policy(&candidate).unwrap(),
+                    super::coeff_rate::EobPolicy::UNCONSTRAINED
+                );
+                continue;
+            }
+            for &ist in &[
+                Ist::OFF,
+                Ist {
+                    sec_tx_type: 1,
+                    set: 0,
+                },
+            ] {
+                let tx = TransformBlock { ist, ..candidate };
+                assert_policy_matches_writer(&mut inter_syntax, &tx);
+            }
+        }
+    }
+}
+
+/// Checks `EobPolicy::min_cost` against exhaustive enumeration across `32x4` (`hi=99`, row 2
+/// tail hits `diag=33 > max_diag`), `32x32` (`hi=1000`, row 30 tail hits `diag=61 > max_diag`),
+/// and `4x32` with and without IST constraints.
+#[test]
+fn eob_policy_min_cost_matches_exhaustive_inter_minimum() {
+    use super::coeff_rate::EobPolicy;
+
+    let cases = [
+        (5u32, 32usize, 99usize),
+        (5u32, 60usize, 1000usize),
+        (2u32, 32usize, 128usize),
+    ];
+    for (tx_width_log2, max_diag, max_hi) in cases {
+        for (ist_min_eob, ist_max_eob, ist_required) in
+            [(usize::MAX, 0, false), (4, 32, false), (4, 32, true)]
+        {
+            for eob_1_allowed in [false, true] {
+                let policy = EobPolicy {
+                    eob_1_allowed,
+                    type_cost_eob1: 310,
+                    type_cost_gt1: [500, 420, 120],
+                    tx_width_log2,
+                    max_diag,
+                    is_inter_luma: true,
+                    ist_cost: 90,
+                    ist_min_eob,
+                    ist_max_eob,
+                    ist_required,
+                };
+                for hi in [1, 2, 3, 4, 32, 33, 64, 65, 99, 128, 993, 1000]
+                    .into_iter()
+                    .filter(|&h| h <= max_hi)
+                {
+                    let expected = (1..=hi).filter_map(|k| policy.cost_for_eob(k)).min();
+                    assert_eq!(
+                        policy.min_cost(hi),
+                        expected,
+                        "w_log2={tx_width_log2} max_diag={max_diag} hi={hi} ist=({ist_min_eob},{ist_max_eob},{ist_required})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cdf_coeff_rates_models_asymmetric_signs_and_v_eob_u() {
+    use super::coeff_rate::{CdfCoeffRates, EobPolicy, RowCaches};
+    use crate::encoder_syntax::CoeffLevels;
+    use crate::kernels::rdoq::{BIT, CoeffRates as _, LevelContext, RdoqBlock};
+
+    let (seq, core) = headers(64, 64, BitDepthIdc::Eight, 90);
+    let mut syntax = IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let leaf = syntax.leaf(root).unwrap();
+    let blocks = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap();
+    let luma = TransformBlock {
+        tx_type: TxType::HDct,
+        ..blocks[0]
+    };
+
+    if let Some(cdf) = syntax.sign_cdf_origin(&luma).unwrap() {
+        cdf[0] = 28_000;
+    }
+
+    let levels = CoeffLevels::for_block(&luma).unwrap();
+    let mut rows = RowCaches::default();
+    let custom_policy = EobPolicy {
+        eob_1_allowed: false,
+        type_cost_eob1: 0,
+        type_cost_gt1: [512; 3],
+        ..EobPolicy::UNCONSTRAINED
+    };
+    let mut rates =
+        CdfCoeffRates::new(&mut syntax, &luma, &mut rows).with_eob_policy(custom_policy);
+    assert_eq!(rates.eob_policy(), custom_policy);
+
+    let dc_pos = rates.dc_sign_for(false);
+    let dc_neg = rates.dc_sign_for(true);
+    assert!(dc_pos < dc_neg, "skewed DC CDF: +={dc_pos} -={dc_neg}");
+
+    let dc_ctx = LevelContext {
+        levels: &levels,
+        c: 0,
+        row: 0,
+        col: 0,
+        is_lf: true,
+        is_last: false,
+        base_class: 0,
+        br_class: 0,
+    };
+    assert_eq!(rates.sign(&dc_ctx), (dc_pos + dc_neg) / 2);
+    assert_eq!(rates.sign_for(&dc_ctx, false), dc_pos);
+    assert_eq!(rates.sign_for(&dc_ctx, true), dc_neg);
+
+    let axis_ctx = LevelContext {
+        c: 1,
+        row: 1,
+        col: 0,
+        ..dc_ctx
+    };
+    assert_eq!(rates.sign_for(&axis_ctx, false), dc_pos);
+    assert_eq!(rates.sign_for(&axis_ctx, true), dc_neg);
+
+    let interior_ctx = LevelContext {
+        c: 2,
+        row: 1,
+        col: 1,
+        ..dc_ctx
+    };
+    assert_eq!(rates.sign_for(&interior_ctx, false), BIT);
+    assert_eq!(rates.sign_for(&interior_ctx, true), BIT);
+    drop(rates);
+
+    let v_tx = *blocks.last().unwrap();
+    assert_eq!(v_tx.plane, 2);
+    let v_block = RdoqBlock {
+        dc_q2: 320,
+        ac_q2: 320,
+        dq_denom: 2,
+        bit_depth: BitDepth::Eight,
+        log2_width: 4,
+        log2_height: 4,
+        plane: 2,
+        tx_type: v_tx.tx_type,
+        qm: None,
+    };
+    let expected_false = symbol_cost_n::<2>(syntax.txb_skip_cdf(&v_tx, false).unwrap(), 1).0 as u32;
+    let expected_true = symbol_cost_n::<2>(syntax.txb_skip_cdf(&v_tx, true).unwrap(), 1).0 as u32;
+    assert_ne!(expected_false, expected_true);
+
+    let mut v_rows = RowCaches::default();
+    let skip_false = CdfCoeffRates::new(&mut syntax, &v_tx, &mut v_rows)
+        .with_eob_u(false)
+        .eob(&v_block, 0);
+    let skip_true = CdfCoeffRates::new(&mut syntax, &v_tx, &mut v_rows)
+        .with_eob_u(true)
+        .eob(&v_block, 0);
+    let skip_false_again = CdfCoeffRates::new(&mut syntax, &v_tx, &mut v_rows).eob(&v_block, 0);
+    assert_eq!(skip_false, expected_false);
+    assert_eq!(skip_true, expected_true);
+    assert_eq!(skip_false_again, expected_false);
+}

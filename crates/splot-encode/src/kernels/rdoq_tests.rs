@@ -2,23 +2,27 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use crate::encoder_syntax::{
-    IntraModes, IntraTileSyntax, Partition, TransformBlock, TxType, dct_recon_params,
+    InterMode, InterModes, InterPrediction, IntraMode, IntraModes, IntraTileSyntax, Partition,
+    SharedRecon, TransformBlock, TxType, dct_recon_params,
 };
 use crate::headers::{
-    EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
-    build_encoder_sequence_header, build_key_frame_header,
+    EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, InterFrameParams,
+    KeyFrameTxParams, build_encoder_sequence_header, build_inter_frame_header,
+    build_key_frame_header,
 };
+use crate::rd::Bits;
 use crate::rd::coeff_rate::{
-    CdfCoeffRates, RateSink, RowCaches, block_rate as block_rate_of_writer,
+    CdfCoeffRates, EobPolicy, RateSink, RowCaches, block_rate as block_rate_of_writer, typed_rate,
 };
 use crate::test_support::refs_for;
 use proptest::prelude::*;
+use splot_core::headers::frame::TxMode;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{BitDepth, PlaneId, dequant_coefficient, max_quantizer_index, quantizer_value};
 
 use super::super::{EncoderKernels, ForwardTransform2d, Quantizer, ScalarKernels, SimdKernels};
 use super::{
-    ApproxCoeffRates, BASE_SYMBOLS, BR_SYMBOLS, CoeffRates, KernelError, LevelContext,
+    ApproxCoeffRates, BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, KernelError, LevelContext,
     QuantizedSpan, RdoqBlock, Walk, base_levels, hide_parity, level_grid, rdoq, rdoq_fsc,
 };
 
@@ -286,7 +290,7 @@ fn block_rate(b: &RdoqBlock<'_>, levels: &[i32], rates: &mut impl CoeffRates) ->
     for c in (0..eob).rev() {
         let pos = usize::from(scan[c]);
         let level = levels[pos].unsigned_abs();
-        let costs = walk.costs(rates, c, c + 1 == eob, level, None);
+        let costs = walk.costs(rates, c, c + 1 == eob, level, None, levels[pos] < 0);
         let (bits, next) = costs.rate(level, walk.hr_level_avg);
         rate += u64::from(bits);
         walk.commit(pos, level, &costs, next);
@@ -637,7 +641,6 @@ proptest! {
             prop_assert!(level.unsigned_abs() < 1 << 20);
             prop_assert!(level == 0 || level.signum() == l.signum());
             prop_assert!(level.unsigned_abs() <= l.unsigned_abs());
-            prop_assert!(l.unsigned_abs() - level.unsigned_abs() <= 1 || level == 0);
             prop_assert_eq!(dq, dequant_coefficient(level, q2, b.dq_denom, b.bit_depth));
         }
         let scan_len = scan.len();
@@ -907,4 +910,765 @@ fn rdoq_lowers_rd_cost_on_natural_residuals() {
             "qindex {qindex}"
         );
     }
+}
+
+struct PolicyRates {
+    policy: EobPolicy,
+    skip_cost: u32,
+    eob_cost: u32,
+    base_cost: [u32; BASE_SYMBOLS],
+    br_cost: [u32; BR_SYMBOLS],
+    sign_cost: [u32; 2],
+}
+
+impl Default for PolicyRates {
+    fn default() -> Self {
+        Self {
+            policy: EobPolicy::UNCONSTRAINED,
+            skip_cost: BIT,
+            eob_cost: 2 * BIT,
+            base_cost: [BIT / 4, BIT, 2 * BIT, 3 * BIT, 4 * BIT, 5 * BIT],
+            br_cost: [BIT, 2 * BIT, 3 * BIT, 4 * BIT],
+            sign_cost: [BIT, BIT],
+        }
+    }
+}
+
+impl CoeffRates for PolicyRates {
+    fn eob(&mut self, _: &RdoqBlock<'_>, eob: usize) -> u32 {
+        if eob == 0 {
+            self.skip_cost
+        } else {
+            self.eob_cost + eob as u32 * BIT / 2
+        }
+    }
+
+    fn base(&mut self, ctx: &LevelContext<'_>) -> [u32; BASE_SYMBOLS] {
+        if ctx.is_last {
+            let mut out = self.base_cost;
+            out[0] = BIT * 100;
+            out
+        } else {
+            self.base_cost
+        }
+    }
+
+    fn br(&mut self, _: &LevelContext<'_>) -> [u32; BR_SYMBOLS] {
+        self.br_cost
+    }
+
+    fn sign(&mut self, _: &LevelContext<'_>) -> u32 {
+        (self.sign_cost[0] + self.sign_cost[1]) / 2
+    }
+
+    fn sign_for(&mut self, _: &LevelContext<'_>, negative: bool) -> u32 {
+        self.sign_cost[usize::from(negative)]
+    }
+
+    fn eob_policy(&self) -> EobPolicy {
+        self.policy
+    }
+}
+
+struct NeighborCheckRates;
+
+impl CoeffRates for NeighborCheckRates {
+    fn eob(&mut self, _: &RdoqBlock<'_>, eob: usize) -> u32 {
+        match eob {
+            0 => 100 * BIT,
+            1..=2 => BIT,
+            _ => 2000 * BIT,
+        }
+    }
+
+    fn base(&mut self, ctx: &LevelContext<'_>) -> [u32; BASE_SYMBOLS] {
+        if ctx.is_last {
+            [100 * BIT, BIT, 2 * BIT, 3 * BIT, 4 * BIT, 5 * BIT]
+        } else {
+            let extra = if ctx.base_class > 0 { 10 * BIT } else { 0 };
+            [BIT / 4, BIT + extra, 2 * BIT, 3 * BIT, 4 * BIT, 5 * BIT]
+        }
+    }
+
+    fn br(&mut self, _: &LevelContext<'_>) -> [u32; BR_SYMBOLS] {
+        [BIT, 2 * BIT, 3 * BIT, 4 * BIT]
+    }
+
+    fn sign(&mut self, _: &LevelContext<'_>) -> u32 {
+        BIT
+    }
+}
+
+fn select_key_frame_syntax() -> (
+    splot_core::headers::sequence::SequenceHeader,
+    splot_core::headers::frame::FrameHeaderCore,
+    crate::encoder_syntax::EncoderReferences,
+    IntraTileSyntax,
+) {
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 64,
+        height: 64,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            idtx_intra: true,
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let core = build_key_frame_header(
+        &seq.clone(),
+        90,
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams {
+            tx_mode: TxMode::Select,
+            reduced_tx_set: 0,
+            ..KeyFrameTxParams::default()
+        },
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    let refs = refs_for(&seq);
+    let syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
+    (seq, core, refs, syntax)
+}
+
+#[test]
+fn truncated_eob_rewalk_returns_exact_coded_and_contexts_across_classes() {
+    let (seq, key_core, mut refs, mut syntax) = select_key_frame_syntax();
+    let mut node = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(node);
+    for half in [
+        Partition::Horz,
+        Partition::Vert,
+        Partition::Horz,
+        Partition::Vert,
+    ] {
+        node = syntax.children(node, half).unwrap()[0];
+    }
+    let leaf = syntax.leaf(node).unwrap();
+    let planned_paeth = syntax
+        .plan_leaf(
+            &leaf,
+            IntraModes {
+                y_mode: IntraMode::Paeth,
+                ..IntraModes::DC
+            },
+        )
+        .unwrap();
+
+    let check_truncation = |syn: &mut IntraTileSyntax, tx: TransformBlock, plane: usize| {
+        let log2 = tx.tx_size as u32 + 2;
+        let b = RdoqBlock {
+            dc_q2: 64,
+            ac_q2: 64,
+            dq_denom: Quantizer::dq_denom_without_tcq(log2, log2),
+            log2_width: log2,
+            log2_height: log2,
+            plane,
+            tx_type: tx.tx_type,
+            ..small_block()
+        };
+        let scan = level_grid(&b).unwrap().scan();
+        let mut coeffs = vec![0i32; scan.len()];
+        coeffs[usize::from(scan[0])] = 80;
+        coeffs[usize::from(scan[1])] = 24;
+        coeffs[usize::from(scan[4])] = 4;
+
+        let mut rows = RowCaches::default();
+        let policy = syn.eob_policy(&tx).unwrap_or_else(|e| {
+            panic!(
+                "{:?} tx_size={} plane={}: {e}",
+                tx.tx_type, tx.tx_size, tx.plane
+            )
+        });
+        let mut levels = vec![0; coeffs.len()];
+        let mut dequant = vec![0; coeffs.len()];
+        let (eob, coded) = {
+            let mut rates = CdfCoeffRates::new(syn, &tx, &mut rows).with_eob_policy(policy);
+            rdoq(
+                (&SimdKernels, crate::test_simd_backend()),
+                &b,
+                &coeffs,
+                &mut rates,
+                4 << 8,
+                &mut levels,
+                &mut dequant,
+            )
+            .unwrap()
+        };
+        assert!(
+            eob > 0 && eob < 5,
+            "{:?} plane {plane}: eob={eob}",
+            tx.tx_type
+        );
+        let (rate, error) = coded.expect("truncated EOB must return Some(Coded)");
+        let mut sink = RateSink::frozen();
+        let writer_rate =
+            block_rate_of_writer(syn, &mut sink, &tx, &levels, false, Some(eob)).unwrap();
+        let expected_rate = if plane == 0 {
+            typed_rate(syn, &tx, (&levels, eob), rate).unwrap()
+        } else {
+            rate
+        };
+        assert_eq!(expected_rate, writer_rate, "{:?} plane {plane}", tx.tx_type);
+        let expected_err: i64 = coeffs
+            .iter()
+            .zip(&dequant)
+            .map(|(&c, &dq)| (i64::from(c) - i64::from(dq)).pow(2) - i64::from(c).pow(2))
+            .sum();
+        assert_eq!(error, expected_err);
+    };
+
+    check_truncation(
+        &mut syntax,
+        TransformBlock {
+            tx_type: TxType::HDct,
+            ..planned_paeth[0]
+        },
+        0,
+    );
+    check_truncation(
+        &mut syntax,
+        TransformBlock {
+            tx_type: TxType::VDct,
+            ..planned_paeth[0]
+        },
+        0,
+    );
+    let planned_dc = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap();
+    check_truncation(
+        &mut syntax,
+        TransformBlock {
+            tx_type: TxType::DctDct,
+            ..planned_dc[1]
+        },
+        1,
+    );
+
+    let key_start = refs.frame_start(&key_core).unwrap();
+    let (recon, tile_end) = syntax.finish();
+    let settled = refs
+        .settled(
+            key_core,
+            SharedRecon::new(recon.freeze()),
+            &key_start,
+            &[tile_end],
+            &[],
+        )
+        .unwrap();
+    refs.store(settled, Default::default()).unwrap();
+    let inter_core = build_inter_frame_header(
+        &seq,
+        refs.header_view(),
+        &InterFrameParams {
+            base_q_idx: 90,
+            order_hint: 1,
+            refresh_frame_flags: 1 << 1,
+            show_frame: true,
+            tx: KeyFrameTxParams {
+                tx_mode: TxMode::Select,
+                reduced_tx_set: 2,
+                ..KeyFrameTxParams::default()
+            },
+            ..InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    let mut inter_syntax = IntraTileSyntax::new(&seq, &inter_core.core, &refs, 0).unwrap();
+    let mut inter_node = inter_syntax.superblock_root(0, 0);
+    inter_syntax.begin_superblock(inter_node);
+    for half in [
+        Partition::Horz,
+        Partition::Vert,
+        Partition::Horz,
+        Partition::Vert,
+        Partition::Horz,
+        Partition::Vert,
+    ] {
+        inter_node = inter_syntax.children(inter_node, half).unwrap()[0];
+    }
+    let inter_leaf = inter_syntax.leaf(inter_node).unwrap();
+    let inter_planned = inter_syntax
+        .plan_inter_leaf(
+            &inter_leaf,
+            InterPrediction::Single(InterModes {
+                ref_frame: 0,
+                mode: InterMode::Global,
+                drl: 0,
+                mv: crate::encoder_syntax::MotionVector::default(),
+                filter: splot_recon::InterpolationFilter::EightTap,
+                precision: None,
+                amvd: false,
+                interintra: None,
+                bawp: None,
+            }),
+        )
+        .unwrap();
+    check_truncation(
+        &mut inter_syntax,
+        TransformBlock {
+            tx_type: TxType::Idtx,
+            ..inter_planned[0]
+        },
+        0,
+    );
+
+    let b = RdoqBlock {
+        tx_type: TxType::Idtx,
+        ..small_block()
+    };
+    let scan = level_grid(&b).unwrap().scan();
+    let mut coeffs = vec![0i32; 16];
+    coeffs[usize::from(scan[0])] = 80;
+    coeffs[usize::from(scan[1])] = 16;
+    coeffs[usize::from(scan[2])] = 80;
+    let mut levels = vec![0; 16];
+    let mut dequant = vec![0; 16];
+    let (eob, coded) = rdoq(
+        (&SimdKernels, crate::test_simd_backend()),
+        &b,
+        &coeffs,
+        &mut NeighborCheckRates,
+        8 << 8,
+        &mut levels,
+        &mut dequant,
+    )
+    .unwrap();
+    assert_eq!(eob, 2);
+    assert!(levels[usize::from(scan[1])] != 0);
+    assert_eq!(
+        coded.unwrap().0.0,
+        block_rate(&b, &levels, &mut NeighborCheckRates)
+    );
+}
+
+#[test]
+fn skewed_sign_for_prices_dc_and_directional_axis_signs() {
+    let (_, _, _, mut syntax) = select_key_frame_syntax();
+    let mut node = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(node);
+    for half in [
+        Partition::Horz,
+        Partition::Vert,
+        Partition::Horz,
+        Partition::Vert,
+    ] {
+        node = syntax.children(node, half).unwrap()[0];
+    }
+    let leaf = syntax.leaf(node).unwrap();
+    let luma = syntax
+        .plan_leaf(
+            &leaf,
+            IntraModes {
+                y_mode: IntraMode::Paeth,
+                ..IntraModes::DC
+            },
+        )
+        .unwrap()[0];
+
+    for (tx_type, axis_pos, (axis_r, axis_c)) in [
+        (TxType::HDct, 16usize, (1, 0)),
+        (TxType::VDct, 1usize, (0, 1)),
+    ] {
+        let tx = TransformBlock { tx_type, ..luma };
+        let grid = crate::encoder_syntax::CoeffLevels::for_block(&tx).unwrap();
+        if let Some(cdf) = syntax.sign_cdf_origin(&tx).unwrap() {
+            cdf[0] = 32_500;
+            cdf[1] = 32_768;
+        }
+        let axis_cdf = syntax
+            .sign_cdf(&tx, &grid, (axis_r, axis_c))
+            .unwrap()
+            .unwrap();
+        axis_cdf[0] = 32_500;
+        axis_cdf[1] = 32_768;
+
+        let b = RdoqBlock {
+            dc_q2: 64,
+            ac_q2: 64,
+            dq_denom: 1,
+            log2_width: 4,
+            log2_height: 4,
+            plane: 0,
+            tx_type,
+            ..small_block()
+        };
+
+        let mut rows = RowCaches::default();
+        let policy = syntax.eob_policy(&tx).unwrap();
+        let mut run_case = |target_tx: &TransformBlock,
+                            target_b: &RdoqBlock<'_>,
+                            target_pol,
+                            coeffs: &[i32],
+                            lam: u64| {
+            let mut levels = vec![0; 256];
+            let mut dequant = vec![0; 256];
+            let (eob, coded) = {
+                let mut r = CdfCoeffRates::new(&mut syntax, target_tx, &mut rows)
+                    .with_eob_policy(target_pol);
+                rdoq(
+                    (&SimdKernels, crate::test_simd_backend()),
+                    target_b,
+                    coeffs,
+                    &mut r,
+                    lam,
+                    &mut levels,
+                    &mut dequant,
+                )
+                .unwrap()
+            };
+            let (rate, _) = coded.unwrap();
+            let mut sink = RateSink::frozen();
+            let writer =
+                block_rate_of_writer(&mut syntax, &mut sink, target_tx, &levels, false, Some(eob))
+                    .unwrap();
+            let expected = typed_rate(&mut syntax, target_tx, (&levels, eob), rate).unwrap();
+            assert_eq!(expected, writer);
+            levels
+        };
+
+        let lambda_axis = (64 << 16) / 1100;
+        let mut pos_coeffs = vec![0i32; 256];
+        let mut neg_coeffs = vec![0i32; 256];
+        pos_coeffs[0] = 40;
+        neg_coeffs[0] = -40;
+        pos_coeffs[axis_pos] = 8;
+        neg_coeffs[axis_pos] = -8;
+        pos_coeffs[17] = 40;
+        neg_coeffs[17] = 40;
+
+        let pos_levels = run_case(&tx, &b, policy, &pos_coeffs, lambda_axis);
+        let neg_levels = run_case(&tx, &b, policy, &neg_coeffs, lambda_axis);
+        assert!(
+            pos_levels[axis_pos] > 0 && neg_levels[axis_pos] == 0,
+            "{tx_type:?}: +={} -={}",
+            pos_levels[axis_pos],
+            neg_levels[axis_pos]
+        );
+    }
+
+    let dc_tx = TransformBlock {
+        tx_type: TxType::DctDct,
+        ..luma
+    };
+    let dc_b = RdoqBlock {
+        dc_q2: 64,
+        ac_q2: 64,
+        dq_denom: 1,
+        log2_width: 4,
+        log2_height: 4,
+        plane: 0,
+        tx_type: TxType::DctDct,
+        ..small_block()
+    };
+    if let Some(cdf) = syntax.sign_cdf_origin(&dc_tx).unwrap() {
+        cdf[0] = 32_500;
+        cdf[1] = 32_768;
+    }
+    let mut sink = RateSink::frozen();
+    let (mut pos_1, mut neg_1, zero_1) = (vec![0i32; 256], vec![0i32; 256], vec![0i32; 256]);
+    (pos_1[0], neg_1[0]) = (1, -1);
+    let r_zero = block_rate_of_writer(&mut syntax, &mut sink, &dc_tx, &zero_1, false, Some(0))
+        .unwrap()
+        .0;
+    let r_pos = block_rate_of_writer(&mut syntax, &mut sink, &dc_tx, &pos_1, false, Some(1))
+        .unwrap()
+        .0;
+    let r_neg = block_rate_of_writer(&mut syntax, &mut sink, &dc_tx, &neg_1, false, Some(1))
+        .unwrap()
+        .0;
+    assert!(r_pos < r_neg);
+    let lambda_dc = (64 << 16) / ((r_pos + r_neg) / 2 - r_zero);
+    let dc_policy = syntax.eob_policy(&dc_tx).unwrap();
+    let mut dc_rows = RowCaches::default();
+    let mut run_dc = |coeffs: &[i32]| {
+        let mut levels = vec![0; 256];
+        let mut dequant = vec![0; 256];
+        let (eob, coded) = {
+            let mut r =
+                CdfCoeffRates::new(&mut syntax, &dc_tx, &mut dc_rows).with_eob_policy(dc_policy);
+            rdoq(
+                (&SimdKernels, crate::test_simd_backend()),
+                &dc_b,
+                coeffs,
+                &mut r,
+                lambda_dc,
+                &mut levels,
+                &mut dequant,
+            )
+            .unwrap()
+        };
+        let (rate, _) = coded.unwrap();
+        let mut sink = RateSink::frozen();
+        let writer =
+            block_rate_of_writer(&mut syntax, &mut sink, &dc_tx, &levels, false, Some(eob))
+                .unwrap();
+        let expected = typed_rate(&mut syntax, &dc_tx, (&levels, eob), rate).unwrap();
+        assert_eq!(expected, writer);
+        levels
+    };
+
+    let mut dc_only_pos = vec![0i32; 256];
+    let mut dc_only_neg = vec![0i32; 256];
+    dc_only_pos[0] = 8;
+    dc_only_neg[0] = -8;
+    let dc_pos_l = run_dc(&dc_only_pos);
+    let dc_neg_l = run_dc(&dc_only_neg);
+    assert!(dc_pos_l[0] > 0 && dc_neg_l[0] == 0);
+}
+
+#[test]
+fn rate_cliff_candidates_jump_base_and_max_level_boundaries() {
+    let b = RdoqBlock {
+        dc_q2: 64,
+        ac_q2: 64,
+        dq_denom: 1,
+        ..small_block()
+    };
+    let grid = level_grid(&b).unwrap();
+    let scan = grid.scan();
+    let hf_c = scan
+        .iter()
+        .position(|&p| !grid.is_low_frequency(usize::from(p) >> 2, usize::from(p) & 3, 0))
+        .unwrap();
+
+    let mut cliff_rates = PolicyRates {
+        br_cost: [200 * BIT, 200 * BIT, 200 * BIT, 200 * BIT],
+        ..PolicyRates::default()
+    };
+    let mut coeffs = vec![0i32; 16];
+    coeffs[usize::from(scan[0])] = 56;
+    coeffs[usize::from(scan[hf_c])] = 40;
+    let mut levels = vec![0; 16];
+    let mut dequant = vec![0; 16];
+    let (eob, coded) = rdoq(
+        (&SimdKernels, crate::test_simd_backend()),
+        &b,
+        &coeffs,
+        &mut cliff_rates,
+        4 << 8,
+        &mut levels,
+        &mut dequant,
+    )
+    .unwrap();
+    assert_eq!(eob, hf_c + 1);
+    assert_eq!(levels[usize::from(scan[0])], 4);
+    assert_eq!(levels[usize::from(scan[hf_c])], 2);
+    assert_eq!(
+        coded.unwrap().0.0,
+        block_rate(&b, &levels, &mut cliff_rates)
+    );
+
+    let mut golomb_rates = PolicyRates {
+        base_cost: [BIT / 4, BIT, BIT, BIT, BIT, BIT],
+        br_cost: [BIT, BIT, BIT, BIT],
+        ..PolicyRates::default()
+    };
+    let mut g_coeffs = vec![0i32; 16];
+    g_coeffs[usize::from(scan[0])] = 80;
+    g_coeffs[usize::from(scan[hf_c])] = 64;
+    let mut g_levels = vec![0; 16];
+    let mut g_dequant = vec![0; 16];
+    let (g_eob, g_coded) = rdoq(
+        (&SimdKernels, crate::test_simd_backend()),
+        &b,
+        &g_coeffs,
+        &mut golomb_rates,
+        300 << 8,
+        &mut g_levels,
+        &mut g_dequant,
+    )
+    .unwrap();
+    assert_eq!(g_eob, hf_c + 1);
+    assert_eq!(g_levels[usize::from(scan[0])], 7);
+    assert_eq!(g_levels[usize::from(scan[hf_c])], 5);
+    assert_eq!(
+        g_coded.unwrap().0.0,
+        block_rate(&b, &g_levels, &mut golomb_rates)
+    );
+}
+
+#[test]
+fn eob_policy_enforces_eob1_ist_bounds_and_coded_purity() {
+    let b = small_block();
+    let scan = level_grid(&b).unwrap().scan();
+
+    let mut eob1_blocked = PolicyRates {
+        policy: EobPolicy {
+            eob_1_allowed: false,
+            ..EobPolicy::UNCONSTRAINED
+        },
+        skip_cost: 9 * BIT,
+        ..PolicyRates::default()
+    };
+    let mut dc_coeffs = vec![0i32; 16];
+    dc_coeffs[0] = 64;
+    let mut levels = vec![7; 16];
+    let mut dequant = vec![7; 16];
+    let res = rdoq(
+        (&SimdKernels, crate::test_simd_backend()),
+        &b,
+        &dc_coeffs,
+        &mut eob1_blocked,
+        0,
+        &mut levels,
+        &mut dequant,
+    )
+    .unwrap();
+    assert_eq!(res, (0, Some((Bits(u64::from(9 * BIT)), 0))));
+    assert!(levels.iter().all(|&v| v == 0));
+    assert!(dequant.iter().all(|&v| v == 0));
+
+    let mut ist_policy = PolicyRates {
+        policy: EobPolicy {
+            eob_1_allowed: false,
+            type_cost_eob1: 0,
+            type_cost_gt1: [3 * BIT; 3],
+            tx_width_log2: 2,
+            max_diag: 4,
+            is_inter_luma: false,
+            ist_cost: 5 * BIT,
+            ist_min_eob: 4,
+            ist_max_eob: 6,
+            ist_required: true,
+        },
+        skip_cost: 500 * BIT,
+        ..PolicyRates::default()
+    };
+    let mut short_coeffs = vec![0i32; 16];
+    short_coeffs[usize::from(scan[0])] = 80;
+    short_coeffs[usize::from(scan[2])] = 80;
+    let mut s_levels = vec![7; 16];
+    let mut s_dequant = vec![7; 16];
+    let short_res = rdoq(
+        (&SimdKernels, crate::test_simd_backend()),
+        &b,
+        &short_coeffs,
+        &mut ist_policy,
+        1 << 16,
+        &mut s_levels,
+        &mut s_dequant,
+    )
+    .unwrap();
+    assert_eq!(short_res, (0, Some((Bits(u64::from(500 * BIT)), 0))));
+
+    let mut long_coeffs = vec![0i32; 16];
+    for &p in &scan[..8] {
+        long_coeffs[usize::from(p)] = 40;
+    }
+    let mut l_levels = vec![0; 16];
+    let mut l_dequant = vec![0; 16];
+    let (l_eob, l_coded) = rdoq(
+        (&SimdKernels, crate::test_simd_backend()),
+        &b,
+        &long_coeffs,
+        &mut ist_policy,
+        1 << 16,
+        &mut l_levels,
+        &mut l_dequant,
+    )
+    .unwrap();
+    assert!((4..=6).contains(&l_eob), "IST eob={l_eob}");
+    let (rate, err) = l_coded.unwrap();
+    assert_eq!(rate.0, block_rate(&b, &l_levels, &mut ist_policy));
+    let expected_err: i64 = long_coeffs
+        .iter()
+        .zip(&l_dequant)
+        .map(|(&c, &dq)| (i64::from(c) - i64::from(dq)).pow(2) - i64::from(c).pow(2))
+        .sum();
+    assert_eq!(err, expected_err);
+}
+
+#[test]
+fn fsc_zeros_large_levels_and_updates_dequant() {
+    let b = RdoqBlock {
+        dc_q2: 64,
+        ac_q2: 64,
+        dq_denom: 1,
+        tx_type: TxType::Idtx,
+        ..small_block()
+    };
+    let quantizer = b.quantizer(128).unwrap();
+    let mut costs = super::FscCosts::default();
+    for row in &mut costs.base {
+        *row = [BIT / 4, 2 * BIT, 3 * BIT, 4 * BIT];
+    }
+    for row in &mut costs.br {
+        *row = [20 * BIT, 20 * BIT, 20 * BIT, 20 * BIT];
+    }
+    for row in &mut costs.first {
+        *row = [BIT, 2 * BIT, 3 * BIT];
+    }
+    for row in &mut costs.sign {
+        *row = [BIT, BIT];
+    }
+
+    let mut coeffs = [0i32; 16];
+    coeffs[0] = 96;
+    coeffs[1] = 32;
+    coeffs[5] = 56;
+    for row in &mut costs.br {
+        *row = [20 * BIT, 20 * BIT, 20 * BIT, 35 * BIT];
+    }
+    let (mut levels, mut dequant) = (vec![0; 16], vec![0; 16]);
+    let (nonzero, coded) = rdoq_fsc(
+        (&SimdKernels, crate::test_simd_backend()),
+        &b,
+        &coeffs,
+        &costs,
+        |n| if n == 0 { 200 * BIT } else { BIT },
+        20 << 8,
+        (&mut levels, &mut dequant),
+    )
+    .unwrap();
+    assert!(nonzero > 0);
+    assert!(coded.is_some());
+    assert_eq!(levels[1], 2);
+    assert_eq!(levels[5], 5);
+    for (pos, (&level, &dq)) in levels.iter().zip(&dequant).enumerate() {
+        assert_eq!(dq, quantizer.dequant_at(pos, level));
+    }
+
+    let mut zero_costs = costs.clone();
+    for row in &mut zero_costs.base {
+        *row = [BIT / 4, 20 * BIT, 20 * BIT, 20 * BIT];
+    }
+    let mut drop_coeffs = [0i32; 16];
+    drop_coeffs[0] = 200;
+    drop_coeffs[2] = 24;
+    let (mut d_levels, mut d_dequant) = (vec![9; 16], vec![9; 16]);
+    let (d_nonzero, d_coded) = rdoq_fsc(
+        (&SimdKernels, crate::test_simd_backend()),
+        &b,
+        &drop_coeffs,
+        &zero_costs,
+        |n| if n == 0 { 500 * BIT } else { BIT },
+        30 << 8,
+        (&mut d_levels, &mut d_dequant),
+    )
+    .unwrap();
+    assert_eq!(d_nonzero, 1);
+    assert!(d_coded.is_some());
+    assert_eq!(d_levels[2], 0);
+    for (pos, (&level, &dq)) in d_levels.iter().zip(&d_dequant).enumerate() {
+        assert_eq!(dq, quantizer.dequant_at(pos, level));
+    }
+
+    let (mut z_levels, mut z_dequant) = (vec![9; 16], vec![9; 16]);
+    let z_res = rdoq_fsc(
+        (&SimdKernels, crate::test_simd_backend()),
+        &b,
+        &coeffs,
+        &costs,
+        |n| if n == 0 { BIT / 4 } else { 100 * BIT },
+        100 << 16,
+        (&mut z_levels, &mut z_dequant),
+    )
+    .unwrap();
+    assert_eq!(z_res, (0, Some((Bits(u64::from(BIT / 4)), 0))));
+    assert!(z_levels.iter().all(|&v| v == 0));
+    assert!(z_dequant.iter().all(|&v| v == 0));
 }
