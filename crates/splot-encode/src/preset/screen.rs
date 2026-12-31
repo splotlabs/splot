@@ -105,6 +105,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             cfl_zero_alpha: i == 0,
             df_sub_pu: i == 0,
             intra_ist_trials: 0,
+            intra_ist_mode_trials: 0,
             inter_ist_trials: 0,
             inter_ddt: false,
             motion_range: match i {

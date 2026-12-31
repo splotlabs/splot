@@ -583,12 +583,15 @@ impl SourceResidualCoder<'_> {
         tx_types: &[TxType],
         out: &mut Vec<i32>,
     ) -> Result<(TxType, Ist, u8)> {
-        let plan = plan_luma_types(
+        let mut plan = plan_luma_types(
             (self.preset, self.context),
             tx_types,
             syntax.leaf_is_inter(),
             self.trial,
         );
+        if self.ist_mode_trial && !syntax.leaf_is_inter() {
+            plan.ist_trials = plan.ist_trials.min(self.preset.intra_ist_mode_trials);
+        }
         if let Some(tx) = plan.direct(self.candidate, tx) {
             return self.code_into(syntax, &tx, out);
         }
@@ -611,6 +614,9 @@ impl SourceResidualCoder<'_> {
             syntax.leaf_is_inter(),
             self.trial,
         );
+        if self.ist_mode_trial && !syntax.leaf_is_inter() {
+            plan.ist_trials = plan.ist_trials.min(self.preset.intra_ist_mode_trials);
+        }
         if let Some(tx) = plan.direct(self.candidate, tx) {
             return self.code(syntax, &tx);
         }
@@ -651,7 +657,9 @@ impl SourceResidualCoder<'_> {
             (plan.offered, None)
         };
         #[cfg(test)]
-        let mut exact = Vec::new();
+        let exact = core::cell::RefCell::new(Vec::new());
+        #[cfg(test)]
+        let mut best_first_ist: Option<Ist> = None;
         for (tried, &tx_type) in order.iter().enumerate() {
             if tried >= plan.keep && best.is_some() {
                 break;
@@ -693,9 +701,9 @@ impl SourceResidualCoder<'_> {
                 let d = self.code_type(syntax, &tx)?;
                 (d, self.fast_zero_cache.take_last_eob())
             };
-            let ist = plan.ist_trials > 0
-                && known_eob(syntax.samples.backend(), &tx, &decision.levels, cand_eob)? > 1
-                && syntax.ist_coded(&tx, plan.ist_probe)?;
+            let plain_eob = known_eob(syntax.samples.backend(), &tx, &decision.levels, cand_eob)?;
+            let ist =
+                plan.ist_trials > 0 && plain_eob > 1 && syntax.ist_coded(&tx, plan.ist_probe)?;
             if plan.offered.len() == 1 && !ist {
                 self.scalar = scalar;
                 if plan.scalar_types {
@@ -704,17 +712,19 @@ impl SourceResidualCoder<'_> {
                 self.fast_zero_cache.set_last_eob(cand_eob);
                 return Ok(decision);
             }
-            let mut consider = |coder: &mut Self,
-                                syntax: &mut IntraTileSyntax,
-                                decision: TransformDecision,
-                                cand_eob: Option<usize>| {
+            let consider = |coder: &mut Self,
+                            syntax: &mut IntraTileSyntax,
+                            decision: TransformDecision,
+                            cand_eob: Option<usize>,
+                            best: &mut Option<(u128, TransformDecision, Option<usize>)>,
+                            energy: &mut Option<Option<u64>>| {
                 let coded = TransformBlock {
                     ist: decision.ist,
                     ..tx
                 };
                 let levels = (&*decision.levels, cand_eob);
                 #[cfg(test)]
-                exact.extend(
+                exact.borrow_mut().extend(
                     coder
                         .luma_cost(syntax, &coded, levels, (u128::MAX, None))?
                         .map(|cost| (tx_type, cost)),
@@ -725,7 +735,7 @@ impl SourceResidualCoder<'_> {
                 } else {
                     let limit = best.as_ref().map_or(u128::MAX, |&(cost, ..)| cost);
                     let block_energy = if coder.coded.is_some() {
-                        match energy {
+                        match *energy {
                             Some(e) => e,
                             None => *energy.insert(syntax.samples.whole_sse(&tx)?),
                         }
@@ -743,12 +753,40 @@ impl SourceResidualCoder<'_> {
                 }
                 Ok::<_, TileWriterError>(())
             };
-            consider(self, syntax, decision, cand_eob)?;
+            consider(self, syntax, decision, cand_eob, &mut best, &mut energy)?;
             if ist {
-                for &(_, ist) in &*self.ist_candidates(syntax, &tx, plan.ist_trials.into())? {
-                    let d = self.code_type(syntax, &TransformBlock { ist, ..tx })?;
-                    let cand_eob = self.fast_zero_cache.take_last_eob();
-                    consider(self, syntax, d, cand_eob)?;
+                let block_energy = match energy {
+                    Some(e) => e,
+                    None => *energy.insert(syntax.samples.whole_sse(&tx)?),
+                };
+                let best_cost = best.as_ref().map_or(u128::MAX, |&(cost, ..)| cost);
+                let candidates = self.ist_candidates(
+                    syntax,
+                    &tx,
+                    (plan.ist_probe, plan.ist_trials.into()),
+                    (block_energy, best_cost),
+                )?;
+                if let Some(&(g_best, _)) = candidates.first() {
+                    #[cfg(test)]
+                    let first_ist = candidates[0].1;
+                    let margin =
+                        ist_margins_q8(plan.ist_trials, syntax.leaf_is_inter()).map(|(_, m)| m);
+                    for (tried, &(g_k, ist)) in candidates.iter().enumerate() {
+                        if tried >= 1
+                            && margin.is_some_and(|margin| g_best.saturating_sub(g_k) > margin)
+                        {
+                            break;
+                        }
+                        let d = self.code_type(syntax, &TransformBlock { ist, ..tx })?;
+                        let cand_eob = self.fast_zero_cache.take_last_eob();
+                        #[cfg(test)]
+                        let prev_cost = best.as_ref().map(|&(c, ..)| c);
+                        consider(self, syntax, d, cand_eob, &mut best, &mut energy)?;
+                        #[cfg(test)]
+                        if best.as_ref().is_some_and(|&(c, ..)| Some(c) != prev_cost) {
+                            best_first_ist = Some(first_ist);
+                        }
+                    }
                 }
             }
         }
@@ -761,16 +799,10 @@ impl SourceResidualCoder<'_> {
             ..*tx
         };
         #[cfg(test)]
-        if !self.trial && decision.ist != Ist::OFF {
-            let plain = TransformBlock {
-                tx_type: decision.tx_type,
-                ..*tx
-            };
-            if self.ist_candidates(syntax, &plain, 1)?.first().map(|k| k.1) != Some(decision.ist) {
-                let mut later = IST_LATER_KERNELS.get();
-                later[usize::from(decision.ist.set)] += 1;
-                IST_LATER_KERNELS.set(later);
-            }
+        if !self.trial && decision.ist != Ist::OFF && best_first_ist != Some(decision.ist) {
+            let mut later = IST_LATER_KERNELS.get();
+            later[usize::from(decision.ist.set)] += 1;
+            IST_LATER_KERNELS.set(later);
         }
         #[cfg(test)]
         if plan.keep == plan.offered.len() && plan.offered.len() > 1 {
@@ -780,6 +812,7 @@ impl SourceResidualCoder<'_> {
                 .position(|&(_, index)| plan.offered[index] == decision.tx_type);
             let best_of = |top: usize| {
                 exact
+                    .borrow()
                     .iter()
                     .filter(|(t, _)| ranked[..top].iter().any(|&(_, i)| plan.offered[i] == *t))
                     .map(|&(_, cost)| cost)
@@ -1058,11 +1091,26 @@ pub(crate) fn codes_type(
         && (tx.ist == Ist::OFF || syntax.ist_coded(tx, eob)?))
 }
 
-/// The first `most_probable_stx_set` values, which a search ranks. A ranking of
-/// all seven saves no more bits.
-pub(crate) const RANKED_IST_SETS: u8 = 4;
+/// The `most_probable_stx_set` values that a search ranks (`0..7`).
+pub(crate) const RANKED_IST_SETS: u8 = 7;
 /// The secondary transforms of those sets, three `sec_tx_type` kernels in each.
 pub(crate) const IST_KERNELS: usize = 3 * RANKED_IST_SETS as usize;
+
+/// Zero-gain slack and early-stop margin (in 1/256-bit `q8` units) for IST search,
+/// or `None` on exhaustive presets (`trials >= 12` intra / `>= 3` inter).
+pub(crate) const fn ist_margins_q8(trials: u8, is_inter: bool) -> Option<(i64, i64)> {
+    if (is_inter && trials >= 3) || trials >= 12 {
+        None
+    } else if trials >= 6 {
+        Some((8 * 256, 10 * 256))
+    } else if trials >= 3 {
+        Some((6 * 256, 6 * 256))
+    } else if trials == 2 {
+        Some((4 * 256, 4 * 256))
+    } else {
+        Some((2 * 256, 3 * 256))
+    }
+}
 
 #[cfg(test)]
 thread_local! {

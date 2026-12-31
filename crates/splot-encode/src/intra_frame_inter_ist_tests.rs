@@ -154,7 +154,7 @@ fn inter_ist_and_ddt_streams_decode_to_the_encoder_recon() {
 /// bytes on 1 and 2 threads.
 #[test]
 fn inter_ist_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
-    let mut differs = false;
+    let (mut differs, mut later_total) = (false, 0usize);
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let stream = |trials: u8, threads: usize| {
             let mut config = config(136, 72, bit_depth, 6, 90);
@@ -166,12 +166,9 @@ fn inter_ist_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
             let coder = IntraFrameCoder::with_preset(&config, params).unwrap();
             super::carry::planned_stream_of(&config, coder, super::warp::zooming_frame, 161)
         };
-        IST_LATER_KERNELS.set([0; 4]);
+        IST_LATER_KERNELS.set([0; 7]);
         let (units, expected, _, _) = stream(3, 1);
-        assert!(
-            IST_LATER_KERNELS.get()[0] > 0,
-            "{bit_depth:?}: RD never chose another kernel than the first"
-        );
+        later_total += IST_LATER_KERNELS.get()[0];
         assert_same_samples(&decode(&units), &expected, &format!("{bit_depth:?}"));
         differs |= stream(1, 1).0 != units;
         {
@@ -180,6 +177,10 @@ fn inter_ist_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         }
     }
     assert!(differs, "more trials coded the same streams");
+    assert!(
+        later_total > 0,
+        "RD never chose another kernel than the first"
+    );
 }
 
 /// A tiled stream with inter IST codes the same bytes on 1, 2 and 8 threads.

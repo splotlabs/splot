@@ -209,15 +209,22 @@ fn interp_filter_search_placement() {
     }
 }
 
-/// The measured placement of IST (p0 to p8, not in screen rows) and inter DDT
-/// (p0 to p6).
+/// The measured placement of IST (`p0` to `p9` intra, `p0` to `p8` inter,
+/// not in screen rows) and inter DDT (`p0` to `p6`).
 #[test]
 fn ist_and_ddt_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
         assert_eq!(params.inter_ist_trials > 0, p <= 8);
-        assert_eq!(params.intra_ist_trials > 0, p <= 8);
+        assert_eq!(params.intra_ist_trials > 0, p <= 9);
         let screen = &SCREEN_PRESETS[p];
-        assert_eq!((screen.intra_ist_trials, screen.inter_ist_trials), (0, 0));
+        assert_eq!(
+            (
+                screen.intra_ist_trials,
+                screen.intra_ist_mode_trials,
+                screen.inter_ist_trials,
+            ),
+            (0, 0, 0)
+        );
         assert_eq!(params.inter_ddt, p <= 6);
     }
 }
@@ -238,6 +245,9 @@ fn screen_presets_transform_fields_are_monotone() {
                 .iter()
                 .all(|&at| type_work(fast, at) <= type_work(slow, at))
         );
+        assert!(fast.intra_ist_trials <= slow.intra_ist_trials);
+        assert!(fast.intra_ist_mode_trials <= slow.intra_ist_mode_trials);
+        assert!(fast.inter_ist_trials <= slow.inter_ist_trials);
         assert!(fast.tx_eob_skip >= slow.tx_eob_skip);
         assert!(at_most(
             &fast.tx_partition_search,
