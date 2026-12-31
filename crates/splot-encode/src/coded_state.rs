@@ -291,7 +291,7 @@ pub(crate) fn intra_leaves(
             Ok(())
         }
         (PartitionTree::Leaf(choice), _) => {
-            if choice.inter.is_none() {
+            if choice.inter_pred().is_none() {
                 let (w, h) = node.dimensions()?;
                 out.push((node.col4() * 4, node.row4() * 4, w, h));
             }

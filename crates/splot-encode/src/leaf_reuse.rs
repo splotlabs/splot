@@ -25,7 +25,7 @@ pub(crate) type SearchedLeaves = FastMap<Block, LeafChoice>;
 
 /// The known `choice` of a block when the level `reuse` of `preset.leaf_reuse` codes it again.
 pub(super) fn usable(choice: LeafChoice, reuse: u8) -> Option<LeafChoice> {
-    (reuse > 1 || choice.inter.is_some()).then_some(choice)
+    (reuse > 1 || choice.inter_pred().is_some()).then_some(choice)
 }
 
 /// The leaves of all searches of one superblock.
@@ -158,8 +158,9 @@ impl TrialCoder<'_, '_> {
             match self.code_choice(node, choice) {
                 Ok(cost) => {
                     #[cfg(test)]
-                    super::REUSED_INTRA
-                        .set(super::REUSED_INTRA.get() + usize::from(choice.inter.is_none()));
+                    super::REUSED_INTRA.set(
+                        super::REUSED_INTRA.get() + usize::from(choice.inter_pred().is_none()),
+                    );
                     return Ok(((cost, choice), false));
                 }
                 Err(

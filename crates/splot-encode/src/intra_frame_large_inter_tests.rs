@@ -268,7 +268,7 @@ fn large_inter_streams_match_on_any_thread_count() {
 /// superblocks: the root leaf and the leaves of a root partition other than
 /// `SPLIT`.
 fn large_inter_leaves(trees: &[PartitionTree]) -> usize {
-    let inter = |tree: &PartitionTree| matches!(tree, PartitionTree::Leaf(choice) if choice.inter.is_some());
+    let inter = |tree: &PartitionTree| matches!(tree, PartitionTree::Leaf(choice) if choice.inter_pred().is_some());
     trees
         .iter()
         .map(|tree| match tree {

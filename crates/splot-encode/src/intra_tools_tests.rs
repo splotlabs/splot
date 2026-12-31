@@ -261,7 +261,9 @@ fn search_picks_mrl_lines() {
         config.bit_depth,
     );
     for index in 1..=3 {
-        let line = |choice: &LeafChoice| choice.inter.is_none() && choice.modes.mrl.index == index;
+        let line = |choice: &LeafChoice| {
+            choice.inter_pred().is_none() && choice.intra_modes().mrl.index == index
+        };
         let count: usize = trees.iter().map(|tree| leaves(tree, line)).sum();
         assert!(count > 0, "no leaf on MRL line {index}");
     }
@@ -375,12 +377,12 @@ fn search_picks_fsc_and_dip_leaves() {
         (
             BitDepth::Eight,
             |p| p.fsc = true,
-            |choice| choice.inter.is_none() && choice.modes.fsc,
+            |choice| choice.inter_pred().is_none() && choice.intra_modes().fsc,
         ),
         (
             BitDepth::Ten,
             |p| p.dip = true,
-            |choice| choice.inter.is_none() && choice.modes.dip.is_some(),
+            |choice| choice.inter_pred().is_none() && choice.intra_modes().dip.is_some(),
         ),
     ];
     for &(bit_depth, set_preset, pred) in cases {
@@ -432,7 +434,7 @@ fn search_picks_idtx_intra_leaves() {
         &synthetic_frame(&config, 3),
         config.bit_depth,
     );
-    let idtx = |choice: &LeafChoice| choice.inter.is_none() && choice.modes.fsc;
+    let idtx = |choice: &LeafChoice| choice.inter_pred().is_none() && choice.intra_modes().fsc;
     let count: usize = trees.iter().map(|tree| leaves(tree, idtx)).sum();
     assert!(count > 0);
 }
@@ -486,7 +488,9 @@ fn drawn_text(config: &Config, index: u32, stride: u32) -> SourceFrame {
 #[test]
 fn screen_streams_code_palette_leaves() {
     let preset = preset_with(|p| p.palette = true);
-    let palette = |choice: &LeafChoice| choice.inter.is_none() && choice.modes.palette.is_some();
+    let palette = |choice: &LeafChoice| {
+        choice.inter_pred().is_none() && choice.intra_modes().palette.is_some()
+    };
     for (chroma, bit_depth) in [
         (PixelFormat::Yuv420, BitDepth::Ten),
         (PixelFormat::Yuv420, BitDepth::Eight),
@@ -1033,7 +1037,7 @@ fn local_intrabc_preset(local: bool, sb_log2: u8) -> &'static PresetParams {
 /// later visit cannot code; the search then searches its node again.
 #[test]
 fn local_intrabc_codes_copies_in_the_first_superblock_row() {
-    let intrabc = |choice: &LeafChoice| choice.intrabc.is_some();
+    let intrabc = |choice: &LeafChoice| choice.intrabc_modes().is_some();
     let first_row = |local, sb_log2| {
         let config = config(256, 128, BitDepth::Eight, 9, 90);
         let preset = local_intrabc_preset(local, sb_log2);
@@ -1183,7 +1187,7 @@ fn far_row_stream(
     let key = crate::gop::plan(0, config.keyint);
     let far = |choice: &LeafChoice| {
         choice
-            .intrabc
+            .intrabc_modes()
             .is_some_and(|modes| modes.bv.row == -8 * up as i32 && modes.bv.col == 0)
     };
     let trees = search_frame(&coder, &key, &source, bit_depth);
@@ -1254,7 +1258,7 @@ fn avm_decodes_local_intrabc_frames_like_splot() {
 #[test]
 fn intrabc_drl_streams_code_far_reference_vectors() {
     let preset = preset_with(|p| (p.intrabc, p.intrabc_drl) = (true, 2));
-    let far = |choice: &LeafChoice| choice.intrabc.is_some_and(|modes| modes.drl >= 2);
+    let far = |choice: &LeafChoice| choice.intrabc_modes().is_some_and(|modes| modes.drl >= 2);
     let config = config(256, 128, BitDepth::Eight, 9, 90);
     let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
     assert_eq!(coder.sequence.inter.seq_max_bvp_drl_bits_minus_1, 2);
@@ -1597,7 +1601,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     )
     .unwrap();
     assert_eq!(
-        hit_default[0].intrabc.map(|m| (m.bv, m.drl)),
+        hit_default[0].intrabc_modes().map(|m| (m.bv, m.drl)),
         Some((win_bv, l1_far))
     );
     let mut hit_drl = Vec::new();
@@ -1612,7 +1616,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     .unwrap();
     let emitted = hit_drl
         .iter()
-        .find_map(|choice| choice.intrabc.filter(|m| m.bv == win_bv))
+        .find_map(|choice| choice.intrabc_modes().filter(|m| m.bv == win_bv))
         .expect("intrabc_choices should emit the hash-hit vector");
     assert_eq!(emitted.drl, 0);
     let unique = SourceFrame::new(
@@ -1656,7 +1660,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     assert!(
         seeded
             .iter()
-            .any(|choice| choice.intrabc.is_some_and(|m| m.bv == refs[m.drl])),
+            .any(|choice| choice.intrabc_modes().is_some_and(|m| m.bv == refs[m.drl])),
         "intrabc_drl > 0 should seed a valid zero-BVD reference candidate"
     );
 }
@@ -1685,7 +1689,7 @@ fn avm_decodes_intrabc_drl_frames_like_splot() {
 #[test]
 fn screen_streams_code_intrabc_leaves() {
     let preset = preset_with(|p| p.intrabc = true);
-    let intrabc = |choice: &LeafChoice| choice.intrabc.is_some();
+    let intrabc = |choice: &LeafChoice| choice.intrabc_modes().is_some();
     let stream = |case| intrabc_stream(case, preset);
     each_case(
         [
@@ -1729,9 +1733,9 @@ fn integer_mv_frames_code_whole_sample_vectors() {
         .unwrap();
     let plan = crate::gop::plan(1, config.keyint);
     let trees = search_frame(&coder, &plan, &panning_frame(&config, 1), config.bit_depth);
-    let inter = |choice: &LeafChoice| choice.inter.is_some();
+    let inter = |choice: &LeafChoice| choice.inter_pred().is_some();
     assert!(trees.iter().map(|tree| leaves(tree, inter)).sum::<usize>() > 0);
-    let fractional = |choice: &LeafChoice| match choice.inter {
+    let fractional = |choice: &LeafChoice| match choice.inter_pred() {
         Some(InterPrediction::Single(modes)) => modes.mv.row % 8 != 0 || modes.mv.col % 8 != 0,
         Some(InterPrediction::Compound(modes)) => modes
             .mvs
@@ -1787,9 +1791,9 @@ fn search_picks_cctx_pairs_and_mhccp_leaves() {
     let source = wave_frame(&config);
     let (trees, [_, cctx]) = search_frame_counting(&coder, &plan, &source, config.bit_depth);
     let mhccp = |choice: &LeafChoice| {
-        choice.inter.is_none()
+        choice.inter_pred().is_none()
             && matches!(
-                choice.modes.uv_mode,
+                choice.intra_modes().uv_mode,
                 crate::encoder_syntax::ChromaMode::Mhccp { .. }
             )
     };

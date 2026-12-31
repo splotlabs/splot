@@ -29,8 +29,8 @@ use splot_recon::ReconError;
 
 pub(crate) use decision::{
     BruMode, CompoundMode, CompoundModes, CompoundType, INTRA_MODES, InterMode, InterModes,
-    InterPrediction, IntrabcModes, Ist, LeafChoice, MotionVector, Partition, PartitionTree,
-    ResidualCoder, SuperblockDecision, TransformDecision, TxType,
+    InterPrediction, IntrabcModes, Ist, LeafChoice, LeafPrediction, MotionVector, Partition,
+    PartitionTree, ResidualCoder, SuperblockDecision, TransformDecision, TxType,
 };
 
 /// Output byte cap of one tile; larger than any 4096x2160 tile of 10-bit levels needs.
@@ -914,7 +914,7 @@ impl<'a> Walk<'a> {
                 }
                 let leaf = self.syntax.leaf(chroma_node)?;
                 coder.start_leaf(&leaf)?;
-                self.write_leaf(&leaf, *chroma, coder, 0..3).map(drop)
+                self.write_leaf(&leaf, **chroma, coder, 0..3).map(drop)
             }
             PartitionTree::Sdp { .. } => Err(TileWriterError::Shape("SDP tree")),
         }
@@ -981,7 +981,7 @@ impl<'a> Walk<'a> {
         planes: Range<usize>,
         blocks: &mut Vec<TransformBlock>,
     ) -> Result<()> {
-        if let Some(modes) = choice.inter {
+        if let Some(modes) = choice.inter_pred() {
             #[cfg(test)]
             if self.filters.is_some() {
                 let cols = self.syntax.tile_ranges().1;
@@ -1008,7 +1008,7 @@ impl<'a> Walk<'a> {
         coder: &mut dyn ResidualCoder,
         planes: Range<usize>,
     ) -> Result<Vec<TransformBlock>> {
-        if let Some(modes) = choice.inter {
+        if let Some(modes) = choice.inter_pred() {
             #[cfg(test)]
             if self.filters.is_some() {
                 let cols = self.syntax.tile_ranges().1;
@@ -1024,19 +1024,15 @@ impl<'a> Walk<'a> {
             }
             return self.write_inter_leaf(leaf, (modes, choice.tx_partition), coder);
         }
-        if let Some(modes) = choice.intrabc {
+        if let Some(modes) = choice.intrabc_modes() {
             if self.syntax.dpcm_allowed() {
                 self.syntax
                     .set_leaf_lossless_tx_size(choice.lossless_tx_size);
             }
             return self.write_intrabc_leaf(leaf, (modes, choice.tx_partition), coder);
         }
-        let LeafChoice {
-            modes,
-            tx_partition,
-            dpcm,
-            ..
-        } = choice;
+        let (modes, dpcm, tx_partition) =
+            (choice.intra_modes(), choice.dpcm(), choice.tx_partition);
         #[cfg(test)]
         if self.filters.is_some()
             && matches!(modes.uv_mode,

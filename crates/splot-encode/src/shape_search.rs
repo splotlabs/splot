@@ -333,15 +333,16 @@ pub(super) enum Need {
     /// The end of all shapes before one.
     Before(Above),
     /// The end of a shape or a tree of the node.
-    Tree(Above, Visit, Arc<SharedSearch>),
+    Tree(Box<(Above, Visit, Arc<SharedSearch>)>),
     /// The first search of the block of the node.
     Guide(Arc<Guide>, PartitionNode),
 }
 
 impl Need {
-    pub(super) const fn above(&self) -> Option<&Above> {
+    pub(super) fn above(&self) -> Option<&Above> {
         match self {
-            Self::Shape(at) | Self::Before(at) | Self::Tree(at, ..) => Some(at),
+            Self::Shape(at) | Self::Before(at) => Some(at),
+            Self::Tree(tree) => Some(&tree.0),
             Self::Guide(..) => None,
         }
     }
@@ -351,9 +352,9 @@ impl Need {
             || match self {
                 Self::Shape(Above { fork, shape }) => fork.ended(*shape),
                 Self::Before(Above { fork, shape }) => fork.limit(*shape).is_some(),
-                Self::Tree(Above { fork, shape }, visit, shared) => {
-                    fork.ended(*shape)
-                        || matches!(shared.seen(*visit).as_deref(), Some(Seen::Tree(_)))
+                Self::Tree(tree) => {
+                    tree.0.fork.ended(tree.0.shape)
+                        || matches!(tree.2.seen(tree.1).as_deref(), Some(Seen::Tree(_)))
                 }
                 Self::Guide(guide, node) => guide.knows(*node),
             }

@@ -61,7 +61,7 @@ pub(crate) enum PartitionTree {
     Region {
         kind: Partition,
         luma: Vec<PartitionTree>,
-        chroma: LeafChoice,
+        chroma: Box<LeafChoice>,
     },
 }
 
@@ -94,19 +94,20 @@ impl PartitionTree {
     }
 }
 
+/// The prediction payload of one coded leaf (mutually exclusive).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LeafPrediction {
+    Intra(IntraModes, Dpcm),
+    Inter(InterPrediction),
+    Intrabc(IntrabcModes),
+}
+
 /// The modes and the luma transform partition of one leaf.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LeafChoice {
-    /// The intra modes; an inter leaf ignores them.
-    pub(crate) modes: IntraModes,
+    pub(crate) prediction: LeafPrediction,
     /// One of the leaf's `luma_tx_partitions`.
     pub(crate) tx_partition: TxPartition,
-    /// `Some` for an inter leaf.
-    pub(crate) inter: Option<InterPrediction>,
-    /// `Some` for an IntraBC leaf.
-    pub(crate) intrabc: Option<IntrabcModes>,
-    /// The DPCM of an intra leaf of a lossless frame.
-    pub(crate) dpcm: Dpcm,
     /// `lossless_tx_size = 1` for an inter or FSC leaf of a lossless frame (§ 5.20.6.1).
     pub(crate) lossless_tx_size: bool,
 }
@@ -118,11 +119,8 @@ impl LeafChoice {
     /// `modes` with the largest transform.
     pub(crate) const fn largest(modes: IntraModes) -> Self {
         Self {
-            modes,
+            prediction: LeafPrediction::Intra(modes, Dpcm::OFF),
             tx_partition: TxPartition::None,
-            inter: None,
-            intrabc: None,
-            dpcm: Dpcm::OFF,
             lossless_tx_size: false,
         }
     }
@@ -130,17 +128,73 @@ impl LeafChoice {
     /// The inter leaf of `prediction`.
     pub(crate) const fn inter(prediction: InterPrediction) -> Self {
         Self {
-            inter: Some(prediction),
-            ..Self::DC
+            prediction: LeafPrediction::Inter(prediction),
+            tx_partition: TxPartition::None,
+            lossless_tx_size: false,
         }
     }
 
     /// The IntraBC leaf of `modes`.
     pub(crate) const fn intrabc(modes: IntrabcModes) -> Self {
         Self {
-            intrabc: Some(modes),
-            ..Self::DC
+            prediction: LeafPrediction::Intrabc(modes),
+            tx_partition: TxPartition::None,
+            lossless_tx_size: false,
         }
+    }
+
+    #[inline]
+    pub(crate) const fn inter_pred(&self) -> Option<InterPrediction> {
+        match self.prediction {
+            LeafPrediction::Inter(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn intrabc_modes(&self) -> Option<IntrabcModes> {
+        match self.prediction {
+            LeafPrediction::Intrabc(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn intra_modes(&self) -> IntraModes {
+        match self.prediction {
+            LeafPrediction::Intra(m, _) => m,
+            _ => IntraModes::DC,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn intra_modes_mut(&mut self) -> Option<&mut IntraModes> {
+        match &mut self.prediction {
+            LeafPrediction::Intra(m, _) => Some(m),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn dpcm(&self) -> Dpcm {
+        match self.prediction {
+            LeafPrediction::Intra(_, d) => d,
+            _ => Dpcm::OFF,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn with_modes(mut self, modes: IntraModes) -> Self {
+        self.prediction = LeafPrediction::Intra(modes, self.dpcm());
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn with_dpcm(mut self, dpcm: Dpcm) -> Self {
+        if let LeafPrediction::Intra(modes, _) = self.prediction {
+            self.prediction = LeafPrediction::Intra(modes, dpcm);
+        }
+        self
     }
 }
 

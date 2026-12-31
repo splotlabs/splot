@@ -1184,7 +1184,7 @@ fn panning_content_codes_cheap_inter_frames() {
 /// Whether `choice` predicts with the global motion of its references:
 /// `GLOBALMV` or `GLOBAL_GLOBALMV`.
 pub(super) fn is_global(choice: &LeafChoice) -> bool {
-    match choice.inter {
+    match choice.inter_pred() {
         Some(InterPrediction::Single(modes)) => modes.mode == InterMode::Global,
         Some(InterPrediction::Compound(modes)) => {
             modes.mode == crate::encoder_syntax::CompoundMode::GlobalGlobal
@@ -1261,7 +1261,7 @@ fn random_leaf(
     let filter = INTERP_FILTERS[rng.below(3) as usize];
     let mut choice = random_modes(syntax, &leaf, rng, coverage, filter);
     let partitions = syntax.luma_tx_partitions(&leaf)?;
-    if let Some(prediction) = choice.inter {
+    if let Some(prediction) = choice.inter_pred() {
         if partitions.len() > 1 {
             choice.tx_partition = partitions[rng.below(partitions.len() as u64) as usize];
             coverage[18] += usize::from(choice.tx_partition != TxPartition::None);
@@ -1976,7 +1976,7 @@ fn inter_search_rolls_back(chroma: PixelFormat) {
         .unwrap();
     let plan = crate::gop::plan(1, config.keyint);
     let trees = search_frame(&coder, &plan, &panning_frame(&config, 1), config.bit_depth);
-    let inter = |choice: &LeafChoice| choice.inter.is_some();
+    let inter = |choice: &LeafChoice| choice.inter_pred().is_some();
     assert!(trees.iter().map(|tree| leaves(tree, inter)).sum::<usize>() > 0);
 }
 
@@ -2009,7 +2009,7 @@ fn b_frame_search_picks_compound_and_skip_mode_leaves() {
             let trees = search_frame(&coder, &plan, &frame(2), config.bit_depth);
             let compound = |choice: &LeafChoice| {
                 matches!(
-                    choice.inter,
+                    choice.inter_pred(),
                     Some(InterPrediction::Compound(_) | InterPrediction::SkipMode { .. })
                 )
             };
@@ -2212,7 +2212,7 @@ fn eighth_pel_vectors_decode_to_the_encoder_recon_on_any_thread_count() {
         .unwrap();
     let plan = crate::gop::plan(1, config.keyint);
     let trees = search_frame(&coder, &plan, &panning_frame(&config, 1), config.bit_depth);
-    let odd = |choice: &LeafChoice| match choice.inter {
+    let odd = |choice: &LeafChoice| match choice.inter_pred() {
         Some(InterPrediction::Single(modes)) if modes.mode == InterMode::New => {
             modes.mv.row % 2 != 0 || modes.mv.col % 2 != 0
         }

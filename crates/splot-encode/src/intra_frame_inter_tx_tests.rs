@@ -103,8 +103,9 @@ fn inter_tx_partitions_plan_the_decoder_records() {
 
 /// The inter leaves of `trees` that code a luma transform partition.
 fn split_inter_leaves(trees: &[PartitionTree]) -> usize {
-    let keep =
-        |choice: &LeafChoice| choice.inter.is_some() && choice.tx_partition != TxPartition::None;
+    let keep = |choice: &LeafChoice| {
+        choice.inter_pred().is_some() && choice.tx_partition != TxPartition::None
+    };
     trees.iter().map(|tree| tree.count_leaves(&keep)).sum()
 }
 
@@ -207,7 +208,7 @@ fn an_uneven_split_leaf_ends_as_a_second_trial_of_its_choice() {
         };
         let (_, choice, _) = evaluate(syntax, residual)?;
         let prediction = choice
-            .inter
+            .inter_pred()
             .ok_or(TileWriterError::Shape("an intra leaf"))?;
         syntax.restore(&start)?;
         let blocks = syntax.plan_inter_leaf(&leaf, prediction)?;

@@ -250,7 +250,7 @@ impl<'b> TrialCoder<'_, 'b> {
         let (from, preset, lambda, motion) = (&*self.coder, self.preset, self.lambda, self.motion);
         let trial = |index: usize| -> Result<_> {
             let (mut worker, start) = workers.take_at(&state)?;
-            if candidates[index].intrabc.is_some() {
+            if candidates[index].intrabc_modes().is_some() {
                 workers.take_sources(&mut worker)?;
             }
             let TrialWorker { syntax, coder, .. } = &mut *worker;

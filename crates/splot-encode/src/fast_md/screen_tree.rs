@@ -621,8 +621,8 @@ mod tests {
             };
             [
                 luma.count_leaves(&|_| true),
-                luma.count_leaves(&|leaf| leaf.intrabc.is_some()),
-                luma.count_leaves(&|leaf| leaf.modes.palette.is_some()),
+                luma.count_leaves(&|leaf| leaf.intrabc_modes().is_some()),
+                luma.count_leaves(&|leaf| leaf.intra_modes().palette.is_some()),
             ]
         })
     }

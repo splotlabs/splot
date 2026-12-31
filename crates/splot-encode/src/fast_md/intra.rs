@@ -6,7 +6,7 @@
 use super::{FastMdInputs, trace_estimated};
 use crate::encoder_syntax::{
     ChromaMode, Direction, FastIntraBlock, IntraMode, IntraModes, IntraTileSyntax, IntrabcModes,
-    LeafBlock, LumaModeRates, MotionVector, Mrl, PALETTE_COLORS, TxPartition,
+    LeafBlock, LumaModeRates, MotionVector, Mrl, PALETTE_COLORS,
 };
 use crate::intra_frame::SourceResidualCoder;
 use crate::mode_decision::{codable, leaf_rect};
@@ -177,7 +177,7 @@ pub(super) fn choose_intra_leaf(
     }
 
     let mrl_max = inputs.preset.mrl_trials.min(2);
-    if inputs.level == 1 && mrl_max > 0 && best.choice.modes.y_mode.is_directional() {
+    if inputs.level == 1 && mrl_max > 0 && best.choice.intra_modes().y_mode.is_directional() {
         let base = best;
         let traced = coder.trace.as_ref().map_or(0, SearchTrace::len);
         let mut traced_base = false;
@@ -189,7 +189,7 @@ pub(super) fn choose_intra_leaf(
                 }
                 let modes = IntraModes {
                     mrl: Mrl { index, secondary },
-                    ..base.choice.modes
+                    ..base.choice.intra_modes()
                 };
                 let Some(cand) = ScoredIntra::of(syntax, leaf, modes, &rates)? else {
                     continue;
@@ -229,8 +229,10 @@ pub(super) fn choose_intra_leaf(
             push_screen_intra(syntax, coder, inputs, leaf, cands)?;
         }
         if leaf.has_chroma() {
-            for cand in cands.iter_mut().filter(|cand| cand.intrabc.is_none()) {
-                cand.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, cand.modes)?;
+            for cand in cands.iter_mut() {
+                if let Some(m) = cand.intra_modes_mut() {
+                    m.uv_mode = best_chroma_mode(syntax, coder, leaf, *m)?;
+                }
             }
         }
         return Ok(cands[0]);
@@ -238,8 +240,11 @@ pub(super) fn choose_intra_leaf(
 
     maybe_pick_screen_intra(syntax, coder, lambda, inputs, leaf, best_satd, &mut choice)?;
 
-    if leaf.has_chroma() && choice.modes.palette.is_none() {
-        choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, choice.modes)?;
+    if leaf.has_chroma()
+        && let Some(m) = choice.intra_modes_mut()
+        && m.palette.is_none()
+    {
+        m.uv_mode = best_chroma_mode(syntax, coder, leaf, *m)?;
     }
     Ok(choice)
 }
@@ -315,7 +320,7 @@ fn refine_direction(
     };
     let mut nearest = scores
         .direction
-        .and_then(|scored| Some((scored, Direction::of(scored.choice.modes.y_mode)?)));
+        .and_then(|scored| Some((scored, Direction::of(scored.choice.intra_modes().y_mode)?)));
     let mut worse = None;
     if let Some(angle) = angle
         && nearest.is_none_or(|(_, direction)| direction != angle)
@@ -428,7 +433,7 @@ fn push_screen_intra(
             let least = modes.min_by_key(|&mode| costs[mode as usize]);
             sad_mode = least.unwrap_or(sad_mode);
         }
-        let satd_mode = cands[0].modes.y_mode;
+        let satd_mode = cands[0].intra_modes().y_mode;
         for y_mode in [sad_mode, satd_mode] {
             let cand = LeafChoice::largest(IntraModes {
                 y_mode,
@@ -505,18 +510,11 @@ pub(super) fn try_intrabc_leaf(
     let drl = (0..refs.len())
         .min_by_key(|&i| distance(&refs[i]))
         .unwrap_or(0);
-    let ibc = LeafChoice {
-        modes: IntraModes::DC,
-        tx_partition: TxPartition::None,
-        inter: None,
-        intrabc: Some(IntrabcModes {
-            bv,
-            drl,
-            morph: false,
-        }),
-        dpcm: crate::encoder_syntax::Dpcm::OFF,
-        lossless_tx_size: false,
-    };
+    let ibc = LeafChoice::intrabc(IntrabcModes {
+        bv,
+        drl,
+        morph: false,
+    });
     Ok(Some((
         ibc,
         RdCost {
@@ -558,7 +556,7 @@ pub(super) fn maybe_pick_screen_intra(
                 ..IntraModes::DC
             };
             if let Some(trace) = &mut coder.trace {
-                let palette = LeafChoice { modes, ..*choice };
+                let palette = choice.with_modes(modes);
                 let pair = (
                     ScoredIntra::total(*choice, best_satd),
                     ScoredIntra::total(palette, (distinct as u64) * 8),
@@ -571,16 +569,16 @@ pub(super) fn maybe_pick_screen_intra(
                     palette,
                 );
             }
-            choice.modes = modes;
+            *choice = choice.with_modes(modes);
             picked_satd = Some((distinct as u64) * 4);
         } else if (inputs.level < 2 || (!syntax.inter_frame() && w.max(h) <= 32))
             && distinct <= 32
             && best_satd > area * 3
-            && choice.modes.angle_delta == 0
+            && choice.intra_modes().angle_delta == 0
             && let Some(block) = syntax.fast_intra_block(leaf)?
             && let Some(pal) = coder.palette.palette(PALETTE_COLORS)
         {
-            let mode = choice.modes.y_mode;
+            let mode = choice.intra_modes().y_mode;
             let costs = syntax.samples.fast_intra_costs(&block, &[mode], true)?;
             let intra_sad = costs[mode as usize];
             let pal_sad = coder.palette.sad(&pal);
@@ -590,7 +588,7 @@ pub(super) fn maybe_pick_screen_intra(
                 ..IntraModes::DC
             };
             if let Some(trace) = &mut coder.trace {
-                let palette = LeafChoice { modes, ..*choice };
+                let palette = choice.with_modes(modes);
                 let winner = if pal_cost < intra_sad {
                     palette
                 } else {
@@ -609,13 +607,13 @@ pub(super) fn maybe_pick_screen_intra(
                 );
             }
             if pal_cost < intra_sad {
-                choice.modes = modes;
+                *choice = choice.with_modes(modes);
                 picked_satd = Some(pal_sad.saturating_add((PALETTE_COLORS as u64) * 16));
             }
         }
     }
 
-    if choice.modes.palette.is_none()
+    if choice.intra_modes().palette.is_none()
         && (inputs.preset.fsc || inputs.preset.idtx_intra)
         && syntax.fsc_allowed(leaf)
         && best_satd
@@ -629,7 +627,7 @@ pub(super) fn maybe_pick_screen_intra(
                 }
         && (inputs.level < 2 || w.max(h) <= 32)
     {
-        let dct_modes = choice.modes;
+        let dct_modes = choice.intra_modes();
         let fsc_modes = IntraModes {
             fsc: true,
             ..dct_modes
@@ -665,7 +663,7 @@ pub(super) fn maybe_pick_screen_intra(
                 && let Some((_, c_fsc)) = codable(fast_eval(syntax, coder, fsc_modes))?.flatten()
                 && c_fsc.saturating_add(4) < c_dct
             {
-                choice.modes = fsc_modes;
+                *choice = choice.with_modes(fsc_modes);
                 picked_satd = Some((best_satd * 3) / 4);
             }
         } else {
@@ -686,7 +684,7 @@ pub(super) fn maybe_pick_screen_intra(
                 codable(eval_mode(syntax, coder, fsc_modes))?.flatten(),
             ) && c_fsc < c_dct
             {
-                choice.modes = fsc_modes;
+                *choice = choice.with_modes(fsc_modes);
                 picked_satd = Some((best_satd * 3) / 4);
             }
         }

@@ -104,17 +104,17 @@ impl MdModeCache {
     ) {
         let mut cached = CachedLeafModes::default();
         cached.push(winner);
-        if winner.inter.is_some() {
+        if winner.inter_pred().is_some() {
             if let Some(&alt) = candidates
                 .iter()
-                .find(|c| c.inter.is_none() && c.intrabc.is_none())
+                .find(|c| c.inter_pred().is_none() && c.intrabc_modes().is_none())
             {
                 cached.push(alt);
             }
-            if let Some(&ibc) = candidates.iter().find(|c| c.intrabc.is_some()) {
+            if let Some(&ibc) = candidates.iter().find(|c| c.intrabc_modes().is_some()) {
                 cached.push(ibc);
             }
-        } else if let Some(&inter) = candidates.iter().find(|c| c.inter.is_some()) {
+        } else if let Some(&inter) = candidates.iter().find(|c| c.inter_pred().is_some()) {
             cached.push(inter);
         } else if let Some(&alt) = candidates.iter().find(|&&c| c != winner) {
             cached.push(alt);

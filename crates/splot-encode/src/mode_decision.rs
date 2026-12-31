@@ -385,7 +385,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             let mut winner = 0;
             let costs = self.trial_costs(leaf, &candidates, &planes, start, candidate)?;
             for (index, (&choice, j)) in candidates.iter().zip(costs).enumerate() {
-                if choice.intrabc.is_some() {
+                if choice.intrabc_modes().is_some() {
                     copy = copy.min(j);
                 }
                 if best.is_none_or(|(best_j, _)| j < best_j) {
@@ -394,8 +394,8 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
                 }
             }
             let copy_can_win = best.is_some_and(|(j, choice)| {
-                (choice.modes.palette.is_some() || choice.modes.fsc)
-                    && copy <= j.saturating_mul(COPY_TRIAL_RATIO)
+                let modes = choice.intra_modes();
+                (modes.palette.is_some() || modes.fsc) && copy <= j.saturating_mul(COPY_TRIAL_RATIO)
             });
             if !candidate || !copy_can_win {
                 break (best, traced, winner);
@@ -693,14 +693,19 @@ impl<'a> TrialCoder<'a, '_> {
             let mut bases: Vec<InterModes> = interintra_base.into_iter().collect();
             if self.preset.bawp_search >= 2 {
                 let references = self.syntax.reference_count();
-                bases.extend(choices.iter().filter_map(|choice| match choice.inter {
-                    Some(InterPrediction::Single(modes))
-                        if modes.mode == InterMode::Near && modes.ref_frame < references =>
-                    {
-                        Some(modes)
-                    }
-                    _ => None,
-                }));
+                bases.extend(
+                    choices
+                        .iter()
+                        .filter_map(|choice| match choice.inter_pred() {
+                            Some(InterPrediction::Single(modes))
+                                if modes.mode == InterMode::Near
+                                    && modes.ref_frame < references =>
+                            {
+                                Some(modes)
+                            }
+                            _ => None,
+                        }),
+                );
             }
             for base in bases {
                 let found = self.bawp_choice(leaf, motion, base)?;
@@ -993,7 +998,7 @@ impl<'a> TrialCoder<'a, '_> {
         start: &SyntaxSnapshot,
     ) -> Result<LeafChoice> {
         let Some(prediction) = choice
-            .inter
+            .inter_pred()
             .filter(|_| self.preset.interp_filter_search > 0)
         else {
             return Ok(choice);
@@ -1026,7 +1031,7 @@ impl<'a> TrialCoder<'a, '_> {
         start: &SyntaxSnapshot,
     ) -> Result<LeafChoice> {
         let (w, h) = leaf.dimensions()?;
-        let Some(prediction) = choice.inter.filter(|_| {
+        let Some(prediction) = choice.inter_pred().filter(|_| {
             self.preset.inter_tx_split > 0
                 && w.min(h) >= 8
                 && choice.tx_partition == TxPartition::None
@@ -1068,7 +1073,7 @@ impl<'a> TrialCoder<'a, '_> {
         choice: LeafChoice,
         start: &SyntaxSnapshot,
     ) -> Result<LeafChoice> {
-        if choice.inter.is_none() && choice.intrabc.is_none()
+        if choice.inter_pred().is_none() && choice.intrabc_modes().is_none()
             || !self.syntax.lossless_tx_size_allowed(leaf)
         {
             return Ok(choice);
@@ -1559,7 +1564,7 @@ impl<'a> TrialCoder<'a, '_> {
         };
         let mut scored = Vec::with_capacity(candidates.len());
         for choice in &candidates {
-            let Some(prediction) = choice.inter else {
+            let Some(prediction) = choice.inter_pred() else {
                 scored.push(None);
                 continue;
             };
@@ -1895,7 +1900,7 @@ impl Hash for PartitionNode {
 /// in a frame without the local area, whose vectors depend on what is coded before the leaf.
 pub(crate) fn replays(syntax: &IntraTileSyntax, tree: &PartitionTree) -> bool {
     !syntax.intrabc_local_area()
-        || tree.count_leaves(&|choice: &LeafChoice| choice.intrabc.is_some()) == 0
+        || tree.count_leaves(&|choice: &LeafChoice| choice.intrabc_modes().is_some()) == 0
 }
 
 impl PartitionSearch for TrialCoder<'_, '_> {
@@ -2271,10 +2276,10 @@ impl TrialCoder<'_, '_> {
             let mut candidates = Vec::with_capacity(5);
             let vectors = self.syntax.intrabc_vectors(&leaf);
             for choice in snapshot.into_iter().flatten() {
-                if choice.inter.is_some() && !inter {
+                if choice.inter_pred().is_some() && !inter {
                     continue;
                 }
-                if let Some(ibc) = choice.intrabc {
+                if let Some(ibc) = choice.intrabc_modes() {
                     if let Some(ref vecs) = vectors
                         && vecs.valid(ibc.bv)
                         && (!ibc.morph
@@ -2284,7 +2289,7 @@ impl TrialCoder<'_, '_> {
                     }
                     continue;
                 }
-                if choice.inter.is_none() && !self.syntax.intra_allowed(&leaf) {
+                if choice.inter_pred().is_none() && !self.syntax.intra_allowed(&leaf) {
                     continue;
                 }
                 candidates.push(choice);
@@ -2297,8 +2302,8 @@ impl TrialCoder<'_, '_> {
                 }
             }
             #[cfg(test)]
-            if FORCE_INTRABC.get() && candidates.iter().any(|choice| choice.intrabc.is_some()) {
-                candidates.retain(|choice| choice.intrabc.is_some());
+            if FORCE_INTRABC.get() && candidates.iter().any(|c| c.intrabc_modes().is_some()) {
+                candidates.retain(|c| c.intrabc_modes().is_some());
             }
             if !candidates.is_empty() {
                 let scored = self.best_scored(&leaf, candidates, ALL, &start)?;
@@ -2334,7 +2339,7 @@ impl TrialCoder<'_, '_> {
                 && let Some(motion) = self.motion
             {
                 let mut best: Option<u64> = None;
-                for prediction in inter_choices.iter().filter_map(|c| c.inter) {
+                for prediction in inter_choices.iter().filter_map(LeafChoice::inter_pred) {
                     if let Some(cost) = self.prediction_cost(&leaf, motion, prediction)? {
                         best = Some(best.map_or(cost, |b| b.min(cost)));
                     }
@@ -2363,10 +2368,10 @@ impl TrialCoder<'_, '_> {
             if self.preset.compound_types == FORCED_COMPOUND_TYPES
                 && inter_choices
                     .iter()
-                    .any(|choice| matches!(choice.inter, Some(InterPrediction::Compound(_))))
+                    .any(|c| matches!(c.inter_pred(), Some(InterPrediction::Compound(_))))
                 || FORCE_INTERINTRA.get()
-                    && inter_choices.iter().any(|choice| {
-                        matches!(choice.inter, Some(InterPrediction::Single(single)) if single.interintra.is_some())
+                    && inter_choices.iter().any(|c| {
+                        matches!(c.inter_pred(), Some(InterPrediction::Single(s)) if s.interintra.is_some())
                     })
             {
                 candidates.clear();
@@ -2374,8 +2379,8 @@ impl TrialCoder<'_, '_> {
             candidates.append(&mut inter_choices);
         }
         #[cfg(test)]
-        if FORCE_INTRABC.get() && candidates.iter().any(|choice| choice.intrabc.is_some()) {
-            candidates.retain(|choice| choice.intrabc.is_some());
+        if FORCE_INTRABC.get() && candidates.iter().any(|c| c.intrabc_modes().is_some()) {
+            candidates.retain(|c| c.intrabc_modes().is_some());
         }
         let candidates = self.mds0(&leaf, candidates)?;
         let scored = self.best_scored(&leaf, candidates.clone(), ALL, &start)?;

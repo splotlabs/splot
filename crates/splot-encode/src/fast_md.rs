@@ -460,12 +460,12 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
         let levels = if let Some(tree) = tree {
             FastLevels::Tree(tree)
         } else if let Some(rect) = rect.filter(|_| camera) {
-            FastLevels::Mask(
+            FastLevels::Mask(Box::new(
                 first_pass
                     .get_or_insert_with(|| FirstPass::new(bit_depth))
                     .split_mask(writer.syntax_mut(), lambda, inputs.motion, rect, presets)
                     .map_err(coding("first partition pass"))?,
-            )
+            ))
         } else {
             select_fast_levels(
                 inputs.level,
@@ -634,7 +634,7 @@ fn write_fast_node(
         }
         let (lw, lh) = leaf.dimensions()?;
         if !is_chroma_sdp
-            && choice.inter.is_none()
+            && choice.inter_pred().is_none()
             && let Some(out) = state.intra_leaves.as_deref_mut()
         {
             out.push((leaf.col4() * 4, leaf.row4() * 4, lw, lh));
@@ -1552,7 +1552,7 @@ fn choose_inter_leaf_inner(
         {
             intra_satd = screen_satd;
         }
-        let palette = intra_choice.modes.palette.is_some();
+        let palette = intra_choice.intra_modes().palette.is_some();
         let intra_rate_sad = rate_scale * motion.bits_cost(Bits::whole(6));
         let intra_total = intra_satd.saturating_add(intra_rate_sad);
         let inter_beats = best.is_some_and(|(b_cost, ..)| b_cost <= intra_total);
@@ -1569,8 +1569,9 @@ fn choose_inter_leaf_inner(
         if leaf.has_chroma()
             && !palette
             && (screen_tools || is_base || trials.is_some() || !inter_beats)
+            && let Some(m) = intra_choice.intra_modes_mut()
         {
-            intra_choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, intra_choice.modes)?;
+            m.uv_mode = best_chroma_mode(syntax, coder, leaf, *m)?;
         }
         if let Some(trace) = &mut coder.trace {
             let scale = (lambda, rate_scale * motion.sad_lambda_q8());
@@ -1604,7 +1605,7 @@ fn pick_filter(
     rate_scale: u64,
     mut trace: Option<(&mut SearchTrace, Lambda)>,
 ) -> crate::tile_writer::Result<Option<FastInterCandidate>> {
-    let pred = match choice.inter {
+    let pred = match choice.inter_pred() {
         Some(pred @ InterPrediction::Single(modes)) if modes.bawp.is_none() => pred,
         Some(pred @ InterPrediction::Compound(modes))
             if !modes.optflow && modes.blend == CompoundType::default() =>
@@ -1805,7 +1806,7 @@ impl<'a, 'b> FastPartitionCoder<'a, 'b> {
             };
             let mut walk = Walk::trial(self.syntax, &mut sink);
             let blocks = walk.write_leaf(&leaf, choice, &mut est, 0..3)?;
-            if choice.inter.is_some() || choice.intrabc.is_some() {
+            if choice.inter_pred().is_some() || choice.intrabc_modes().is_some() {
                 for tx in &blocks {
                     crate::tile_writer::ResidualCoder::reconstructed(&mut est, self.syntax, tx)?;
                 }
@@ -2121,7 +2122,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             )?;
             if best_coded
                 && tx_split
-                && (best_choice.inter.is_none()
+                && (best_choice.inter_pred().is_none()
                     || (self.inputs.preset.inter_tx_split > 0
                         && best_rd.distortion > area.saturating_mul(24)))
                 && let Ok(parts) = self.syntax.luma_tx_partitions(&leaf)
@@ -2174,12 +2175,10 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             (best_rd, best_choice, best_snap)
         } else {
             let mut choice = choose_leaf(self.syntax, self.coder, self.lambda, self.inputs, &leaf)?;
-            if let Some(prediction) = choice.inter {
-                choice.inter = Some(crate::tile_writer::snap_prediction(
-                    self.syntax,
-                    &leaf,
-                    prediction,
-                )?);
+            if let Some(prediction) = choice.inter_pred() {
+                choice.prediction = crate::tile_writer::LeafPrediction::Inter(
+                    crate::tile_writer::snap_prediction(self.syntax, &leaf, prediction)?,
+                );
             }
             let prev_cand = self.coder.candidate;
             self.coder.candidate = true;

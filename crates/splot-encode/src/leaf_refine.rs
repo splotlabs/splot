@@ -122,13 +122,13 @@ impl TrialCoder<'_, '_> {
             };
             choices.extend_from_slice(&list[..count]);
             self.code_ranked(at, &choices, (1, None), &mut best)?;
-            if !full && best.choice.inter.is_none() {
+            if !full && best.choice.inter_pred().is_none() {
                 self.restore(&start)?;
                 let intra = self.intra_choice(node, &leaf, &start, None, None)?;
                 self.code_ranked(at, intra.as_slice(), (1, None), &mut best)?;
             }
         }
-        if luma && (full || best.coded || (best.choice.inter.is_none() && !light)) {
+        if luma && (full || best.coded || (best.choice.inter_pred().is_none() && !light)) {
             let splits: Vec<_> = self
                 .syntax
                 .luma_tx_partitions(&leaf)?
