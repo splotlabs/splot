@@ -16,8 +16,8 @@ Read the repository root [AGENTS.md](../../AGENTS.md) together with this file.
 - **`opt-level=0` stack safety**: never put unconditional `#[inline(always)]` on `#[cold]` fallbacks or helpers reachable from recursive partition traversal (`tree_walk.rs`, `partition_read.rs`); gate release-only forced inlining there with `#[cfg_attr(not(debug_assertions), expect(clippy::inline_always), inline(always))]` so 2 MiB worker stacks do not overflow in `CI/generic-x86`.
 - **Domain module names**: organize modules by AV2/decoder domain (`bitstream`, `entropy`, `tile`, `prediction`, `residual`, `reference`, `filters`, `output`, `pipeline`, `support`, `diagnostic`). Never add `runtime_minimal`, `runtime2`, `misc`, or fixture-named modules.
 - **C ABI parity**: any public API change on `Decoder`, `DecoderSettings`, or `Picture` must mirror in `splot-capi` (`splot.h`, `abi.rs`) or document why a C host does not need it.
-- **Push `<u8>`/`<u16>` down to sample kernels**: keep block planning, MV/reference setup, and mode dispatch non-generic over `ReconSample` so multi-kilobyte orchestration is not duplicated for 8-bit and 10-bit.
-- **Keep errors and hot structs small**: box cold/large `DecodeError` payloads so `Result<T, DecodeError>` stays compact across call sites, and avoid widening per-MI, per-block, or rolling-buffer structs without need.
+- **Push `<u8>`/`<u16>` down to sample kernels**: keep tile/block planning, MV/reference setup, and optflow/intra orchestration non-generic over `ReconSample`, and outline cold edge fallbacks and rare intra modes (`#[inline(never)]`) so 8-bit and 10-bit do not duplicate multi-kilobyte dispatch.
+- **Keep errors and hot structs small**: box cold/large error payloads, use `debug_as_display!` instead of `#[derive(Debug)]` on `thiserror` errors, and avoid widening per-MI, per-block (`InterBlock`), scratch (`SearchBuf`), or rolling-buffer structs (box rare fields or move to side tables).
 
 ## Verification
 
