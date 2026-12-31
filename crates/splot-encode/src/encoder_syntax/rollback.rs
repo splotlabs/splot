@@ -205,6 +205,12 @@ impl CdfJournal {
         });
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        self.rows.resize(2 * self.len + 64, SavedRow::default());
+    }
+
     #[expect(clippy::inline_always, reason = "measured: per-coefficient row")]
     #[inline(always)]
     fn log_with(&mut self, base: usize, row: &[u16], load: impl FnOnce(&mut SavedRow, &[u16])) {
@@ -215,14 +221,17 @@ impl CdfJournal {
         let Some(stamp) = self.stamps.get_mut(slot) else {
             return;
         };
+        if *stamp == self.epoch {
+            return;
+        }
+        *stamp = self.epoch;
         if self.len == self.rows.len() {
-            self.rows.resize(2 * self.len + 64, SavedRow::default());
+            self.grow();
         }
         let place = &mut self.rows[self.len];
         (place.slot, place.len) = (slot as u32, row.len() as u16);
         load(place, row);
-        self.len += usize::from(*stamp != self.epoch);
-        *stamp = self.epoch;
+        self.len += 1;
     }
 
     /// Forgets every mark.

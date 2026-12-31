@@ -7,18 +7,22 @@
 
 use fearless_simd::{i32x16, prelude::*, u8x32, u16x16};
 use splot_core::coefficient::{LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
-use splot_core::symbol::Symbol;
+use splot_core::symbol::{Symbol, row_word};
 use splot_core::write::WriteError;
 
-use crate::symbol_encoder::{FastCoeffSession, SymbolSink};
+use crate::rd::{symbol_cost, symbol_cost_n, symbol_cost_row4};
+use crate::symbol_encoder::{
+    FastCoeffSession, SymbolSink, adapt_cdf_u16, adapt_cdf_u16_arity, adapt_row4,
+};
 
 use super::{
-    CoeffBaseSelection, CoeffLevels, EncoderSyntaxError, IntraTileSyntax, MAX_QUANT_MAGNITUDE,
-    TransformBlock, tcq_next_state, tcq_quantizer, tx_class_index, txb_skip_tx_size_ctx,
-    visible_max_level,
+    CoeffLevels, EncoderSyntaxError, IntraTileSyntax, LEVEL_STRIDE, MAX_QUANT_MAGNITUDE,
+    TransformBlock, level_sum, rule, tcq_next_state, tcq_quantizer, tx_class_index,
+    txb_skip_tx_size_ctx, visible_max_level,
 };
 
 trait WalkSymbol<E> {
+    const NEEDS_JOURNAL: bool = true;
     fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E>;
     fn emit_dyn(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E>;
 }
@@ -90,6 +94,42 @@ where
     }
 }
 
+struct RateWalk<'a, const ADAPT: bool>(&'a mut u64);
+
+impl<E, const ADAPT: bool> WalkSymbol<E> for RateWalk<'_, ADAPT>
+where
+    E: From<EncoderSyntaxError> + From<WriteError>,
+{
+    const NEEDS_JOURNAL: bool = ADAPT;
+
+    #[expect(clippy::inline_always, reason = "hot path of fixed-arity rate walk")]
+    #[inline(always)]
+    fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
+        if N == 4 {
+            let row = row_word(cdf);
+            *self.0 += symbol_cost_row4(row, value).0;
+            if ADAPT {
+                adapt_row4(cdf, row, value as u8)?;
+            }
+            return Ok(());
+        }
+        *self.0 += symbol_cost_n::<N>(cdf, value).0;
+        if ADAPT {
+            adapt_cdf_u16_arity::<N>(cdf, Symbol::new(value as u8))?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn emit_dyn(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
+        *self.0 += symbol_cost(cdf, value).0;
+        if ADAPT {
+            adapt_cdf_u16(cdf, Symbol::new(value as u8))?;
+        }
+        Ok(())
+    }
+}
+
 impl IntraTileSyntax {
     /// Sends the level-pass symbols of `tx` coded as the row-major adjusted
     /// `levels` with `eob >= 1` (`width` adjusted samples per row) to
@@ -112,7 +152,12 @@ impl IntraTileSyntax {
         (levels, width, eob): (&[i32], usize, usize),
         symbol: impl FnMut(&mut [u16], usize) -> Result<(), E>,
     ) -> Result<(), E> {
-        match self.code_coeff_levels_with::<E>(tx, grid, (levels, width, eob), FnWalk(symbol))? {
+        match self.code_coeff_levels_with::<false, E>(
+            tx,
+            grid,
+            (levels, width, eob),
+            FnWalk(symbol),
+        )? {
             None => Ok(()),
             Some(_) => Err(EncoderSyntaxError::Unsupported("coefficient level").into()),
         }
@@ -130,18 +175,35 @@ impl IntraTileSyntax {
         symbols: &mut impl SymbolSink,
     ) -> Result<Option<i32>, E> {
         if let Some(session) = symbols.try_fast_coeff_session() {
-            return self.code_coeff_levels_with::<E>(
+            return self.code_coeff_levels_with::<true, E>(
                 tx,
                 grid,
                 (levels, width, eob),
                 FastWalk(session),
             );
         }
-        self.code_coeff_levels_with::<E>(tx, grid, (levels, width, eob), SinkWalk(symbols))
+        if let Some((bits, adapt)) = symbols.try_rate_bits() {
+            return if adapt {
+                self.code_coeff_levels_with::<true, E>(
+                    tx,
+                    grid,
+                    (levels, width, eob),
+                    RateWalk::<true>(bits),
+                )
+            } else {
+                self.code_coeff_levels_with::<true, E>(
+                    tx,
+                    grid,
+                    (levels, width, eob),
+                    RateWalk::<false>(bits),
+                )
+            };
+        }
+        self.code_coeff_levels_with::<true, E>(tx, grid, (levels, width, eob), SinkWalk(symbols))
     }
 
     #[inline]
-    fn code_coeff_levels_with<E: From<EncoderSyntaxError>>(
+    fn code_coeff_levels_with<const SKIP_FAR_GRID: bool, E: From<EncoderSyntaxError>>(
         &mut self,
         tx: &TransformBlock,
         grid: &mut CoeffLevels,
@@ -162,7 +224,12 @@ impl IntraTileSyntax {
         let tx_class = tx_class_index(grid.class);
         let has_tcq = grid.tcq_state().is_some();
         if tx_class == 0 && !grid.hidden && (width, height) == grid.extent() {
-            return self.code_coeff_levels_2d(tx, grid, (levels, width, scan), walk);
+            return self.code_coeff_levels_2d::<SKIP_FAR_GRID, E>(
+                tx,
+                grid,
+                (levels, width, scan),
+                walk,
+            );
         }
         grid.nonzero.0 = 0;
         for (c, &pos) in scan.iter().enumerate().rev() {
@@ -223,7 +290,7 @@ impl IntraTileSyntax {
     /// [`Self::code_coeff_levels_with`] of a block of class 2D that hides no
     /// parity: its scan starts with the low-frequency positions.
     #[inline]
-    fn code_coeff_levels_2d<E: From<EncoderSyntaxError>>(
+    fn code_coeff_levels_2d<const SKIP_FAR_GRID: bool, E: From<EncoderSyntaxError>>(
         &mut self,
         tx: &TransformBlock,
         grid: &mut CoeffLevels,
@@ -272,12 +339,18 @@ impl IntraTileSyntax {
             crate::kernels::encode_simd!(Some(self.backend), simd =>
                 high_contexts(simd, tx.plane, log2_w, &levels[..n], &ranks[..n], scan.len(), &mut packed)
             );
-            Some(&packed[..])
+            Some(&packed)
         } else {
             None
         };
-        grid.set_in_bounds(row, col, level);
-        grid.touch_rows(row + col);
+        if !SKIP_FAR_GRID || contexts.is_none() || row + col <= 5 {
+            grid.set_in_bounds(row, col, level);
+        }
+        grid.touch_rows(if SKIP_FAR_GRID && contexts.is_some() {
+            (row + col).min(5)
+        } else {
+            row + col
+        });
         let tcq = grid.tcq_state();
         let mut pass = LevelPass {
             contexts,
@@ -290,13 +363,13 @@ impl IntraTileSyntax {
             state: tcq.map_or(0, |state| tcq_next_state(state, level)),
         };
         let bad = if luma {
-            match pass.code::<true, false, 4, E>(grid, hf, &mut walk)? {
-                None => pass.code::<true, true, 6, E>(grid, lf, &mut walk)?,
+            match pass.code_hf::<true, SKIP_FAR_GRID, E, _>(grid, hf, &mut walk)? {
+                None => pass.code::<true, true, 6, E, _>(grid, lf, &mut walk)?,
                 bad => bad,
             }
         } else {
-            match pass.code::<false, false, 4, E>(grid, hf, &mut walk)? {
-                None => pass.code::<false, true, 6, E>(grid, lf, &mut walk)?,
+            match pass.code_hf::<false, SKIP_FAR_GRID, E, _>(grid, hf, &mut walk)? {
+                None => pass.code::<false, true, 6, E, _>(grid, lf, &mut walk)?,
                 bad => bad,
             }
         };
@@ -317,7 +390,7 @@ const LUMA_LF_LEN: usize = 10;
 /// The `coeff_base` and `coeff_br` symbols before the last coefficient of a
 /// block of class 2D.
 struct LevelPass<'a> {
-    contexts: Option<&'a [u8]>,
+    contexts: Option<&'a [u8; SCRATCH]>,
     syntax: &'a mut IntraTileSyntax,
     levels: &'a [i32],
     log2_w: u32,
@@ -330,25 +403,116 @@ struct LevelPass<'a> {
 }
 
 impl LevelPass<'_> {
+    #[inline]
+    fn code_hf<
+        const LUMA: bool,
+        const SKIP_FAR_GRID: bool,
+        E: From<EncoderSyntaxError>,
+        W: WalkSymbol<E>,
+    >(
+        &mut self,
+        grid: &mut CoeffLevels,
+        scan: &[u16],
+        walk: &mut W,
+    ) -> Result<Option<i32>, E> {
+        let Some(contexts) = self.contexts else {
+            return self.code::<LUMA, false, 4, E, W>(grid, scan, walk);
+        };
+        let width_mask = (1 << self.log2_w) - 1;
+        let threshold = visible_max_level(false, self.plane) - self.tcq;
+        let (cdfs, journal) = (&mut self.syntax.cdfs, &mut self.syntax.journal);
+        let base_addr = cdfs.rows_span().0;
+        let mut rows = cdfs
+            .coeff_rows_mut()
+            .level_rows(self.tx_size_ctx)
+            .map_err(rule("coeff_base row"))?;
+        let levels = self.levels;
+        let len_mask = levels.len().saturating_sub(1);
+        let pow2_len = levels.len().is_power_of_two();
+        for &pos_u16 in scan.iter().rev() {
+            let pos = usize::from(pos_u16);
+            let raw = if pow2_len && pos < levels.len() {
+                levels[pos & len_mask]
+            } else {
+                levels.get(pos).copied().unwrap_or(0)
+            };
+            let magnitude = raw.unsigned_abs();
+            if magnitude >= MAX_QUANT_MAGNITUDE {
+                return Ok(Some(raw));
+            }
+            let level = if magnitude < threshold {
+                magnitude
+            } else {
+                threshold + ((magnitude - threshold) & self.tcq)
+            };
+            let base = level.min(3);
+            let pair = contexts[pos.min(SCRATCH - 1)];
+            let cdf = if LUMA {
+                rows.base_hf_row(usize::from(pair & 15), tcq_quantizer(self.state))
+            } else {
+                rows.base_uv_row(usize::from(pair & 15))
+            };
+            if W::NEEDS_JOURNAL {
+                journal.log_n(base_addr, cdf);
+            }
+            walk.emit::<4>(cdf, base as usize)?;
+            if base > 2 {
+                let br_cdf = rows.br_row_fast(LUMA, false, usize::from(pair >> 4));
+                if W::NEEDS_JOURNAL {
+                    journal.log_n(base_addr, br_cdf);
+                }
+                walk.emit::<4>(br_cdf, (level - base) as usize)?;
+            }
+            let (row, col) = (pos >> self.log2_w, pos & width_mask);
+            if !SKIP_FAR_GRID || row + col <= 5 {
+                grid.set_in_bounds(row, col, level);
+            }
+            grid.nonzero.push(pos_u16, level);
+            if self.tcq != 0 {
+                self.state = tcq_next_state(self.state, level);
+            }
+        }
+        Ok(None)
+    }
+
     /// Codes the coefficients of `scan` from the last to the first; `N` is the
     /// number of `coeff_base` symbols of the region.
     ///
     /// No branch depends on whether a level is zero: a wrong guess costs more
     /// than the symbol.
     #[inline]
-    fn code<const LUMA: bool, const LF: bool, const N: usize, E: From<EncoderSyntaxError>>(
+    fn code<
+        const LUMA: bool,
+        const LF: bool,
+        const N: usize,
+        E: From<EncoderSyntaxError>,
+        W: WalkSymbol<E>,
+    >(
         &mut self,
         grid: &mut CoeffLevels,
         scan: &[u16],
-        walk: &mut impl WalkSymbol<E>,
+        walk: &mut W,
     ) -> Result<Option<i32>, E> {
         let width_mask = (1 << self.log2_w) - 1;
         let threshold = visible_max_level(LF, self.plane) - self.tcq;
         let base_levels = N as u32 - 2;
-        for &pos in scan.iter().rev() {
-            let pos = usize::from(pos);
+        let (cdfs, journal) = (&mut self.syntax.cdfs, &mut self.syntax.journal);
+        let base_addr = cdfs.rows_span().0;
+        let mut rows = cdfs
+            .coeff_rows_mut()
+            .level_rows(self.tx_size_ctx)
+            .map_err(rule("coeff_base row"))?;
+        let levels = self.levels;
+        let len_mask = levels.len().saturating_sub(1);
+        let pow2_len = levels.len().is_power_of_two();
+        for &pos_u16 in scan.iter().rev() {
+            let pos = usize::from(pos_u16);
             let (row, col) = (pos >> self.log2_w, pos & width_mask);
-            let raw = self.levels.get(pos).copied().unwrap_or(0);
+            let raw = if pow2_len && pos < levels.len() {
+                levels[pos & len_mask]
+            } else {
+                levels.get(pos).copied().unwrap_or(0)
+            };
             let magnitude = raw.unsigned_abs();
             if magnitude >= MAX_QUANT_MAGNITUDE {
                 return Ok(Some(raw));
@@ -359,43 +523,65 @@ impl LevelPass<'_> {
                 threshold + ((magnitude - threshold) & self.tcq)
             };
             let base = level.min(base_levels + 1);
-            let packed = if LF {
-                None
-            } else {
-                self.contexts.map(|rows| rows[pos])
-            };
-            let cdf = if let Some(pair) = packed {
-                let ctx = usize::from(pair & 15);
-                if LUMA {
-                    self.syntax.coeff_base_row(
-                        CoeffBaseSelection::Hf { ctx },
-                        self.tx_size_ctx,
-                        tcq_quantizer(self.state),
-                    )?
+            let base_ctx = if LUMA {
+                let mag = level_sum(
+                    grid.level(),
+                    (row, col),
+                    [1, 2, LEVEL_STRIDE, LEVEL_STRIDE + 1, LEVEL_STRIDE * 2],
+                    LF,
+                );
+                let ctx = (mag + 1) >> 1;
+                let diag = row + col;
+                if LF {
+                    let (cap, offset) = match diag {
+                        0 => (8, 0),
+                        1 => (6, 9),
+                        _ => (4, 16),
+                    };
+                    ctx.min(cap) + offset
                 } else {
-                    self.syntax
-                        .coeff_base_row(CoeffBaseSelection::Uv { ctx }, 0, 0)?
+                    ctx.min(4) + 5 * (usize::from(diag >= 6) + usize::from(diag >= 8))
                 }
-            } else if LUMA {
-                let table = (self.tx_size_ctx, tcq_quantizer(self.state));
-                self.syntax
-                    .coeff_base_2d_luma_row(grid.level(), table, (row, col), LF)?
             } else {
-                self.syntax
-                    .coeff_base_2d_chroma_row(grid.level(), self.plane, (row, col), LF)?
+                let mag = level_sum(
+                    grid.level(),
+                    (row, col),
+                    [1, LEVEL_STRIDE, LEVEL_STRIDE + 1],
+                    LF,
+                );
+                ((mag + 1) >> 1).min(3) + if self.plane == 1 { 0 } else { 4 }
             };
-            walk.emit::<N>(cdf, base as usize)?;
-            if base > base_levels && (LUMA || !LF) {
-                let cdf = if let Some(pair) = packed {
-                    self.syntax
-                        .coeff_br_cdf_ctx(self.plane, false, usize::from(pair >> 4))?
+            if LF {
+                let cdf = if LUMA {
+                    rows.base_lf_row(base_ctx, tcq_quantizer(self.state))
                 } else {
-                    self.syntax.coeff_br_cdf(grid, self.plane, (row, col), LF)?
+                    rows.base_lf_uv_row(base_ctx)
                 };
+                if W::NEEDS_JOURNAL {
+                    journal.log_n(base_addr, cdf);
+                }
+                walk.emit::<N>(cdf, base as usize)?;
+            } else {
+                let cdf = if LUMA {
+                    rows.base_hf_row(base_ctx, tcq_quantizer(self.state))
+                } else {
+                    rows.base_uv_row(base_ctx)
+                };
+                if W::NEEDS_JOURNAL {
+                    journal.log_n(base_addr, cdf);
+                }
+                walk.emit::<N>(cdf, base as usize)?;
+            }
+            if base > base_levels && (LUMA || !LF) {
+                let br_ctx = grid.br_context(self.plane, (row, col), LF);
+                let cdf = rows.br_row_fast(LUMA, LF, br_ctx);
+                if W::NEEDS_JOURNAL {
+                    journal.log_n(base_addr, cdf);
+                }
                 walk.emit::<4>(cdf, (level - base) as usize)?;
             }
             grid.set_in_bounds(row, col, level);
-            grid.nonzero.push(pos as u16, level);
+            grid.nonzero.push(pos_u16, level);
             if self.tcq != 0 {
                 self.state = tcq_next_state(self.state, level);
             }
