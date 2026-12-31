@@ -15,15 +15,15 @@ use super::{
 
 #[repr(C, align(32))]
 pub(super) struct SlotParams {
-    bounds: [[[u16; 16]; 4]; GDF_COORDS.len()],
-    pair_weights: [[i16; 16]; PRODUCTS.len()],
-    linear_bound: u16,
-    mixed_bound: u16,
-    mixed_units: u32,
-    tap_bias: [i32; 3],
-    index_radix: i16,
-    index_radix_sq: i16,
-    index_offset: i16,
+    pub(super) bounds: [[[u16; 16]; 4]; GDF_COORDS.len()],
+    pub(super) pair_weights: [[i16; 16]; PRODUCTS.len()],
+    pub(super) linear_bound: u16,
+    pub(super) mixed_bound: u16,
+    pub(super) mixed_units: u32,
+    pub(super) tap_bias: [i32; 3],
+    pub(super) index_radix: i16,
+    pub(super) index_radix_sq: i16,
+    pub(super) index_offset: i16,
 }
 
 const _: () = {
@@ -87,9 +87,60 @@ impl SlotParams {
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+#[derive(Clone, Copy)]
+pub(super) struct TargetRows(
+    #[cfg(target_arch = "x86_64")] pub(super) Option<splot_core::simd::Avx512V4>,
+);
+
+#[cfg(not(target_arch = "aarch64"))]
+impl<S: Simd> RowPairs<S> for TargetRows {
+    #[cfg(test)]
+    fn registration(
+        self,
+        isa: splot_core::simd::SelectedBackend,
+    ) -> (String, crate::kernel_timing::KernelSource<'static>) {
+        use crate::kernel_timing::KernelSource;
+        #[cfg(target_arch = "x86_64")]
+        if isa == splot_core::simd::SelectedBackend::Avx512 && self.0.is_some() {
+            return (
+                "gdf.inlane.avx512".into(),
+                KernelSource::NativeSimd("avx512"),
+            );
+        }
+        <InLane<true> as RowPairs<S>>::registration(InLane::<true>, isa)
+    }
+
+    #[inline(always)]
+    fn rows(
+        self,
+        simd: S,
+        window: &TiledWindow<'_>,
+        sink: ErrorRows<'_>,
+        classes: i32x8<S>,
+        (block, params): (&GdfRunConfig, &GdfSymParams),
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(v4) = self.0 {
+            crate::avx512_v4::gdf_slot_rows(
+                v4,
+                window.0,
+                sink.0,
+                sink.1,
+                classes.to_array(),
+                params,
+            );
+            return;
+        }
+        slot_rows_with::<S, true>(simd, window, sink, classes, block, params);
+    }
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) struct InLane<const NATIVE: bool>;
 
+#[cfg(test)]
 impl<S: Simd, const NATIVE: bool> RowPairs<S> for InLane<NATIVE> {
     #[cfg(test)]
     fn registration(
@@ -122,7 +173,7 @@ impl<S: Simd, const NATIVE: bool> RowPairs<S> for InLane<NATIVE> {
 
 /// Each product selects one tap pair and one of the three sums.
 #[rustfmt::skip]
-const PRODUCTS: [(usize, usize); 15] = [
+pub(super) const PRODUCTS: [(usize, usize); 15] = [
     (0, 0), (1, 1), (2, 0), (3, 1), (4, 2), (5, 0), (6, 1),
     (7, 0), (7, 1), (8, 0), (8, 1), (8, 2), (9, 0), (9, 1), (9, 2),
 ];
@@ -253,9 +304,9 @@ fn lane_range<S: Simd>(simd: S, low: u16x16<S>, high: u16x16<S>) -> u16 {
 /// Keep the upper and lower differences on opposite sides of the i16 sign
 /// boundary. SSE2 can then clip both with signed min and max. Their combined
 /// offset is -513, so the final signed range is -1024..=-1.
-const ABOVE_OFFSET: u16 = 16384;
-const BELOW_OFFSET: u16 = COMB_OFFSET - ABOVE_OFFSET;
-const COMB_OFFSET: u16 = u16::MAX - 512;
+pub(super) const ABOVE_OFFSET: u16 = 16384;
+pub(super) const BELOW_OFFSET: u16 = COMB_OFFSET - ABOVE_OFFSET;
+pub(super) const COMB_OFFSET: u16 = u16::MAX - 512;
 const COMB_BIAS: i32 = 65536 - COMB_OFFSET as i32;
 
 type Centers<S> = (u16x16<S>, u16x16<S>);

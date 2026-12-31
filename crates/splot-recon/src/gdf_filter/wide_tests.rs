@@ -413,7 +413,8 @@ fn tile_case<T: ReconSample>(depth: BitDepth, width: usize, cold: bool) {
         filter_tile(backend, black_box(src), (&block, &params), &mut gdf_out, sc)
     };
     run(&tile.0, &mut output.0, &mut scratch).unwrap();
-    let rows = splot_core::with_simd!(backend, simd => target_name(simd, TARGET_ROWS, backend));
+    let rows =
+        splot_core::with_simd!(backend, simd => target_name(simd, target_rows(backend), backend));
     for reset_only in [false, true] {
         let lbl = if reset_only { &reset_label } else { &label };
         if (reset_only && cold) || !selected_case(lbl) {
@@ -521,7 +522,7 @@ fn tile_case<T: ReconSample>(depth: BitDepth, width: usize, cold: bool) {
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_gdf() {
     let selection = policy_and_backend();
-    splot_core::with_simd!(selection.1.without_avx512(), simd => measure_rows(simd, TARGET_ROWS, selection));
+    splot_core::with_simd!(selection.1, simd => measure_rows(simd, target_rows(selection.1), selection));
 }
 
 fn measure_rows<S: Simd>(simd: S, target: impl RowPairs<S>, selection: (SimdPolicy, SimdBackend)) {
