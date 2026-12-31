@@ -127,11 +127,7 @@ macro_rules! recon_errors {
         pub enum ReconError {
             $(#[doc = $vd] #[error($($err)+)] $v { $(#[doc = $fd] $f: $t),+ }),+
         }
-        impl fmt::Debug for ReconError {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Display::fmt(self, f)
-            }
-        }
+        impl fmt::Debug for ReconError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Display::fmt(self, f) } }
     };
 }
 recon_errors! {

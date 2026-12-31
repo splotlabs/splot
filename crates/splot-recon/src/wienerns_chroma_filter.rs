@@ -555,8 +555,38 @@ fn extend_clipped<S: Simd, T: LumaSimdSource + crate::ReconSample>(
 ) -> Result<()> {
     let step = if mode == MODE_COPY { 1 } else { 2 };
     let aligned = bounds.luma_start_x.abs_diff(bounds.luma_origin_x) == bounds.start * step;
-    let edge =
-        |x: isize| clamped_edge_sample(simd, top_row, bot_row, x, bounds.luma_origin_x, mode);
+    let edge = |x: isize| -> Result<u16> {
+        const CTX: &str = "Wiener NS chroma padded luma source x";
+        let sx = x
+            .checked_sub(bounds.luma_origin_x)
+            .and_then(|o| usize::try_from(o).ok())
+            .ok_or(ovf(CTX))?;
+        let end = sx
+            .checked_add(1 + usize::from(mode == MODE_BLEND_BOX))
+            .ok_or(ovf(CTX))?;
+        let top = top_row.get(sx..end).ok_or(len_err(0, 0))?;
+        let bot = if mode == MODE_BLEND_VERTICAL || mode == MODE_BLEND_BOX {
+            bot_row.get(sx..end).ok_or(len_err(0, 0))?
+        } else {
+            top
+        };
+        let (tp, bp): ([T; 16], [T; 16]) = (
+            crate::sample_range::zero_padded_group(top),
+            crate::sample_range::zero_padded_group(bot),
+        );
+        Ok(splot_core::in_scope!(simd, {
+            let (a, b) = (T::widen16(simd, &tp), T::widen16(simd, &bp));
+            match mode {
+                MODE_BLEND_VERTICAL => (a + b) >> 1,
+                MODE_BLEND_BOX => {
+                    let (e, o) = (a + b).deinterleave(a + b);
+                    (e + o) >> 2
+                }
+                _ => a,
+            }
+            .as_array()[0]
+        }))
+    };
     if bounds.start != 0 {
         let value = if aligned && bounds.start < bounds.end {
             out[bounds.start]
@@ -569,45 +599,6 @@ fn extend_clipped<S: Simd, T: LumaSimdSource + crate::ReconSample>(
         out[bounds.end..].fill(edge(bounds.luma_last_x)?);
     }
     Ok(())
-}
-
-fn clamped_edge_sample<S: Simd, T: LumaSimdSource + crate::ReconSample>(
-    simd: S,
-    top_row: &[T],
-    bottom_row: &[T],
-    luma_x: isize,
-    luma_origin_x: isize,
-    mode: u8,
-) -> Result<u16> {
-    const CTX: &str = "Wiener NS chroma padded luma source x";
-    let source_x = luma_x
-        .checked_sub(luma_origin_x)
-        .and_then(|o| usize::try_from(o).ok())
-        .ok_or(ovf(CTX))?;
-    let end = source_x
-        .checked_add(1 + usize::from(mode == MODE_BLEND_BOX))
-        .ok_or(ovf(CTX))?;
-    let top = top_row.get(source_x..end).ok_or(len_err(0, 0))?;
-    let blends = mode == MODE_BLEND_VERTICAL || mode == MODE_BLEND_BOX;
-    let bot = if blends {
-        bottom_row.get(source_x..end).ok_or(len_err(0, 0))?
-    } else {
-        top
-    };
-    let top_pad: [T; 16] = crate::sample_range::zero_padded_group(top);
-    let bot_pad: [T; 16] = crate::sample_range::zero_padded_group(bot);
-    Ok(splot_core::in_scope!(simd, {
-        let (a, b) = (T::widen16(simd, &top_pad), T::widen16(simd, &bot_pad));
-        match mode {
-            MODE_BLEND_VERTICAL => (a + b) >> 1,
-            MODE_BLEND_BOX => {
-                let (even, odd) = (a + b).deinterleave(a + b);
-                (even + odd) >> 2
-            }
-            _ => a,
-        }
-        .as_array()[0]
-    }))
 }
 
 #[expect(

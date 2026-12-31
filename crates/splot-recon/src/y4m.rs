@@ -22,11 +22,7 @@ macro_rules! y4m_errors {
         pub enum Y4mError {
             $(#[doc = $vd] #[error($($err)+)] $v { $(#[doc = $fd] $(#[$fa])* $f: $t),+ }),+
         }
-        impl core::fmt::Debug for Y4mError {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                core::fmt::Display::fmt(self, f)
-            }
-        }
+        impl core::fmt::Debug for Y4mError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { core::fmt::Display::fmt(self, f) } }
     };
 }
 y4m_errors! {
