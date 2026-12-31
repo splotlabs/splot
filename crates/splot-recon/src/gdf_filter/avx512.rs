@@ -251,15 +251,15 @@ fn row_pairs_v4<const LINEAR_ONLY: bool>(
             (swap(ab0, cd0, transposed), swap(ab1, cd1, transposed));
         [first, second, third, fourth]
     } else {
-        let (aa, ab) = tap_diffs::<4>(window, centers);
-        let (ba, bb) = tap_diffs::<6>(window, centers);
-        let (ca, cb) = tap_diffs::<7>(window, centers);
-        let (da, db) = tap_diffs::<11>(window, centers);
-        let (ab0, ab1) = swap(aa, ba, mirrored);
-        let (cd0, cd1) = swap(ca, da, mirrored);
+        let (t4_hi, t4_lo) = tap_diffs::<4>(window, centers);
+        let (t6_hi, t6_lo) = tap_diffs::<6>(window, centers);
+        let (t7_hi, t7_lo) = tap_diffs::<7>(window, centers);
+        let (t11_hi, t11_lo) = tap_diffs::<11>(window, centers);
+        let (ab0, ab1) = swap(t4_hi, t6_hi, mirrored);
+        let (cd0, cd1) = swap(t7_hi, t11_hi, mirrored);
         let ((a0, a2), (a1, a3)) = (swap(ab0, cd0, transposed), swap(ab1, cd1, transposed));
-        let (bb0, bb1) = swap(ab, bb, mirrored);
-        let (db0, db1) = swap(cb, db, mirrored);
+        let (bb0, bb1) = swap(t4_lo, t6_lo, mirrored);
+        let (db0, db1) = swap(t7_lo, t11_lo, mirrored);
         let ((b0, b2), (b1, b3)) = (swap(bb0, db0, transposed), swap(bb1, db1, transposed));
         [
             clipped_sum(a0, b0, &params.slot.bounds[4]),
