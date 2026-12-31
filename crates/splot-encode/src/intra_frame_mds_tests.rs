@@ -89,7 +89,7 @@ fn pinned_stream(preset: &'static PresetParams, qp: u16, golden: (usize, u64)) -
 }
 
 /// Preset 5 at QP 200 with open MDS0 budgets.
-const P5_GOLDEN: (usize, u64) = (2254, 13_245_450_802_346_283_953);
+const P5_GOLDEN: (usize, u64) = (2202, 7_501_589_438_331_805_789);
 
 /// The p5 row, whose MDS0 budgets are open and whose inter-frame intra
 /// shortlist is `intra_modes`, codes the stream of the unstaged search
@@ -167,7 +167,7 @@ fn mds1_streams_decode_on_any_thread_count() {
 }
 
 /// Preset 6 at QP 200 with a full trial for every candidate.
-const FULL_GOLDEN: (usize, u64) = (2461, 9_614_874_680_668_013_288);
+const FULL_GOLDEN: (usize, u64) = (2523, 6_859_909_107_888_081_203);
 
 /// With `full_trials` 255 and the `NONE` breakout off, MDS1 drops nothing.
 #[test]
@@ -511,7 +511,7 @@ fn newmv_pruned(margin: u8) -> &'static PresetParams {
 }
 
 /// Preset 10 at QP 160 without reference pruning or the light leaf decision.
-const P10_GOLDEN: (usize, u64) = (13556, 5_792_455_983_775_423_172);
+const P10_GOLDEN: (usize, u64) = (13861, 1_082_646_282_293_175_997);
 
 /// `NEWMV` reference pruning skips searches in frames that later frames
 /// reference, under deblocking, CDEF, LR, CCSO and GDF; the stream decodes to
@@ -546,7 +546,7 @@ fn light_leaf(margin: u8) -> &'static PresetParams {
 }
 
 /// Preset 10 at QP 160 with `NEWMV` reference pruning and no light leaf decision.
-const P10_LEAF_GOLDEN: (usize, u64) = (13607, 14_148_228_459_648_249_033);
+const P10_LEAF_GOLDEN: (usize, u64) = (13883, 7_021_266_484_724_369_726);
 
 /// The light leaf decision drops more MDS0 candidates in frames that later
 /// frames reference, under deblocking, CDEF, LR, CCSO and GDF; the stream
@@ -554,7 +554,7 @@ const P10_LEAF_GOLDEN: (usize, u64) = (13607, 14_148_228_459_648_249_033);
 /// A margin of 255 matches the stream with the light leaf decision off.
 #[test]
 fn light_leaf_streams_decode_on_any_thread_count() {
-    let (one, expected, cores, pruned) = staged_stream(light_leaf(0), 160, 1);
+    let (one, expected, cores, pruned) = staged_stream(light_leaf(2), 160, 1);
     let (off, open) = pinned_stream(light_leaf(u8::MAX), 160, P10_LEAF_GOLDEN);
     assert!(
         pruned > open,
@@ -565,7 +565,7 @@ fn light_leaf_streams_decode_on_any_thread_count() {
     {
         let threads = 2;
         assert!(
-            staged_stream(light_leaf(0), 160, threads).0 == one,
+            staged_stream(light_leaf(2), 160, threads).0 == one,
             "{threads} threads"
         );
     }

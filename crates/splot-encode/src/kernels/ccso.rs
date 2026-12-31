@@ -103,6 +103,7 @@ pub(crate) const CLASSES: usize = EDGE_CLASSES * EDGE_CLASSES * BANDS;
 /// (`CCSO_BAND_NUM`).
 pub(crate) const BO_BANDS: usize = 64;
 /// Classes of a band-offset table, laid out as [`CLASSES`].
+#[cfg(test)]
 pub(crate) const BO_CLASSES: usize = EDGE_CLASSES * EDGE_CLASSES * BO_BANDS;
 
 const LANES: usize = 16;
@@ -194,6 +195,21 @@ pub(crate) fn accumulate_scalar<T: ReconSample, const N: usize>(
     }
 }
 
+/// The scalar reference of [`CcsoAccumulator::add_bands`].
+#[cfg(test)]
+fn accumulate_bands_scalar<T: ReconSample>(
+    (center, source, filtered): (&[T], &[T], &[T]),
+    band_shift: u32,
+    stats: &mut CcsoStats<BO_BANDS>,
+) {
+    let len = center.len().min(source.len()).min(filtered.len());
+    for x in 0..len {
+        let class = usize::from(center[x].to_u16() >> band_shift) & (BO_BANDS - 1);
+        stats.sum[class] += i64::from(source[x].to_u16()) - i64::from(filtered[x].to_u16());
+        stats.count[class] += 1;
+    }
+}
+
 impl<const N: usize> CcsoAccumulator<N> {
     pub(crate) const fn new() -> Self {
         Self {
@@ -220,30 +236,97 @@ impl<const N: usize> CcsoAccumulator<N> {
         band_shift: u32,
     ) {
         let rows = row.rows();
-        let (groups, fresh) = (rows[0].len() / LANES, rows[0].len() % LANES);
         super::encode_simd!(backend, simd => {
             let ways = u16x16::load_array(simd, core::array::from_fn(|i| (i % WAYS) as u16));
             let sums = self.sums.as_flattened_mut();
-            let mut add = {
+            for_each_group(
+                simd,
+                rows,
                 #[inline(always)]
-                |[center, tap0, tap1, source, filtered]: [u16x16<_>; 5], first: usize| {
+                |[center, tap0, tap1, source, filtered], first| {
                     let class = classes::<_, N>(simd, center, [tap0, tap1], quant_step, band_shift);
-                    let slots: [u16; LANES] = (class * WAYS as u16 + ways).into();
-                    let (lo, hi) = (source - filtered).cast_signed().widen();
-                    let biased = [lo, hi].map(|diff| <[u32; 8]>::from((diff + i32::MIN).cast_unsigned()));
-                    for (&slot, &biased) in slots[first..].iter().zip(&biased.as_flattened()[first..]) {
-                        sums[usize::from(slot)] += u64::from(biased);
-                    }
-                }
-            };
-            let chunks = rows.map(#[inline(always)] |row| &row.as_chunks::<LANES>().0[..groups]);
-            for x in 0..groups {
-                add(chunks.map(#[inline(always)] |row| T::lanes(simd, &row[x])), 0);
-            }
-            if fresh != 0 {
-                add(rows.map(#[inline(always)] |row| load_last16(simd, row)), LANES - fresh);
-            }
+                    add_classified(sums, ways, class, source, filtered, first);
+                },
+            );
         });
+    }
+}
+
+impl CcsoAccumulator<BO_BANDS> {
+    /// Accumulates `source - filtered` and counts directly into [`BO_BANDS`]
+    /// bands indexed by `(center >> band_shift) & 63`, without tap loads.
+    pub(crate) fn add_bands<T: ReconSample>(
+        &mut self,
+        backend: Option<splot_core::simd::SimdBackend>,
+        (center, source, filtered): (&[T], &[T], &[T]),
+        band_shift: u32,
+    ) {
+        let len = center.len().min(source.len()).min(filtered.len());
+        let rows = [&center[..len], &source[..len], &filtered[..len]];
+        super::encode_simd!(backend, simd => {
+            let ways = u16x16::load_array(simd, core::array::from_fn(|i| (i % WAYS) as u16));
+            let sums = self.sums.as_flattened_mut();
+            for_each_group(
+                simd,
+                rows,
+                #[inline(always)]
+                |[center, source, filtered], first| {
+                    let class = (center >> band_shift) & (BO_BANDS as u16 - 1);
+                    add_classified(sums, ways, class, source, filtered, first);
+                },
+            );
+        });
+    }
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn for_each_group<S: Simd, T: ReconSample, const K: usize>(
+    simd: S,
+    rows: [&[T]; K],
+    mut f: impl FnMut([u16x16<S>; K], usize),
+) {
+    let len = rows[0].len();
+    let (groups, fresh) = (len / LANES, len % LANES);
+    let chunks = rows.map(
+        #[inline(always)]
+        |row| &row.as_chunks::<LANES>().0[..groups],
+    );
+    for x in 0..groups {
+        f(
+            chunks.map(
+                #[inline(always)]
+                |row| T::lanes(simd, &row[x]),
+            ),
+            0,
+        );
+    }
+    if fresh != 0 {
+        f(
+            rows.map(
+                #[inline(always)]
+                |row| load_last16(simd, row),
+            ),
+            LANES - fresh,
+        );
+    }
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn add_classified<S: Simd>(
+    sums: &mut [u64],
+    ways: u16x16<S>,
+    class: u16x16<S>,
+    source: u16x16<S>,
+    filtered: u16x16<S>,
+    first: usize,
+) {
+    let slots: [u16; LANES] = (class * WAYS as u16 + ways).into();
+    let (lo, hi) = (source - filtered).cast_signed().widen();
+    let biased = [lo, hi].map(|diff| <[u32; 8]>::from((diff + i32::MIN).cast_unsigned()));
+    for (&slot, &biased) in slots[first..].iter().zip(&biased.as_flattened()[first..]) {
+        sums[usize::from(slot)] += u64::from(biased);
     }
 }
 
@@ -321,6 +404,30 @@ mod tests {
         };
         check_classes::<T, CLASSES>(row, quant_step);
         check_classes::<T, BO_CLASSES>(row, quant_step);
+        check_band_only::<T>(row);
+    }
+
+    fn check_band_only<T: ReconSample>(row: CcsoRow<'_, T>) {
+        let bits = if T::MAX_VALUE == 255 { 8 } else { 10 };
+        let band_shift = bits - BO_BANDS.trailing_zeros();
+        let mut expected = CcsoStats {
+            sum: [0; BO_BANDS],
+            count: [0; BO_BANDS],
+        };
+        let mut accumulator = CcsoAccumulator::<BO_BANDS>::new();
+        for _ in 0..2 {
+            accumulate_bands_scalar(
+                (row.center, row.source, row.filtered),
+                band_shift,
+                &mut expected,
+            );
+            accumulator.add_bands(
+                crate::simd_backend(),
+                (row.center, row.source, row.filtered),
+                band_shift,
+            );
+        }
+        assert_eq!(accumulator.stats(), expected, "add_bands");
     }
 
     fn check_classes<T: ReconSample, const N: usize>(row: CcsoRow<'_, T>, quant_step: u16) {

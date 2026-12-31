@@ -137,6 +137,9 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.ref_intra_margin <= slow.ref_intra_margin);
         assert!(fast.ref_intra_refresh >= slow.ref_intra_refresh);
         assert!(fast.ccso_candidates <= slow.ccso_candidates);
+        assert!(fast.ccso_bo_band_log2 <= slow.ccso_bo_band_log2);
+        assert!(fast.ccso_bo_all_scales <= slow.ccso_bo_all_scales);
+        assert!(fast.ccso_reuse <= slow.ccso_reuse);
         assert!(fast.wiener_ns <= slow.wiener_ns);
         assert!(fast.wiener_ns_chroma <= slow.wiener_ns_chroma);
         assert!(fast.wiener_ns_classes <= slow.wiener_ns_classes);
@@ -363,7 +366,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.cdef_damping_search,
             p0.df_sub_pu,
         ),
-        (0, 4, 4, 64, false, true)
+        (2, 4, 4, 64, false, true)
     );
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
         assert_eq!(row.sdp_chroma_search, u8::from(i < 2));
@@ -410,6 +413,30 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     };
     assert_eq!(params, expected);
     Ok(())
+}
+
+#[test]
+fn fast_decode_and_gdf_unit_sb_resolution() {
+    use crate::ContentClass;
+    for content in [ContentClass::Auto, ContentClass::Screen] {
+        for p in 0..=10u8 {
+            let mut cfg = Config::new(64, 64);
+            cfg.preset = Preset::new(p).unwrap();
+            cfg.content_class = content;
+            cfg.fast_decode = true;
+            let resolved = cfg.resolve().unwrap();
+            assert!(!resolved.normal.params.gdf_unit_sb, "preset={p}");
+            if let Some(screen) = resolved.screen {
+                assert!(!screen.params.gdf_unit_sb, "screen preset={p}");
+            }
+        }
+    }
+    let mut invalid = Config::new(64, 64);
+    invalid.preset_overrides = vec![
+        ("gdf_candidates".into(), "0".into()),
+        ("gdf_unit_sb".into(), "1".into()),
+    ];
+    assert!(invalid.validate().is_err());
 }
 
 #[test]

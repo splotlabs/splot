@@ -449,13 +449,13 @@ preset_table! {
                                [    0,     0,     0,     0,     1,     1,     1,     2,     2,     2,     3],
                                [    0,     0,     0,     0,     1,     1,     1,     2,     3,     3,     4]]),
         "Number of cross-component sample offset candidates to test." [0, 112]
-        ccso_candidates:       [    4,     4,     4,     4,     4,     4,     4,     4,     1,     1,     0],
+        ccso_candidates:       [  112,    16,    12,     8,     8,     6,     4,     4,     2,     1,     0],
         "Maximum log2 band count for CCSO band-only offsets." [3, 6]
-        ccso_bo_band_log2:     [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
+        ccso_bo_band_log2:     [    6,     6,     5,     5,     4,     4,     3,     3,     3,     3,     3],
         "Test all four CCSO scale indices in band-only mode without extra ladder candidates."
-        ccso_bo_all_scales:    [false, false, false, false, false, false, false, false, false, false, false],
+        ccso_bo_all_scales:    [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Control which earlier CCSO parameters to test again." [0, 2]
-        ccso_reuse:            [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        ccso_reuse:            [    2,     2,     2,     2,     1,     1,     1,     0,     0,     0,     0],
         "Code ccso_unit_matches_sb_size: CCSO units use the superblock size. Requires ccso_candidates."
         ccso_unit_sb:          [false, false, false, false, false, false, false, false, false, false, false],
         "Code gdf_unit_matches_sb_size: GDF units use the superblock size. Requires gdf_candidates and max_block_log2 of at most 6."
@@ -475,7 +475,7 @@ preset_table! {
         "Test Wiener-NS filter banks of every active reference frame, not only the primary reference."
         wiener_ns_all_refs:    [false, false, false, false, false, false, false, false, false, false, false],
         "Number of guided detail filter candidates to test." [0, 16]
-        gdf_candidates:        [   16,    16,    16,    16,    16,    16,    16,    16,     2,     2,     0],
+        gdf_candidates:        [   16,    16,    16,    16,    16,    16,    16,    16,     4,     2,     0],
         "Maximum number of CDEF strength sets to signal in a frame. Zero disables CDEF." [0, 8]
         cdef_strengths:        [    8,     8,     8,     8,     8,     8,     8,     8,     8,     4,     4],
         "Number of CDEF primary and secondary strength pairs to test. Zero uses loop_filter_search." [0, 64]

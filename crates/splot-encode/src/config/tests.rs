@@ -543,3 +543,101 @@ fn bridge_frames_validates_bounds_and_incompatibilities() {
         })
     ));
 }
+
+#[test]
+fn derived_preset_origins_track_causing_overrides_per_row() {
+    let field = |name| {
+        PresetParams::FIELD_DESCRIPTORS
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap()
+    };
+    let ctx = PresetContext::default();
+    let gdf_sb = field("gdf_unit_sb");
+
+    let mut auto_p6 = Config::new(128, 128);
+    auto_p6.preset = Preset::new(6).unwrap();
+    let r = auto_p6.resolve().unwrap();
+    assert_eq!(r.normal.origin(gdf_sb, ctx), PresetOrigin::Preset);
+    assert_eq!(
+        r.screen.as_ref().unwrap().origin(gdf_sb, ctx),
+        PresetOrigin::ScreenContent
+    );
+
+    let mut auto_p6_fast = Config::new(128, 128);
+    auto_p6_fast.preset = Preset::new(6).unwrap();
+    auto_p6_fast.fast_decode = true;
+    let r = auto_p6_fast.resolve().unwrap();
+    assert!(!r.normal.params.gdf_unit_sb);
+    assert_eq!(r.normal.origin(gdf_sb, ctx), PresetOrigin::Preset);
+    let screen = r.screen.as_ref().unwrap();
+    assert!(!screen.params.gdf_unit_sb);
+    assert_eq!(screen.origin(gdf_sb, ctx), PresetOrigin::FastDecode);
+
+    let mut explicit_block = Config::new(128, 128);
+    explicit_block.preset = Preset::new(6).unwrap();
+    explicit_block.preset_overrides = vec![("max_block_log2".into(), "7".into())];
+    let r = explicit_block.resolve().unwrap();
+    assert!(!r.normal.params.gdf_unit_sb);
+    assert_eq!(r.normal.origin(gdf_sb, ctx), PresetOrigin::Preset);
+    assert_eq!(
+        r.screen.as_ref().unwrap().origin(gdf_sb, ctx),
+        PresetOrigin::Explicit
+    );
+
+    let mut explicit_gdf = Config::new(128, 128);
+    explicit_gdf.preset = Preset::new(6).unwrap();
+    explicit_gdf.fast_decode = true;
+    explicit_gdf.preset_overrides = vec![
+        ("gdf_candidates".into(), "4".into()),
+        ("max_block_log2".into(), "7".into()),
+    ];
+    let r = explicit_gdf.resolve().unwrap();
+    assert_eq!(r.normal.origin(gdf_sb, ctx), PresetOrigin::Preset);
+    assert_eq!(
+        r.screen.as_ref().unwrap().origin(gdf_sb, ctx),
+        PresetOrigin::Explicit
+    );
+
+    let mut screen_class_fast = Config::new(128, 128);
+    screen_class_fast.preset = Preset::new(6).unwrap();
+    screen_class_fast.content_class = ContentClass::Screen;
+    screen_class_fast.fast_decode = true;
+    let r = screen_class_fast.resolve().unwrap();
+    assert!(r.screen.is_none());
+    assert!(!r.normal.params.gdf_unit_sb);
+    assert_eq!(r.normal.origin(gdf_sb, ctx), PresetOrigin::FastDecode);
+
+    let mut p10_fast = Config::new(128, 128);
+    p10_fast.preset = Preset::new(10).unwrap();
+    p10_fast.fast_decode = true;
+    let r = p10_fast.resolve().unwrap();
+    assert_eq!(r.normal.origin(gdf_sb, ctx), PresetOrigin::Preset);
+    assert_eq!(
+        r.screen.as_ref().unwrap().origin(gdf_sb, ctx),
+        PresetOrigin::Preset
+    );
+
+    let mut screen_intrabc = Config::new(128, 128);
+    screen_intrabc.preset = Preset::new(6).unwrap();
+    screen_intrabc.preset_overrides = vec![
+        ("intrabc_local".into(), "0".into()),
+        ("mini_gop_size".into(), "2".into()),
+    ];
+    let r = screen_intrabc.resolve().unwrap();
+    assert_eq!(
+        r.normal.origin(field("intrabc_inter"), ctx),
+        PresetOrigin::Preset
+    );
+    assert_eq!(
+        r.screen
+            .as_ref()
+            .unwrap()
+            .origin(field("intrabc_inter"), ctx),
+        PresetOrigin::Explicit
+    );
+    assert_eq!(
+        r.normal.origin(field("bitrate_mini_gop_size"), ctx),
+        PresetOrigin::Explicit
+    );
+}
