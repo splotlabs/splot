@@ -642,17 +642,7 @@ impl Search<'_> {
                 (chroma, bits),
                 (self.lambda, chroma_lambda),
             );
-            let wins = if preset.deblock_rd {
-                let one_bit = RdCost {
-                    distortion: 0,
-                    rate: Bits::whole(1),
-                }
-                .cost(self.lambda);
-                sub_cost.saturating_add(one_bit) < off_cost
-            } else {
-                sub_cost < off_cost
-            };
-            if wins {
+            if sub_cost < off_cost {
                 params = FrameFilterParams {
                     deblocking_sub_pu: true,
                     ..params_of(sub_planes)
