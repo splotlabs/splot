@@ -277,7 +277,7 @@ def_fns! {
         let mut lr_banks = [None; 3];
         for (bank, params) in lr_banks.iter_mut().zip(core.lr_params.iter().flat_map(|lr| &lr.planes)) {
             if params.frame_filters_on {
-                *bank = Some(params.frame_filter_bank.as_ref().ok_or_else(missing("the reference update has no frame filter bank"))?);
+                *bank = Some(params.frame_filter_bank.as_deref().ok_or_else(missing("the reference update has no frame filter bank"))?);
             }
         }
         let facts = RefSlotFacts::from_header(core, sequence, mlayer, tlayer, None).ok_or_else(missing("the reference update has an incomplete frame header"))?;

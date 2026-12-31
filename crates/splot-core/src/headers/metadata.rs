@@ -177,7 +177,7 @@ pub_structs! {
     pub struct MetadataBandingHints {
         pub coding_banding_present_flag: bool, pub source_banding_present_flag: bool,
         /// `None` without `banding_hints_flag`.
-        pub hints: Option<BandingHintsDetail>,
+        pub hints: Option<Box<BandingHintsDetail>>,
     }
     /// Parsed `metadata_unit(metadataPayloadSize)` (AV2 § 5.17.1).
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -582,7 +582,7 @@ fn parse_banding_hints<O: SyntaxObserver>(
     sr.in_struct("metadata_banding_hints", Some("5.17.8"), |sr| {
         sr_lets! { sr; flag coding_banding_present_flag, flag source_banding_present_flag, }
         let has_hints = coding_banding_present_flag && sr.read_flag("banding_hints_flag")?;
-        let hints = sr.read_if(has_hints, parse_banding_hints_detail)?;
+        let hints = sr.read_if(has_hints, |sr| parse_banding_hints_detail(sr).map(Box::new))?;
         Ok(MetadataBandingHints {
             coding_banding_present_flag,
             source_banding_present_flag,

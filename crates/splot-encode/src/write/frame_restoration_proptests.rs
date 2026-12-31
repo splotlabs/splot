@@ -120,11 +120,11 @@ proptest! {
         seq.general.single_picture_header_flag = single_picture_header_flag;
         seq.general.chroma_format_idc = if mono { ChromaFormatIdc::Monochrome } else { ChromaFormatIdc::Yuv420 };
         seq.filter.enable_ccso = enable_ccso;
-        let planes = splot_core::tile::InlineVec::from_iter_checked(planes.into_iter().map(|(ccso_planes, ccso_bo_only, ccso_scale_idx, ccso_quant_idx, ccso_ext_filter, ccso_edge_clf, ccso_max_band_log2, ccso_offset_idx)| CcsoPlaneParams {
+        let planes: Vec<_> = planes.into_iter().map(|(ccso_planes, ccso_bo_only, ccso_scale_idx, ccso_quant_idx, ccso_ext_filter, ccso_edge_clf, ccso_max_band_log2, ccso_offset_idx)| CcsoPlaneParams {
             reuse_ccso: false, sb_reuse_ccso: false, ccso_ref_idx: None, ccso_planes, ccso_bo_only,
             ccso_scale_idx, ccso_quant_idx, ccso_ext_filter, ccso_edge_clf, ccso_max_band_log2,
             ccso_offset_idx: splot_core::headers::frame::CcsoOffsets::from_iter_checked(ccso_offset_idx).expect("bounded"),
-        })).expect("bounded");
+        }).collect();
         let params = CcsoParams { ccso_frame_flag, planes };
         let mut w = BitWriter::new();
         if write_ccso_params(&mut w, &params, coded_lossless, &seq).is_err() {

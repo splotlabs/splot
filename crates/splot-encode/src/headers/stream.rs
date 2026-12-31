@@ -110,7 +110,7 @@ fn segmentation_params(
             if let Some(data) = seg.alt_q[i] {
                 segment[0] = SegmentFeature {
                     enabled: true,
-                    data: i32::from(data),
+                    data,
                 };
             }
             if (seg.skip_mask >> i) & 1 != 0 {
@@ -1859,7 +1859,10 @@ fn write_filter_params(
                     frame_filters_on: true,
                     num_filter_classes: (plane == 0 && choice.rst_ref_pic_idx.is_none())
                         .then_some(choice.bank.classes.len() as u8),
-                    frame_filter_bank: choice.rst_ref_pic_idx.is_none().then_some(choice.bank),
+                    frame_filter_bank: choice
+                        .rst_ref_pic_idx
+                        .is_none()
+                        .then(|| Box::new(choice.bank)),
                     rst_ref_pic_idx: choice.rst_ref_pic_idx,
                 },
                 None if luma => LrPlaneParams {

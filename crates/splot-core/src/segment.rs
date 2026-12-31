@@ -20,7 +20,7 @@ pub_structs! {
         /// `feature_enabled`: the feature applies to the segment.
         pub enabled: bool,
         /// `feature_value`, clipped to the range of the feature; 0 when the feature is off.
-        pub data: i32,
+        pub data: i16,
     }
     /// Parsed `seg_info(numSegments)` (AV2 § 5.4.9).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,9 +66,9 @@ pub(crate) fn parse_seg_info_with_reader<O: SyntaxObserver>(
                             let (bits, limit) =
                                 (SEGMENTATION_FEATURE_BITS[j], SEGMENTATION_FEATURE_MAX[j]);
                             if SEGMENTATION_FEATURE_SIGNED[j] {
-                                sr.read_su("feature_value", 1 + bits)?.clamp(-limit, limit)
+                                sr.read_su("feature_value", 1 + bits)?.clamp(-limit, limit) as i16
                             } else {
-                                (sr.read_bits("feature_value", bits)? as i32).clamp(0, limit)
+                                (sr.read_bits("feature_value", bits)? as i32).clamp(0, limit) as i16
                             }
                         } else {
                             sr.inferred_i64("feature_value", "!feature_enabled", 0);

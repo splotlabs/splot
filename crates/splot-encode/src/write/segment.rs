@@ -11,9 +11,9 @@ const SEGMENTATION_FEATURE_BITS: [u32; SEG_LVL_MAX] = [9, 0, 0];
 
 const SEGMENTATION_FEATURE_SIGNED: [bool; SEG_LVL_MAX] = [true, false, false];
 
-const MAXQ_BITS: i32 = 255 + 4 * 24;
+const MAXQ_BITS: i16 = 255 + 4 * 24;
 
-const SEGMENTATION_FEATURE_MAX: [i32; SEG_LVL_MAX] = [MAXQ_BITS, 0, 0];
+const SEGMENTATION_FEATURE_MAX: [i16; SEG_LVL_MAX] = [MAXQ_BITS, 0, 0];
 
 /// Writes `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`), the exact inverse of [`splot_core::segment::parse_seg_info`].
 ///
@@ -41,7 +41,7 @@ pub fn write_seg_info(
                 let (bits, limit) = (SEGMENTATION_FEATURE_BITS[j], SEGMENTATION_FEATURE_MAX[j]);
                 if SEGMENTATION_FEATURE_SIGNED[j] {
                     reject_seq(f.data < -limit || f.data > limit, "seg_info_signed_data")?;
-                    w.write_su(f.data, 1 + bits)?;
+                    w.write_su(i32::from(f.data), 1 + bits)?;
                 } else {
                     reject_seq(
                         f.data < 0

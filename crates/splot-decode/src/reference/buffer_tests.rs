@@ -263,7 +263,7 @@ test_fns! {
             core.inter = Some(inter);
             let cp = core.ccso_params.as_mut().unwrap();
             cp.ccso_frame_flag = Some(true);
-            cp.planes = InlineVec::from_iter_checked(prefs.map(|ri| CcsoPlaneParams { ccso_planes: true, sb_reuse_ccso: ri.is_some(), ccso_ref_idx: ri, ..Default::default() })).unwrap();
+            cp.planes = prefs.map(|ri| CcsoPlaneParams { ccso_planes: true, sb_reuse_ccso: ri.is_some(), ccso_ref_idx: ri, ..Default::default() }).to_vec();
             core
         };
         let ((kf, kh, kg), (ifrm, ih, ig), (nkf, nkh, nkg)) = (ccso_f(1), ccso_f(2), ccso_f(3));

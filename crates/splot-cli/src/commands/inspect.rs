@@ -386,7 +386,7 @@ fn frame_header_core_view(core: &FrameHeaderCore) -> JsonObj {
         ?@"lr": core.lr_params.as_ref().map(|p| {
             let planes: Vec<_> = p.planes.iter().map(|pl| jobj! {
                 @"restoration_type": pl.restoration_type.label(), "frame_filters_on": pl.frame_filters_on,
-                ?"num_filter_classes": pl.num_filter_classes, ?@"frame_filter_bank": pl.frame_filter_bank.map(Box::new)
+                ?"num_filter_classes": pl.num_filter_classes, ?@"frame_filter_bank": pl.frame_filter_bank.clone()
             }).collect();
             jobj! { "uses_lr": p.uses_lr, "loop_restoration_size": p.loop_restoration_size, [@]"planes": planes }
         }),
