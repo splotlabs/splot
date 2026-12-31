@@ -403,7 +403,7 @@ error_enums! {
     pub(crate) enum TilePayloadUnsupportedReason {
         MissingTileFramingRecords, NonClosedLoopKey, NonIntraFrame,
     }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Copy, Eq, PartialEq, thiserror::Error)]
     pub(crate) enum TilePayloadMalformed {
         #[error("tile framing defect {}", .0.label())]
         FramingDefect(TileFramingDefect),
@@ -414,7 +414,7 @@ error_enums! {
         #[error("tile-group continuation starts at {actual:?}, expected {expected:?}")]
         NonContiguousTileGroups { expected: Option<u32>, actual: Option<u32> },
     }
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub(crate) enum TilePayloadBoundaryError {
         #[error("tile payload boundary rejected by resource limit: {0}")] Limit(#[from] DecodeLimitError),
         #[error("malformed tile payload boundary: {0}")] Malformed(TilePayloadMalformed),
@@ -423,6 +423,7 @@ error_enums! {
         #[error("tile payload symbol initialization failed: {0}")] Symbol(#[from] splot_core::Error),
     }
 }
+debug_as_display! { TilePayloadMalformed, TilePayloadBoundaryError, cdf::TileCdfError, coeff_state::TileCoeffStateError, general_intra_block::GeneralIntraBlockModeError, general_intra_residual::GeneralIntraResidualError, partition_traversal::TilePartitionTraversalError }
 
 crate::impl_reason_labels!(pub(crate) TilePayloadUnsupportedReason {
     MissingTileFramingRecords => "missing_tile_framing_records",

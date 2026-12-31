@@ -228,8 +228,7 @@ pub(super) fn derive_implicit_ref_map(
                 + (t_dist - DECAY_DIST_CAP).max(0)
                 + q as i32
         };
-        let area = u64::from(slot.width) * u64::from(slot.height);
-        score -= (floor_log2(area) as i32) << 5;
+        score -= (floor_log2(u64::from(slot.width) * u64::from(slot.height)) as i32) << 5;
         if !ranked[..ranked_len]
             .iter()
             .any(|r| r.order_hint == d && r.score == score && r.layer == slot.mlayer_id)
@@ -252,10 +251,15 @@ pub(super) fn derive_implicit_ref_map(
     {
         ranked[unmapped].score = 0x7fff_ffff;
     }
-    ranked[..ranked_len].sort_by_key(|r| r.score);
-    let mut ref_frame_idx: RefIdxBuf = ranked[..ranked_len]
+    for i in 1..ranked_len {
+        let mut j = i;
+        while j > 0 && ranked[j].score < ranked[j - 1].score {
+            ranked.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let mut ref_frame_idx: RefIdxBuf = ranked[..ranked_len.min(REFS_PER_FRAME)]
         .iter()
-        .take(REFS_PER_FRAME)
         .map(|r| r.index)
         .collect();
     if check_res {

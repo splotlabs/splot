@@ -69,3 +69,7 @@ macro_rules! pub_getters {
         pub_getters! { $($r)* }
     };
 }
+
+macro_rules! debug_as_display {
+    ($($t:ty),+ $(,)?) => { $(impl core::fmt::Debug for $t { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { core::fmt::Display::fmt(self, f) } })+ };
+}

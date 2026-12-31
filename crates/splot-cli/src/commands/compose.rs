@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use clap::Args;
+use clap::Error;
 use splot_core::headers::atlas_segment::AtlasModeInfo;
 use splot_core::stream_reader::TemporalUnitReader;
 use splot_decode::{
@@ -21,32 +21,43 @@ use splot_decode::{
     ThreadCount,
 };
 
+use super::arg_spec::{Kind, Spec, arg_spec, impl_spec_args};
+
 const REORDER_WINDOW: usize = 32;
 
 /// Arguments for optional atlas presentation.
-#[derive(Args, Debug)]
 pub(crate) struct ComposeArgs {
-    /// Input AV2 stream in Annex B or IVF format.
     input: PathBuf,
-    /// Write the raw composite planes to this file. Use '-' for standard output.
-    #[arg(short, long)]
     output: PathBuf,
-    /// Supply one length-framed atlas OBU from this file. Repeat for additional atlases.
-    #[arg(long, value_name = "FILE")]
     external_atlas: Vec<PathBuf>,
-    /// Select a global atlas by ID when several layouts apply to the same picture.
-    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=7))]
     atlas_id: Option<u8>,
-    /// Select the presentation resampling filter (any pic-scale ResamplingFunction name such as nearest, bilinear, lanczos3 [alias: lanczos], spline36, mitchell-netravalli, or catmull-rom).
-    #[arg(long, default_value_t = AtlasResamplingFilter::NEAREST)]
     filter: AtlasResamplingFilter,
-    /// Set the number of decoder threads.
-    #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
-    /// Set separate byte limits for one decoded frame, all pending pictures, and the compositor workspace (canvas, temporaries, scratch, and filter plans). The compositor accepts pictures within a window of 32 input temporal units.
-    #[arg(long, default_value = "268435456")]
     max_bytes: NonZeroU64,
 }
+
+const COMPOSE_SPECS: &[Spec] = &[
+    arg_spec!("input", "Input AV2 stream in Annex B or IVF format", value_name: Some("INPUT"), required: true, kind: Kind::PositionalPath),
+    arg_spec!("output", "Write the raw composite planes to this file. Use '-' for standard output", short: Some('o'), value_name: Some("OUTPUT"), required: true, kind: Kind::Path),
+    arg_spec!("external-atlas", "Supply one length-framed atlas OBU from this file. Repeat for additional atlases", value_name: Some("FILE"), kind: Kind::ManyPath),
+    arg_spec!("atlas-id", "Select a global atlas by ID when several layouts apply to the same picture", value_name: Some("ATLAS_ID"), kind: Kind::Range(0, 7)),
+    arg_spec!("filter", "Select the presentation resampling filter (any pic-scale ResamplingFunction name such as nearest, bilinear, lanczos3 [alias: lanczos], spline36, mitchell-netravalli, or catmull-rom)", value_name: Some("FILTER"), default: Some("nearest"), kind: Kind::Check(|v| v.parse::<AtlasResamplingFilter>().map(drop).map_err(|e| e.to_string()))),
+    arg_spec!("threads", "Set the number of decoder threads", value_name: Some("THREADS"), default: Some("auto"), kind: Kind::Check(|v| v.parse::<ThreadCount>().map(drop).map_err(|e| e.to_string()))),
+    arg_spec!("max-bytes", "Set separate byte limits for one decoded frame, all pending pictures, and the compositor workspace (canvas, temporaries, scratch, and filter plans). The compositor accepts pictures within a window of 32 input temporal units", value_name: Some("MAX_BYTES"), default: Some("268435456"), kind: Kind::NonZeroU64),
+];
+
+impl_spec_args!(ComposeArgs, COMPOSE_SPECS, |cmd| cmd, |m| {
+    let miss = || Error::new(clap::error::ErrorKind::MissingRequiredArgument);
+    Ok(Self {
+        input: m.path("input").ok_or_else(miss)?,
+        output: m.path("output").ok_or_else(miss)?,
+        external_atlas: m.paths("external-atlas"),
+        atlas_id: m.opt("atlas-id"),
+        filter: m.opt("filter").unwrap_or(AtlasResamplingFilter::NEAREST),
+        threads: m.opt("threads").unwrap_or(ThreadCount::Auto),
+        max_bytes: m.opt("max-bytes").unwrap_or(NonZeroU64::MIN),
+    })
+});
 
 pub(crate) fn run(args: &ComposeArgs) -> Result<ExitCode> {
     let input = File::open(&args.input)

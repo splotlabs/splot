@@ -196,11 +196,11 @@ pub(crate) fn scalar_filter_block<T: ReconSample>(
             let cls = usize::from(params.subclasses[(r / 4) * sub_cols + c / 4]);
             let coeffs = &filters[cls];
             let center = at(c as isize, r as isize);
-            let mut sum = (center << PREC_BITS) + center * coeffs[12];
+            let mut sum = (center << PREC_BITS) + center * i32::from(coeffs[12]);
             for (&(dy, dx), &coeff) in TAPS.iter().zip(coeffs) {
                 sum += (at(c as isize + dx, r as isize + dy)
                     + at(c as isize - dx, r as isize - dy))
-                    * coeff;
+                    * i32::from(coeff);
             }
             let sample = round2_i32(sum, PREC_BITS).clamp(0, max) as u16;
             out[r * params.output_stride + c] = T::try_from_u16(sample).unwrap();

@@ -36,7 +36,7 @@ pub(super) fn candidates(qindex: u32, bit_depth: u32) -> [(u8, u8); 16] {
     let q8 = qindex.saturating_sub(24 * bit_depth.saturating_sub(8));
     let scale = 1 + SCALE_QINDEX.iter().filter(|&&q| q8 >= q).count() as u8;
     let mut pairs: [(u8, u8); 16] = core::array::from_fn(|i| (i as u8 / 4, i as u8 % 4));
-    pairs.sort_by_key(|&(qc, s)| (3 - qc + s.abs_diff(scale), 3 - qc));
+    crate::sort_small_by_key(&mut pairs, |&(qc, s)| (3 - qc + s.abs_diff(scale), 3 - qc));
     pairs
 }
 

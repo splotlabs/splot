@@ -374,7 +374,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         modes: IntraModes,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let modes = part_modes(leaf, modes)?;
         self.write_y_uv_modes(leaf, modes, symbols)?;
@@ -409,7 +409,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         modes: IntraModes,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         if !self.dip_allowed(leaf, modes) {
             return match modes.dip {
@@ -437,7 +437,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         modes: IntraModes,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         if !leaf.is_chroma_part() {
             self.write_y_modes(leaf, modes, symbols)?;
@@ -452,7 +452,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         modes: IntraModes,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let neighbours = self.intra_neighbours(leaf);
         let ctx = neighbours.y_mode_index_ctx();
@@ -579,7 +579,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         modes: IntraModes,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let is_cfl = !matches!(modes.uv_mode, ChromaMode::Intra(_));
         if self.tools.lossless && self.write_dpcm_uv(symbols)? {
@@ -1098,7 +1098,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         uv_mode: ChromaMode,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let multi = matches!(uv_mode, ChromaMode::Mhccp { .. });
         if self.mhccp_allowed(leaf) {
@@ -1135,7 +1135,7 @@ impl IntraTileSyntax {
 
     fn write_cfl_alphas(
         &mut self,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
         alpha_u: i8,
         alpha_v: i8,
     ) -> Result<()> {
@@ -1190,7 +1190,7 @@ impl IntraTileSyntax {
     #[inline]
     pub(super) fn put(
         &mut self,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
         selector: TileCdfSelector,
         value: usize,
     ) -> Result<()> {
@@ -1402,7 +1402,7 @@ const fn leaf_size4(leaf: &LeafBlock) -> (usize, usize) {
     (size.num_4x4_wide(), size.num_4x4_high())
 }
 
-fn literal(symbols: &mut impl SymbolSink, value: usize, bits: u32) -> Result<()> {
+fn literal(symbols: &mut dyn SymbolSink, value: usize, bits: u32) -> Result<()> {
     symbols
         .literal(value as u32, bits)
         .map_err(rule("symbol write"))

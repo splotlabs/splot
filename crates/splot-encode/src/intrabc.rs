@@ -846,7 +846,7 @@ pub(crate) fn best_drl_for_refs(
     for (i, r) in refs.iter().enumerate() {
         order[i] = (approx_bvd_bits(bv, *r) + (i as u32) * 2, i);
     }
-    order.sort_unstable();
+    crate::sort_small(order);
     let (near, rest) = order.split_at(order.len().min(2));
     for &(_, drl) in near {
         consider(drl, &mut best)?;

@@ -262,7 +262,7 @@ impl EncoderInterTile {
                 out.push(read.mv_precision);
             }
         }
-        out.sort_unstable_by(|a, b| b.cmp(a));
+        crate::sort_small_by(&mut out, |a, b| b < a);
         out.dedup();
         out
     }

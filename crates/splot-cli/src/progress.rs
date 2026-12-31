@@ -10,7 +10,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use clap::ValueEnum;
 
 /// Time between status lines on a terminal, where each replaces the one before.
 const REDRAW_PERIOD: Duration = Duration::from_millis(500);
@@ -18,12 +17,25 @@ const REDRAW_PERIOD: Duration = Duration::from_millis(500);
 const LOG_PERIOD: Duration = Duration::from_secs(10);
 
 /// When a command shows its status line. The values have no help of their own, which would give `--help` its long layout.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(crate) enum ProgressMode {
     #[default]
     Auto,
     On,
     Off,
+}
+
+impl ProgressMode {
+    pub(crate) const VALUES: &'static [(&'static str, &'static str)] =
+        &[("auto", ""), ("on", ""), ("off", "")];
+
+    pub(crate) fn from_arg(value: Option<&str>) -> Self {
+        match value {
+            Some("on") => Self::On,
+            Some("off") => Self::Off,
+            _ => Self::Auto,
+        }
+    }
 }
 
 /// The numbers of one pass over the input.

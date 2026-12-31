@@ -30,7 +30,7 @@ use splot_parser::{FramingError, IvfRecord, Obu, ObuFacts, Parser, Unit, UnitRea
 use crate::commands::atlas::AtlasSegmentView;
 
 /// Arguments for `splot inspect`.
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub(crate) struct InspectArgs {
     /// Path to a raw AV2 Annex B bitstream or IVF-wrapped Annex B stream.
     input: PathBuf,

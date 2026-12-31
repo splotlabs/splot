@@ -293,7 +293,7 @@ pub_enums! {
         WienerNsLength { plane_ctx: usize }, WienerNsUvSym, WienerNsBase,
         #[cfg(test)] Coeff(CoeffCdfSelector),
     }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Copy, Eq, PartialEq, thiserror::Error)]
     pub enum TileCdfError {
         #[error("{array} selector {index_name}={actual} is outside 0..{max_exclusive}")]
         SelectorOutOfRange { array: TileCdfArray, index_name: CdfSelectorAxis, actual: u32, max_exclusive: u32 },

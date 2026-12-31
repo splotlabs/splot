@@ -73,15 +73,11 @@ pub(super) static LEVEL_WORD: [u32; 32] = {
 };
 
 const fn ctx_class(row: usize, col: usize) -> usize {
-    let d = row + col;
-    if d == 0 {
-        0
-    } else if d < 2 {
-        1
-    } else if d < 4 {
-        2
-    } else {
-        (d >= 6) as usize + (d >= 8) as usize
+    match row + col {
+        0 => 0,
+        1 => 1,
+        2..=3 => 2,
+        d => (d >= 6) as usize + (d >= 8) as usize,
     }
 }
 
@@ -107,46 +103,38 @@ pub(super) const fn scan_shape_offset(wi: usize, hi: usize) -> usize {
     (w - 4) * 60 + w * (h - 4)
 }
 
-struct GridScanTables {
-    scans: Box<[u32]>,
-    extents: Box<[u16]>,
-}
+type GridScanTables = (Box<[u32]>, Box<[u16]>);
 
 static GRID_TABLES: std::sync::LazyLock<GridScanTables> = std::sync::LazyLock::new(|| {
-    let classes = [
+    let mut scans = vec![0u32; 3 * GRID_SCAN_LEN].into_boxed_slice();
+    let mut extents = vec![0u16; 3 * GRID_SCAN_LEN].into_boxed_slice();
+    for (class, tc) in [
         TransformClass::TwoD,
         TransformClass::Horizontal,
         TransformClass::Vertical,
-    ];
-    let mut scans = vec![0u32; 3 * GRID_SCAN_LEN].into_boxed_slice();
-    let mut extents = vec![0u16; 3 * GRID_SCAN_LEN].into_boxed_slice();
-    for (class, &tc) in classes.iter().enumerate() {
-        let class_base = class * GRID_SCAN_LEN;
+    ]
+    .into_iter()
+    .enumerate()
+    {
         for wi in 0..SCAN_DIMS {
-            let wl = wi + 2;
-            let mask = (1usize << wl) - 1;
+            let (wl, mask) = (wi + 2, (1usize << (wi + 2)) - 1);
             for hi in 0..SCAN_DIMS {
-                let base = class_base + scan_shape_offset(wi, hi);
-                let mut extent = 0u16;
+                let (base, mut extent) = (class * GRID_SCAN_LEN + scan_shape_offset(wi, hi), 0u16);
                 for c in 0..(4 << wi) * (4 << hi) {
                     let pos = coefficient_scan_position(wi, hi, tc, c) as usize;
                     let (row, col) = (pos >> wl, pos & mask);
-                    let grid = row * LEVEL_STRIDE + col;
-                    let entry = (grid
+                    let entry = ((row * LEVEL_STRIDE + col)
                         | (ctx_class(row, col) << CTX_CLASS_SHIFT)
                         | ((pos >> 2) << 13)
                         | (c << 22)) as u32;
                     scans[base + c] = entry;
-                    let p = entry_pos(entry) as u16;
-                    if p >= extent {
-                        extent = p + 1;
-                    }
+                    extent = extent.max(entry_pos(entry) as u16 + 1);
                     extents[base + c] = extent;
                 }
             }
         }
     }
-    GridScanTables { scans, extents }
+    (scans, extents)
 });
 
 #[expect(
@@ -160,7 +148,7 @@ pub(crate) fn scan_extent(class: TransformClass, tx: &TxGeometry, eob: usize) ->
         return len;
     }
     GRID_TABLES
-        .extents
+        .1
         .get(tx_class_index(class) * GRID_SCAN_LEN + usize::from(tx.scan_offset) + eob - 1)
         .map_or(len, |&extent| usize::from(extent))
 }
@@ -178,27 +166,16 @@ pub(super) fn grid_scan(
         return Err(E::ScanWalkEobOutOfRange { eob, scan_len: len });
     }
     let start = tx_class_index(class) * GRID_SCAN_LEN + usize::from(tx.scan_offset);
-    Ok(GRID_TABLES
-        .scans
-        .get(start..start + eob)
-        .unwrap_or_default())
+    Ok(GRID_TABLES.0.get(start..start + eob).unwrap_or_default())
 }
 
 fn half_capped(mag: u32, cap: usize) -> usize {
     (mag as usize).div_ceil(2).min(cap)
 }
 
-pub(crate) const fn lf_scan_end<const CLASS: usize, const LUMA: bool>(
-    width: usize,
-    height: usize,
-) -> usize {
+pub(crate) const fn lf_scan_end<const CLASS: usize, const LUMA: bool>(w: usize, h: usize) -> usize {
     let lines = if LUMA { 2 } else { 1 };
-    match CLASS {
-        0 if LUMA => 10,
-        0 => 1,
-        1 => lines * height,
-        _ => lines * width,
-    }
+    [if LUMA { 10 } else { 1 }, lines * h, lines * w][if CLASS < 2 { CLASS } else { 2 }]
 }
 
 pub_structs! {
@@ -228,37 +205,20 @@ pub(crate) fn decode_ordinary_transform_block(
     input.parity_hiding &= !input.lossless;
     input.use_tcq &= !input.lossless;
     preflight(&input, quant.len())?;
-    match (
+    let f = match (
         input.tx_class,
         input.plane == 0,
         input.use_tcq,
         input.parity_hiding,
     ) {
-        (TwoD, true, true, _) => run::<0, true, true, false>(state, cdfs, symbols, &input, quant),
-        (TwoD, true, false, true) => {
-            run::<0, true, false, true>(state, cdfs, symbols, &input, quant)
-        }
-        (TwoD, true, false, false) => {
-            run::<0, true, false, false>(state, cdfs, symbols, &input, quant)
-        }
-        (Horizontal, true, _, true) => {
-            run::<1, true, false, true>(state, cdfs, symbols, &input, quant)
-        }
-        (Horizontal, true, _, false) => {
-            run::<1, true, false, false>(state, cdfs, symbols, &input, quant)
-        }
-        (Vertical, true, _, true) => {
-            run::<2, true, false, true>(state, cdfs, symbols, &input, quant)
-        }
-        (Vertical, true, _, false) => {
-            run::<2, true, false, false>(state, cdfs, symbols, &input, quant)
-        }
-        (TwoD, false, ..) => run::<0, false, false, false>(state, cdfs, symbols, &input, quant),
-        (Horizontal, false, ..) => {
-            run::<1, false, false, false>(state, cdfs, symbols, &input, quant)
-        }
-        (Vertical, false, ..) => run::<2, false, false, false>(state, cdfs, symbols, &input, quant),
-    }
+        (TwoD, true, true, _) => run::<true, true, true, false>,
+        (TwoD, true, false, true) => run::<true, true, false, true>,
+        (TwoD, true, false, false) => run::<true, true, false, false>,
+        (TwoD, false, ..) => run::<true, false, false, false>,
+        (Horizontal | Vertical, true, ..) => run::<false, true, false, false>,
+        (Horizontal | Vertical, false, ..) => run::<false, false, false, false>,
+    };
+    f(state, cdfs, symbols, &input, quant)
 }
 
 fn preflight(input: &CoeffTransformBlockInput<'_>, quant_len: usize) -> Result<(), E> {
@@ -286,34 +246,36 @@ fn preflight(input: &CoeffTransformBlockInput<'_>, quant_len: usize) -> Result<(
     Ok(())
 }
 
-struct Block<'a> {
-    scan: &'static [u32],
-    width_log2: u32,
-    dc: CoeffSignSourceDeriveConfig<'a>,
-    lossless: bool,
-    scan_order: bool,
-}
-
-struct BlockSummary {
-    state: NonZeroCoeffQuantState,
-    quant_end: usize,
+pub_structs! {
+    struct Block<'a> { scan: &'static [u32], width_log2: u32, dc: CoeffSignSourceDeriveConfig<'a>, lossless: bool, scan_order: bool }
+    struct BlockSummary { state: NonZeroCoeffQuantState, quant_end: usize }
 }
 
 #[inline(never)]
-fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
+fn run<const TWO_D: bool, const LUMA: bool, const TCQ: bool, const PH: bool>(
     state: &mut TileCoeffContextState,
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     input: &CoeffTransformBlockInput<'_>,
     quant: &mut [i32],
 ) -> Result<OrdinaryTransformCoefficients, E> {
+    let class = if TWO_D {
+        0
+    } else {
+        tx_class_index(input.tx_class)
+    };
+    let ph_enabled = if TWO_D {
+        PH
+    } else {
+        LUMA && input.parity_hiding
+    };
     let tx = input.start.tx();
     let width_log2 = u32::from(tx.width_log2);
-    let tx_class = [
-        TransformClass::TwoD,
-        TransformClass::Horizontal,
-        TransformClass::Vertical,
-    ][CLASS];
+    let tx_class = if TWO_D {
+        TransformClass::TwoD
+    } else {
+        input.tx_class
+    };
     let scan = grid_scan(tx_class, tx, input.start.eob_read())?;
     let lines = input.lines;
     let (above_dc, left_dc, levels, nonzero) = state.dc_lines_and_levels(input.plane)?;
@@ -339,19 +301,27 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
     let Some(&eob_entry) = scan.last() else {
         return Err(E::InvalidScanWalkEob { eob: 0 });
     };
-    let lf_end = lf_scan_end::<CLASS, LUMA>(usize::from(tx.width), usize::from(tx.height)).max(1);
+    let (w, h) = (usize::from(tx.width), usize::from(tx.height));
+    let lf_end = match (TWO_D, class) {
+        (true, _) => lf_scan_end::<0, LUMA>(w, h),
+        (_, 1) => lf_scan_end::<1, LUMA>(w, h),
+        _ => lf_scan_end::<2, LUMA>(w, h),
+    }
+    .max(1);
     let eob_index = scan.len() - 1;
     let mut rows = cdfs
         .coeff_rows_mut()
         .level_rows(usize::from(tx.size_ctx))
         .map_err(|e| E::CoeffSymbolRead(e.into()))?;
-    let eob_ctx = coeff_base_eob_ctx(eob_index, width_log2, usize::from(tx.height));
+    let eob_ctx = coeff_base_eob_ctx(eob_index, width_log2, h);
     let eob_level = read_eob_base::<LUMA>(symbols, &mut rows, eob_ctx, eob_index < lf_end) + 1;
     let mut pass = LevelPass {
         symbols: symbols.clone(),
         levels: &mut *levels,
         width_log2,
         plane: input.plane,
+        class: class as u8,
+        ph_on: ph_enabled,
         tcq: 0,
         tcq_q0: 0,
         ph: 0,
@@ -359,7 +329,7 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
         nonzero_len: 0,
     };
     let dc_level =
-        pass.levels_pass::<CLASS, LUMA, TCQ, PH>(&mut rows, scan, eob_entry, eob_level, lf_end);
+        pass.levels_pass::<TWO_D, LUMA, TCQ, PH>(&mut rows, scan, eob_entry, eob_level, lf_end);
     let dc_q0 = TCQ && pass.tcq_q0 & 1 != 0;
     let (mut owned, ph, nonzero_len) = (pass.symbols, pass.ph, pass.nonzero_len);
     let nonzero = nonzero.get(..nonzero_len).unwrap_or_default();
@@ -367,11 +337,14 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
         dc_level,
         dc_q0,
         lf_end,
-        is_hidden: PH && (ph >> 1) >= PHTHRESH,
-        sum_abs1: if PH { ph & 1 } else { 0 },
+        is_hidden: ph_enabled && (ph >> 1) >= PHTHRESH,
+        sum_abs1: if ph_enabled { ph & 1 } else { 0 },
     };
-    let result =
-        sign_pass::<CLASS, LUMA, TCQ>(cdfs, &mut owned, levels, quant, &block, facts, nonzero);
+    let result = if LUMA {
+        sign_pass::<TWO_D, true, TCQ>(cdfs, &mut owned, levels, quant, &block, facts, nonzero)
+    } else {
+        sign_pass::<true, false, false>(cdfs, &mut owned, levels, quant, &block, facts, nonzero)
+    };
     *symbols = owned;
     if result.is_err() {
         levels.fill(0);
@@ -429,36 +402,33 @@ fn read_eob_base<const LUMA: bool>(
 pub(super) const fn entry_grid(entry: u32) -> usize {
     entry as usize & LEVEL_WORDS_MASK
 }
-
 #[inline]
 pub(super) const fn entry_pos(entry: u32) -> usize {
     (((entry >> 11) & 0x3fc) | (entry & 3)) as usize
 }
-
 const fn ctx_class_of(entry: u32) -> usize {
     (entry >> CTX_CLASS_SHIFT) as usize & 3
 }
 
-struct LevelPass<'a, 'r> {
-    symbols: SymbolDecoder<'a>,
-    levels: &'r mut CoeffLevelWords,
-    width_log2: u32,
-    plane: usize,
-    tcq: usize,
-    tcq_q0: usize,
-    ph: u32,
-    nonzero: &'r mut CoeffNonzeroList,
-    nonzero_len: usize,
+pub_structs! {
+    struct LevelPass<'a, 'r> {
+        symbols: SymbolDecoder<'a>, levels: &'r mut CoeffLevelWords, width_log2: u32, plane: usize,
+        class: u8, ph_on: bool, tcq: usize, tcq_q0: usize, ph: u32,
+        nonzero: &'r mut CoeffNonzeroList, nonzero_len: usize,
+    }
 }
 
 impl LevelPass<'_, '_> {
+    #[inline]
+    fn class<const TWO_D: bool>(&self) -> usize {
+        if TWO_D { 0 } else { usize::from(self.class) }
+    }
     fn sum(&self, grid: usize, offsets: &[usize]) -> u32 {
         offsets
             .iter()
             .map(|&off| self.levels[(grid & LEVEL_WORDS_MASK) + (off & 0xff)])
             .sum()
     }
-
     fn br_ctx_from_word_sum<const LUMA: bool>(sum: u32, lf_bump: bool) -> usize {
         let mag = (sum >> 8) & 0xff;
         if !LUMA {
@@ -467,23 +437,24 @@ impl LevelPass<'_, '_> {
             half_capped(mag, MAX_BASE_BR_RANGE as usize) + if lf_bump { 7 } else { 0 }
         }
     }
-
     #[inline]
-    fn add_eob_range<const CLASS: usize, const LUMA: bool, const LF: bool>(
+    fn add_eob_range<const TWO_D: bool, const LUMA: bool, const LF: bool>(
         &mut self,
         rows: &mut CoeffLevelRows<'_>,
         is_dc: bool,
         level: u32,
     ) -> u32 {
-        let base_levels = if LF {
-            LF_NUM_BASE_LEVELS
-        } else {
-            NUM_BASE_LEVELS
-        };
-        if level <= base_levels || (LF && !LUMA) {
+        if level
+            <= if LF {
+                LF_NUM_BASE_LEVELS
+            } else {
+                NUM_BASE_LEVELS
+            }
+            || (LF && !LUMA)
+        {
             return level;
         }
-        let ctx = if LF && (!is_dc || CLASS != 0) { 7 } else { 0 };
+        let ctx = if LF && (!is_dc || !TWO_D) { 7 } else { 0 };
         #[cfg(feature = "block-evidence")]
         self.annotate_range::<LUMA, LF>(ctx);
         level
@@ -491,7 +462,6 @@ impl LevelPass<'_, '_> {
                 .symbols
                 .read_trusted(Self::range_row::<LUMA, LF>(rows, ctx))
     }
-
     #[cfg(feature = "block-evidence")]
     #[inline]
     fn annotate_range<const LUMA: bool, const LF: bool>(&self, ctx: usize) {
@@ -504,7 +474,6 @@ impl LevelPass<'_, '_> {
         };
         annotate!(self.symbols, key, "ctx", [ctx as u16, 0, 0]);
     }
-
     fn range_row<'a, const LUMA: bool, const LF: bool>(
         rows: &'a mut CoeffLevelRows<'_>,
         ctx: usize,
@@ -517,10 +486,9 @@ impl LevelPass<'_, '_> {
             row_at(rows.cdf.coeff_br(), ctx)
         }
     }
-
-    fn uv_ctx<const CLASS: usize>(&self, mag: u32) -> usize {
+    fn uv_ctx<const TWO_D: bool>(&self, mag: u32) -> usize {
         half_capped(mag, 3)
-            + if CLASS != 0 {
+            + if !TWO_D {
                 LF_SIG_COEF_CONTEXTS_2D_UV
             } else {
                 CHROMA_2D_PLANE_CONTEXT_OFFSET[self.plane.min(2)]
@@ -532,23 +500,24 @@ impl LevelPass<'_, '_> {
         reason = "measured: per-coefficient symbol read"
     )]
     #[inline(always)]
-    fn read_lf_level<const CLASS: usize, const LUMA: bool, const DC: bool, const TCQ: bool>(
+    fn read_lf_level<const TWO_D: bool, const LUMA: bool, const DC: bool, const TCQ: bool>(
         &mut self,
         rows: &mut CoeffLevelRows<'_>,
         entry: u32,
     ) -> u32 {
         let (grid, pos) = (entry_grid(entry), entry_pos(entry));
-        let offsets = &SIG_GRID[CLASS];
+        let class = self.class::<TWO_D>();
+        let offsets = &SIG_GRID[class];
         if !LUMA {
-            let count = if CLASS == 0 { 3 } else { 2 };
+            let count = if TWO_D { 3 } else { 2 };
             let mag = (self.sum(grid, &offsets[..count]) >> 8) & 0xff;
-            let ctx = self.uv_ctx::<CLASS>(mag);
+            let ctx = self.uv_ctx::<TWO_D>(mag);
             annotate!(self.symbols, "coeff_base_lf_uv", "ctx", [ctx as u16, 0, 0]);
             return self
                 .symbols
                 .read_trusted(row_at(rows.cdf.coeff_base_lf_uv(), ctx));
         }
-        let (mag, range_sum) = if CLASS == 0 {
+        let (mag, range_sum) = if TWO_D {
             let near = self.sum(grid, &offsets[..3]);
             let far = self.sum(grid, &offsets[3..]);
             (((near + far) >> 8) & 0xff, near)
@@ -558,7 +527,7 @@ impl LevelPass<'_, '_> {
             let far = self.sum(grid, &offsets[3..]);
             (((near >> 8) & 0xff) + ((third + far) & 0xff), near + third)
         };
-        let ctx = if CLASS == 0 {
+        let ctx = if TWO_D {
             if DC {
                 let (cap, off) = LF_2D_CONTEXT_CAP_AND_OFFSET[0];
                 half_capped(mag, cap) + off
@@ -566,7 +535,7 @@ impl LevelPass<'_, '_> {
                 usize::from(CTX_2D[1][ctx_class_of(entry)][mag as usize & 31]) & 31
             }
         } else {
-            let line = if CLASS == 1 {
+            let line = if class == 1 {
                 pos & ((1usize << self.width_log2) - 1)
             } else {
                 pos >> self.width_log2
@@ -590,7 +559,7 @@ impl LevelPass<'_, '_> {
         if level <= LF_NUM_BASE_LEVELS {
             return level;
         }
-        let ctx = Self::br_ctx_from_word_sum::<LUMA>(range_sum, !DC || CLASS != 0);
+        let ctx = Self::br_ctx_from_word_sum::<LUMA>(range_sum, !DC || !TWO_D);
         #[cfg(feature = "block-evidence")]
         self.annotate_range::<LUMA, true>(ctx);
         level
@@ -604,14 +573,14 @@ impl LevelPass<'_, '_> {
         reason = "measured: per-coefficient symbol read"
     )]
     #[inline(always)]
-    fn read_hf_level<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
+    fn read_hf_level<const TWO_D: bool, const LUMA: bool, const TCQ: bool>(
         &mut self,
         rows: &mut CoeffLevelRows<'_>,
         entry: u32,
     ) -> u32 {
         let grid = entry_grid(entry);
-        let count = if LUMA || CLASS == 0 { 3 } else { 2 };
-        let offsets = &SIG_GRID[CLASS];
+        let count = if LUMA || TWO_D { 3 } else { 2 };
+        let offsets = &SIG_GRID[self.class::<TWO_D>()];
         let near = self.sum(grid, &offsets[..count]);
         let far = if LUMA {
             self.sum(grid, &offsets[count..])
@@ -620,13 +589,13 @@ impl LevelPass<'_, '_> {
         };
         let mag = (near + far) & 0xff;
         let level = if !LUMA {
-            let ctx = self.uv_ctx::<CLASS>(mag);
+            let ctx = self.uv_ctx::<TWO_D>(mag);
             annotate!(self.symbols, "coeff_base_uv", "ctx", [ctx as u16, 0, 0]);
             self.symbols
                 .read_trusted(row_at(rows.cdf.coeff_base_uv(), ctx))
         } else {
             let q0 = if TCQ { self.tcq_q0 & 1 } else { 0 };
-            let row = if CLASS == 0 {
+            let row = if TWO_D {
                 let first = usize::from(CTX_2D[0][ctx_class_of(entry)][mag as usize & 31]);
                 let row_idx = (first | q0) & 31;
                 annotate!(
@@ -662,7 +631,11 @@ impl LevelPass<'_, '_> {
 
     #[expect(clippy::inline_always, reason = "measured: per-coefficient update")]
     #[inline(always)]
-    fn finish<const TCQ: bool, const PH: bool>(&mut self, entry: u32, level: u32) {
+    fn finish<const TWO_D: bool, const LUMA: bool, const TCQ: bool, const PH: bool>(
+        &mut self,
+        entry: u32,
+        level: u32,
+    ) {
         let nonzero = level != 0;
         let q0 = if TCQ { self.tcq_q0 & 1 } else { 0 };
         self.levels[entry_grid(entry)] = LEVEL_WORD[(q0 << 4) | (level as usize & 15)];
@@ -672,41 +645,41 @@ impl LevelPass<'_, '_> {
             self.tcq_q0 = (self.tcq >> 2) & 1;
             self.tcq = next_tcq_state(self.tcq, level);
         }
-        if PH {
+        if if TWO_D { PH } else { LUMA && self.ph_on } {
             let clipped = level.min(NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1);
             self.ph = (self.ph ^ (clipped & 1)) + (u32::from(level != 0) << 1);
         }
     }
 
     #[inline(never)]
-    fn hf_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
+    fn hf_pass<const TWO_D: bool, const LUMA: bool, const TCQ: bool, const PH: bool>(
         &mut self,
         mut rows: CoeffLevelRows<'_>,
         hf: &[u32],
     ) {
         for &entry in hf.iter().rev() {
-            let level = self.read_hf_level::<CLASS, LUMA, TCQ>(&mut rows, entry);
-            self.finish::<TCQ, PH>(entry, level);
+            let level = self.read_hf_level::<TWO_D, LUMA, TCQ>(&mut rows, entry);
+            self.finish::<TWO_D, LUMA, TCQ, PH>(entry, level);
         }
     }
 
     #[allow(clippy::inline_always, reason = "measured: one loop per tool set")]
     #[cfg_attr(target_arch = "x86_64", inline(never))]
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-    fn lf_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
+    fn lf_pass<const TWO_D: bool, const LUMA: bool, const TCQ: bool, const PH: bool>(
         &mut self,
         mut rows: CoeffLevelRows<'_>,
         lf: &[u32],
     ) {
         for &entry in lf.iter().rev() {
-            let level = self.read_lf_level::<CLASS, LUMA, false, TCQ>(&mut rows, entry);
-            self.finish::<TCQ, PH>(entry, level);
+            let level = self.read_lf_level::<TWO_D, LUMA, false, TCQ>(&mut rows, entry);
+            self.finish::<TWO_D, LUMA, TCQ, PH>(entry, level);
         }
     }
 
     #[expect(clippy::inline_always, reason = "measured: one loop per tool set")]
     #[inline(always)]
-    fn levels_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
+    fn levels_pass<const TWO_D: bool, const LUMA: bool, const TCQ: bool, const PH: bool>(
         &mut self,
         rows: &mut CoeffLevelRows<'_>,
         scan: &[u32],
@@ -716,50 +689,49 @@ impl LevelPass<'_, '_> {
     ) -> u32 {
         let eob_index = scan.len() - 1;
         let eob_level = if eob_index < lf_end {
-            self.add_eob_range::<CLASS, LUMA, true>(rows, eob_index == 0, eob_level)
+            self.add_eob_range::<TWO_D, LUMA, true>(rows, eob_index == 0, eob_level)
         } else {
-            self.add_eob_range::<CLASS, LUMA, false>(rows, false, eob_level)
+            self.add_eob_range::<TWO_D, LUMA, false>(rows, false, eob_level)
         };
         if eob_index == 0 {
             return eob_level;
         }
-        self.finish::<TCQ, PH>(eob_entry, eob_level);
+        self.finish::<TWO_D, LUMA, TCQ, PH>(eob_entry, eob_level);
         if lf_end < eob_index {
-            self.hf_pass::<CLASS, LUMA, TCQ, PH>(rows.reborrow(), &scan[lf_end..eob_index]);
+            self.hf_pass::<TWO_D, LUMA, TCQ, PH>(rows.reborrow(), &scan[lf_end..eob_index]);
         }
         let end = lf_end.min(eob_index);
         if end > 1 {
-            self.lf_pass::<CLASS, LUMA, TCQ, PH>(rows.reborrow(), &scan[1..end]);
+            self.lf_pass::<TWO_D, LUMA, TCQ, PH>(rows.reborrow(), &scan[1..end]);
         }
-        if PH && (self.ph >> 1) >= PHTHRESH {
+        if (if TWO_D { PH } else { LUMA && self.ph_on }) && (self.ph >> 1) >= PHTHRESH {
             let count = if LUMA {
                 5
-            } else if CLASS == 0 {
+            } else if TWO_D {
                 3
             } else {
                 2
             };
-            let mag = self.sum(entry_grid(scan[0]), &SIG_GRID[CLASS][..count]) & 0xff;
+            let mag = self.sum(
+                entry_grid(scan[0]),
+                &SIG_GRID[self.class::<TWO_D>()][..count],
+            ) & 0xff;
             self.symbols
                 .read_trusted(row_at(rows.cdf.coeff_base_ph(), half_capped(mag, 4)))
         } else {
-            self.read_lf_level::<CLASS, LUMA, true, TCQ>(rows, scan[0])
+            self.read_lf_level::<TWO_D, LUMA, true, TCQ>(rows, scan[0])
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct SignFacts {
-    dc_level: u32,
-    dc_q0: bool,
-    lf_end: usize,
-    is_hidden: bool,
-    sum_abs1: u32,
+pub_structs! {
+    #[derive(Clone, Copy)]
+    struct SignFacts { dc_level: u32, dc_q0: bool, lf_end: usize, is_hidden: bool, sum_abs1: u32 }
 }
 
 #[expect(clippy::inline_always, reason = "measured: one loop per tool set")]
 #[inline(always)]
-fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
+fn sign_pass<const TWO_D: bool, const LUMA: bool, const TCQ: bool>(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     levels: &mut CoeffLevelWords,
@@ -768,11 +740,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
     facts: SignFacts,
     nonzero: &[u32],
 ) -> Result<BlockSummary, E> {
-    let tx_class = [
-        TransformClass::TwoD,
-        TransformClass::Horizontal,
-        TransformClass::Vertical,
-    ][CLASS];
+    let tx_class = block.dc.tx_class;
     let plane = if LUMA { 0 } else { block.dc.plane.max(1) };
     let scan = block.scan;
     let eob = scan.len();
@@ -813,10 +781,11 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         let pos = entry_pos(scan_entry);
         let (level, tcq_q0) = ((word >> 16) & 0xff, word >> Q0_BIT != 0);
         let axis_cdf = LUMA
-            && match CLASS {
-                1 => (pos & col_mask) == 0,
-                2 => (pos >> wl) == 0,
-                _ => false,
+            && !TWO_D
+            && match tx_class {
+                TransformClass::Horizontal => (pos & col_mask) == 0,
+                TransformClass::Vertical => (pos >> wl) == 0,
+                TransformClass::TwoD => false,
             };
         let sign = if axis_cdf {
             let entry = CoeffScanEntry::new(scan_index, pos, pos >> wl, pos & col_mask);

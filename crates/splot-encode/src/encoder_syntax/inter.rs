@@ -1530,7 +1530,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         is_inter: bool,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let allowed = if is_inter {
             self.inter_allowed(leaf)
@@ -1593,7 +1593,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         skip: bool,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         if self.leaf_segment_skip() {
             if !skip {
@@ -1637,7 +1637,7 @@ impl IntraTileSyntax {
     pub fn write_inter_modes(
         &mut self,
         leaf: &LeafBlock,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<Vec<MotionVector>> {
         let state = self.inter_ref()?;
         let motion = state.planned.as_ref().ok_or(NO_INTER_LEAF)?.motion;
@@ -1648,7 +1648,7 @@ impl IntraTileSyntax {
     pub(crate) fn write_inter_modes_and_mvds(
         &mut self,
         leaf: &LeafBlock,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let state = self.inter_ref()?;
         let motion = state.planned.as_ref().ok_or(NO_INTER_LEAF)?.motion;
@@ -1734,7 +1734,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         motion: EncoderMotion,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         if self.leaf_segment_forces_globalmv() {
             self.check_segment_forced_globalmv(motion)?;
@@ -1753,7 +1753,7 @@ impl IntraTileSyntax {
 
     pub(super) fn put_mode_elements(
         &mut self,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
         coded: ModeSymbols,
     ) -> Result<()> {
         for &(selector, value) in &coded.list {
@@ -1790,7 +1790,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         motion: EncoderMotion,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         self.put_mode_symbols(leaf, motion, symbols)?;
         let mvds = motion.coded_mvds();
@@ -1820,7 +1820,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         prediction: InterPrediction,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<bool> {
         let modes = match prediction {
             InterPrediction::Single(modes) if modes.ref_frame == self.reference_count() => {
@@ -1871,7 +1871,7 @@ impl IntraTileSyntax {
     pub fn write_interp_filter(
         &mut self,
         leaf: &LeafBlock,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let state = self.inter_ref()?;
         let motion = state.planned.as_ref().ok_or(NO_INTER_LEAF)?.motion;
@@ -1883,7 +1883,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         motion: EncoderMotion,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<bool> {
         if let EncoderMotion::Warp(warp) = motion {
             let tile = &self.inter_ref()?.tile;

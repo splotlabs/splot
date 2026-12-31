@@ -41,7 +41,7 @@ impl IntraTileSyntax {
         node: PartitionNode,
         partition: Partition,
         intra: bool,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         if !self.codes_region_type(node, partition)? {
             return Err(EncoderSyntaxError::Unsupported(

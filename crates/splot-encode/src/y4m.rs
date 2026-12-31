@@ -18,7 +18,7 @@ const MAX_HEADER_LEN: usize = 4096;
 const UNSTATED_COLORSPACE: &str = "420";
 
 /// Errors of the Y4M reader.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum Y4mError {
     /// Reading the input failed.

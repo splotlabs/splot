@@ -54,7 +54,7 @@ impl IntraTileSyntax {
     /// Returns [`EncoderSyntaxError::Rule`] on symbol write failure.
     #[cold]
     #[inline(never)]
-    pub fn write_bru_mode(&mut self, mode: BruMode, symbols: &mut impl SymbolSink) -> Result<()> {
+    pub fn write_bru_mode(&mut self, mode: BruMode, symbols: &mut dyn SymbolSink) -> Result<()> {
         let row = self.tile_row(TileCdfSelector::BruMode)?;
         symbols
             .symbol(row, Symbol::new(mode as u8))

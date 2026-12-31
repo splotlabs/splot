@@ -69,7 +69,7 @@ impl PaletteSearch {
             };
             len += 1;
         }
-        colors[..len].sort_unstable();
+        crate::sort_small(&mut colors[..len]);
         let mut unique = [0u16; PALETTE_COLORS];
         let mut ulen = 0usize;
         for &c in &colors[..len] {
@@ -178,7 +178,7 @@ impl PaletteSearch {
                 }
             }
         }
-        colors[..size].sort_unstable();
+        crate::sort_small(&mut colors[..size]);
         if runs.len() == size {
             return Some(palette(colors, size));
         }
@@ -200,7 +200,7 @@ impl PaletteSearch {
                     *color = ((sum + count / 2) / count) as u16;
                 }
             }
-            colors[..size].sort_unstable();
+            crate::sort_small(&mut colors[..size]);
             if colors[..size] == prev[..size] {
                 break;
             }

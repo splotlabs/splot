@@ -17,11 +17,12 @@ pub type Y4mResult<T> = core::result::Result<T, Y4mError>;
 macro_rules! y4m_errors {
     ($($v:ident ($vd:literal, $($err:tt)+) { $( $(#[$fa:meta])* $f:ident: $t:ty => $fd:literal),+ $(,)? }),+ $(,)?) => {
         /// Errors reported by the source-backed Y4M writer.
-        #[derive(Debug, thiserror::Error)]
+        #[derive(thiserror::Error)]
         #[non_exhaustive]
         pub enum Y4mError {
             $(#[doc = $vd] #[error($($err)+)] $v { $(#[doc = $fd] $(#[$fa])* $f: $t),+ }),+
         }
+        impl core::fmt::Debug for Y4mError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { core::fmt::Display::fmt(self, f) } }
     };
 }
 y4m_errors! {

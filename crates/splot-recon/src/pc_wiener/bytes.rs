@@ -57,11 +57,11 @@ pub(super) static BYTE_CLASSES: LazyLock<Vec<ByteClasses>> = LazyLock::new(|| {
         .collect()
 });
 
-fn unit_weights(coeffs: &[i32; 13]) -> Option<[u32; 16]> {
+fn unit_weights(coeffs: &[i16; 13]) -> Option<[u32; 16]> {
     let taps = &coeffs[..PC_WIENER_CONFIG.len()];
-    let center = -taps.iter().sum::<i32>();
-    let positive: i32 = taps.iter().map(|&c| c.max(0)).sum();
-    let negative: i32 = taps.iter().map(|&c| (-c).max(0)).sum();
+    let center = -taps.iter().map(|&c| i32::from(c)).sum::<i32>();
+    let positive: i32 = taps.iter().map(|&c| i32::from(c).max(0)).sum();
+    let negative: i32 = taps.iter().map(|&c| (-i32::from(c)).max(0)).sum();
     if positive > 128 || negative > 128 {
         return None;
     }
@@ -71,7 +71,7 @@ fn unit_weights(coeffs: &[i32; 13]) -> Option<[u32; 16]> {
         Some((dy, dx)) => PC_WIENER_CONFIG
             .iter()
             .position(|&pair| pair == (dy, dx) || pair == (-dy, -dx))
-            .map(|pair| taps[pair]),
+            .map(|pair| i32::from(taps[pair])),
     };
     let mut units = [0; 16];
     for (slot, pair) in units.iter_mut().zip(UNIT_TAPS) {
@@ -304,8 +304,8 @@ mod tests {
         for (set, classes) in BYTE_CLASSES.iter().enumerate() {
             for (id, coeffs) in PC_WIENER_FILTERS[set].iter().enumerate() {
                 let taps = &coeffs[..PC_WIENER_CONFIG.len()];
-                let pos: i32 = taps.iter().map(|&c| c.max(0)).sum();
-                let neg: i32 = taps.iter().map(|&c| (-c).max(0)).sum();
+                let pos: i32 = taps.iter().map(|&c| i32::from(c).max(0)).sum();
+                let neg: i32 = taps.iter().map(|&c| (-i32::from(c)).max(0)).sum();
                 assert_eq!(
                     classes.fits >> id & 1 == 1,
                     pos <= 128 && neg <= 128,
@@ -368,11 +368,11 @@ mod tests {
                                     [(col as isize + 3 + dx) as usize],
                             )
                         };
-                        let sum = tap(0, 0) * (128 + coeffs[12])
+                        let sum = tap(0, 0) * (128 + i32::from(coeffs[12]))
                             + PC_WIENER_CONFIG
                                 .iter()
                                 .zip(coeffs)
-                                .map(|(&(dy, dx), &coeff)| coeff * (tap(dy, dx) + tap(-dy, -dx)))
+                                .map(|(&(dy, dx), &c)| i32::from(c) * (tap(dy, dx) + tap(-dy, -dx)))
                                 .sum::<i32>();
                         assert_eq!(
                             output[row * width + col],

@@ -210,7 +210,7 @@ impl StreamingFilterState {
             let (mut lr_source_blocks, mut lr_plane_ends) = (Vec::new(), [0usize; 2]);
             for (p, raw_sb) in per_plane_raw.into_iter().enumerate() {
                 let mut sb = final_filters::filter_lr_source_blocks_for_bru(raw_sb, bru_modes.as_deref(), subsampling)?;
-                sb.sort_unstable_by_key(|b| (b.y, b.x));
+                final_filters::sort_lr_source_blocks(&mut sb);
                 lr_source_blocks.extend(sb);
                 if p < 2 { lr_plane_ends[p] = lr_source_blocks.len(); }
             }

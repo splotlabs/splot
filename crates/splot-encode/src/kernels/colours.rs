@@ -418,7 +418,7 @@ mod tests {
         fn nearest_simd_matches_scalar(
             mut colors in prop::collection::vec(prop_oneof![90u16..100, 0u16..1024], 0..=8),
         ) {
-            colors.sort_unstable();
+            crate::sort_small(&mut colors);
             check_nearest(&(0..=255).collect::<Vec<u8>>(), &colors);
             check_nearest(&(0..=1023).collect::<Vec<u16>>(), &colors);
         }

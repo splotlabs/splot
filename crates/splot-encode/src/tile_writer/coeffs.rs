@@ -469,7 +469,7 @@ fn write_golomb(symbols: &mut impl SymbolSink, x: u32, pred_level: u32) -> Resul
 )]
 #[inline(always)]
 pub(crate) fn write_symbol(
-    symbols: &mut impl SymbolSink,
+    symbols: &mut (impl SymbolSink + ?Sized),
     cdf: &mut [u16],
     value: usize,
 ) -> Result<()> {

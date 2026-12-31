@@ -3,65 +3,56 @@
 
 //! § 7.13.3.19 8-bit warp of an interior 8x8 section in byte lanes.
 
+use std::sync::LazyLock;
+
+#[cfg(target_arch = "aarch64")]
+use super::WARPED_TAPS;
 use super::{
-    ProjectedCenter, WARP_FILTER_CENTER, WARP_FILTER_TAPS, WARPED_FILTERS, WARPED_TAPS,
-    WARPEDDIFF_PREC_BITS, WarpPredictBlockParams, WarpShear, two_tap_phase,
+    ProjectedCenter, WARP_FILTER_CENTER, WARP_FILTER_TAPS, WARPED_FILTERS, WARPEDDIFF_PREC_BITS,
+    WarpPredictBlockParams, WarpShear, two_tap_phase,
 };
 use crate::PlaneSlice;
 use crate::format::ReconSample;
 
-const fn rows(even_odd: bool) -> [[u8; WARP_FILTER_TAPS]; 512] {
-    let mut table = [[0; WARP_FILTER_TAPS]; 512];
-    let mut row = 0;
-    while row < WARPED_FILTERS.len() {
-        let mut tap = 0;
-        while tap < WARP_FILTER_TAPS {
-            let source = if even_odd {
-                (tap % 4) * 2 + tap / 4
-            } else {
-                tap
-            };
-            table[row][tap] = WARPED_FILTERS[row][source] as u8;
-            tap += 1;
-        }
-        row += 1;
+fn build_rows(even_odd: bool) -> Box<[[u8; WARP_FILTER_TAPS]; 512]> {
+    let mut table = Box::new([[0u8; WARP_FILTER_TAPS]; 512]);
+    for (dst, src) in table.iter_mut().zip(&WARPED_FILTERS) {
+        *dst = core::array::from_fn(|t| src[if even_odd { (t % 4) * 2 + t / 4 } else { t }] as u8);
     }
     table
 }
 
-pub(super) static EVEN_ODD: [[u8; WARP_FILTER_TAPS]; 512] = rows(true);
+pub(super) static EVEN_ODD: LazyLock<Box<[[u8; WARP_FILTER_TAPS]; 512]>> =
+    LazyLock::new(|| build_rows(true));
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(super) static NATURAL: [[u8; WARP_FILTER_TAPS]; 512] = rows(false);
+pub(super) static NATURAL: LazyLock<Box<[[u8; WARP_FILTER_TAPS]; 512]>> =
+    LazyLock::new(|| build_rows(false));
 
 const _: () = {
+    const GROUPS: [[usize; 4]; 6] = [
+        [0, 2, 8, 8],
+        [4, 6, 8, 8],
+        [1, 3, 8, 8],
+        [5, 7, 8, 8],
+        [0, 2, 4, 6],
+        [1, 3, 5, 7],
+    ];
     let mut row = 0;
-    while row < WARPED_TAPS.len() {
-        let taps = &WARPED_TAPS[row];
-        if row < WARPED_FILTERS.len() {
-            assert!(
-                taps[0] + taps[1] + taps[2] + taps[3] + taps[4] + taps[5] + taps[6] + taps[7]
-                    == 128
-            );
+    while row < WARPED_FILTERS.len() {
+        let taps = &WARPED_FILTERS[row];
+        let (mut sum, mut k, mut g) = (0i16, 0, 0);
+        while k < WARP_FILTER_TAPS {
+            (sum, k) = (sum + taps[k] as i16, k + 1);
         }
-        let groups = [
-            [0, 2, 8, 8],
-            [4, 6, 8, 8],
-            [1, 3, 8, 8],
-            [5, 7, 8, 8],
-            [0, 2, 4, 6],
-            [1, 3, 5, 7],
-        ];
-        let mut g = 0;
+        assert!(sum == 128);
         while g < 6 {
-            let (mut pos, mut neg, mut m) = (0, 0, 0);
+            let (mut pos, mut neg, mut m) = (0i16, 0i16, 0);
             while m < 4 {
-                if groups[g][m] < 8 {
-                    let t = taps[groups[g][m]];
-                    if t > 0 {
-                        pos += t;
-                    } else {
-                        neg += t;
-                    }
+                let idx = GROUPS[g][m];
+                if idx < 8 {
+                    let t = taps[idx] as i16;
+                    pos += if t > 0 { t } else { 0 };
+                    neg += if t < 0 { t } else { 0 };
                 }
                 m += 1;
             }
@@ -459,9 +450,10 @@ pub(super) mod avx2 {
         let first = key(sx4.wrapping_sub(7 * beta).wrapping_sub(4 * alpha));
         let mut keys = column_keys(first, step(alpha));
         let row_step = _mm256_set1_epi32(step(beta));
+        let even_odd = &**EVEN_ODD;
         let mut source_at = window.column;
         let mut next_row = || {
-            let (taps_a, taps_b) = filters::<SHARED>(&EVEN_ODD, keys);
+            let (taps_a, taps_b) = filters::<SHARED>(even_odd, keys);
             keys = _mm256_add_epi32(keys, row_step);
             let source = window
                 .rows
@@ -499,9 +491,10 @@ pub(super) mod avx2 {
         let zero = _mm256_setzero_si256();
         let first = key(sy4.wrapping_sub(4 * delta).wrapping_sub(4 * gamma));
         let mut keys = column_keys(first, step(gamma));
+        let natural = &**NATURAL;
         let row_step = _mm256_set1_epi32(step(delta));
         core::array::from_fn(|row| {
-            let (near, far) = filters::<SHARED>(&NATURAL, keys);
+            let (near, far) = filters::<SHARED>(natural, keys);
             keys = _mm256_add_epi32(keys, row_step);
             let low = _mm256_unpacklo_epi16(near, far);
             let high = _mm256_unpackhi_epi16(near, far);
@@ -719,8 +712,9 @@ mod neon {
     fn mla_rows(t: Neon, window: &Window<'_>, alpha: i32, beta: i32, sx4: i32) -> [int16x8_t; 15] {
         let columns: [uint8x16_t; 4] = COLUMN_PAIRS.map(|lanes| u8x16::load_array(t, lanes).into());
         let bias = vdupq_n_s32(128 * 128);
+        let even_odd = &**EVEN_ODD;
         horizontal(t, window, [alpha, beta], sx4, |source, keys| {
-            let filter = |column| filter(&EVEN_ODD, keys, column);
+            let filter = |column| filter(even_odd, keys, column);
             let taps: [int8x16_t; 4] = if alpha == 0 {
                 [vcombine_s8(filter(0), filter(0)); 4]
             } else {
@@ -746,8 +740,9 @@ mod neon {
     fn sdot_rows(t: Neon, window: &Window<'_>, alpha: i32, beta: i32, sx4: i32) -> [int16x8_t; 15] {
         let windows: [uint8x16_t; 3] = WINDOWS.map(|lanes| u8x16::load_array(t, lanes).into());
         let bias = vdupq_n_s32(128 * 128);
+        let natural = &**NATURAL;
         horizontal(t, window, [alpha, beta], sx4, |source, keys| {
-            let filter = |column| filter(&NATURAL, keys, column);
+            let filter = |column| filter(natural, keys, column);
             let words = vreinterpretq_s32_s8;
             let taps: [[int8x16_t; 2]; 2] = if alpha == 0 {
                 let taps = words(vcombine_s8(filter(0), filter(0)));
@@ -784,6 +779,7 @@ mod neon {
             [vzip1q_s16(a, b), vzip2q_s16(a, b)]
         });
         let (column_step, row_step) = (step(gamma), step(delta));
+        let warped_taps = &**WARPED_TAPS;
         let mut row_key =
             core::hint::black_box(key(sy4.wrapping_sub(4 * delta).wrapping_sub(4 * gamma)));
         core::array::from_fn(|row| {
@@ -792,7 +788,7 @@ mod neon {
             let filter = |column: u32| -> int32x4_t {
                 let key = first.wrapping_add(column.wrapping_mul(column_step));
                 let taps: int16x8_t =
-                    i16x8::load_array_ref(t, &WARPED_TAPS[(key >> 23) as usize]).into();
+                    i16x8::load_array_ref(t, &warped_taps[(key >> 23) as usize]).into();
                 vreinterpretq_s32_s16(taps)
             };
             let weights: [[int16x8_t; 2]; 4] = if gamma == 0 {

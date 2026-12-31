@@ -124,7 +124,7 @@ impl<T: ReconSample> TileSamples<T> {
             (xx - yy) * i64::from(cos) + 2 * xy * i64::from(sin)
         };
         let mut plain = Direction::MODES;
-        plain.sort_by_key(|&mode| Direction::of(mode).map(change));
+        crate::sort_small_by_key(&mut plain, |&mode| Direction::of(mode).map(change));
         let exact = (0..56)
             .map(Direction)
             .min_by_key(|&direction| change(direction));

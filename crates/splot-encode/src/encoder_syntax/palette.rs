@@ -137,7 +137,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         modes: IntraModes,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         if modes.y_mode != IntraMode::Dc || !self.palette_allowed(leaf) {
             return match modes.palette {
@@ -187,7 +187,7 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] without a planned leaf or for a symbol
     /// write failure.
-    pub fn write_palette_tokens(&mut self, symbols: &mut impl SymbolSink) -> Result<()> {
+    pub fn write_palette_tokens(&mut self, symbols: &mut dyn SymbolSink) -> Result<()> {
         let Some(planned) = self.planned_palette()? else {
             return Ok(());
         };
@@ -229,7 +229,7 @@ impl IntraTileSyntax {
     /// `cols x rows` samples are coded.
     fn write_color_map(
         &mut self,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
         map: &[u8],
         (w, h): (usize, usize),
         (cols, rows): (usize, usize),
@@ -307,7 +307,7 @@ impl IntraTileSyntax {
 
 /// Writes the ascending colors `rest` that are not in the palette cache
 /// (§ 5.20.8.1).
-fn write_new_colors(symbols: &mut impl SymbolSink, rest: &[u32], bits: u32) -> Result<()> {
+fn write_new_colors(symbols: &mut dyn SymbolSink, rest: &[u32], bits: u32) -> Result<()> {
     let Some(&first) = rest.first() else {
         return Ok(());
     };
@@ -352,7 +352,7 @@ pub(super) fn unit_map<'a>(
 }
 
 /// § 4.11.13 `NS(n)` of `value`.
-fn write_uniform(symbols: &mut impl SymbolSink, value: u32, n: usize) -> Result<()> {
+fn write_uniform(symbols: &mut dyn SymbolSink, value: u32, n: usize) -> Result<()> {
     let n = n as u32;
     let bits = u32::BITS - n.leading_zeros();
     let m = (1 << bits) - n;
@@ -364,7 +364,7 @@ fn write_uniform(symbols: &mut impl SymbolSink, value: u32, n: usize) -> Result<
     }
 }
 
-fn literal(symbols: &mut impl SymbolSink, value: u32, bits: u32) -> Result<()> {
+fn literal(symbols: &mut dyn SymbolSink, value: u32, bits: u32) -> Result<()> {
     symbols.literal(value, bits).map_err(rule("symbol write"))
 }
 

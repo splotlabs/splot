@@ -18,6 +18,7 @@ use crate::encoder_syntax::{
     AMVD_STEPS, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock,
     PartitionNode, TileEnd, TileRecon, TransformBlock, TxPartition, WarpModel, only_type,
 };
+use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig, SymbolSink};
 use crate::write::WriteError;
@@ -52,7 +53,7 @@ pub(crate) const PARTITIONS: [Partition; 10] = [
 ];
 
 /// Error from the key-frame tile writer.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub(crate) enum TileWriterError {
     #[error("unsupported key-frame tile feature: {0}")]
     Unsupported(&'static str),
@@ -260,7 +261,7 @@ impl KeyFrameTileWriter {
     /// Single-pass direct superblock write driven by `fast`.
     pub(crate) fn write_fast_superblock<T>(
         &mut self,
-        fast: impl FnOnce(&mut Walk<'_, SymbolEncoder>, PartitionNode) -> Result<T>,
+        fast: impl FnOnce(&mut Walk<'_>, PartitionNode) -> Result<T>,
     ) -> Result<T> {
         let root = self
             .next_superblock_root()
@@ -710,13 +711,49 @@ fn count_coded_type(prediction: InterPrediction, tile_edge: bool, references: us
     CODED_TYPES.set(counts);
 }
 
+/// Either the final [`SymbolEncoder`] or a trial [`RateSink`]; erased to
+/// `&mut dyn SymbolSink` for non-coefficient syntax while keeping hot
+/// coefficient coding statically specialized.
+pub(crate) enum TileSink<'a> {
+    Encoder(&'a mut SymbolEncoder),
+    Rate(&'a mut RateSink),
+}
+
+impl TileSink<'_> {
+    pub(crate) fn as_dyn(&mut self) -> &mut dyn SymbolSink {
+        match self {
+            Self::Encoder(sink) => *sink,
+            Self::Rate(sink) => *sink,
+        }
+    }
+
+    fn rate(&self) -> u64 {
+        match self {
+            Self::Encoder(_) => 0,
+            Self::Rate(sink) => sink.bits.0,
+        }
+    }
+}
+
+impl<'a> From<&'a mut SymbolEncoder> for TileSink<'a> {
+    fn from(sink: &'a mut SymbolEncoder) -> Self {
+        Self::Encoder(sink)
+    }
+}
+
+impl<'a> From<&'a mut RateSink> for TileSink<'a> {
+    fn from(sink: &'a mut RateSink) -> Self {
+        Self::Rate(sink)
+    }
+}
+
 /// One syntax pass over a tile: the facade, a symbol sink, and the filter
 /// state. The final pass codes into the [`SymbolEncoder`] with the filters; an
 /// RD trial prices into a rate sink without them, because the filter syntax
 /// does not depend on the trial and the filter state does not roll back.
-pub(crate) struct Walk<'a, S> {
+pub(crate) struct Walk<'a> {
     pub(crate) syntax: &'a mut IntraTileSyntax,
-    pub(crate) sink: &'a mut S,
+    pub(crate) sink: TileSink<'a>,
     filters: Option<&'a mut filters::TileFilters>,
     /// Whether the walk has written a nonzero coefficient.
     pub(crate) coded: bool,
@@ -743,16 +780,46 @@ pub(crate) fn leaf_distortion(syntax: &IntraTileSyntax, blocks: &[TransformBlock
     Ok(distortion)
 }
 
-impl<'a, S: SymbolSink> Walk<'a, S> {
+impl<'a> Walk<'a> {
     /// A trial pass that skips the filter syntax.
-    pub(crate) fn trial(syntax: &'a mut IntraTileSyntax, sink: &'a mut S) -> Self {
+    pub(crate) fn trial(syntax: &'a mut IntraTileSyntax, sink: impl Into<TileSink<'a>>) -> Self {
         Self {
             syntax,
-            sink,
+            sink: sink.into(),
             filters: None,
             coded: false,
             rival: None,
             distortion: None,
+        }
+    }
+
+    fn write_coeffs(
+        &mut self,
+        tx: &TransformBlock,
+        levels: &[i32],
+        eob_u_nonzero: bool,
+        known_eob: Option<usize>,
+        grid_cache: Option<&mut Option<crate::encoder_syntax::CoeffLevels>>,
+    ) -> Result<usize> {
+        match &mut self.sink {
+            TileSink::Encoder(sink) => coeffs::write_coeffs_with_eob_in(
+                self.syntax,
+                *sink,
+                tx,
+                levels,
+                eob_u_nonzero,
+                known_eob,
+                grid_cache,
+            ),
+            TileSink::Rate(sink) => coeffs::write_coeffs_with_eob_in(
+                self.syntax,
+                *sink,
+                tx,
+                levels,
+                eob_u_nonzero,
+                known_eob,
+                grid_cache,
+            ),
         }
     }
 
@@ -781,7 +848,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
     /// Writes loop-restoration unit syntax for `root` when tile filters are attached.
     pub(crate) fn write_lr_units(&mut self, root: PartitionNode) -> Result<()> {
         if let Some(filters) = self.filters.as_deref_mut() {
-            filters.write_lr_units(self.syntax, self.sink, root)?;
+            filters.write_lr_units(self.syntax, self.sink.as_dyn(), root)?;
         }
         Ok(())
     }
@@ -805,7 +872,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 let superblock = node.dimensions()?.0 == self.syntax.superblock_size4() * 4;
                 for (root, tree) in [(luma_root, luma), (chroma_root, chroma)] {
                     if superblock && let Some(filters) = self.filters.as_deref_mut() {
-                        filters.write_lr_units(self.syntax, self.sink, root)?;
+                        filters.write_lr_units(self.syntax, self.sink.as_dyn(), root)?;
                     }
                     self.write_node(root, tree, coder)?;
                 }
@@ -867,7 +934,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         };
         if intra || self.syntax.codes_region_type(node, kind)? {
             self.syntax
-                .write_region_type(node, kind, intra, self.sink)?;
+                .write_region_type(node, kind, intra, self.sink.as_dyn())?;
         }
         Ok(())
     }
@@ -889,7 +956,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         partition: Partition,
     ) -> Result<()> {
         self.syntax
-            .write_partition_with_options(node, options, partition, self.sink)
+            .write_partition_with_options(node, options, partition, self.sink.as_dyn())
             .map_err(|error| match error {
                 EncoderSyntaxError::Unsupported(reason) => TileWriterError::Partition {
                     partition,
@@ -1099,16 +1166,16 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             stats[1] += u64::from(self.syntax.leaf_segment_globalmv());
             CODED_EXT_SEG.set(stats);
         }
-        self.syntax.write_segment_id_pre_skip(leaf, self.sink)?;
-        self.syntax.write_is_inter(leaf, false, self.sink)?;
-        self.syntax.write_use_intrabc(leaf, None, self.sink)?;
-        self.syntax.write_segment_id(leaf, false, self.sink)?;
+        let sink = self.sink.as_dyn();
+        self.syntax.write_segment_id_pre_skip(leaf, sink)?;
+        self.syntax.write_is_inter(leaf, false, sink)?;
+        self.syntax.write_use_intrabc(leaf, None, sink)?;
+        self.syntax.write_segment_id(leaf, false, sink)?;
         if let Some(filters) = self.filters.as_deref_mut() {
-            filters.write_leaf_syntax(self.syntax, self.sink, leaf, false)?;
+            filters.write_leaf_syntax(self.syntax, sink, leaf, false)?;
         }
-        self.syntax.write_intra_modes(leaf, modes, self.sink)?;
-        self.syntax.write_palette_tokens(self.sink)?;
-        let sink = &mut *self.sink;
+        self.syntax.write_intra_modes(leaf, modes, sink)?;
+        self.syntax.write_palette_tokens(sink)?;
         self.syntax
             .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                 coeffs::write_symbol(sink, cdf, value)
@@ -1126,9 +1193,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 continue;
             }
             let known_eob = (!self.syntax.uses_fsc(tx)).then_some(*eob);
-            *eob = coeffs::write_coeffs_with_eob_in(
-                self.syntax,
-                self.sink,
+            *eob = self.write_coeffs(
                 tx,
                 lvls,
                 tx.plane == 2 && eob_u != 0,
@@ -1201,18 +1266,19 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             stats[1] += u64::from(self.syntax.leaf_segment_globalmv());
             CODED_EXT_SEG.set(stats);
         }
-        self.syntax.write_segment_id_pre_skip(leaf, self.sink)?;
-        self.syntax.write_is_inter(leaf, true, self.sink)?;
-        self.syntax.write_skip_txfm(leaf, skip, self.sink)?;
-        self.syntax.write_segment_id(leaf, skip, self.sink)?;
+        let sink = self.sink.as_dyn();
+        self.syntax.write_segment_id_pre_skip(leaf, sink)?;
+        self.syntax.write_is_inter(leaf, true, sink)?;
+        self.syntax.write_skip_txfm(leaf, skip, sink)?;
+        self.syntax.write_segment_id(leaf, skip, sink)?;
         if let Some(filters) = self.filters.as_deref_mut() {
-            filters.write_leaf_syntax(self.syntax, self.sink, leaf, skip)?;
+            filters.write_leaf_syntax(self.syntax, sink, leaf, skip)?;
         }
-        self.syntax.write_inter_modes_and_mvds(leaf, self.sink)?;
-        self.syntax.write_interp_filter(leaf, self.sink)?;
+        self.syntax.write_inter_modes_and_mvds(leaf, sink)?;
+        self.syntax.write_interp_filter(leaf, sink)?;
         self.challenge(blocks)?;
         if !skip {
-            let sink = &mut *self.sink;
+            let sink = self.sink.as_dyn();
             self.syntax
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
@@ -1270,16 +1336,16 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             stats[1] += u64::from(self.syntax.leaf_segment_globalmv());
             CODED_EXT_SEG.set(stats);
         }
-        self.syntax.write_segment_id_pre_skip(leaf, self.sink)?;
-        self.syntax.write_is_inter(leaf, false, self.sink)?;
-        self.syntax.write_use_intrabc(leaf, Some(skip), self.sink)?;
-        self.syntax.write_segment_id(leaf, skip, self.sink)?;
+        let sink = self.sink.as_dyn();
+        self.syntax.write_segment_id_pre_skip(leaf, sink)?;
+        self.syntax.write_is_inter(leaf, false, sink)?;
+        self.syntax.write_use_intrabc(leaf, Some(skip), sink)?;
+        self.syntax.write_segment_id(leaf, skip, sink)?;
         if let Some(filters) = self.filters.as_deref_mut() {
-            filters.write_leaf_syntax(self.syntax, self.sink, leaf, skip)?;
+            filters.write_leaf_syntax(self.syntax, sink, leaf, skip)?;
         }
-        self.syntax.write_intrabc_modes(leaf, modes, self.sink)?;
+        self.syntax.write_intrabc_modes(leaf, modes, sink)?;
         if !skip {
-            let sink = &mut *self.sink;
             self.syntax
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
@@ -1346,9 +1412,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         let mut coeff_grid = self.syntax.residual.coeff_grid.take();
         let mut eob_u = 0;
         for ((tx, lvls), eob) in blocks.iter().zip(&levels).zip(&mut eobs) {
-            *eob = coeffs::write_coeffs_with_eob_in(
-                self.syntax,
-                self.sink,
+            *eob = self.write_coeffs(
                 tx,
                 lvls,
                 tx.plane == 2 && eob_u != 0,

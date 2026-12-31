@@ -315,7 +315,14 @@ fn staged_search(
     let mut parts = trial.parts();
     let helped = parts.share_search(inputs.preset, (lambda, levels.as_ref()), limits);
     let (preset, levels) = (inputs.preset, levels.as_ref());
-    let search = search_guided_with_memo(&mut trial, root, preset, lambda, levels, &mut memo);
+    let search = search_guided_with_memo(
+        &mut trial as &mut dyn SharesShapes<'_>,
+        root,
+        preset,
+        lambda,
+        levels,
+        &mut memo,
+    );
     let result = run_search(helped.as_ref(), search);
     trial.parts().end_tasks();
     coder.first_pass = first_pass;
@@ -537,8 +544,8 @@ struct SinglePassWalk<'a, 'b> {
     record: bool,
 }
 
-fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
-    walk: &mut Walk<'_, S>,
+fn write_fast_node(
+    walk: &mut Walk<'_>,
     state: &mut SinglePassWalk<'_, '_>,
     node: PartitionNode,
     is_chroma_sdp: bool,
@@ -605,7 +612,7 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
     walk.write_partition_with_options(node, options, partition)?;
     if partition != Partition::None && walk.syntax.codes_region_type(node, partition)? {
         walk.syntax
-            .write_region_type(node, partition, false, walk.sink)?;
+            .write_region_type(node, partition, false, walk.sink.as_dyn())?;
     }
 
     if partition == Partition::None {
@@ -1658,7 +1665,7 @@ fn rank_trial(
     let slot = same.unwrap_or(TRIALS - 1);
     if candidate.0 < cost(&ranked[slot]) {
         ranked[slot] = Some(candidate);
-        ranked.sort_by_key(cost);
+        crate::sort_small_by_key(ranked, cost);
     }
 }
 

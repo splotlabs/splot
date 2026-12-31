@@ -3,6 +3,8 @@
 
 //! AV2 § 7.13.3.19 block-warp and § 7.13.3.20 extended-warp prediction kernels.
 
+use std::sync::LazyLock;
+
 use fearless_simd::{
     i16x8, i16x16, i32x4, i32x8, i64x2, prelude::*, u8x16, u8x32, u16x8, u16x16, u64x2,
 };
@@ -981,6 +983,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
             }
             return Ok(());
         }
+        let taps = &**WARPED_TAPS;
         splot_core::in_scope!(simd, {
             if shear.alpha == 0
                 && shear.beta == 0
@@ -999,7 +1002,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
                     simd,
                     splot_core::simd::lanes_from_fn(
                         #[inline(always)]
-                        |col| warp_taps(simd, projected.sx4 + shear.alpha * (col as i32 - 4)),
+                        |col| warp_taps(simd, taps, projected.sx4 + shear.alpha * (col as i32 - 4)),
                     ),
                 );
                 for row in row_range {
@@ -1011,7 +1014,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
                 for row in row_range {
                     let sx = projected.sx4 + shear.beta * (row as i32 - 7);
                     let span = warp_span(simd, &samples[base + row * stride..], 0);
-                    intermediate[row] = horizontal_row(simd, span, sx, shear.alpha).into();
+                    intermediate[row] = horizontal_row(simd, taps, span, sx, shear.alpha).into();
                 }
             }
         });
@@ -1288,6 +1291,7 @@ fn build_intermediate<S: Simd>(
     row_range: core::ops::Range<usize>,
     intermediate: &mut Intermediate,
 ) {
+    let taps = &**WARPED_TAPS;
     splot_core::in_scope!(simd, {
         let first_col = projected.x4_int.saturating_sub(7);
         let columns = clamped_columns(simd, reference.width(), first_col, [first_x, last_x]);
@@ -1307,28 +1311,40 @@ fn build_intermediate<S: Simd>(
         }
         for idx in row_range {
             let sx = projected.sx4 + shear.beta * (idx as i32 - 7);
-            intermediate[idx] = horizontal_row(simd, spans[idx], sx, shear.alpha).into();
+            intermediate[idx] = horizontal_row(simd, taps, spans[idx], sx, shear.alpha).into();
         }
     });
 }
 
 #[inline(always)]
-fn horizontal_row<S: Simd>(simd: S, [lo, hi]: [i16x8<S>; 2], sx: i32, alpha: i32) -> i16x8<S> {
+fn horizontal_row<S: Simd>(
+    simd: S,
+    taps: &WarpedTaps,
+    [lo, hi]: [i16x8<S>; 2],
+    sx: i32,
+    alpha: i32,
+) -> i16x8<S> {
     let sum = if alpha == 0 {
-        tap_sum(sliding_windows(lo, hi), &uniform_weights(simd, sx))
+        tap_sum(sliding_windows(lo, hi), &uniform_weights(simd, taps, sx))
     } else {
-        sheared_sum(simd, [lo, hi], sx, alpha)
+        sheared_sum(simd, taps, [lo, hi], sx, alpha)
     };
     round_intermediate(sum)
 }
 
 #[inline(always)]
-fn sheared_sum<S: Simd>(simd: S, [lo, hi]: [i16x8<S>; 2], sx: i32, alpha: i32) -> i32x8<S> {
+fn sheared_sum<S: Simd>(
+    simd: S,
+    taps: &WarpedTaps,
+    [lo, hi]: [i16x8<S>; 2],
+    sx: i32,
+    alpha: i32,
+) -> i32x8<S> {
     #[cfg(not(target_arch = "x86_64"))]
     {
         let windows = sliding_windows(lo, hi);
         let column = |col: usize| {
-            let taps = warp_taps(simd, sx + alpha * (col as i32 - 4)).widen();
+            let taps = warp_taps(simd, taps, sx + alpha * (col as i32 - 4)).widen();
             let window = windows[col].widen();
             window.0 * taps.0 + window.1 * taps.1
         };
@@ -1339,7 +1355,7 @@ fn sheared_sum<S: Simd>(simd: S, [lo, hi]: [i16x8<S>; 2], sx: i32, alpha: i32) -
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let taps = |col: usize| warp_taps(simd, sx + alpha * (col as i32 - 4));
+        let taps = |col: usize| warp_taps(simd, taps, sx + alpha * (col as i32 - 4));
         let near = lo.combine(lo.slide::<4>(hi));
         let far = hi.combine(hi.slide::<4>(hi));
         let quad = |col, windows: i16x16<S>| {
@@ -1434,15 +1450,18 @@ fn build_output<S: Simd>(
     round1: u32,
     mut store: impl FnMut(usize, i32x8<S>) -> Result<()>,
 ) -> Result<()> {
+    let taps = &**WARPED_TAPS;
     #[cfg(target_arch = "aarch64")]
     if shear.gamma == 0
         && shear.delta != 0
         && let Some(neon) = simd.level().as_neon()
     {
         for row in 0..WARPED_BLOCK_SIZE {
-            let taps = &WARPED_TAPS[filter_index(projected.sy4 + shear.delta * (row as i32 - 4))];
-            let sum =
-                i32x8::load_array(simd, neon_warp::uniform_rows(neon, intermediate, row, taps));
+            let row_taps = &taps[filter_index(projected.sy4 + shear.delta * (row as i32 - 4))];
+            let sum = i32x8::load_array(
+                simd,
+                neon_warp::uniform_rows(neon, intermediate, row, row_taps),
+            );
             store(row, (sum + (1i32 << (round1 - 1))) >> round1)?;
         }
         return Ok(());
@@ -1450,13 +1469,16 @@ fn build_output<S: Simd>(
     let weights = |offset| {
         splot_core::in_scope!(simd, {
             if shear.gamma == 0 {
-                uniform_weights(simd, projected.sy4 + offset)
+                uniform_weights(simd, taps, projected.sy4 + offset)
             } else {
                 column_weights(
                     simd,
                     core::array::from_fn(|col| {
-                        let phase = projected.sy4 + shear.gamma * (col as i32 - 4);
-                        warp_taps(simd, phase + offset)
+                        warp_taps(
+                            simd,
+                            taps,
+                            projected.sy4 + shear.gamma * (col as i32 - 4) + offset,
+                        )
                     }),
                 )
             }
@@ -1495,11 +1517,11 @@ fn column_weights<S: Simd>(simd: S, columns: [i16x8<S>; WARPED_BLOCK_SIZE]) -> T
 }
 
 #[inline(always)]
-fn uniform_weights<S: Simd>(simd: S, phase: i32) -> TapWeights<S> {
+fn uniform_weights<S: Simd>(simd: S, warped_taps: &WarpedTaps, phase: i32) -> TapWeights<S> {
     #[cfg(target_arch = "x86_64")]
-    return tap_pairs(simd, warp_taps(simd, phase));
+    return tap_pairs(simd, warp_taps(simd, warped_taps, phase));
     #[cfg(not(target_arch = "x86_64"))]
-    WARPED_TAPS[filter_index(phase)].map(|tap| i16x8::splat(simd, tap))
+    warped_taps[filter_index(phase)].map(|tap| i16x8::splat(simd, tap))
 }
 
 #[inline(always)]
@@ -1526,6 +1548,7 @@ fn tap_sum<S: Simd>(rows: [i16x8<S>; WARP_FILTER_TAPS], weights: &TapWeights<S>)
 mod neon_warp {
     use super::Intermediate;
     use core::arch::aarch64::*;
+
     use fearless_simd::{Neon, SimdBase, SimdCombine, SimdFrom, i16x8, i32x4};
 
     #[inline]
@@ -1747,23 +1770,19 @@ fn warped_filter_row(phase: i32) -> &'static [i8; WARP_FILTER_TAPS] {
     &WARPED_FILTERS[offset as usize]
 }
 
-static WARPED_TAPS: [[i16; WARP_FILTER_TAPS]; 512] = {
-    let mut taps = [[0; WARP_FILTER_TAPS]; 512];
-    let mut row = 0;
-    while row < WARPED_FILTERS.len() {
-        let mut tap = 0;
-        while tap < WARP_FILTER_TAPS {
-            taps[row][tap] = WARPED_FILTERS[row][tap] as i16;
-            tap += 1;
-        }
-        row += 1;
+type WarpedTaps = [[i16; WARP_FILTER_TAPS]; 512];
+
+static WARPED_TAPS: LazyLock<Box<WarpedTaps>> = LazyLock::new(|| {
+    let mut taps = Box::new([[0i16; WARP_FILTER_TAPS]; 512]);
+    for (dst, src) in taps.iter_mut().zip(&WARPED_FILTERS) {
+        *dst = src.map(i16::from);
     }
     taps
-};
+});
 
 #[inline(always)]
-fn warp_taps<S: Simd>(simd: S, phase: i32) -> i16x8<S> {
-    i16x8::load_array_ref(simd, &WARPED_TAPS[filter_index(phase)])
+fn warp_taps<S: Simd>(simd: S, warped_taps: &WarpedTaps, phase: i32) -> i16x8<S> {
+    i16x8::load_array_ref(simd, &warped_taps[filter_index(phase)])
 }
 
 #[inline(always)]
@@ -1773,7 +1792,7 @@ fn filter_index(phase: i32) -> usize {
     debug_assert!(
         (0..WARPED_FILTERS.len() as i32).contains(&((phase + BIAS) >> WARPEDDIFF_PREC_BITS))
     );
-    ((phase + BIAS) as u32 >> WARPEDDIFF_PREC_BITS) as usize & (WARPED_TAPS.len() - 1)
+    ((phase + BIAS) as u32 >> WARPEDDIFF_PREC_BITS) as usize & 511
 }
 
 fn project_pair(w: &[i32; 6], sx: i32, sy: i32, context: &'static str) -> Result<(i64, i64)> {

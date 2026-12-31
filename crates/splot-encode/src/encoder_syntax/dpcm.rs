@@ -135,7 +135,7 @@ impl IntraTileSyntax {
     /// `use_dpcm_y` of the planned leaf, and whether it is set.
     #[cold]
     #[inline(never)]
-    pub(super) fn write_use_dpcm_y(&mut self, symbols: &mut impl SymbolSink) -> Result<bool> {
+    pub(super) fn write_use_dpcm_y(&mut self, symbols: &mut dyn SymbolSink) -> Result<bool> {
         let dpcm = self.dpcm_leaf[0].is_some();
         self.put(symbols, TileCdfSelector::UseDpcmY, dpcm.into())?;
         Ok(dpcm)
@@ -144,7 +144,7 @@ impl IntraTileSyntax {
     /// `dpcm_mode_y` of the planned DPCM luma (§ 5.20.5.5).
     #[cold]
     #[inline(never)]
-    pub(super) fn write_dpcm_mode_y(&mut self, symbols: &mut impl SymbolSink) -> Result<()> {
+    pub(super) fn write_dpcm_mode_y(&mut self, symbols: &mut dyn SymbolSink) -> Result<()> {
         let direction = self.dpcm_leaf[0].ok_or(DPCM_MODE)?;
         self.put(
             symbols,
@@ -157,7 +157,7 @@ impl IntraTileSyntax {
     /// and whether it is set.
     #[cold]
     #[inline(never)]
-    pub(super) fn write_dpcm_uv(&mut self, symbols: &mut impl SymbolSink) -> Result<bool> {
+    pub(super) fn write_dpcm_uv(&mut self, symbols: &mut dyn SymbolSink) -> Result<bool> {
         let dpcm = self.dpcm_leaf[1];
         self.put(symbols, TileCdfSelector::UseDpcmUv, dpcm.is_some().into())?;
         if let Some(direction) = dpcm {

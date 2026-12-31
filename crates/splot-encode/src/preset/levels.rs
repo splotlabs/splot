@@ -230,7 +230,7 @@ pub enum LeafRefine {
 }
 
 /// A preset field override that [`PresetParams::set`] rejects.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PresetError {
     /// No [`PresetParams`] field has this name.
     #[error("unknown preset field `{name}`; valid fields: {}", PresetParams::FIELDS.join(", "))]

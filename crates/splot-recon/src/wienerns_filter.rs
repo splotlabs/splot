@@ -146,6 +146,7 @@ pub fn wiener_ns_filter_luma_block_padded_cells_into_with<T: ReconSample>(
     )
 }
 
+#[inline(never)]
 fn wiener_ns_filter_luma_block_padded_layout_into<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],

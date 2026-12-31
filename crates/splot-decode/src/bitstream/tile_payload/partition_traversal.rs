@@ -82,7 +82,7 @@ error_enums! {
     pub enum DecodeBlockPart { Shared, LumaPart, ChromaPart { y_mode: IntraYMode, angle_delta_y: i8 } }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum TilePartitionTraversalUnsupported { ReadLoopRestoration }
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub enum TilePartitionTraversalError {
         #[error("partition traversal allocation failed: {0}")] Allocation(#[from] std::collections::TryReserveError),
         #[error("partition traversal rejected by resource limit: {0}")] Limit(#[from] DecodeLimitError),

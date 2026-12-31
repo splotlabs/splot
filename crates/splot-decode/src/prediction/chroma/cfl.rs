@@ -101,10 +101,10 @@ pred_fns! {
                     if let Some(direction) = multi {
                         let geometry = MhccpGeometry::new(workspace, planes[0].0, block, neighbours)?;
                         let layout = geometry.layout(block, direction.value());
-                        splot_core::with_simd!(backend, simd => geometry.gather_luma(backend, simd, &luma, block, &layout, &mut scratch.cfl_luma_ac))?;
+                        gather_mhccp_luma_with(backend, &geometry, &luma, block, &layout, &mut scratch.cfl_luma_ac)?;
                         Err((geometry, layout))
                     } else {
-                        let start = splot_core::with_simd!(backend, simd => edges.gather(backend, simd, &luma, planes, block, &mut scratch.cfl_luma_ac))?;
+                        let start = gather_cfl_luma_with(backend, &mut edges, &luma, planes, block, &mut scratch.cfl_luma_ac)?;
                         Ok((edges.average_q3(backend, block, neighbours)?, start))
                     }
                 }};
@@ -119,6 +119,14 @@ pred_fns! {
         for &plane in planes { linear.reconstruct(backend, workspace, plane, cfl_prediction, residual)?; }
         Ok(())
     };
+
+    #[inline(never)]
+    fn gather_cfl_luma_with[P: CflLaneSample](backend: SimdBackend, edges: &mut CflLumaEdges, luma: &CflLuma<'_, P>, planes: &[CflPlane<'_>], block: CflBlock, luma_ac: &mut Vec<i16>) -> Res<usize> =>
+        splot_core::with_simd!(backend, simd => edges.gather(backend, simd, luma, planes, block, luma_ac));
+
+    #[inline(never)]
+    fn gather_mhccp_luma_with[P: CflLaneSample](backend: SimdBackend, geometry: &MhccpGeometry, luma: &CflLuma<'_, P>, block: CflBlock, layout: &MhccpLayout, luma_ac: &mut Vec<i16>) -> Res<()> =>
+        splot_core::with_simd!(backend, simd => geometry.gather_luma(backend, simd, luma, block, layout, luma_ac));
 
     #[inline(never)]
     fn reconstruct_mhccp_planes[T: ReconSample](backend: SimdBackend, scratch: &mut GeneralIntraReconScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, planes: &[CflPlane<'_>], block: CflBlock, geometry: MhccpGeometry, layout: MhccpLayout) -> Res<()> => {
@@ -171,7 +179,11 @@ pred_fns! {
         cfl_predict_block(backend, models[1], luma, width, v, v_stride)
     };
 
-    #[inline]
+    #[inline(never)]
+    fn cfl_predict_rows_with[P: CflLaneSample](backend: SimdBackend, model: [i32; 4], luma: &[i16], width: usize, out: &mut [P], stride: usize) =>
+        splot_core::with_simd!(backend, simd => cfl_predict_rows(simd, model, luma, width, out, stride));
+
+    #[inline(never)]
     fn cfl_predict_block[T: ReconSample](backend: SimdBackend, model: [i32; 4], luma: &[i16], width: usize, out: &mut [T], stride: usize) -> Res<()> => {
         let height = luma.len() / width.max(1);
         if !((width == 4 && height.is_multiple_of(2)) || (width > 0 && width.is_multiple_of(8)))
@@ -182,8 +194,8 @@ pred_fns! {
             if let Some(o) = T::u16_slice_mut(&mut *out) { cfl_predict_u16(token, model, luma, width, o, stride); return Ok(()); }
             if let Some(o) = T::u8_slice_mut(&mut *out) { cfl_predict_u8(token, model, luma, width, o, stride); return Ok(()); }
         }
-        if let Some(o) = T::u16_slice_mut(out) { splot_core::with_simd!(backend, simd => cfl_predict_rows(simd, model, luma, width, o, stride)); }
-        else if model[3] <= i32::from(u8::MAX) && let Some(o) = T::u8_slice_mut(out) { splot_core::with_simd!(backend, simd => cfl_predict_rows(simd, model, luma, width, o, stride)); }
+        if let Some(o) = T::u16_slice_mut(out) { cfl_predict_rows_with(backend, model, luma, width, o, stride); }
+        else if model[3] <= i32::from(u8::MAX) && let Some(o) = T::u8_slice_mut(out) { cfl_predict_rows_with(backend, model, luma, width, o, stride); }
         else { return Err(err("CfL sample storage")); }
         Ok(())
     };
@@ -321,6 +333,7 @@ impl LinearCfl<'_> {
             Ok(true)
         };
 
+        #[inline(never)]
         fn reconstruct[T: ReconSample](&self, backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, (plane_id, coeffs, neighbours): CflPlane<'_>, staged: &mut Vec<T>, residual: &mut ResidualWorkspace) -> Res<()> => {
             let CflBlock { x, y, width, height, size, bit_depth, .. } = self.block;
             if bit_depth == workspace.info().bit_depth() {
@@ -443,12 +456,8 @@ impl CflLumaEdges {
                     lane += 1;
                 }
             }
-            let ([sum_x, sum_xx], sums) = splot_core::with_simd!(backend, simd => {
-                let x = i32x8::from_slice(simd, &picked);
-                let sums = |v: i32x8<_>| { let (lo, hi) = simd.split_i32x8(v); simd.reduce_sum_i32x4(lo + hi) };
-                let y = chroma.map(|c| i32x8::from_slice(simd, &c));
-                ([sums(x), sums(x * x)], y.map(|y| [sums(y), sums(x * y)]))
-            });
+            let mut sums = [[0i32; 2]; N];
+            let [sum_x, sum_xx] = Self::alpha_dot(backend, &picked, &chroma, &mut sums);
             let divide = |n: i32| n >> count.trailing_zeros();
             let der = sum_xx - divide(sum_x * sum_x);
             for (model, [sum_y, sum_xy]) in models.iter_mut().zip(sums) {
@@ -457,6 +466,14 @@ impl CflLumaEdges {
             }
             Ok(models)
         };
+
+        #[inline(never)]
+        fn alpha_dot(backend: SimdBackend, picked: &[i32; NUM_REF_SAM_CFL], chroma: &[[i32; NUM_REF_SAM_CFL]], out: &mut [[i32; 2]]) -> [i32; 2] => splot_core::with_simd!(backend, simd => {
+            let x = i32x8::from_slice(simd, picked);
+            let sums = |v: i32x8<_>| { let (lo, hi) = simd.split_i32x8(v); simd.reduce_sum_i32x4(lo + hi) };
+            for (dst, c) in out.iter_mut().zip(chroma) { let y = i32x8::from_slice(simd, c); *dst = [sums(y), sums(x * y)]; }
+            [sums(x), sums(x * x)]
+        });
     }
 }
 

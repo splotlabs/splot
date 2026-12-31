@@ -66,7 +66,7 @@ test_fns! {
         assert_tile_payload_error(&expected, ByteOffset::new(124));
         for threads in [2, 3, 4, 8, 10] {
             let actual = err_at(threads);
-            assert_eq!((format!("{actual:?}"), actual.to_string()), (format!("{expected:?}"), expected.to_string()));
+            assert_eq!(actual.to_string(), expected.to_string()); assert_tile_payload_error(&actual, ByteOffset::new(124));
         }
     }
 

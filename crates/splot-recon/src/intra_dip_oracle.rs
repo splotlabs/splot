@@ -32,7 +32,8 @@ pub(crate) fn spec_dip(
     for i in 0..8 {
         for j in 0..8 {
             let ws = &splot_tables::tables::loop_restoration::DIP_WEIGHTS[mode][i * 8 + j];
-            let v = (((0..11).map(|k| ws[k] * f[k]).sum::<i32>() + 512) >> 10).clamp(0, max);
+            let v =
+                (((0..11).map(|k| i32::from(ws[k]) * f[k]).sum::<i32>() + 512) >> 10).clamp(0, max);
             if tr {
                 grid[j][i] = v;
             } else {

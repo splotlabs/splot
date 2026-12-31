@@ -245,7 +245,7 @@ impl IntraTileSyntax {
     pub fn write_segment_id_pre_skip(
         &mut self,
         leaf: &LeafBlock,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         if self
             .segments
@@ -262,7 +262,7 @@ impl IntraTileSyntax {
     fn write_segment_id_pre_skip_cold(
         &mut self,
         leaf: &LeafBlock,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         if leaf.is_chroma_part() {
             let segment = self
@@ -291,7 +291,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         skip: bool,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let Some(segments) = self.segments.as_mut() else {
             return Ok(());
@@ -325,7 +325,7 @@ impl IntraTileSyntax {
     fn write_coded_segment_id(
         &mut self,
         leaf: &LeafBlock,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let (rows, cols) = (self.tile.0.start, self.tile.1.start);
         let (r, c) = (leaf.row4(), leaf.col4());
@@ -396,7 +396,7 @@ impl IntraTileSyntax {
         &mut self,
         (r, c, n4w, n4h): (usize, usize, usize, usize),
         (use_pred, pred_ctx): (bool, usize),
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<bool> {
         let cdf = self.tile_row(TileCdfSelector::SegmentIdPredicted { ctx: pred_ctx })?;
         symbols
@@ -418,7 +418,7 @@ impl IntraTileSyntax {
         &mut self,
         ctx: usize,
         diff: i32,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let ext = diff >= 8;
         let ext_cdf = self.tile_row(TileCdfSelector::SegIdExtFlag { ctx })?;

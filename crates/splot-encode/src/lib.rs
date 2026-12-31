@@ -59,6 +59,47 @@ pub(crate) fn test_simd_backend() -> splot_core::simd::SimdBackend {
     simd_backend().expect("supported host SIMD backend")
 }
 
+/// Stable in-place sort for small slices (`<= ~64` items) without pulling in
+/// `core::slice::sort`'s multi-kilobyte driftsort monomorphization per type.
+#[inline]
+pub(crate) fn sort_small_by<T>(slice: &mut [T], mut less: impl FnMut(&T, &T) -> bool) {
+    for i in 1..slice.len() {
+        let mut j = i;
+        while j > 0 && less(&slice[j], &slice[j - 1]) {
+            slice.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn sort_small_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
+    sort_small_by(slice, |a, b| key(a) < key(b));
+}
+
+#[inline]
+pub(crate) fn sort_small<T: Ord>(slice: &mut [T]) {
+    sort_small_by(slice, |a, b| a < b);
+}
+
+macro_rules! debug_as_display {
+    ($($t:ty),+ $(,)?) => {
+        $(impl core::fmt::Debug for $t {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                core::fmt::Display::fmt(self, f)
+            }
+        })+
+    };
+}
+debug_as_display!(
+    Error,
+    headers::EncoderHeaderError,
+    PresetError,
+    tile_writer::TileWriterError,
+    encoder_syntax::EncoderSyntaxError,
+    y4m::Y4mError,
+);
+
 mod bridge;
 mod bru;
 pub mod cancel;

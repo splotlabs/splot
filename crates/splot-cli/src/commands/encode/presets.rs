@@ -15,7 +15,7 @@ use splot_encode::preset::{
 use splot_encode::{Preset, PresetParams};
 
 /// Arguments for `splot encode presets`.
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub(super) struct PresetsArgs {
     /// Preset to show, 0 to 10.
     #[arg(default_value_t = Preset::default().get(), value_parser = value_parser!(u8).range(0..=i64::from(Preset::MAX)))]

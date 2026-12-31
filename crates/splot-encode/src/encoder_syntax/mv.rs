@@ -164,7 +164,7 @@ pub(super) fn write_mvds(
     state: (&mut TileCdfSubset, &mut CdfJournal),
     coding: MvdCoding,
     mvds: &[MotionVector],
-    sink: &mut impl SymbolSink,
+    sink: &mut dyn SymbolSink,
 ) -> Result<()> {
     let config = MvReadConfig::inter(coding.precision);
     write_mvds_with(state, (coding, config), mvds, sink)
@@ -175,7 +175,7 @@ pub(super) fn write_mvds_with(
     (cdfs, journal): (&mut TileCdfSubset, &mut CdfJournal),
     (coding, config): (MvdCoding, MvReadConfig),
     mvds: &[MotionVector],
-    sink: &mut impl SymbolSink,
+    sink: &mut dyn SymbolSink,
 ) -> Result<()> {
     if mvds.is_empty() {
         return Ok(());
@@ -275,7 +275,7 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for differences `read_mv` cannot code,
     /// including a derived sign the target does not have, or a write failure.
-    pub fn write_mvds(&mut self, mvds: &[MotionVector], sink: &mut impl SymbolSink) -> Result<()> {
+    pub fn write_mvds(&mut self, mvds: &[MotionVector], sink: &mut dyn SymbolSink) -> Result<()> {
         let state = self.inter_ref()?;
         let motion = state
             .planned_motion()

@@ -342,7 +342,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         skip: Option<bool>,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let contexts = self
             .inter
@@ -386,7 +386,7 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         modes: IntrabcModes,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let refs = self.intrabc_stack(leaf)?;
         self.write_intrabc_with_refs(leaf, modes, &refs, symbols)
@@ -397,7 +397,7 @@ impl IntraTileSyntax {
         leaf: &LeafBlock,
         modes: IntrabcModes,
         refs: &IntrabcRefMvs,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut dyn SymbolSink,
     ) -> Result<()> {
         let reference = *refs.get(modes.drl).ok_or(NO_INTRABC)?;
         let tile = &self.inter_ref()?.tile;
@@ -501,7 +501,7 @@ fn lower_to_whole(pred: MotionVector) -> MotionVector {
     )
 }
 
-fn literal(symbols: &mut impl SymbolSink, value: u32, bits: u32) -> Result<()> {
+fn literal(symbols: &mut dyn SymbolSink, value: u32, bits: u32) -> Result<()> {
     symbols.literal(value, bits).map_err(rule("symbol write"))
 }
 

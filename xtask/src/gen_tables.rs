@@ -360,12 +360,10 @@ fn render_module(
         let rust_name = decl.0.to_ascii_uppercase();
         let elem_ty = match rust_name.as_str() {
             "GDF_ALPHA" => "u16",
-            "GDF_WEIGHT" => "i16",
-            "PC_WIENER_LUT_TO_CLASS"
-            | "PC_WIENER_SUB_CLASSIFY"
-            | "PC_WIENER_SUB_CLASSIFY2"
-            | "QUANTIZER_MATRIX" => "u8",
+            "GDF_WEIGHT" | "DIP_WEIGHTS" | "PC_WIENER_FILTERS" => "i16",
+            n if n.starts_with("PC_WIENER_") || n == "QUANTIZER_MATRIX" => "u8",
             "WARPED_FILTERS" | "IST_4X4_KERNEL" | "IST_8X8_KERNEL" => "i8",
+            n if n.ends_with("_ERROR") => "i8",
             _ if module == "cdf" => "u16",
             _ => "i32",
         };

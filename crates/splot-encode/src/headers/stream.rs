@@ -719,7 +719,7 @@ impl FrameTiles {
 }
 
 /// Error from the encoder header builders.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum EncoderHeaderError {
     /// A frame dimension is outside `1..=65536` (§ 5.4.1).
