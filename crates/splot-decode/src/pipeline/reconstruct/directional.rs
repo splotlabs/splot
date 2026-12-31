@@ -94,6 +94,7 @@ def_fns! {
         })
     };
 
+    #[inline(never)]
     pub(crate) fn reconstruct_one_sided_ibp_luma_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, p_angle: u16, primary_far: usize, primary_filter: OneSidedEdgeFilter, secondary: IbpSecondary, av: IntraEdgeAvailability) -> Res => {
         let (wid, hgt) = (tg.size.width(), tg.size.height());
         let zone1 = p_angle < 90;
@@ -141,6 +142,7 @@ def_fns! {
         Ok(if vert { IntraDirectionalAngleEdges::above(edge) } else { IntraDirectionalAngleEdges::left(edge) })
     };
 
+    #[inline(never)]
     pub(crate) fn reconstruct_cardinal_mrl_luma_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, dir: IntraCardinalDirection, mrl: OneSidedMrl, av: IntraEdgeAvailability) -> Res => {
         let blend = mrl.secondary_mrl && (tg.size.width() != 4 || tg.size.height() != 4);
         if blend {
@@ -240,6 +242,7 @@ def_fns! {
         })
     };
 
+    #[inline(never)]
     pub(crate) fn reconstruct_middle_luma_mrl_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, p_angle: u16, mrl: OneSidedMrl, is_sb_boundary: bool, av: IntraEdgeAvailability) -> Res => {
         let blend = mrl.secondary_mrl && (tg.size.width() != 4 || tg.size.height() != 4);
         if blend {

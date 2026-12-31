@@ -13,7 +13,7 @@ use super::{
 };
 
 error_enums! {
-    #[derive(Clone, Copy, Debug, thiserror::Error)]
+    #[derive(Clone, Copy, thiserror::Error)]
     pub enum BlockSymbolTraceReadError {
         #[error("block-symbol trace CDF selection failed: {0}")] Cdf(#[from] TileCdfError),
         #[error("block-symbol trace read failed: {0}")] Symbol(#[from] CoreError),

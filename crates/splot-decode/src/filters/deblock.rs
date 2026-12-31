@@ -488,7 +488,7 @@ def_fns! {
         deblock_adaptive_filter_strength(lvl, SIDE_THRESHOLDS[deblock_side_threshold_index(lvl, bit_depth)], bit_depth);
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub(crate) enum DeblockError {
     #[error("deblocking MI ({row}, {col}) is not covered by any decoded block")]
     UncoveredMi { row: usize, col: usize },

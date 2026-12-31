@@ -57,7 +57,7 @@ pub_enums! {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub(crate) enum ResidualParseError {
     #[error(transparent)]
     Plan(#[from] ResidualPlanError),

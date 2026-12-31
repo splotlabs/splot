@@ -14,7 +14,14 @@ use crate::limits::DecodeLimitError;
 /// A specialized [`Result`](core::result::Result) for decode context operations.
 pub type Result<T> = core::result::Result<T, DecodeError>;
 const _: () = assert!(core::mem::size_of::<DecodeError>() <= 3 * core::mem::size_of::<usize>());
-debug_as_display! { DecodeError, DecoderStateError, DecodeHeaderStateError, DecodeReferenceStateError, DecodeOutputError, DecodeLimitError }
+debug_as_display! {
+    DecodeError, DecoderStateError, DecodeHeaderStateError, DecodeReferenceStateError,
+    DecodeOutputError, DecodeLimitError, crate::DecodeFrameHashMismatch,
+    crate::residual::pipeline::ResidualPlanError, crate::residual::pipeline::ResidualParseError,
+    crate::filters::deblock::DeblockError, crate::filters::ccso::CcsoError,
+    crate::filters::cdef::CdefError, crate::bitstream::extraction::ExtractionError,
+    crate::decoder::ParseAtlasResamplingFilterError, crate::decoder::AtlasCompositionError
+}
 
 pub_enums! {
     /// An error from the splot decode driver.

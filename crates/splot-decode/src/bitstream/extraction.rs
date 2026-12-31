@@ -29,7 +29,7 @@ pub const MAX_UNITS: usize = 4096;
 
 pub_enums! {
     /// Why the decoder cannot establish the requested output.
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     #[non_exhaustive]
     #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum ExtractionError {

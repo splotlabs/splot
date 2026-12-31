@@ -29,7 +29,7 @@ pub_enums! {
 }
 pub_structs! {
     /// An output picture whose samples do not have the hash that the stream carries for them.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Copy, Eq, PartialEq, thiserror::Error)]
     #[error(
         "output frame {output_index}{}: the stream carries {:032x}, the decoded samples have {:032x}",
         .plane.map_or(String::new(), |plane| format!(", plane {}", plane.name())),

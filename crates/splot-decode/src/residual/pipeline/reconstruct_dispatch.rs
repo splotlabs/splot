@@ -83,7 +83,6 @@ impl ResidualPlanePlan {
             frame.neighbours((self.x.into(), self.y.into()), self.tx, self.plane_id, Some(block_decoded))
         };
         /// How the residual of `plane_id` adds to the prediction that `plan` makes for this unit.
-        #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "folds into each arm of `reconstruct`"), inline(always))]
         fn residual_target(&self, plan: Plan, plane_id: PlaneId, (size, qindex, luma_context, bit_depth): (IntraRectBlockSize, u32, LumaTransformTypeContext, BitDepth)) -> BlockTarget => {
             let (use_tcq, luma_context, dpcm) = match plan {
                 Plan::Luma(Luma::Palette { use_tcq, .. } | Luma::Smooth { use_tcq, .. } | Luma::Dip { use_tcq, .. } | Luma::Directional { use_tcq, .. }) => (use_tcq, Some(luma_context), None),

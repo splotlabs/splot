@@ -41,7 +41,7 @@ macro_rules! def_fns {
     ($(#[$m:meta])* $vis:vis fn $n:ident $([$($g:tt)*])? ($($a:tt)*) => $b:block; $($r:tt)*) => { $(#[$m])* $vis fn $n $(<$($g)*>)? ($($a)*) $b def_fns! { $($r)* } };
 }
 /// Error returned when parsing an [`AtlasResamplingFilter`] from a string fails.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Eq, PartialEq, thiserror::Error)]
 #[error(
     "Unknown atlas resampling filter '{0}'. Use e.g. nearest, bilinear, lanczos3, spline36, or mitchell-netravalli."
 )]
@@ -129,7 +129,7 @@ impl FromStr for AtlasResamplingFilter {
 }
 pub_enums! {
     /// A presentation error leaves all decoded pictures available to the caller.
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     #[non_exhaustive]
     #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum AtlasCompositionError {

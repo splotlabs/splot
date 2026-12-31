@@ -34,7 +34,7 @@ pub_enums! {
         HorizontalFollow, Horizontal, D45Follow, D67Follow, D45, D67, D135, D113,
         D203Follow, D203, D157, Paeth, SmoothVertical, SmoothHorizontal,
     }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Copy, Eq, PartialEq, thiserror::Error)]
     pub enum IntraModeStateError {
         #[error("general intra mode index {value} exceeds the 0..=60 domain")] InvalidModeIndex { value: usize },
         #[error("general intra joint mode {value} exceeds the 0..=60 domain")] InvalidJointMode { value: usize },

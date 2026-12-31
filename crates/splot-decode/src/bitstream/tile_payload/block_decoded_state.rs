@@ -17,7 +17,7 @@ pub_structs! {
 }
 
 pub_enums! {
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub enum TileBlockDecodedStateError {
         #[error("BlockDecoded state requires 1..=3 planes, got {num_planes}")]
         InvalidPlanes { num_planes: usize },
