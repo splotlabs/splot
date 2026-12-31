@@ -1184,7 +1184,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             }
             true
         } else {
-            self.code_inter_residual_in(leaf, blocks, coder)?
+            self.code_inter_residual_in(leaf, blocks, Some(tx_partition), coder)?
         };
         #[cfg(test)]
         if self.filters.is_some() && self.syntax.dpcm_allowed() {
@@ -1253,7 +1253,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         if self.filters.is_some() && modes.morph {
             MORPH_INTRABC.set(MORPH_INTRABC.get() + 1);
         }
-        let skip = self.code_inter_residual_in(leaf, &mut blocks, coder)?;
+        let skip = self.code_inter_residual_in(leaf, &mut blocks, None, coder)?;
         #[cfg(test)]
         if self.filters.is_some() && self.syntax.dpcm_allowed() {
             count_lossless_idtx(
@@ -1300,6 +1300,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         &mut self,
         leaf: &LeafBlock,
         blocks: &mut [TransformBlock],
+        tx_partition: Option<TxPartition>,
         coder: &mut dyn ResidualCoder,
     ) -> Result<bool> {
         let mut levels = core::mem::take(&mut self.syntax.residual.levels);
@@ -1326,6 +1327,21 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             blocks[index] = tx;
             eobs[index] = eob;
             skip &= eob == 0;
+        }
+        if !skip
+            && let Some(tx_partition) = tx_partition
+            && coder.check_inter_leaf_skip(
+                self.syntax,
+                leaf,
+                tx_partition,
+                (blocks, &levels[..blocks.len()], &eobs[..blocks.len()]),
+            )?
+        {
+            skip = true;
+            for v in &mut levels[..blocks.len()] {
+                v.clear();
+            }
+            eobs[..blocks.len()].fill(0);
         }
         if !skip {
             self.syntax.reconstruct_inter_with_eobs(

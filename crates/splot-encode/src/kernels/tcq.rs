@@ -33,9 +33,10 @@ use crate::encoder_syntax::{
 };
 use crate::rd::{
     Bits,
-    coeff_rate::{BandCosts, CdfCoeffRates, UNPRICED},
+    coeff_rate::{BandCosts, CdfCoeffRates, EobPolicy, UNPRICED},
 };
 use splot_core::simd::{SimdBackend, lanes_from_fn};
+use splot_decode::codec_shared::tile_payload::cdf::coeff_context::coeff_base_eob_ctx;
 use splot_recon::{TransformClass, dequant_coefficient, tx_class};
 
 use super::rdoq::{BIT, BR_SYMBOLS, Coded, CoeffRates as _, RdoqBlock, base_levels, golomb_bits};
@@ -60,6 +61,9 @@ pub(crate) const FIRST: [usize; TCQ_STATES] = [0, 2, 12, 14, 8, 10, 4, 6];
 /// See [`FIRST`].
 pub(crate) const SECOND: [usize; TCQ_STATES] = [9, 11, 5, 7, 1, 3, 13, 15];
 
+/// The largest TCQ quantizer level whose reconstruction index `2 * q - z`
+/// stays strictly below [`MAX_QUANT_MAGNITUDE`].
+const MAX_TCQ_QUANT: u32 = MAX_QUANT_MAGNITUDE / 2 - 2;
 /// The nonzero candidates of a coefficient, by `quantizer << 1 | parity`.
 const LEVELS: usize = 4;
 
@@ -122,7 +126,17 @@ pub(crate) fn step_simd(
 ) -> Survivors {
     super::encode_simd!(backend, simd => {
         let rate = b.rate.map(|rate| by_quantizer(simd, rate));
-        let (cost, picks) = step(simd, i64x8::load_array_ref(simd, prev), &b.levels, rate, lambda);
+        let costs = [
+            weigh(simd, rate[ZERO], lambda),
+            weigh(simd, rate[EVEN], lambda) + level_costs(simd, &b.levels, 0),
+            weigh(simd, rate[ODD], lambda) + level_costs(simd, &b.levels, 1),
+        ];
+        let (cost, picks) = step::<false, _>(
+            simd,
+            i64x8::load_array_ref(simd, prev),
+            costs,
+            u8x16::splat(simd, 0),
+        );
         (*cost, core::array::from_fn(|t| picks[t]))
     })
 }
@@ -162,6 +176,10 @@ const LANE_PICKS: [u8; LANES] = {
 };
 /// What an [`EVEN`] level adds to the pick of its lane.
 const EVEN_PICKS: [u8; LANES] = [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+/// Keeps bit 6 (`alt` candidate) active unconditionally for the eight [`ODD`] lanes.
+const ODD_ALT_MASK: [u8; LANES] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
 
 /// The state in each lane of a vector of rates. Each 128-bit block has the states of one
 /// quantizer, so one lookup in the costs of both reads all.
@@ -191,37 +209,48 @@ fn weigh<S: Simd>(simd: S, rate: u32x8<S>, lambda: u32) -> i64x8<S> {
     s01.combine(s23).combine(s45.combine(s67)).bitcast()
 }
 
-/// Adds the costs of the slots, from `levels` and the `rate` of each slot in the order of
-/// [`RATE_STATES`], to the path costs `prev` of every state and keeps the cheaper branch into
-/// each next state (the first on a tie). The upper eight picks are [`START`].
+/// Expands `levels[parity]` (for `z = 0`) and `levels[2 + parity]` (for `z = 1`)
+/// into state order `[0, 1, 2, 3, 4, 5, 6, 7]`.
 #[inline]
-fn step<S: Simd>(
-    simd: S,
-    prev: i64x8<S>,
-    levels: &[i64; LEVELS],
-    rate: [u32x8<S>; SLOTS],
-    lambda: u32,
-) -> (i64x8<S>, u8x16<S>) {
-    let rate = |k: usize| weigh(simd, rate[k], lambda);
-    let level = |parity: usize| {
-        let q0 = i64x2::splat(simd, levels[parity]);
-        let half = q0.combine(i64x2::splat(simd, levels[2 + parity]));
-        half.combine(half)
-    };
-    let (zero, even, odd) = (rate(ZERO), rate(EVEN) + level(0), rate(ODD) + level(1));
-    let take_even = even.simd_lt(zero);
-    let (first, second) = permute_branches(prev + take_even.select(even, zero), prev + odd);
-    let take_second = second.simd_lt(first);
+fn level_costs<S: Simd>(simd: S, levels: &[i64; LEVELS], parity: usize) -> i64x8<S> {
+    let q0 = i64x2::splat(simd, levels[parity]);
+    let half = q0.combine(i64x2::splat(simd, levels[2 + parity]));
+    half.combine(half)
+}
 
+/// Narrows two 8-lane 64-bit masks into the 16 byte lanes of a pick mask.
+#[inline]
+fn narrow_masks<S: Simd>(simd: S, low: mask64x8<S>, high: mask64x8<S>) -> u8x16<S> {
     let narrow = |mask: mask64x8<S>| {
         let (lo, hi) = mask.to_vector().split();
         simd.unzip_low_i32x8(lo.bitcast(), hi.bitcast())
     };
-    let (lo, hi) = narrow(take_even)
-        .saturating_narrow(narrow(take_second))
-        .split();
-    let masks: u8x16<S> = lo.saturating_narrow(hi).bitcast();
-    let picks = u8x16::load_array(simd, LANE_PICKS) + (masks & u8x16::load_array(simd, EVEN_PICKS));
+    let (lo, hi) = narrow(low).saturating_narrow(narrow(high)).split();
+    lo.saturating_narrow(hi).bitcast()
+}
+
+/// Adds the precomputed slot costs `[zero, even, odd]` (in state order) to `prev`,
+/// keeps the cheaper branch into each next state (the first on a tie), and encodes
+/// `slot | (from << 2)` (plus `alt_mask` bit 6 when `ALT`) in the lower eight picks
+/// and [`START`] in the upper eight.
+#[inline]
+fn step<const ALT: bool, S: Simd>(
+    simd: S,
+    prev: i64x8<S>,
+    [zero, even, odd]: [i64x8<S>; SLOTS],
+    alt_mask: u8x16<S>,
+) -> (i64x8<S>, u8x16<S>) {
+    let take_even = even.simd_lt(zero);
+    let (first, second) = permute_branches(prev + take_even.select(even, zero), prev + odd);
+    let take_second = second.simd_lt(first);
+
+    let masks = narrow_masks(simd, take_even, take_second);
+    let base = u8x16::load_array(simd, LANE_PICKS) + (masks & u8x16::load_array(simd, EVEN_PICKS));
+    let picks = if ALT {
+        base | (alt_mask & (masks | u8x16::load_array(simd, ODD_ALT_MASK)))
+    } else {
+        base
+    };
     let lanes = mask8x16::from_vector(simd.slide_u8x16::<TCQ_STATES>(masks, masks).bitcast())
         .select(
             u8x16::load_array(simd, byte_lanes(SECOND)),
@@ -389,6 +418,17 @@ where
     (sums[0] + sums[1]).reduce_sum()
 }
 
+/// Distortion delta over zero for one candidate `quant` of quantizer `z`.
+#[inline]
+fn quant_delta(block: &RdoqBlock<'_>, pos: usize, coeff: i32, abs: u32, quant: u32, z: u32) -> i64 {
+    let q2 = block.q2(pos);
+    let index = (2 * quant).saturating_sub(z) as i32;
+    let index = if coeff < 0 { -index } else { index };
+    let dq = dequant_coefficient(index, q2, block.dq_denom, block.bit_depth);
+    let dq = i64::from(dq.unsigned_abs());
+    dq * (dq - 2 * i64::from(abs))
+}
+
 /// The two levels around `coeff` at `pos` of each quantizer. A level `q` of
 /// quantizer `z` reconstructs reconstruction index `2q - z` (§ 5.20.7.27).
 pub(crate) fn candidates(block: &RdoqBlock<'_>, pos: usize, coeff: i32) -> Candidates {
@@ -396,7 +436,7 @@ pub(crate) fn candidates(block: &RdoqBlock<'_>, pos: usize, coeff: i32) -> Candi
     let abs = coeff.unsigned_abs().min(MAX_COEFF);
     let below = u64::from(abs) * 8 * u64::from(block.dq_denom) / u64::from(q2.max(1));
     let quants = core::array::from_fn(|level| {
-        let low = ((below + (level >> 1) as u64) / 2).min(u64::from(MAX_QUANT_MAGNITUDE)) as u32;
+        let low = ((below + (level >> 1) as u64) / 2).min(u64::from(MAX_TCQ_QUANT)) as u32;
         if level & 1 == 0 {
             low.next_multiple_of(2)
         } else {
@@ -404,13 +444,36 @@ pub(crate) fn candidates(block: &RdoqBlock<'_>, pos: usize, coeff: i32) -> Candi
         }
     });
     let deltas = core::array::from_fn(|level| {
-        let index = (2 * quants[level]).saturating_sub(level as u32 >> 1) as i32;
-        let index = if coeff < 0 { -index } else { index };
-        let dq = dequant_coefficient(index, q2, block.dq_denom, block.bit_depth);
-        let dq = i64::from(dq.unsigned_abs());
-        dq * (dq - 2 * i64::from(abs))
+        quant_delta(block, pos, coeff, abs, quants[level], (level >> 1) as u32)
     });
     (quants, deltas)
+}
+
+/// Same-parity step-down candidates `q - 2` for slots with `q >= 3`.
+fn alt_candidates(
+    block: &RdoqBlock<'_>,
+    pos: usize,
+    coeff: i32,
+    quants: [u32; LEVELS],
+    deltas: [i64; LEVELS],
+) -> Candidates {
+    let abs = coeff.unsigned_abs().min(MAX_COEFF);
+    let alt_quants = quants.map(|q| if q >= 3 { q - 2 } else { q });
+    let alt_deltas = core::array::from_fn(|level| {
+        if quants[level] >= 3 {
+            quant_delta(
+                block,
+                pos,
+                coeff,
+                abs,
+                alt_quants[level],
+                (level >> 1) as u32,
+            )
+        } else {
+            deltas[level]
+        }
+    });
+    (alt_quants, alt_deltas)
 }
 
 /// [`candidates`] of the coefficients with one quantizer step.
@@ -440,19 +503,36 @@ impl AcStep {
     }
 
     #[inline]
+    fn deltas<S: Simd>(&self, simd: S, coeff: i32, quants: u32x4<S>) -> [i64; LEVELS] {
+        let splat = |x: u32| u32x4::splat(simd, x);
+        let abs = coeff.unsigned_abs().min(MAX_COEFF);
+        let quantizer = u32x4::load_array(simd, [0, 0, 1, 1]);
+        let index = (quants + quants).max(quantizer) - quantizer;
+        let dq = (((index * splat(self.q2)) & splat(0xFF_FFFF)) + splat(4)) >> self.shift;
+        let dq = dq.min(splat((self.bound - i32::from(coeff >= 0)) as u32));
+        let (lo, hi) = simd.widening_mul_i32x4(dq.bitcast(), (dq - splat(2 * abs)).bitcast());
+        *lo.combine(hi)
+    }
+
+    #[inline]
     fn candidates<S: Simd>(&self, simd: S, coeff: i32) -> Candidates {
         let splat = |x: u32| u32x4::splat(simd, x);
         let abs = coeff.unsigned_abs().min(MAX_COEFF);
         let below = ((u128::from(u64::from(abs) << self.shift) * self.recip) >> 64) as u32;
         let quantizer = u32x4::load_array(simd, [0, 0, 1, 1]);
         let odd = u32x4::load_array(simd, [0, 1, 0, 1]);
-        let low = ((splat(below) + quantizer) >> 1).min(splat(MAX_QUANT_MAGNITUDE));
+        let low = ((splat(below) + quantizer) >> 1).min(splat(MAX_TCQ_QUANT));
         let quants = ((low + (odd ^ splat(1))) & splat(!1)) | odd;
-        let index = (quants + quants).max(quantizer) - quantizer;
-        let dq = (((index * splat(self.q2)) & splat(0xFF_FFFF)) + splat(4)) >> self.shift;
-        let dq = dq.min(splat((self.bound - i32::from(coeff >= 0)) as u32));
-        let (lo, hi) = simd.widening_mul_i32x4(dq.bitcast(), (dq - splat(2 * abs)).bitcast());
-        (*quants, *lo.combine(hi))
+        (*quants, self.deltas(simd, coeff, quants))
+    }
+
+    #[inline]
+    fn alt_candidates<S: Simd>(&self, simd: S, coeff: i32, quants: [u32; LEVELS]) -> Candidates {
+        let alt_quants = quants.map(|q| if q >= 3 { q - 2 } else { q });
+        (
+            alt_quants,
+            self.deltas(simd, coeff, u32x4::load_array(simd, alt_quants)),
+        )
     }
 }
 
@@ -513,6 +593,10 @@ pub(crate) fn tcq(
     let zero_rate = rates.eob(block, 0);
     let zero = (0, Some((Bits(u64::from(zero_rate)), 0)));
     let zero_cost = weigh(zero_rate);
+    let policy = rates.eob_policy();
+    let Some(min_type) = policy.min_cost(end) else {
+        return Ok(zero);
+    };
     let mut min_eob = rates.eob(block, 1);
     if end >= 2 {
         min_eob = min_eob.min(rates.eob(block, 2));
@@ -526,10 +610,19 @@ pub(crate) fn tcq(
             step_hi <<= 1;
         }
     }
-    let dc_sign = rates.dc_sign();
+    let dc_sign = rates.dc_sign_for(coeffs[0] < 0);
     let min_sign = if end == 1 { dc_sign } else { BIT.min(dc_sign) };
-    if ((zero_dist as i64) << 16) + zero_cost <= weigh(min_eob) + weigh(min_sign) {
+    let min_base_rate = min_eob.saturating_add(min_sign).saturating_add(min_type);
+    if ((zero_dist as i64) << 16) + zero_cost <= weigh(min_base_rate) {
         return Ok(zero);
+    }
+    if ((zero_dist as i64) << 16) + zero_cost <= weigh(min_base_rate.saturating_add(8 * BIT)) {
+        let min_base_eob = min_base_eob_cost(rates, block, scan, end);
+        if ((zero_dist as i64) << 16) + zero_cost
+            <= weigh(min_base_rate.saturating_add(min_base_eob))
+        {
+            return Ok(zero);
+        }
     }
     let TcqScratch { steps } = scratch;
     if steps.len() < end {
@@ -537,7 +630,7 @@ pub(crate) fn tcq(
     }
     let ac = AcStep::for_block(block);
     let final_cost = super::encode_simd!(Some(backend), simd => {
-        trellis(simd, block, ac.as_ref(), (coeffs, scan), (rates, steps), (lambda, dc_sign))
+        trellis(simd, block, ac.as_ref(), (coeffs, scan), (rates, steps), (lambda, dc_sign, policy))
     });
     let (mut state, best) = (0..TCQ_STATES)
         .map(|t| (t, final_cost[t]))
@@ -548,16 +641,26 @@ pub(crate) fn tcq(
     }
     let (mut eob, mut distortion) = (end, 0);
     for (c, ((picks, magnitudes, deltas), &pos)) in steps.iter().zip(scan).enumerate() {
-        let (from, k) = (
-            usize::from(picks[state] >> 2),
-            usize::from(picks[state] & 3),
+        let pick = picks[state];
+        let (from, k, alt) = (
+            usize::from((pick >> 2) & 0x0F),
+            usize::from(pick & 3),
+            (pick >> 6) & 1 != 0,
         );
         let pos = usize::from(pos);
         if k != ZERO {
             let slot = usize::from(QUANTIZERS[from]) << 1 | (k - EVEN);
-            let level = magnitudes[slot] as i32;
+            let (mag, delta) = if alt {
+                let mag = magnitudes[slot].saturating_sub(2);
+                let z = u32::from(QUANTIZERS[from]);
+                let abs = coeffs[pos].unsigned_abs().min(MAX_COEFF);
+                (mag, quant_delta(block, pos, coeffs[pos], abs, mag, z))
+            } else {
+                (magnitudes[slot], deltas[slot])
+            };
+            let level = mag as i32;
             levels[pos] = if coeffs[pos] < 0 { -level } else { level };
-            distortion += deltas[slot];
+            distortion += delta;
         }
         if from >= TCQ_STATES {
             eob = c + 1;
@@ -565,7 +668,8 @@ pub(crate) fn tcq(
         }
         state = from;
     }
-    let rate = (best - (distortion << 16)).checked_div(i64::from(lambda));
+    let type_cost = weigh(policy.cost_for_eob(eob).unwrap_or(0));
+    let rate = (best - type_cost - (distortion << 16)).checked_div(i64::from(lambda));
     Ok((eob, rate.map(|rate| (Bits(rate as u64), distortion))))
 }
 
@@ -638,17 +742,36 @@ impl<S: Simd> Paths<S> {
         self.own_len = 0;
     }
 
-    /// Adds the coefficient in `row` with the nonzero `levels`.
+    /// Adds the coefficient in `row` with the nonzero `levels`, using `alt_levels`
+    /// where bit 6 of `pick` selects the stepped-down candidate.
     #[inline]
-    fn push(&mut self, row: usize, pick: u8x16<S>, levels: u32x4<S>) {
+    fn push<const ALT: bool>(
+        &mut self,
+        row: usize,
+        pick: u8x16<S>,
+        levels: u32x4<S>,
+        alt_levels: u32x4<S>,
+    ) {
         /// The bytes of `levels` by `quantizer << 2 | slot`; byte 1 is zero.
         const SLOT_BYTES: [u8; LANES] = [1, 0, 4, 1, 1, 8, 12, 1, 1, 1, 1, 1, 1, 1, 1, 1];
         let simd = self.simd;
-        let from = pick >> 2;
+        let from = if ALT {
+            (pick >> 2) & u8x16::splat(simd, 0x0F)
+        } else {
+            pick >> 2
+        };
         let quantizer = u8x16::load_array(simd, QUANTIZERS) << 2;
         let slot = (pick & u8x16::splat(simd, 3)) + simd.swizzle_dyn_u8x16(quantizer, from);
         let slots = simd.swizzle_dyn_u8x16(levels.bitcast(), u8x16::load_array(simd, SLOT_BYTES));
-        let level = simd.swizzle_dyn_u8x16(slots, slot);
+        let near = simd.swizzle_dyn_u8x16(slots, slot);
+        let level = if ALT {
+            let alt_slots =
+                simd.swizzle_dyn_u8x16(alt_levels.bitcast(), u8x16::load_array(simd, SLOT_BYTES));
+            let take_alt = (pick & u8x16::splat(simd, 1 << 6)).simd_ne(0);
+            take_alt.select(simd.swizzle_dyn_u8x16(alt_slots, slot), near)
+        } else {
+            near
+        };
         self.own[self.own_len] = (row, level, from);
         self.own_len += 1;
         self.lanes = simd.swizzle_dyn_u8x16(self.lanes, from);
@@ -733,6 +856,15 @@ impl<S: Simd> Places<S> {
     }
 }
 
+/// Step-down candidate quantizers, deltas, and optional genuinely computed
+/// `(alt_base, alt_beyond)` pairs (omitted when interior step skipped them).
+#[derive(Clone, Copy)]
+struct AltCache {
+    quants: [u32; LEVELS],
+    deltas: [i64; LEVELS],
+    base_beyond: Option<([usize; LEVELS], [Beyond; LEVELS])>,
+}
+
 /// [`tcq`] of the coefficients at `scan`, which ends with the last one that
 /// can have a nonzero level.
 #[inline]
@@ -742,7 +874,7 @@ fn trellis<S: Simd>(
     ac: Option<&AcStep>,
     (coeffs, scan): (&[i32], &[u16]),
     (rates, steps): (&mut CdfCoeffRates<'_>, &mut [StepRow]),
-    (lambda, dc_sign): (u32, u32),
+    (lambda, dc_sign, policy): (u32, u32, EobPolicy),
 ) -> [i64; TCQ_STATES] {
     let end = scan.len();
     let weigh = |rate: u32| i64::from(lambda) * i64::from(rate);
@@ -778,11 +910,9 @@ fn trellis<S: Simd>(
             Some(ac) if pos != 0 => ac.candidates(simd, coeffs[pos]),
             _ => candidates(block, pos, coeffs[pos]),
         };
-        let sign = weigh(if c == 0 { dc_sign } else { BIT });
-        let costs = *((i64x4::load_array(simd, deltas) << 16) + sign);
         let max_base = base_levels(is_lf) + 1;
-        let base = quants.map(|quant| quant.min(max_base) as usize);
         let max_level = visible_max_level(is_lf, 0);
+        let base = quants.map(|quant| quant.min(max_base) as usize);
         let top = quants[2].max(quants[3]);
         let (has_br, has_remainder) = (top >= max_base, top >= max_level - 1);
         let beyond = if has_br {
@@ -791,26 +921,31 @@ fn trellis<S: Simd>(
             [Beyond::NOTHING; LEVELS]
         };
 
+        let sign = weigh(if c == 0 { dc_sign } else { BIT });
+        let costs = *((i64x4::load_array(simd, deltas) << 16) + sign);
+
+        let check_alt =
+            lambda > 0 && top >= 3 && quants.iter().any(|&q| (3..=max_base + 3).contains(&q));
+        let mut alt_cache: Option<AltCache> = None;
+        let mut alt_used = false;
         let mut next = cost;
         let mut pick = u8x16::splat(simd, START << 2);
         if c + 1 < end {
             let contexts = paths.contexts(row, ([0, 1], [0, 1, 2]), base_limits);
             let rows = contexts + contexts + u8x16::load_array(simd, QUANTIZERS);
-            let mut rate = if diagonal == 0 {
-                let rows: [u8; TCQ_STATES] = core::array::from_fn(|s| rows[s]);
-                let table = rates.luma_base(rows);
-                let rate = |[q0, q1]: [usize; 2]| {
+            let (mut rate, rows_arr, base_places) = if diagonal == 0 {
+                let rows_arr: [u8; TCQ_STATES] = core::array::from_fn(|s| rows[s]);
+                let table = rates.luma_base(rows_arr);
+                let rate_of = |[q0, q1]: [usize; 2]| {
                     let state = |s: usize| {
                         let symbol = if tcq_quantizer(s) == 0 { q0 } else { q1 };
-                        table[usize::from(rows[s])].costs[symbol]
+                        table[usize::from(rows_arr[s])].costs[symbol]
                     };
                     by_quantizer(simd, lanes_from_fn(state))
                 };
-                [
-                    rate([0, 0]),
-                    rate([base[0], base[2]]),
-                    rate([base[1], base[3]]),
-                ]
+                let even = rate_of([base[0], base[2]]);
+                let odd = rate_of([base[1], base[3]]);
+                ([rate_of([0, 0]), even, odd], Some(rows_arr), None)
             } else {
                 let places = Places::new(simd, contexts);
                 let mut zero = places.costs(simd, rates.base_band(band), 0, 1);
@@ -818,83 +953,415 @@ fn trellis<S: Simd>(
                     rates.price_base_band(band, core::array::from_fn(|s| rows[s]));
                     zero = places.costs(simd, rates.base_band(band), 0, 1);
                 }
-                let costs = rates.base_band(band);
-                [
-                    zero,
-                    places.costs(simd, costs, 2 * base[0], 2 * base[2] + 1),
-                    places.costs(simd, costs, 2 * base[1], 2 * base[3] + 1),
-                ]
+                let band_costs = rates.base_band(band);
+                let even = places.costs(simd, band_costs, 2 * base[0], 2 * base[2] + 1);
+                let odd = places.costs(simd, band_costs, 2 * base[1], 2 * base[3] + 1);
+                ([zero, even, odd], None, Some(places))
             };
-            if has_br {
-                let contexts = paths.contexts(row, ([0, 1], [1]), br_limits);
-                let places = Places::new(simd, contexts);
-                let first = places.costs(simd, rates.br_band(br_band), 0, 0);
+            let br_info = if has_br {
+                let br_contexts = paths.contexts(row, ([0, 1], [1]), br_limits);
+                let br_places = Places::new(simd, br_contexts);
+                let first = br_places.costs(simd, rates.br_band(br_band), 0, 0);
                 if first.simd_eq(u32::from(UNPRICED)).any_true() {
-                    rates.price_br_band(br_band, core::array::from_fn(|s| contexts[s]));
+                    rates.price_br_band(br_band, core::array::from_fn(|s| br_contexts[s]));
                 }
-                let costs = rates.br_band(br_band);
-                rate[EVEN] += places.costs(simd, costs, beyond[0].br, beyond[2].br);
-                rate[ODD] += places.costs(simd, costs, beyond[1].br, beyond[3].br);
-            }
-            if has_remainder {
-                let golomb = |parity: usize| {
-                    let state = |s| beyond[tcq_quantizer(s) << 1 | parity].golomb(hr[s]);
+                let br_costs = rates.br_band(br_band);
+                let br_even = br_places.costs(simd, br_costs, beyond[0].br, beyond[2].br);
+                let br_odd = br_places.costs(simd, br_costs, beyond[1].br, beyond[3].br);
+                rate[EVEN] += br_even;
+                rate[ODD] += br_odd;
+                Some((br_places, br_even, br_odd))
+            } else {
+                None
+            };
+            let rem_info = if has_remainder {
+                let golomb = |b: &[Beyond; LEVELS], parity: usize| {
+                    let state = |s| b[tcq_quantizer(s) << 1 | parity].golomb(hr[s]);
                     by_quantizer(simd, lanes_from_fn(state))
                 };
-                rate[EVEN] += golomb(0);
-                rate[ODD] += golomb(1);
+                let rem_even = golomb(&beyond, 0);
+                let rem_odd = golomb(&beyond, 1);
+                rate[EVEN] += rem_even;
+                rate[ODD] += rem_odd;
+                Some((rem_even, rem_odd))
+            } else {
+                None
+            };
+            let zero_cost = super::tcq::weigh(simd, rate[ZERO], lambda);
+            let even_near =
+                super::tcq::weigh(simd, rate[EVEN], lambda) + level_costs(simd, &costs, 0);
+            let odd_near =
+                super::tcq::weigh(simd, rate[ODD], lambda) + level_costs(simd, &costs, 1);
+
+            if check_alt {
+                let (alt_quants, alt_deltas) = match ac {
+                    Some(ac) if pos != 0 => ac.alt_candidates(simd, coeffs[pos], quants),
+                    _ => alt_candidates(block, pos, coeffs[pos], quants, deltas),
+                };
+                let r_max = [
+                    (*rate[EVEN]).iter().copied().max().unwrap_or(0),
+                    (*rate[ODD]).iter().copied().max().unwrap_or(0),
+                ];
+                let slot_plausible = |k: usize| {
+                    (3..=max_base + 3).contains(&quants[k])
+                        && ((alt_deltas[k] - deltas[k]) << 16)
+                            < i64::from(lambda) * i64::from(r_max[k & 1])
+                };
+                let plausible_even = slot_plausible(0) || slot_plausible(2);
+                let plausible_odd = slot_plausible(1) || slot_plausible(3);
+                if plausible_even || plausible_odd {
+                    let alt_base = alt_quants.map(|quant| quant.min(max_base) as usize);
+                    let alt_even_base =
+                        plausible_even && (alt_base[0] != base[0] || alt_base[2] != base[2]);
+                    let alt_odd_base =
+                        plausible_odd && (alt_base[1] != base[1] || alt_base[3] != base[3]);
+                    let alt_beyond = if has_br {
+                        alt_quants.map(|quant| Beyond::new(quant, is_lf))
+                    } else {
+                        [Beyond::NOTHING; LEVELS]
+                    };
+                    let alt_even_br = plausible_even
+                        && has_br
+                        && (alt_beyond[0].br != beyond[0].br || alt_beyond[2].br != beyond[2].br);
+                    let alt_odd_br = plausible_odd
+                        && has_br
+                        && (alt_beyond[1].br != beyond[1].br || alt_beyond[3].br != beyond[3].br);
+                    if alt_even_base || alt_odd_base || alt_even_br || alt_odd_br {
+                        alt_used = true;
+                        let alt_costs = *((i64x4::load_array(simd, alt_deltas) << 16) + sign);
+                        let (mut alt_even, mut alt_odd) = match (rows_arr, base_places) {
+                            (Some(rows_arr), None) => {
+                                let table = rates.luma_base(rows_arr);
+                                let rate_of = |[q0, q1]: [usize; 2]| {
+                                    let state = |s: usize| {
+                                        let symbol = if tcq_quantizer(s) == 0 { q0 } else { q1 };
+                                        table[usize::from(rows_arr[s])].costs[symbol]
+                                    };
+                                    by_quantizer(simd, lanes_from_fn(state))
+                                };
+                                (
+                                    if alt_even_base {
+                                        rate_of([alt_base[0], alt_base[2]])
+                                    } else {
+                                        rate[EVEN]
+                                    },
+                                    if alt_odd_base {
+                                        rate_of([alt_base[1], alt_base[3]])
+                                    } else {
+                                        rate[ODD]
+                                    },
+                                )
+                            }
+                            (None, Some(places)) => {
+                                let band_costs = rates.base_band(band);
+                                (
+                                    if alt_even_base {
+                                        places.costs(
+                                            simd,
+                                            band_costs,
+                                            2 * alt_base[0],
+                                            2 * alt_base[2] + 1,
+                                        )
+                                    } else {
+                                        rate[EVEN]
+                                    },
+                                    if alt_odd_base {
+                                        places.costs(
+                                            simd,
+                                            band_costs,
+                                            2 * alt_base[1],
+                                            2 * alt_base[3] + 1,
+                                        )
+                                    } else {
+                                        rate[ODD]
+                                    },
+                                )
+                            }
+                            _ => (rate[EVEN], rate[ODD]),
+                        };
+                        if let Some((br_places, br_even, br_odd)) = br_info {
+                            let br_costs = rates.br_band(br_band);
+                            if alt_even_base {
+                                let add = br_places.costs(
+                                    simd,
+                                    br_costs,
+                                    alt_beyond[0].br,
+                                    alt_beyond[2].br,
+                                );
+                                alt_even += add;
+                            } else if alt_even_br {
+                                let add = br_places.costs(
+                                    simd,
+                                    br_costs,
+                                    alt_beyond[0].br,
+                                    alt_beyond[2].br,
+                                );
+                                alt_even = alt_even - br_even + add;
+                            }
+                            if alt_odd_base {
+                                let add = br_places.costs(
+                                    simd,
+                                    br_costs,
+                                    alt_beyond[1].br,
+                                    alt_beyond[3].br,
+                                );
+                                alt_odd += add;
+                            } else if alt_odd_br {
+                                let add = br_places.costs(
+                                    simd,
+                                    br_costs,
+                                    alt_beyond[1].br,
+                                    alt_beyond[3].br,
+                                );
+                                alt_odd = alt_odd - br_odd + add;
+                            }
+                        }
+                        if let Some((rem_even, rem_odd)) = rem_info {
+                            let golomb = |b: &[Beyond; LEVELS], parity: usize| {
+                                let state = |s| b[tcq_quantizer(s) << 1 | parity].golomb(hr[s]);
+                                by_quantizer(simd, lanes_from_fn(state))
+                            };
+                            if alt_even_base || alt_even_br {
+                                let add = golomb(&alt_beyond, 0);
+                                alt_even = if alt_even_base {
+                                    alt_even + add
+                                } else {
+                                    alt_even - rem_even + add
+                                };
+                            }
+                            if alt_odd_base || alt_odd_br {
+                                let add = golomb(&alt_beyond, 1);
+                                alt_odd = if alt_odd_base {
+                                    alt_odd + add
+                                } else {
+                                    alt_odd - rem_odd + add
+                                };
+                            }
+                        }
+                        let (even_cost, take_alt_even) = if alt_even_base || alt_even_br {
+                            let even_alt = super::tcq::weigh(simd, alt_even, lambda)
+                                + level_costs(simd, &alt_costs, 0);
+                            let take = even_alt.simd_lt(even_near);
+                            (take.select(even_alt, even_near), take)
+                        } else {
+                            (even_near, even_near.simd_lt(even_near))
+                        };
+                        let (odd_cost, take_alt_odd) = if alt_odd_base || alt_odd_br {
+                            let odd_alt = super::tcq::weigh(simd, alt_odd, lambda)
+                                + level_costs(simd, &alt_costs, 1);
+                            let take = odd_alt.simd_lt(odd_near);
+                            (take.select(odd_alt, odd_near), take)
+                        } else {
+                            (odd_near, odd_near.simd_lt(odd_near))
+                        };
+                        let alt_mask = narrow_masks(simd, take_alt_even, take_alt_odd)
+                            & u8x16::splat(simd, 1 << 6);
+                        (next, pick) =
+                            step::<true, S>(simd, cost, [zero_cost, even_cost, odd_cost], alt_mask);
+                    }
+                    alt_cache = Some(AltCache {
+                        quants: alt_quants,
+                        deltas: alt_deltas,
+                        base_beyond: Some((alt_base, alt_beyond)),
+                    });
+                } else {
+                    alt_cache = Some(AltCache {
+                        quants: alt_quants,
+                        deltas: alt_deltas,
+                        base_beyond: None,
+                    });
+                }
             }
-            (next, pick) = step(simd, cost, &costs, rate, lambda);
+            if !alt_used {
+                (next, pick) = step::<false, S>(
+                    simd,
+                    cost,
+                    [zero_cost, even_near, odd_near],
+                    u8x16::splat(simd, 0),
+                );
+            }
             debug_assert!(next.iter().all(|&cost| {
                 cost.abs() <= COST_LIMIT || (cost - UNREACHED).abs() <= COST_LIMIT
             }));
         }
 
-        let starts = [(0, tcq_next_state(0, 0)), (1, tcq_next_state(0, 1))];
-        let mut reached = *next;
-        if starts
-            .iter()
-            .any(|&(level, t)| deltas[level] < 0 && costs[level] < reached[t])
-        {
-            let start = weigh(rates.eob(block, c + 1));
-            let base_rates = *rates.base_eob(c, is_lf);
-            let br = if has_br {
-                *rates.br_in(is_lf, if br_band == 1 { 7 } else { 0 })
-            } else {
-                [0; BR_SYMBOLS]
-            };
-            let mut picks = *pick;
-            for (level, t) in starts {
-                let rate = base_rates[base[level]] + beyond[level].rate(&br, 0);
-                let j = start + costs[level] + weigh(rate);
-                if deltas[level] < 0 && j < reached[t] {
-                    (reached[t], picks[t]) = (j, (EVEN + level) as u8 | START << 2);
+        let mut beyond_alt_for_hr = [Beyond::NOTHING; LEVELS];
+        if let Some(type_cost) = policy.cost_for_eob(c + 1) {
+            let starts = [(0, tcq_next_state(0, 0)), (1, tcq_next_state(0, 1))];
+            let mut reached = *next;
+            let start_near = starts
+                .iter()
+                .any(|&(level, t)| deltas[level] < 0 && costs[level] < reached[t]);
+            let start_alt_eligible = check_alt
+                && starts
+                    .iter()
+                    .any(|&(level, _)| (3..=max_base + 3).contains(&quants[level]));
+            if start_near || start_alt_eligible {
+                let (alt_quants, alt_deltas, alt_base, alt_beyond) = if start_alt_eligible {
+                    let (aq, ad, base_beyond) = if let Some(cache) = alt_cache {
+                        (cache.quants, cache.deltas, cache.base_beyond)
+                    } else {
+                        let (aq, ad) = match ac {
+                            Some(ac) if pos != 0 => ac.alt_candidates(simd, coeffs[pos], quants),
+                            _ => alt_candidates(block, pos, coeffs[pos], quants, deltas),
+                        };
+                        (aq, ad, None)
+                    };
+                    let (ab, abey) = base_beyond.unwrap_or_else(|| {
+                        let ab = aq.map(|quant| quant.min(max_base) as usize);
+                        let abey = if has_br {
+                            aq.map(|quant| Beyond::new(quant, is_lf))
+                        } else {
+                            [Beyond::NOTHING; LEVELS]
+                        };
+                        (ab, abey)
+                    });
+                    (aq, ad, ab, abey)
+                } else {
+                    (quants, deltas, base, [Beyond::NOTHING; LEVELS])
+                };
+                let alt_costs = *((i64x4::load_array(simd, alt_deltas) << 16) + sign);
+                if start_near
+                    || (start_alt_eligible
+                        && starts.iter().any(|&(level, t)| {
+                            (3..=max_base + 3).contains(&quants[level])
+                                && alt_deltas[level] < 0
+                                && alt_costs[level] < reached[t]
+                        }))
+                {
+                    let start = weigh(rates.eob(block, c + 1) + type_cost);
+                    let base_rates = *rates.base_eob(c, is_lf);
+                    let br = if has_br {
+                        *rates.br_in(is_lf, if br_band == 1 { 7 } else { 0 })
+                    } else {
+                        [0; BR_SYMBOLS]
+                    };
+                    let mut picks = *pick;
+                    let mut start_alt_used = false;
+                    for (level, t) in starts {
+                        let rate = base_rates[base[level]] + beyond[level].rate(&br, 0);
+                        let mut best_start = (deltas[level] < 0)
+                            .then_some((start + costs[level] + weigh(rate), 0u8));
+                        if start_alt_eligible
+                            && (3..=max_base + 3).contains(&quants[level])
+                            && alt_deltas[level] < 0
+                        {
+                            let alt_r =
+                                base_rates[alt_base[level]] + alt_beyond[level].rate(&br, 0);
+                            let alt_j = start + alt_costs[level] + weigh(alt_r);
+                            if best_start.is_none_or(|(j, _)| alt_j < j) {
+                                best_start = Some((alt_j, 1 << 6));
+                            }
+                        }
+                        if let Some((j, alt_bit)) = best_start
+                            && j < reached[t]
+                        {
+                            if alt_bit != 0 {
+                                alt_used = true;
+                                start_alt_used = true;
+                                beyond_alt_for_hr = alt_beyond;
+                            }
+                            (reached[t], picks[t]) =
+                                (j, (EVEN + level) as u8 | (START << 2) | alt_bit);
+                        }
+                    }
+                    next = i64x8::load_array(simd, reached);
+                    pick = u8x16::load_array(simd, picks);
+                    if start_alt_used {
+                        alt_cache = Some(AltCache {
+                            quants: alt_quants,
+                            deltas: alt_deltas,
+                            base_beyond: Some((alt_base, alt_beyond)),
+                        });
+                    }
                 }
             }
-            next = i64x8::load_array(simd, reached);
-            pick = u8x16::load_array(simd, picks);
         }
 
         let picks = *pick;
         if has_remainder || hr != [0; TCQ_STATES] {
+            let alt_b = alt_cache
+                .and_then(|cache| cache.base_beyond.map(|(_, abey)| abey))
+                .unwrap_or(beyond_alt_for_hr);
             hr = core::array::from_fn(|t| {
-                let (from, k) = (usize::from(picks[t] >> 2), usize::from(picks[t] & 3));
+                let pick_t = picks[t];
+                let (from, k, alt) = (
+                    usize::from((pick_t >> 2) & 0x0F),
+                    usize::from(pick_t & 3),
+                    (pick_t >> 6) & 1 != 0,
+                );
                 let before = hr.get(from).copied().unwrap_or(0);
                 if k == ZERO {
                     before
                 } else {
-                    beyond[usize::from(QUANTIZERS[from]) << 1 | (k - EVEN)].next_average(before)
+                    let b = if alt { &alt_b } else { &beyond };
+                    b[usize::from(QUANTIZERS[from]) << 1 | (k - EVEN)].next_average(before)
                 }
             });
         }
         let max_levels =
             u32x4::load_array(simd, [max_level, max_level - 1, max_level, max_level - 1]);
-        paths.push(row, pick, u32x4::load_array(simd, quants).min(max_levels));
+        let near_levels = u32x4::load_array(simd, quants).min(max_levels);
+        if alt_used {
+            let alt_quants = alt_cache.map_or_else(
+                || quants.map(|q| if q >= 3 { q - 2 } else { q }),
+                |cache| cache.quants,
+            );
+            let alt_levels = u32x4::load_array(simd, alt_quants).min(max_levels);
+            paths.push::<true>(row, pick, near_levels, alt_levels);
+        } else {
+            paths.push::<false>(row, pick, near_levels, near_levels);
+        }
         steps[c] = (picks, quants, deltas);
         cost = next;
     }
 
     *cost
+}
+
+/// Minimum `coeff_base_eob` symbol cost across scan positions `0..end`.
+fn min_base_eob_cost(
+    rates: &mut CdfCoeffRates<'_>,
+    block: &RdoqBlock<'_>,
+    scan: &[u16],
+    end: usize,
+) -> u32 {
+    let mut min_cost = u32::MAX;
+    let mut seen = 0u8;
+    let width_mask = (1usize << block.log2_width) - 1;
+    let adj_height = 1usize << block.log2_height;
+    let mut consider = |c: usize, is_lf: bool| {
+        let ctx = coeff_base_eob_ctx(c, block.log2_width, adj_height);
+        let bit = 1u8 << (2 * ctx + usize::from(is_lf));
+        if seen & bit == 0 {
+            seen |= bit;
+            let max_sym = if is_lf { 5 } else { 3 };
+            let row = rates.base_eob(c, is_lf);
+            for &cost in &row[1..=max_sym] {
+                min_cost = min_cost.min(cost);
+            }
+        }
+    };
+    if end <= 16 {
+        for (c, &pos) in scan[..end].iter().enumerate() {
+            let pos = usize::from(pos);
+            let is_lf = (pos >> block.log2_width) + (pos & width_mask) < 4;
+            consider(c, is_lf);
+        }
+        return min_cost;
+    }
+    for (c, &pos) in scan[..16].iter().enumerate() {
+        let pos = usize::from(pos);
+        let is_lf = (pos >> block.log2_width) + (pos & width_mask) < 4;
+        consider(c, is_lf);
+    }
+    let n = 1usize << (block.log2_width + block.log2_height);
+    for c in [16, (n / 8 + 1).max(16), (n / 4 + 1).max(16)] {
+        if c < end {
+            consider(c, false);
+        }
+    }
+    min_cost
 }
 
 /// How one level magnitude codes beyond its base symbol.
