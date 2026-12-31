@@ -101,6 +101,11 @@ impl SymbolSink for RateSink {
     }
 
     #[inline]
+    fn try_rate_bits(&mut self) -> Option<(&mut u64, bool)> {
+        Some((&mut self.bits.0, self.adapt))
+    }
+
+    #[inline]
     fn literal_bit(&mut self, _bit: u32) -> WriteResult<()> {
         self.bits += Bits::whole(1);
         Ok(())

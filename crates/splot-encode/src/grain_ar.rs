@@ -348,13 +348,16 @@ pub(super) fn fit(
 /// by the difference between the source fit and that fit. `grain_scale_shift`
 /// rises while a template exceeds [`CLIP_SIGMAS`] deviations in the grain
 /// range, and the luma taps follow the measured template deviations.
-pub(super) fn calibrate<T: ReconSample>(
+type CalibrateRun<'a> =
+    &'a mut dyn FnMut(&FilmGrainModel, bool, bool) -> Result<([f64; 3], Vec<PlaneNoise>)>;
+
+#[inline(never)]
+fn calibrate_with(
     backend: SimdBackend,
     model: &mut FilmGrainModel,
     fit: &ArFit,
-    format: PixelFormat,
     bit_depth: BitDepth,
-    from_residual: bool,
+    run: CalibrateRun<'_>,
 ) -> Result<[f64; 3]> {
     let choose_shift = |taps: &[Vec<f64>; 3], luma: &[f64; 3], ratio: [f64; 3]| {
         let largest = taps
@@ -372,9 +375,6 @@ pub(super) fn calibrate<T: ReconSample>(
             .find(|&shift| largest * f64::from(1u32 << shift) <= 127.0)
             .unwrap_or(6)
     };
-    let noise =
-        |planes: &[Vec<T>; 3]| grain_noise(backend, planes, format, bit_depth, from_residual);
-    let flat = flat_frame::<T>(backend, format, bit_depth)?;
     let grain_max = f64::from((128u32 << (bit_depth.bits() - 8)) - 1);
     let (mut taps, mut luma) = (fit.taps.clone(), fit.luma);
     let mut ratio = [0.0; 3];
@@ -382,8 +382,7 @@ pub(super) fn calibrate<T: ReconSample>(
         let shift = choose_shift(&taps, &luma, ratio);
         model.ar_coeff_shift_minus_6 = shift - 6;
         code_taps(model, (&taps, &luma), ratio, shift);
-        let planes = synthesize(backend, &flat, model, true)?;
-        let template = template_deviations(backend, &planes, bit_depth);
+        let (template, noise) = run(model, true, round < CORRECTIONS)?;
         if CLIP_SIGMAS * template.iter().fold(0.0f64, |a, &b| a.max(b)) * 256.0 > grain_max
             && model.grain_scale_shift < 3
         {
@@ -393,7 +392,6 @@ pub(super) fn calibrate<T: ReconSample>(
             ratio = template.map(|deviation| deviation / template[0]);
         }
         if round < CORRECTIONS {
-            let noise = noise(&planes);
             let tile = Some(CALIBRATION_TILE);
             let (fitted, fitted_luma) = taps_at(
                 &normals(backend, &noise, fit.noisy, fit.sub, tile),
@@ -413,8 +411,39 @@ pub(super) fn calibrate<T: ReconSample>(
     let shift = choose_shift(&taps, &luma, ratio);
     model.ar_coeff_shift_minus_6 = shift - 6;
     code_taps(model, (&taps, &luma), ratio, shift);
-    let planes = synthesize(backend, &flat, model, false)?;
-    Ok(measured_deviations(noise(&planes)))
+    let (_, noise) = run(model, false, true)?;
+    Ok(measured_deviations(noise))
+}
+
+pub(super) fn calibrate<T: ReconSample>(
+    backend: SimdBackend,
+    model: &mut FilmGrainModel,
+    fit: &ArFit,
+    format: PixelFormat,
+    bit_depth: BitDepth,
+    from_residual: bool,
+) -> Result<[f64; 3]> {
+    let flat = flat_frame::<T>(backend, format, bit_depth)?;
+    calibrate_with(
+        backend,
+        model,
+        fit,
+        bit_depth,
+        &mut |model, full, want_noise| {
+            let planes = synthesize(backend, &flat, model, full)?;
+            let template = if full {
+                template_deviations(backend, &planes, bit_depth)
+            } else {
+                [0.0; 3]
+            };
+            let noise = if want_noise {
+                grain_noise(backend, &planes, format, bit_depth, from_residual)
+            } else {
+                Vec::new()
+            };
+            Ok((template, noise))
+        },
+    )
 }
 
 /// Codes `taps` into the AR coefficients of the planes of `model` with

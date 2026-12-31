@@ -1292,17 +1292,22 @@ pub(crate) fn frame_workspace<T: ReconSample>(
     Ok((backend, workspace))
 }
 
-fn prepare_filter_sink<T: ReconSample>(
+type PreparedFilterInputs = (
+    FrameFilterRecords,
+    splot_decode::codec_shared::filters::cdef::CdefUnitGrid,
+    Option<Arc<splot_decode::codec_shared::filters::ccso::CcsoUnitGrid>>,
+    Option<splot_decode::codec_shared::filters::gdf::GdfBlockGrid>,
+    Option<splot_decode::codec_shared::filters::gdf::GdfReferenceContext>,
+);
+
+#[inline(never)]
+fn prepare_filter_inputs(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     recorder: &FilterRecorder,
-    frame: &DecodedFrame<T>,
     (cdef_indices, ccso_blocks, gdf): (&[Option<usize>], &[Vec<u8>], Option<GdfFlags<'_>>),
     lr_on: &[(LrUnit, LrUnitType)],
-) -> Result<(
-    splot_core::simd::SimdBackend,
-    splot_decode::codec_shared::filters::wienerns_lr::recon::WienerNsLrReconSink<T>,
-)> {
+) -> Result<PreparedFilterInputs> {
     let layouts = LrLayout::tiles(seq, core)?;
     let mut lr_source_blocks = Vec::new();
     for &(unit, kind) in lr_on {
@@ -1334,8 +1339,6 @@ fn prepare_filter_sink<T: ReconSample>(
     let cdef_grid =
         splot_decode::codec_shared::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
             .map_err(rule("cdef_idx grid"))?;
-    let (backend, workspace) = frame_workspace(recorder.backend, frame, &recorder.pool)?;
-    let luma = frame.coded_luma_size();
     let bru_modes = if core
         .inter
         .as_ref()
@@ -1354,8 +1357,25 @@ fn prepare_filter_sink<T: ReconSample>(
     records.lr_source_blocks = lr_source_blocks;
     records.bru_modes = bru_modes;
     let ccso_grid = ccso_unit_grid(seq, core, ccso_blocks)?.map(Arc::new);
-    let cfl_ds_filter_index = seq.intra.cfl_ds_filter_index;
     let (gdf_grid, gdf_reference) = GdfFlags::decoder_inputs(gdf, seq, core)?;
+    Ok((records, cdef_grid, ccso_grid, gdf_grid, gdf_reference))
+}
+
+fn prepare_filter_sink<T: ReconSample>(
+    seq: &SequenceHeader,
+    core: &FrameHeaderCore,
+    recorder: &FilterRecorder,
+    frame: &DecodedFrame<T>,
+    flags: (&[Option<usize>], &[Vec<u8>], Option<GdfFlags<'_>>),
+    lr_on: &[(LrUnit, LrUnitType)],
+) -> Result<(
+    splot_core::simd::SimdBackend,
+    splot_decode::codec_shared::filters::wienerns_lr::recon::WienerNsLrReconSink<T>,
+)> {
+    let (records, cdef_grid, ccso_grid, gdf_grid, gdf_reference) =
+        prepare_filter_inputs(seq, core, recorder, flags, lr_on)?;
+    let (backend, workspace) = frame_workspace(recorder.backend, frame, &recorder.pool)?;
+    let luma = frame.coded_luma_size();
     let mut sink = splot_decode::codec_shared::filters::wienerns_lr::recon_final_filter_sink(
         workspace,
         luma.width(),
@@ -1365,7 +1385,7 @@ fn prepare_filter_sink<T: ReconSample>(
     sink.set_filter_records(records);
     sink.set_cdef_grid(Some(cdef_grid));
     sink.set_ccso_grid(ccso_grid);
-    sink.set_cfl_ds_filter_index(cfl_ds_filter_index);
+    sink.set_cfl_ds_filter_index(seq.intra.cfl_ds_filter_index);
     sink.set_gdf_grid(gdf_grid);
     sink.set_gdf_reference_context(gdf_reference);
     Ok((backend, sink))

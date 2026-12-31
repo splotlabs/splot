@@ -971,6 +971,14 @@ pub trait SymbolSink {
     {
         None
     }
+    /// Optional fast-path `(bits, adapt)` handle for `RateSink` pricing walks.
+    #[inline]
+    fn try_rate_bits(&mut self) -> Option<(&mut u64, bool)>
+    where
+        Self: Sized,
+    {
+        None
+    }
     /// An `L(1)` single-bit literal.
     ///
     /// # Errors
