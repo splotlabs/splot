@@ -169,8 +169,6 @@ fn zeroed(primary: &[i32], coeffs: &mut [i32]) -> Result<(), KernelError> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IstScoreParams {
     pub(crate) coeff_unit_q24: u64,
-    pub(crate) dc_q2: u32,
-    pub(crate) ac_q2: u32,
     pub(crate) dq_no_tcq: u32,
     pub(crate) tcq_on: bool,
     pub(crate) base_sign_lf_q8: u32,
@@ -188,6 +186,45 @@ fn step_and_dz(q2: u32, dq_no_tcq: u32, tcq_on: bool) -> (u32, u32) {
 fn quant_dist_q8(coeff_unit_q24: u64, step: u32) -> u64 {
     let s = u128::from(step);
     u64::try_from((u128::from(coeff_unit_q24) * s * s / 12) >> 24).unwrap_or(u64::MAX)
+}
+
+#[inline]
+fn flat_steps(
+    block: &RdoqBlock<'_>,
+    params: &IstScoreParams,
+) -> ((u32, u32, u64), (u32, u32, u64)) {
+    let (dc_step, dc_dz) = step_and_dz(block.dc_q2, params.dq_no_tcq, params.tcq_on);
+    let (ac_step, ac_dz) = step_and_dz(block.ac_q2, params.dq_no_tcq, params.tcq_on);
+    (
+        (
+            dc_step,
+            dc_dz,
+            quant_dist_q8(params.coeff_unit_q24, dc_step),
+        ),
+        (
+            ac_step,
+            ac_dz,
+            quant_dist_q8(params.coeff_unit_q24, ac_step),
+        ),
+    )
+}
+
+#[inline]
+fn step_at(
+    block: &RdoqBlock<'_>,
+    pos: usize,
+    (dc, ac): ((u32, u32, u64), (u32, u32, u64)),
+    has_qm: bool,
+    params: &IstScoreParams,
+) -> (u32, u32, u64) {
+    if has_qm {
+        let (step, dz) = step_and_dz(block.q2(pos), params.dq_no_tcq, params.tcq_on);
+        (step, dz, quant_dist_q8(params.coeff_unit_q24, step))
+    } else if pos == 0 {
+        dc
+    } else {
+        ac
+    }
 }
 
 #[inline]
@@ -212,29 +249,20 @@ fn coeff_save_q8(
 }
 
 /// Full-`n` fixed-point RD compaction score over all `layout.inputs.len()` projected
-/// outputs of `corner` in 1/256-bit (`q8`) units.
+/// outputs of `corner` in 1/256-bit (`q8`) units, applying `block.q2(pos)` when QM is active.
 pub(crate) fn rd_score(
     backend: SimdBackend,
     layout: &Layout,
     corner: &Corner,
+    block: &RdoqBlock<'_>,
     params: &IstScoreParams,
 ) -> i64 {
-    let (dc_step, dc_dz) = step_and_dz(params.dc_q2, params.dq_no_tcq, params.tcq_on);
-    let (ac_step, ac_dz) = step_and_dz(params.ac_q2, params.dq_no_tcq, params.tcq_on);
-    let dc = (
-        dc_step,
-        dc_dz,
-        quant_dist_q8(params.coeff_unit_q24, dc_step),
-    );
-    let ac = (
-        ac_step,
-        ac_dz,
-        quant_dist_q8(params.coeff_unit_q24, ac_step),
-    );
+    let flat = flat_steps(block, params);
+    let has_qm = block.qm.is_some();
     let mut total = 0u64;
     let mut idx = 0usize;
     project(backend, layout, corner, |pos, v| {
-        let step_params = if pos == 0 { dc } else { ac };
+        let step_params = step_at(block, pos, flat, has_qm, params);
         let base_sign = if idx < 4 {
             params.base_sign_lf_q8
         } else {
@@ -267,32 +295,14 @@ pub(crate) fn plain_rd_score(
     } else {
         32
     };
-    let (dc_step, dc_dz) = step_and_dz(block.dc_q2, params.dq_no_tcq, params.tcq_on);
-    let (ac_step, ac_dz) = step_and_dz(block.ac_q2, params.dq_no_tcq, params.tcq_on);
-    let dc = (
-        dc_step,
-        dc_dz,
-        quant_dist_q8(params.coeff_unit_q24, dc_step),
-    );
-    let ac = (
-        ac_step,
-        ac_dz,
-        quant_dist_q8(params.coeff_unit_q24, ac_step),
-    );
+    let flat = flat_steps(block, params);
     let has_qm = block.qm.is_some();
     let count = n_ist.min(scan.len());
     let mut total = 0u64;
     for (c, &pos_u16) in scan[..count].iter().enumerate() {
         let pos = usize::from(pos_u16);
         let y = coeffs.get(pos).copied().unwrap_or(0);
-        let step_params = if has_qm {
-            let (step, dz) = step_and_dz(block.q2(pos), params.dq_no_tcq, params.tcq_on);
-            (step, dz, quant_dist_q8(params.coeff_unit_q24, step))
-        } else if pos == 0 {
-            dc
-        } else {
-            ac
-        };
+        let step_params = step_at(block, pos, flat, has_qm, params);
         let base_sign = if c < 4 {
             params.base_sign_lf_q8
         } else {
@@ -617,23 +627,19 @@ mod tests {
         let corner = Corner::new(backend, &layout, &coeffs).unwrap();
         let score_params = IstScoreParams {
             coeff_unit_q24: 64 << 24,
-            dc_q2: 32,
-            ac_q2: 40,
             dq_no_tcq: 1,
             tcq_on: false,
             base_sign_lf_q8: 512,
             base_sign_hf_q8: 640,
         };
         assert_eq!(excess(backend, &layout, &corner, 10_000), 0);
-        let ist_score = rd_score(backend, &layout, &corner, &score_params);
-        assert!(ist_score > 0);
 
         let mut fwd = vec![0i32; 256];
         forward_simd(backend, &layout, &coeffs, &mut fwd).unwrap();
         let scan = type_scan(16, 16, TxType::DctDct).unwrap();
         let mut block = RdoqBlock {
-            dc_q2: score_params.dc_q2,
-            ac_q2: score_params.ac_q2,
+            dc_q2: 32,
+            ac_q2: 40,
             dq_denom: 1,
             bit_depth: BitDepth::Eight,
             log2_width: 4,
@@ -642,13 +648,15 @@ mod tests {
             tx_type: TxType::DctDct,
             qm: None,
         };
+        let ist_score = rd_score(backend, &layout, &corner, &block, &score_params);
+        assert!(ist_score > 0);
         assert_eq!(plain_rd_score(&block, &fwd, scan, &score_params), ist_score);
 
         let tcq_params = IstScoreParams {
             tcq_on: true,
             ..score_params
         };
-        let tcq_ist_score = rd_score(backend, &layout, &corner, &tcq_params);
+        let tcq_ist_score = rd_score(backend, &layout, &corner, &block, &tcq_params);
         assert_eq!(
             plain_rd_score(&block, &fwd, scan, &tcq_params),
             tcq_ist_score
@@ -658,8 +666,6 @@ mod tests {
         near_dz[usize::from(scan[1])] = 15;
         let dz_params = IstScoreParams {
             coeff_unit_q24: 16 << 24,
-            dc_q2: 320,
-            ac_q2: 320,
             dq_no_tcq: 1,
             tcq_on: false,
             base_sign_lf_q8: 512,
@@ -670,16 +676,21 @@ mod tests {
             ..dz_params
         };
         let dz_block = RdoqBlock {
-            dc_q2: dz_params.dc_q2,
-            ac_q2: dz_params.ac_q2,
+            dc_q2: 320,
+            ac_q2: 320,
             ..block
         };
         assert_eq!(plain_rd_score(&dz_block, &near_dz, scan, &dz_params), 0);
         assert!(plain_rd_score(&dz_block, &near_dz, scan, &dz_tcq_params) > 0);
 
-        let high_qm = vec![128u8; 256];
+        let high_qm: Vec<u8> = (0..256).map(|i| 64 + (i % 64) as u8).collect();
         block.qm = Some(&high_qm);
-        assert!(plain_rd_score(&block, &fwd, scan, &score_params) < ist_score);
+        let qm_ist_score = rd_score(backend, &layout, &corner, &block, &score_params);
+        assert!(qm_ist_score < ist_score);
+        assert_eq!(
+            plain_rd_score(&block, &fwd, scan, &score_params),
+            qm_ist_score
+        );
 
         block.qm = None;
         fwd[usize::from(scan[40])] = 500;

@@ -940,8 +940,6 @@ impl SourceResidualCoder<'_> {
             CdfCoeffRates::new(syntax, tx, &mut self.rates.0).ist_base_sign_q8();
         let score_params = IstScoreParams {
             coeff_unit_q24,
-            dc_q2: params.dc_quant,
-            ac_q2: params.ac_quant,
             dq_no_tcq,
             tcq_on,
             base_sign_lf_q8,
@@ -968,7 +966,7 @@ impl SourceResidualCoder<'_> {
                     continue;
                 };
                 let layout = secondary_transform_layout(&sec_params)?;
-                let score = ist::rd_score(backend, &layout, &corner, &score_params);
+                let score = ist::rd_score(backend, &layout, &corner, &rdoq_block, &score_params);
                 let header_delta = i64::from(header.sec_delta[usize::from(sec_tx_type)])
                     + i64::from(header.mps[usize::from(set)]);
                 let g_ist = score - header_delta;
