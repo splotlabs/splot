@@ -553,7 +553,11 @@ fn filter<
                         last.into(),
                     );
                 } else {
-                    O::write_lanes16(simd, row[x + k * pitch..].first_chunk_mut()?, value.into());
+                    crate::wienerns_filter::LumaSimdOutput::store16(
+                        simd,
+                        value.into(),
+                        row[x + k * pitch..].first_chunk_mut()?,
+                    );
                 }
             }
             if WINDOWS == 2 {

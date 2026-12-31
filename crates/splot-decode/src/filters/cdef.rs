@@ -442,7 +442,7 @@ def_fns! {
     };
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum CdefError {
     #[error("CDEF geometry computation went out of range")]
     Geometry,

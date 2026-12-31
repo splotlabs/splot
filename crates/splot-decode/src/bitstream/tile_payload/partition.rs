@@ -23,7 +23,7 @@ pub_enums! {
     }
 }
 error_enums! {
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub enum PartitionDecisionError {
         #[error("partition decision has no allowed partitions")] EmptyAllowedSet,
         #[error("partition decision CDF selection failed: {0}")] Cdf(#[from] TileCdfError),

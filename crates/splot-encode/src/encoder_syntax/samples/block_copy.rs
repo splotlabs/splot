@@ -40,7 +40,7 @@ impl<T: ReconSample> TileSamples<T> {
         &self,
         search: &BvSearch,
         rect: LumaRect,
-        valid: impl Fn([i32; 2]) -> bool,
+        valid: &dyn Fn([i32; 2]) -> bool,
         small: bool,
         price: Option<(&[MotionVector], Lambda)>,
     ) -> Result<Option<BlockCopy>> {
@@ -55,7 +55,7 @@ impl<T: ReconSample> TileSamples<T> {
         &self,
         search: &BvSearch,
         rect: LumaRect,
-        valid: impl Fn([i32; 2]) -> bool,
+        valid: &dyn Fn([i32; 2]) -> bool,
         small: bool,
         price: Option<(&[MotionVector], Lambda)>,
     ) -> Result<Option<BlockCopy>> {
@@ -69,7 +69,7 @@ impl<T: ReconSample> TileSamples<T> {
         &self,
         search: &BvSearch,
         rect: LumaRect,
-        valid: impl Fn([i32; 2]) -> bool,
+        valid: &dyn Fn([i32; 2]) -> bool,
         price: (&[MotionVector], Lambda),
         seed: Option<[i32; 2]>,
     ) -> Result<Option<BlockCopy>> {
@@ -81,7 +81,7 @@ impl<T: ReconSample> TileSamples<T> {
             Some(self.backend),
             plane,
             rect,
-            &valid,
+            valid,
             price,
             seed,
         ))
@@ -92,7 +92,7 @@ impl<T: ReconSample> TileSamples<T> {
         &self,
         search: &BvSearch,
         rect: LumaRect,
-        valid: impl Fn([i32; 2]) -> bool,
+        valid: &dyn Fn([i32; 2]) -> bool,
     ) -> Result<bool> {
         Ok(search.has_exact_copy(self.luma_plane()?, rect, valid))
     }
@@ -103,7 +103,7 @@ impl<T: ReconSample> TileSamples<T> {
     pub(crate) fn bv_refine(
         &mut self,
         rect: LumaRect,
-        valid: impl Fn([i32; 2]) -> bool,
+        valid: &dyn Fn([i32; 2]) -> bool,
         mut best: BlockCopy,
     ) -> Result<BlockCopy> {
         for step in SUBPEL_STEPS {
@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(tile.bv_sse(rect, [-21 * 8, 0]).unwrap(), None);
 
         let start = (whole, sse);
-        assert_eq!(tile.bv_refine(rect, |_| true, start).unwrap(), (half, 0));
-        assert_eq!(tile.bv_refine(rect, |_| false, start).unwrap(), start);
+        assert_eq!(tile.bv_refine(rect, &|_| true, start).unwrap(), (half, 0));
+        assert_eq!(tile.bv_refine(rect, &|_| false, start).unwrap(), start);
     }
 }

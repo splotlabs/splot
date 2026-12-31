@@ -4,7 +4,6 @@
 //! AV2 § 7.20.3 luma non-separable Wiener filter SIMD primitives.
 
 use fearless_simd::{Simd, SimdBase, u8x16, u16x16};
-use std::ops::Range;
 #[cfg(target_arch = "aarch64")]
 use {
     core::arch::aarch64::int16x8_t,
@@ -71,14 +70,10 @@ impl TapPairs for LumaTaps {
     lr_madd::by_lane_kernel!(LumaTaps, 9, 24);
     const RADIUS: usize = WIENER_NS_LUMA_TAP_RADIUS;
     const TAPS: &'static [(isize, isize)] = &{
-        let mut taps = [(0, 0); WIENER_NS_LUMA_COEFFS];
-        let mut idx = 0;
+        let (mut taps, mut idx) = ([(0, 0); WIENER_NS_LUMA_COEFFS], 0);
         while idx < WIENER_NS_LUMA_COEFFS {
-            taps[idx] = (
-                WIENER_NS_CONFIG_Y_PAIRS[idx].0,
-                WIENER_NS_CONFIG_Y_PAIRS[idx].1,
-            );
-            idx += 1;
+            let (dy, dx, _) = WIENER_NS_CONFIG_Y_PAIRS[idx];
+            (taps[idx], idx) = ((dy, dx), idx + 1);
         }
         taps
     };
@@ -92,11 +87,6 @@ const LUMA_WINDOW_ROWS: usize = 2 * WIENER_NS_LUMA_TAP_RADIUS + 1;
 enum LumaSubclassLayout<'a> {
     Uniform,
     Cells { values: &'a [u8], cols: usize },
-}
-
-struct PreparedLumaFilter {
-    max_sample: u16,
-    eight_bit: bool,
 }
 
 /// Applies padded luma Wiener NS filtering from range-checked `(rows, col)` using startup-selected `backend`.
@@ -155,50 +145,42 @@ fn wiener_ns_filter_luma_block_padded_layout_into<T: ReconSample>(
     subclasses: LumaSubclassLayout<'_>,
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
-    let context = prepare_luma_padded(backend, output.len(), params, source, subclasses, scratch)?;
-    let eight_bit = context.eight_bit.then_some(&scratch.eight_bit);
+    validate_sample_type::<T>(params.bit_depth)?;
+    let (padded_rows, padded_width, max_sample, use_eight) =
+        prepare_luma_classes(backend, output.len(), params, subclasses, scratch)?;
+    if !rows_cover(source.0, source.1, padded_rows, padded_width) {
+        return Err(crate::error::len_err(padded_width, 0));
+    }
+    let eight_bit = (use_eight
+        && scratch.eight_bit.stage(
+            backend,
+            |idx| padded_row(source, idx, padded_width).ok(),
+            params.width,
+            params.height,
+        ))
+    .then_some(&scratch.eight_bit);
+    let ctx = (
+        params,
+        &scratch.prepared_classes[..],
+        subclasses,
+        max_sample,
+        eight_bit,
+    );
     if let Some(output) = T::u16_slice_mut(output) {
-        return filter_padded_luma_rows_simd(
-            backend,
-            output,
-            params.output_stride,
-            source,
-            T::u16_slice,
-            0..params.height,
-            params,
-            &scratch.prepared_classes,
-            subclasses,
-            context.max_sample,
-            eight_bit,
-        );
+        return filter_padded_luma_rows_simd(backend, output, source, T::u16_slice, ctx);
     }
-    if let Some(output) = T::u8_slice_mut(output) {
-        return filter_padded_luma_rows_simd(
-            backend,
-            output,
-            params.output_stride,
-            source,
-            T::u8_slice,
-            0..params.height,
-            params,
-            &scratch.prepared_classes,
-            subclasses,
-            context.max_sample,
-            eight_bit,
-        );
-    }
-    Err(crate::error::bad_depth::<T>(params.bit_depth))
+    let output = T::u8_slice_mut(output).ok_or(crate::error::bad_depth::<T>(params.bit_depth))?;
+    filter_padded_luma_rows_simd(backend, output, source, T::u8_slice, ctx)
 }
 
-fn prepare_luma_padded<T: ReconSample>(
+#[inline(never)]
+fn prepare_luma_classes(
     backend: SimdBackend,
     output_len: usize,
     params: &WienerNsLumaFilter<'_>,
-    source: (&[&[T]], usize),
     subclasses: LumaSubclassLayout<'_>,
     scratch: &mut WienerNsLumaScratch,
-) -> Result<PreparedLumaFilter> {
-    validate_sample_type::<T>(params.bit_depth)?;
+) -> Result<(usize, usize, u16, bool)> {
     validate_luma_params(output_len, params)?;
     validate_subclass_layout(params, subclasses)?;
     let padded_width = params
@@ -209,9 +191,6 @@ fn prepare_luma_padded<T: ReconSample>(
         .height
         .checked_add(2 * WIENER_NS_LUMA_TAP_RADIUS)
         .ok_or(crate::error::ovf("Wiener NS padded source rows"))?;
-    if !rows_cover(source.0, source.1, padded_rows, padded_width) {
-        return Err(crate::error::len_err(padded_width, 0));
-    }
     if scratch.prepared_classes.len() != params.coeffs_by_class.len()
         || scratch
             .prepared_classes
@@ -232,20 +211,16 @@ fn prepare_luma_padded<T: ReconSample>(
             scratch.prepared_classes.push((coeffs, center));
         }
     }
-    let eight_bit = params.bit_depth == BitDepth::Eight
+    let use_eight = params.bit_depth == BitDepth::Eight
         && scratch
             .eight_bit
-            .prepare(backend, params.width, params.coeffs_by_class)
-        && scratch.eight_bit.stage(
-            backend,
-            |idx| padded_row(source, idx, padded_width).ok(),
-            params.width,
-            params.height,
-        );
-    Ok(PreparedLumaFilter {
-        max_sample: params.bit_depth.max_sample(),
-        eight_bit,
-    })
+            .prepare(backend, params.width, params.coeffs_by_class);
+    Ok((
+        padded_rows,
+        padded_width,
+        params.bit_depth.max_sample(),
+        use_eight,
+    ))
 }
 
 fn padded_row<'a, T>(
@@ -285,16 +260,17 @@ fn for_each_luma_segment(
 fn filter_padded_luma_rows_simd<'a, S, T: LumaSimdSource + 'a, O: LumaSimdOutput>(
     backend: SimdBackend,
     output: &mut [O],
-    output_stride: usize,
     source_rows: (&'a [&'a [S]], usize),
     cast: impl Fn(&'a [S]) -> Option<&'a [T]>,
-    rows: Range<usize>,
-    params: &WienerNsLumaFilter<'_>,
-    prepared_classes: &[PreparedLumaClass],
-    subclasses: LumaSubclassLayout<'_>,
-    max_sample: u16,
-    eight_bit: Option<&eight_bit::EightBitLuma>,
+    (params, prepared_classes, subclasses, max_sample, eight_bit): (
+        &WienerNsLumaFilter<'_>,
+        &[PreparedLumaClass],
+        LumaSubclassLayout<'_>,
+        u16,
+        Option<&eight_bit::EightBitLuma>,
+    ),
 ) -> Result<()> {
+    let (output_stride, rows) = (params.output_stride, 0..params.height);
     let padded_width = params.width + 2 * WIENER_NS_LUMA_TAP_RADIUS;
     let mut flat = FlatChunks::new();
     let mut first = rows.start;
@@ -526,22 +502,37 @@ impl LumaSimdOutput for u8 {
 pub(crate) trait LumaSimdSource: Copy + Default {
     fn widen16<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S>;
     #[cfg(target_arch = "x86_64")]
+    #[inline]
     fn u16_rows<'a, const REACH: usize>(
-        rows: &'a [&'a [Self; REACH]],
-    ) -> Option<&'a [&'a [u16; REACH]]>;
+        _: &'a [&'a [Self; REACH]],
+    ) -> Option<&'a [&'a [u16; REACH]]> {
+        None
+    }
     #[cfg(target_arch = "x86_64")]
+    #[inline]
     fn u8_rows<'a, const REACH: usize>(
-        rows: &'a [&'a [Self; REACH]],
-    ) -> Option<&'a [&'a [u8; REACH]]>;
+        _: &'a [&'a [Self; REACH]],
+    ) -> Option<&'a [&'a [u8; REACH]]> {
+        None
+    }
     fn scalar(samples: &[Self], index: usize) -> u16;
-    fn u16_table<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u16]]>;
-    fn u8_table<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u8]]>;
+    #[inline]
+    fn u16_table<'a>(_: &'a [&'a [Self]]) -> Option<&'a [&'a [u16]]> {
+        None
+    }
+    #[inline]
+    fn u8_table<'a>(_: &'a [&'a [Self]]) -> Option<&'a [&'a [u8]]> {
+        None
+    }
     #[cfg(target_arch = "aarch64")]
     fn lane_rows<'a>(window: &'a [&'a [Self]]) -> lr_madd::by_lane::Rows<'a>;
     #[cfg(target_arch = "aarch64")]
     fn lanes16(t: Neon, samples: &[Self; 16]) -> [int16x8_t; 2];
     #[cfg(target_arch = "aarch64")]
-    fn hide(t: Neon, lanes: [int16x8_t; 2], pad: i16x8<Neon>) -> [int16x8_t; 2];
+    #[inline]
+    fn hide(_t: Neon, lanes: [int16x8_t; 2], _pad: i16x8<Neon>) -> [int16x8_t; 2] {
+        lanes
+    }
 }
 
 impl LumaSimdSource for u16 {
@@ -552,16 +543,9 @@ impl LumaSimdSource for u16 {
     #[cfg(target_arch = "x86_64")]
     #[inline]
     fn u16_rows<'a, const REACH: usize>(
-        rows: &'a [&'a [Self; REACH]],
+        r: &'a [&'a [Self; REACH]],
     ) -> Option<&'a [&'a [u16; REACH]]> {
-        Some(rows)
-    }
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn u8_rows<'a, const REACH: usize>(
-        _rows: &'a [&'a [Self; REACH]],
-    ) -> Option<&'a [&'a [u8; REACH]]> {
-        None
+        Some(r)
     }
     #[inline]
     fn scalar(samples: &[Self], index: usize) -> u16 {
@@ -570,10 +554,6 @@ impl LumaSimdSource for u16 {
     #[inline]
     fn u16_table<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u16]]> {
         Some(rows)
-    }
-    #[inline]
-    fn u8_table<'a>(_rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u8]]> {
-        None
     }
     #[cfg(target_arch = "aarch64")]
     #[inline]
@@ -585,11 +565,6 @@ impl LumaSimdSource for u16 {
     fn lanes16(t: Neon, samples: &[Self; 16]) -> [int16x8_t; 2] {
         let (low, high) = t.split_u16x16(u16x16::load_array_ref(t, samples));
         [low, high].map(|half| half.bitcast::<i16x8<Neon>>().into())
-    }
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn hide(_t: Neon, lanes: [int16x8_t; 2], _pad: i16x8<Neon>) -> [int16x8_t; 2] {
-        lanes
     }
 }
 
@@ -611,25 +586,14 @@ impl LumaSimdSource for u8 {
     }
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn u16_rows<'a, const REACH: usize>(
-        _rows: &'a [&'a [Self; REACH]],
-    ) -> Option<&'a [&'a [u16; REACH]]> {
-        None
-    }
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
     fn u8_rows<'a, const REACH: usize>(
-        rows: &'a [&'a [Self; REACH]],
+        r: &'a [&'a [Self; REACH]],
     ) -> Option<&'a [&'a [u8; REACH]]> {
-        Some(rows)
+        Some(r)
     }
     #[inline]
     fn scalar(samples: &[Self], index: usize) -> u16 {
         u16::from(samples[index])
-    }
-    #[inline]
-    fn u16_table<'a>(_rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u16]]> {
-        None
     }
     #[inline]
     fn u8_table<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u8]]> {
@@ -712,31 +676,30 @@ const fn luma_segment_error(width: usize) -> ReconError {
     crate::error::len_err(width, 0)
 }
 
-fn validate_luma_params(output_len: usize, params: &WienerNsLumaFilter<'_>) -> Result<()> {
-    if params.width == 0 {
-        return Err(crate::error::zero_dim("wiener NS luma filter width"));
+fn validate_luma_params(output_len: usize, p: &WienerNsLumaFilter<'_>) -> Result<()> {
+    if p.width == 0 || p.height == 0 {
+        return Err(crate::error::zero_dim(if p.width == 0 {
+            "wiener NS luma filter width"
+        } else {
+            "wiener NS luma filter height"
+        }));
     }
-    if params.height == 0 {
-        return Err(crate::error::zero_dim("wiener NS luma filter height"));
-    }
-    if params.output_stride < params.width {
+    if p.output_stride < p.width {
         return Err(crate::error::stride_err(0, 0));
     }
-    if params.coeffs_by_class.is_empty() {
+    if p.coeffs_by_class.is_empty() {
         return Err(crate::error::param_err("WienerNsFilterMissingClasses"));
     }
-    let _ = params
-        .width
-        .checked_mul(params.height)
+    p.width
+        .checked_mul(p.height)
         .ok_or(crate::error::ovf("Wiener NS luma filter sample count"))?;
-    let expected = (params.height - 1)
-        .checked_mul(params.output_stride)
-        .and_then(|rows| rows.checked_add(params.width))
+    let expected = (p.height - 1)
+        .checked_mul(p.output_stride)
+        .and_then(|rows| rows.checked_add(p.width))
         .ok_or(crate::error::ovf("Wiener NS luma filter output length"))?;
-    if output_len < expected {
-        return Err(crate::error::len_err(0, 0));
-    }
-    Ok(())
+    (output_len >= expected)
+        .then_some(())
+        .ok_or(crate::error::len_err(0, 0))
 }
 
 fn validate_subclass_layout(

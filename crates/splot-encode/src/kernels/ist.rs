@@ -122,7 +122,7 @@ pub(crate) fn forward_scalar(
     }
     let mut x = [0; 48];
     for (slot, &col) in x.iter_mut().zip(layout.outputs) {
-        let pos = layout.corner[col as usize];
+        let pos = layout.corner[usize::from(col)];
         *slot = primary[usize::from(pos)].clamp(-layout.bound, layout.bound - 1);
     }
     zeroed(primary, coeffs)?;
@@ -423,7 +423,7 @@ fn project(backend: SimdBackend, layout: &Layout, corner: &Corner, emit: impl Fn
         first
     } else {
         for (slot, &column) in sorted.iter_mut().zip(layout.outputs) {
-            *slot = corner.values[column as usize % 64];
+            *slot = corner.values[usize::from(column) % 64];
         }
         &sorted
     };

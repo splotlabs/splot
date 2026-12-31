@@ -106,7 +106,7 @@ impl BlockSize {
 }
 
 pub_enums! {
-    #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Eq, PartialEq, thiserror::Error)]
     pub enum PartitionSizeError {
         #[error("{table} block-size index {b_size} is outside 0..{max_exclusive}")]
         BlockSizeOutOfRange { table: &'static str, b_size: usize, max_exclusive: usize },

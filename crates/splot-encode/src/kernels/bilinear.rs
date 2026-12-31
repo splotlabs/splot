@@ -153,8 +153,7 @@ fn tap_packs<S: Simd, T: ReconSample, P: Copy, const TAPS: usize>(
                     visit(&[pack(a, b), pack(&a[sa..], &b[sb..])]);
                 },
             ),
-            32 => wide(32),
-            _ => wide(64),
+            width => wide(width),
         }
     }
 }
@@ -205,7 +204,7 @@ fn round_shift<S: Simd, const SHIFT: i32>(v: u16x16<S>) -> u16x16<S> {
 /// rows and taps.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn interpolate<S: Simd, T: ReconSample>(
+fn interpolate<S: Simd, T: ReconSample, const SPECIALIZE_HALF: bool>(
     simd: S,
     src: (&[T], usize),
     pred: (&[T], usize),
@@ -220,7 +219,7 @@ fn interpolate<S: Simd, T: ReconSample>(
     let pair = [0, if yf == 0 { 1 } else { below }];
     let square = [0, 1, below, below + 1];
     match (xf, yf) {
-        (4, 0) | (0, 4) => {
+        (4, 0) | (0, 4) if SPECIALIZE_HALF => {
             let blend = {
                 #[inline(always)]
                 |[a, b]: [_; 2]| average(a, b)
@@ -235,7 +234,7 @@ fn interpolate<S: Simd, T: ReconSample>(
             };
             tap_packs(simd, src, pred, dims, pair, blend, visit);
         }
-        (4, 4) => {
+        (4, 4) if SPECIALIZE_HALF => {
             let blend = {
                 #[inline(always)]
                 |[a, b, c, d]: [_; 4]| round_shift::<_, 2>(a + b + c + d)
@@ -312,7 +311,7 @@ fn fast_bilinear_predict_simd<S: Simd, T: ReconSample>(
 ) {
     let out = dst.as_chunks_mut().0;
     let mut at = 0;
-    interpolate(
+    interpolate::<_, _, false>(
         simd,
         pred,
         pred,
@@ -484,7 +483,7 @@ fn fast_bilinear_sad_simd<S: Simd, T: ReconSample>(
         }
     }
     let mut sums = [u32x8::splat(simd, 0); 2];
-    interpolate(
+    interpolate::<_, _, true>(
         simd,
         (src, src_stride * row_step),
         (pred, pred_stride * row_step),

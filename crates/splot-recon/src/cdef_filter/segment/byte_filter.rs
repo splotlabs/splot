@@ -81,7 +81,7 @@ pub(super) fn cdef_filter_rows_u8_quad<
     splot_core::in_scope!(simd, {
         let filter = &plan.filter;
         let (center_view, pri_views, sec_views) =
-            cdef_tap_views::<_, STRIDE, CENTER, SPAN, AREA, PRI, SEC>(pad, filter.dir, starts)?;
+            cdef_tap_views::<_, STRIDE, CENTER, SPAN, AREA>(pad, filter.dir, starts, PRI, SEC)?;
         let pri_taps = cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
         let pri = CdefConstrainWide::new(simd, filter.pri_str, i32::from(plan.adj[0]));
         let sec = CdefConstrainWide::new(simd, filter.sec_str, i32::from(plan.adj[1]));

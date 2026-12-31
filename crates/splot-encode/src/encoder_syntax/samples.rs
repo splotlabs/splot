@@ -138,7 +138,7 @@ impl Samples {
             &self,
             search: &BvSearch,
             rect: LumaRect,
-            valid: impl Fn([i32; 2]) -> bool,
+            valid: &dyn Fn([i32; 2]) -> bool,
             small: bool,
             price: Option<(&[MotionVector], Lambda)>
         ) -> Result<Option<BlockCopy>>;
@@ -146,7 +146,7 @@ impl Samples {
             &self,
             search: &BvSearch,
             rect: LumaRect,
-            valid: impl Fn([i32; 2]) -> bool,
+            valid: &dyn Fn([i32; 2]) -> bool,
             small: bool,
             price: Option<(&[MotionVector], Lambda)>
         ) -> Result<Option<BlockCopy>>;
@@ -154,7 +154,7 @@ impl Samples {
             &self,
             search: &BvSearch,
             rect: LumaRect,
-            valid: impl Fn([i32; 2]) -> bool,
+            valid: &dyn Fn([i32; 2]) -> bool,
             price: (&[MotionVector], Lambda),
             seed: Option<[i32; 2]>
         ) -> Result<Option<BlockCopy>>;
@@ -162,12 +162,12 @@ impl Samples {
             &self,
             search: &BvSearch,
             rect: LumaRect,
-            valid: impl Fn([i32; 2]) -> bool
+            valid: &dyn Fn([i32; 2]) -> bool
         ) -> Result<bool>;
         pub(crate) fn bv_refine(
             &mut self,
             rect: LumaRect,
-            valid: impl Fn([i32; 2]) -> bool,
+            valid: &dyn Fn([i32; 2]) -> bool,
             best: BlockCopy
         ) -> Result<BlockCopy>;
         pub(crate) fn bv_sse(&mut self, rect: LumaRect, mv: [i32; 2]) -> Result<Option<u64>>;

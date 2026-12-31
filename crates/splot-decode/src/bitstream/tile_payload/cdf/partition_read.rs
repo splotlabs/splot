@@ -10,7 +10,7 @@ use super::block_read::BlockSymbolTraceReadError;
 use super::{TileCdfError, TileCdfSelector, TileCdfSubset};
 
 error_enums! {
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub enum PartitionEntrySymbolReadError {
         #[error("partition-entry CDF selection failed: {0}")] Cdf(#[from] TileCdfError),
         #[error("partition-entry symbol read failed: {0}")] Symbol(#[from] CoreError),

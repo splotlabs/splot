@@ -23,7 +23,7 @@ type Res<T> = Result<T, PartitionAllowedError>;
 error_enums! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum PartitionTreeType { Shared, LumaPart, ChromaPart }
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub enum PartitionAllowedError {
         #[error("partition allowance size lookup failed: {0}")] Size(#[from] PartitionSizeError),
         #[error("{coordinate} coordinate overflow: {base} + {offset}")]

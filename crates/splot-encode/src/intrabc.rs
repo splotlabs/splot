@@ -155,7 +155,7 @@ impl BvSearch {
         &self,
         plane: (&[T], usize),
         (x, y, w, h): (usize, usize, usize, usize),
-        valid: impl Fn([i32; 2]) -> bool,
+        valid: &dyn Fn([i32; 2]) -> bool,
     ) -> bool {
         let small = w.min(h) < SIDE;
         let (side, prev, columns) = if small {
@@ -171,7 +171,7 @@ impl BvSearch {
         if x + w > self.width || cells.clone().any(new) {
             return false;
         }
-        let cost = |dy, dx| copy_cost(self.backend, plane, (x, y, w, h), &valid, (dy, dx));
+        let cost = |dy, dx| copy_cost(self.backend, plane, (x, y, w, h), valid, (dy, dx));
         let limits = (MAX_EXACT_SCAN, MAX_EXACT_SCAN, 0);
         let score = |_, sse| u128::from(sse);
         cells
@@ -364,7 +364,7 @@ impl BvSearch {
         &self,
         (luma, stride): (&[T], usize),
         (x, y, w, h): (usize, usize, usize, usize),
-        valid: impl Fn([i32; 2]) -> bool,
+        valid: &dyn Fn([i32; 2]) -> bool,
         small: bool,
         price: Option<(&[MotionVector], Lambda, u32)>,
     ) -> Option<([i32; 2], u64)> {
@@ -381,7 +381,7 @@ impl BvSearch {
             None => u128::from(sse),
         };
         let cost = |dy: i64, dx: i64| {
-            copy_cost(self.backend, (luma, stride), (x, y, w, h), &valid, (dy, dx))
+            copy_cost(self.backend, (luma, stride), (x, y, w, h), valid, (dy, dx))
         };
         let mut best: Option<([i32; 2], u64, u128)> = None;
         if w < SIDE || h < SIDE {
@@ -607,7 +607,7 @@ impl BvSearch {
         &self,
         (luma, stride): (&[T], usize),
         (x, y, w, h): (usize, usize, usize, usize),
-        valid: impl Fn([i32; 2]) -> bool,
+        valid: &dyn Fn([i32; 2]) -> bool,
         small: bool,
         shift: u32,
         price: Option<(&[MotionVector], Lambda)>,
@@ -626,7 +626,7 @@ impl BvSearch {
         });
         let score = |mv, s| price.map_or_else(|| u128::from(s), |(r, l)| approx_bv_rd(mv, s, r, l));
         let cost = |dy: i64, dx: i64| {
-            copy_dc_sse(self.backend, (luma, stride), (x, y, w, h), &valid, (dy, dx))
+            copy_dc_sse(self.backend, (luma, stride), (x, y, w, h), valid, (dy, dx))
         };
         let (prev, cols, rows) = if is_small {
             (
@@ -704,7 +704,7 @@ pub(crate) fn copy_cost<T: ReconSample>(
     backend: Option<SimdBackend>,
     (luma, stride): (&[T], usize),
     (x, y, w, h): (usize, usize, usize, usize),
-    valid: &impl Fn([i32; 2]) -> bool,
+    valid: &dyn Fn([i32; 2]) -> bool,
     (dy, dx): (i64, i64),
 ) -> Option<([i32; 2], u64)> {
     let dims = BlockDims::new(w, h).ok()?;
@@ -730,7 +730,7 @@ fn copy_dc_sse<T: ReconSample>(
     backend: Option<SimdBackend>,
     (luma, stride): (&[T], usize),
     (x, y, w, h): (usize, usize, usize, usize),
-    valid: &impl Fn([i32; 2]) -> bool,
+    valid: &dyn Fn([i32; 2]) -> bool,
     (dy, dx): (i64, i64),
 ) -> Option<([i32; 2], u64)> {
     let area = u64::try_from(w.checked_mul(h)?).ok().filter(|&a| a > 0)?;
@@ -948,7 +948,7 @@ pub(crate) fn step_search<T: ReconSample>(
     backend: Option<SimdBackend>,
     (luma, stride): (&[T], usize),
     rect: (usize, usize, usize, usize),
-    valid: &impl Fn([i32; 2]) -> bool,
+    valid: &dyn Fn([i32; 2]) -> bool,
     (refs, lambda): (&[MotionVector], Lambda),
     seed_mv: Option<[i32; 2]>,
 ) -> Option<([i32; 2], u64)> {
@@ -1074,7 +1074,7 @@ fn push_morph_grad_candidate(
     let Some(([row, col], _)) =
         syntax
             .samples
-            .bv_search_morph(search, rect, morph_valid, small, price)?
+            .bv_search_morph(search, rect, &morph_valid, small, price)?
     else {
         return Ok(());
     };
@@ -1137,17 +1137,17 @@ fn intrabc_choices_drl(
     let mut hash_seed = None;
     if let Some(mut best) = syntax
         .samples
-        .bv_search(search, rect, valid, small, Some(price))?
+        .bv_search(search, rect, &valid, small, Some(price))?
     {
         hash_exact = best.1 == 0;
         hash_seed = Some(best.0);
         let whole = best.0;
         if subpel && best.1 != 0 {
-            best = syntax.samples.bv_refine(rect, valid, best)?;
+            best = syntax.samples.bv_refine(rect, &valid, best)?;
         }
         let ([row, col], _) = best;
         #[cfg(test)]
-        let [row, col] = quarter_moved([row, col], valid);
+        let [row, col] = quarter_moved([row, col], &valid);
         add_priced(syntax, &mut cands, MotionVector { row, col })?;
         if subpel && best.0 != whole {
             add_priced(
@@ -1189,11 +1189,11 @@ fn intrabc_choices_drl(
         && (small || (w >= SIDE && h >= SIDE))
         && let Some(mut best) = syntax
             .samples
-            .bv_step_search(search, rect, valid, price, hash_seed)?
+            .bv_step_search(search, rect, &valid, price, hash_seed)?
     {
         let whole = best.0;
         if subpel && best.1 != 0 {
-            best = syntax.samples.bv_refine(rect, valid, best)?;
+            best = syntax.samples.bv_refine(rect, &valid, best)?;
         }
         for [row, col] in [best.0, whole] {
             let bv = MotionVector { row, col };
@@ -1257,15 +1257,18 @@ pub(crate) fn intrabc_choices(
     let rect = leaf_rect(leaf)?;
     let refs = syntax.intrabc_stack(leaf)?;
     let mut hash_exact = false;
-    if let Some(mut best) = syntax.samples.bv_search(search, rect, valid, small, None)? {
+    if let Some(mut best) = syntax
+        .samples
+        .bv_search(search, rect, &valid, small, None)?
+    {
         hash_exact = best.1 == 0;
         let whole = best.0;
         if subpel && best.1 != 0 {
-            best = syntax.samples.bv_refine(rect, valid, best)?;
+            best = syntax.samples.bv_refine(rect, &valid, best)?;
         }
         let ([row, col], _) = best;
         #[cfg(test)]
-        let [row, col] = quarter_moved([row, col], valid);
+        let [row, col] = quarter_moved([row, col], &valid);
         let bv = MotionVector { row, col };
         push_intrabc_candidate(syntax, &vectors, (bv, nearest_drl(bv, &refs)), morph, out);
         if subpel && best.0 != whole {
@@ -1304,7 +1307,7 @@ thread_local! {
 /// `bv` moved by the first quarter-sample step (in 1/8 samples) that
 /// `valid` accepts, with [`QUARTER_BV`]; else `bv`.
 #[cfg(test)]
-fn quarter_moved(bv: [i32; 2], valid: impl Fn([i32; 2]) -> bool) -> [i32; 2] {
+fn quarter_moved(bv: [i32; 2], valid: &dyn Fn([i32; 2]) -> bool) -> [i32; 2] {
     const STEPS: [[i32; 2]; 6] = [[2, 2], [0, 2], [2, 0], [-2, -2], [0, -2], [-2, 0]];
     if !QUARTER_BV.get() {
         return bv;
@@ -1342,7 +1345,7 @@ mod tests {
     fn finds_a_copy_after_nine_strided_rows() {
         let plane: Vec<u16> = (0..17 * 11).map(|i| (i % 99) as u16).collect();
         let search = BvSearch::new(&plane, 11, (8, 17), 64);
-        let found = search.search((&plane, 11), (0, 9, 8, 8), |_| true, false, None);
+        let found = search.search((&plane, 11), (0, 9, 8, 8), &|_| true, false, None);
         assert_eq!(found, Some(([-9 * 8, 0], 0)));
     }
 
@@ -1350,7 +1353,7 @@ mod tests {
     fn finds_the_exact_earlier_copy() {
         let plane = plane();
         let search = BvSearch::new(&plane, 64, (64, 32), 64);
-        let found = search.search((&plane, 64), (40, 20, 16, 8), |_| true, false, None);
+        let found = search.search((&plane, 64), (40, 20, 16, 8), &|_| true, false, None);
         assert_eq!(found, Some(([-16 * 8, -32 * 8], 0)));
     }
 
@@ -1359,7 +1362,7 @@ mod tests {
         let mut plane = plane();
         plane[(12 + 7) * 64 + 24 + 15] = plane[(4 + 7) * 64 + 8 + 15];
         let search = BvSearch::new(&plane, 64, (64, 32), 64);
-        let found = search.search((&plane, 64), (40, 20, 16, 8), |_| true, false, None);
+        let found = search.search((&plane, 64), (40, 20, 16, 8), &|_| true, false, None);
         assert_eq!(found, Some(([-8 * 8, -16 * 8], 0)));
     }
 
@@ -1372,17 +1375,17 @@ mod tests {
         let found = search.search(
             (&plane, 64),
             (40, 20, 16, 8),
-            |mv| mv[0] != -16 * 8,
+            &|mv| mv[0] != -16 * 8,
             false,
             None,
         );
         assert_eq!(found, Some(([-8 * 8, -16 * 8], 1)));
         assert_eq!(
-            search.search((&plane, 64), (40, 20, 16, 8), |_| false, false, None),
+            search.search((&plane, 64), (40, 20, 16, 8), &|_| false, false, None),
             None
         );
         assert_eq!(
-            search.search((&plane, 64), (40, 20, 4, 8), |_| true, false, None),
+            search.search((&plane, 64), (40, 20, 4, 8), &|_| true, false, None),
             None
         );
     }
@@ -1405,7 +1408,7 @@ mod tests {
             search.search(
                 (&flat, 64),
                 (16, 8, 8, 8),
-                |mv| mv == [-8 * 8, 0],
+                &|mv| mv == [-8 * 8, 0],
                 false,
                 None
             ),
@@ -1428,7 +1431,7 @@ mod tests {
         }
         let search = BvSearch::new(&binary, 64, (64, 32), 64);
         assert_eq!(
-            search.search((&binary, 64), (32, 16, 8, 8), |_| true, false, None),
+            search.search((&binary, 64), (32, 16, 8, 8), &|_| true, false, None),
             Some(([-12 * 8, -24 * 8], 0))
         );
     }
@@ -1453,11 +1456,11 @@ mod tests {
         img[32 * 64 + 24] = 99;
         let search = BvSearch::new(&img, 64, (64, 48), 64);
         assert_eq!(
-            search.search((&img, 64), (40, 24, 16, 16), |_| true, false, None),
+            search.search((&img, 64), (40, 24, 16, 16), &|_| true, false, None),
             Some(([-20 * 8, -32 * 8], 0))
         );
         assert_eq!(
-            search.search((&img, 64), (28, 32, 4, 8), |_| true, true, None),
+            search.search((&img, 64), (28, 32, 4, 8), &|_| true, true, None),
             Some(([-28 * 8, 0], 0))
         );
     }
@@ -1475,7 +1478,7 @@ mod tests {
         img[64 * 96 + 64] = 120;
         let search = BvSearch::new(&img, 96, (96, 96), 64);
         assert_eq!(
-            search.search((&img, 96), (64, 64, 32, 32), |_| true, false, None),
+            search.search((&img, 96), (64, 64, 32, 32), &|_| true, false, None),
             Some(([-48 * 8, -48 * 8], 120_u16.abs_diff(200).pow(2) as u64))
         );
     }
@@ -1503,7 +1506,7 @@ mod tests {
                 search.search(
                     (&img, 128),
                     (96, 0, 8, 8),
-                    |_| true,
+                    &|_| true,
                     false,
                     Some((&refs, lambda, 4))
                 ),
@@ -1534,7 +1537,7 @@ mod tests {
         let found = search.search(
             (&img, 96),
             (64, 0, 16, 8),
-            |_| true,
+            &|_| true,
             false,
             Some((&refs, lambda, 4)),
         );
@@ -1562,7 +1565,7 @@ mod tests {
         let found = search.search(
             (&img, 96),
             (64, 0, 16, 8),
-            |_| true,
+            &|_| true,
             false,
             Some((&refs, lambda, 4)),
         );
@@ -1598,7 +1601,7 @@ mod tests {
         let found = search.search(
             (&img, 96),
             (48, 0, 16, 16),
-            |mv| mv[1] <= -16 * 8,
+            &|mv| mv[1] <= -16 * 8,
             false,
             Some((&[], lambda, 4)),
         );
@@ -1613,7 +1616,7 @@ mod tests {
         let found = search.search_morph(
             (&img, 96),
             (48, 0, 16, 16),
-            |mv| mv[1] <= -16 * 8,
+            &|mv| mv[1] <= -16 * 8,
             false,
             4,
             Some((&[], lambda)),

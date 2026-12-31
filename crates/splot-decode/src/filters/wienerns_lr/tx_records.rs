@@ -86,7 +86,8 @@ impl UnitWindow {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+debug_as_display! { SelectableTransformRecordError }
+#[derive(Clone, Eq, PartialEq, thiserror::Error)]
 pub enum SelectableTransformRecordError {
     #[error("selectable transform dimensions must be nonzero, got h4={h4}, w4={w4}")]
     EmptyTransform { h4: usize, w4: usize },

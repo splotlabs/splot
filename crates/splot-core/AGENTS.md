@@ -12,5 +12,5 @@ Read the repository root [AGENTS.md](../../AGENTS.md) together with this file.
 - **No `*View` traits or header projection structs**: pass `&SequenceHeader`, `&MultiFrameHeaderRecord`, and `&FrameHeaderCore` directly. Never add single-implementer projection traits or adapter structs.
 - **One canonical HLS/DPB state machine**: extend the shared stream/layer/reference-slot state machine here rather than duplicating state transitions in `splot-validate` or `splot-decode`.
 - **Runtime-free and safe**: `splot-parallel`, thread spawning, and `unsafe` are banned (`splot-core` depends only on `splot-tables`).
-- **Typed parse errors**: malformed or truncated bitstream input returns a typed error; never satisfy panic lints with `unwrap_or` or silent fallbacks.
+- **Typed, compact headers and errors**: malformed/truncated bitstreams return typed errors (prefer `error_enums!` / `debug_as_display!`); keep high-fanout headers (`FrameHeaderCore`, `MetadataPayload`, `SegmentFeature`) compact by boxing rare payloads (`Option<Box<T>>`/`Vec`) and narrowing bounded AV2 fields.
 - **Compact parser tests**: cover positive, negative, and EOF bitstream cases with compact table-driven tests rather than hand-built struct-mirroring builders.

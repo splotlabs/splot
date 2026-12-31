@@ -579,7 +579,7 @@ pub fn neg_deinterleave(diff: i32, reference: i32, max: i32) -> i32 {
 }
 
 pub_enums! {
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub enum TileSegmentIdStateError {
         #[error("intra SegmentIds state requires non-empty MI dimensions, got {mi_rows}x{mi_cols}")]
         EmptyDimensions { mi_rows: usize, mi_cols: usize },
@@ -588,7 +588,7 @@ pub_enums! {
         #[error("intra SegmentIds state allocation failed: {source}")]
         Allocation { source: TryReserveError },
     }
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub enum TileIntraFactsStateError {
         #[error("intra mode facts state requires non-empty MI dimensions, got {mi_rows}x{mi_cols}")]
         EmptyDimensions { mi_rows: usize, mi_cols: usize },

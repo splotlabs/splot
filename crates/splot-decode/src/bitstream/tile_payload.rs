@@ -437,7 +437,18 @@ error_enums! {
         #[error("tile payload symbol initialization failed: {0}")] Symbol(#[from] splot_core::Error),
     }
 }
-debug_as_display! { TilePayloadMalformed, TilePayloadBoundaryError, cdf::TileCdfError, coeff_state::TileCoeffStateError, general_intra_block::GeneralIntraBlockModeError, general_intra_residual::GeneralIntraResidualError, partition_traversal::TilePartitionTraversalError }
+debug_as_display! {
+    TilePayloadMalformed, TilePayloadBoundaryError, cdf::TileCdfError, coeff_state::TileCoeffStateError,
+    general_intra_block::GeneralIntraBlockModeError, general_intra_residual::GeneralIntraResidualError,
+    partition_traversal::TilePartitionTraversalError, tile_frontier::TilePartitionFrontierError,
+    partition_allowed::PartitionAllowedError, mi_size_state::TileMiSizeStateError,
+    partition::PartitionDecisionError, partition_size::PartitionSizeError,
+    block_decoded_state::TileBlockDecodedStateError, intra_joint_modes::TileSegmentIdStateError,
+    intra_joint_modes::TileIntraFactsStateError, input::FrameCandidateTileBoundaryError,
+    input::FrameCandidateTileMalformed, input::FrameCandidateTileUnsupportedReason,
+    cdf::block_read::BlockSymbolTraceReadError, cdf::block_context::IntraModeStateError,
+    cdf::partition_read::PartitionEntrySymbolReadError
+}
 
 crate::impl_reason_labels!(pub(crate) TilePayloadUnsupportedReason {
     MissingTileFramingRecords => "missing_tile_framing_records",

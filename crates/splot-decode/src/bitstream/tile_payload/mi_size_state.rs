@@ -60,7 +60,7 @@ pub_structs! {
 }
 
 error_enums! {
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub enum TileMiSizeStateError {
         #[error("MI-size state dimensions must be nonzero, got {mi_rows}x{mi_cols}")]
         EmptyDimensions { mi_rows: usize, mi_cols: usize },

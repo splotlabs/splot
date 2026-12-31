@@ -3,11 +3,86 @@
 
 //! AV2 § 7.20.5 guided detail filter (GDF) SIMD kernels and column-tile runner.
 
+use std::sync::OnceLock;
+
 use fearless_simd::{Simd, i8x16, i8x32, i16x16, i32x8, prelude::*, u8x16, u8x32, u16x16};
 use splot_core::simd::SimdBackend;
 use splot_core::tables::loop_restoration::{
     GDF_ALPHA, GDF_BIAS, GDF_INTER_ERROR, GDF_INTRA_ERROR, GDF_WEIGHT,
 };
+
+const fn pack_err_nibs<const K: usize>(
+    src: &[i8],
+    stride: usize,
+    (nibs, esc, offs): (&mut [u8], &mut [i8], &mut [u16; K]),
+) -> usize {
+    let (mut ei, mut tbl) = (0, 0);
+    while tbl < K {
+        offs[tbl] = ei as u16;
+        let (mut prev, mut idx, base) = (0i8, 0, tbl * stride);
+        while idx < stride {
+            let (val, diff) = (src[base + idx], src[base + idx] as i32 - prev as i32);
+            let nib = if matches!(diff, -7..=7) {
+                (diff + 7) as u8
+            } else {
+                if !esc.is_empty() {
+                    esc[ei] = val;
+                }
+                ei += 1;
+                15
+            };
+            if !nibs.is_empty() {
+                nibs[(base + idx) >> 1] |= nib << (((base + idx) & 1) << 2);
+            }
+            (prev, idx) = (val, idx + 1);
+        }
+        tbl += 1;
+    }
+    ei
+}
+#[inline(never)]
+fn unpack_err_nibs<const S: usize>(nibs: &[u8], esc: &[i8]) -> Box<[i8; S]> {
+    let (mut out, mut prev, mut ei) = (Box::new([0i8; S]), 0i32, 0);
+    let mut step = |nib: u8| {
+        prev = if nib < 15 {
+            prev + i32::from(nib) - 7
+        } else {
+            ei += 1;
+            i32::from(esc[ei - 1])
+        };
+        prev as i8
+    };
+    for (pair, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(nibs) {
+        (pair[0], pair[1]) = (step(byte & 15), step(byte >> 4));
+    }
+    out
+}
+macro_rules! gdf_err_table {
+    ($fn_name:ident, $k:expr, $s:expr, $src:expr) => {
+        fn $fn_name(idx: usize) -> Option<&'static [i8]> {
+            const ESC: usize = pack_err_nibs::<$k>($src, $s, (&mut [], &mut [], &mut [0; $k]));
+            static PACKED: ([u8; $k * $s / 2], [i8; ESC], [u16; $k]) = {
+                let (mut n, mut e, mut o) = ([0; $k * $s / 2], [0; ESC], [0; $k]);
+                pack_err_nibs::<$k>($src, $s, (&mut n, &mut e, &mut o));
+                (n, e, o)
+            };
+            static SLOTS: [OnceLock<Box<[i8; $s]>>; $k] = [const { OnceLock::new() }; $k];
+            let (no, eo) = (idx * ($s / 2), usize::from(*PACKED.2.get(idx)?));
+            Some(
+                SLOTS[idx]
+                    .get_or_init(|| unpack_err_nibs(&PACKED.0[no..], &PACKED.1[eo..]))
+                    .as_slice(),
+            )
+        }
+    };
+}
+gdf_err_table!(gdf_intra_err, 6, 4096, GDF_INTRA_ERROR.as_flattened());
+gdf_err_table!(
+    gdf_inter_err,
+    30,
+    1000,
+    GDF_INTER_ERROR.as_flattened().as_flattened()
+);
 
 use crate::intra_dc_math::IntraLaneSample;
 use crate::math::round2_signed_i32;
@@ -166,10 +241,9 @@ impl GdfTileScratch {
             self,
             external_row,
             |src, cfg, _, cs| {
-                splot_core::with_simd!(backend, simd => filter_run_with(
-                    simd, TARGET_ROWS, src, cfg,
-                    TileOutput::Errors(errors), cs,
-                ))
+                splot_core::with_simd!(backend, simd => {
+                    filter_run_with(simd, TARGET_ROWS, src, cfg, TileOutput::Errors(errors), cs)
+                })
             },
         )
     }
@@ -508,14 +582,11 @@ fn fill_error_table<S: Simd>(simd: S, block: &GdfRunConfig, table: &mut Vec<i8>)
 
 fn error_table(block: &GdfRunConfig) -> Option<&'static [i8]> {
     if block.ref_dst_idx == GDF_INTRA_REF_DST {
-        GDF_INTRA_ERROR
-            .get(block.qp_idx)
-            .map(<[i8; 4096]>::as_slice)
+        gdf_intra_err(block.qp_idx)
+    } else if block.qp_idx < 6 {
+        gdf_inter_err((block.ref_dst_idx - 1) * 6 + block.qp_idx)
     } else {
-        GDF_INTER_ERROR
-            .get(block.ref_dst_idx - 1)?
-            .get(block.qp_idx)
-            .map(<[i8; 1000]>::as_slice)
+        None
     }
 }
 

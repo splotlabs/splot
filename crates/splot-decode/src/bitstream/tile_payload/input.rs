@@ -56,7 +56,7 @@ pub_structs! {
 error_enums! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum TileFactsKind { Intra, Inter }
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub(crate) enum FrameCandidateTileBoundaryError {
         #[error("malformed frame-candidate tile input: {0}")] Malformed(FrameCandidateTileMalformed),
         #[error("missing parser fact for tile-payload derivation: {fact}")] MissingFact { fact: &'static str },
@@ -66,7 +66,7 @@ error_enums! {
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum EnvelopeField { PayloadSource, Offset, Size, Header, PayloadLen, Payload }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Copy, Eq, PartialEq, thiserror::Error)]
     pub(crate) enum FrameCandidateTileMalformed {
         #[error("candidate/envelope mismatch for {}", field.name())] CandidateEnvelopeMismatch { field: EnvelopeField },
         #[error("declared OBU size {size} is smaller than header size {header_size}")] ObuSizeSmallerThanHeader { size: u32, header_size: u8 },
@@ -78,7 +78,7 @@ error_enums! {
         #[error("tile-group position first={is_first} last={is_last} does not match range {tg_start}..={tg_end} of {num_tiles} tiles")]
         TileGroupPositionMismatch { is_first: bool, is_last: bool, tg_start: u32, tg_end: u32, num_tiles: u64 },
     }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Copy, Eq, PartialEq, thiserror::Error)]
     pub(crate) enum FrameCandidateTileUnsupportedReason {
         #[error("candidate_not_frame")] CandidateNotFrame,
         #[error("incomplete_frame_header")] IncompleteFrameHeader,

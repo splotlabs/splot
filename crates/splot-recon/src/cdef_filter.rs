@@ -424,6 +424,17 @@ const CDEF_PAIR_SEGMENT_TAP_STARTS: CdefTapStarts = cdef_tap_starts(
     2 * CDEF_PAIR_SEGMENT_STRIDE + 4,
 );
 
+#[inline]
+fn cdef_store_i16<S: SimdToken>(
+    v: i16x16<S>,
+    out: &mut [u16],
+    stride: usize,
+    row: usize,
+    h: usize,
+) -> Option<()> {
+    cdef_store_rows::<8, u16>(v.bitcast::<u16x16<S>>().to_array(), out, stride, row, h)
+}
+
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_row_pair<S: SimdToken, const STRIDE: usize, const SPAN: usize>(
@@ -431,22 +442,11 @@ fn cdef_row_pair<S: SimdToken, const STRIDE: usize, const SPAN: usize>(
     view: &[u16; SPAN],
     row: usize,
 ) -> Option<u16x16<S>> {
-    let first = view.get(row * STRIDE..)?.first_chunk::<8>()?;
-    let second = view.get((row + 1) * STRIDE..)?.first_chunk::<8>()?;
-    Some(simd.combine_u16x8(
-        u16x8::from_slice(simd, first),
-        u16x8::from_slice(simd, second),
-    ))
-}
-
-#[expect(clippy::inline_always, reason = "measured CDEF hot path")]
-#[inline(always)]
-fn cdef_row_pair_i16<S: SimdToken, const STRIDE: usize, const SPAN: usize>(
-    simd: S,
-    view: &[u16; SPAN],
-    row: usize,
-) -> Option<i16x16<S>> {
-    Some(cdef_row_pair::<S, STRIDE, SPAN>(simd, view, row)?.bitcast())
+    let (a, b) = (
+        view.get(row * STRIDE..)?.first_chunk::<8>()?,
+        view.get((row + 1) * STRIDE..)?.first_chunk::<8>()?,
+    );
+    Some(simd.combine_u16x8(u16x8::from_slice(simd, a), u16x8::from_slice(simd, b)))
 }
 
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
@@ -566,113 +566,165 @@ fn cdef_tap_views<
     const CENTER: usize,
     const SPAN: usize,
     const AREA: usize,
-    const PRI: bool,
-    const SEC: bool,
 >(
     pad: &'a [E; AREA],
     dir: usize,
     starts: &CdefTapStarts,
+    pri: bool,
+    sec: bool,
 ) -> Option<CdefTapViews<'a, E, SPAN>> {
     const { assert!(u8::MAX as usize + SPAN <= AREA) };
-    let starts = &starts[dir & 7];
-    let view =
-        |tap: usize| -> Option<&[E; SPAN]> { pad.get(usize::from(starts[tap])..)?.first_chunk() };
-    let center_view = pad.get(2 * STRIDE + CENTER..)?.first_chunk()?;
-    let pri_views = if PRI {
-        [view(0)?, view(1)?, view(2)?, view(3)?]
+    let st = &starts[dir & 7];
+    let v = |t: usize| -> Option<&[E; SPAN]> { pad.get(usize::from(st[t])..)?.first_chunk() };
+    let c = pad.get(2 * STRIDE + CENTER..)?.first_chunk()?;
+    let p = if pri {
+        [v(0)?, v(1)?, v(2)?, v(3)?]
     } else {
-        [center_view; 4]
+        [c; 4]
     };
-    let sec_views = if SEC {
-        [
-            view(4)?,
-            view(5)?,
-            view(6)?,
-            view(7)?,
-            view(8)?,
-            view(9)?,
-            view(10)?,
-            view(11)?,
-        ]
+    let s = if sec {
+        [v(4)?, v(5)?, v(6)?, v(7)?, v(8)?, v(9)?, v(10)?, v(11)?]
     } else {
-        [center_view; 8]
+        [c; 8]
     };
-    Some((center_view, pri_views, sec_views))
+    Some((c, p, s))
 }
 
-type CdefRowsArgs<'a, const AREA: usize, T> = (
-    &'a [u16; AREA],
-    usize,
+#[inline]
+fn cdef_dyn_pair<S: SimdToken>(
+    simd: S,
+    (r0, r1): (&[u16], &[u16]),
+    off: usize,
+    max: usize,
+) -> i16x16<S> {
+    let o = off.min(max);
+    simd.combine_u16x8(
+        u16x8::from_slice(simd, &r0[o..o + 8]),
+        u16x8::from_slice(simd, &r1[o..o + 8]),
+    )
+    .bitcast()
+}
+
+#[inline]
+fn cdef_dyn_setup(args: &CdefDynArgs<'_>) -> Option<(usize, [u8; 12], usize)> {
+    let &(pad, (stride, center, h), filter, starts, ref out, out_stride) = args;
+    if !(1..=8).contains(&h) {
+        return None;
+    }
+    let (center_off, max_off) = (2 * stride + center, 4 * stride + 2 * center);
+    let last_row = (h.next_multiple_of(2) - 1).checked_mul(stride)?;
+    (last_row.checked_add(max_off)?.checked_add(8)? <= pad.len()
+        && (h - 1).checked_mul(out_stride)?.checked_add(8)? <= out.len())
+    .then_some((center_off, starts[filter.dir & 7], max_off))
+}
+
+type CdefDynArgs<'a> = (
+    &'a [u16],
+    (usize, usize, usize),
     &'a CdefBlockFilter,
     &'a CdefTapStarts,
-    &'a mut [T],
+    &'a mut [u16],
     usize,
 );
 
-#[expect(clippy::inline_always, reason = "measured CDEF hot path")]
-#[inline(always)]
-fn cdef_filter_rows<
-    S: SimdToken,
-    T: ReconSample,
-    const W: usize,
-    const HAS_UNAVAILABLE: bool,
-    const STRIDE: usize,
-    const CENTER: usize,
-    const ROWS: usize,
-    const SPAN: usize,
-    const AREA: usize,
-    const PRI: bool,
-    const SEC: bool,
->(
-    simd: S,
-    (pad, h, filter, starts, out, out_stride): CdefRowsArgs<'_, AREA, T>,
-) -> Option<()> {
-    let (center_view, pri_views, sec_views) =
-        cdef_tap_views::<_, STRIDE, CENTER, SPAN, AREA, PRI, SEC>(pad, filter.dir, starts)?;
-    let pri_taps = cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
-    let pri = CdefConstrain::new(simd, filter.pri_str, filter.damping);
-    let sec = CdefConstrain::new(simd, filter.sec_str, filter.damping);
-    let unavailable = i16x16::splat(simd, CDEF_UNAVAILABLE as i16);
-    let pair = |view, row| cdef_row_pair_i16::<S, STRIDE, SPAN>(simd, view, row);
-    for_each_row_pair!([0, 2, 4, 6], ROWS, h, |row| {
-        let center = pair(center_view, row)?;
-        let mut sum = i16x16::splat(simd, 0);
-        let (mut min, mut max) = (center, center);
-        macro_rules! add_pair {
-            ($a:expr, $b:expr, $c:expr, $w:expr) => {{
-                let (first, second) = (pair($a, row)?, pair($b, row)?);
-                if PRI && SEC {
-                    min = min.min(first).min(second);
-                    let (fm, sm) = if HAS_UNAVAILABLE {
-                        (
-                            first.simd_eq(unavailable).select(center, first),
-                            second.simd_eq(unavailable).select(center, second),
-                        )
-                    } else {
-                        (first, second)
-                    };
-                    max = max.max(fm).max(sm);
-                }
-                sum += ($c.apply(first - center) + $c.apply(second - center)) * $w;
+macro_rules! cdef_accum_taps {
+    ($pri_on:expr, $sec_on:expr, $pri_taps:expr, $pri:expr, $sec:expr, |$a:ident, $b:ident, $c:ident, $w:ident| $body:block) => {
+        macro_rules! step {
+            ($aa:expr, $bb:expr, $cc:expr, $ww:expr) => {{
+                let ($a, $b, $c, $w) = ($aa, $bb, $cc, $ww);
+                $body
             }};
         }
-        if PRI {
-            add_pair!(pri_views[0], pri_views[1], pri, pri_taps[0]);
-            add_pair!(pri_views[2], pri_views[3], pri, pri_taps[1]);
+        if $pri_on {
+            step!(0usize, 1usize, $pri, $pri_taps[0]);
+            step!(2, 3, $pri, $pri_taps[1]);
         }
-        if SEC {
-            add_pair!(sec_views[0], sec_views[1], sec, 2i16);
-            add_pair!(sec_views[2], sec_views[3], sec, 2i16);
-            add_pair!(sec_views[4], sec_views[5], sec, 1i16);
-            add_pair!(sec_views[6], sec_views[7], sec, 1i16);
+        if $sec_on {
+            step!(4usize, 5usize, $sec, 2i16);
+            step!(6, 7, $sec, 2);
+            step!(8, 9, $sec, 1);
+            step!(10, 11, $sec, 1);
         }
-        let mut filtered = center + cdef_round(sum);
-        if PRI && SEC {
-            filtered = filtered.max(min).min(max);
+    };
+}
+
+#[inline(never)]
+fn cdef_filter_rows<S: SimdToken, const HAS_UNAVAILABLE: bool, const PRI: bool, const SEC: bool>(
+    simd: S,
+    args: CdefDynArgs<'_>,
+) -> Option<()> {
+    splot_core::in_scope!(simd, {
+        let dyn_setup = if HAS_UNAVAILABLE {
+            None
+        } else {
+            Some(cdef_dyn_setup(&args)?)
+        };
+        let (pad, (stride, _, h), filter, starts, out, out_stride) = args;
+        let pri_taps = cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
+        let (pri, sec) = (
+            CdefConstrain::new(simd, filter.pri_str, filter.damping),
+            CdefConstrain::new(simd, filter.sec_str, filter.damping),
+        );
+        let unavailable = i16x16::splat(simd, CDEF_UNAVAILABLE as i16);
+        macro_rules! filter_pair {
+            ($row:expr, $ostride:expr, $pair:expr) => {{
+                let center = $pair(None)?;
+                let (mut sum, mut min, mut max) = (i16x16::splat(simd, 0), center, center);
+                cdef_accum_taps!(PRI, SEC, pri_taps, pri, sec, |a, b, c, w| {
+                    let (first, second) = ($pair(Some(a))?, $pair(Some(b))?);
+                    if PRI && SEC {
+                        min = min.min(first).min(second);
+                        let (fm, sm) = if HAS_UNAVAILABLE {
+                            (
+                                first.simd_eq(unavailable).select(center, first),
+                                second.simd_eq(unavailable).select(center, second),
+                            )
+                        } else {
+                            (first, second)
+                        };
+                        max = max.max(fm).max(sm);
+                    }
+                    sum += (c.apply(first - center) + c.apply(second - center)) * w;
+                });
+                let mut filtered = center + cdef_round(sum);
+                if PRI && SEC {
+                    filtered = filtered.max(min).min(max);
+                }
+                cdef_store_i16(filtered, out, $ostride, $row, h)
+            }};
         }
-        cdef_store_row_pair::<S, W, _>(filtered.bitcast(), out, out_stride, row, h)
-    });
-    Some(())
+        if HAS_UNAVAILABLE {
+            const SIDE: usize = CDEF_PADDED_SIDE;
+            const SPAN: usize = 7 * SIDE + 8;
+            let (cv, pv, sv) = cdef_tap_views::<u16, SIDE, 2, SPAN, CDEF_PADDED_AREA>(
+                pad.first_chunk()?,
+                filter.dir,
+                starts,
+                PRI,
+                SEC,
+            )?;
+            for_each_row_pair!([0, 2, 4, 6], 8, h, |row| {
+                filter_pair!(row, 8, |t: Option<usize>| {
+                    let v = t.map_or(cv, |i| if i < 4 { pv[i] } else { sv[i - 4] });
+                    Some(cdef_row_pair::<S, SIDE, SPAN>(simd, v, row)?.bitcast::<i16x16<S>>())
+                })
+            });
+            return Some(());
+        }
+        let (center_off, st, max_off) = dyn_setup?;
+        let win = max_off + 8;
+        for row in (0..h).step_by(2) {
+            let off = row * stride;
+            let rows = (&pad[off..off + win], &pad[off + stride..off + stride + win]);
+            filter_pair!(row, out_stride, |t: Option<usize>| Some(cdef_dyn_pair(
+                simd,
+                rows,
+                t.map_or(center_off, |i| usize::from(st[i])),
+                max_off
+            )))?;
+        }
+        Some(())
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -713,17 +765,21 @@ impl<S: SimdToken> CdefConstrain8<S> {
 fn cdef_u8_lanes_fit(filter: &CdefBlockFilter) -> bool {
     [filter.pri_str, filter.sec_str]
         .into_iter()
-        .all(|strength| {
-            (0..64).contains(&strength) && constrain_damping_adj(strength, filter.damping) < 8
-        })
+        .all(|s| (0..64).contains(&s) && constrain_damping_adj(s, filter.damping) < 8)
 }
 
-#[expect(clippy::inline_always, reason = "measured CDEF hot path")]
-#[inline(always)]
+type CdefFixedArgs<'a, const AREA: usize> = (
+    &'a [u16; AREA],
+    usize,
+    &'a CdefBlockFilter,
+    &'a CdefTapStarts,
+    &'a mut [u16],
+    usize,
+);
+
+#[inline(never)]
 fn cdef_filter_rows_8bit<
     S: SimdToken,
-    T: ReconSample,
-    const W: usize,
     const STRIDE: usize,
     const CENTER: usize,
     const ROWS: usize,
@@ -733,64 +789,60 @@ fn cdef_filter_rows_8bit<
     const SEC: bool,
 >(
     simd: S,
-    (pad, h, filter, starts, out, out_stride): CdefRowsArgs<'_, AREA, T>,
+    (pad, h, filter, starts, out, out_stride): CdefFixedArgs<'_, AREA>,
     base: u16,
 ) -> Option<()> {
-    let (center_view, pri_views, sec_views) =
-        cdef_tap_views::<_, STRIDE, CENTER, SPAN, AREA, PRI, SEC>(pad, filter.dir, starts)?;
-    let pri_taps = cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
-    let sec_taps = [2i16, 1];
-    let pri = CdefConstrain8::new(simd, filter.pri_str, filter.damping);
-    let sec = CdefConstrain8::new(simd, filter.sec_str, filter.damping);
-    let base_u8 = u8x16::splat(simd, base as u8);
-    let pair = {
-        #[inline(always)]
-        |view: &[u16; SPAN], row: usize| -> Option<u8x16<S>> {
-            let lanes = cdef_row_pair::<S, STRIDE, SPAN>(simd, view, row)?;
-            let (low, high) = simd.split_u16x16(lanes);
-            Some(simd.narrow_u16x8(low, high) - base_u8)
-        }
-    };
-    for_each_row_pair!([0, 2, 4, 6], ROWS, h, |row| {
-        let center = pair(center_view, row)?;
-        let mut sum = i16x16::splat(simd, 0);
-        let (mut min, mut max) = (center, center);
-        macro_rules! add_pair {
-            ($first:expr, $second:expr, $constrain:expr, $weight:expr) => {{
-                let first = pair($first, row)?;
-                let second = pair($second, row)?;
+    splot_core::in_scope!(simd, {
+        let (center_view, pri_views, sec_views) =
+            cdef_tap_views::<u16, STRIDE, CENTER, SPAN, AREA>(pad, filter.dir, starts, PRI, SEC)?;
+        let pri_taps = cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
+        let (pri, sec) = (
+            CdefConstrain8::new(simd, filter.pri_str, filter.damping),
+            CdefConstrain8::new(simd, filter.sec_str, filter.damping),
+        );
+        let base_u8 = u8x16::splat(simd, base as u8);
+        let pair = {
+            #[inline(always)]
+            |view: &[u16; SPAN], row: usize| -> Option<u8x16<S>> {
+                let (low, high) =
+                    simd.split_u16x16(cdef_row_pair::<S, STRIDE, SPAN>(simd, view, row)?);
+                Some(simd.narrow_u16x8(low, high) - base_u8)
+            }
+        };
+        for_each_row_pair!([0, 2, 4, 6], ROWS, h, |row| {
+            let center = pair(center_view, row)?;
+            let (mut sum, mut min, mut max) = (i16x16::splat(simd, 0), center, center);
+            cdef_accum_taps!(PRI, SEC, pri_taps, pri, sec, |a, b, c, w| {
+                let v = |i: usize| {
+                    if i < 4 {
+                        pri_views[i]
+                    } else {
+                        sec_views[i - 4]
+                    }
+                };
+                let (first, second) = (pair(v(a), row)?, pair(v(b), row)?);
                 if PRI && SEC {
                     min = min.min(first).min(second);
                     max = max.max(first).max(second);
                 }
-                let taps = $constrain.apply(first, center) + $constrain.apply(second, center);
-                sum += widen_i8(simd, taps) * $weight;
-            }};
-        }
-        if PRI {
-            add_pair!(pri_views[0], pri_views[1], pri, pri_taps[0]);
-            add_pair!(pri_views[2], pri_views[3], pri, pri_taps[1]);
-        }
-        if SEC {
-            add_pair!(sec_views[0], sec_views[1], sec, sec_taps[0]);
-            add_pair!(sec_views[2], sec_views[3], sec, sec_taps[0]);
-            add_pair!(sec_views[4], sec_views[5], sec, sec_taps[1]);
-            add_pair!(sec_views[6], sec_views[7], sec, sec_taps[1]);
-        }
-        let filtered = widen_u8(simd, center).bitcast::<i16x16<S>>() + cdef_round(sum);
-        let filtered = if PRI && SEC {
-            let filtered = filtered
-                .max(i16x16::splat(simd, 0))
-                .min(i16x16::splat(simd, 255));
-            let (low, high) = simd.split_u16x16(filtered.bitcast());
-            let clipped = simd.narrow_u16x8(low, high).max(min).min(max);
-            widen_u8(simd, clipped) + base
-        } else {
-            (filtered + base as i16).bitcast()
-        };
-        cdef_store_row_pair::<S, W, _>(filtered, out, out_stride, row, h)
-    });
-    Some(())
+                let taps = c.apply(first, center) + c.apply(second, center);
+                sum += widen_i8(simd, taps) * w;
+            });
+            let filtered = widen_u8(simd, center).bitcast::<i16x16<S>>() + cdef_round(sum);
+            let filtered = if PRI && SEC {
+                let filtered = filtered
+                    .max(i16x16::splat(simd, 0))
+                    .min(i16x16::splat(simd, 255));
+                let (low, high) = simd.split_u16x16(filtered.bitcast());
+                let clipped = simd.narrow_u16x8(low, high).max(min).min(max);
+                widen_u8(simd, clipped) + base
+            } else {
+                (filtered + base as i16).bitcast()
+            };
+            cdef_store_rows::<8, u16>(filtered.to_array(), out, out_stride, row, h)
+        });
+        Some(())
+    })
 }
 
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
@@ -816,38 +868,15 @@ macro_rules! cdef_by_families {
 
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
-fn cdef_copy_centre_rows<
-    S: SimdToken,
-    const W: usize,
-    const STRIDE: usize,
-    const CENTER: usize,
-    const ROWS: usize,
-    const AREA: usize,
-    T: ReconSample,
->(
-    simd: S,
-    pad: &[u16; AREA],
-    h: usize,
-    out: &mut [T],
+fn cdef_copy_centre_rows(
+    pad: &[u16],
+    (stride, center, h): (usize, usize, usize),
+    out: &mut [u16],
     out_stride: usize,
 ) -> Option<()> {
-    for row in 0..h.min(ROWS) {
-        let start = (2 + row) * STRIDE + CENTER;
-        let center = pad.get(start..)?.first_chunk::<W>()?;
-        if let Some(out) = T::u8_slice_mut(&mut *out) {
-            let mut lanes = [0u16; 8];
-            lanes.get_mut(..W)?.copy_from_slice(center); // splot-copy-ok: zero-padded lane group
-            let lanes = u16x8::load_array(simd, lanes);
-            if simd.any_true_mask16x8(lanes.simd_gt(u16x8::splat(simd, 255))) {
-                return None;
-            }
-            let bytes = simd.narrow_u16x8(lanes, lanes).bitcast::<u8x16<S>>();
-            let out = cdef_output_row::<W, u8>(out, out_stride, row)?;
-            out.copy_from_slice(bytes.as_slice().get(..W)?); // splot-copy-ok: the group's own lanes
-        } else {
-            let out = T::u16_slice_mut(&mut *out)?;
-            cdef_output_row::<W, u16>(out, out_stride, row)?.copy_from_slice(center); // splot-copy-ok: unfiltered block keeps its centre samples
-        }
+    for row in 0..h {
+        let lanes = pad.get((2 + row) * stride + center..)?.first_chunk::<8>()?;
+        cdef_output_row::<8, u16>(out, out_stride, row)?.copy_from_slice(lanes); // splot-copy-ok: unfiltered block keeps its centre samples
     }
     Some(())
 }
@@ -855,77 +884,59 @@ fn cdef_copy_centre_rows<
 pub(super) fn cdef_diffs_fit(filter: &CdefBlockFilter, limit: i32) -> bool {
     [filter.pri_str, filter.sec_str]
         .into_iter()
-        .all(|strength| {
-            (0..64).contains(&strength)
-                && strength << constrain_damping_adj(strength, filter.damping) <= limit
-        })
+        .all(|s| (0..64).contains(&s) && s << constrain_damping_adj(s, filter.damping) <= limit)
 }
 
 fn cdef_i8_diffs_fit(filter: &CdefBlockFilter) -> bool {
     cdef_diffs_fit(filter, 127)
 }
 
-#[expect(clippy::inline_always, reason = "measured CDEF hot path")]
-#[inline(always)]
-fn cdef_filter_rows_diff8<
-    S: SimdToken,
-    T: ReconSample,
-    const W: usize,
-    const STRIDE: usize,
-    const CENTER: usize,
-    const ROWS: usize,
-    const SPAN: usize,
-    const AREA: usize,
-    const PRI: bool,
-    const SEC: bool,
->(
+#[inline(never)]
+fn cdef_filter_rows_diff8<S: SimdToken, const PRI: bool, const SEC: bool>(
     simd: S,
-    (pad, h, filter, starts, out, out_stride): CdefRowsArgs<'_, AREA, T>,
+    args: CdefDynArgs<'_>,
 ) -> Option<()> {
-    let (center_view, pri_views, sec_views) =
-        cdef_tap_views::<_, STRIDE, CENTER, SPAN, AREA, PRI, SEC>(pad, filter.dir, starts)?;
-    let pri_taps = cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
-    let sec_taps = [2i16, 1];
-    let pri = CdefConstrain8::new(simd, filter.pri_str, filter.damping);
-    let sec = CdefConstrain8::new(simd, filter.sec_str, filter.damping);
-    let pair = |view, row| cdef_row_pair_i16::<S, STRIDE, SPAN>(simd, view, row);
-    for_each_row_pair!([0, 2, 4, 6], ROWS, h, |row| {
-        let center = pair(center_view, row)?;
-        let mut sum = i16x16::splat(simd, 0);
-        let (mut min, mut max) = (i8x16::splat(simd, 0), i8x16::splat(simd, 0));
-        macro_rules! add_pair {
-            ($first:expr, $second:expr, $constrain:expr, $weight:expr) => {{
-                let first = narrow_i16(simd, pair($first, row)? - center);
-                let second = narrow_i16(simd, pair($second, row)? - center);
+    splot_core::in_scope!(simd, {
+        let (center_off, st, max_off) = cdef_dyn_setup(&args)?;
+        let (pad, (stride, _, h), filter, _, out, out_stride) = args;
+        let win = max_off + 8;
+        let pri_taps = cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
+        let (pri, sec) = (
+            CdefConstrain8::new(simd, filter.pri_str, filter.damping),
+            CdefConstrain8::new(simd, filter.sec_str, filter.damping),
+        );
+        for row in (0..h).step_by(2) {
+            let off = row * stride;
+            let rows = (&pad[off..off + win], &pad[off + stride..off + stride + win]);
+            let pair = |t: usize| cdef_dyn_pair(simd, rows, t, max_off);
+            let center = pair(center_off);
+            let (mut sum, mut min, mut max) = (
+                i16x16::splat(simd, 0),
+                i8x16::splat(simd, 0),
+                i8x16::splat(simd, 0),
+            );
+            cdef_accum_taps!(PRI, SEC, pri_taps, pri, sec, |a, b, c, w| {
+                let first = narrow_i16(simd, pair(usize::from(st[a])) - center);
+                let second = narrow_i16(simd, pair(usize::from(st[b])) - center);
                 if PRI && SEC {
                     min = min.min(first).min(second);
                     max = max.max(first).max(second);
                 }
-                let taps = $constrain.apply_diff(first) + $constrain.apply_diff(second);
-                sum += widen_i8(simd, taps) * $weight;
-            }};
+                let taps = c.apply_diff(first) + c.apply_diff(second);
+                sum += widen_i8(simd, taps) * w;
+            });
+            let offset = cdef_round(sum);
+            let filtered = if PRI && SEC {
+                let (low, high) = simd.split_i16x16(offset);
+                let offset = simd.narrow_i16x8(low, high).max(min).min(max);
+                center + widen_i8(simd, offset)
+            } else {
+                center + offset
+            };
+            cdef_store_i16(filtered, out, out_stride, row, h)?;
         }
-        if PRI {
-            add_pair!(pri_views[0], pri_views[1], pri, pri_taps[0]);
-            add_pair!(pri_views[2], pri_views[3], pri, pri_taps[1]);
-        }
-        if SEC {
-            add_pair!(sec_views[0], sec_views[1], sec, sec_taps[0]);
-            add_pair!(sec_views[2], sec_views[3], sec, sec_taps[0]);
-            add_pair!(sec_views[4], sec_views[5], sec, sec_taps[1]);
-            add_pair!(sec_views[6], sec_views[7], sec, sec_taps[1]);
-        }
-        let offset = cdef_round(sum);
-        let filtered = if PRI && SEC {
-            let (low, high) = simd.split_i16x16(offset);
-            let offset = simd.narrow_i16x8(low, high).max(min).min(max);
-            center + widen_i8(simd, offset)
-        } else {
-            center + offset
-        };
-        cdef_store_row_pair::<S, W, _>(filtered.bitcast(), out, out_stride, row, h)
-    });
-    Some(())
+        Some(())
+    })
 }
 
 const CDEF_LINEAR: u8 = 2;
@@ -962,8 +973,6 @@ fn shr_or_zero(value: i32, shift: i32) -> i32 {
 #[inline(always)]
 fn cdef_filter_rows_clamped<
     S: SimdToken,
-    T: ReconSample,
-    const W: usize,
     const STRIDE: usize,
     const CENTER: usize,
     const ROWS: usize,
@@ -974,97 +983,65 @@ fn cdef_filter_rows_clamped<
     const SEC: bool,
 >(
     simd: S,
-    (pad, h, filter, starts, out, out_stride): CdefRowsArgs<'_, AREA, T>,
+    (pad, _, filter, starts, out, out_stride): CdefFixedArgs<'_, AREA>,
 ) -> Option<()> {
     let (center_view, pri_views, sec_views) =
-        cdef_tap_views::<_, STRIDE, CENTER, SPAN, AREA, PRI, SEC>(pad, filter.dir, starts)?;
+        cdef_tap_views::<u16, STRIDE, CENTER, SPAN, AREA>(pad, filter.dir, starts, PRI, SEC)?;
     let pri_taps = cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
-    let sec_taps = [2i16, 1];
     let weight = -12 * (i16::from(PRI) + i16::from(SEC));
     let (pri_str, sec_str) = (filter.pri_str as i16, filter.sec_str as i16);
-    let pair = |view, row| cdef_row_pair_i16::<S, STRIDE, SPAN>(simd, view, row);
-    for_each_row_pair!([0, 2, 4, 6], ROWS, h, |row| {
+    let pair =
+        |view, row| Some(cdef_row_pair::<S, STRIDE, SPAN>(simd, view, row)?.bitcast::<i16x16<S>>());
+    for_each_row_pair!([0, 2, 4, 6], ROWS, ROWS, |row| {
         let center = pair(center_view, row)?;
-        let mut sum = center * weight;
-        let (mut min, mut max) = (center, center);
-        macro_rules! add_pair {
-            ($first:expr, $second:expr, $weight:expr, $strength:expr) => {{
-                let first = pair($first, row)?;
-                let second = pair($second, row)?;
-                if PRI && SEC {
-                    min = min.min(first).min(second);
-                    max = max.max(first).max(second);
-                }
-                let (first, second) = if CLAMP {
-                    let (low, high) = (center - $strength, center + $strength);
-                    (first.max(low).min(high), second.max(low).min(high))
+        let (mut sum, mut min, mut max) = (center * weight, center, center);
+        cdef_accum_taps!(PRI, SEC, pri_taps, pri_str, sec_str, |a, b, s, w| {
+            let v = |i: usize| {
+                if i < 4 {
+                    pri_views[i]
                 } else {
-                    (first, second)
-                };
-                sum += (first + second) * $weight;
-            }};
-        }
-        if PRI {
-            add_pair!(pri_views[0], pri_views[1], pri_taps[0], pri_str);
-            add_pair!(pri_views[2], pri_views[3], pri_taps[1], pri_str);
-        }
-        if SEC {
-            add_pair!(sec_views[0], sec_views[1], sec_taps[0], sec_str);
-            add_pair!(sec_views[2], sec_views[3], sec_taps[0], sec_str);
-            add_pair!(sec_views[4], sec_views[5], sec_taps[1], sec_str);
-            add_pair!(sec_views[6], sec_views[7], sec_taps[1], sec_str);
-        }
+                    sec_views[i - 4]
+                }
+            };
+            let (first, second) = (pair(v(a), row)?, pair(v(b), row)?);
+            if PRI && SEC {
+                min = min.min(first).min(second);
+                max = max.max(first).max(second);
+            }
+            let (first, second) = if CLAMP {
+                let (low, high) = (center - s, center + s);
+                (first.max(low).min(high), second.max(low).min(high))
+            } else {
+                (first, second)
+            };
+            sum += (first + second) * w;
+        });
         let mut filtered = center + cdef_round(sum);
         if PRI && SEC {
             filtered = filtered.max(min).min(max);
         }
-        cdef_store_row_pair::<S, W, _>(filtered.bitcast(), out, out_stride, row, h)
+        cdef_store_i16(filtered, out, out_stride, row, ROWS)
     });
     Some(())
 }
 
-#[inline(always)]
-fn cdef_filter_block_rows<
-    S: SimdToken,
-    T: ReconSample,
-    const W: usize,
-    const HAS_UNAVAILABLE: bool,
-    const STRIDE: usize,
-    const CENTER: usize,
-    const ROWS: usize,
-    const SPAN: usize,
-    const AREA: usize,
->(
+#[inline]
+fn cdef_filter_block_rows<S: SimdToken, const HAS_UNAVAILABLE: bool>(
     simd: S,
-    (pad, h, filter, starts, out, out_stride): CdefRowsArgs<'_, AREA, T>,
+    (pad, (stride, center, h), filter, starts, out, out_stride): CdefDynArgs<'_>,
     i8_diffs: bool,
 ) -> Option<()> {
-    macro_rules! copy {
-        () => {
-            cdef_copy_centre_rows::<S, W, STRIDE, CENTER, ROWS, AREA, _>(
-                simd, pad, h, out, out_stride,
-            )
-        };
+    if filter.pri_str == 0 && filter.sec_str == 0 {
+        return cdef_copy_centre_rows(pad, (stride, center, h), out, out_stride);
     }
-    let args = (pad, h, filter, starts, &mut *out, out_stride);
-    if !HAS_UNAVAILABLE && filter.coeff_shift == 0 && cdef_u8_lanes_fit(filter) {
-        return cdef_by_families!(
-            filter,
-            cdef_filter_rows_8bit::<S, _, W, STRIDE, CENTER, ROWS, SPAN, AREA>(simd, args, 0),
-            copy!()
-        );
-    }
+    let args: CdefDynArgs<'_> = (pad, (stride, center, h), filter, starts, out, out_stride);
     if !HAS_UNAVAILABLE && filter.coeff_shift > 0 && i8_diffs {
-        return cdef_by_families!(
-            filter,
-            cdef_filter_rows_diff8::<S, _, W, STRIDE, CENTER, ROWS, SPAN, AREA>(simd, args),
-            copy!()
-        );
+        return cdef_by_families!(filter, cdef_filter_rows_diff8::<S>(simd, args), Some(()));
     }
     cdef_by_families!(
         filter,
-        cdef_filter_rows::<S, _, W, HAS_UNAVAILABLE, STRIDE, CENTER, ROWS, SPAN, AREA>(simd, args),
-        copy!()
+        cdef_filter_rows::<S, HAS_UNAVAILABLE>(simd, args),
+        Some(())
     )
 }
 
@@ -1141,12 +1118,24 @@ fn cdef_filter_block_to_valid_stride_simd<S: SimdToken, const HAS_UNAVAILABLE: b
             return None;
         }
         let mut block = [0u16; 64];
-        let args = (pad, h, filter, &CDEF_TAP_STARTS, &mut block[..], 8);
-        cdef_filter_block_rows::<_, _, 8, HAS_UNAVAILABLE, SIDE, 2, 8, { 7 * SIDE + 8 }, AREA>(
-            simd,
-            args,
-            cdef_i8_diffs_fit(filter),
-        )?;
+        if !HAS_UNAVAILABLE && filter.coeff_shift == 0 && cdef_u8_lanes_fit(filter) {
+            let fargs = (pad, h, filter, &CDEF_TAP_STARTS, &mut block[..], 8);
+            cdef_by_families!(
+                filter,
+                cdef_filter_rows_8bit::<S, SIDE, 2, 8, { 7 * SIDE + 8 }, AREA>(simd, fargs, 0),
+                cdef_copy_centre_rows(pad, (SIDE, 2, h), &mut block[..], 8)
+            )?;
+        } else {
+            let args = (
+                pad.as_slice(),
+                (SIDE, 2, h),
+                filter,
+                &CDEF_TAP_STARTS,
+                &mut block[..],
+                8,
+            );
+            cdef_filter_block_rows::<_, HAS_UNAVAILABLE>(simd, args, cdef_i8_diffs_fit(filter))?;
+        }
         let unfiltered = filter.pri_str == 0 && filter.sec_str == 0;
         let rows = block.as_chunks::<8>().0.iter().enumerate().take(h);
         match out {
@@ -1218,19 +1207,15 @@ fn cdef_filter_block_chroma_pair_rows<S: SimdToken>(
         if h > 4 {
             return false;
         }
-        let args = (pad, h, filter, &CDEF_PAIR_TAP_STARTS, &mut out[..], 8);
-        cdef_filter_block_rows::<
-            _,
-            _,
+        let args: CdefDynArgs<'_> = (
+            pad,
+            (CDEF_PAIR_STRIDE, 4, h),
+            filter,
+            &CDEF_PAIR_TAP_STARTS,
+            &mut out[..],
             8,
-            false,
-            CDEF_PAIR_STRIDE,
-            4,
-            4,
-            { 3 * CDEF_PAIR_STRIDE + 8 },
-            CDEF_PADDED_AREA,
-        >(simd, args, cdef_i8_diffs_fit(filter))
-        .is_some()
+        );
+        cdef_filter_block_rows::<_, false>(simd, args, cdef_i8_diffs_fit(filter)).is_some()
     })
 }
 

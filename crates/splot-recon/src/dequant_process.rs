@@ -3,7 +3,7 @@
 
 //! AV2 § 7.14.4 dequantization process.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, OnceLock};
 
 use fearless_simd::{
     Bytes as _, Select as _, Simd, SimdBase as _, SimdInt as _, i32x8, u8x16, u32x8, u64x2,
@@ -85,62 +85,102 @@ const QM_RECT: [(usize, usize, usize, usize); 3] = [
     (4, 32, 3344, 3472),
 ];
 
-static COMPACT_QM: [[[u8; 1246]; 2]; 15] = {
-    let (mut out, mut lp) = ([[[0u8; 1246]; 2]; 15], 0);
+const fn pack_qm(nibs: &mut [u8], esc: &mut [u8], offs: &mut [u16; 30]) -> usize {
+    let (mut ni, mut ei, mut lp) = (0usize, 0usize, 0);
     while lp < 30 {
-        let (src, dst) = (&QUANTIZER_MATRIX[lp / 2][lp % 2], &mut out[lp / 2][lp % 2]);
-        let (mut p, mut k) = (0, 0);
-        while k < 3 {
-            let ((n, off), (rw, rh, roff, _)) = (QM_SQ[k], QM_RECT[k]);
-            let (mut x, mut i) = (0, 0);
-            while x < n * n {
-                if x % n >= x / n {
-                    (dst[p], p) = (src[off + x], p + 1);
+        offs[lp] = ei as u16;
+        let (src, mut prev, mut sz) = (&QUANTIZER_MATRIX[lp / 2][lp % 2], 0i32, 0);
+        while sz < 3 {
+            let ((side, off), (rw, rh, roff, _)) = (QM_SQ[sz], QM_RECT[sz]);
+            let mut idx = 0;
+            while idx < side * side + rw * rh {
+                let val = if idx < side * side {
+                    if idx % side < idx / side {
+                        idx += 1;
+                        continue;
+                    }
+                    src[off + idx]
+                } else {
+                    src[roff + idx - side * side]
+                };
+                let d = val as i32 - prev;
+                let nib = if matches!(d, -7..=7) {
+                    (d + 7) as u8
+                } else {
+                    if !esc.is_empty() {
+                        esc[ei] = val;
+                    }
+                    ei += 1;
+                    15
+                };
+                if !nibs.is_empty() {
+                    nibs[ni >> 1] |= nib << ((ni & 1) << 2);
                 }
-                x += 1;
+                (prev, idx, ni) = (val as i32, idx + 1, ni + 1);
             }
-            while i < rw * rh {
-                (dst[p], p, i) = (src[roff + i], p + 1, i + 1);
-            }
-            k += 1;
+            sz += 1;
         }
         lp += 1;
     }
-    out
+    ei
+}
+
+const QM_ESC_LEN: usize = pack_qm(&mut [], &mut [], &mut [0; 30]);
+static QM_PACKED: ([u8; 30 * 1246 / 2], [u8; QM_ESC_LEN], [u16; 30]) = {
+    let (mut nibs, mut esc, mut offs) = ([0; 30 * 1246 / 2], [0; QM_ESC_LEN], [0; 30]);
+    pack_qm(&mut nibs, &mut esc, &mut offs);
+    (nibs, esc, offs)
 };
 
-static EXPANDED_QM: LazyLock<Box<[[[u8; 3600]; 2]; 15]>> = LazyLock::new(|| {
-    let mut out = Box::new([[[0u8; 3600]; 2]; 15]);
-    for (dst, src) in out
-        .as_flattened_mut()
-        .iter_mut()
-        .zip(COMPACT_QM.as_flattened())
-    {
-        let mut it = src.iter().copied();
-        for ((n, off), (w, h, o1, o2)) in QM_SQ.into_iter().zip(QM_RECT) {
-            for y in 0..n {
-                for (x, v) in (y..n).zip(&mut it) {
-                    (dst[off + y * n + x], dst[off + x * n + y]) = (v, v);
-                }
-            }
-            for (i, v) in (0..w * h).zip(&mut it) {
-                (dst[o1 + i], dst[o2 + (i % w) * h + i / w]) = (v, v);
+static EXPANDED_QM: [OnceLock<Box<[u8; 3600]>>; 30] = [const { OnceLock::new() }; 30];
+
+#[inline(never)]
+fn expand_qm_plane(lp: usize) -> Box<[u8; 3600]> {
+    let mut dst = Box::new([0u8; 3600]);
+    let (mut ni, mut ei, mut prev) = (lp * 1246, usize::from(QM_PACKED.2[lp]), 0i32);
+    let mut next_val = || {
+        let nib = (QM_PACKED.0[ni >> 1] >> ((ni & 1) << 2)) & 0xF;
+        let val = if nib < 15 {
+            prev += i32::from(nib) - 7;
+            prev as u8
+        } else {
+            let raw = QM_PACKED.1[ei];
+            (ei, prev) = (ei + 1, i32::from(raw));
+            raw
+        };
+        ni += 1;
+        val
+    };
+    for ((n, off), (w, h, o1, o2)) in QM_SQ.into_iter().zip(QM_RECT) {
+        for y in 0..n {
+            for x in y..n {
+                let v = next_val();
+                (dst[off + y * n + x], dst[off + x * n + y]) = (v, v);
             }
         }
-        for (w, h, sw, sx, sy, so, o1, o2) in [
-            (16, 16, 32, 2, 2, 336, 80, 80),
-            (8, 16, 16, 2, 2, 1680, 1424, 1552),
-            (4, 16, 4, 1, 2, 3344, 2704, 2768),
-            (8, 32, 16, 2, 1, 1680, 2832, 3088),
-        ] {
-            for i in 0..w * h {
-                let v = dst[so + (i / w) * sy * sw + (i % w) * sx];
-                (dst[o1 + i], dst[o2 + (i % w) * h + i / w]) = (v, v);
-            }
+        for i in 0..w * h {
+            let v = next_val();
+            (dst[o1 + i], dst[o2 + (i % w) * h + i / w]) = (v, v);
         }
     }
-    out
-});
+    for (w, h, sw, sx, sy, so, o1, o2) in [
+        (16, 16, 32, 2, 2, 336, 80, 80),
+        (8, 16, 16, 2, 2, 1680, 1424, 1552),
+        (4, 16, 4, 1, 2, 3344, 2704, 2768),
+        (8, 32, 16, 2, 1, 1680, 2832, 3088),
+    ] {
+        for i in 0..w * h {
+            let v = dst[so + (i / w) * sy * sw + (i % w) * sx];
+            (dst[o1 + i], dst[o2 + (i % w) * h + i / w]) = (v, v);
+        }
+    }
+    dst
+}
+
+fn expanded_qm_plane(seg_level: usize, plane_is_chroma: bool) -> Option<&'static [u8; 3600]> {
+    let lp = seg_level.checked_mul(2)? + usize::from(plane_is_chroma);
+    Some(EXPANDED_QM.get(lp)?.get_or_init(|| expand_qm_plane(lp)))
+}
 
 impl QmDequant {
     /// The built-in `Quantizer_Matrix` weights of the first `len` raster coefficients of the block, `None` for a user matrix or a region the table does not cover.
@@ -149,7 +189,7 @@ impl QmDequant {
         if self.user.is_some() {
             return None;
         }
-        EXPANDED_QM.get(self.seg_level)?[usize::from(self.plane_is_chroma)]
+        expanded_qm_plane(self.seg_level, self.plane_is_chroma)?
             .get(self.qm_offset..self.qm_offset.checked_add(len)?)
     }
 }
@@ -507,7 +547,7 @@ fn quantization_matrix_weight(
             .saturating_add(col);
         (row < tx_height && col < tx_width)
             .then(|| {
-                EXPANDED_QM.get(qm.seg_level)?[usize::from(qm.plane_is_chroma)]
+                expanded_qm_plane(qm.seg_level, qm.plane_is_chroma)?
                     .get(pos)
                     .copied()
             })
@@ -616,7 +656,9 @@ mod tests {
             out.as_slice(),
             reference_dequantize(&qp, &[1; 16]).unwrap().as_slice()
         );
-        assert_eq!(**EXPANDED_QM, QUANTIZER_MATRIX);
+        assert!(QUANTIZER_MATRIX.iter().enumerate().all(|(l, p)| {
+            expanded_qm_plane(l, false) == Some(&p[0]) && expanded_qm_plane(l, true) == Some(&p[1])
+        }));
         let qm_c = QmDequant {
             plane_is_chroma: true,
             ..qm.clone()

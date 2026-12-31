@@ -523,7 +523,9 @@ pub(super) fn try_intrabc_leaf(
     };
     let valid = |[row, col]: [i32; 2]| checker.valid(MotionVector { row, col });
     let small = inputs.preset.intrabc_small;
-    let copy = syntax.samples.bv_search(search, rect, valid, small, None)?;
+    let copy = syntax
+        .samples
+        .bv_search(search, rect, &valid, small, None)?;
     let Some(([row, col], sse)) = copy else {
         return Ok(None);
     };

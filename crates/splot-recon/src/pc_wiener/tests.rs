@@ -244,8 +244,7 @@ fn kernel_timing_pc_wiener_rows() {
     };
     let mut expected = [GUARD; H * STRIDE + 2];
     scalar_filter_block(&mut expected[1..], &params, &rows, 0);
-    let prepared =
-        prepare_pc_wiener_padded_filter(expected.len() - 1, &params, (&rows, 0)).unwrap();
+    let (prepared, _, _) = prepare_pc_wiener_filter(expected.len() - 1, &params).unwrap();
     let desc = format!(
         r#"{{"version":1,"parity":true,"bit_depth":8,"storage_bits":8,"width":{W},"height":{H},"source_stride":{PAD},"output_stride":{STRIDE},"output_offset":1,"guard":{GUARD},"filter_set":0,"pixels_per_call":{},"timed_work":"prepared-rows"}}"#,
         W * H,

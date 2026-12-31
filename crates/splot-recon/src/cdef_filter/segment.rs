@@ -424,14 +424,14 @@ fn pair_segment_with<S: SimdToken, Q: QuadLanes<S>>(
     let args = (pad, 4, filter, starts, &mut out[..], 8);
     macro_rules! copy {
         () => {
-            cdef_copy_centre_rows::<S, 8, STRIDE, 4, 4, AREA, _>(simd, pad, 4, out, 8)
+            cdef_copy_centre_rows(pad, (STRIDE, 4, 4), out, 8)
         };
     }
     macro_rules! clamped {
         ($clamp:literal) => {
             cdef_by_families!(
                 filter,
-                cdef_filter_rows_clamped::<S, _, 8, STRIDE, 4, 4, SPAN, AREA, $clamp>(simd, args),
+                cdef_filter_rows_clamped::<S, STRIDE, 4, 4, SPAN, AREA, $clamp>(simd, args),
                 copy!()
             )
             .is_some()
@@ -469,8 +469,12 @@ fn pair_segment_with<S: SimdToken, Q: QuadLanes<S>>(
             .is_some()
         };
     }
-    cdef_filter_block_rows::<S, _, 8, false, STRIDE, 4, 4, SPAN, AREA>(simd, args, plan.i8_diffs)
-        .is_some()
+    cdef_filter_block_rows::<S, false>(
+        simd,
+        (pad, (STRIDE, 4, 4), filter, starts, out, 8),
+        plan.i8_diffs,
+    )
+    .is_some()
 }
 
 #[inline]
@@ -639,13 +643,13 @@ impl QuadLanes<Avx2> for InLane {
 }
 
 #[inline(always)]
-fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
+fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>>(
     simd: S,
     quads: Q,
     pad: &[u16; CDEF_SEGMENT_BLOCK_AREA],
     [base, max]: [u16; 2],
     plan: &CdefFilterPlan,
-    (out, out_stride): (&mut [T], usize),
+    (out, out_stride): (&mut [u16], usize),
 ) -> bool {
     const SPAN: usize = 7 * CDEF_SEGMENT_STRIDE + 8;
     const AREA: usize = CDEF_SEGMENT_BLOCK_AREA;
@@ -656,14 +660,14 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     let range = i32::from(max) - i32::from(base);
     macro_rules! copy {
         () => {
-            cdef_copy_centre_rows::<S, 8, STRIDE, 2, 8, AREA, _>(simd, pad, 8, out, out_stride)
+            cdef_copy_centre_rows(pad, (STRIDE, 2, 8), out, out_stride)
         };
     }
     macro_rules! clamped {
         ($clamp:literal) => {
             cdef_by_families!(
                 filter,
-                cdef_filter_rows_clamped::<S, _, 8, STRIDE, 2, 8, SPAN, AREA, $clamp>(simd, args),
+                cdef_filter_rows_clamped::<S, STRIDE, 2, 8, SPAN, AREA, $clamp>(simd, args),
                 copy!()
             )
             .is_some()
@@ -693,7 +697,7 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         if !Q::QUAD || filter.sec_str >= 32 {
             return cdef_by_families!(
                 filter,
-                cdef_filter_rows_8bit::<S, _, 8, STRIDE, 2, 8, SPAN, AREA>(simd, args, base),
+                cdef_filter_rows_8bit::<S, STRIDE, 2, 8, SPAN, AREA>(simd, args, base),
                 copy!()
             )
             .is_some();
@@ -711,8 +715,12 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
             quad!(QUAD_DIFFS, 0)
         };
     }
-    cdef_filter_block_rows::<S, _, 8, false, STRIDE, 2, 8, SPAN, AREA>(simd, args, plan.i8_diffs)
-        .is_some()
+    cdef_filter_block_rows::<S, false>(
+        simd,
+        (pad, (STRIDE, 2, 8), filter, starts, out, out_stride),
+        plan.i8_diffs,
+    )
+    .is_some()
 }
 
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
@@ -1033,11 +1041,17 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
                 let range = i32::from(greatest) - i32::from(least);
                 luma_wide8_with(simd, quads, bytes, range, &y_plan, (out, luma_stride))
             } else {
-                let Some(luma) = segment.block(block) else {
+                let (Some(luma), Some(out)) = (segment.block(block), T::u16_slice_mut(out)) else {
                     return false;
                 };
-                let target = (out, luma_stride);
-                luma_segment_with(simd, quads, luma, [least, greatest], &y_plan, target)
+                luma_segment_with(
+                    simd,
+                    quads,
+                    luma,
+                    [least, greatest],
+                    &y_plan,
+                    (out, luma_stride),
+                )
             };
             if !written {
                 return false;

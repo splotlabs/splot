@@ -74,7 +74,7 @@ pub_enums! {
         Directional { mode: SupportedChromaMode, angle_delta_uv: i8, dpcm: Option<DpcmDirection> },
         Cfl { params: CflParams, cfl_ds_filter_index: u8, sb_mib: usize },
     }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    #[derive(Clone, Copy, Eq, PartialEq, thiserror::Error)]
     pub enum ResidualPlanError {
         #[error("residual plan geometry is inconsistent with the AV2 block-size domain")]
         InvalidGeometry,

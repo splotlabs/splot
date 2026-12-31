@@ -309,6 +309,7 @@ def_fns! {
         Ok(())
     };
 
+    #[inline(never)]
     fn smooth_prediction_edges[T: ReconSample](ws: &CurrentFrameWorkspace<T>, req: SmoothIntraPredictionRequest) -> Res<[[T; SMOOTH_EDGE_CAPACITY]; 2]> => {
         let (wid, hgt) = (req.block_size.width(), req.block_size.height());
         let mut edges = sr::CurrentFrameIntraEdges::default();
@@ -336,6 +337,7 @@ def_fns! {
         Ok(out)
     };
 
+    #[inline(never)]
     pub(crate) fn reconstruct_luma_dip_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, dip_mode: u8, dip_transpose: bool, far: (usize, usize), av: IntraEdgeAvailability) -> Res => {
         let (wid, hgt) = (tg.size.width(), tg.size.height());
         let (mut above_buf, mut left_buf) = ([T::default(); MAX_DIP_EDGE_SAMPLES], [T::default(); MAX_DIP_EDGE_SAMPLES]);
@@ -353,6 +355,7 @@ def_fns! {
         predict_intra_block(be, ws, scratch, block, tg, |out, stride| sr::predict_intra_dip_rect_into_with(be, tg.bit_depth, tg.size, usize::from(dip_mode), dip_transpose, IntraDipEdges::new(left, above, top_left), out, stride).map_err(Into::into))
     };
 
+    #[cold] #[inline(never)]
     fn dip_reference_edges['a, T: ReconSample](ws: &CurrentFrameWorkspace<T>, (px, py): (usize, usize), (wid, hgt): (usize, usize), (num4_ar, num4_bl): (usize, usize), av: IntraEdgeAvailability, bd: BitDepth, above_buf: &'a mut [T; MAX_DIP_EDGE_SAMPLES], left_buf: &'a mut [T; MAX_DIP_EDGE_SAMPLES]) -> Res<(&'a [T], &'a [T], T)> => {
         let inv = invalid_directional_edge_state;
         let resolve = |flag: bool, coord: usize| if flag { coord.checked_sub(1).map(Some) } else { Some(None) };

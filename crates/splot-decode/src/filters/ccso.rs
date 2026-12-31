@@ -346,7 +346,7 @@ def_fns! {
     };
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum CcsoError {
     #[error("CCSO geometry is inconsistent")]
     Geometry,

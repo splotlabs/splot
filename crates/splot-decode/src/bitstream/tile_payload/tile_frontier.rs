@@ -22,7 +22,7 @@ type Res<T> = Result<T, TilePartitionFrontierError>;
 use TilePartitionFrontierError as E;
 
 error_enums! {
-    #[derive(Debug, thiserror::Error)]
+    #[derive(thiserror::Error)]
     pub enum TilePartitionFrontierError {
         #[error("partition frontier missing fact: {fact}")] MissingFact { fact: &'static str },
         #[error("partition traversal failed: {0}")] Traversal(#[from] TilePartitionTraversalError),

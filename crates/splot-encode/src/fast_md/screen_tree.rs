@@ -314,7 +314,7 @@ impl Search<'_> {
         let (short, long) = (rect.2.min(rect.3), rect.2.max(rect.3));
         if short < MAX_SIDE
             && let Some(copies) = self.copies
-            && syntax.samples.bv_has_exact_copy(copies, rect, reach)?
+            && syntax.samples.bv_has_exact_copy(copies, rect, &reach)?
         {
             return Ok(COPY_COST);
         }

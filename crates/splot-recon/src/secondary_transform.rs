@@ -69,7 +69,7 @@ pub struct SecondaryTransformLayout {
     /// Row-major block positions of the 4x4 or 8x8 corner that holds the outputs. Every kernel of a block has the same corner.
     pub corner: &'static [u16],
     /// The entry of `corner` of each output.
-    pub outputs: &'static [i32],
+    pub outputs: &'static [u8],
     /// One kernel row for each input, with one weight for each output.
     pub kernel: &'static [i8],
     /// The `Clip3` bound `1 << (BitDepth + 7)`.
@@ -77,7 +77,17 @@ pub struct SecondaryTransformLayout {
 }
 
 /// The 4x4 kernels write the whole corner in scan order.
-static OUTPUTS_4X4: [i32; IST_4X4_WIDTH] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+static OUTPUTS_4X4: [u8; IST_4X4_WIDTH] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+static STX_SCAN_MAP_U8: [[[u8; IST_8X8_WIDTH]; 3]; IST_SET_SIZE_8X8] = {
+    let (mut out, mut i) = ([[[0u8; IST_8X8_WIDTH]; 3]; IST_SET_SIZE_8X8], 0);
+    while i < IST_SET_SIZE_8X8 * 3 * IST_8X8_WIDTH {
+        out[i / (3 * IST_8X8_WIDTH)][i / IST_8X8_WIDTH % 3][i % IST_8X8_WIDTH] =
+            STX_SCAN_MAP[i / (3 * IST_8X8_WIDTH)][i / IST_8X8_WIDTH % 3][i % IST_8X8_WIDTH] as u8;
+        i += 1;
+    }
+    out
+};
 
 /// [`SecondaryTransformLayout::corner`] by output transpose and `log2(w) - 2`.
 type Corners<const N: usize> = [[[u16; N]; 4]; 2];
@@ -109,7 +119,7 @@ pub fn secondary_transform_layout(
     let (corner, outputs, kernel): (&[_], &[_], _) = if w >= 8 && h >= 8 {
         (
             &CORNERS_8X8[transpose][size],
-            &STX_SCAN_MAP[kernel][stx],
+            &STX_SCAN_MAP_U8[kernel][stx],
             IST_8X8_KERNEL[kernel][stx].as_flattened(),
         )
     } else {
@@ -468,9 +478,9 @@ static IST_8X8_PACKED: std::sync::LazyLock<Box<[IstKernel]>> = std::sync::LazyLo
         let mut outputs = [0; IST_8X8_WIDTH];
         let mut mask = 0u64;
         for (col, out) in outputs.iter_mut().enumerate() {
-            let mapped = STX_SCAN_MAP[set][kind][col];
-            assert!(mapped >= 0 && (mapped as usize) < STX_SCAN_ORDER_8X8.len());
-            let pos = STX_SCAN_ORDER_8X8[mapped as usize];
+            let mapped = usize::from(STX_SCAN_MAP_U8[set][kind][col]);
+            assert!(mapped < STX_SCAN_ORDER_8X8.len());
+            let pos = STX_SCAN_ORDER_8X8[mapped];
             let pos = if transpose == 0 {
                 pos
             } else {
@@ -675,30 +685,27 @@ fn clip_v4(t: __m512i, bound: i32) -> __m512i {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn ist_8x8_accum_v4<const WIDE: bool>(
-    pairs: &[[i16; 2 * IST_8X8_WIDTH]; IST_8X8_HEIGHT / 2],
+fn ist_accum_v4<const WIDE: bool, const N: usize, const W2: usize>(
+    pairs: &[[i16; W2]],
     coefs: &[i32],
-) -> [__m512i; 3] {
-    let (mut s0, mut s1, mut s2) = (
-        _mm512_setzero_si512(),
-        _mm512_setzero_si512(),
-        _mm512_setzero_si512(),
-    );
-    let coef_pairs = coefs.as_chunks::<2>().0;
-    let n = pairs.len().min(coef_pairs.len());
-    let (pairs, coef_pairs) = (&pairs[..n], &coef_pairs[..n]);
-    for i in 0..n {
-        let [a, b] = coef_pairs[i];
+) -> [__m512i; N] {
+    let mut sums = [_mm512_setzero_si512(); N];
+    for (pair, &[a, b]) in pairs.iter().zip(coefs.as_chunks::<2>().0) {
         if a | b == 0 {
             continue;
         }
         let (hi, lo) = ist_pair_ops_v4::<WIDE>(a, b);
-        let chunks = pairs[i].as_chunks::<32>().0;
-        s0 = ist_madd_step_v4::<WIDE>(s0, crate::avx512_v4::load_i16x32(&chunks[0]), hi, lo);
-        s1 = ist_madd_step_v4::<WIDE>(s1, crate::avx512_v4::load_i16x32(&chunks[1]), hi, lo);
-        s2 = ist_madd_step_v4::<WIDE>(s2, crate::avx512_v4::load_i16x32(&chunks[2]), hi, lo);
+        let chunks = pair.as_chunks::<32>().0;
+        for i in 0..N {
+            sums[i] = ist_madd_step_v4::<WIDE>(
+                sums[i],
+                crate::avx512_v4::load_i16x32(&chunks[i]),
+                hi,
+                lo,
+            );
+        }
     }
-    [s0, s1, s2]
+    sums
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -722,9 +729,9 @@ pub(crate) fn ist_8x8_v4(
     let zero = _mm512_setzero_si512();
     let [r01, r23, r45, r67] = if let Some(kernel) = kernel {
         let [s0, s1, s2] = if wide {
-            ist_8x8_accum_v4::<true>(&kernel.pairs, coefs)
+            ist_accum_v4::<true, 3, _>(&kernel.pairs, coefs)
         } else {
-            ist_8x8_accum_v4::<false>(&kernel.pairs, coefs)
+            ist_accum_v4::<false, 3, _>(&kernel.pairs, coefs)
         };
         let (c0, c1, c2) = (clip_v4(s0, bound), clip_v4(s1, bound), clip_v4(s2, bound));
         match kernel.layout {
@@ -805,28 +812,6 @@ pub(crate) fn ist_8x8_v4(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn ist_4x4_accum_v4<const WIDE: bool>(
-    pairs: &[[i16; 2 * IST_4X4_WIDTH]; IST_4X4_HEIGHT / 2],
-    coefs: &[i32],
-) -> __m512i {
-    let mut sum = _mm512_setzero_si512();
-    let coef_pairs = coefs.as_chunks::<2>().0;
-    let n = pairs.len().min(coef_pairs.len());
-    let (pairs, coef_pairs) = (&pairs[..n], &coef_pairs[..n]);
-    for i in 0..n {
-        let [a, b] = coef_pairs[i];
-        if a | b == 0 {
-            continue;
-        }
-        let (hi, lo) = ist_pair_ops_v4::<WIDE>(a, b);
-        sum = ist_madd_step_v4::<WIDE>(sum, crate::avx512_v4::load_i16x32(&pairs[i]), hi, lo);
-    }
-    sum
-}
-
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub(crate) fn ist_4x4_v4(
     (kernel, stx): (usize, usize),
@@ -836,14 +821,10 @@ pub(crate) fn ist_4x4_v4(
     dequant: &mut [i32],
 ) {
     const TRANSPOSE_4X4: [i32; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
-    let sum = if let Some(pairs) = ist_4x4_pairs(kernel, stx) {
-        if wide {
-            ist_4x4_accum_v4::<true>(pairs, coefs)
-        } else {
-            ist_4x4_accum_v4::<false>(pairs, coefs)
-        }
-    } else {
-        _mm512_setzero_si512()
+    let sum = match ist_4x4_pairs(kernel, stx) {
+        Some(pairs) if wide => ist_accum_v4::<true, 1, _>(pairs, coefs)[0],
+        Some(pairs) => ist_accum_v4::<false, 1, _>(pairs, coefs)[0],
+        None => _mm512_setzero_si512(),
     };
     let mut out = clip_v4(sum, bound);
     if transpose {
@@ -882,9 +863,9 @@ pub(crate) fn ist_8x8_sums_v4(
     wide: bool,
 ) -> [i32; IST_8X8_WIDTH] {
     let [s0, s1, s2] = if wide {
-        ist_8x8_accum_v4::<true>(pairs, coefs)
+        ist_accum_v4::<true, 3, _>(pairs, coefs)
     } else {
-        ist_8x8_accum_v4::<false>(pairs, coefs)
+        ist_accum_v4::<false, 3, _>(pairs, coefs)
     };
     let mut out = [0i32; IST_8X8_WIDTH];
     let chunks = out.as_chunks_mut::<16>().0;
