@@ -508,7 +508,7 @@ test_fns! {
     }
     fn inter_helpers_residuals_tools_tip_and_contexts() {
         let alloc_err = inter_allocation!("test inter allocation");
-        assert!(matches!(alloc_err, DecodeError::Reconstruction { source: ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context: "test inter allocation" } }));
+        assert!(matches!(alloc_err, DecodeError::Reconstruction { source } if matches!(&*source, ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context: "test inter allocation" })));
 
         let handle = || MotionFieldHandle::settled(TemporalMotionField::new(2, 2).unwrap());
         let (zero, last) = (handle(), handle());
@@ -567,7 +567,7 @@ test_fns! {
         super::validate_inter_frame_core(&core).unwrap();
         core.delta_q_params = None;
         let err = super::validate_inter_frame_core(&core).unwrap_err();
-        assert!(matches!(err, DecodeError::HeaderState { source: DecodeHeaderStateError::IncompleteInterFrameTools }));
+        assert!(matches!(err, DecodeError::HeaderState { source } if *source == DecodeHeaderStateError::IncompleteInterFrameTools));
 
         for (w, h, ok) in [(1, 1, false), (1, 2, false), (2, 1, false), (1, 4, true), (4, 1, true), (2, 2, true), (16, 16, true)] {
             assert_eq!(super::block::is_comp_ref_allowed(w, h), ok);

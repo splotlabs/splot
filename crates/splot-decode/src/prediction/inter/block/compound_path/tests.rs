@@ -27,8 +27,8 @@ macro_rules! test_fns { ($(fn $n:ident() $b:block)*) => { $(#[test] fn $n() $b)*
 
 helpers! {
     fn mv(row: i32, col: i32) -> MotionVector { MotionVector { row, col } }
-    fn assert_ref_err(err: &DE, expected: &RE) { assert!(matches!(err, DE::ReferenceState { source } if source == expected), "got {err}"); }
-    fn assert_hdr_err(err: &DE, expected: &HE) { assert!(matches!(err, DE::HeaderState { source } if source == expected), "got {err}"); }
+    fn assert_ref_err(err: &DE, expected: &RE) { assert!(matches!(err, DE::ReferenceState { source } if **source == *expected), "got {err}"); }
+    fn assert_hdr_err(err: &DE, expected: &HE) { assert!(matches!(err, DE::HeaderState { source } if **source == *expected), "got {err}"); }
     fn facts(reference: &InterReferenceState<u8>, ref_frame_idx: &[u32], current_order_hint: u32, num_total_refs: usize) -> FrameRefFacts {
         FrameRefFacts::from_parts(Some((64, 64)), false, current_order_hint, reference, ref_frame_idx, num_total_refs)
     }
@@ -277,7 +277,8 @@ test_fns! {
                 luma: [16, 24, w, h].map(|v| v as u32), chroma_luma: [16, 24, w, h].map(|v| v as u32),
                 predict_chroma: false, sub8x8_chroma: false, interintra_chroma: false,
                 interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability::new(true, true); 2],
-                block: InterBlock { ref_frame0: 0, ref_frame1: Some(1), mv: mv0, mv1, interp: ReconInterpolationFilter::EightTap, warp_params, bawp: BawpSyntax::default(), interintra: None, compound_blend, optflow_distances: None, residual: None },
+                block: InterBlock { ref_frame0: 0, ref_frame1: Some(1), mv: mv0, mv1, interp: ReconInterpolationFilter::EightTap, bawp: BawpSyntax::default(), interintra: None, compound_blend, optflow_distances: None, residual: None },
+                warp_params,
             };
             let mut recs = Vec::new();
             crate::test_support::with_auto_backend!(b => append_temporal_motion(b, &mut recs, &facts, &placed, None)).unwrap();

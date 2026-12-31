@@ -158,9 +158,9 @@ impl GeneralIntraResidualPlan {
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let luma = self.unit(0)?;
         if luma.plane_id != PlaneId::Y {
-            return Err(GeneralIntraResidualError::InvalidReconstructionState {
-                context: "luma transform partition plane",
-            });
+            return Err(GeneralIntraResidualError::invalid_state(
+                "luma transform partition plane",
+            ));
         }
         let (luma_x, luma_y) = (luma.x as usize, luma.y as usize);
         let records = luma_transform_records_for_partition(luma_x, luma_y, tx_size, partition)?;
@@ -189,11 +189,9 @@ impl GeneralIntraResidualPlan {
                 luma_x,
                 luma_y,
             );
-            let slot = units.get_mut(unit_count).ok_or(
-                GeneralIntraResidualError::InvalidReconstructionState {
-                    context: "luma transform partition unit count",
-                },
-            )?;
+            let slot = units.get_mut(unit_count).ok_or_else(|| {
+                GeneralIntraResidualError::invalid_state("luma transform partition unit count")
+            })?;
             if fills {
                 unit.residual = unit.tx;
             }
@@ -241,11 +239,9 @@ impl GeneralIntraResidualPlan {
         &self,
         index: usize,
     ) -> core::result::Result<ResidualPlanePlan, GeneralIntraResidualError> {
-        self.planes.get(index).copied().ok_or(
-            GeneralIntraResidualError::InvalidReconstructionState {
-                context: "planned transform block index",
-            },
-        )
+        self.planes.get(index).copied().ok_or_else(|| {
+            GeneralIntraResidualError::invalid_state("planned transform block index")
+        })
     }
 
     fn unit_coeffs(

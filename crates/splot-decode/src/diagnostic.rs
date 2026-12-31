@@ -146,7 +146,7 @@ impl DecodeDiagnosticReport {
                 ),
                 E::FrameHash { source } => (
                     FRAME_HASH_MISMATCH_RULE_ID, Some("6.16.13"), "a decoded frame differs from the hash that the stream carries for it.",
-                    D::FrameHashMismatch(*source),
+                    D::FrameHashMismatch(**source),
                 ),
                 E::Output { source } => return Some(Self::output_error(DecodeOutputErrorDetails {
                     operation: source.operation().as_str(), source_kind: source.source_kind(), source_message: source.source_message(),

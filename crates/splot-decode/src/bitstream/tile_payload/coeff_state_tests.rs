@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use TileCoeffStateError as E;
+use TileCoeffStateErrorKind as E;
 use splot_core::headers::sequence::ChromaFormatIdc;
 
 macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
 macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
-macro_rules! bad_upd { ($s:expr, $b:expr; $($u:expr => $pat:pat),* $(,)?) => { $(ok! { matches!($s.update_after_coeffs($u).unwrap_err(), $pat); $s == $b; })* }; }
+macro_rules! bad_upd { ($s:expr, $b:expr; $($u:expr => $pat:pat),* $(,)?) => { $(ok! { matches!($s.update_after_coeffs($u).unwrap_err().into_kind(), $pat); $s == $b; })* }; }
 
 fn upd(plane: usize, x4: usize, y4: usize, w4: usize, h4: usize) -> CoeffContextUpdate {
     CoeffContextUpdate {
@@ -149,11 +149,11 @@ fn block_state_and_tile_coeff_context_invariants() {
     ok! {
         ov.above_level(0).unwrap().iter().all(|&v| v == 0); ov.above_dc(0).unwrap().iter().all(|&v| v == 0);
         ov.left_level(0).unwrap().into_iter().zip(ov.left_dc(0).unwrap()).enumerate().all(|(r, p)| p == if r >= 256 { (0, 0) } else { (7, 3) });
-        matches!(er.reset_block_context_plane(rst(0, usize::MAX, 0, 1, 1, 0, 0)).unwrap_err(), E::CoordinateOverflow { coordinate: "column", base: usize::MAX, offset: 1 });
-        matches!(er.reset_block_context_plane(rst(0, 0, 0, 1, 1, 2, 0)).unwrap_err(), E::InvalidSubsampling { axis: "x", value: 2 });
-        matches!(oob.reset_block_context_plane(rst(0, 4, 0, 1, 1, 0, 0)).unwrap_err(), E::ContextRangeOutOfBounds { context: "above reset", start: 4, len: 4, .. });
-        matches!(oob.reset_block_context_plane(rst(0, 0, 4, 1, 1, 0, 0)).unwrap_err(), E::ContextRangeOutOfBounds { context: "left reset", start: 4, len: 4, .. });
-        matches!(TileCoeffContextState::new_for_tile_chroma(0..0, 0..1, C::Yuv444).unwrap_err(), E::EmptyTileDimensions { mi_rows: 0, mi_cols: 1 });
-        matches!(st444(1, 1).above_dc(3).unwrap_err(), E::InvalidPlane { plane: 3 });
+        matches!(er.reset_block_context_plane(rst(0, usize::MAX, 0, 1, 1, 0, 0)).unwrap_err().into_kind(), E::CoordinateOverflow { coordinate: "column", base: usize::MAX, offset: 1 });
+        matches!(er.reset_block_context_plane(rst(0, 0, 0, 1, 1, 2, 0)).unwrap_err().into_kind(), E::InvalidSubsampling { axis: "x", value: 2 });
+        matches!(oob.reset_block_context_plane(rst(0, 4, 0, 1, 1, 0, 0)).unwrap_err().into_kind(), E::ContextRangeOutOfBounds { context: "above reset", start: 4, len: 4, .. });
+        matches!(oob.reset_block_context_plane(rst(0, 0, 4, 1, 1, 0, 0)).unwrap_err().into_kind(), E::ContextRangeOutOfBounds { context: "left reset", start: 4, len: 4, .. });
+        matches!(TileCoeffContextState::new_for_tile_chroma(0..0, 0..1, C::Yuv444).unwrap_err().into_kind(), E::EmptyTileDimensions { mi_rows: 0, mi_cols: 1 });
+        matches!(st444(1, 1).above_dc(3).unwrap_err().into_kind(), E::InvalidPlane { plane: 3 });
     }
 }

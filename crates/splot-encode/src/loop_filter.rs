@@ -151,7 +151,7 @@ impl FrameDecisions {
 
     /// Records a single coded leaf's counts and optional superblock-free stats.
     pub(crate) fn record_leaf(&mut self, choice: &LeafChoice) {
-        if let Some(inter) = choice.inter {
+        if let Some(inter) = choice.inter_pred() {
             self.inter_leaves += 1;
             if matches!(inter, InterPrediction::Warp(_)) {
                 self.warp_leaves += 1;
@@ -159,7 +159,7 @@ impl FrameDecisions {
         }
         #[cfg(test)]
         {
-            let global = match choice.inter {
+            let global = match choice.inter_pred() {
                 Some(InterPrediction::Single(modes)) => {
                     modes.mode == crate::encoder_syntax::InterMode::Global
                 }
@@ -232,23 +232,28 @@ impl FrameDecisions {
         }
         if self.skip_recording && write {
             writer.write_superblock(&decision, coder)?;
-            let warp = decision
+            let warp = decision.tree.count_leaves(&|choice| {
+                matches!(choice.inter_pred(), Some(InterPrediction::Warp(_)))
+            });
+            let inter = decision
                 .tree
-                .count_leaves(&|choice| matches!(choice.inter, Some(InterPrediction::Warp(_))));
-            let inter = decision.tree.count_leaves(&|choice| choice.inter.is_some());
+                .count_leaves(&|choice| choice.inter_pred().is_some());
             self.warp_leaves += warp;
             self.inter_leaves += inter;
             #[cfg(test)]
             {
-                self.global_leaves += decision.tree.count_leaves(&|choice| match choice.inter {
-                    Some(InterPrediction::Single(modes)) => {
-                        modes.mode == crate::encoder_syntax::InterMode::Global
-                    }
-                    Some(InterPrediction::Compound(modes)) => {
-                        modes.mode == crate::encoder_syntax::CompoundMode::GlobalGlobal
-                    }
-                    _ => false,
-                });
+                self.global_leaves +=
+                    decision
+                        .tree
+                        .count_leaves(&|choice| match choice.inter_pred() {
+                            Some(InterPrediction::Single(modes)) => {
+                                modes.mode == crate::encoder_syntax::InterMode::Global
+                            }
+                            Some(InterPrediction::Compound(modes)) => {
+                                modes.mode == crate::encoder_syntax::CompoundMode::GlobalGlobal
+                            }
+                            _ => false,
+                        });
             }
             return Ok(());
         }
@@ -626,11 +631,11 @@ impl CodedTile {
         (
             self.count_leaves(&|choice| {
                 matches!(
-                    choice.inter,
+                    choice.inter_pred(),
                     Some(crate::tile_writer::InterPrediction::Warp(_))
                 )
             }),
-            self.count_leaves(&|choice| choice.inter.is_some()),
+            self.count_leaves(&|choice| choice.inter_pred().is_some()),
         )
     }
 

@@ -854,7 +854,7 @@ async fn search<S: ShapeHooks + ?Sized>(
                 && (breakout > 0 || screen)
                 && !coder.leaf_coded()
                 && cost.distortion == 0
-                && choice.modes.palette.is_none();
+                && choice.intra_modes().palette.is_none();
             ends = exact_zero_leaf
                 || (breakout > 0
                     && ((!coder.leaf_coded() && w + h <= u32::from(area))
@@ -1051,7 +1051,7 @@ pub(crate) async fn search_split<S: ShapeHooks + ?Sized>(
     });
     let all_intra = split
         .as_ref()
-        .is_some_and(|(tree, _)| tree.count_leaves(&|choice| choice.inter.is_some()) == 0);
+        .is_some_and(|(tree, _)| tree.count_leaves(&|choice| choice.inter_pred().is_some()) == 0);
     let level = preset.extended_sdp;
     match start {
         Some(start) if level == 2 || level == 1 && all_intra => {
@@ -1131,7 +1131,7 @@ async fn better_region<S: ShapeHooks + ?Sized>(
             let tree = PartitionTree::Region {
                 kind: partition,
                 luma,
-                chroma: choice,
+                chroma: Box::new(choice),
             };
             return Ok(Some((tree, cost)));
         }

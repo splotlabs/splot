@@ -3,34 +3,17 @@
 
 //! Non-TIP compound blocks with refine-MV and/or optical-flow cell grids.
 
-use super::super::refinemv::{SEARCH_AREA, search_unit};
+use super::super::refinemv::{SearchBuf, scratch_buf, search_unit};
 use super::*;
 use crate::DecodeHeaderStateError;
 
 mc_structs! {
     /// Refined cells and reusable scratch for a refined compound block.
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     pub struct RefinedUnits {
         cells: Vec<MotionCell>, columns: usize, unit_size: usize, fullpel_runs: bool,
-        optflow: OptflowScratch, initial: [Vec<u16>; 2],
-        bytes: [[u8; SEARCH_AREA]; 2], samples: [[u16; SEARCH_AREA]; 2],
+        optflow: OptflowScratch, initial: [Vec<u16>; 2], search_buf: SearchBuf,
         program: Option<Box<GridProgram>>,
-    }
-}
-
-impl Default for RefinedUnits {
-    fn default() -> Self {
-        Self {
-            cells: Vec::new(),
-            columns: 0,
-            unit_size: 0,
-            fullpel_runs: false,
-            optflow: OptflowScratch::default(),
-            initial: [Vec::new(), Vec::new()],
-            bytes: [[0; SEARCH_AREA]; 2],
-            samples: [[0; SEARCH_AREA]; 2],
-            program: None,
-        }
     }
 }
 
@@ -83,7 +66,7 @@ mc_fns! {
         if luma.iter().any(|l| l.scaling().is_scaled()) || w == 0 || h == 0 {
             return Err(DecodeHeaderStateError::InvalidInterBlockModeState.into());
         }
-        let RefinedUnits { cells, columns, unit_size, fullpel_runs, optflow, initial: [first, second], bytes, samples, .. } = units;
+        let RefinedUnits { cells, columns, unit_size, fullpel_runs, optflow, initial: [first, second], search_buf, .. } = units;
         if !block.use_refinemv {
             let Some(distances) = block.optflow_distances else { return Err(DecodeHeaderStateError::InvalidInterBlockModeState.into()); };
             let size = super::optflow_unit_size(w, h);
@@ -110,7 +93,7 @@ mc_fns! {
             for x in (0..w).step_by(uw) {
                 let (at, size) = ([block.rect.luma_x + x, block.rect.luma_y + y].map(|v| v as i32), [uw, uh]);
                 let (mvs, searched) = if block.search_refinemv {
-                    search_unit(backend, &luma, (at, size), (cands, allow_center), bytes, samples)?
+                    search_unit(backend, &luma, (at, size), (cands, allow_center), search_buf)?
                 } else { (cands, false) };
                 let Some(distances) = block.optflow_distances else {
                     if let Some(c) = cells.get_mut(y / uh * *columns + x / uw) { *c = MotionCell::from_refinemv(mvs); }
@@ -126,9 +109,9 @@ mc_fns! {
                     }
                     deltas_of!([&*p0, &*p1], [0; 2], uw)
                 } else if T::u8_slice(&[]).is_some() {
-                    deltas_of!(bytes.each_ref().map(|a| &a[..]), starts, stride)
+                    deltas_of!(scratch_buf(&mut search_buf.bytes).each_ref().map(|a| &a[..]), starts, stride)
                 } else {
-                    deltas_of!(samples.each_ref().map(|a| &a[..]), starts, stride)
+                    deltas_of!(scratch_buf(&mut search_buf.samples).each_ref().map(|a| &a[..]), starts, stride)
                 };
                 let ucols = uw / 8;
                 for (i, &d) in deltas.iter().enumerate() {

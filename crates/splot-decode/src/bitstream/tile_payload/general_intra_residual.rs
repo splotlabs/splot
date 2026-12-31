@@ -66,7 +66,7 @@ pub use luma_transform_partition::{LumaTransformPartitionContext, LumaTransformP
 pub(crate) use reconstruct::{BlockTarget, add_coeff_block_residual_with};
 
 type Res<T> = Result<T, GeneralIntraResidualError>;
-use GeneralIntraResidualError as E;
+use GeneralIntraResidualErrorKind as E;
 
 usize_consts! {
     TX_4X4 = 0; TX_8X8 = 1; #[cfg(test)] TX_16X16 = 2; TX_32X32 = 3;
@@ -158,6 +158,14 @@ pub_structs! {
     }
 }
 
+boxed_error!(pub struct GeneralIntraResidualError(GeneralIntraResidualErrorKind) from [TileCoeffStateError, BlockSymbolTraceReadError, ReconError];);
+impl GeneralIntraResidualError {
+    #[cold]
+    #[inline(never)]
+    pub fn invalid_state(context: &'static str) -> Self {
+        Self::from(GeneralIntraResidualErrorKind::InvalidReconstructionState { context })
+    }
+}
 error_enums! {
     /// Secondary transforms apply to luma and cross-component transforms to U.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -169,7 +177,7 @@ error_enums! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum CoefficientCoding { Ordinary, ForwardSkip, HiddenDcParity }
     #[derive(thiserror::Error)]
-    pub enum GeneralIntraResidualError {
+    pub enum GeneralIntraResidualErrorKind {
         #[error("transform block coefficient span lies outside its row arena")]
         CoeffSpanOutOfRange,
         #[error("general intra luma coefficient context state failed: {source}")]
@@ -458,7 +466,7 @@ crate_getters! {
     pub fn luma_partition_record_fills_block(fills: bool, count: usize, rec: LumaTransformPartitionRecord, sx: usize, sy: usize) -> bool => fills && count == 1 && rec.x == sx && rec.y == sy;
     pub fn luma_transform_record_starts_in_frame(rec: &LumaTransformPartitionRecord, fw: usize, fh: usize) -> bool => rec.x < fw && rec.y < fh;
     pub fn luma_transform_records_for_partition(sx: usize, sy: usize, tx: usize, part: LumaTxPartition) -> Res<LumaTransformPartitionUnits> => LumaTransformPartitionUnits::new(sx & !(MI_SIZE - 1), sy & !(MI_SIZE - 1), tx, part);
-    pub fn block_size_table_usize(table: &[i32], name: &'static str, index: usize) -> Res<usize> => table.get(index).and_then(|&v| usize::try_from(v).ok()).ok_or(E::TransformPartitionGeometry { table: name, index });
+    pub fn block_size_table_usize(table: &[i32], name: &'static str, index: usize) -> Res<usize> => table.get(index).and_then(|&v| usize::try_from(v).ok()).ok_or_else(|| E::TransformPartitionGeometry { table: name, index }.into());
     fn plane_coeff_tx_size(block: &PlaneCoeffBlock, lossless: bool) -> usize => if lossless && !block.is_inter && !block.fsc_mode { TX_4X4 } else { block.tx_size };
     /// Locates `block` in `context`.
     pub(crate) fn coeff_block_site(block: &PlaneCoeffBlock, context: &TileCoeffContextState) -> Res<CoeffBlockSite> {
@@ -484,7 +492,7 @@ crate_getters! {
     fn tx_size_dimensions(tx_size: usize) -> Res<(usize, usize)> => Ok((tx_size_table_usize(&TX_WIDTH, "Tx_Width", tx_size)?, tx_size_table_usize(&TX_HEIGHT, "Tx_Height", tx_size)?));
     #[cfg(test)]
     pub fn tx_size_from_dimensions(w: usize, h: usize) -> Option<usize> => (w.is_power_of_two() && h.is_power_of_two()).then(|| tx_size_index(w.trailing_zeros(), h.trailing_zeros()).ok()).flatten();
-    const fn invalid_reconstruction_state_error(context: &'static str) -> E => E::InvalidReconstructionState { context };
+    #[cold] fn invalid_reconstruction_state_error(context: &'static str) -> GeneralIntraResidualError => GeneralIntraResidualError::invalid_state(context);
     pub fn intra_chroma_plane_tx_type(plane: usize, tx_size: usize, uv_mode: usize, angle_delta_uv: i32, chroma_dct: bool) -> Res<usize> => chroma_plane_tx_type(plane, tx_size, false, uv_mode, angle_delta_uv, DCT_DCT, chroma_dct);
     pub fn inter_chroma_plane_tx_type(plane: usize, tx_size: usize, chroma_inter_tx: usize, chroma_dct: bool) -> Res<usize> => chroma_plane_tx_type(plane, tx_size, true, 0, 0, chroma_inter_tx, chroma_dct);
     pub fn txb_skip_tx_size_ctx(tx_size: usize) -> usize => TX_GEOMETRY.get(tx_size).map_or(0, |tx| usize::from(tx.size_ctx));
@@ -719,9 +727,9 @@ pub(crate) fn read_luma_tx_partition_type(
     allow_vert: bool,
     reduced: bool,
 ) -> Res<LumaTxPartition> {
-    let read_p = |c: &mut TileCdfSubset, s: &mut SymbolDecoder<'_>, sel| {
+    let read_p = |c: &mut TileCdfSubset, s: &mut SymbolDecoder<'_>, sel| -> Res<u8> {
         c.read_block_symbol(sel, s)
-            .map_err(|source| E::TransformPartitionRead { source })
+            .map_err(|source| E::TransformPartitionRead { source }.into())
     };
     let (fsc, inter) = (usize::from(fsc_mode), usize::from(is_inter));
     let grp = block_size_table_usize(

@@ -182,7 +182,8 @@ inter_structs! {
         pub(super) residual_arena: &'a mut Vec<i32>,
         pub(super) mv_grid: &'a mut NeighbourMvGrid,
         filter_records: &'a mut tile::TileFilterRecords,
-        slots: &'a mut Vec<tile::LeafSlot>, entries: &'a mut Vec<tile::ReconRowEntry>, sb_mask: usize,
+        slots: &'a mut Vec<tile::LeafSlot>, intrabc_pending: &'a mut Vec<PendingIntrabcBlock>,
+        entries: &'a mut Vec<tile::ReconRowEntry>, sb_mask: usize,
         pub(super) sb_has_intrabc: bool, pub(super) sb_has_inter: bool,
     }
 }
@@ -237,7 +238,7 @@ impl TemporalPrelude {
             let fill_tip_holes = match inter { Some(i) if tip_active => i.allow_tip_hole_fill.ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?, _ => false };
             if tip_active && self.expected_tip_pair.is_none() { return Err(DecodeHeaderStateError::InvalidInterTemporalMotionState.into()); }
             temporal_context.begin_banded_refresh(self.motion_layout, self.current_order_hint, self.config, ref_frame_idx, &reference.header_state, &metadata, &layouts, self.expected_tip_pair, tip_active, fill_tip_holes)
-                .ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
+                .ok_or_else(|| DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
         };
     }
 }
@@ -416,7 +417,7 @@ inter_fns! {
         let metadata = fields.iter().map(|f| f.as_ref().and_then(MotionFieldHandle::metadata).cloned());
         let layouts = fields.iter().map(|f| f.as_ref().map(MotionFieldHandle::layout));
         RefSlots::from_iter_checked(metadata).zip(RefSlots::from_iter_checked(layouts))
-            .ok_or(DecodeReferenceStateError::MissingMotionFieldPublication.into())
+            .ok_or_else(|| DecodeReferenceStateError::MissingMotionFieldPublication.into())
     };
 
     /// AV2 § 7.12.2 TIP reference pair as the entropy pass sees it.
@@ -512,7 +513,7 @@ inter_fns! {
         }
         !has_past || !has_future
     };
-    fn push_leaf_slot(slots: &mut Vec<tile::LeafSlot>, slot: tile::LeafSlot) -> Result<u32> => {
+    fn push_leaf_slot[T](slots: &mut Vec<T>, slot: T) -> Result<u32> => {
         if slots.len() == slots.capacity() { slots.try_reserve(32usize.saturating_sub(slots.len()).max(1)).map_err(|_| inter_allocation!("inter leaf slots"))?; }
         let index = u32::try_from(slots.len()).map_err(|_| DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         slots.push(slot); Ok(index)
@@ -555,7 +556,7 @@ inter_fns! {
                 read_row(symbols, row_at(rows, neighbour_ctx.as_ref().map_or(0, BlockNeighbourContext::is_inter_ctx))) as u8
             };
         if is_inter == 0 {
-            let InterLeafSink { ref mut coeff_ctx, ref mut luma_tx_types, ref mut residual_blocks, ref mut residual_arena, ref mut mv_grid, ref mut filter_records, ref mut slots, ref mut sb_has_intrabc, .. } = *sink;
+            let InterLeafSink { ref mut coeff_ctx, ref mut luma_tx_types, ref mut residual_blocks, ref mut residual_arena, ref mut mv_grid, ref mut filter_records, ref mut slots, ref mut intrabc_pending, ref mut sb_has_intrabc, .. } = *sink;
             let (mut intrabc_skip, mut pending_intrabc) = (false, None);
             if !frontier.is_chroma_part() {
                 let nbr_ctxs = neighbour_ctx.as_ref().map_or((0, 0), |c| (c.intrabc_ctx(), c.skip_ctx()));
@@ -581,7 +582,8 @@ inter_fns! {
                 mv_grid.record_flags(mi_row, mi_col, n4w, n4h, non_inter_flag_syntax(Some((intrabc_skip, info.morph_pred())), params.frame_mv_precision()));
                 *sb_has_intrabc = true;
                 *leaf_mode = GeneralIntraLeafMode::no_luma_mode().mark_intrabc();
-                let index = push_leaf_slot(slots, tile::LeafSlot::PendingIntrabc(PendingIntrabcBlock { frontier: *frontier, info, residual, segment_id, qindex: block_qindex, luma_use_tcq: params.luma_use_tcq, bit_depth: params.bit_depth, subsampling: block_chroma_subsampling(sequence.general.chroma_format_idc), avail_up, avail_left }))?;
+                let ibc_idx = push_leaf_slot(intrabc_pending, PendingIntrabcBlock { frontier: *frontier, info, residual, segment_id, qindex: block_qindex, luma_use_tcq: params.luma_use_tcq, bit_depth: params.bit_depth, subsampling: block_chroma_subsampling(sequence.general.chroma_format_idc), avail_up, avail_left })?;
+                let index = push_leaf_slot(slots, tile::LeafSlot::PendingIntrabc(ibc_idx))?;
                 store_leaf(sink, frontier, EntryState::Intrabc(index));
                 return Ok(());
             }
@@ -721,7 +723,7 @@ inter_fns! {
         filter_records.record_inter_leaf(frontier, residual.as_ref(), sub_pu_size, block_qindex, segment_lossless.unwrap_or(false), sequence.general.chroma_format_idc, residual_blocks)?;
         let leaf = mv_grid.record_flags(frontier.r, frontier.c, n4w, n4h, syntax.flag_syntax(block.ref_frame0));
         let index = push_leaf_slot(slots, tile::LeafSlot::PendingInter(deferred_recon::PendingInterBlock {
-            block, syntax, leaf, residual, segment_id, qindex: block_qindex,
+            block, syntax, leaf, residual, segment_id, qindex: block_qindex as u16,
         }))?;
         let start = (work_unit.mi_row_range().start as usize, work_unit.mi_col_range().start as usize);
         let placement = prediction::InterPlacement::new(frontier, start, sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome);
@@ -777,27 +779,23 @@ inter_fns! {
         GeneralIntraTreeWalkError::Leaf(error) => error,
         GeneralIntraTreeWalkError::Traversal(error) => map_inter_partition_traversal_error(error, tile_offset),
     };
-    fn map_inter_partition_traversal_error(error: TilePartitionTraversalError, tile_offset: ByteOffset) -> crate::error::DecodeError => match error {
-        TilePartitionTraversalError::Allocation(_) => inter_allocation!("inter partition traversal state"),
-        TilePartitionTraversalError::Limit(source) => crate::error::DecodeError::Limit { source },
-        TilePartitionTraversalError::Decision(error) if error.is_source_read_failure() =>
-            crate::pipeline::malformed_tile_payload(tile_offset, "5.20.3.2", error),
-        TilePartitionTraversalError::Unsupported(TilePartitionTraversalUnsupported::ReadLoopRestoration) =>
-            crate::pipeline::unsupported_feature_at("inter_partition_loop_restoration", tile_offset, "inter partition traversal does not support this loop-restoration syntax", "5.20.10.4"),
-        TilePartitionTraversalError::MissingSdpLumaModeState { r, c } =>
-            DecodeHeaderStateError::MissingSdpLumaModeState { mi_row: r, mi_col: c }.into(),
-        TilePartitionTraversalError::Symbol(splot_core::Error::InvalidSymbolCdf { .. })
-        | TilePartitionTraversalError::LoopRestorationSymbol(splot_core::Error::InvalidSymbolCdf { .. })
-        | TilePartitionTraversalError::BlockDecoded(_) | TilePartitionTraversalError::IntraFactsState(_)
-        | TilePartitionTraversalError::MiSizeState(_) | TilePartitionTraversalError::Size(_) | TilePartitionTraversalError::Allowed(_)
-        | TilePartitionTraversalError::Decision(_) | TilePartitionTraversalError::Cdf(_)
-        | TilePartitionTraversalError::CoordinateUnderflow { .. } | TilePartitionTraversalError::CoordinateOverflow { .. }
-        | TilePartitionTraversalError::CoordinateOffsetOverflow { .. } | TilePartitionTraversalError::InvalidLoopRestorationUnitSize { .. } | TilePartitionTraversalError::LoopRestorationRange(_)
-        | TilePartitionTraversalError::InvalidPartitionSubsize { .. } | TilePartitionTraversalError::InvalidRegionType { .. }
-        | TilePartitionTraversalError::TooManyChildCalls | TilePartitionTraversalError::MissingIntraLumaModeState { .. } =>
-            DecodeHeaderStateError::InvalidInterPartitionState.into(),
-        TilePartitionTraversalError::Symbol(error) => crate::pipeline::malformed_tile_payload(tile_offset, "5.20.3.1", error),
-        TilePartitionTraversalError::LoopRestorationSymbol(error) => crate::pipeline::malformed_tile_payload(tile_offset, "5.20.10.5", error),
+    fn map_inter_partition_traversal_error(error: TilePartitionTraversalError, tile_offset: ByteOffset) -> crate::error::DecodeError => {
+        use crate::bitstream::tile_payload::TilePartitionTraversalErrorKind as K;
+        match error.into_inner() {
+            K::Allocation(_) => inter_allocation!("inter partition traversal state"),
+            K::Limit(source) => source.into(),
+            K::Decision(error) if error.is_source_read_failure() =>
+                crate::pipeline::malformed_tile_payload(tile_offset, "5.20.3.2", error),
+            K::Unsupported(TilePartitionTraversalUnsupported::ReadLoopRestoration) =>
+                crate::pipeline::unsupported_feature_at("inter_partition_loop_restoration", tile_offset, "inter partition traversal does not support this loop-restoration syntax", "5.20.10.4"),
+            K::MissingSdpLumaModeState { r, c } =>
+                DecodeHeaderStateError::MissingSdpLumaModeState { mi_row: r, mi_col: c }.into(),
+            K::Symbol(error) if !matches!(error, splot_core::Error::InvalidSymbolCdf { .. }) =>
+                crate::pipeline::malformed_tile_payload(tile_offset, "5.20.3.1", error),
+            K::LoopRestorationSymbol(error) if !matches!(error, splot_core::Error::InvalidSymbolCdf { .. }) =>
+                crate::pipeline::malformed_tile_payload(tile_offset, "5.20.10.5", error),
+            _ => DecodeHeaderStateError::InvalidInterPartitionState.into(),
+        }
     };
 }
 

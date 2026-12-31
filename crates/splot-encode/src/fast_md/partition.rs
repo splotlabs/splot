@@ -19,8 +19,8 @@ use crate::tile_writer::{Partition, TileWriterError};
 
 pub(super) enum FastLevels {
     None,
-    Full(Levels),
-    Mask(FastSplitMask),
+    Full(Box<Levels>),
+    Mask(Box<FastSplitMask>),
     /// The luma partitions of a lossy screen frame.
     Tree(ScreenTree),
 }
@@ -63,18 +63,15 @@ impl FastLevels {
     }
 }
 
-/// How one square of a superblock splits. A new one is all zeros, which makes a
-/// new mask cheap.
+const SQ_SPLIT: u8 = 1 << 0;
+const SQ_COLUMNS: u8 = 1 << 1;
+const SQ_WHOLE0: u8 = 1 << 2;
+const SQ_WHOLE1: u8 = 1 << 3;
+const SQ_FLAT: u8 = 1 << 4;
+
+/// How one square of a superblock splits, bit-packed in one byte.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Square {
-    split: bool,
-    /// Whether the halves are columns.
-    columns: bool,
-    /// Whether the first and the second half stay whole.
-    whole: [bool; 2],
-    /// Whether the square costs too little for a split.
-    flat: bool,
-}
+struct Square(u8);
 
 /// How the squares of a superblock split, from 256 to 16 samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +123,7 @@ impl FastSplitMask {
 
     pub(crate) fn set_flat(&mut self, square: (usize, usize, usize)) {
         if let Some(square) = self.square_mut(square) {
-            square.flat = true;
+            square.0 |= SQ_FLAT;
         }
     }
 
@@ -139,26 +136,34 @@ impl FastSplitMask {
         whole: [bool; 2],
     ) {
         if let Some(square) = self.square_mut(square) {
-            square.split = true;
-            square.columns = cut == Partition::Vert;
-            square.whole = whole;
+            let bits = SQ_SPLIT
+                | (u8::from(cut == Partition::Vert) * SQ_COLUMNS)
+                | (u8::from(whole[0]) * SQ_WHOLE0)
+                | (u8::from(whole[1]) * SQ_WHOLE1);
+            square.0 = (square.0 & SQ_FLAT) | bits;
         }
     }
 
     /// The split of a square; `None` for one that stays whole.
     #[inline]
     pub(crate) fn split(&self, square: (usize, usize, usize)) -> Option<Partition> {
-        let square = self.square(square).filter(|square| square.split)?;
-        Some(match (square.whole, square.columns) {
-            ([false, false], _) => Partition::Split,
-            (_, true) => Partition::Vert,
-            (_, false) => Partition::Horz,
-        })
+        let bits = self
+            .square(square)
+            .map(|s| s.0)
+            .filter(|b| b & SQ_SPLIT != 0)?;
+        Some(
+            match (bits & (SQ_WHOLE0 | SQ_WHOLE1), bits & SQ_COLUMNS != 0) {
+                (0, _) => Partition::Split,
+                (_, true) => Partition::Vert,
+                (_, false) => Partition::Horz,
+            },
+        )
     }
 
     /// Whether a square costs too little for a split.
     pub(crate) fn is_flat(&self, square: (usize, usize, usize)) -> bool {
-        self.square(square).is_some_and(|square| square.flat)
+        self.square(square)
+            .is_some_and(|square| square.0 & SQ_FLAT != 0)
     }
 
     /// Whether the block at `(x, y)` of luma log2 size `(w, h)` is a half that
@@ -166,11 +171,15 @@ impl FastSplitMask {
     pub(crate) fn keeps_half(&self, (x, y): (usize, usize), (w, h): (u32, u32)) -> bool {
         let side = 1 << w.max(h);
         let corner = (x & !(side - 1), y & !(side - 1));
-        let second = usize::from((x, y) != corner);
+        let whole_bit = if (x, y) != corner {
+            SQ_WHOLE1
+        } else {
+            SQ_WHOLE0
+        };
         w.abs_diff(h) == 1
             && self
                 .square((corner.0, corner.1, side))
-                .is_some_and(|square| square.whole[second] && square.columns == (h > w))
+                .is_some_and(|s| s.0 & whole_bit != 0 && (s.0 & SQ_COLUMNS != 0) == (h > w))
     }
 }
 
@@ -228,11 +237,11 @@ pub(super) fn select_fast_levels(
             (preset, context),
         )
     {
-        return Ok(FastLevels::Mask(mask));
+        return Ok(FastLevels::Mask(Box::new(mask)));
     }
     let levels =
         select_first_pass_levels(open_loop, source, rect, (lambda, depth), (preset, context))?;
-    Ok(levels.map_or(FastLevels::None, FastLevels::Full))
+    Ok(levels.map_or(FastLevels::None, |l| FastLevels::Full(Box::new(l))))
 }
 
 /// The mask from the open-loop SADs of a superblock of at most 128x128 samples:

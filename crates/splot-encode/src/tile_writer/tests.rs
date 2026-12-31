@@ -317,12 +317,8 @@ impl RandomLevels {
         }
         self.coverage.partitions.insert(partition as u8);
         Ok(LeafChoice {
-            modes,
             tx_partition: partition,
-            inter: None,
-            intrabc: None,
-            dpcm: crate::encoder_syntax::Dpcm::OFF,
-            lossless_tx_size: false,
+            ..LeafChoice::largest(modes)
         })
     }
 }

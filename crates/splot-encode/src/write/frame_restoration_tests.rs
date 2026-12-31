@@ -212,7 +212,7 @@ fn ccso_round_trips_and_rejections() {
     let seq = ccso_enabled();
     let disabled_params = CcsoParams {
         ccso_frame_flag: None,
-        planes: splot_core::tile::InlineVec::default(),
+        planes: Vec::new(),
     };
     let mut w = BitWriter::new();
     write_ccso_params(&mut w, &disabled_params, true, &seq).unwrap();
@@ -250,7 +250,7 @@ fn ccso_round_trips_and_rejections() {
     assert!(write_ccso_params(&mut w, &disabled_params, false, &seq).is_err() && w.bit_len() == 0);
     let bad_flag = CcsoParams {
         ccso_frame_flag: Some(true),
-        planes: splot_core::tile::InlineVec::default(),
+        planes: Vec::new(),
     };
     let mut w = BitWriter::new();
     assert!(write_ccso_params(&mut w, &bad_flag, false, &seq).is_err() && w.bit_len() == 0);

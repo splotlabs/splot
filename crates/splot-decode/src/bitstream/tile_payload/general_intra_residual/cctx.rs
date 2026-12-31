@@ -202,9 +202,9 @@ mod tests {
         let (mut out_u, mut out_v) = ([7; 64], [9; 64]);
         for bad in [0, 7] {
             let res = crate::test_support::with_auto_backend!(bk => dequantize_cctx_pair(bk, [block(1, 4, 60).view(&quant[..4]); 2], ss, [&mut out_u, &mut out_v], bad));
-            ok! { matches!(res, Err(GeneralIntraResidualError::InvalidReconstructionState { context: "CCTX type" })); }
+            ok! { matches!(res.map_err(GeneralIntraResidualError::into_kind), Err(super::super::GeneralIntraResidualErrorKind::InvalidReconstructionState { context: "CCTX type" })); }
         }
         let res = crate::test_support::with_auto_backend!(bk => dequantize_cctx_pair(bk, [block(1, 4, 60).view(&quant[..4]), block(1, 4, 59).view(&quant[..4])], ss, [&mut out_u, &mut out_v], 1));
-        ok! { matches!(res, Err(GeneralIntraResidualError::QuantLength { expected: 64, actual: 63 })); (out_u, out_v) == ([7; 64], [9; 64]); }
+        ok! { matches!(res.map_err(GeneralIntraResidualError::into_kind), Err(super::super::GeneralIntraResidualErrorKind::QuantLength { expected: 64, actual: 63 })); (out_u, out_v) == ([7; 64], [9; 64]); }
     }
 }

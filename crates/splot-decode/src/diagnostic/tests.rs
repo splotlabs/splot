@@ -58,11 +58,7 @@ fn malformed_lr_limit_and_output_error_reports_are_stable() {
     let src = DecodeLimits::zero()
         .ensure(Lim::MaxLoopRestorationSourceReads, 1)
         .unwrap_err();
-    let Det::ResourceLimit(d) = diag(
-        &E::Limit { source: src },
-        RESOURCE_LIMIT_RULE_ID,
-        Some("7.20.2"),
-    ) else {
+    let Det::ResourceLimit(d) = diag(&E::from(src), RESOURCE_LIMIT_RULE_ID, Some("7.20.2")) else {
         unreachable!()
     };
     assert_eq!(d.limit_name, Lim::MaxLoopRestorationSourceReads.as_str());
@@ -89,7 +85,7 @@ fn malformed_lr_limit_and_output_error_reports_are_stable() {
             fs_msg,
         ),
     ] {
-        let Det::OutputError(d) = diag(&E::Output { source }, OUTPUT_ERROR_RULE_ID, None) else {
+        let Det::OutputError(d) = diag(&E::from(source), OUTPUT_ERROR_RULE_ID, None) else {
             unreachable!()
         };
         assert_eq!(

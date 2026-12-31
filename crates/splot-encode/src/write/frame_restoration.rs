@@ -167,7 +167,7 @@ pub fn write_lr_params_for_inter(
             if let (true, None, Some(bank)) = (
                 p.frame_filters_on,
                 p.rst_ref_pic_idx,
-                p.frame_filter_bank.as_ref(),
+                p.frame_filter_bank.as_deref(),
             ) {
                 write_frame_wiener_ns_filter(
                     w,

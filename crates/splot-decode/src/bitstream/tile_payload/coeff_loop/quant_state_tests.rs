@@ -38,18 +38,18 @@ fn hidden_parity_and_tcq_adjust_quant() {
 }
 #[test]
 fn hidden_parity_overflow_is_reported() {
-    ok! { matches!(acc(true, 1, false).apply_entry(0, DC, false, u32::MAX), Err(E::QuantOverflow { operation: "2 * quant + sumAbs1", .. })); }
+    ok! { matches!(acc(true, 1, false).apply_entry(0, DC, false, u32::MAX).map_err(ResErr::into_kind), Err(E::QuantOverflow { operation: "2 * quant + sumAbs1", .. })); }
 }
 #[test]
 fn strict_quant_magnitude_bounds_include_both_signs() {
     for (sign, exp) in [(false, (1 << 20) - 1), (true, -((1 << 20) - 1))] {
         eqs! { acc(false, 0, false).apply_entry(0, DC, sign, (1 << 20) - 1).unwrap() => exp; }
-        ok! { matches!(acc(false, 0, false).apply_entry(0, DC, sign, 1 << 20), Err(E::QuantMagnitudeOutOfRange { index: 0, magnitude: 1_048_576 })); }
+        ok! { matches!(acc(false, 0, false).apply_entry(0, DC, sign, 1 << 20).map_err(ResErr::into_kind), Err(E::QuantMagnitudeOutOfRange { index: 0, magnitude: 1_048_576 })); }
     }
 }
 #[test]
 fn strict_quant_bound_is_checked_after_hidden_parity_and_tcq() {
     for mut s in [acc(true, 0, false), acc(false, 0, true)] {
-        ok! { matches!(s.apply_entry(0, DC, false, 1 << 19), Err(E::QuantMagnitudeOutOfRange { magnitude: 1_048_576, .. })); }
+        ok! { matches!(s.apply_entry(0, DC, false, 1 << 19).map_err(ResErr::into_kind), Err(E::QuantMagnitudeOutOfRange { magnitude: 1_048_576, .. })); }
     }
 }

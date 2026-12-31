@@ -56,11 +56,11 @@ helpers! {
         fn on_error(&mut self, _: SyntaxErrorRef<'_>) {}
     }
     fn assert_header_err(err: &DecodeError, expected: &HdrErr) {
-        assert!(matches!(err, DecodeError::HeaderState { source } if source == expected), "got {err}");
+        assert!(matches!(err, DecodeError::HeaderState { source } if **source == *expected), "got {err}");
         assert!(crate::DecodeDiagnosticReport::from_decode_error(err).is_none());
     }
     fn assert_ref_err(err: &DecodeError, expected: &RefErr) {
-        assert!(matches!(err, DecodeError::ReferenceState { source } if source == expected), "got {err}");
+        assert!(matches!(err, DecodeError::ReferenceState { source } if **source == *expected), "got {err}");
     }
     fn assert_unsupported(err: &DecodeError, reason: &str, spec: &str) {
         let DecodeError::UnsupportedFeature { unsupported } = err else { panic!("expected unsupported feature, got {err}"); };
@@ -414,7 +414,7 @@ test_fns! {
         let (sequence, mut core, offset) = two_frame_core();
         let ic = core.inter.as_mut().unwrap();
         (ic.num_total_refs, ic.ref_frame_idx) = (Some(1), [0].into_iter().collect());
-        core.ccso_params.as_mut().unwrap().planes.push(ccso_reuse_plane()).unwrap();
+        core.ccso_params.as_mut().unwrap().planes.push(ccso_reuse_plane());
         let mut saved = core.clone();
         saved.ccso_params.as_mut().unwrap().planes[0].ccso_scale_idx = Some(3);
         let mut r_ccso = ref_state_slots(1);
@@ -488,7 +488,7 @@ test_fns! {
 
         ras_core.inter.as_mut().unwrap().ref_frame_idx = [1].into_iter().collect();
         malformed_fh(&inter::validate_ras_reference_ids(&ras_core, &empty_ref(), ras_off, Some(1)).unwrap_err(), "6.17.2", Some(1), Some(ras_off), "outside the active reference map of 0 slots");
-        ras_core.ccso_params.as_mut().unwrap().planes.push(ccso_reuse_plane()).unwrap();
+        ras_core.ccso_params.as_mut().unwrap().planes.push(ccso_reuse_plane());
         assert!(matches!(inter::validate_and_resolve_inter_frame_core(&mut ras_core, &sequence, &empty_ref(), ras_off, Some(1)), Err(DecodeError::MalformedSource { .. })));
         ras_core.status = Status::UnsupportedUntilFeature { feature_id: "AV2-5.18.7-SEGMENTATION-TILING" };
         assert_unsupported(&inter::validate_and_resolve_inter_frame_core(&mut ras_core, &sequence, &empty_ref(), ras_off, Some(1)).unwrap_err(), "AV2-5.18.7-SEGMENTATION-TILING", "5.18.2");

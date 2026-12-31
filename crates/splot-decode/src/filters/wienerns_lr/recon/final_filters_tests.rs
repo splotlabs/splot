@@ -60,7 +60,7 @@ fn full_core(tile_rows: &[u32], tile_cols: &[u32], lossless: bool) -> FrameHeade
             ccso_offset_idx: CcsoOffsets::from_iter_checked((0..32).map(|i| (i % 8) as u8)).unwrap(),
         };
         ccso.ccso_frame_flag = Some(true);
-        ccso.planes = splot_core::tile::InlineVec::from_iter_checked([p, p, p]).unwrap();
+        ccso.planes = vec![p, p, p];
     }
     if let Some(lr) = core.lr_params.as_mut() {
         lr.uses_lr = true;

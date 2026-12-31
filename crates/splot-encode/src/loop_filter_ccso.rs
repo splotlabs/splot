@@ -882,7 +882,7 @@ mod tests {
         let ccso = core
             .ccso_params
             .as_ref()
-            .map_or_else(Vec::new, |c| c.planes.to_vec());
+            .map_or_else(Vec::new, |c| c.planes.clone());
         let recon = recon_bytes(&coded, config.bit_depth);
         (vec![coded.temporal_unit], recon, ccso)
     }

@@ -14,7 +14,7 @@ use splot_recon::{
 use super::super::{PlacedInterGeometry, mc};
 use super::MI_SIZE;
 use crate::Result;
-use crate::bitstream::tile_payload::{GeneralIntraResidualError, TileBlockDecodedState};
+use crate::bitstream::tile_payload::TileBlockDecodedState;
 use crate::error::{DecodeError, DecodeHeaderStateError};
 use crate::pipeline::reconstruct::{
     SmoothIntraPredictionRequest, predict_intra_smooth_over_available_edges_into,
@@ -109,8 +109,8 @@ inter_fns! {
                         backend, workspace,
                         SmoothIntraPredictionRequest { plane_id: plane, x, y, block_size: size, mode: IntraSmoothMode::Smooth, available_left_samples, available_above_samples, num4_above_right, num4_below_left, bit_depth },
                         samples,
-                    ).map_err(|e| match e {
-                        GeneralIntraResidualError::Reconstruct { source } => DecodeError::from(source),
+                    ).map_err(|e| match *e.kind() {
+                        crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::Reconstruct { source } => DecodeError::from(source),
                         _ => DecodeHeaderStateError::InvalidBlockGeometry.into(),
                     })?;
                 }

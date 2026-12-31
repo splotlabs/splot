@@ -33,7 +33,7 @@ fn fill_stripe<T: ReconSample>(progress: &Arc<FrameProgress<T>>, idx: usize, val
     lease.submit()
 }
 fn is_filter_state_error(res: &crate::Result<()>) -> bool {
-    matches!(res, Err(crate::error::DecodeError::HeaderState { source: crate::error::DecodeHeaderStateError::InvalidLoopRestorationFilterState }))
+    matches!(res, Err(crate::error::DecodeError::HeaderState { source }) if **source == crate::error::DecodeHeaderStateError::InvalidLoopRestorationFilterState)
 }
 
 #[test]

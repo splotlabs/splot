@@ -441,11 +441,11 @@ proptest! {
             varying_size: varying,
             banding_in_band_unit_present: vec![false; present_count],
         });
-        let hints = has_hints.then_some(BandingHintsDetail {
+        let hints = has_hints.then(|| Box::new(BandingHintsDetail {
             three_color_components_flag: three_color,
             components,
             band_units,
-        });
+        }));
         let payload = MetadataPayload::BandingHints(MetadataBandingHints {
             coding_banding_present_flag: coding,
             source_banding_present_flag: source,

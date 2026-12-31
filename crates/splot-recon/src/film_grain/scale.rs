@@ -167,7 +167,7 @@ pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16]
                 scale[..len].fill(i16::from(*flat));
             }
             ScaleTable::Bytes { table, packed } => {
-                let packed = packed.as_ref();
+                let packed = packed.as_deref();
                 let tables = load_four(simd, packed.map_or(table, |p| &p.bytes));
                 map_row_to_i16(scale, index, |src, dst| {
                     splot_core::in_scope!(simd, {
@@ -233,7 +233,7 @@ pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
                 if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
                     add_luma_noise_u8(simd, dst, src, table, noise, params)
                 } else if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
-                    let packed = packed.as_ref();
+                    let packed = packed.as_deref();
                     add_luma_noise_u16(simd, dst, src, table, packed, noise, params)
                 } else {
                     Ok(())

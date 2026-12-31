@@ -85,7 +85,7 @@ impl EncoderInterTile {
             tip_records: Vec::new(),
             before_superblock: (0, 0, 0),
             tip_trial_records: Vec::new(),
-            tip_scratch: tip::TipReconstructScratch::default(),
+            tip_scratch: None,
             refined: mc::RefinedUnits::default(),
             luma_only: false,
             is_intra_frame: true,

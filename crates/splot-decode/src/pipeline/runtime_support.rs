@@ -21,7 +21,7 @@ const SPEC_SECTION: &str = "7.1";
 
 def_fns! {
     pub(super) fn decode_tile_boundary_error(error: TileErr, offset: ByteOffset) -> DecodeError => match error {
-        TileErr::Limit(source) | TileErr::Boundary(Boundary::Limit(source)) => DecodeError::Limit { source },
+        TileErr::Limit(source) | TileErr::Boundary(Boundary::Limit(source)) => source.into(),
         TileErr::Malformed(TileMal::CandidateEnvelopeMismatch { .. } | TileMal::ObuSizeSmallerThanHeader { .. } | TileMal::SourceRangeOutOfBounds { .. }) =>
             invariant("a planned tile group does not match its OBU"),
         TileErr::Malformed(error) => malformed_tile_payload(offset, "5.19", error),

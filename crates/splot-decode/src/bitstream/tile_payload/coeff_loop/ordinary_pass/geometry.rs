@@ -8,7 +8,9 @@ use crate::bitstream::tile_payload::general_intra_residual::wide_angle_mapping;
 
 use super::super::super::cdf::TileCdfSubset;
 use super::super::super::cdf::block_read::{BlockSymbolTraceReadError, read_row};
-use crate::bitstream::tile_payload::general_intra_residual::GeneralIntraResidualError as E;
+use super::super::super::general_intra_residual::{
+    GeneralIntraResidualError as ResErr, GeneralIntraResidualErrorKind as E,
+};
 
 const DCT_DCT: usize = 0;
 const IDTX: usize = 9;
@@ -70,24 +72,22 @@ pub(crate) fn resolve_mode_to_txfm_plane_tx_type(
     is_inter: bool,
     tx_set: usize,
     cfg: CoeffOrdinaryBranchTxSetBaseConfig,
-) -> Result<usize, E> {
+) -> Result<usize, ResErr> {
     if geom.plane == 0 {
-        return if cfg.luma_tx_type < TX_TYPES {
-            Ok(cfg.luma_tx_type)
-        } else {
-            Err(E::InvalidLumaTxType {
+        return Ok((cfg.luma_tx_type < TX_TYPES)
+            .then_some(cfg.luma_tx_type)
+            .ok_or(E::InvalidLumaTxType {
                 tx_type: cfg.luma_tx_type,
-            })
-        };
+            })?);
     }
     if cfg.enable_chroma_dctonly {
         return Ok(DCT_DCT);
     }
     if is_inter {
         if cfg.chroma_inter_tx_type >= TX_TYPES {
-            return Err(E::InvalidChromaInterTxType {
+            Err(E::InvalidChromaInterTxType {
                 tx_type: cfg.chroma_inter_tx_type,
-            });
+            })?;
         }
         let &mask = TX_TYPE_IN_SET
             .get(tx_set)
@@ -111,13 +111,13 @@ pub(crate) fn resolve_mode_to_txfm_plane_tx_type(
         value: raw,
     })?;
     if tx_set > 6 {
-        return Err(E::InvalidIntraTransformSet { tx_set });
+        Err(E::InvalidIntraTransformSet { tx_set })?;
     }
     if tx_type >= TX_TYPES {
-        return Err(E::InvalidModeToTxfmTableValue {
+        Err(E::InvalidModeToTxfmTableValue {
             uv_mode,
             value: tx_type as i32,
-        });
+        })?;
     }
     Ok(if (TX_TYPE_IN_SET[tx_set.min(5)] >> tx_type) & 1 != 0 {
         tx_type
@@ -130,7 +130,7 @@ pub(crate) fn resolve_mode_to_txfm_plane_tx_type(
 fn directional_uv_mode(
     geom: CoeffOrdinaryTxSizeGeometryConfig,
     cfg: CoeffOrdinaryBranchTxSetBaseConfig,
-) -> Result<usize, E> {
+) -> Result<usize, ResErr> {
     let &base_angle = MODE_TO_ANGLE.get(cfg.uv_mode).ok_or(E::InvalidUvMode {
         uv_mode: cfg.uv_mode,
     })?;
@@ -142,24 +142,19 @@ fn directional_uv_mode(
             uv_mode: cfg.uv_mode,
             angle_delta_uv: cfg.angle_delta_uv,
         })?;
-    let tx_w = tx_table_val(
-        "Tx_Width",
-        geom.tx_size,
-        TX_WIDTH.get(geom.tx_size).copied(),
-    )?;
-    let tx_h = tx_table_val(
-        "Tx_Height",
-        geom.tx_size,
-        TX_HEIGHT.get(geom.tx_size).copied(),
-    )?;
+    let tx_w = tx_table_val("Tx_Width", geom.tx_size, &TX_WIDTH)?;
+    let tx_h = tx_table_val("Tx_Height", geom.tx_size, &TX_HEIGHT)?;
     Ok(wide_angle_mapping(cfg.uv_mode, tx_w, tx_h, p_angle))
 }
 
-fn tx_table_val(table: &'static str, tx_size: usize, val: Option<i32>) -> Result<usize, E> {
-    let value = val.ok_or(E::InvalidTransformSize { tx_size })?;
-    usize::try_from(value).map_err(|_| E::InvalidTransformSizeTableValue {
+fn tx_table_val(table: &'static str, tx_size: usize, vals: &[i32]) -> Result<usize, ResErr> {
+    let &value = vals
+        .get(tx_size)
+        .ok_or(E::InvalidTransformSize { tx_size })?;
+    let err = |_| E::InvalidTransformSizeTableValue {
         table,
         tx_size,
         value,
-    })
+    };
+    Ok(usize::try_from(value).map_err(err)?)
 }

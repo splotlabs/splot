@@ -22,7 +22,7 @@ inter_fns! {
         if row.ordinal != *expected_ordinal { return Err(super::tile::invalid_inter_tile_scheduling_state()); }
         *expected_ordinal = expected_ordinal.saturating_add(1);
         let mut precompute_error = row.take_precompute_error();
-        let ReconRow { superblock, residual_coeffs, entries, slots, residual_blocks, residual_planes, .. } = row;
+        let ReconRow { superblock, residual_coeffs, entries, slots, warps, intrabc_resolved, residual_blocks, residual_planes, .. } = row;
         let superblocks = if sync_superblocks.is_empty() { superblock.as_slice() } else { sync_superblocks };
         if !superblocks.is_empty() {
             let workspace = workspace.ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
@@ -37,12 +37,13 @@ inter_fns! {
                     if motion_owed && let Some(clear) = entry.temporal_clear_record(sb.origin) { temporal.push(clear); }
                     match (&entry.state, entry.slot(slots)) {
                         (EntryState::Intra(cmd), _) => cmd.reconstruct(backend, residual_planes, residual_coeffs, scratch.general_intra_mut(), workspace, block_decoded, shared.tile_offset),
-                        (EntryState::Intrabc(_), Some(LeafSlot::Intrabc(cmd))) => {
+                        (EntryState::Intrabc(_), Some(LeafSlot::Intrabc(idx))) => {
+                            let cmd = intrabc_resolved.get(*idx as usize).ok_or_else(super::invalid_inter_tile_scheduling_state)?;
                             let (mc, res) = scratch.intrabc_mut();
                             cmd.reconstruct(backend, residual_blocks, residual_coeffs, workspace, mc, res)
                         }
                         (EntryState::Inter(_, placement), Some(LeafSlot::Inter(resolved))) => {
-                            let cmd = deferred_recon::InterReconCommand::from_resolved(resolved, *placement, entry.publication.tree_block(sb.origin));
+                            let cmd = deferred_recon::InterReconCommand::from_resolved(resolved, warps, *placement, entry.publication.tree_block(sb.origin));
                             scratch.reconstruct(backend, &cmd, &mut CurrentFrameSurface::Frame(workspace), block_decoded, motion_owed.then_some(&mut *temporal), residual_blocks, residual_coeffs, shared)
                         }
                         (EntryState::OutOfFrame | EntryState::Spent, _) => Ok(()),

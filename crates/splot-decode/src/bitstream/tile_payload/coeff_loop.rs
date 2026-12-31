@@ -14,8 +14,9 @@ use splot_recon::{ReconError, TransformClass};
 
 use super::cdf::block_read::{BlockSymbolTraceReadError, read_row, row_at};
 use super::cdf::{EobPtSize, TileCdfSubset};
-use super::coeff_state::TileCoeffStateError;
-use super::general_intra_residual::GeneralIntraResidualError;
+use super::general_intra_residual::{
+    GeneralIntraResidualError, GeneralIntraResidualErrorKind as Ek,
+};
 
 pub(crate) mod fsc_block;
 pub(crate) mod ordinary_pass;
@@ -137,45 +138,43 @@ pub fn classify_coeff_parse_error(
     error: &GeneralIntraResidualError,
     syntax_spec_section: &'static str,
 ) -> CoeffParseErrorClass {
-    use GeneralIntraResidualError as E;
-    let core_class = |source: &CoreError, section: &'static str| {
+    use super::coeff_state::TileCoeffStateErrorKind as Cs;
+    use CoeffParseErrorClass as C;
+    let core_class = |source: &CoreError, spec_section: &'static str| {
         if matches!(source, CoreError::UnexpectedEof { .. }) {
-            CoeffParseErrorClass::Malformed {
-                spec_section: section,
-            }
+            C::Malformed { spec_section }
         } else {
-            CoeffParseErrorClass::EntropyState
+            C::EntropyState
         }
     };
     let bst_class = |source: &BlockSymbolTraceReadError, section: &'static str| match source {
-        BlockSymbolTraceReadError::Cdf(_) => CoeffParseErrorClass::EntropyState,
+        BlockSymbolTraceReadError::Cdf(_) => C::EntropyState,
         BlockSymbolTraceReadError::Symbol(err) => core_class(err, section),
     };
-    match error {
-        E::CoeffParseState(TileCoeffStateError::Allocation(_))
-        | E::CoeffContextState {
-            source: TileCoeffStateError::Allocation(_),
+    match error.kind() {
+        Ek::CoeffParseState(s) | Ek::CoeffContextState { source: s }
+            if matches!(s.kind(), Cs::Allocation(_)) =>
+        {
+            C::Allocation
         }
-        | E::Reconstruct {
+        Ek::Reconstruct {
             source: ReconError::WorkspaceAllocationFailed { .. },
-        } => CoeffParseErrorClass::Allocation,
-        E::InvalidPt512EobExtra { .. } | E::QuantMagnitudeOutOfRange { .. } => {
-            CoeffParseErrorClass::Malformed {
-                spec_section: "6.19.7.23",
-            }
-        }
-        E::OverlongGolombPrefix { .. } => CoeffParseErrorClass::Malformed {
+        } => C::Allocation,
+        Ek::InvalidPt512EobExtra { .. } | Ek::QuantMagnitudeOutOfRange { .. } => C::Malformed {
+            spec_section: "6.19.7.23",
+        },
+        Ek::OverlongGolombPrefix { .. } => C::Malformed {
             spec_section: "6.19.7.24",
         },
-        E::CoeffRemainderLiteralRead { source, .. } => core_class(source, "5.20.7.28"),
-        E::EobLiteralRead { source, .. }
-        | E::CoeffSignLiteralRead { source }
-        | E::PaletteLiteral { source, .. } => core_class(source, syntax_spec_section),
-        E::CoeffSymbolRead(source)
-        | E::TransformPartitionRead { source }
-        | E::TransformTypeRead { source }
-        | E::PaletteSymbolRead { source } => bst_class(source, syntax_spec_section),
-        _ => CoeffParseErrorClass::CoefficientState,
+        Ek::CoeffRemainderLiteralRead { source, .. } => core_class(source, "5.20.7.28"),
+        Ek::EobLiteralRead { source, .. }
+        | Ek::CoeffSignLiteralRead { source }
+        | Ek::PaletteLiteral { source, .. } => core_class(source, syntax_spec_section),
+        Ek::CoeffSymbolRead(source)
+        | Ek::TransformPartitionRead { source }
+        | Ek::TransformTypeRead { source }
+        | Ek::PaletteSymbolRead { source } => bst_class(source, syntax_spec_section),
+        _ => C::CoefficientState,
     }
 }
 
@@ -216,9 +215,9 @@ pub(crate) fn read_nonzero_coeff_eob(
         };
         let extra = read_eob_literal(symbols, extra_w, "eob_pt_extra")?;
         if matches!(input.size, EobPtSize::Pt512) && extra_w != 0 && extra == 3 {
-            return Err(GeneralIntraResidualError::InvalidPt512EobExtra {
+            Err(Ek::InvalidPt512EobExtra {
                 eob_pt_extra: extra,
-            });
+            })?;
         }
         if extra_w == 0 {
             usize::from(sym) + 1
@@ -236,7 +235,7 @@ pub(crate) fn read_nonzero_coeff_eob(
     }
     let eob_extra = read_row(symbols, rows.eob_extra()) != 0;
     if eob_pt > MAX_NONZERO_EOB_PT {
-        return Err(GeneralIntraResidualError::InvalidEobPoint { eob_pt });
+        Err(Ek::InvalidEobPoint { eob_pt })?;
     }
     let width = eob_pt - 3;
     let bits = read_eob_literal(symbols, width as u32, "eob_extra_bit")? as usize;
@@ -260,9 +259,9 @@ fn read_eob_literal(
     if symbols.observes_entropy() {
         symbols.annotate_entropy(splot_core::symbol::EntropySyntax::new(syntax, "", [0; 3]));
     }
-    symbols
+    Ok(symbols
         .read_literal(width)
-        .map_err(|source| GeneralIntraResidualError::EobLiteralRead { syntax, source })
+        .map_err(|source| Ek::EobLiteralRead { syntax, source })?)
 }
 
 #[cfg(test)]

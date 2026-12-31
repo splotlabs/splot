@@ -13,8 +13,8 @@ inter_fns! {
 
     /// `block` placed at its leaf in a tile that starts at 4x4 position `(row, col)`.
     #[inline]
-    pub fn placed_inter_block_at(frontier: &DecodeBlockFrontier, start: (usize, usize), (w, h): (usize, usize), chroma_planes: bool, block: InterBlock) -> PlacedInterBlock =>
-        InterPlacement::new(frontier, start, chroma_planes).place((frontier.r, frontier.c, w, h), block);
+    pub fn placed_inter_block_at(frontier: &DecodeBlockFrontier, start: (usize, usize), (w, h): (usize, usize), chroma_planes: bool, block: InterBlock, warp_params: [Option<[i32; 6]>; 2]) -> PlacedInterBlock =>
+        InterPlacement::new(frontier, start, chroma_planes).place((frontier.r, frontier.c, w, h), block, warp_params);
 }
 
 inter_structs! {
@@ -45,7 +45,7 @@ impl InterPlacement {
             let chroma_luma = [self.chroma_mi_origin[0], self.chroma_mi_origin[1], u16::from(self.chroma_mi_size[0]), u16::from(self.chroma_mi_size[1])].map(|v| u32::from(v) * 4);
             PlacedInterGeometry { luma: Self::luma(rect), chroma_luma, predict_chroma: self.predict_chroma(), sub8x8_chroma: self.sub8x8_chroma == Some(true), interintra_chroma: self.interintra_chroma, interintra_edges: self.interintra_edges }
         };
-        #[cfg_attr(not(debug_assertions), inline(always))] pub(super) fn place(self, rect: (usize, usize, usize, usize), block: InterBlock) -> PlacedInterBlock => { let g = self.place_geom(rect); PlacedInterBlock { luma: g.luma, chroma_luma: g.chroma_luma, predict_chroma: g.predict_chroma, sub8x8_chroma: g.sub8x8_chroma, interintra_chroma: g.interintra_chroma, interintra_edges: g.interintra_edges, block } };
+        #[cfg_attr(not(debug_assertions), inline(always))] pub(super) fn place(self, rect: (usize, usize, usize, usize), block: InterBlock, warp_params: [Option<[i32; 6]>; 2]) -> PlacedInterBlock => { let g = self.place_geom(rect); PlacedInterBlock { luma: g.luma, chroma_luma: g.chroma_luma, predict_chroma: g.predict_chroma, sub8x8_chroma: g.sub8x8_chroma, interintra_chroma: g.interintra_chroma, interintra_edges: g.interintra_edges, block, warp_params } };
     }
 }
 
@@ -97,7 +97,7 @@ inter_fns! {
     ) => {
         use crate::block_evidence::{BlockReference, PredictionOperand, PredictionOperation};
         let plane = selection.plane;
-        if placed.block.ref_frame1.is_some() || placed.block.warp_params[0].is_some() || placed.block.bawp.enabled
+        if placed.block.ref_frame1.is_some() || placed.warp_params[0].is_some() || placed.block.bawp.enabled
             || placed.block.interintra.is_some() || (plane != ReconPlaneId::Y && !placed.geom.predict_chroma) || samples.scaling(plane).is_scaled()
         { return; }
         let Ok(list_index) = u8::try_from(placed.block.ref_frame0) else { return; };

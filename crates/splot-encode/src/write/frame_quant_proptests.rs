@@ -97,7 +97,7 @@ proptest! {
             segmentation_update_map: seg_enabled, segmentation_temporal_update: false,
             seg_id_pre_skip: false, last_active_seg_id: 0,
         };
-        segmentation.features[0][0] = SegmentFeature { enabled: alt_q.0, data: alt_q.1 };
+        segmentation.features[0][0] = SegmentFeature { enabled: alt_q.0, data: alt_q.1 as i16 };
         let packed = pack(&bits);
         if let Ok(info) = parse_lossless_info(&mut reader_at_zero(&packed), &seq, &quantization, &qm, &delta_q, &segmentation, max_segments) {
             let mut w = BitWriter::new();

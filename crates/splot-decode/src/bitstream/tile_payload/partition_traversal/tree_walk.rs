@@ -13,9 +13,10 @@ use super::{
     PartitionAllowedInput, PartitionContextInput, PartitionDecisionMemo, PartitionTreeType as T,
     PartitionType as P, ROOT_HAS_CHROMA, SquareSplitContextInput, SymbolDecoder,
     TileIntraFactsState, TileMiSizeState, TilePartitionBounds, TilePartitionCall,
-    TilePartitionFrameFacts, TilePartitionTraversalError as E, call_in_frame, checked_mul,
-    child_calls, child_calls_into, derive_memo_facts, ensure_supported_traversal_frame,
-    h_partition_midsize, partition_subsize,
+    TilePartitionFrameFacts, TilePartitionTraversalError as E,
+    TilePartitionTraversalErrorKind as Ek, call_in_frame, checked_mul, child_calls,
+    child_calls_into, derive_memo_facts, ensure_supported_traversal_frame, h_partition_midsize,
+    partition_subsize,
 };
 
 const INTER_SDP_MAX_BLOCK_SIZE: usize = 64;
@@ -28,12 +29,14 @@ pub const BRU_ACTIVE: u8 = 2;
 type Res<V> = Result<V, E>;
 
 impl From<super::cdf::block_read::BlockSymbolTraceReadError> for E {
+    #[cold]
+    #[inline(never)]
     fn from(error: super::cdf::block_read::BlockSymbolTraceReadError) -> Self {
         use super::cdf::block_read::BlockSymbolTraceReadError as B;
-        match error {
-            B::Cdf(e) => Self::Cdf(e),
-            B::Symbol(e) => Self::Symbol(e),
-        }
+        Self::from(match error {
+            B::Cdf(e) => Ek::Cdf(e),
+            B::Symbol(e) => Ek::Symbol(e),
+        })
     }
 }
 
@@ -81,10 +84,11 @@ pub fn decode_block_part(
         T::LumaPart => Ok(DecodeBlockPart::LumaPart),
         T::ChromaPart => {
             let Some(f) = intra_facts.y_mode_facts_at(call.r(), call.c()) else {
-                return Err(E::MissingSdpLumaModeState {
+                return Err(Ek::MissingSdpLumaModeState {
                     r: call.r(),
                     c: call.c(),
-                });
+                }
+                .into());
             };
             Ok(DecodeBlockPart::ChromaPart {
                 y_mode: f.y_mode,
@@ -701,7 +705,7 @@ crate_getters! {
             SquareSplitContextInput::from_neighbours(call.b_size, tb.avail_u(call).then_some(n.luma_above), tb.avail_l(call).then_some(n.luma_left)),
         ))
     }
-    pub fn partition_context_error(call: TilePartitionCall) -> E => E::CoordinateOverflow { coordinate: "partition context line", base: call.r(), offset: call.c() };
+    pub fn partition_context_error(call: TilePartitionCall) -> E => Ek::CoordinateOverflow { coordinate: "partition context line", base: call.r(), offset: call.c() }.into();
     pub(super) const fn partition_cdf_plane(tree_type: T) -> usize => matches!(tree_type, T::ChromaPart) as usize;
     pub fn is_intra_sdp_shared_root(frame: &TilePartitionFrameFacts, call: TilePartitionCall) -> bool => frame.enable_sdp && frame.frame_is_intra && call.tree_type == T::Shared && call.b_size.index() == BLOCK_64X64;
     pub(crate) fn extended_sdp_allowed_for_child(frame: &TilePartitionFrameFacts, call: TilePartitionCall, part: P, sub: BlockSize) -> bool =>
@@ -714,7 +718,7 @@ crate_getters! {
         ..call
     };
     fn is_chroma_offset_for_subsize(sub: BlockSize, frame: &TilePartitionFrameFacts) -> bool { let [h, w] = sub.num_4x4(); (frame.subsampling_y && h == 1) || (frame.subsampling_x && w == 1) }
-    pub fn valid_subsize(partition: P, b_size: BlockSize) -> Res<BlockSize> => partition_subsize(partition, b_size).ok_or(E::InvalidPartitionSubsize { partition, b_size: b_size.index() });
+    pub fn valid_subsize(partition: P, b_size: BlockSize) -> Res<BlockSize> => partition_subsize(partition, b_size).ok_or_else(|| Ek::InvalidPartitionSubsize { partition, b_size: b_size.index() }.into());
 }
 
 #[expect(clippy::inline_always, reason = "measured: once per partition node")]
@@ -749,7 +753,7 @@ fn read_region_type(
     match cdfs.read_block_symbol(super::cdf::TileCdfSelector::RegionType { ctx }, symbols)? {
         INTRA_REGION => Ok(true),
         MIXED_REGION => Ok(false),
-        value => Err(E::InvalidRegionType { value }),
+        value => Err(Ek::InvalidRegionType { value }.into()),
     }
 }
 
@@ -991,7 +995,7 @@ mod row_cursor_tests {
         let b64 = BlockSize::new(BLOCK_64X64).unwrap();
         let bad =
             TilePartitionCall::root(7, 11, b64, ROOT_HAS_CHROMA).with_tree_type(T::ChromaPart);
-        ok! { matches!(decode_block_part(bad, &ifs), Err(E::MissingSdpLumaModeState { r: 7, c: 11 })); }
+        ok! { matches!(decode_block_part(bad, &ifs).map_err(E::into_kind), Err(Ek::MissingSdpLumaModeState { r: 7, c: 11 })); }
 
         let sdp = mk_frame(BLOCK_64X64, true);
         for [sx, sy] in [[false, false], [false, true], [true, false], [true, true]] {

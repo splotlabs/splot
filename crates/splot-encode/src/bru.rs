@@ -582,7 +582,7 @@ pub(crate) fn code_bru_inactive_frame(
         reference: None,
         settled: None,
         tip_output: None,
-        bru_inactive: Some((core, (plan.mlayer, plan.tlayer))),
+        bru_inactive: Some(Box::new((core, (plan.mlayer, plan.tlayer)))),
         bru_source: None,
         warp: None,
         intra_cells: None,

@@ -357,7 +357,7 @@ impl CodedFrame {
     pub(crate) fn header(&self) -> &FrameHeaderCore {
         let coded = self.reference.as_ref().map(|reference| &reference.0);
         let settled = self.settled.as_ref().map(|settled| settled.header());
-        let header = coded.or(settled).or(self.tip_output.as_ref());
+        let header = coded.or(settled).or(self.tip_output.as_deref());
         header.expect("a coded frame has a header")
     }
 }

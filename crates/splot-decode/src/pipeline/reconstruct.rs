@@ -89,7 +89,7 @@ pub(crate) fn new_general_intra_workspace<T: ReconSample>(
 }
 
 def_fns! {
-    const fn invalid_directional_edge_state() -> GeneralIntraResidualError => GeneralIntraResidualError::InvalidDirectionalEdgeState;
+    #[cold] fn invalid_directional_edge_state() -> GeneralIntraResidualError => crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::InvalidDirectionalEdgeState.into();
     #[inline] fn noneighbour_sample[T: ReconSample](val: u16) -> T => {
         debug_assert!(T::try_from_u16(val).is_ok(), "§7.13.2.1 fallback {val} out of range");
         T::try_from_u16(val).unwrap_or_default()
@@ -171,7 +171,7 @@ def_fns! {
 
     pub(super) fn resize_intra_scratch[T: ReconSample](buf: &mut Vec<T>, plane: PlaneId, count: usize) -> Res<&mut [T]> => {
         if count > 2 * MAX_INTRA_PREDICTION_SAMPLES {
-            return Err(GeneralIntraResidualError::InvalidReconstructionState { context: "intra prediction scratch exceeds max block" });
+            return Err(GeneralIntraResidualError::invalid_state("intra prediction scratch exceeds max block"));
         }
         if buf.capacity() < count {
             buf.try_reserve_exact(count - buf.len()).map_err(|_| ReconError::WorkspaceAllocationFailed { plane, context: "intra prediction scratch" })?;
@@ -285,7 +285,7 @@ def_fns! {
         let pred = resize_intra_scratch(intra_prediction, PlaneId::Y, map.len())?;
         let max_idx = sr::predict_intra_palette_into_with(be, &palette.colors(), map, pred)?;
         let idx = usize::from(max_idx);
-        if idx >= palette.size() { return Err(GeneralIntraResidualError::PaletteColorIndex { color_index: idx, palette_size: palette.size() }); }
+        if idx >= palette.size() { return Err(crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::PaletteColorIndex { color_index: idx, palette_size: palette.size() }.into()); }
         write(ws, residual, pred)
     };
 

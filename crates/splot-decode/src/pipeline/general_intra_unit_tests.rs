@@ -5,7 +5,6 @@ use super::*;
 use crate::bitstream::tile_payload::{
     CflMultiDirection, CflParams, FrameCdfSubset, GeneralIntraChromaBlockMode,
     GeneralIntraLumaBlockMode, IntraJointMode, MrlSelection, SupportedChromaMode, TileCdfSelector,
-    TileCoeffStateError,
 };
 use crate::codec_shared::tile_payload::general_intra_residual::{
     FrameQmScope, FrameQmSegmentScope,
@@ -34,7 +33,7 @@ fn assert_malformed(err: &DecodeError, section: &str, offset: ByteOffset, needle
 }
 
 fn assert_header_state(err: &DecodeError, expected: &crate::DecodeHeaderStateError) {
-    assert!(matches!(err, DecodeError::HeaderState { source } if source == expected));
+    assert!(matches!(err, DecodeError::HeaderState { source } if **source == *expected));
     assert!(DecodeDiagnosticReport::from_decode_error(err).is_none());
 }
 
@@ -52,10 +51,10 @@ fn cdf_trace_err(sel: TileCdfSelector, zero_first: bool) -> crate::bitstream::ti
 fn general_intra_mode_residual_and_palette_error_taxonomy() {
     use crate::DecodeHeaderStateError as H;
     use crate::bitstream::tile_payload::BlockSymbolTraceReadError as Bst;
-    use GeneralIntraBlockModeError as M;
-    use GeneralIntraResidualError as R;
+    use crate::bitstream::tile_payload::GeneralIntraBlockModeErrorKind as M;
+    use crate::bitstream::tile_payload::GeneralIntraResidualErrorKind as R;
     use TileCdfSelector as S;
-    use TileCoeffStateError as Tcs;
+    use crate::bitstream::tile_payload::TileCoeffStateErrorKind as Tcs;
     use splot_recon::ReconError as Re;
     fn assert_send<T: Send>() {}
 
@@ -66,17 +65,17 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
         kind: splot_core::error::SymbolDecoderErrorKind::InvalidArithmeticRange,
     };
 
-    assert_malformed(&general_intra_block_mode_error(M::InvalidUvMode { uv_mode: 13 }, off), GENERAL_INTRA_MODE_SPEC_SECTION, off, "out-of-range uv_mode 13");
-    assert_header_state(&general_intra_block_mode_error(M::InvalidCflMhDirection { direction: 3 }, off), &H::InvalidGeneralIntraMhccpDirection);
+    assert_malformed(&general_intra_block_mode_error(M::InvalidUvMode { uv_mode: 13 }.into(), off), GENERAL_INTRA_MODE_SPEC_SECTION, off, "out-of-range uv_mode 13");
+    assert_header_state(&general_intra_block_mode_error(M::InvalidCflMhDirection { direction: 3 }.into(), off), &H::InvalidGeneralIntraMhccpDirection);
     for f in [
         M::SymbolRead { reason: "intra_y_mode_set", source: Bst::Symbol(eof(src_off)) },
         M::SymbolRead { reason: "intra_y_mode_offset", source: Bst::Symbol(eof(src_off)) },
         M::Literal { reason: "intra_y_second_mode", source: eof(src_off) },
     ] {
-        assert_malformed(&general_intra_block_mode_error(f, off), GENERAL_INTRA_MODE_SPEC_SECTION, off, eof_msg);
+        assert_malformed(&general_intra_block_mode_error(f.into(), off), GENERAL_INTRA_MODE_SPEC_SECTION, off, eof_msg);
     }
     for source in [cdf_trace_err(S::YModeIndex { ctx: usize::MAX }, false), cdf_trace_err(S::YModeSet, true), Bst::Symbol(bad_sym())] {
-        assert_header_state(&general_intra_block_mode_error(M::SymbolRead { reason: "intra_y_mode_set", source }, off), &H::InvalidGeneralIntraModeState);
+        assert_header_state(&general_intra_block_mode_error(M::SymbolRead { reason: "intra_y_mode_set", source }.into(), off), &H::InvalidGeneralIntraModeState);
     }
 
     let golomb = R::OverlongGolombPrefix { index: 0 };
@@ -93,7 +92,7 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
         (R::TransformPartitionRead { source: Bst::Symbol(eof(off)) }, "5.20.6.3", ""),
         (R::TransformTypeRead { source: Bst::Symbol(eof(off)) }, "5.20.8.2", ""),
     ] {
-        assert_malformed(&general_intra_residual_error(f, off), sec, off, needle);
+        assert_malformed(&general_intra_residual_error(f.into(), off), sec, off, needle);
     }
 
     let tr = |ctx, z| cdf_trace_err(S::IdentityRowY { ctx }, z);
@@ -117,17 +116,17 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
         (R::Reconstruct { source: Re::InvalidParameter { context: "InvalidPlaneTxType" } }, &h_rec),
         (R::Reconstruct { source: rect_oob }, &h_rec),
     ] {
-        assert_header_state(&general_intra_residual_error(f, off), exp);
+        assert_header_state(&general_intra_residual_error(f.into(), off), exp);
     }
 
     assert_header_state(&general_intra_residual_plan_error(ResidualPlanError::InvalidGeometry), &H::InvalidBlockGeometry);
 
     let alloc = || Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
     for (err, ctx) in [
-        (R::CoeffParseState(Tcs::Allocation(alloc())), "general-intra coefficient parse state"),
-        (R::CoeffContextState { source: Tcs::Allocation(alloc()) }, "general-intra coefficient context state"),
+        (R::CoeffParseState(Tcs::Allocation(alloc()).into()), "general-intra coefficient parse state"),
+        (R::CoeffContextState { source: Tcs::Allocation(alloc()).into() }, "general-intra coefficient context state"),
     ] {
-        assert!(matches!(general_intra_residual_error(err, off), DecodeError::Reconstruction { source: Re::WorkspaceAllocationFailed { plane: PlaneId::Y, context } } if context == ctx));
+        assert!(matches!(general_intra_residual_error(err.into(), off), DecodeError::Reconstruction { source } if matches!(&*source, Re::WorkspaceAllocationFailed { plane: PlaneId::Y, context } if *context == ctx)));
     }
     for source in [
         Tcs::EmptyTileDimensions { mi_rows: 0, mi_cols: 1 },
@@ -139,10 +138,10 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
         Tcs::ContextRangeOutOfBounds { context: "above", start: 2, end: 3, len: 2 },
         Tcs::InvalidSubsampling { axis: "x", value: 2 },
     ] {
-        assert_header_state(&general_intra_residual_error(R::CoeffContextState { source }, off), &H::InvalidGeneralIntraCoefficientContextState);
+        assert_header_state(&general_intra_residual_error(R::CoeffContextState { source: source.into() }.into(), off), &H::InvalidGeneralIntraCoefficientContextState);
     }
     for context in ["general-intra reconstruction test", "intra prediction"] {
-        let err = general_intra_residual_error(R::Reconstruct { source: Re::WorkspaceAllocationFailed { plane: PlaneId::Y, context } }, off);
+        let err = general_intra_residual_error(R::Reconstruct { source: Re::WorkspaceAllocationFailed { plane: PlaneId::Y, context } }.into(), off);
         assert!(matches!(err, DecodeError::Reconstruction { .. }) && DecodeDiagnosticReport::from_decode_error(&err).is_none());
     }
 

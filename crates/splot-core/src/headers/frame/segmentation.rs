@@ -437,7 +437,7 @@ mod tests {
         for seg_f in features.iter().take(seg.max_segments as usize) {
             w.write_flag(seg_f[0].enabled).unwrap();
             if seg_f[0].enabled {
-                w.write_su(seg_f[0].data, 10).unwrap();
+                w.write_su(i32::from(seg_f[0].data), 10).unwrap();
             }
             w.write_bits(0, 2).unwrap();
         }
@@ -487,11 +487,11 @@ mod proptests {
             data in proptest::collection::vec(any::<u8>(), 0..96),
             flags in any::<(bool, bool, bool, bool, bool, bool, bool)>(),
             max_segments in any::<u8>(),
-            stored in (0..MAX_SEGMENTS, 0..SEG_LVL_MAX, any::<i32>()),
-            mfh_slot in (0..MAX_SEGMENTS, 0..SEG_LVL_MAX, any::<i32>()),
+            stored in (0..MAX_SEGMENTS, 0..SEG_LVL_MAX, any::<i16>()),
+            mfh_slot in (0..MAX_SEGMENTS, 0..SEG_LVL_MAX, any::<i16>()),
         ) {
             let (seq_pres, seq_allow, ext, has_stored, with_mfh, mfh_ext, mfh_allow) = flags;
-            let mk = |(s, f, d): (usize, usize, i32)| {
+            let mk = |(s, f, d): (usize, usize, i16)| {
                 let mut arr = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
                 arr[s][f] = SegmentFeature { enabled: true, data: d };
                 SegmentInfo { num_segments: max_segments.min(MAX_SEGMENTS as u8), features: arr }

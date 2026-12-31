@@ -162,7 +162,8 @@ fn ext_segment_stream_mode(
                     cores.push(
                         coded
                             .tip_output
-                            .clone()
+                            .as_deref()
+                            .cloned()
                             .unwrap_or_else(|| coded.reference.as_ref().unwrap().0.clone()),
                     );
                     coder.commit(&mut coded).unwrap();

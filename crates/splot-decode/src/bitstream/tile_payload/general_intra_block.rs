@@ -45,7 +45,7 @@ const BLOCK_4X4: usize = 0;
 const TX_4X4: usize = 0;
 
 type Res<T> = Result<T, GeneralIntraBlockModeError>;
-use GeneralIntraBlockModeError as E;
+use GeneralIntraBlockModeErrorKind as E;
 
 pub_structs! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -89,9 +89,10 @@ pub_enums! {
     }
 }
 
+boxed_error!(pub(crate) struct GeneralIntraBlockModeError(GeneralIntraBlockModeErrorKind) from [IntraModeStateError];);
 error_enums! {
     #[derive(thiserror::Error)]
-    pub(crate) enum GeneralIntraBlockModeError {
+    pub(crate) enum GeneralIntraBlockModeErrorKind {
         #[error("general intra mode-info symbol read failed for {reason}: {source}")]
         SymbolRead { reason: &'static str, source: BlockSymbolTraceReadError },
         #[error("general intra mode-info literal read failed for {reason}: {source}")]
@@ -450,10 +451,10 @@ pub(crate) fn decode_general_intra_chroma_block_mode(
         base
     };
     if uv_mode >= UV_INTRA_MODES_CFL_NOT_ALLOWED {
-        return Err(E::InvalidUvMode { uv_mode });
+        return Err(E::InvalidUvMode { uv_mode }.into());
     }
     let Some((coeff_uv, mode)) = resolve_chroma_mode(y_mode, uv_mode) else {
-        return Err(E::InvalidUvMode { uv_mode });
+        return Err(E::InvalidUvMode { uv_mode }.into());
     };
     Ok(GeneralIntraChromaBlockMode::prediction(
         mode, coeff_uv, None,
@@ -597,7 +598,7 @@ crate_getters! {
     fn chroma_plane_dims(t: GeneralIntraChromaToolConfig, w: usize, h: usize) -> (usize, usize) => (((w * 4) >> t.chroma_subsampling_x).max(4), ((h * 4) >> t.chroma_subsampling_y).max(4));
     fn cfl_allowed_for_non_lossless(t: GeneralIntraChromaToolConfig, w: usize, h: usize) -> bool { let (cw, ch) = chroma_plane_dims(t, w, h); t.enable_cfl_intra && cw <= 64 && ch <= 64 }
     fn lossless_chroma_plane_is_4x4(t: GeneralIntraChromaToolConfig, w: usize, h: usize) -> bool => w != 0 && h != 0 && (w >> t.chroma_subsampling_x).max(1) == 1 && (h >> t.chroma_subsampling_y).max(1) == 1;
-    fn read_lit(symbols: &mut SymbolDecoder<'_>, bits: u32, reason: &'static str) -> Res<u32> => symbols.read_literal(bits).map_err(|source| E::Literal { reason, source });
+    fn read_lit(symbols: &mut SymbolDecoder<'_>, bits: u32, reason: &'static str) -> Res<u32> => symbols.read_literal(bits).map_err(|source| E::Literal { reason, source }.into());
 }
 
 pub_getters! {
@@ -626,7 +627,7 @@ fn read_symbol(
     reason: &'static str,
 ) -> Res<u8> {
     cdfs.read_block_symbol(sel, symbols)
-        .map_err(|source| E::SymbolRead { reason, source })
+        .map_err(|source| E::SymbolRead { reason, source }.into())
 }
 
 #[cfg(test)]

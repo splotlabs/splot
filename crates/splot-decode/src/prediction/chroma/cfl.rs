@@ -43,8 +43,8 @@ const CFL_DERIVED_ALPHA_SHIFT: u8 = 8;
 const NUM_REF_SAM_CFL: usize = 8;
 const MAX_CFL_AXIS: usize = 64;
 
-const CHROMA_EDGE_UNSTORED: GeneralIntraResidualError = err("CfL chroma edge");
-const MHCCP_GEOMETRY: GeneralIntraResidualError = err("MHCCP reference geometry");
+const CHROMA_EDGE_UNSTORED: &str = "CfL chroma edge";
+const MHCCP_GEOMETRY: &str = "MHCCP reference geometry";
 
 type Res<T> = core::result::Result<T, GeneralIntraResidualError>;
 type CflPlane<'c> = (PlaneId, CoeffBlock<'c>, NeighbourAvailability);
@@ -73,7 +73,7 @@ impl Default for CflLumaEdges {
 }
 
 pred_fns! {
-    const fn err(context: &'static str) -> GeneralIntraResidualError => GeneralIntraResidualError::InvalidReconstructionState { context };
+    fn err(context: &'static str) -> GeneralIntraResidualError => GeneralIntraResidualError::invalid_state(context);
 
     #[inline]
     fn ensure_len[T: Default + Copy](buf: &mut Vec<T>, len: usize) => { if buf.len() < len { buf.resize(len, T::default()); } };
@@ -141,7 +141,7 @@ pred_fns! {
         };
         if let (&[u, v], [Some(u_m), Some(v_m)]) = (planes, models) && block.bit_depth == workspace.info().bit_depth() {
             let predicted = workspace.with_intra_chroma_frames(block.x, block.y, block.size, |[uf, vf]| {
-                MhccpPredictor::predict_planes_with(backend, [&u_m, &v_m], linear, centre, block.width, [uf.target(), vf.target()]).then_some(()).ok_or(MHCCP_GEOMETRY)
+                MhccpPredictor::predict_planes_with(backend, [&u_m, &v_m], linear, centre, block.width, [uf.target(), vf.target()]).then_some(()).ok_or_else(|| err(MHCCP_GEOMETRY))
             })?;
             if predicted.is_some() {
                 for (pid, coeffs, _) in [u, v] { add_residual_if_nonzero(backend, workspace, residual, coeffs, block.target(pid))?; }
@@ -150,7 +150,7 @@ pred_fns! {
         }
         for (&(plane_id, coeffs, _), &model) in planes.iter().zip(&models) {
             let Some(predictor) = model else { return Err(err("MHCCP model")); };
-            let predict = |out: &mut [T], stride: usize| predictor.predict_block_with(backend, linear, centre, block.width, out, stride).then_some(()).ok_or(MHCCP_GEOMETRY);
+            let predict = |out: &mut [T], stride: usize| predictor.predict_block_with(backend, linear, centre, block.width, out, stride).then_some(()).ok_or_else(|| err(MHCCP_GEOMETRY));
             let target = block.target(plane_id);
             if predict_intra_in_frame(backend, workspace, residual, coeffs, target, predict)? { continue; }
             let len = block.width * block.height;
@@ -308,13 +308,13 @@ impl LinearCfl<'_> {
             let left = if neighbours.has_left() && x > 0 {
                 left_buf = [[T::default(); MAX_CFL_AXIS]; N];
                 for (frame, buf) in frames.iter().zip(left_buf.iter_mut()) {
-                    if frame.left_column(&mut buf[..height]) != height { return Err(CHROMA_EDGE_UNSTORED); }
+                    if frame.left_column(&mut buf[..height]) != height { return Err(err(CHROMA_EDGE_UNSTORED)); }
                 }
                 Some(left_buf.each_ref().map(|b| &b[..]))
             } else { None };
             let above = if neighbours.has_above() && y > 0 {
                 let rows = frames.each_ref().map(splot_recon::IntraBlockFrame::above_row);
-                if rows.iter().any(|row| row.len() < width) { return Err(CHROMA_EDGE_UNSTORED); }
+                if rows.iter().any(|row| row.len() < width) { return Err(err(CHROMA_EDGE_UNSTORED)); }
                 Some(rows)
             } else { None };
             let raw = self.edges.chroma_models(backend, above, left, self.block, neighbours, self.cfl_params == CflParams::DerivedAlpha)?;
@@ -414,7 +414,7 @@ impl CflLumaEdges {
                 let row = chroma.row_or_err(y - 1)?;
                 let stored = row.get(x..).unwrap_or_default();
                 if stored.len() >= width { Some(stored) } else {
-                    let Some(&last) = row.last() else { return Err(CHROMA_EDGE_UNSTORED); };
+                    let Some(&last) = row.last() else { return Err(err(CHROMA_EDGE_UNSTORED)); };
                     above_buf[..stored.len()].copy_from_slice(stored); // splot-copy-ok: a chroma row past the frame edge
                     above_buf[stored.len()..width].fill(last);
                     Some(&above_buf[..])
@@ -490,7 +490,7 @@ impl MhccpGeometry {
             let extra_bottom = if have_left && height << sub_y > MI_SIZE { neighbours.num_below_left().saturating_mul(MI_SIZE).min(height) } else { 0 };
             let chroma_size = workspace.plane(plane_id)?.storage_size();
             let (frame_right, frame_bottom) = (chroma_size.width().saturating_sub(x), chroma_size.height().saturating_sub(y));
-            if frame_right == 0 || frame_bottom == 0 { return Err(MHCCP_GEOMETRY); }
+            if frame_right == 0 || frame_bottom == 0 { return Err(err(MHCCP_GEOMETRY)); }
             Ok(Self {
                 reference_width: (left + width + extra_right).min(128 >> sub_x).min(left + frame_right),
                 reference_height: (above + height + extra_bottom).min(128 >> sub_y).min(above + frame_bottom),
@@ -640,20 +640,18 @@ impl<'a, T> PlaneSamples<'a, T> {
 
         #[inline]
         fn row_or_err(&self, y: usize) -> Res<&'a [T]> => {
-            const UNSTORED: GeneralIntraResidualError = err("CfL reference row");
-            let Some(local) = y.checked_sub(self.origin_y) else { return Err(UNSTORED); };
-            if y >= self.height || local >= self.stored_rows { return Err(UNSTORED); }
+            let Some(local) = y.checked_sub(self.origin_y) else { return Err(err("CfL reference row")); };
+            if y >= self.height || local >= self.stored_rows { return Err(err("CfL reference row")); }
             let start = local * self.stride;
-            self.samples.get(start..start + self.width).ok_or(UNSTORED)
+            self.samples.get(start..start + self.width).ok_or_else(|| err("CfL reference row"))
         };
 
         #[inline]
         fn column(&self, x: usize, y: usize, rows: usize) -> Res<(&'a [T], usize, usize)> => {
-            const UNSTORED: GeneralIntraResidualError = err("CfL reference column");
-            let Some(local) = y.checked_sub(self.origin_y) else { return Err(UNSTORED); };
-            if rows == 0 || x >= self.width || y + rows > self.height || local + rows > self.stored_rows { return Err(UNSTORED); }
+            let Some(local) = y.checked_sub(self.origin_y) else { return Err(err("CfL reference column")); };
+            if rows == 0 || x >= self.width || y + rows > self.height || local + rows > self.stored_rows { return Err(err("CfL reference column")); }
             let start = local * self.stride + x;
-            self.samples.get(start..start + (rows - 1) * self.stride + 1).map(|c| (c, self.stride, rows)).ok_or(UNSTORED)
+            self.samples.get(start..start + (rows - 1) * self.stride + 1).map(|c| (c, self.stride, rows)).ok_or_else(|| err("CfL reference column"))
         };
     }
 }

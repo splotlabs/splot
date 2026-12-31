@@ -71,7 +71,7 @@ impl ChildCallSink for TilePartitionChildCalls {
             self.calls.get_mut(self.len),
             self.chroma_refs.get_mut(self.len),
         ) else {
-            return Err(TilePartitionTraversalError::TooManyChildCalls);
+            return Err(super::TilePartitionTraversalErrorKind::TooManyChildCalls.into());
         };
         (*slot, *cslot, self.len) = (call, chroma_ref, self.len + 1);
         Ok(())
@@ -186,12 +186,14 @@ fn push_three_way<S: ChildCallSink, const HORZ: bool>(
     } else {
         (P::Vert3, P::Vert)
     };
-    let middle = h_partition_midsize(call.b_size).ok_or(
-        TilePartitionTraversalError::InvalidPartitionSubsize {
-            partition: part,
-            b_size: call.b_size.index(),
-        },
-    )?;
+    let middle = h_partition_midsize(call.b_size).ok_or_else(|| {
+        TilePartitionTraversalError::from(
+            super::TilePartitionTraversalErrorKind::InvalidPartitionSubsize {
+                partition: part,
+                b_size: call.b_size.index(),
+            },
+        )
+    })?;
     let (mc_block, mc_sub) = if HORZ {
         (BLOCK_8X32, frame.subsampling_x)
     } else {

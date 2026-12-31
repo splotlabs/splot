@@ -170,17 +170,20 @@ impl Slots {
                 break;
             }
             let keep_uncond = kept == 0
-                || cand.choice.inter.is_none()
-                || matches!(cand.choice.inter, Some(InterPrediction::SkipMode { .. }));
+                || cand.choice.inter_pred().is_none()
+                || matches!(
+                    cand.choice.inter_pred(),
+                    Some(InterPrediction::SkipMode { .. })
+                );
             if !keep_uncond && cand.cost > cost_cap {
                 continue;
             }
             let mut choice = cand.choice;
-            if let Some(pred) = choice.inter {
+            if let Some(pred) = choice.inter_pred() {
                 let Some(snapped) = codable(snap_prediction(syntax, leaf, pred))? else {
                     continue;
                 };
-                choice.inter = Some(snapped);
+                choice.prediction = crate::tile_writer::LeafPrediction::Inter(snapped);
             }
             if out[..kept].contains(&choice) {
                 continue;
@@ -706,7 +709,7 @@ fn inter_shortlist(
         if let Some(ScoredCandidate { cost, satd, choice }) = slots.best_comp
             && satd > area >> 1
             && slots.best_inter().is_some_and(|best| best.cost == cost)
-            && let Some(InterPrediction::Compound(comp)) = choice.inter
+            && let Some(InterPrediction::Compound(comp)) = choice.inter_pred()
             && let Some((refined, satd)) = refine_new_vector(syntax, &mut costs, leaf, comp, satd)?
         {
             Slots::push_inter(
@@ -722,13 +725,10 @@ fn inter_shortlist(
 
         if let Some(ScoredCandidate {
             satd: best_comp_satd,
-            choice:
-                LeafChoice {
-                    inter: Some(InterPrediction::Compound(best_comp)),
-                    ..
-                },
+            choice,
             ..
         }) = slots.best_comp
+            && let Some(InterPrediction::Compound(best_comp)) = choice.inter_pred()
         {
             let mut try_comp = |syntax: &mut IntraTileSyntax,
                                 slots: &mut Slots,
@@ -895,10 +895,11 @@ fn inter_shortlist(
         }
         let intra_cost = intra_satd.saturating_add(rate_scale * motion.bits_cost(Bits::whole(6)));
         if leaf.has_chroma()
-            && intra_choice.modes.palette.is_none()
+            && intra_choice.intra_modes().palette.is_none()
             && (coder.trace.is_some() || slots.admits_intra(intra_cost, intra_margin_pct))
+            && let Some(m) = intra_choice.intra_modes_mut()
         {
-            intra_choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, intra_choice.modes)?;
+            m.uv_mode = best_chroma_mode(syntax, coder, leaf, *m)?;
         }
         if let Some(trace) = &mut coder.trace {
             let scale = (lambda, rate_scale * motion.sad_lambda_q8());

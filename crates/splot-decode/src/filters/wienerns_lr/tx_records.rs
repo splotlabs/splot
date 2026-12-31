@@ -12,8 +12,8 @@ use splot_recon::{BitDepth, max_quantizer_index};
 use std::ops::Range;
 
 use crate::bitstream::tile_payload::{
-    BlockSymbolTraceReadError, DecodeBlockFrontier, DecodeTileWorkUnit, GeneralIntraResidualError,
-    LumaTxPartition, TileCdfSelector, luma_transform_records_for_partition,
+    BlockSymbolTraceReadError, DecodeBlockFrontier, DecodeTileWorkUnit, LumaTxPartition,
+    TileCdfSelector, luma_transform_records_for_partition,
 };
 use crate::error::Result;
 use crate::filters::cdef::{CDEF_UNIT_UNSET, CdefUnitGrid};
@@ -232,10 +232,10 @@ def_fns! {
     pub(super) fn selectable_state_error() -> crate::error::DecodeError =>
         crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords.into();
     pub(crate) fn inter_luma_transforms((row, col): (usize, usize), (row_end, col_end): (usize, usize), tx_size: usize, partition: LumaTxPartition) -> std::result::Result<impl Iterator<Item = SelectableLumaTxRecord>, SelectableTransformRecordError> => {
-        let units = luma_transform_records_for_partition(0, 0, tx_size, partition).map_err(|error| match error {
-            GeneralIntraResidualError::InvalidTransformPartitionDimensions { width, height } if width == 0 || height == 0 =>
+        let units = luma_transform_records_for_partition(0, 0, tx_size, partition).map_err(|error| match *error.kind() {
+            crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::InvalidTransformPartitionDimensions { width, height } if width == 0 || height == 0 =>
                 SelectableTransformRecordError::EmptyTransform { h4: height / MI_SIZE, w4: width / MI_SIZE },
-            GeneralIntraResidualError::InvalidTransformPartitionDimensions { width, height } =>
+            crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::InvalidTransformPartitionDimensions { width, height } =>
                 SelectableTransformRecordError::InvalidTxSize { width, height },
             _ => SelectableTransformRecordError::TableIndex { table: "Tx_Width", index: tx_size },
         })?;
@@ -257,8 +257,8 @@ def_fns! {
         let tx_height = table_usize("Tx_Height", &TX_HEIGHT, tx_size).map_err(|_| selectable_state_error())?;
         crate::bitstream::tile_payload::read_luma_tx_partition_type(
             work_unit.cdf_mut().tile_cdfs_mut(), symbols, mi_size, fsc_mode != 0, true, tx_height > MI_SIZE, tx_width > MI_SIZE, reduced_tx_part_set,
-        ).map_err(|error| match error {
-            GeneralIntraResidualError::TransformPartitionRead { source: BlockSymbolTraceReadError::Symbol(_) } => selectable_symbol_read_error(tile_offset, "5.20.6.3"),
+        ).map_err(|error| match error.kind() {
+            crate::bitstream::tile_payload::GeneralIntraResidualErrorKind::TransformPartitionRead { source: BlockSymbolTraceReadError::Symbol(_) } => selectable_symbol_read_error(tile_offset, "5.20.6.3"),
             _ => selectable_state_error(),
         })
     };

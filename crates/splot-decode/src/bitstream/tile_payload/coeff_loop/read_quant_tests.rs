@@ -28,7 +28,9 @@ fn enc(q: u32, c_max: u32, prefix: u32, len: u32, rem: u32) -> Vec<u8> {
 }
 fn read1(bytes: &[u8], avg: u32, level: u32, max: u32) -> Result<u32, E> {
     let mut syms = symbol_decoder(bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
-    CoeffReadQuantState::new(cfg(false, avg)).read_one(&mut syms, 0, 9, level, max)
+    CoeffReadQuantState::new(cfg(false, avg))
+        .read_one(&mut syms, 0, 9, level, max)
+        .map_err(GeneralIntraResidualError::into_kind)
 }
 
 #[test]
@@ -60,7 +62,9 @@ fn state_carries_hr_average_between_entries() {
 #[test]
 fn invalid_max_level_is_rejected() {
     let mut syms = symbol_decoder(&[0xff, 0x80], ByteOffset::new(0), CdfUpdateMode::Enabled);
-    let r = CoeffReadQuantState::new(cfg(true, 0)).read_one(&mut syms, 0, 9, 0, 0);
+    let r = CoeffReadQuantState::new(cfg(true, 0))
+        .read_one(&mut syms, 0, 9, 0, 0)
+        .map_err(GeneralIntraResidualError::into_kind);
     ok! { matches!(r, Err(E::InvalidMaxLevel { max_level: 0, allow_tcq: true, .. })); }
 }
 #[test]
