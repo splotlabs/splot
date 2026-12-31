@@ -162,10 +162,12 @@ fn avm_decodes_cdef_on_skip_modes_like_splot() {
     }
 }
 
-/// Preset 6 with `df_sub_pu`.
+/// Preset 6 with `df_sub_pu` and decoder-side MV refinement.
 fn with_df_sub_pu() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         df_sub_pu: true,
+        refinemv: true,
+        tip_refinemv: true,
         ..fast_p6()
     }))
 }
@@ -175,6 +177,18 @@ fn sub_pu(core: &FrameHeaderCore) -> bool {
     core.deblocking_filter_params
         .as_ref()
         .is_some_and(|params| params.allow_df_sub_pu)
+}
+
+fn planned_df_sub_pu_stream(
+    threads: usize,
+    preset: &'static PresetParams,
+) -> (Vec<u8>, Vec<u8>, Vec<bool>) {
+    let mut cfg = config(200, 136, BitDepth::Eight, 9, 160);
+    cfg.threads = splot_parallel::ThreadCount::from(threads);
+    let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+    let (units, recon, cores, _) = super::carry::planned_stream_of(&cfg, coder, panning_frame, 160);
+    let flags = cores.iter().map(sub_pu).collect();
+    (units, recon, flags)
 }
 
 fn assert_filter_stream_decodes(
@@ -203,19 +217,39 @@ fn assert_avm_filter_stream(
     assert!(avm == recon, "AVM output differs");
 }
 
-/// With `df_sub_pu` some inter frame deblocks prediction sub-units; the
-/// stream decodes to the encoder recon and 1, 2 and 8 threads write the same
-/// bytes. Off, the sequence does not enable it.
+/// With `df_sub_pu`, bidirectional inter frames that carry prediction sub-unit
+/// edges enable `allow_df_sub_pu`, decode to the encoder recon identically
+/// across thread counts, and keep `allow_df_sub_pu = 0` when disabled or absent.
 #[test]
 fn df_sub_pu_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    assert_filter_stream_decodes(with_df_sub_pu(), 6, sub_pu, "df sub-pu");
+    let on = with_df_sub_pu();
+    let (one, recon, flags) = planned_df_sub_pu_stream(1, on);
+    assert!(flags.contains(&true), "{flags:?}");
+    assert_same_samples(&decode(&one), &recon, "df sub-pu");
+    for threads in [2, 8] {
+        assert!(
+            planned_df_sub_pu_stream(threads, on).0 == one,
+            "{threads} threads"
+        );
+    }
+    let (_, _, off) = planned_df_sub_pu_stream(1, crate::test_support::tool_row(6));
+    assert!(!off.contains(&true), "{off:?}");
+    let (_, _, no_edges) = filter_stream(1, on, sub_pu);
+    assert!(
+        !no_edges.contains(&true),
+        "expected zero-sub-pu gate: {no_edges:?}"
+    );
 }
 
 /// AVM decodes frames that deblock prediction sub-units to the splot output.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_df_sub_pu_frames_like_splot() {
-    assert_avm_filter_stream(with_df_sub_pu(), sub_pu, "df-sub-pu");
+    let avmdec = required_avm_decoder();
+    let (units, recon, flags) = planned_df_sub_pu_stream(2, with_df_sub_pu());
+    assert!(flags.contains(&true), "{flags:?}");
+    let avm = avm_decode(&avmdec, &[units], (200, 136), BitDepth::Eight, "df-sub-pu");
+    assert!(avm == recon, "AVM output differs");
 }
 
 /// Preset 6 with the whole deblocking ladder of `f(5)` and split luma offsets.
@@ -345,4 +379,36 @@ fn avm_decodes_lr_unit_size_frames_like_splot() {
     assert!(flags.contains(&true), "{flags:?}");
     let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "lr-sizes");
     assert!(avm == recon, "AVM output differs");
+}
+
+/// `single_picture` defensively forces `cdef_on_skip_txfm = Adaptive` even
+/// when the preset sets `cdef_on_skip_mode` to `1` or `2` (§ 5.4.10).
+#[test]
+fn single_picture_forces_cdef_on_skip_adaptive_and_decodes() {
+    use splot_core::headers::sequence::CdefOnSkipTxfm;
+    let base = crate::test_support::tool_row(9);
+    let mut cfg = config(72, 48, BitDepth::Eight, 9, 160);
+    cfg.single_picture = true;
+    for mode in [1u8, 2] {
+        let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+            cdef_on_skip_mode: mode,
+            cdef_on_skip: mode == 1,
+            ..*base
+        }));
+        let mut coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        assert_eq!(
+            coder.sequence.filter.cdef_on_skip_txfm,
+            CdefOnSkipTxfm::Adaptive
+        );
+        let plan = crate::gop::plan(0, cfg.keyint);
+        let mut coded = coder
+            .code_frame(&panning_frame(&cfg, 0), &plan, 160, &[])
+            .unwrap();
+        coder.commit(&mut coded).unwrap();
+        assert_same_samples(
+            &decode(&coded.temporal_unit),
+            &recon_bytes(&coded, cfg.bit_depth),
+            "single_picture cdef_on_skip",
+        );
+    }
 }

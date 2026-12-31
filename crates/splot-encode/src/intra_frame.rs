@@ -299,6 +299,7 @@ impl IntraFrameCoder {
             tools.seq_lcr_id = LcrId::from_bits(0);
             tools.implicit_output = false;
             tools.extended_sdp = false;
+            tools.cdef_on_skip_txfm = CdefOnSkipTxfm::Adaptive;
             tools.gdf &= config.width > 128 || config.height > 128;
         }
         crate::level::choose_level(config, preset, &mut params)?;

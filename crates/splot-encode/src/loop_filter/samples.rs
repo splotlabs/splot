@@ -9,6 +9,8 @@
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_decode::codec_shared::CodecSample;
+use splot_decode::codec_shared::filters::deblock::{DeblockFactsCache, DeblockPassScratch};
+use splot_decode::codec_shared::pipeline::deblock_quant_deltas;
 use splot_parallel::WorkerPool;
 use splot_recon::{
     CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneRect, PlaneSlice,
@@ -45,6 +47,8 @@ const PLANE_IDS: [PlaneId; 3] = [PlaneId::Y, PlaneId::U, PlaneId::V];
 const WHOLE: (usize, usize, usize, usize) = (0, 0, usize::MAX, usize::MAX);
 /// Each plane as one region.
 pub(super) const PLANES: [Region; 3] = [(0, WHOLE), (1, WHOLE), (2, WHOLE)];
+/// Single-plane sample buffer for isolated deblocking trials.
+pub(super) type SinglePlaneScratch = ByDepth<Vec<u8>, Vec<u16>>;
 
 /// The rectangles of a plane that a restored frame takes from `frame`.
 pub(super) struct RestoredPart<'a> {
@@ -76,6 +80,8 @@ pub(super) struct Frames<'a, T: ReconSample> {
     recon: DecodedFrame<T>,
     /// The kept frame of each stage after [`Stage::Recon`].
     kept: [Option<DecodedFrame<T>>; 3],
+    /// Cached baseline visible SSE of [`Stage::Recon`] per plane.
+    recon_sse: [std::sync::OnceLock<u64>; 3],
 }
 
 /// The [`Frames`] of a frame in the sample type of the video.
@@ -176,6 +182,72 @@ impl<'a> FilterFrames<'a> {
         })
     }
 
+    /// Single-plane scratch buffer matching the video's sample depth.
+    pub(super) fn new_plane_scratch(&self) -> SinglePlaneScratch {
+        match self {
+            Self::Eight(_) => ByDepth::Eight(Vec::new()),
+            Self::Ten(_) => ByDepth::Ten(Vec::new()),
+        }
+    }
+
+    /// Runs one deblocking pass (`0` vertical, `1` horizontal) on `plane`,
+    /// returning visible-region SSE and optionally keeping the filtered buffer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-plane deblock trial inputs and optional state cache"
+    )]
+    pub(super) fn deblock_plane_sse(
+        &self,
+        core: &FrameHeaderCore,
+        facts: &DeblockFactsCache,
+        scratch: &mut DeblockPassScratch,
+        plane_buf: &mut SinglePlaneScratch,
+        plane: usize,
+        pass: usize,
+        input: Option<&SinglePlaneScratch>,
+        df_delta_q: i32,
+        keep: bool,
+    ) -> Result<(u64, Option<SinglePlaneScratch>)> {
+        match (self, plane_buf) {
+            (Self::Eight(frames), ByDepth::Eight(buf)) => {
+                let input = match input {
+                    Some(ByDepth::Eight(v)) => Some(v.as_slice()),
+                    Some(ByDepth::Ten(_)) => {
+                        return Err(coding("deblock plane buffer")(MixedDepths));
+                    }
+                    None => None,
+                };
+                let (sse, kept) = frames.deblock_plane_sse(
+                    core, facts, scratch, buf, plane, pass, input, df_delta_q, keep,
+                )?;
+                Ok((sse, kept.map(ByDepth::Eight)))
+            }
+            (Self::Ten(frames), ByDepth::Ten(buf)) => {
+                let input = match input {
+                    Some(ByDepth::Ten(v)) => Some(v.as_slice()),
+                    Some(ByDepth::Eight(_)) => {
+                        return Err(coding("deblock plane buffer")(MixedDepths));
+                    }
+                    None => None,
+                };
+                let (sse, kept) = frames.deblock_plane_sse(
+                    core, facts, scratch, buf, plane, pass, input, df_delta_q, keep,
+                )?;
+                Ok((sse, kept.map(ByDepth::Ten)))
+            }
+            _ => Err(coding("deblock plane buffer")(MixedDepths)),
+        }
+    }
+
+    /// Precomputes immutable § 7.17 deblocking facts for this frame.
+    pub(super) fn prepare_deblock(
+        &self,
+        core: &FrameHeaderCore,
+        allow_df_sub_pu: bool,
+    ) -> Result<DeblockFactsCache> {
+        by_depth!(self, frames => frames.prepare_deblock(core, allow_df_sub_pu))
+    }
+
     depth_methods! {
         pub(super) fn info(&self) -> DecodedFrameInfo;
         pub(super) fn has(&self, stage: Stage) -> bool;
@@ -251,6 +323,7 @@ impl<'a, T: ReconSample> Frames<'a, T> {
             workers,
             recon,
             kept: [None, None, None],
+            recon_sse: [const { std::sync::OnceLock::new() }; 3],
         })
     }
 }
@@ -301,6 +374,160 @@ impl<T: CodecSample> Frames<'_, T> {
             recycle(spare, &self.recorder.pool);
         }
         left
+    }
+
+    fn prepare_deblock(
+        &self,
+        core: &FrameHeaderCore,
+        allow_df_sub_pu: bool,
+    ) -> Result<DeblockFactsCache> {
+        self.recorder
+            .deblock_facts_cache(self.seq, core, allow_df_sub_pu)
+            .map_err(coding("deblock facts"))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-plane deblock trial inputs and optional state cache"
+    )]
+    fn deblock_plane_sse(
+        &self,
+        core: &FrameHeaderCore,
+        facts: &DeblockFactsCache,
+        scratch: &mut DeblockPassScratch,
+        plane_buf: &mut Vec<T>,
+        plane: usize,
+        pass: usize,
+        input: Option<&[T]>,
+        df_delta_q: i32,
+        keep: bool,
+    ) -> Result<(u64, Option<Vec<T>>)> {
+        let (Some(source), Some(recon_plane)) = (
+            self.source.get(plane).copied().flatten(),
+            PLANE_IDS.get(plane).and_then(|&id| self.recon.plane(id)),
+        ) else {
+            return Ok((0, None));
+        };
+        let backend = self.backend.ok_or(Error::Unsupported {
+            what: "SIMD backend",
+        })?;
+        let info = self.recon.info();
+        let (pixel_format, bit_depth) = (info.pixel_format(), info.bit_depth());
+        let (sub_x, sub_y) = if plane == 0 {
+            (0, 0)
+        } else {
+            (
+                usize::from(pixel_format.subsampling_x()),
+                usize::from(pixel_format.subsampling_y()),
+            )
+        };
+        let (mi_rows, mi_cols) = facts.mi_size();
+        let (storage_w, storage_h) = ((mi_cols * 4) >> sub_x, (mi_rows * 4) >> sub_y);
+        let stride = storage_w.max(16);
+        let len = stride * storage_h;
+        plane_buf.resize(len, T::default());
+        if let Some(cached) = input {
+            if cached.len() != len {
+                return Err(Error::Unsupported {
+                    what: "deblock cached vertical plane size mismatch",
+                });
+            }
+            plane_buf.copy_from_slice(cached); // splot-copy-ok: stage single-plane deblock trial buffer
+        } else {
+            let recon_stride = recon_plane.stride_samples();
+            let recon_size = recon_plane.storage_size();
+            let copy_w = storage_w.min(recon_size.width());
+            let copy_h = storage_h.min(recon_size.height());
+            if copy_w < storage_w || copy_h < storage_h {
+                plane_buf.fill(T::default());
+            }
+            let recon_samples = recon_plane.samples();
+            for y in 0..copy_h {
+                let src_row = &recon_samples[y * recon_stride..y * recon_stride + copy_w];
+                let dst_row = &mut plane_buf[y * stride..y * stride + copy_w];
+                dst_row.copy_from_slice(src_row); // splot-copy-ok: stage single-plane deblock trial buffer
+            }
+        }
+        let quant_delta = deblock_quant_deltas(self.seq, core).ac_delta(plane);
+        let mut live = Vec::new();
+        T::deblock_plane_pass(
+            backend,
+            facts,
+            scratch,
+            (
+                plane,
+                pass,
+                df_delta_q,
+                quant_delta,
+                bit_depth,
+                pixel_format,
+            ),
+            (plane_buf, stride, storage_w, storage_h),
+            &mut live,
+        )
+        .map_err(coding("deblock plane pass"))?;
+        let kept = keep.then(|| plane_buf.clone()); // splot-copy-ok: cache vertical-pass luma deblock state
+        let (vis_w, vis_h) = (source.width(), source.height());
+        let sse = if input.is_none() {
+            let base_sse = *self.recon_sse[plane]
+                .get_or_init(|| plane_sse(self.backend, source, recon_plane, WHOLE));
+            match (live.iter().position(|&b| b), live.iter().rposition(|&b| b)) {
+                (None, _) | (_, None) => base_sse,
+                (Some(first), Some(last)) => {
+                    let (x0, x1, y0, y1) = if pass == 0 {
+                        (
+                            (first * 4).saturating_sub(8).min(vis_w),
+                            (last * 4 + 8).min(vis_w),
+                            0,
+                            vis_h,
+                        )
+                    } else {
+                        (
+                            0,
+                            vis_w,
+                            ((1 + first) * 4).saturating_sub(8).min(vis_h),
+                            ((1 + last) * 4 + 8).min(vis_h),
+                        )
+                    };
+                    if (x1 - x0) * (y1 - y0) * 2 < vis_w * vis_h {
+                        let band_new = sse_rows(
+                            self.backend,
+                            (y0..y1).map(|y| {
+                                let coded = &plane_buf[y * stride + x0..y * stride + x1];
+                                let original = source.row(y).get(x0..x1).unwrap_or(&[]);
+                                (coded, original)
+                            }),
+                        );
+                        let band_old = plane_sse(
+                            self.backend,
+                            source,
+                            recon_plane,
+                            (x0, y0, x1 - x0, y1 - y0),
+                        );
+                        base_sse.saturating_sub(band_old) + band_new
+                    } else {
+                        sse_rows(
+                            self.backend,
+                            (0..vis_h).map(|y| {
+                                let coded = &plane_buf[y * stride..y * stride + vis_w];
+                                let original = source.row(y).get(..vis_w).unwrap_or(&[]);
+                                (coded, original)
+                            }),
+                        )
+                    }
+                }
+            }
+        } else {
+            sse_rows(
+                self.backend,
+                (0..vis_h).map(|y| {
+                    let coded = &plane_buf[y * stride..y * stride + vis_w];
+                    let original = source.row(y).get(..vis_w).unwrap_or(&[]);
+                    (coded, original)
+                }),
+            )
+        };
+        Ok((sse, kept))
     }
 
     /// The squared error of the frame `stage` left over the visible part of
@@ -452,4 +679,525 @@ pub(super) fn plane_sse<T: ReconSample>(
             (coded.unwrap_or(&[]), original.unwrap_or(&[]))
         }),
     )
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::encoder_syntax::{BruMode, frame_workspace, tile_count};
+    use crate::frame::{ByDepth, SourceFrame};
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+        build_encoder_sequence_header, build_key_frame_header,
+    };
+    use splot_core::headers::frame::{DeblockingFilterParams, FrameType, InterControl};
+    use splot_core::headers::sequence::{
+        BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, SuperblockSize,
+    };
+    use splot_decode::codec_shared::filters::deblock::DeblockSubPuSize;
+    use splot_decode::codec_shared::filters::wienerns_lr::FilterRecordNeeds;
+    use splot_decode::codec_shared::residual::pipeline::DeblockRecorder;
+    use splot_recon::{BitDepth, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneSize};
+
+    pub(super) struct CaseSpec {
+        pub(super) width: usize,
+        pub(super) height: usize,
+        pub(super) bit_depth: BitDepthIdc,
+        pub(super) chroma: ChromaFormatIdc,
+        pub(super) tiled: bool,
+        pub(super) across: bool,
+        pub(super) bru: bool,
+        pub(super) sub_pu: bool,
+        pub(super) lossless: bool,
+    }
+
+    pub(super) struct BuiltCase {
+        pub(super) seq: SequenceHeader,
+        pub(super) core: FrameHeaderCore,
+        pub(super) recorder: FilterRecorder,
+        pub(super) source: SourceFrame,
+        pub(super) padded: Source,
+        pub(super) recon: ByDepth<DecodedFrame<u8>, DecodedFrame<u16>>,
+    }
+
+    fn build_recon_depth<T: ReconSample>(
+        info: DecodedFrameInfo,
+        bit_depth: BitDepth,
+    ) -> DecodedFrame<T> {
+        let max = usize::from(bit_depth.max_sample());
+        let mut ws = CurrentFrameWorkspace::<T>::new(info, T::default()).unwrap();
+        for (p, id) in PLANE_IDS.into_iter().enumerate() {
+            let Ok(pl) = ws.plane(id) else { continue };
+            let st = pl.storage_size();
+            for y in 0..st.height() {
+                for x in 0..st.width() {
+                    let block_bias = if (x / 8 + y / 8) % 2 == 0 { 16 } else { -16 };
+                    let edge_step = if (x / 4 + y / 4) % 2 == 0 { 9 } else { -9 };
+                    let v =
+                        (128 + block_bias + edge_step + ((x * 3 + y * 5 + p * 7) % 19) as isize)
+                            << (bit_depth.bits() - 8);
+                    ws.set_reconstructed_sample(
+                        id,
+                        x,
+                        y,
+                        T::try_from_u16(v.clamp(0, max as isize) as u16).unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        ws.freeze(crate::test_simd_backend()).unwrap()
+    }
+
+    fn build_source_and_recon(
+        config: &Config,
+        width: usize,
+        height: usize,
+    ) -> (
+        SourceFrame,
+        Source,
+        ByDepth<DecodedFrame<u8>, DecodedFrame<u16>>,
+    ) {
+        let bit_depth = config.bit_depth;
+        let max = usize::from(bit_depth.max_sample());
+        let sizes = config.plane_sizes().unwrap();
+        let src_planes = core::array::from_fn(|p| {
+            let Some(sz) = sizes.get(p) else {
+                return Vec::new();
+            };
+            (0..sz.height())
+                .flat_map(|y| {
+                    (0..sz.width()).map(move |x| {
+                        let v = ((x * 13 + y * 29 + p * 47) % 180 + 30) << (bit_depth.bits() - 8);
+                        (v.min(max)) as u16
+                    })
+                })
+                .collect()
+        });
+        let source = SourceFrame::new(config, 0, src_planes).unwrap();
+        let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
+        let padded = Source::new(&source, config.chroma, storage.0, storage.1);
+        let info = DecodedFrameInfo::new(
+            OutputIndex::new(0),
+            bit_depth,
+            config.chroma,
+            PlaneSize::new(width, height).unwrap(),
+            PlaneRect::new(0, 0, width, height).unwrap(),
+        )
+        .unwrap()
+        .with_storage_luma_size(PlaneSize::new(storage.0, storage.1).unwrap())
+        .unwrap();
+        let recon = match bit_depth {
+            BitDepth::Eight => ByDepth::Eight(build_recon_depth::<u8>(info, bit_depth)),
+            BitDepth::Ten => ByDepth::Ten(build_recon_depth::<u16>(info, bit_depth)),
+        };
+        (source, padded, recon)
+    }
+
+    pub(super) fn build_case(spec: &CaseSpec) -> BuiltCase {
+        let bit_depth = match spec.bit_depth {
+            BitDepthIdc::Eight => BitDepth::Eight,
+            BitDepthIdc::Ten => BitDepth::Ten,
+        };
+        let pixel_format = PixelFormat::from_av2_chroma_format_idc(spec.chroma.get()).unwrap();
+        let mut config = Config::new(spec.width as u32, spec.height as u32);
+        config.bit_depth = bit_depth;
+        config.chroma = pixel_format;
+        let mut seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: spec.width as u32,
+            height: spec.height as u32,
+            bit_depth: spec.bit_depth,
+            chroma: spec.chroma,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags {
+                cdef: true,
+                cdef_on_skip_txfm: CdefOnSkipTxfm::Adaptive,
+                df_sub_pu: spec.sub_pu,
+                bru: spec.bru,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        seq.filter.disable_loopfilters_across_tiles = spec.across;
+        let tiles = FrameTiles {
+            cols_log2: u8::from(spec.tiled),
+            rows_log2: u8::from(spec.tiled),
+            ..FrameTiles::default()
+        };
+        let mut core = build_key_frame_header(
+            &seq,
+            140,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams::default(),
+            &tiles,
+        )
+        .unwrap();
+        if let Some(q) = core.quantization_params.as_mut() {
+            q.delta_q_u_ac = 4;
+            q.delta_q_v_ac = -3;
+        }
+        if spec.bru || spec.sub_pu {
+            core.frame_is_intra = Some(false);
+            core.frame_type = Some(FrameType::Inter);
+            let mut inter = InterControl::default();
+            inter.use_bru = Some(spec.bru);
+            core.inter = Some(inter);
+        }
+        if spec.lossless
+            && let Some(info) = core.lossless_info.as_mut()
+        {
+            info.has_lossless_segment = true;
+            info.lossless_array[1] = true;
+        }
+        let mut recorder = FilterRecorder::new(&seq, &core).unwrap();
+        let (mi_rows, mi_cols) = (
+            spec.height.next_multiple_of(8) / 4,
+            spec.width.next_multiple_of(8) / 4,
+        );
+        let sub = (
+            u32::from(pixel_format.subsampling_x()),
+            u32::from(pixel_format.subsampling_y()),
+        );
+        if spec.bru {
+            for r in (0..mi_rows).step_by(16) {
+                for c in (0..mi_cols).step_by(16) {
+                    let mode = match (r / 16, c / 16) {
+                        (0, 0) => BruMode::Active,
+                        (0 | 1, 1) | (1, 0) => BruMode::Support,
+                        _ => BruMode::Inactive,
+                    };
+                    recorder.record_bru_mode(r, c, mode);
+                }
+            }
+        }
+        {
+            let (blocks, chroma_blocks, tx_skip) = recorder.test_records_mut();
+            let step = if spec.sub_pu { 4 } else { 2 };
+            for r in (0..mi_rows).step_by(step) {
+                for c in (0..mi_cols).step_by(step) {
+                    let bru_active = !spec.bru || (r / 16 == 0 && c / 16 == 0);
+                    let qindex = if ((r / 2) + (c / 2)) % 2 == 0 {
+                        120
+                    } else {
+                        210
+                    };
+                    let luma_lossless = spec.lossless && r < 4 && c < 4;
+                    let chroma_lossless = spec.lossless && r < 8 && c < 4;
+                    let tx_w = step.min(mi_cols - c);
+                    let tx_h = step.min(mi_rows - r);
+                    let luma_tx = match (tx_w, tx_h) {
+                        (4, 4) => 2,
+                        (2, 2) => 1,
+                        _ => 0,
+                    };
+                    let mut dr = DeblockRecorder {
+                        needs: FilterRecordNeeds::ALL,
+                        blocks,
+                        chroma_blocks,
+                        tx_skip_records: tx_skip,
+                        block_r: r,
+                        block_c: c,
+                        chroma_subsampling: sub,
+                        qindex,
+                        lossless: luma_lossless,
+                    };
+                    for tr in (r..r + tx_h).step_by(2) {
+                        for tc in (c..c + tx_w).step_by(2) {
+                            let rw = (r + tx_h - tr).min(2);
+                            let rh = (c + tx_w - tc).min(2);
+                            let tx = usize::from(rw == 2 && rh == 2);
+                            let eob = usize::from(((tr + tc) / 2) % 3 != 0);
+                            dr.record_luma_unit(tr, tc, rw, rh, tx, eob);
+                            if (!bru_active || (!spec.bru && (r / 2 + c / 2) % 3 == 0))
+                                && let Some(last) = dr.tx_skip_records.last_mut()
+                            {
+                                last.skip_flag = true;
+                            }
+                        }
+                    }
+                    if spec.sub_pu
+                        && let Some(last) = dr.blocks.last_mut()
+                    {
+                        last.sub_pu_size = Some(DeblockSubPuSize::square(8));
+                    }
+                    if spec.chroma != ChromaFormatIdc::Monochrome {
+                        let cw = (tx_w * 4) >> sub.0;
+                        let ch = (tx_h * 4) >> sub.1;
+                        let cx = (c * 4) >> sub.0;
+                        let cy = (r * 4) >> sub.1;
+                        let c_tx = usize::from(cw >= 8 && ch >= 8);
+                        let mut cr = DeblockRecorder {
+                            lossless: chroma_lossless,
+                            ..dr
+                        };
+                        let step_x = if c_tx == 1 { 8 } else { 4 };
+                        let step_y = if c_tx == 1 { 8 } else { 4 };
+                        for y in (cy..cy + ch).step_by(step_y) {
+                            for x in (cx..cx + cw).step_by(step_x) {
+                                cr.record_chroma_unit(PlaneId::U, x, y, c_tx);
+                            }
+                        }
+                        if spec.sub_pu
+                            && let Some(last) = chroma_blocks.last_mut()
+                        {
+                            last.sub_pu_size = Some(DeblockSubPuSize::square(8));
+                        }
+                    }
+                    let _ = luma_tx;
+                }
+            }
+        }
+        let (source, padded, recon) = build_source_and_recon(&config, spec.width, spec.height);
+        BuiltCase {
+            seq,
+            core,
+            recorder,
+            source,
+            padded,
+            recon,
+        }
+    }
+
+    pub(super) fn make_filter_frames(case: &BuiltCase) -> FilterFrames<'_> {
+        let backend = Some(crate::test_simd_backend());
+        let n = tile_count(&case.core);
+        let tiles: Vec<TileRecon> = (0..n)
+            .map(|_| match &case.recon {
+                ByDepth::Eight(f) => {
+                    TileRecon::Eight(frame_workspace(backend, f, &case.recorder.pool).unwrap().1)
+                }
+                ByDepth::Ten(f) => {
+                    TileRecon::Ten(frame_workspace(backend, f, &case.recorder.pool).unwrap().1)
+                }
+            })
+            .collect();
+        FilterFrames::new(
+            &case.seq,
+            &case.recorder,
+            &case.padded,
+            None,
+            (&case.core, tiles),
+        )
+        .unwrap()
+    }
+
+    pub(super) fn run_full_frame_sse(
+        case: &BuiltCase,
+        core: &FrameHeaderCore,
+        cdef_indices: &[Option<usize>],
+    ) -> [u64; 3] {
+        let backend = Some(crate::test_simd_backend());
+        match (case.source.depth_views(), &case.recon) {
+            (ByDepth::Eight(src), ByDepth::Eight(f)) => {
+                let filtered = apply_loop_filters(
+                    &case.seq,
+                    core,
+                    &case.recorder,
+                    f,
+                    (cdef_indices, &[], None),
+                    &[],
+                    None,
+                )
+                .unwrap();
+                frame_sse(backend, src, &filtered).unwrap()
+            }
+            (ByDepth::Ten(src), ByDepth::Ten(f)) => {
+                let filtered = apply_loop_filters(
+                    &case.seq,
+                    core,
+                    &case.recorder,
+                    f,
+                    (cdef_indices, &[], None),
+                    &[],
+                    None,
+                )
+                .unwrap();
+                frame_sse(backend, src, &filtered).unwrap()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn deblock_plane_sse_matches_apply_loop_filters_exact_sse() {
+        let cases = [
+            CaseSpec {
+                width: 33,
+                height: 23,
+                bit_depth: BitDepthIdc::Eight,
+                chroma: ChromaFormatIdc::Yuv420,
+                tiled: false,
+                across: false,
+                bru: false,
+                sub_pu: false,
+                lossless: false,
+            },
+            CaseSpec {
+                width: 130,
+                height: 130,
+                bit_depth: BitDepthIdc::Ten,
+                chroma: ChromaFormatIdc::Yuv422,
+                tiled: true,
+                across: true,
+                bru: false,
+                sub_pu: false,
+                lossless: false,
+            },
+            CaseSpec {
+                width: 192,
+                height: 192,
+                bit_depth: BitDepthIdc::Eight,
+                chroma: ChromaFormatIdc::Yuv444,
+                tiled: false,
+                across: false,
+                bru: true,
+                sub_pu: true,
+                lossless: false,
+            },
+            CaseSpec {
+                width: 65,
+                height: 33,
+                bit_depth: BitDepthIdc::Eight,
+                chroma: ChromaFormatIdc::Monochrome,
+                tiled: false,
+                across: false,
+                bru: false,
+                sub_pu: false,
+                lossless: false,
+            },
+        ];
+        for (idx, spec) in cases.iter().enumerate() {
+            let case = build_case(spec);
+            assert_eq!(case.recorder.has_sub_pu_edges(), spec.sub_pu, "case {idx}");
+            let frames = make_filter_frames(&case);
+            let facts = frames.prepare_deblock(&case.core, spec.sub_pu).unwrap();
+            let mut scratch = DeblockPassScratch::default();
+            let mut buf = frames.new_plane_scratch();
+
+            let mut oracle_core = case.core.clone();
+            let (dv, dh) = (3, -5);
+            let (yv_sse, yv) = frames
+                .deblock_plane_sse(
+                    &case.core,
+                    &facts,
+                    &mut scratch,
+                    &mut buf,
+                    0,
+                    0,
+                    None,
+                    dv,
+                    true,
+                )
+                .unwrap();
+            oracle_core.deblocking_filter_params = Some(DeblockingFilterParams {
+                allow_df_sub_pu: spec.sub_pu,
+                apply_deblocking_filter: [true, false, false, false],
+                df_delta_q_present: [true; 4],
+                df_delta_q: [dv, 0, 0, 0],
+            });
+            assert_eq!(
+                yv_sse,
+                run_full_frame_sse(&case, &oracle_core, &[])[0],
+                "case {idx} Y V-only"
+            );
+
+            let (yvh_sse, _) = frames
+                .deblock_plane_sse(
+                    &case.core,
+                    &facts,
+                    &mut scratch,
+                    &mut buf,
+                    0,
+                    1,
+                    yv.as_ref(),
+                    dh,
+                    false,
+                )
+                .unwrap();
+            oracle_core.deblocking_filter_params = Some(DeblockingFilterParams {
+                allow_df_sub_pu: spec.sub_pu,
+                apply_deblocking_filter: [true, true, false, false],
+                df_delta_q_present: [true; 4],
+                df_delta_q: [dv, dh, 0, 0],
+            });
+            assert_eq!(
+                yvh_sse,
+                run_full_frame_sse(&case, &oracle_core, &[])[0],
+                "case {idx} Y V+H"
+            );
+
+            let (yh_sse, _) = frames
+                .deblock_plane_sse(
+                    &case.core,
+                    &facts,
+                    &mut scratch,
+                    &mut buf,
+                    0,
+                    1,
+                    None,
+                    dh,
+                    false,
+                )
+                .unwrap();
+            oracle_core.deblocking_filter_params = Some(DeblockingFilterParams {
+                allow_df_sub_pu: spec.sub_pu,
+                apply_deblocking_filter: [false, true, false, false],
+                df_delta_q_present: [true; 4],
+                df_delta_q: [0, dh, 0, 0],
+            });
+            assert_eq!(
+                yh_sse,
+                run_full_frame_sse(&case, &oracle_core, &[])[0],
+                "case {idx} Y H-only"
+            );
+
+            if spec.chroma != ChromaFormatIdc::Monochrome {
+                for (plane, dc) in [(1usize, -4), (2usize, 3)] {
+                    let (_, cv) = frames
+                        .deblock_plane_sse(
+                            &case.core,
+                            &facts,
+                            &mut scratch,
+                            &mut buf,
+                            plane,
+                            0,
+                            None,
+                            dc,
+                            true,
+                        )
+                        .unwrap();
+                    let (cvh_sse, _) = frames
+                        .deblock_plane_sse(
+                            &case.core,
+                            &facts,
+                            &mut scratch,
+                            &mut buf,
+                            plane,
+                            1,
+                            cv.as_ref(),
+                            dc,
+                            false,
+                        )
+                        .unwrap();
+                    let mut apply = [true, false, false, false];
+                    apply[plane + 1] = true;
+                    let mut deltas = [0; 4];
+                    deltas[plane + 1] = dc;
+                    oracle_core.deblocking_filter_params = Some(DeblockingFilterParams {
+                        allow_df_sub_pu: spec.sub_pu,
+                        apply_deblocking_filter: apply,
+                        df_delta_q_present: [true; 4],
+                        df_delta_q: deltas,
+                    });
+                    assert_eq!(
+                        cvh_sse,
+                        run_full_frame_sse(&case, &oracle_core, &[])[plane],
+                        "case {idx} plane {plane}"
+                    );
+                }
+            }
+        }
+    }
 }
