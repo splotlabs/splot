@@ -282,15 +282,20 @@ fn fast_me_subpel_and_pyramid_search_paths() {
     assert_ne!(mv1_diag, seed_mv);
     assert_ne!(mv1, zero);
 
+    let ms2_half = make_ms(2, 16, 1);
+    let mv2_half = ms2_half
+        .probe_fast_subpel(syntax, 0, block, seed_mv, zero, false)
+        .unwrap();
+    assert_eq!(
+        (mv2_half.row % 4, mv2_half.col % 4),
+        (0, 0),
+        "subpel_depth 1 caps level 2 at half-pel"
+    );
     let ms2 = make_ms(2, 16, 3);
     let mv2 = ms2
         .probe_fast_subpel(syntax, 0, block, seed_mv, zero, false)
         .unwrap();
-    assert_eq!(
-        (mv2.row % 4, mv2.col % 4),
-        (0, 0),
-        "level 2 caps at half-pel"
-    );
+    assert_ne!(mv2, seed_mv, "level 2 subpel explores beyond integer seed");
 
     let ms3 = make_ms(3, 16, 3);
     let mv3_v = ms3

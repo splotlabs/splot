@@ -324,12 +324,12 @@ pub struct PresetParams {
     pub same_ref_modes: bool,
     /// With adaptive MVD (`mvd_tools[0]`), each compound `NEWMV` trial also
     /// tries `use_amvd` (§ 5.20.7.6 `allow_amvd_mode`), `JOINT_NEWMV` with
-    /// the scales below `JOINT_AMVD_SCALE_FACTOR_CNT`. Off in every row
-    /// (`mvd_tools[0]` is off in every row).
+    /// the scales below `JOINT_AMVD_SCALE_FACTOR_CNT`. On at p0..=p2; off in
+    /// p3..=p10 and `SCREEN_PRESETS`.
     pub compound_amvd: bool,
     /// With adaptive MVD (`mvd_tools[0]`), the TIP `NEWMV` of `tip_newmv`
     /// also tries `use_amvd` (§ 5.20.7.6 `allow_amvd_mode`) and keeps the
-    /// cheaper coding. Off in every row (not measured at p0).
+    /// cheaper coding. On at p0; off in p1..=p10 and `SCREEN_PRESETS`.
     pub tip_amvd: bool,
     /// With `warp`, the best `WARPMV` of a leaf also tries each smooth-mask
     /// `warp_inter_intra` mode (§ 5.20.7.15), at `2` each wedge under that
@@ -459,14 +459,17 @@ pub struct PresetParams {
     /// field follows motion trajectories across references (§ 7.9.2).
     pub mv_traj: bool,
     /// Interpolation filter search: `0` codes `EIGHTTAP` frames; `1` codes
-    /// `SWITCHABLE` frames whose winning inter leaf takes the filter with
-    /// the lowest luma prediction SATD plus `interp_filter` rate at its final
-    /// vectors; `2` also keeps a filter other than the winner's only when a
-    /// trial confirms it. From `fast_md` 2, `1` and `2` alike give the
-    /// best candidate of camera content the filter with the lowest SATD plus
-    /// rate, except with BAWP, optical flow or a mask, and at `fast_me` 3,
-    /// whose estimates do not tell the filters apart. The shortlist of
-    /// `fast_md` 1 has no search: there it gains nothing.
+    /// `SWITCHABLE` frames whose winning inter leaf takes the Tier-1 filter
+    /// with the lowest luma prediction SATD plus `interp_filter` rate (with
+    /// `1/8`-pel cross polish and blended compound scoring); `2` additionally
+    /// advances up to the top-2 Tier-1 filters for full-RD confirmation when
+    /// the execution path and surviving shortlist permit (`TrialCoder` and
+    /// `fast_md` 1 staged paths test surviving shortlisted filters, whereas
+    /// single-pass `fast_md` >= 2 retains only the Tier-1 winner). Placed at
+    /// `2` in p0..=p3, `1` in p4..=p10 and screen p0..=p1, `0` in screen
+    /// p2..=p10; fast and staged paths skip it when `fast_me >= 3` or screen
+    /// tools are active, whereas full-RD `refine_filter` is controlled by
+    /// `interp_filter_search > 0`.
     pub interp_filter_search: u8,
     /// Sequence MVD tools `[enable_adaptive_mvd, enable_mvd_sign_derive,
     /// enable_flex_mvres]`: a `NEWMV` also tries adaptive-MVD steps and

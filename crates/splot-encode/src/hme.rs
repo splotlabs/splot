@@ -46,7 +46,7 @@ const FAR: i32 = 8;
 /// The most by which two far vectors of one motion differ, in quarter samples.
 const FAR_AGREES: u16 = 3;
 /// The reference distance beyond which the coarse range stops growing.
-const MAX_DISTANCE_SCALE: u64 = 2;
+const MAX_DISTANCE_SCALE: u64 = 6;
 /// Mean half-level SADs per sample at or below which the full-resolution
 /// range halves, and quarters when the vector is also within [`STILL_MV`]
 /// full samples. Below the first, the quarter level needs no [`far_motion`].
@@ -64,7 +64,7 @@ type Tree = [Motion; 85];
 pub(crate) struct Plane<T = u8> {
     samples: Vec<T>,
     pub(crate) stride: usize,
-    pad: usize,
+    pub(crate) pad: usize,
     pub(crate) width: usize,
     pub(crate) height: usize,
 }
@@ -317,6 +317,56 @@ impl FrameMotion {
         let size = size.min(3);
         (self.sb_cols << (3 - size), &self.blocks[size])
     }
+
+    /// Aggregated `(best_sad_sb, median_sb, top_left_sb)` 64x64 superblock
+    /// vectors covering a `128x128` / `256x256` leaf `(left, top, width, height)`.
+    pub(crate) fn region_seeds(
+        &self,
+        (left, top, width, height): (usize, usize, usize, usize),
+    ) -> [Option<Motion>; 3] {
+        if self.sb_cols == 0 || width <= SB && height <= SB {
+            return [None; 3];
+        }
+        let (cols, sbs) = self.blocks(3);
+        let rows = sbs.len() / cols.max(1);
+        let c0 = left / SB;
+        let r0 = top / SB;
+        let c1 = (left + width).div_ceil(SB).min(cols);
+        let r1 = (top + height).div_ceil(SB).min(rows);
+        let mut best: Option<Motion> = None;
+        let mut top_left: Option<Motion> = None;
+        let mut xs = [0i16; 16];
+        let mut ys = [0i16; 16];
+        let mut n = 0usize;
+        for r in r0..r1 {
+            for c in c0..c1 {
+                let m = sbs[r * cols + c];
+                if m.sad == u32::MAX {
+                    continue;
+                }
+                if r == r0 && c == c0 {
+                    top_left = Some(m);
+                }
+                if best.is_none_or(|b| m.sad < b.sad) {
+                    best = Some(m);
+                }
+                if n < xs.len() {
+                    xs[n] = m.mv[0];
+                    ys[n] = m.mv[1];
+                    n += 1;
+                }
+            }
+        }
+        let median = best.filter(|_| n >= 2).map(|b| {
+            xs[..n].sort_unstable();
+            ys[..n].sort_unstable();
+            Motion {
+                sad: b.sad,
+                mv: [xs[n / 2], ys[n / 2]],
+            }
+        });
+        [best, median, top_left]
+    }
 }
 
 #[cfg(test)]
@@ -339,6 +389,7 @@ impl FrameMotion {
 
 /// The motion of `current` against `reference`, `distance` frames apart, on
 /// `pool` by superblock rows when there is one.
+#[cfg(test)]
 pub(crate) fn search(
     backend: Option<SimdBackend>,
     current: Levels<'_>,
@@ -347,14 +398,39 @@ pub(crate) fn search(
     ranges: Ranges,
     pool: Option<&WorkerPool>,
 ) -> FrameMotion {
+    search_with(backend, current, reference, (distance, true), ranges, pool)
+}
+
+/// [`search`] with explicit control over coarse pyramid fallback beyond `PAD`.
+pub(crate) fn search_with(
+    backend: Option<SimdBackend>,
+    current: Levels<'_>,
+    reference: Levels<'_>,
+    (distance, far_coarse): (u64, bool),
+    ranges: Ranges,
+    pool: Option<&WorkerPool>,
+) -> FrameMotion {
     let (sb_cols, sb_rows) = (current.0.width / SB, current.0.height / SB);
-    let scale = distance.clamp(1, MAX_DISTANCE_SCALE) as i16;
+    let max_scale = if current.0.width.min(current.0.height) >= 256 {
+        MAX_DISTANCE_SCALE
+    } else {
+        2
+    };
+    let scale = distance.clamp(1, max_scale) as i16;
     let coarse = ranges.coarse.saturating_mul(scale);
     let ranges = Ranges { coarse, ..ranges };
     let rows: Vec<Vec<Tree>> = crate::kernels::encode_simd!(backend, simd => {
         let kernels = Grid { simd, backend };
         let starts = map_rows(pool, sb_rows, |sy| {
-            let start = |sx| quarter_motion(kernels, (current.1, reference.1), (sx, sy), ranges);
+            let start = |sx| {
+                quarter_motion(
+                    kernels,
+                    (current.1, reference.1),
+                    (sx, sy),
+                    ranges,
+                    (distance, far_coarse),
+                )
+            };
             (0..sb_cols).map(start).collect()
         });
         map_rows(pool, sb_rows, |sy| {
@@ -400,19 +476,75 @@ fn quarter_motion<S: Simd>(
     planes: (&Pyramid, &Pyramid),
     (sx, sy): (usize, usize),
     ranges: Ranges,
+    (distance, far_coarse): (u64, bool),
 ) -> Start {
     let mut tree = [Motion::NONE; 85];
     let levels = (planes.0.level(2), planes.1.level(2));
     let origin = [sx, sy].map(|at| (at * SB / 4) as i32);
-    for radius in [0, i32::from(ranges.coarse)] {
-        kernels.scan(
-            levels,
-            (origin[0], origin[1]),
-            SB / 4,
-            ([0, 0], radius),
-            false,
-            &mut tree,
-        );
+    let scaled = i32::from(ranges.coarse);
+    let q_pad_max = (PAD as i32 / 4) - 4;
+    let small_frame = planes.0.level(0).width.min(planes.0.level(0).height) < 256 / 2;
+    if !far_coarse || scaled <= q_pad_max || small_frame || distance <= 2 {
+        for radius in [0, scaled.min(q_pad_max)] {
+            kernels.scan(
+                levels,
+                (origin[0], origin[1]),
+                SB / 4,
+                ([0, 0], radius),
+                (false, false),
+                &mut tree,
+            );
+        }
+    } else {
+        let e_pad_max = (PAD as i32 / 8) - 2;
+        let e_radius = (scaled / 2).clamp(1, e_pad_max);
+        let e_windows: [([i32; 2], i32); 2] = if scaled / 2 > e_pad_max {
+            let mut stree = [Motion::NONE; 85];
+            let s_levels = (planes.0.level(4), planes.1.level(4));
+            let s_origin = [sx, sy].map(|at| ((at * SB) >> 4) as i32 - 2);
+            let r4 = (scaled / 4).clamp(1, 32);
+            kernels.scan(
+                s_levels,
+                (s_origin[0], s_origin[1]),
+                (SB / 16).max(8),
+                ([0, 0], r4),
+                (false, false),
+                &mut stree,
+            );
+            let c4 = doubled(stree[OFFSETS[0]]);
+            [(c4, i32::from(REFINE)), (c4, 0)]
+        } else {
+            [([0, 0], 0), ([0, 0], e_radius)]
+        };
+        let mut etree = [Motion::NONE; 85];
+        let e_levels = (planes.0.level(3), planes.1.level(3));
+        let e_origin = [sx, sy].map(|at| (at * SB / 8) as i32);
+        let count = usize::from(scaled / 2 <= e_pad_max) + 1;
+        for &(centre, radius) in &e_windows[..count] {
+            kernels.scan(
+                e_levels,
+                (e_origin[0], e_origin[1]),
+                SB / 8,
+                (centre, radius),
+                (false, false),
+                &mut etree,
+            );
+        }
+        let coarse_mv = doubled(etree[OFFSETS[0]]);
+        for (centre, radius) in [
+            ([0, 0], 0),
+            ([0, 0], q_pad_max),
+            (coarse_mv, i32::from(REFINE)),
+        ] {
+            kernels.scan(
+                levels,
+                (origin[0], origin[1]),
+                SB / 4,
+                (centre, radius),
+                (false, false),
+                &mut tree,
+            );
+        }
     }
     let near = tree[OFFSETS[1]];
     (near, far_motion(kernels, planes, (sx, sy), near.sad))
@@ -465,7 +597,7 @@ fn far_motion<S: Simd>(
             (origin[0], origin[1]),
             side,
             (centre, radius),
-            true,
+            (true, false),
             &mut tree,
         );
         tree[OFFSETS[(side / 8).ilog2() as usize]]
@@ -505,7 +637,7 @@ fn search_superblock<S: Simd>(
                 origin,
                 SB >> level,
                 (centre, radius),
-                parts,
+                (parts, level == 0),
                 &mut tree,
             );
         }
@@ -540,70 +672,99 @@ fn search_superblock<S: Simd>(
 }
 
 impl<S: Simd> Grid<S> {
-    /// Scores the `side x side` block at `origin` at every vector within
-    /// `radius` of `centre`, in rows of [`WAYS`] positions from the window's
-    /// left edge, and keeps the best of the whole block, and of each sub-block
-    /// with `parts`, in `tree`. It stops when the whole block matches, because no
-    /// later vector is better.
+    /// Scores the `side x side` block at `origin` over `window`, using a
+    /// coarse stride-2 octagon plus `[±2]` refinement at full resolution when
+    /// `radius > 8` and a dense square otherwise.
     fn scan(
         self,
         (current, reference): (&Plane, &Plane),
         (x, y): (i32, i32),
         side: usize,
         (centre, radius): ([i32; 2], i32),
-        parts: bool,
+        (parts, allow_stride2_oct): (bool, bool),
         tree: &mut Tree,
     ) {
         let Some(source) = current.block(x, y, side, side) else {
             return;
         };
-        splot_core::in_scope!(self.simd, {
-            let grid = side / 8;
-            let mut sums = [[0; WAYS]; 85];
-            let groups = (2 * radius + WAYS as i32) / WAYS as i32;
-            let whole = OFFSETS[grid.ilog2() as usize];
-            for dy in -radius..=radius {
-                if tree[whole].sad == 0 {
-                    return;
-                }
-                for group in 0..groups {
-                    let mv = [centre[0] - radius + group * WAYS as i32, centre[1] + dy];
-                    let (Ok(mv_x), Ok(mv_y)) = (i16::try_from(mv[0]), i16::try_from(mv[1])) else {
-                        continue;
+        let grid = side / 8;
+        let whole_size = grid.ilog2() as usize;
+        let whole = OFFSETS[whole_size];
+        let mut sums = [[0u32; WAYS]; 85];
+        let mut scan_window =
+            |win_centre: [i32; 2], win_radius: i32, stride2_oct: bool| -> [i32; 2] {
+                splot_core::in_scope!(self.simd, {
+                    let mut dy = if stride2_oct {
+                        -(win_radius & !1)
+                    } else {
+                        -win_radius
                     };
-                    let Some(candidate) =
-                        reference.block(x + mv[0], y + mv[1], side + WAYS - 1, side)
-                    else {
-                        continue;
-                    };
-                    let blocks = grid * grid;
-                    self.sad8x8_x4(
-                        (source, current.stride),
-                        (candidate, reference.stride),
-                        grid,
-                        &mut sums[..blocks],
-                    );
-                    if parts {
-                        self.keep_best(&sums[..blocks], [mv_x, mv_y], &mut tree[..blocks]);
-                    }
-                    let (mut size, mut cols) = (0, grid);
-                    while cols > 1 {
-                        let (lower, upper) = sums.split_at_mut(OFFSETS[size + 1]);
-                        let blocks = (cols / 2) * (cols / 2);
-                        self.sad_quads(
-                            &lower[OFFSETS[size]..][..cols * cols],
-                            cols,
-                            &mut upper[..blocks],
-                        );
-                        if parts || blocks == 1 {
-                            let best = &mut tree[OFFSETS[size + 1]..][..blocks];
-                            self.keep_best(&upper[..blocks], [mv_x, mv_y], best);
+                    let step = if stride2_oct { 2 } else { 1 };
+                    while dy <= win_radius {
+                        if tree[whole].sad == 0 {
+                            break;
                         }
-                        (size, cols) = (size + 1, cols / 2);
+                        let x_rad = if stride2_oct {
+                            win_radius.min((win_radius * 3) / 2 - dy.abs()).max(0)
+                        } else {
+                            win_radius
+                        };
+                        let groups = (2 * x_rad + WAYS as i32) / WAYS as i32;
+                        for group in 0..groups {
+                            let mv = [
+                                win_centre[0] - x_rad + group * WAYS as i32,
+                                win_centre[1] + dy,
+                            ];
+                            let (Ok(mv_x), Ok(mv_y)) = (i16::try_from(mv[0]), i16::try_from(mv[1]))
+                            else {
+                                continue;
+                            };
+                            let Some(candidate) =
+                                reference.block(x + mv[0], y + mv[1], side + WAYS - 1, side)
+                            else {
+                                continue;
+                            };
+                            let blocks = grid * grid;
+                            self.sad8x8_x4(
+                                (source, current.stride),
+                                (candidate, reference.stride),
+                                grid,
+                                &mut sums[..blocks],
+                            );
+                            if parts || grid == 1 {
+                                self.keep_best(&sums[..blocks], [mv_x, mv_y], &mut tree[..blocks]);
+                            }
+                            let (mut size, mut cols) = (0, grid);
+                            while cols > 1 {
+                                let (lower, upper) = sums.split_at_mut(OFFSETS[size + 1]);
+                                let blocks = (cols / 2) * (cols / 2);
+                                self.sad_quads(
+                                    &lower[OFFSETS[size]..][..cols * cols],
+                                    cols,
+                                    &mut upper[..blocks],
+                                );
+                                if parts || blocks == 1 {
+                                    let start = OFFSETS[size + 1];
+                                    self.keep_best(
+                                        &upper[..blocks],
+                                        [mv_x, mv_y],
+                                        &mut tree[start..][..blocks],
+                                    );
+                                }
+                                (size, cols) = (size + 1, cols / 2);
+                            }
+                        }
+                        dy += step;
                     }
-                }
-            }
-        });
+                });
+                tree[whole].mv.map(i32::from)
+            };
+        if allow_stride2_oct && radius > 8 {
+            let winner = scan_window(centre, radius, true);
+            scan_window(winner, 2, false);
+        } else {
+            scan_window(centre, radius, false);
+        }
     }
 }
 
@@ -898,5 +1059,44 @@ pub(crate) mod tests {
             let valid = blocks.iter().all(|m| m.sad != Motion::NONE.sad);
             assert!(valid, "size {size}");
         }
+    }
+
+    #[test]
+    fn distance_beyond_two_routes_through_coarser_levels() {
+        let config = Config::new(384, 256);
+        let frames = [panned(&config, (160, 0)), panned(&config, (0, 0))];
+        let ranges = Ranges {
+            coarse: 12,
+            full: 4,
+        };
+        let motion = search_pair(&frames, 4, ranges, None);
+        let (cols, blocks) = motion.blocks(3);
+        let found: Vec<_> = (0..blocks.len())
+            .filter(|&i| (0..3).contains(&(i % cols)) && (1..3).contains(&(i / cols)))
+            .map(|i| ((i % cols, i / cols), blocks[i]))
+            .collect();
+        let hits = found.iter().filter(|(_, m)| m.mv == [160, 0]).count();
+        assert_eq!(
+            hits, 6,
+            "expected distance=4 coarse search to recover 160px pan: {found:?}"
+        );
+    }
+
+    #[test]
+    fn region_seeds_aggregates_large_blocks() {
+        let field = FrameMotion::from_fn((4, 4), |size, col, row| {
+            if size < 3 {
+                return Motion::NONE;
+            }
+            Motion {
+                sad: 100 + ((col + row * 4) as u32) * 10,
+                mv: [col as i16 * 4, row as i16 * 2],
+            }
+        });
+        assert_eq!(field.region_seeds((0, 0, 64, 64)), [None; 3]);
+        let [best, median, top_left] = field.region_seeds((0, 0, 256, 256));
+        assert_eq!(top_left.unwrap().mv, [0, 0]);
+        assert_eq!(best.unwrap().mv, [0, 0]);
+        assert_eq!(median.unwrap().mv, [8, 4]);
     }
 }

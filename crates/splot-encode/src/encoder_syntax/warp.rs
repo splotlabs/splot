@@ -45,6 +45,22 @@ impl IntraTileSyntax {
             .warp_options(&leaf.frontier, ref_frame))
     }
 
+    /// Explicit block precisions below frame precision that `WARP_NEWMV` at
+    /// `leaf` can code, finest first; empty when warp `NEWMV` or `enable_flex_mvres` is off.
+    pub(crate) fn warp_newmv_precisions(
+        &self,
+        leaf: &LeafBlock,
+        ref_frame: usize,
+    ) -> Result<Vec<u8>> {
+        if !self
+            .warp_options(leaf, ref_frame)?
+            .is_some_and(|opts| opts.newmv)
+        {
+            return Ok(Vec::new());
+        }
+        self.newmv_precisions(leaf)
+    }
+
     /// The vector a difference of `modes` at `leaf` adds to: the DRL
     /// candidate of a `WARP_NEWMV` at its precision, the candidate vector of a
     /// `WARPMV` at the frame precision.

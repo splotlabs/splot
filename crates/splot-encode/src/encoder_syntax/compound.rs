@@ -105,10 +105,72 @@ impl IntraTileSyntax {
         leaf: &LeafBlock,
         prediction: InterPrediction,
     ) -> Result<[MotionVector; 2]> {
-        let motion = self.motion(leaf, prediction)?;
+        self.inter_mvs_with_prec(leaf, prediction, None)
+    }
+
+    pub(crate) fn inter_mvs_with_prec(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+        compound_precision: Option<u8>,
+    ) -> Result<[MotionVector; 2]> {
+        let motion = self.motion_with_prec(leaf, prediction, compound_precision)?;
         let tile = &mut self.inter_state()?.tile;
         tile.motion_vectors(&leaf.frontier, motion)
             .map_err(|_| EncoderSyntaxError::Unsupported(UNDERIVED))
+    }
+
+    /// Luma prediction SATD of `prediction` at `leaf` with optional compound block precision.
+    pub(crate) fn luma_prediction_satd_with_prec(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+        compound_precision: Option<u8>,
+    ) -> Result<u64> {
+        let motion = self.allowed_motion_with_prec(leaf, prediction, compound_precision)?;
+        let tile = &mut self.inter_state()?.tile;
+        let key = tile
+            .score_key(&leaf.frontier, motion)
+            .map_err(rule("inter prediction"))?;
+        let kept = key.as_ref().and_then(|key| tile.score(key));
+        if let Some(satd) = kept
+            && !cfg!(debug_assertions)
+        {
+            return Ok(satd);
+        }
+        let blocks = self.predict_luma(leaf, motion)?;
+        let satd = self.samples.blocks_satd(&blocks)?;
+        debug_assert_eq!(kept.unwrap_or(satd), satd, "{motion:?}");
+        if let Some(key) = key {
+            self.inter_state()?.tile.keep_score(key, satd);
+        }
+        Ok(satd)
+    }
+
+    /// Plans the inter leaf `leaf` under `prediction` with optional compound block precision.
+    pub(crate) fn plan_inter_leaf_into_with_prec(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+        partition: super::TxPartition,
+        compound_precision: Option<u8>,
+        blocks: &mut Vec<super::TransformBlock>,
+    ) -> Result<()> {
+        let split = self.partitioned_tx_size(leaf, partition)?;
+        let motion = self.allowed_motion_with_prec(leaf, prediction, compound_precision)?;
+        self.plan_motion_leaf(leaf, (motion, None), (partition, split), blocks)
+    }
+
+    /// Prices mode and difference syntax of `prediction` with optional compound block precision.
+    pub(crate) fn price_inter_modes_with_prec(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+        compound_precision: Option<u8>,
+        symbols: &mut crate::rd::coeff_rate::RateSink,
+    ) -> Result<()> {
+        let motion = self.motion_with_prec(leaf, prediction, compound_precision)?;
+        self.price_motion(leaf, motion, symbols)
     }
 
     /// Every `NEAR_NEARMV` DRL index pair of reference pair `refs` that
@@ -180,7 +242,17 @@ impl IntraTileSyntax {
         leaf: &LeafBlock,
         modes: &CompoundModes,
     ) -> Result<[Option<MotionVector>; 2]> {
-        let motion = self.compound_choice(leaf, modes)?;
+        self.compound_bases_with_prec(leaf, modes, None)
+    }
+
+    /// [`Self::compound_bases`] with an explicit compound block `precision`.
+    pub(crate) fn compound_bases_with_prec(
+        &mut self,
+        leaf: &LeafBlock,
+        modes: &CompoundModes,
+        precision: Option<u8>,
+    ) -> Result<[Option<MotionVector>; 2]> {
+        let motion = self.compound_choice_with_prec(leaf, modes, precision)?;
         let tile = &mut self.inter_state()?.tile;
         let underived = |_| EncoderSyntaxError::Unsupported(UNDERIVED);
         let lists = tile.coded_lists(&motion).map_err(underived)?;
@@ -190,20 +262,49 @@ impl IntraTileSyntax {
         Ok([0, 1].map(|list| lists[list].then(|| base[list])))
     }
 
-    /// The decoder's motion syntax of `prediction` at `leaf`.
-    pub(super) fn motion(
+    /// The explicit block precisions a compound `NEWMV` at `leaf` can code,
+    /// finest first; empty when compound or `enable_flex_mvres` is inactive.
+    pub(crate) fn compound_newmv_precisions(&self, leaf: &LeafBlock) -> Result<Vec<u8>> {
+        if !self.compound_allowed(leaf) {
+            return Ok(Vec::new());
+        }
+        self.newmv_precisions(leaf)
+    }
+
+    /// Difference step in `1/8` samples for an optional block `precision`.
+    #[must_use]
+    pub(crate) fn compound_step(&self, precision: Option<u8>) -> i32 {
+        1 << super::MV_PRECISION_EIGHTH_PEL
+            .saturating_sub(precision.unwrap_or_else(|| self.mv_precision()))
+    }
+
+    /// The § 7.12.2.4 `base_list` (`0` or `1`) of `JOINT_NEWMV` for `refs`.
+    pub(crate) fn compound_joint_base_list(&self, refs: (usize, usize)) -> Result<usize> {
+        let (Ok(r0), Ok(r1)) = (i8::try_from(refs.0), i8::try_from(refs.1)) else {
+            return Err(EncoderSyntaxError::Unsupported("compound reference index"));
+        };
+        self.inter_ref()?
+            .tile
+            .joint_base_list((r0, r1))
+            .map(usize::from)
+            .map_err(rule("joint base list"))
+    }
+
+    pub(super) fn motion_with_prec(
         &mut self,
         leaf: &LeafBlock,
         prediction: InterPrediction,
+        compound_precision: Option<u8>,
     ) -> Result<EncoderMotion> {
         Ok(match prediction {
             InterPrediction::Single(modes) => {
                 EncoderMotion::Single(self.single_motion(leaf, modes)?)
             }
             InterPrediction::Compound(modes) => {
-                let mut motion = self.compound_choice(leaf, &modes)?;
+                let mut motion =
+                    self.compound_choice_with_prec(leaf, &modes, compound_precision)?;
                 if motion.y_mode.has_newmv() {
-                    let step = self.mv_step();
+                    let step = self.compound_step(motion.precision);
                     let tile = &mut self.inter_state()?.tile;
                     motion.mvd = tile
                         .compound_mvd(&leaf.frontier, motion, modes.mvs)
@@ -241,6 +342,7 @@ impl IntraTileSyntax {
                     mvd: [MotionVector::default(); 2],
                     jmvd_scale_mode: 0,
                     use_amvd: false,
+                    precision: None,
                     interp: InterpolationFilter::EightTapSharp,
                     use_optflow: false,
                     local_warp: false,
@@ -257,6 +359,15 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         modes: &CompoundModes,
+    ) -> Result<EncoderCompoundMotion> {
+        self.compound_choice_with_prec(leaf, modes, None)
+    }
+
+    fn compound_choice_with_prec(
+        &mut self,
+        leaf: &LeafBlock,
+        modes: &CompoundModes,
+        precision: Option<u8>,
     ) -> Result<EncoderCompoundMotion> {
         let pair = (modes.refs.0, modes.refs.1);
         let coded = i8::try_from(pair.0).and_then(|first| Ok((first, i8::try_from(pair.1)?)));
@@ -287,6 +398,7 @@ impl IntraTileSyntax {
                 0
             },
             use_amvd: modes.amvd && y_mode.has_newmv(),
+            precision: precision.filter(|_| y_mode.has_newmv() && !modes.amvd),
             interp: modes.filter,
             use_optflow: modes.optflow,
             local_warp: modes.local_warp,

@@ -43,7 +43,7 @@ impl TrialCoder<'_, '_> {
             mode,
             drl,
             mv,
-            filter: InterpolationFilter::EightTap,
+            filter: InterpolationFilter::EightTapSharp,
             precision: None,
             amvd: false,
             interintra: None,
@@ -118,14 +118,74 @@ impl TrialCoder<'_, '_> {
                 cheapest = Some((sink.bits, candidate));
             }
         }
-        let Some((_, coded)) = cheapest else {
+        let Some((_, mut coded)) = cheapest else {
             return Ok(None);
         };
+        let mut current_cost = (coded.drl == found.drl).then_some(found_cost);
+        if self.syntax.per_block_mv_precision() {
+            let precisions = self.syntax.newmv_precisions(leaf)?;
+            let frame_base = codable(self.syntax.newmv_base(leaf, coded).map_err(Into::into))?;
+            let mvd_l1 = frame_base.map_or(0, |b| {
+                (found.mv.row - b.row).abs() + (found.mv.col - b.col).abs()
+            });
+            let qindex = self.syntax.qindex();
+            let base_cost = match current_cost {
+                Some(c) => c,
+                None => self
+                    .prediction_cost(leaf, motion, InterPrediction::Single(coded))?
+                    .unwrap_or(u64::MAX),
+            };
+            let mut best = (base_cost, coded);
+            for prec in precisions {
+                if !crate::mvd_interp_search::retain_precision(prec, mvd_l1, qindex) {
+                    continue;
+                }
+                let tmpl = InterModes {
+                    precision: Some(prec),
+                    amvd: false,
+                    ..coded
+                };
+                let Some(base) = codable(self.syntax.newmv_base(leaf, tmpl).map_err(Into::into))?
+                else {
+                    continue;
+                };
+                let step = self.syntax.newmv_step(&tmpl);
+                let (pts, len) = bracket_mv(found.mv, base, Some(step));
+                for &mv in &pts[..len] {
+                    let cand = InterModes { mv, ..tmpl };
+                    if !tip.near.contains(&mv)
+                        && let Some(c) =
+                            self.prediction_cost(leaf, motion, InterPrediction::Single(cand))?
+                        && c < best.0
+                    {
+                        best = (c, cand);
+                        continue;
+                    }
+                    for (dr, dc) in crate::mvd_interp_search::SIGN_PARITY_STEPS {
+                        let alt = MotionVector {
+                            row: mv.row + dr * step,
+                            col: mv.col + dc * step,
+                        };
+                        if tip.near.contains(&alt) {
+                            continue;
+                        }
+                        let cand = InterModes { mv: alt, ..tmpl };
+                        if let Some(c) =
+                            self.prediction_cost(leaf, motion, InterPrediction::Single(cand))?
+                            && c < best.0
+                        {
+                            best = (c, cand);
+                        }
+                    }
+                }
+            }
+            coded = best.1;
+            current_cost = Some(best.0);
+        }
         if !self.preset.tip_amvd || !self.syntax.adaptive_mvd() {
             return Ok(Some(coded));
         }
-        let known_cost = (coded.drl == found.drl).then_some(found_cost);
-        self.tip_amvd_choice(leaf, motion, tip, coded, known_cost)
+        self.tip_amvd_choice(leaf, motion, tip, coded, current_cost)
             .map(Some)
     }
 
@@ -148,6 +208,7 @@ impl TrialCoder<'_, '_> {
         };
         let mut best = (initial_cost, coded);
         let template = InterModes {
+            precision: None,
             amvd: true,
             ..coded
         };

@@ -162,6 +162,7 @@ pub(crate) struct SearchState<'a> {
     block_decoded: &'a TileBlockDecodedState,
     samples: &'a Samples,
     inter: Option<InterSearchState<'a>>,
+    mv_rate: Option<&'a super::mv_rate::MvRateLut>,
     delta_q: super::delta_q::DeltaQ,
     qindex: u32,
 }
@@ -189,6 +190,7 @@ impl IntraTileSyntax {
             block_decoded: &self.recon.block_decoded,
             samples: &self.samples,
             inter: self.inter.as_ref().map(|inter| inter.tile.search_state()),
+            mv_rate: self.inter.as_ref().map(|inter| &inter.mv_rate),
             delta_q: self.delta_q,
             qindex: self.tools.qindex,
         })
@@ -251,6 +253,9 @@ impl IntraTileSyntax {
         (self.delta_q, self.tools.qindex) = (from.delta_q, from.qindex);
         if let (Some(inter), Some(from)) = (&mut self.inter, &from.inter) {
             inter.tile.copy_search_banks(from);
+        }
+        if let (Some(inter), Some(mv_rate)) = (&mut self.inter, from.mv_rate) {
+            inter.mv_rate.clone_from(mv_rate);
         }
         if self.stamps.version != from.stamps.version {
             self.copy_cells(from, whole)?;

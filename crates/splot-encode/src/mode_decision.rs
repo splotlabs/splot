@@ -15,9 +15,9 @@ use core::ops::Range;
 use std::sync::Arc;
 
 use crate::encoder_syntax::{
-    ChromaMode, Dip, Dpcm, EncoderSyntaxError, INTERP_FILTERS, IntraMode, IntraModes,
-    IntraTileSyntax, JMVD_AMVD_SCALE_MODES, LeafBlock, MAX_CFL_ALPHA, Mrl, PartitionNode,
-    SingleMvs, SyntaxSnapshot, TxPartition, WarpModel, tx_log2,
+    ChromaMode, Dip, Dpcm, EncoderSyntaxError, IntraMode, IntraModes, IntraTileSyntax,
+    JMVD_AMVD_SCALE_MODES, LeafBlock, MAX_CFL_ALPHA, Mrl, PartitionNode, SingleMvs, SyntaxSnapshot,
+    TxPartition, WarpModel, tx_log2,
 };
 use splot_recon::InterpolationFilter;
 
@@ -45,9 +45,6 @@ use crate::trace::{ModeOutcome, ModeStage, PartitionOutcome, SearchTrace};
 
 /// The largest `|AngleDeltaY|` (§ 5.20.5.5).
 pub(crate) const MAX_ANGLE_DELTA: i8 = 3;
-/// The four orthogonal unit steps tried when MVD sign derivation rejects a
-/// lattice vector (§ 5.20.7.13).
-const SIGN_PARITY_STEPS: [(i32, i32); 4] = [(0, 1), (0, -1), (1, 0), (-1, 0)];
 /// The best directional modes of the luma shortlist whose MRL lines are ranked.
 const MRL_MODES: usize = 2;
 /// Every MRL line past the adjacent one, without and with the secondary blend.
@@ -117,9 +114,7 @@ thread_local! {
     /// Leaves on this thread that coded a reused intra choice.
     pub(crate) static REUSED_INTRA: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
-/// The compound shortlist prices the syntax of this many times as many of
-/// its lowest-SATD candidates as it keeps.
-const PRICED_COMPOUND_SHARE: usize = 2;
+/// The compound shortlist and `use_refinemv` helpers live in `compound_search.rs`.
 /// A deadzone trial codes the residual of an IntraBC copy with `DCT_DCT`. A
 /// palette or an FSC leaf does not have this loss on text. When one wins, the
 /// full trials decide if the best copy costs at most this many times the
@@ -127,7 +122,7 @@ const PRICED_COMPOUND_SHARE: usize = 2;
 /// and 5 to 8% of the gain.
 const COPY_TRIAL_RATIO: u128 = 3;
 /// One luma sample in `1/8` units.
-const FULL_PEL: i32 = 8;
+pub(crate) const FULL_PEL: i32 = 8;
 /// Luma planes, chroma planes, and all planes of a leaf trial.
 const LUMA: Range<usize> = 0..1;
 const CHROMA: Range<usize> = 1..3;
@@ -137,7 +132,7 @@ const ALL: Range<usize> = 0..3;
 #[derive(Default)]
 pub(crate) struct TrialScratch {
     luma: FastMap<u64, Partition>,
-    scored: Vec<(InterPrediction, u64, Bits)>,
+    scored: Vec<(InterPrediction, Option<u8>, u64, Bits)>,
     leaves: SearchedLeaves,
     modes: md_cache::MdModeCache,
     memo: PartitionMemo<PartitionNode>,
@@ -149,13 +144,13 @@ pub(crate) struct TrialCoder<'a, 'b> {
     pub(crate) coder: &'a mut SourceResidualCoder<'b>,
     pub(crate) preset: &'a PresetParams,
     pub(crate) lambda: Lambda,
-    motion: Option<&'a MotionSearch>,
+    pub(crate) motion: Option<&'a MotionSearch>,
     /// The partition of each node of the coded luma tree, by key, while a
     /// chroma tree is searched.
     luma: FastMap<u64, Partition>,
     /// The luma prediction SATD and mode and filter rate of the inter
     /// candidates of the current leaf whose search measured them.
-    scored: Vec<(InterPrediction, u64, Bits)>,
+    pub(super) scored: Vec<(InterPrediction, Option<u8>, u64, Bits)>,
     /// The intra cells of the primary reference: a leaf that can code inter
     /// and has none near skips the intra search.
     pub(crate) reference_intra: Option<&'a IntraCells>,
@@ -501,7 +496,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
     }
 }
 
-impl<'a> TrialCoder<'a, '_> {
+impl TrialCoder<'_, '_> {
     /// The vectors of `leaf` in each reference, the mask of the references that
     /// its candidates may use, and that of those that get a motion search. Both
     /// keep the reference that the partition was chosen for.
@@ -542,15 +537,28 @@ impl<'a> TrialCoder<'a, '_> {
         Ok((all_mvs, hme_mask, searches))
     }
 
-    /// The vector that the motion search of `leaf` finds in `ref_frame` from
-    /// the whole stack of `mvs`; `None` for a reference outside `searches` and
-    /// for the one that BRU updates.
-    fn search_reference(
+    /// Single-reference primary motion search wrapper for leaf refinement.
+    pub(super) fn search_reference(
+        &mut self,
+        leaf: &LeafBlock,
+        reference: (usize, &SingleMvs),
+        searches: u16,
+    ) -> Result<Option<MotionVector>> {
+        Ok(self
+            .search_reference_drl(leaf, reference, searches)?
+            .map(|(cands, _)| cands[0]))
+    }
+
+    /// The vectors that the motion search of `leaf` finds in `ref_frame` from
+    /// the § 7.12 stack of `mvs` (ranking `new_bases` before ME and trying a
+    /// distant secondary DRL origin when within margin); `None` for a reference
+    /// outside `searches` and for the one that BRU updates.
+    fn search_reference_drl(
         &mut self,
         leaf: &LeafBlock,
         (ref_frame, mvs): (usize, &SingleMvs),
         searches: u16,
-    ) -> Result<Option<MotionVector>> {
+    ) -> Result<Option<([MotionVector; 2], usize)>> {
         let bru = self.syntax.bru_ref() == Some(ref_frame);
         let (Some(motion), false) = (self.motion, bru) else {
             return Ok(None);
@@ -564,29 +572,83 @@ impl<'a> TrialCoder<'a, '_> {
                 seeds.push(mv);
             }
         }
-        let pred = mvs.new_bases.first().copied().unwrap_or_default();
+        let rect = leaf_rect(leaf)?;
+        let drl_cap = self.syntax.drl_count();
+        let (primary_idx, secondary_idx) = crate::mvd_interp_search::select_drl_bases(
+            self.syntax,
+            motion,
+            ref_frame,
+            rect,
+            mvs,
+            drl_cap,
+        )?;
+        let pred = mvs.new_bases.get(primary_idx).copied().unwrap_or_default();
         let seed0 = seeds.first().copied();
         let use_mv_cache = md_cache::staged_md_active(self.preset, self.coder.context);
-        if use_mv_cache && let Some(cached) = self.modes.get_mv(ref_frame, leaf, pred, seed0) {
-            return Ok(Some(cached));
+        let stack_hash = if use_mv_cache {
+            let prec_cfg = u64::from(self.syntax.mv_precision())
+                | (u64::from(self.syntax.per_block_mv_precision()) << 8)
+                | (u64::from(self.syntax.adaptive_mvd()) << 9);
+            md_cache::mvp_stack_hash(mvs, prec_cfg)
+        } else {
+            0
+        };
+        let found0 = if use_mv_cache
+            && let Some(cached) = self.modes.get_mv(ref_frame, leaf, pred, seed0, stack_hash)
+        {
+            cached
+        } else {
+            let mv = motion.search(self.syntax, ref_frame, rect, &seeds, pred)?;
+            if use_mv_cache {
+                self.modes
+                    .record_mv(ref_frame, leaf, pred, seed0, stack_hash, mv);
+            }
+            mv
+        };
+        let mut cands = [found0, MotionVector::default()];
+        let mut len = 1usize;
+        if let Some(sec_idx) = secondary_idx
+            && let Some(&sec_pred) = mvs.new_bases.get(sec_idx)
+        {
+            let found1 = if use_mv_cache
+                && let Some(cached) = self
+                    .modes
+                    .get_mv(ref_frame, leaf, sec_pred, seed0, stack_hash)
+            {
+                cached
+            } else {
+                let mv = motion.search(self.syntax, ref_frame, rect, &seeds, sec_pred)?;
+                if use_mv_cache {
+                    self.modes
+                        .record_mv(ref_frame, leaf, sec_pred, seed0, stack_hash, mv);
+                }
+                mv
+            };
+            if found1 != found0 {
+                cands[1] = found1;
+                len = 2;
+            }
         }
-        let found = motion.search(self.syntax, ref_frame, leaf_rect(leaf)?, &seeds, pred)?;
-        if use_mv_cache {
-            self.modes.record_mv(ref_frame, leaf, pred, seed0, found);
-        }
-        Ok(Some(found))
+        Ok(Some((cands, len)))
     }
 
-    /// The inter candidates of `leaf`: for every reference `GLOBALMV`,
-    /// `NEARMV` of each DRL index, and `NEWMV` with the vector searched from
-    /// the whole § 7.12 stack over the DRL base whose mode and difference
-    /// syntax costs least (candidates with a reference and vector already
-    /// listed are dropped); then, per distinct skip-mode vector pair, the
-    /// skip-DRL index of the lowest exact price, and the compound shortlist.
+    /// The inter candidates of `leaf`: top `K_near` deduplicated
+    /// `GLOBALMV`/`NEARMV` candidates across active references ranked by
+    /// `SATD + rate`, `NEWMV` with multi-DRL ME + post-ME DRL re-selection
+    /// and flexible/AMVD bracketing, `TIP`, `interintra`, `BAWP`, `WARP`,
+    /// `SKIP_MODE`, and the compound shortlist.
     fn inter_candidates(&mut self, leaf: &LeafBlock) -> Result<Vec<LeafChoice>> {
-        let mut out: Vec<((usize, MotionVector), LeafChoice)> = Vec::new();
-        let mut push = |mv: MotionVector, modes: InterModes| {
-            let key = (modes.ref_frame, mv);
+        let mut mvp_pool: Vec<((usize, MotionVector), Bits, InterModes, bool)> = Vec::new();
+        let mut new_pool: Vec<(MotionVector, InterModes)> = Vec::new();
+        let mut out: Vec<((usize, MotionVector, bool), LeafChoice)> = Vec::new();
+        let syntax_global_model = |syntax: &IntraTileSyntax, modes: InterModes| {
+            modes.mode == InterMode::Global && syntax.has_global_model(modes.ref_frame)
+        };
+        let syntax_global_warp = |syntax: &IntraTileSyntax, modes: InterModes| {
+            modes.mode == InterMode::Global && syntax.has_global_warp(modes.ref_frame)
+        };
+        let mut push_choice = |mv: MotionVector, modes: InterModes, is_global_warp: bool| {
+            let key = (modes.ref_frame, mv, is_global_warp);
             if out.iter().all(|&(seen, _)| seen != key) {
                 out.push((key, LeafChoice::inter(InterPrediction::Single(modes))));
             }
@@ -595,6 +657,7 @@ impl<'a> TrialCoder<'a, '_> {
         let mut bases: Vec<(u64, MotionVector, InterModes)> = Vec::new();
         let (all_mvs, hme_mask, searches) = self.search_references(leaf)?;
         let bru_ref = self.syntax.bru_ref();
+        let rect = leaf_rect(leaf)?;
         for (ref_frame, mvs) in all_mvs.into_iter().enumerate() {
             if bru_ref == Some(ref_frame)
                 || (hme_mask != u16::MAX && ref_frame < 16 && (hme_mask >> ref_frame) & 1 == 0)
@@ -613,46 +676,134 @@ impl<'a> TrialCoder<'a, '_> {
                 interintra: None,
                 bawp: None,
             };
-            push(mvs.global, mode(InterMode::Global, 0));
+            let mut add_mvp = |mv: MotionVector, modes: InterModes| -> Result<()> {
+                let is_global = syntax_global_model(self.syntax, modes);
+                let key = (modes.ref_frame, mv);
+                let mut sink = RateSink::adapting();
+                if codable(
+                    self.syntax
+                        .price_inter_modes(leaf, InterPrediction::Single(modes), &mut sink)
+                        .map_err(Into::into),
+                )?
+                .is_none()
+                {
+                    return Ok(());
+                }
+                match mvp_pool.iter_mut().find(|(seen, ..)| *seen == key) {
+                    Some(entry) if !entry.3 && (is_global || sink.bits < entry.1) => {
+                        *entry = (key, sink.bits, modes, is_global);
+                    }
+                    Some(_) => {}
+                    None => mvp_pool.push((key, sink.bits, modes, is_global)),
+                }
+                Ok(())
+            };
+            add_mvp(mvs.global, mode(InterMode::Global, 0))?;
             for (drl, &mv) in mvs.near.iter().enumerate() {
-                push(mv, mode(InterMode::Near, drl));
+                add_mvp(mv, mode(InterMode::Near, drl))?;
             }
-            let found = self.search_reference(leaf, (ref_frame, &mvs), searches)?;
-            searched.push(found);
-            let (Some(motion), Some(found)) = (self.motion, found) else {
+            let found_pair = self.search_reference_drl(leaf, (ref_frame, &mvs), searches)?;
+            let Some((found_cands, found_len)) = found_pair else {
+                searched.push(None);
                 continue;
             };
-            let mut best: Option<(Bits, InterModes)> = None;
-            for (drl, &base) in mvs.new_bases.iter().enumerate() {
-                let modes = InterModes {
-                    mv: snap_mv(found, base, self.syntax.mv_step()),
-                    ..mode(InterMode::New, drl)
+            let Some(motion) = self.motion else {
+                searched.push(None);
+                continue;
+            };
+            let drl_cap = self.syntax.drl_count();
+            let best_new = crate::mvd_interp_search::reselect_single_drl(
+                self.syntax,
+                motion,
+                leaf,
+                rect,
+                (ref_frame, &mvs),
+                &found_cands[..found_len],
+                drl_cap,
+            )?;
+            let Some((best_drl, snapped_mv, _)) = best_new else {
+                searched.push(Some(found_cands[0]));
+                continue;
+            };
+            let raw_found = if found_len > 1
+                && snap_mv(
+                    found_cands[0],
+                    mvs.new_bases[best_drl],
+                    self.syntax.mv_step(),
+                ) != snapped_mv
+            {
+                found_cands[1]
+            } else {
+                found_cands[0]
+            };
+            searched.push(Some(raw_found));
+            let modes = InterModes {
+                mv: snapped_mv,
+                ..mode(InterMode::New, best_drl)
+            };
+            let (coded, alt) = self.mvd_choice(leaf, modes, raw_found, (mvs.global, &mvs.near))?;
+            new_pool.push((coded.mv, coded));
+            if let Some(alt) = alt {
+                new_pool.push((alt.mv, alt));
+            }
+            if (self.preset.warp > 0 || self.preset.interintra || self.preset.bawp)
+                && let Some(cost) = self.newmv_cost(leaf, motion, coded)?
+            {
+                bases.push((cost, raw_found, coded));
+            }
+        }
+        let k_near = match self.preset.fast_me.at(self.coder.context) {
+            0 => 4,
+            1 => 3,
+            _ => 2,
+        };
+        if let Some(motion) = self.motion
+            && !(self.preset.palette || self.preset.fsc)
+            && mvp_pool.len() > k_near
+        {
+            let dims = (rect.2, rect.3);
+            let mut scored_mvp: Vec<(u64, usize)> = Vec::with_capacity(mvp_pool.len());
+            for (idx, &((ref_frame, mv), bits, modes, _)) in mvp_pool.iter().enumerate() {
+                let is_warp = syntax_global_warp(self.syntax, modes);
+                let satd = if is_warp {
+                    luma_prediction_satd(self.syntax, leaf, InterPrediction::Single(modes))?
+                        .unwrap_or(u64::MAX / 2)
+                } else {
+                    motion.prediction_satd(
+                        self.syntax,
+                        &[(ref_frame, mv)],
+                        InterpolationFilter::EightTap,
+                        rect,
+                    )?
                 };
-                let mut sink = RateSink::adapting();
-                self.syntax
-                    .price_single_modes(leaf, (modes, base), &mut sink)?;
-                if best.is_none_or(|(bits, _)| sink.bits < bits) {
-                    best = Some((sink.bits, modes));
+                let cost = satd.saturating_add(motion.satd_bits_cost(dims, bits));
+                scored_mvp.push((cost, idx));
+            }
+            crate::sort_small_by_key(&mut scored_mvp, |&(cost, _)| cost);
+            let mut keep = vec![false; mvp_pool.len()];
+            for (rank, &(_, idx)) in scored_mvp.iter().enumerate() {
+                if rank < k_near || syntax_global_model(self.syntax, mvp_pool[idx].2) {
+                    keep[idx] = true;
                 }
             }
-            if let Some((_, modes)) = best {
-                let (coded, alt) = self.mvd_choice(leaf, modes, found, (mvs.global, &mvs.near))?;
-                push(coded.mv, coded);
-                if let Some(alt) = alt {
-                    push(alt.mv, alt);
-                }
-                if (self.preset.warp > 0 || self.preset.interintra || self.preset.bawp)
-                    && let Some(cost) = self.newmv_cost(leaf, motion, coded)?
-                {
-                    bases.push((cost, found, coded));
+            for (idx, ((_, mv), _, modes, _)) in mvp_pool.into_iter().enumerate() {
+                if keep[idx] {
+                    push_choice(mv, modes, syntax_global_warp(self.syntax, modes));
                 }
             }
+        } else {
+            for ((_, mv), _, modes, _) in mvp_pool {
+                push_choice(mv, modes, syntax_global_warp(self.syntax, modes));
+            }
+        }
+        for (mv, modes) in new_pool {
+            push_choice(mv, modes, false);
         }
         if self.preset.tip > 0 && self.syntax.tip_allowed(leaf)? {
             let ref_frame = self.syntax.reference_count();
             let tip = self.syntax.single_mvs(leaf, ref_frame)?;
             for (drl, &mv) in tip.near.iter().enumerate() {
-                push(
+                push_choice(
                     mv,
                     InterModes {
                         ref_frame,
@@ -665,12 +816,13 @@ impl<'a> TrialCoder<'a, '_> {
                         interintra: None,
                         bawp: None,
                     },
+                    false,
                 );
             }
             if let (true, Some(motion)) = (self.preset.tip_newmv, self.motion)
                 && let Some(modes) = self.tip_newmv(leaf, motion, &tip)?
             {
-                push(modes.mv, modes);
+                push_choice(modes.mv, modes, false);
             }
         }
         crate::sort_small_by_key(&mut bases, |&(cost, ..)| cost);
@@ -775,163 +927,6 @@ impl<'a> TrialCoder<'a, '_> {
         Ok(choices)
     }
 
-    /// The cheapest exact-MV coding of the frame-precision `NEWMV` `modes`
-    /// searched to `found`, plus the winning shifted bracketing candidate when
-    /// a coarser block precision or adaptive-MVD vector beats it in luma SATD
-    /// plus Hadamard-scaled exact mode and difference rate.
-    fn mvd_choice(
-        &mut self,
-        leaf: &LeafBlock,
-        modes: InterModes,
-        found: MotionVector,
-        existing: (MotionVector, &[MotionVector]),
-    ) -> Result<(InterModes, Option<InterModes>)> {
-        let precisions = self.syntax.newmv_precisions(leaf)?;
-        if precisions.is_empty() && !self.syntax.adaptive_mvd() {
-            return Ok((modes, None));
-        }
-        self.mvd_choice_search(leaf, modes, found, &precisions, existing)
-    }
-
-    /// Cold bracketing lattice search for [`Self::mvd_choice`] when flexible
-    /// precision or adaptive MVD is enabled.
-    #[cold]
-    #[inline(never)]
-    fn mvd_choice_search(
-        &mut self,
-        leaf: &LeafBlock,
-        modes: InterModes,
-        found: MotionVector,
-        precisions: &[u8],
-        (global, near): (MotionVector, &[MotionVector]),
-    ) -> Result<(InterModes, Option<InterModes>)> {
-        let Some(motion) = self.motion else {
-            return Ok((modes, None));
-        };
-        let rect = leaf_rect(leaf)?;
-        let rate_scale = crate::kernels::satd_tile(rect.2, rect.3) / 2;
-        let mut satds: Vec<(MotionVector, u64)> = Vec::new();
-        let Some(base_cost) =
-            self.mvd_candidate_cost(leaf, motion, rect, rate_scale, modes, &mut satds)?
-        else {
-            return Ok((modes, None));
-        };
-        let mut best_exact = (base_cost, modes);
-        let mut best = (base_cost, modes);
-        let duplicate = |mv: MotionVector| mv != modes.mv && (mv == global || near.contains(&mv));
-        let mut consider = |cost: u64, candidate: InterModes| {
-            if candidate.mv == modes.mv && cost < best_exact.0 {
-                best_exact = (cost, candidate);
-            }
-            if cost < best.0 {
-                best = (cost, candidate);
-            }
-        };
-        for &precision in precisions {
-            let template = InterModes {
-                precision: Some(precision),
-                amvd: false,
-                ..modes
-            };
-            let Some(base) = codable(self.syntax.newmv_base(leaf, template).map_err(Into::into))?
-            else {
-                continue;
-            };
-            let step = self.syntax.newmv_step(&template);
-            let (points, len) = bracket_mv(found, base, Some(step));
-            let mut tried = Vec::with_capacity(len + SIGN_PARITY_STEPS.len());
-            tried.extend_from_slice(&points[..len]);
-            for &mv in &points[..len] {
-                if duplicate(mv) {
-                    continue;
-                }
-                let candidate = InterModes { mv, ..template };
-                if let Some(cost) =
-                    self.mvd_candidate_cost(leaf, motion, rect, rate_scale, candidate, &mut satds)?
-                {
-                    consider(cost, candidate);
-                    continue;
-                }
-                for (dr, dc) in SIGN_PARITY_STEPS {
-                    let alt = MotionVector {
-                        row: mv.row + dr * step,
-                        col: mv.col + dc * step,
-                    };
-                    if duplicate(alt) || tried.contains(&alt) {
-                        continue;
-                    }
-                    tried.push(alt);
-                    let candidate = InterModes {
-                        mv: alt,
-                        ..template
-                    };
-                    if let Some(cost) = self
-                        .mvd_candidate_cost(leaf, motion, rect, rate_scale, candidate, &mut satds)?
-                    {
-                        consider(cost, candidate);
-                    }
-                }
-            }
-        }
-        if self.syntax.adaptive_mvd() {
-            let template = InterModes {
-                precision: None,
-                amvd: true,
-                ..modes
-            };
-            if let Some(base) = codable(self.syntax.newmv_base(leaf, template).map_err(Into::into))?
-            {
-                let (points, len) = bracket_mv(found, base, None);
-                for &mv in &points[..len] {
-                    if duplicate(mv) {
-                        continue;
-                    }
-                    let candidate = InterModes { mv, ..template };
-                    if let Some(cost) = self
-                        .mvd_candidate_cost(leaf, motion, rect, rate_scale, candidate, &mut satds)?
-                    {
-                        consider(cost, candidate);
-                    }
-                }
-            }
-        }
-        let alt = (best.1.mv != best_exact.1.mv).then_some(best.1);
-        Ok((best_exact.1, alt))
-    }
-
-    /// `SATD + rate_scale * rate` of the `NEWMV` `modes` at `leaf`, caching
-    /// luma prediction SATD per vector; `None` when the leaf cannot code it.
-    fn mvd_candidate_cost(
-        &mut self,
-        leaf: &LeafBlock,
-        motion: &MotionSearch,
-        rect: (usize, usize, usize, usize),
-        rate_scale: u64,
-        modes: InterModes,
-        satds: &mut Vec<(MotionVector, u64)>,
-    ) -> Result<Option<u64>> {
-        let mut sink = RateSink::adapting();
-        let priced = self
-            .syntax
-            .price_inter_modes(leaf, InterPrediction::Single(modes), &mut sink);
-        if codable(priced.map_err(Into::into))?.is_none() {
-            return Ok(None);
-        }
-        let satd = if let Some(&(_, satd)) = satds.iter().find(|&&(mv, _)| mv == modes.mv) {
-            satd
-        } else {
-            let satd = motion.prediction_satd(
-                self.syntax,
-                &[(modes.ref_frame, modes.mv)],
-                InterpolationFilter::EightTap,
-                rect,
-            )?;
-            satds.push((modes.mv, satd));
-            satd
-        };
-        Ok(Some(satd + rate_scale * motion.bits_cost(sink.bits)))
-    }
-
     /// Luma SATD plus the mode, vector and filter rate for a codable `NEWMV`.
     fn newmv_cost(
         &mut self,
@@ -958,66 +953,60 @@ impl<'a> TrialCoder<'a, '_> {
         Ok(Some(satd + rate))
     }
 
-    /// Sets the filter of `prediction` at `leaf`, which reads one, to the
-    /// [`INTERP_FILTERS`] entry whose luma prediction SATD at the decoded
-    /// vectors plus `interp_filter` rate is lowest; ties keep the earlier.
-    fn choose_filter(&mut self, leaf: &LeafBlock, prediction: &mut InterPrediction) -> Result<()> {
-        let Some(motion) = self.motion else {
-            return Ok(());
-        };
-        let dims = leaf.dimensions()?;
-        let mut best: Option<(u64, InterpolationFilter)> = None;
-        for filter in INTERP_FILTERS {
-            let candidate = with_filter(*prediction, filter);
-            let mut sink = RateSink::adapting();
-            if !self
-                .syntax
-                .price_interp_filter(leaf, candidate, &mut sink)?
-            {
-                return Ok(());
-            }
-            let satd = filter_satd(self.syntax, motion, leaf, candidate)?;
-            let cost = satd.unwrap_or(0) + motion.satd_bits_cost(dims, sink.bits);
-            if best.is_none_or(|(best_cost, _)| cost < best_cost) {
-                best = Some((cost, filter));
-            }
-        }
-        if let Some((_, filter)) = best {
-            *prediction = with_filter(*prediction, filter);
-        }
-        Ok(())
-    }
-
-    /// `choice`, the leaf's winner of trial cost `cost`, with the filter of
-    /// [`Self::choose_filter`] when it is an inter leaf that reads
-    /// `interp_filter`. With `interp_filter_search` 2 a filter other than
-    /// the winner's must also lower the trial cost. The state is `start`
-    /// after.
+    /// `choice`, the leaf's winner of trial cost `cost`, refined via two-tier
+    /// interpolation filter search when it is an inter leaf reading
+    /// `interp_filter`. With `interp_filter_search == 1` picks the Tier-1
+    /// SATD winner (with micro-polish on fractional `NEWMV`); with `2`
+    /// confirms top-2 filters in full RD (`txfm` + `TCQ`/`RDOQ`).
     fn refine_filter(
         &mut self,
         leaf: &LeafBlock,
         (cost, choice): (Option<u128>, LeafChoice),
         start: &SyntaxSnapshot,
     ) -> Result<LeafChoice> {
+        let Some(motion) = self.motion else {
+            return Ok(choice);
+        };
         let Some(prediction) = choice
             .inter_pred()
             .filter(|_| self.preset.interp_filter_search > 0)
         else {
             return Ok(choice);
         };
-        let mut picked = prediction;
-        self.choose_filter(leaf, &mut picked)?;
-        let other = LeafChoice::inter(picked);
-        if picked == prediction || self.preset.interp_filter_search < 2 {
-            return Ok(other);
-        }
-        let cost = match cost {
-            Some(cost) => cost,
-            None => self.trial_cost(leaf, choice, ALL, start)?,
+        let Some([first, second]) = crate::mvd_interp_search::rank_filters(
+            self.syntax,
+            motion,
+            leaf,
+            prediction,
+            choice.compound_precision,
+            None,
+        )?
+        else {
+            return Ok(choice);
         };
-        let other_cost = self.trial_cost(leaf, other, ALL, start)?;
+        let c1 = LeafChoice {
+            prediction: crate::tile_writer::LeafPrediction::Inter(first.3),
+            ..choice
+        };
+        if self.preset.interp_filter_search < 2 || second.3 == first.3 {
+            return Ok(c1);
+        }
+        let c2 = LeafChoice {
+            prediction: crate::tile_writer::LeafPrediction::Inter(second.3),
+            ..choice
+        };
+        let mut rd_of = |cand: LeafChoice| -> Result<u128> {
+            if cand == choice
+                && let Some(known) = cost
+            {
+                return Ok(known);
+            }
+            self.trial_cost(leaf, cand, ALL, start)
+        };
+        let j1 = rd_of(c1)?;
+        let j2 = rd_of(c2)?;
         self.syntax.restore(start)?;
-        Ok(if other_cost < cost { other } else { choice })
+        Ok(if j2 < j1 { c2 } else { c1 })
     }
 
     /// The cheaper of the inter or IntraBC `choice` and `choice` with
@@ -1040,456 +1029,6 @@ impl<'a> TrialCoder<'a, '_> {
             ..choice
         };
         self.best(leaf, vec![choice, large], ALL, start)
-    }
-
-    /// Luma SATD of compound candidate `trial` with derived vectors `mvs`
-    /// (the decoder's prediction with `preset.implicit_mask` or `REFINE_ALL`
-    /// optical flow; the plain average otherwise).
-    fn compound_candidate_satd(
-        &mut self,
-        leaf: &LeafBlock,
-        motion: &MotionSearch,
-        trial: CompoundModes,
-        mvs: [MotionVector; 2],
-    ) -> Result<Option<u64>> {
-        let refined = self.coder.opfl_refine_type == crate::gop::REFINE_ALL
-            && codable(
-                self.syntax
-                    .compound_refinements(leaf, trial)
-                    .map_err(Into::into),
-            )?
-            .is_some_and(|(.., refined)| refined);
-        #[cfg(test)]
-        RANKED_REFINED.set({
-            let global = trial.mode == CompoundMode::GlobalGlobal;
-            let [yes, no, global_yes] = RANKED_REFINED.get();
-            [
-                yes + usize::from(refined),
-                no + usize::from(!refined),
-                global_yes + usize::from(refined && global),
-            ]
-        });
-        if self.preset.implicit_mask || refined {
-            let prediction = InterPrediction::Compound(trial);
-            Ok(self.luma_score(leaf, prediction)?.map(|(satd, _)| satd))
-        } else {
-            Ok(Some(motion.prediction_satd(
-                self.syntax,
-                &[(trial.refs.0, mvs[0]), (trial.refs.1, mvs[1])],
-                InterpolationFilter::EightTap,
-                leaf_rect(leaf)?,
-            )?))
-        }
-    }
-
-    /// The motion search of the compounds of `leaf`, `None` where it tries none.
-    fn compound_motion(&self, leaf: &LeafBlock) -> Result<Option<&'a MotionSearch>> {
-        let Some(motion) = self.motion.filter(|_| self.syntax.compound_allowed(leaf)) else {
-            return Ok(None);
-        };
-        let skips = self.preset.compound_candidates == 0
-            || (self.preset.compound_skip_sad > 0 && motion.skips_compound(leaf_rect(leaf)?));
-        Ok((!skips).then_some(motion))
-    }
-
-    /// The `preset.compound_candidates` compound predictions of `leaf` with
-    /// the lowest luma SATD (of the decoder's prediction with
-    /// `preset.implicit_mask`, whose `COMPOUND_AVERAGE` blends with the
-    /// implicit mask, § 7.13.3.14; of the plain average otherwise) plus the
-    /// exact rate of their mode and difference
-    /// syntax, DRL indices included (priced for the [`PRICED_COMPOUND_SHARE`]
-    /// times as many lowest-SATD ones; when `jmvd_scales > 1` or
-    /// `same_ref_modes` is enabled, deduplication and shortlist ranking use
-    /// exact mode rate so cheaper codings replace pricier ones at identical
-    /// vectors and high-rate modes cannot evict low-rate modes), over the
-    /// reference pairs of the first `preset.compound_refs` references (the
-    /// § 7.7 map ranks the closest first). Each pair tries `NEAR_NEARMV` over
-    /// the DRL indices, and a pair of distinct references also
-    /// `GLOBAL_GLOBALMV` and the `NEWMV` modes, `JOINT_NEWMV` with each of
-    /// the first `preset.jmvd_scales` `jmvd_scale_mode` values (locally
-    /// refined when `jmvd_scales > 1`), whose lists take the single-reference
-    /// search results `searched` (one per reference, `None` where the
-    /// reference searched no `NEWMV`). With `preset.same_ref_modes` a
-    /// same-reference pair also tries `NEAR_NEWMV` over the list-0 DRL
-    /// indices and `NEW_NEWMV` with [`Self::same_ref_partner`] (§ 5.20.7.6
-    /// `compound_mode_same_refs`); its `GLOBAL_GLOBALMV` predicts the samples
-    /// of `GLOBALMV` at a higher rate, so it is not tried. With
-    /// `preset.compound_local_warp` each kept `NEW_NEWMV` also enters with
-    /// `use_local_warp`.
-    fn compound_candidates(
-        &mut self,
-        leaf: &LeafBlock,
-        searched: &[Option<MotionVector>],
-        allowed: u16,
-    ) -> Result<Vec<LeafChoice>> {
-        let Some(motion) = self.compound_motion(leaf)? else {
-            return Ok(Vec::new());
-        };
-        let rate_aware = self.preset.jmvd_scales > 1 || self.preset.same_ref_modes;
-        let mut ranked: Vec<(u64, [MotionVector; 2], CompoundModes)> = Vec::new();
-        let mut ranked_rates: Vec<(u64, Bits)> = Vec::new();
-        let bru_ref = self.syntax.bru_ref();
-        for refs in self.syntax.compound_pairs() {
-            if refs.1 >= usize::from(self.preset.compound_refs)
-                || bru_ref.is_some_and(|bru| refs.0 == bru || refs.1 == bru)
-                || (allowed != u16::MAX
-                    && ((refs.0 < 16 && (allowed >> refs.0) & 1 == 0)
-                        || (refs.1 < 16 && (allowed >> refs.1) & 1 == 0)))
-            {
-                continue;
-            }
-            let modes = |mode, drl, mvs| CompoundModes {
-                refs,
-                mode,
-                drl,
-                mvs,
-                jmvd_scale_mode: 0,
-                amvd: false,
-                filter: InterpolationFilter::EightTap,
-                optflow: false,
-                refinemv: false,
-                local_warp: false,
-                blend: CompoundType::default(),
-            };
-            let zero = [MotionVector::default(); 2];
-            let mut derived: Vec<(CompoundModes, Option<[MotionVector; 2]>)> = self
-                .syntax
-                .near_near_mvs(leaf, refs)?
-                .into_iter()
-                .map(|(drl, mvs)| (modes(CompoundMode::NearNear, drl, zero), Some(mvs)))
-                .collect();
-            let mut trials = Vec::new();
-            let found = (searched.get(refs.0), searched.get(refs.1));
-            if refs.0 != refs.1 {
-                trials.push(modes(CompoundMode::GlobalGlobal, [0; 2], zero));
-                if let (Some(&Some(first)), Some(&Some(second))) = found {
-                    for mode in [
-                        CompoundMode::NewNew,
-                        CompoundMode::NearNew,
-                        CompoundMode::NewNear,
-                    ] {
-                        trials.push(modes(mode, [0; 2], [first, second]));
-                    }
-                    if self.preset.jmvd_scales > 1 {
-                        self.push_refined_joint_new(
-                            leaf,
-                            motion,
-                            refs,
-                            [first, second],
-                            &mut trials,
-                        )?;
-                    } else {
-                        for jmvd_scale_mode in 0..self.preset.jmvd_scales {
-                            trials.push(CompoundModes {
-                                jmvd_scale_mode,
-                                ..modes(CompoundMode::JointNew, [0; 2], [first, second])
-                            });
-                        }
-                    }
-                }
-            } else if let (true, Some(&Some(first))) = (self.preset.same_ref_modes, found.0) {
-                for drl in 0..self.syntax.drl_count() {
-                    trials.push(modes(CompoundMode::NearNew, [drl, 0], [first; 2]));
-                }
-                if let Some(partner) = self.same_ref_partner(leaf, motion, refs.0, first)? {
-                    trials.push(modes(CompoundMode::NewNew, [0; 2], [first, partner]));
-                }
-            }
-            if self.preset.compound_amvd && self.syntax.adaptive_mvd() {
-                let mut amvd_input = trials.clone();
-                if refs.0 != refs.1
-                    && self.preset.jmvd_scales > 1
-                    && let (Some(&Some(first)), Some(&Some(second))) = found
-                {
-                    for jmvd_scale_mode in 0..self.preset.jmvd_scales.min(JMVD_AMVD_SCALE_MODES) {
-                        if !amvd_input.iter().any(|t| {
-                            t.mode == CompoundMode::JointNew && t.jmvd_scale_mode == jmvd_scale_mode
-                        }) {
-                            amvd_input.push(CompoundModes {
-                                jmvd_scale_mode,
-                                ..modes(CompoundMode::JointNew, [0; 2], [first, second])
-                            });
-                        }
-                    }
-                }
-                let amvd = self.compound_amvd_trials(leaf, &amvd_input)?;
-                trials.extend(amvd);
-            }
-            derived.extend(trials.into_iter().map(|trial| (trial, None)));
-            for (trial, mvs) in derived {
-                let trial =
-                    if mvs.is_some() || trial.mode == CompoundMode::GlobalGlobal || trial.amvd {
-                        trial
-                    } else {
-                        let Some(InterPrediction::Compound(trial)) = codable(snap_prediction(
-                            self.syntax,
-                            leaf,
-                            InterPrediction::Compound(trial),
-                        ))?
-                        else {
-                            continue;
-                        };
-                        trial
-                    };
-                let mvs = match mvs {
-                    Some(mvs) => mvs,
-                    None => match codable(
-                        self.syntax
-                            .inter_mvs(leaf, InterPrediction::Compound(trial))
-                            .map_err(Into::into),
-                    )? {
-                        Some(mvs) => mvs,
-                        None => continue,
-                    },
-                };
-                #[cfg(test)]
-                if trial.mode == CompoundMode::GlobalGlobal && FORCE_GLOBAL_GLOBAL.get() {
-                    return Ok(vec![LeafChoice::inter(InterPrediction::Compound(trial))]);
-                }
-                if rate_aware {
-                    self.rank_compound_rate_aware(
-                        leaf,
-                        motion,
-                        trial,
-                        mvs,
-                        &mut ranked,
-                        &mut ranked_rates,
-                    )?;
-                    continue;
-                }
-                if ranked.iter().any(|(_, seen, other)| {
-                    *seen == mvs && other.refs == refs && other.amvd == trial.amvd
-                }) {
-                    continue;
-                }
-                let Some(satd) = self.compound_candidate_satd(leaf, motion, trial, mvs)? else {
-                    continue;
-                };
-                ranked.push((satd, mvs, trial));
-            }
-        }
-        let keep = usize::from(self.preset.compound_candidates);
-        crate::sort_small_by_key(&mut ranked, |&(cost, ..)| cost);
-        ranked.truncate(keep * PRICED_COMPOUND_SHARE);
-        let mut priced = Vec::with_capacity(ranked.len());
-        let dims = leaf.dimensions()?;
-        for (mut cost, _, trial) in ranked {
-            if !rate_aware {
-                let mut sink = RateSink::adapting();
-                self.syntax
-                    .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)?;
-                cost += motion.satd_bits_cost(dims, sink.bits);
-            }
-            let optflow_sse = if self.preset.optflow_typed_rank
-                && self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
-            {
-                match self.switchable_optflow(leaf, motion, trial)? {
-                    Some((optflow_cost, sse)) if optflow_cost < cost => {
-                        cost = optflow_cost;
-                        Some(sse)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let (average, typed) = self.typed_variants(leaf, trial, optflow_sse)?;
-            if let Some(best) = typed.iter().map(|&(sse, _)| sse).min() {
-                cost = scaled_cost(cost, best, average);
-            }
-            priced.push((cost, trial, typed));
-        }
-        crate::sort_small_by_key(&mut priced, |&(cost, ..)| cost);
-        priced.truncate(keep);
-        let mut out = Vec::with_capacity(priced.len());
-        for (_, trial, typed) in priced {
-            let local = InterPrediction::Compound(CompoundModes {
-                local_warp: true,
-                filter: InterpolationFilter::EightTap,
-                optflow: false,
-                refinemv: false,
-                blend: CompoundType::default(),
-                ..trial
-            });
-            if self.preset.compound_local_warp
-                && trial.mode == CompoundMode::NewNew
-                && codable(self.syntax.inter_mvs(leaf, local).map_err(Into::into))?.is_some()
-            {
-                out.push(LeafChoice::inter(local));
-            }
-            let trial = self.refined(leaf, motion, trial, &typed)?;
-            #[cfg(test)]
-            let trial = self.forced_type(leaf, trial)?;
-            out.push(LeafChoice::inter(InterPrediction::Compound(trial)));
-        }
-        Ok(out)
-    }
-
-    /// Adaptive-MVD compound trials bracketing each eligible trial's coded
-    /// vector(s) on the AMVD lattice.
-    #[cold]
-    #[inline(never)]
-    fn compound_amvd_trials(
-        &mut self,
-        leaf: &LeafBlock,
-        trials: &[CompoundModes],
-    ) -> Result<Vec<CompoundModes>> {
-        let mut out = Vec::new();
-        for &trial in trials {
-            if trial.mode == CompoundMode::GlobalGlobal
-                || trial.jmvd_scale_mode >= JMVD_AMVD_SCALE_MODES
-            {
-                continue;
-            }
-            let amvd = CompoundModes {
-                amvd: true,
-                ..trial
-            };
-            let Some(bases) = codable(self.syntax.compound_bases(leaf, &amvd).map_err(Into::into))?
-            else {
-                continue;
-            };
-            match bases {
-                [Some(b0), None] => {
-                    let (pts, len) = bracket_mv(trial.mvs[0], b0, None);
-                    for &mv0 in &pts[..len] {
-                        out.push(CompoundModes {
-                            mvs: [mv0, trial.mvs[1]],
-                            ..amvd
-                        });
-                    }
-                }
-                [None, Some(b1)] => {
-                    let (pts, len) = bracket_mv(trial.mvs[1], b1, None);
-                    for &mv1 in &pts[..len] {
-                        out.push(CompoundModes {
-                            mvs: [trial.mvs[0], mv1],
-                            ..amvd
-                        });
-                    }
-                }
-                [Some(b0), Some(b1)] => {
-                    let (p0, n0) = bracket_mv(trial.mvs[0], b0, None);
-                    let (p1, n1) = bracket_mv(trial.mvs[1], b1, None);
-                    for &mv0 in &p0[..n0] {
-                        for &mv1 in &p1[..n1] {
-                            out.push(CompoundModes {
-                                mvs: [mv0, mv1],
-                                ..amvd
-                            });
-                        }
-                    }
-                }
-                [None, None] => {}
-            }
-        }
-        Ok(out)
-    }
-
-    /// With [`FORCED_COMPOUND_TYPES`], `trial` without refinement flags and
-    /// with a wedge, a difference-weighted mask or a `cwp_idx` weight by the
-    /// leaf position, where the block reads it.
-    #[cfg(test)]
-    fn forced_type(&mut self, leaf: &LeafBlock, trial: CompoundModes) -> Result<CompoundModes> {
-        if self.preset.compound_types != FORCED_COMPOUND_TYPES {
-            return Ok(trial);
-        }
-        let base = CompoundModes {
-            optflow: false,
-            refinemv: false,
-            ..trial
-        };
-        let Some(types) = codable(self.syntax.compound_types(leaf, base).map_err(Into::into))?
-        else {
-            return Ok(trial);
-        };
-        let key = leaf.row4() + leaf.col4();
-        let blends = [
-            types.wedge.then_some(CompoundType::Wedge {
-                index: (key % 68) as u8,
-                sign: key % 2 == 1,
-            }),
-            types.masked.then_some(CompoundType::DiffWeighted {
-                inverse: key.is_multiple_of(2),
-            }),
-            types.cwp.is_some().then_some(CompoundType::Average {
-                cwp: 1 + (key % 4) as u8,
-            }),
-        ];
-        Ok((0..3)
-            .find_map(|i| blends[(key + i) % 3])
-            .map_or(trial, |blend| CompoundModes { blend, ..base }))
-    }
-
-    /// `trial` with the `use_optflow` and `use_refinemv` it reads, or one of
-    /// its [`Self::typed_variants`], whose decoder prediction has the least
-    /// luma SATD plus mode and filter rate; each variant is predicted once,
-    /// by the decoder's own refinement and blend.
-    fn refined(
-        &mut self,
-        leaf: &LeafBlock,
-        motion: &MotionSearch,
-        trial: CompoundModes,
-        typed: &[(i64, CompoundModes)],
-    ) -> Result<CompoundModes> {
-        let mut variants = [trial; 7];
-        let mut len = 1;
-        if self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE || self.preset.refinemv {
-            let (reads_optflow, ..) = self.syntax.compound_refinements(leaf, trial)?;
-            if reads_optflow {
-                variants[len] = CompoundModes {
-                    optflow: true,
-                    ..trial
-                };
-                len += 1;
-            }
-            let base = len;
-            for index in 0..base {
-                let variant = variants[index];
-                if self.syntax.compound_refinements(leaf, variant)?.1 {
-                    variants[len] = CompoundModes {
-                        refinemv: true,
-                        ..variant
-                    };
-                    len += 1;
-                }
-            }
-        }
-        for &(_, variant) in typed {
-            if len < variants.len() {
-                variants[len] = variant;
-                len += 1;
-            }
-        }
-        if len == 1 {
-            return Ok(trial);
-        }
-        let dims = leaf.dimensions()?;
-        let mut best = (u64::MAX, trial, 0, Bits::default());
-        for &variant in &variants[..len] {
-            let prediction = InterPrediction::Compound(variant);
-            let Some(satd) = luma_prediction_satd(self.syntax, leaf, prediction)? else {
-                continue;
-            };
-            let mut sink = RateSink::adapting();
-            self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
-            self.syntax
-                .price_interp_filter(leaf, prediction, &mut sink)?;
-            let cost = satd + motion.satd_bits_cost(dims, sink.bits);
-            let cost = if variant.refinemv {
-                cost.saturating_mul(100) / REFINEMV_MARGIN_PCT
-            } else {
-                cost
-            };
-            if cost < best.0 {
-                best = (cost, variant, satd, sink.bits);
-            }
-        }
-        if best.0 < u64::MAX {
-            self.scored
-                .push((InterPrediction::Compound(best.1), best.2, best.3));
-        }
-        Ok(best.1)
     }
 
     /// The `candidates` of `leaf` that survive the preset's MDS0 limits by
@@ -1525,7 +1064,12 @@ impl<'a> TrialCoder<'a, '_> {
                 scored.push(None);
                 continue;
             };
-            let cost = self.prediction_cost(leaf, motion, prediction)?;
+            let cost = self.prediction_cost_with_prec(
+                leaf,
+                motion,
+                prediction,
+                choice.compound_precision,
+            )?;
             scored.push(cost.map(|cost| (candidate_class(prediction), cost)));
         }
         let keep = limits.survivors(&scored);
@@ -1543,22 +1087,50 @@ impl<'a> TrialCoder<'a, '_> {
     /// The luma prediction SATD and mode and filter rate of the inter
     /// `prediction` at `leaf`, measured once per leaf; `None` when the leaf
     /// cannot code it.
-    fn luma_score(
+    pub(super) fn luma_score(
         &mut self,
         leaf: &LeafBlock,
         prediction: InterPrediction,
     ) -> Result<Option<(u64, Bits)>> {
-        if let Some(&(_, satd, bits)) = self.scored.iter().find(|(p, ..)| *p == prediction) {
+        self.luma_score_with_prec(leaf, prediction, None)
+    }
+
+    /// [`Self::luma_score`] with optional explicit compound block precision.
+    pub(super) fn luma_score_with_prec(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+        compound_precision: Option<u8>,
+    ) -> Result<Option<(u64, Bits)>> {
+        if let Some(&(_, _, satd, bits)) = self
+            .scored
+            .iter()
+            .find(|(p, prec, ..)| *p == prediction && *prec == compound_precision)
+        {
             return Ok(Some((satd, bits)));
         }
-        let Some(satd) = self.prediction_satd(leaf, prediction)? else {
+        let Some(satd) = self.prediction_satd_with_prec(leaf, prediction, compound_precision)?
+        else {
             return Ok(None);
         };
         let mut sink = RateSink::adapting();
-        self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
-        self.syntax
-            .price_interp_filter(leaf, prediction, &mut sink)?;
-        self.scored.push((prediction, satd, sink.bits));
+        if codable(
+            self.syntax
+                .price_inter_modes_with_prec(leaf, prediction, compound_precision, &mut sink)
+                .map_err(Into::into),
+        )?
+        .is_none()
+        {
+            return Ok(None);
+        }
+        self.syntax.price_interp_filter_with_prec(
+            leaf,
+            prediction,
+            compound_precision,
+            &mut sink,
+        )?;
+        self.scored
+            .push((prediction, compound_precision, satd, sink.bits));
         Ok(Some((satd, sink.bits)))
     }
 
@@ -1746,18 +1318,6 @@ pub(crate) fn leaf_rect(leaf: &LeafBlock) -> Result<(usize, usize, usize, usize)
     Ok((leaf.col4() * 4, leaf.row4() * 4, w, h))
 }
 
-/// The shortlist cost `cost` of a compound candidate scaled by the ratio of
-/// the squared error `best` of its best compound type to that of its
-/// average, `average`.
-fn scaled_cost(cost: u64, best: i64, average: i64) -> u64 {
-    match (u128::try_from(best), u128::try_from(average)) {
-        (Ok(best), Ok(average)) if average > 0 => {
-            u64::try_from(u128::from(cost) * best / average).unwrap_or(cost)
-        }
-        _ => cost,
-    }
-}
-
 /// Sorts `ranked` by the SATD, lowest first; ties keep their order. Each
 /// closure given to a sort makes a copy of the sort, so all callers share one.
 fn sort_by_satd(ranked: &mut [(u64, IntraModes)]) {
@@ -1773,50 +1333,6 @@ fn candidate_class(prediction: InterPrediction) -> CandidateClass {
         InterPrediction::Compound(_) => CandidateClass::Compound,
     }
 }
-
-/// `prediction` with `interp_filter = filter`.
-pub(crate) fn with_filter(
-    prediction: InterPrediction,
-    filter: InterpolationFilter,
-) -> InterPrediction {
-    match prediction {
-        InterPrediction::Single(modes) => InterPrediction::Single(InterModes { filter, ..modes }),
-        InterPrediction::Compound(modes) => {
-            InterPrediction::Compound(CompoundModes { filter, ..modes })
-        }
-        other @ (InterPrediction::SkipMode { .. } | InterPrediction::Warp(_)) => other,
-    }
-}
-
-/// The luma SATD of `prediction` at `leaf` with its filter. `None` for a
-/// prediction without a filter of its own and for vectors of whole samples,
-/// which every filter predicts alike from a reference of the same size.
-pub(crate) fn filter_satd(
-    syntax: &mut IntraTileSyntax,
-    motion: &MotionSearch,
-    leaf: &LeafBlock,
-    prediction: InterPrediction,
-) -> Result<Option<u64>> {
-    let (refs, count, filter) = match prediction {
-        InterPrediction::Single(modes) => ([modes.ref_frame, 0], 1, modes.filter),
-        InterPrediction::Compound(modes) => ([modes.refs.0, modes.refs.1], 2, modes.filter),
-        InterPrediction::SkipMode { .. } | InterPrediction::Warp(_) => return Ok(None),
-    };
-    let mvs = syntax.inter_mvs(leaf, prediction)?;
-    let lists = &[(refs[0], mvs[0]), (refs[1], mvs[1])][..count];
-    if lists
-        .iter()
-        .all(|&(list, mv)| mv.row % FULL_PEL == 0 && mv.col % FULL_PEL == 0 && !motion.scaled(list))
-    {
-        return Ok(None);
-    }
-    let satd = motion.prediction_satd(syntax, lists, filter, leaf_rect(leaf)?)?;
-    Ok(Some(satd))
-}
-
-/// A `use_refinemv` variant wins only below this percentage of the cost of
-/// the best other variant.
-const REFINEMV_MARGIN_PCT: u64 = 97;
 
 /// `Some` result, `None` for a candidate the leaf cannot code.
 pub(crate) fn codable<T>(result: Result<T>) -> Result<Option<T>> {
@@ -2296,8 +1812,16 @@ impl TrialCoder<'_, '_> {
                 && let Some(motion) = self.motion
             {
                 let mut best: Option<u64> = None;
-                for prediction in inter_choices.iter().filter_map(LeafChoice::inter_pred) {
-                    if let Some(cost) = self.prediction_cost(&leaf, motion, prediction)? {
+                for choice in &inter_choices {
+                    let Some(prediction) = choice.inter_pred() else {
+                        continue;
+                    };
+                    if let Some(cost) = self.prediction_cost_with_prec(
+                        &leaf,
+                        motion,
+                        prediction,
+                        choice.compound_precision,
+                    )? {
                         best = Some(best.map_or(cost, |b| b.min(cost)));
                     }
                 }

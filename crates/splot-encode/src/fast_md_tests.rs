@@ -929,8 +929,13 @@ fn single_pass_codes_every_kind_of_inter_candidate() {
             [true, has_tip_and_optflow, true, has_tip_and_optflow],
             "preset {preset}: {skip} SKIPMODE, {tip} TIP, {compound} compound, {optflow} optical flow"
         );
+        let min_check = if crate::preset::PRESETS[usize::from(preset)].interp_filter_search > 0 {
+            filters.min(second_near).min(second_base)
+        } else {
+            second_near.min(second_base)
+        };
         assert!(
-            filters.min(second_near).min(second_base) > 0,
+            min_check > 0,
             "preset {preset}: {filters} filters, {second_near} second NEARMV, {second_base} second NEWMV base"
         );
     }

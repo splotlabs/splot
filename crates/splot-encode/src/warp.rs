@@ -120,6 +120,7 @@ pub(crate) fn search(
             scorer.refine_delta(options.six_param, level >= 4)?;
             scorer.refine_vector()?;
         }
+        scorer.refine_precision()?;
     }
     let mut scored = scorer.scored;
     crate::sort_small_by_key(&mut scored, |&(cost, ..)| cost);
@@ -179,11 +180,13 @@ impl Scorer<'_, '_> {
                 } else {
                     WARP_CANDIDATES
                 };
-                let base = match self.bases[key] {
+                let base = match self.bases[key].filter(|_| modes.precision.is_none()) {
                     Some(base) => base,
                     None => self.syntax.warp_base(self.leaf, *modes)?,
                 };
-                self.bases[key] = Some(base);
+                if modes.precision.is_none() {
+                    self.bases[key] = Some(base);
+                }
                 modes.mv = Some(snap_mv(target, base, self.syntax.warp_step(modes)));
                 base
             }
@@ -355,6 +358,48 @@ impl Scorer<'_, '_> {
             }
         }
         Ok(moved_any)
+    }
+
+    /// Evaluates coarser `FLEX_MVRES` block precisions for the winning
+    /// `WARP_NEWMV` model when `enable_flex_mvres` is active.
+    fn refine_precision(&mut self) -> Result<()> {
+        if !self.syntax.per_block_mv_precision() {
+            return Ok(());
+        }
+        let Some(&(mut best, _, best_modes)) = self
+            .scored
+            .iter()
+            .filter(|&&(cost, _, modes)| {
+                cost < u64::MAX && modes.model != WarpModel::Candidate && modes.mv.is_some()
+            })
+            .min_by_key(|&&(cost, ..)| cost)
+        else {
+            return Ok(());
+        };
+        let precisions = self
+            .syntax
+            .warp_newmv_precisions(self.leaf, best_modes.ref_frame)?;
+        let mv_target = best_modes.mv.unwrap_or(self.found);
+        let mvd_l1 = self.bases[WARP_CANDIDATES].map_or(0, |b| {
+            (mv_target.row - b.row).abs() + (mv_target.col - b.col).abs()
+        });
+        let qindex = self.syntax.qindex();
+        for prec in precisions {
+            if !crate::mvd_interp_search::retain_precision(prec, mvd_l1, qindex) {
+                continue;
+            }
+            let cand = WarpModes {
+                precision: Some(prec),
+                mv: Some(mv_target),
+                ..best_modes
+            };
+            if let Some(cost) = self.score(cand, best)?
+                && cost < best
+            {
+                best = cost;
+            }
+        }
+        Ok(())
     }
 }
 

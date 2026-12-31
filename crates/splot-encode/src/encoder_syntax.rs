@@ -77,6 +77,7 @@ mod intra;
 mod intra_plan;
 mod intrabc;
 mod mv;
+mod mv_rate;
 mod palette;
 mod parity;
 mod region;
@@ -103,6 +104,7 @@ pub(crate) use intra::LumaModeRates;
 pub use intra::{Dip, IntraModes, Mrl};
 pub(crate) use intrabc::coded_difference;
 pub use intrabc::{IntrabcModes, IntrabcVectors};
+pub(crate) use mv_rate::{MvRateContext, MvRateLut};
 pub use palette::{PALETTE_COLORS, Palette};
 pub use parity::ParityHiding;
 use rollback::CdfJournal;
@@ -1097,7 +1099,7 @@ impl IntraTileSyntax {
         let chroma = seq.general.chroma_format_idc;
         let mut tools = intra::IntraTools::new(seq, core, base_q_idx)?;
         tools.user_qm.clone_from(&start.user_qm);
-        let cdfs = start.cdfs.tile_copy();
+        let mut cdfs = start.cdfs.tile_copy();
         let journal = CdfJournal::new(&cdfs);
         let inter = inter::InterLeafState::new(
             seq,
@@ -1106,6 +1108,7 @@ impl IntraTileSyntax {
             start.temporal.clone(),
             (rows.clone(), cols.clone()),
             (base_q_idx, tools.bit_depth),
+            &mut cdfs,
         )?;
         let delta_q = delta_q::DeltaQ::new(core, base_q_idx, tools.bit_depth);
         let segments = segment::Segments::new(
@@ -1208,6 +1211,12 @@ impl IntraTileSyntax {
             .block_decoded
             .clear_superblock(root.0.r(), root.0.c());
         self.enter_inter_superblock(root.0.r());
+        if root.0.c() > self.tile.1.start
+            && ((root.0.c() - self.tile.1.start) / self.sb_size4).is_multiple_of(4)
+            && let Some(inter) = &mut self.inter
+        {
+            inter.refresh_mv_rate(&mut self.cdfs);
+        }
         self.stamps.begin((root.0.r(), root.0.c()));
         self.begin_delta_q();
     }
@@ -1255,6 +1264,9 @@ impl IntraTileSyntax {
             .map_err(rule("neighbour state"))?;
         if let Some(inter) = &mut self.inter {
             inter.reset_for_row(rows.clone(), cols.clone(), base_q_idx as u32)?;
+            if initial_cdfs.is_some() {
+                inter.refresh_mv_rate(&mut self.cdfs);
+            }
         }
         self.journal.clear();
         self.sdp = SdpPartitionState::default();

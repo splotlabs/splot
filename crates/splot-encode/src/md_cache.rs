@@ -39,6 +39,7 @@ type MvCacheKey = (
     usize,
     MotionVector,
     Option<MotionVector>,
+    u64,
 );
 
 /// Per-superblock mode decision cache for leaf modes and `NEWMV` searches.
@@ -60,6 +61,7 @@ impl MdModeCache {
         leaf: &LeafBlock,
         pred: MotionVector,
         seed0: Option<MotionVector>,
+        mvp_stack_hash: u64,
     ) -> Option<MotionVector> {
         let key = (
             ref_frame,
@@ -68,6 +70,7 @@ impl MdModeCache {
             leaf.block_size(),
             pred,
             seed0,
+            mvp_stack_hash,
         );
         self.mvs.get(&key).copied()
     }
@@ -78,6 +81,7 @@ impl MdModeCache {
         leaf: &LeafBlock,
         pred: MotionVector,
         seed0: Option<MotionVector>,
+        mvp_stack_hash: u64,
         found: MotionVector,
     ) {
         let key = (
@@ -87,6 +91,7 @@ impl MdModeCache {
             leaf.block_size(),
             pred,
             seed0,
+            mvp_stack_hash,
         );
         self.mvs.insert(key, found);
     }
@@ -121,6 +126,21 @@ impl MdModeCache {
         }
         self.entries.insert(leaf.block(), cached);
     }
+}
+
+/// Compact FNV-1a hash of the active MVP stack (`global`, `near`) and precision
+/// configuration for [`MdModeCache`] MV keying.
+pub(crate) fn mvp_stack_hash(mvs: &crate::encoder_syntax::SingleMvs, prec_config: u64) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(PRIME);
+    let mv = |h: u64, v: MotionVector| mix(mix(h, v.row as i64 as u64), v.col as i64 as u64);
+    let mut h = mix(OFFSET, prec_config);
+    h = mv(h, mvs.global);
+    for &v in &mvs.near {
+        h = mv(h, v);
+    }
+    h
 }
 
 /// Whether screen-content coding tools are enabled in `preset`.
@@ -168,5 +188,73 @@ pub(crate) fn effective_newmv_ref_margin(
         (clamped, false)
     } else {
         (margin, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder_syntax::{IntraTileSyntax, SingleMvs};
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+        build_encoder_sequence_header, build_key_frame_header,
+    };
+    use crate::test_support::refs_for;
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+    #[test]
+    fn mv_cache_key_distinguishes_mvp_stack_and_precision_config() {
+        let params = EncoderStreamParams {
+            width: 64,
+            height: 64,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags::default(),
+        };
+        let seq = build_encoder_sequence_header(&params).unwrap();
+        let core = build_key_frame_header(
+            &seq,
+            90,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams::default(),
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let refs = refs_for(&seq);
+        let syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
+        let leaf = syntax.leaf(syntax.superblock_root(0, 0)).unwrap();
+
+        let pred = MotionVector { row: 8, col: 0 };
+        let seed0 = Some(MotionVector { row: 8, col: 0 });
+        let mvs_a = SingleMvs {
+            global: MotionVector { row: 0, col: 0 },
+            near: vec![
+                MotionVector { row: 8, col: 0 },
+                MotionVector { row: 16, col: 0 },
+            ],
+            new_bases: vec![pred],
+            stack: Vec::new(),
+        };
+        let mvs_b = SingleMvs {
+            near: vec![
+                MotionVector { row: 8, col: 0 },
+                MotionVector { row: -24, col: 8 },
+            ],
+            ..mvs_a.clone()
+        };
+        let hash_a = mvp_stack_hash(&mvs_a, 6);
+        let hash_b = mvp_stack_hash(&mvs_b, 6);
+        let hash_c = mvp_stack_hash(&mvs_a, 5);
+        assert_ne!(hash_a, hash_b);
+        assert_ne!(hash_a, hash_c);
+
+        let mut cache = MdModeCache::default();
+        let found_a = MotionVector { row: 12, col: 4 };
+        cache.record_mv(0, &leaf, pred, seed0, hash_a, found_a);
+        assert_eq!(cache.get_mv(0, &leaf, pred, seed0, hash_a), Some(found_a));
+        assert_eq!(cache.get_mv(0, &leaf, pred, seed0, hash_b), None);
+        assert_eq!(cache.get_mv(0, &leaf, pred, seed0, hash_c), None);
     }
 }

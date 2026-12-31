@@ -15,7 +15,7 @@ use crate::mode_decision::TrialCoder;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda, RdCost, symbol_cost};
 use crate::tile_writer::{
-    LeafChoice, ResidualCoder, Result, TileWriterError, TransformDecision, Walk, snap_prediction,
+    LeafChoice, ResidualCoder, Result, TileWriterError, TransformDecision, Walk,
 };
 
 /// Maximum sub-block rectangles in one [`TxPartition`].
@@ -256,6 +256,7 @@ fn predict_for_luma_residual(
     syntax: &mut IntraTileSyntax,
     leaf: &LeafBlock,
     prediction: crate::encoder_syntax::InterPrediction,
+    compound_precision: Option<u8>,
 ) -> Result<Vec<TransformBlock>> {
     let pure_single = matches!(
         prediction,
@@ -267,7 +268,7 @@ fn predict_for_luma_residual(
     if pure_single {
         Ok(syntax.luma_prediction_for_split(leaf, prediction)?)
     } else {
-        Ok(syntax.luma_prediction(leaf, prediction)?)
+        Ok(syntax.luma_prediction_with_prec(leaf, prediction, compound_precision)?)
     }
 }
 
@@ -280,8 +281,13 @@ pub(crate) fn choice_luma_residual(
     out: &mut Vec<i32>,
 ) -> Result<bool> {
     let blocks = if let Some(prediction) = choice.inter_pred() {
-        let prediction = snap_prediction(syntax, leaf, prediction)?;
-        predict_for_luma_residual(syntax, leaf, prediction)?
+        let prediction = crate::tile_writer::snap_leaf_prediction(
+            syntax,
+            leaf,
+            prediction,
+            choice.compound_precision,
+        )?;
+        predict_for_luma_residual(syntax, leaf, prediction, choice.compound_precision)?
     } else if choice.intrabc_modes().is_none() {
         let modes = choice.intra_modes();
         if modes.palette.is_some() || modes.fsc {
@@ -538,8 +544,18 @@ impl TrialCoder<'_, '_> {
             && w.max(h) < 64
             && let Some(prediction) = choice.inter_pred()
         {
-            let prediction = snap_prediction(self.syntax, leaf, prediction)?;
-            let blocks = predict_for_luma_residual(self.syntax, leaf, prediction)?;
+            let prediction = crate::tile_writer::snap_leaf_prediction(
+                self.syntax,
+                leaf,
+                prediction,
+                choice.compound_precision,
+            )?;
+            let blocks = predict_for_luma_residual(
+                self.syntax,
+                leaf,
+                prediction,
+                choice.compound_precision,
+            )?;
             if let Some(tx) = blocks.iter().find(|tx| tx.fills_block) {
                 let quadrants = self.syntax.samples.quadrant_sse(tx)?;
                 let total: u64 = quadrants.iter().sum();

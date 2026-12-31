@@ -152,9 +152,20 @@ impl TrialCoder<'_, '_> {
         motion: &MotionSearch,
         prediction: InterPrediction,
     ) -> Result<Option<u64>> {
+        self.prediction_cost_with_prec(leaf, motion, prediction, None)
+    }
+
+    /// [`Self::prediction_cost`] with optional explicit compound block precision.
+    pub(super) fn prediction_cost_with_prec(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: &MotionSearch,
+        prediction: InterPrediction,
+        compound_precision: Option<u8>,
+    ) -> Result<Option<u64>> {
         let dims = leaf.dimensions()?;
         Ok(self
-            .luma_score(leaf, prediction)?
+            .luma_score_with_prec(leaf, prediction, compound_precision)?
             .map(|(satd, bits)| satd + motion.satd_bits_cost(dims, bits)))
     }
 
@@ -170,23 +181,31 @@ impl TrialCoder<'_, '_> {
             return Ok(None);
         };
         let mut best: Option<u64> = None;
-        for prediction in inter.iter().filter_map(LeafChoice::inter_pred) {
-            if let Some(cost) = self.prediction_cost(leaf, motion, prediction)? {
+        for choice in inter {
+            let Some(prediction) = choice.inter_pred() else {
+                continue;
+            };
+            if let Some(cost) =
+                self.prediction_cost_with_prec(leaf, motion, prediction, choice.compound_precision)?
+            {
                 best = Some(best.map_or(cost, |best| best.min(cost)));
             }
         }
         Ok(best.map(|best| best * (16 + u64::from(margin)) / 16))
     }
 
-    /// The luma SATD of the inter `prediction` at `leaf`; `None` when the leaf
-    /// cannot code it.
-    pub(super) fn prediction_satd(
+    /// The luma SATD of the inter `prediction` at `leaf` with optional explicit
+    /// compound block precision; `None` when the leaf cannot code it.
+    pub(super) fn prediction_satd_with_prec(
         &mut self,
         leaf: &LeafBlock,
         prediction: InterPrediction,
+        compound_precision: Option<u8>,
     ) -> Result<Option<u64>> {
         if let Some((motion, (refs, filter))) = self.motion.zip(self.plain_lists(prediction)) {
-            let mvs = self.syntax.inter_mvs(leaf, prediction);
+            let mvs = self
+                .syntax
+                .inter_mvs_with_prec(leaf, prediction, compound_precision);
             let Some(mvs) = codable(mvs.map_err(Into::into))? else {
                 return Ok(None);
             };
@@ -195,7 +214,11 @@ impl TrialCoder<'_, '_> {
             let satd = motion.prediction_satd(self.syntax, lists, filter, leaf_rect(leaf)?)?;
             return Ok(Some(satd));
         }
-        luma_prediction_satd(self.syntax, leaf, prediction)
+        codable(
+            self.syntax
+                .luma_prediction_satd_with_prec(leaf, prediction, compound_precision)
+                .map_err(Into::into),
+        )
     }
 
     /// The references and the filter of `prediction` when the search only

@@ -17,8 +17,7 @@ fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
 }
 
 /// Fields without an assertion here have measured rows that are not monotone:
-/// `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`, `inter_ddt`,
-/// `mvd_tools`, `mv_traj`, `drl_reorder_always` and `interp_filter_search`. A
+/// `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`, and `inter_ddt`. A
 /// slower row may omit `leaf_refine` where `fast_md` is `0`: after a full leaf
 /// search the refinement gains nothing. Where only the slower row has `fast_md`
 /// `0`, its `intra_modes` and `fast_partition` may search less: the full
@@ -123,6 +122,15 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.same_ref_modes <= slow.same_ref_modes);
         assert!(fast.compound_amvd <= slow.compound_amvd);
         assert!(fast.tip_amvd <= slow.tip_amvd);
+        assert!(fast.drl_reorder_always <= slow.drl_reorder_always);
+        assert!(fast.mv_traj <= slow.mv_traj);
+        assert!(
+            fast.mvd_tools
+                .iter()
+                .zip(slow.mvd_tools)
+                .all(|(&f, s)| f <= s)
+        );
+        assert!(fast.interp_filter_search <= slow.interp_filter_search);
         assert!(fast.warp_interintra <= slow.warp_interintra);
         assert!(fast.compound_local_warp <= slow.compound_local_warp);
         assert!(fast.cdf_carry <= slow.cdf_carry);
@@ -209,13 +217,14 @@ fn every_field_is_monotone_from_slow_to_fast() {
     }
 }
 
-/// The measured placement of the filter search: only the single pass gains
-/// from it (see `ENC-INTERP-FILTER`).
+/// The measured placement of the interpolation filter search across natural and
+/// screen rows.
 #[test]
 fn interp_filter_search_placement() {
+    const NATURAL: [u8; 11] = [2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1];
     for (p, params) in PRESETS.iter().enumerate() {
-        assert_eq!(params.interp_filter_search, u8::from(p >= 8));
-        assert_eq!(SCREEN_PRESETS[p].interp_filter_search, 0);
+        assert_eq!(params.interp_filter_search, NATURAL[p]);
+        assert_eq!(SCREEN_PRESETS[p].interp_filter_search, u8::from(p <= 1));
     }
 }
 
@@ -276,34 +285,33 @@ fn screen_presets_transform_fields_are_monotone() {
     }
 }
 
-/// The measured placement of the MVD tools: `[false, true, true]` at p0 and
-/// p3-p5, off in the other rows (see `ENC-MV-CODING`).
+/// The measured placement of the MVD tools: `[true; 3]` at p0-p3,
+/// `[false, true, true]` at p4-p5, and off in p6-p10.
 #[test]
 fn mvd_tools_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
-        let on = matches!(p, 0 | 3..=5);
-        assert_eq!(params.mvd_tools, [false, on, on]);
+        let expected = match p {
+            0..=3 => [true, true, true],
+            4..=5 => [false, true, true],
+            _ => [false, false, false],
+        };
+        assert_eq!(params.mvd_tools, expected);
     }
 }
 
 /// A tool that adds a symbol to each block of its kind is on only in the rows
-/// that search it on some inter frame: only the full decision tries a coarser
-/// vector precision, and the fast rows try no pair of equal references. p5 is
-/// the exception: with both symbols off its rate grew by 0.37% on three short
-/// clips.
+/// that search it on some inter frame (`fast_md <= 1`), and the fast rows try
+/// no pair of equal references.
 #[test]
 fn tools_with_a_symbol_per_block_are_searched() {
     for (p, (natural, screen)) in PRESETS.iter().zip(&SCREEN_PRESETS).enumerate() {
         assert_eq!(natural.searches_same_ref_pairs(), p <= 4);
         assert_eq!(screen.searches_same_ref_pairs(), p <= 9);
         for params in [natural, screen] {
-            let full_decision = PresetContext::ALL.iter().any(|&at| {
-                at.frame != FrameKind::Key
-                    && (params.fast_md.at(at) == 0
-                        || (params.leaf_refine.at(at) == LeafRefine::All
-                            && params.intra_gate.at(at) == u8::MAX))
-            });
-            assert!(full_decision || params.mvd_tools == [false; 3] || p == 5);
+            let searches_mvd = PresetContext::ALL
+                .iter()
+                .any(|&at| at.frame != FrameKind::Key && params.fast_md.at(at) <= 1);
+            assert!(searches_mvd || params.mvd_tools == [false; 3]);
         }
     }
 }

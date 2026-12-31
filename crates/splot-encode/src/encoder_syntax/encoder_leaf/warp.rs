@@ -62,6 +62,21 @@ impl EncoderInterTile {
             .is_some_and(|tail| tail.allow_warpmv_mode)
     }
 
+    /// Whether `ref_frame` carries a non-identity global motion model.
+    pub(crate) fn has_global_model(&self, ref_frame: usize) -> bool {
+        self.core
+            .inter_tail
+            .as_ref()
+            .filter(|tail| tail.global_motion.use_global_motion)
+            .and_then(|tail| tail.global_motion.references.get(ref_frame))
+            .is_some_and(|m| m.gm_type != splot_core::headers::frame::GmType::Identity)
+    }
+
+    /// Whether `ref_frame` warps `GLOBALMV` blocks (`!force_integer_mv` and non-identity model).
+    pub(crate) fn has_global_warp(&self, ref_frame: usize) -> bool {
+        !effective_force_integer_mv(&self.core) && self.has_global_model(ref_frame)
+    }
+
     /// Whether a non-TIP single-reference block at `frontier` reads `is_warp`.
     pub(crate) fn reads_is_warp(&self, frontier: &DecodeBlockFrontier) -> bool {
         let (n4w, n4h) = block_size4(frontier);

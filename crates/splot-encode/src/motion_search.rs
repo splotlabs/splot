@@ -19,6 +19,7 @@
 //! then score every switchable filter.
 
 mod planes;
+mod subpel;
 
 use std::sync::Arc;
 
@@ -36,6 +37,7 @@ use crate::tile_writer::{Result, TileWriterError};
 
 pub(crate) use planes::MotionRefSlotCache;
 use planes::{BlockMatch, EDGE, MAX_LEVEL, Padded, Rect, SearchPlanes, View};
+pub(crate) use subpel::one_sided_steps;
 
 /// Full samples, in `1/8` units.
 const FULL: i32 = 8;
@@ -94,42 +96,6 @@ fn offset_by(center: MotionVector, (row, col): (i32, i32), step: i32) -> MotionV
 fn cheaper_sides(costs: &[u64]) -> (i32, i32) {
     let side = |at: usize| if costs[at] <= costs[at + 1] { -1 } else { 1 };
     (side(0), side(2))
-}
-
-/// Moves `best` with `probe`, which returns the cost of a vector and keeps the
-/// best one. The first of `steps` probes both sides of each axis and the
-/// diagonal between the cheaper ones. A later step probes one side per axis,
-/// and their diagonal after a gain: the minimum of an axis lies between the
-/// best vector and its cheaper side, so a move turns that side around.
-pub(crate) fn one_sided_steps(
-    steps: &[i32],
-    best: &mut (u64, MotionVector),
-    mut probe: impl FnMut(&mut (u64, MotionVector), MotionVector) -> Result<u64>,
-) -> Result<()> {
-    let mut side = (0, 0);
-    for (index, &step) in steps.iter().enumerate() {
-        let center = best.1;
-        if index == 0 {
-            let mut costs = [0; CARDINAL.len()];
-            for (cost, offset) in costs.iter_mut().zip(CARDINAL) {
-                *cost = probe(best, offset_by(center, offset, step))?;
-            }
-            side = cheaper_sides(&costs);
-        } else {
-            probe(best, offset_by(center, (side.0, 0), step))?;
-            probe(best, offset_by(center, (0, side.1), step))?;
-        }
-        if index == 0 || best.1 != center {
-            probe(best, offset_by(center, side, step))?;
-        }
-        if best.1.row != center.row {
-            side.0 = -side.0;
-        }
-        if best.1.col != center.col {
-            side.1 = -side.1;
-        }
-    }
-    Ok(())
 }
 
 /// A list reference and a vector `(dx, dy)` of whole samples.
@@ -205,10 +171,16 @@ impl MotionSearch {
         let fast_md = preset.fast_md.at(context);
         let build_coarse = fast_me == 0;
         let visible = source.visible_luma()?;
-        let pad = if fast_me >= 3 && !(preset.palette && preset.fsc) {
+        let base_pad = if fast_me >= 3 && !(preset.palette && preset.fsc) {
             usize::try_from(range + 8).unwrap_or(EDGE).min(EDGE)
         } else {
             EDGE
+        };
+        let sb_side = 1usize << preset.max_block_log2.min(8);
+        let pad = if preset.max_block_log2 > 6 {
+            base_pad.max(sb_side / 2 + usize::try_from(range.clamp(0, 256)).unwrap_or(0) + 16)
+        } else {
+            base_pad
         };
         let caches: Vec<_> = (0..syntax.reference_count())
             .map(|ref_frame| ref_caches?.ref_slot_cache(syntax.ref_slot(ref_frame)?))
@@ -361,7 +333,14 @@ impl MotionSearch {
         pred: MotionVector,
         vertical_axis: bool,
     ) -> Result<MotionVector> {
-        self.subpel_refine(syntax, ref_frame, block, mv, pred, (true, vertical_axis))
+        self.subpel_refine_with(
+            syntax,
+            ref_frame,
+            block,
+            (mv, pred),
+            InterpolationFilter::EightTap,
+            (true, vertical_axis),
+        )
     }
 
     /// Whether `block` skips the predictions from two references: one with
@@ -442,8 +421,21 @@ impl MotionSearch {
         block: (usize, usize, usize, usize),
         pred: MotionVector,
     ) -> Option<((i32, i32), u64, u32)> {
+        self.hash_search_cost_with(None, ref_frame, block, pred)
+    }
+
+    pub(crate) fn hash_search_cost_with(
+        &self,
+        mv_rate: Option<(
+            &crate::encoder_syntax::MvRateLut,
+            crate::encoder_syntax::MvRateContext,
+        )>,
+        ref_frame: usize,
+        block: (usize, usize, usize, usize),
+        pred: MotionVector,
+    ) -> Option<((i32, i32), u64, u32)> {
         let index = self.hash_index.as_ref()?;
-        let rate = |col: i32, row: i32| self.rate(MotionVector { row, col }, pred);
+        let rate = |col: i32, row: i32| self.rate_with(mv_rate, MotionVector { row, col }, pred);
         by_depth!(&self.planes, planes => planes.hash_search(index, ref_frame, block, &rate))
     }
 
@@ -458,13 +450,65 @@ impl MotionSearch {
         seeds: &[MotionVector],
         pred: MotionVector,
     ) -> Result<MotionVector> {
+        self.search_with_filter(
+            syntax,
+            ref_frame,
+            block,
+            seeds,
+            pred,
+            InterpolationFilter::EightTap,
+        )
+    }
+
+    /// Filter-aware motion search matching [`Self::search`] while evaluating
+    /// subpel predictions under `filter` (e.g., `EightTapSharp` for
+    /// `OPFL`/`RefineMV`/`TIP`).
+    pub(crate) fn search_with_filter(
+        &self,
+        syntax: &IntraTileSyntax,
+        ref_frame: usize,
+        block: (usize, usize, usize, usize),
+        seeds: &[MotionVector],
+        pred: MotionVector,
+        filter: InterpolationFilter,
+    ) -> Result<MotionVector> {
         let pred_mv = pred;
+        let mv_rate = syntax.mv_rate();
         if ref_frame >= self.reference_count() {
             return Err(TileWriterError::Unsupported("reference index"));
         }
         let open_loop = (self.me_seeds > 0)
             .then(|| self.open_loop_leaf(ref_frame, block))
             .flatten();
+        let region = self
+            .open_loop
+            .get(ref_frame)
+            .and_then(|f| f.as_ref())
+            .filter(|_| self.me_seeds > 0 && (block.2 > 64 || block.3 > 64))
+            .map(|f| f.region_seeds(block));
+        let mut combined_seeds = [MotionVector::default(); 20];
+        let mut combined_len = 0usize;
+        for &s in seeds {
+            if combined_len < combined_seeds.len() && !combined_seeds[..combined_len].contains(&s) {
+                combined_seeds[combined_len] = s;
+                combined_len += 1;
+            }
+        }
+        if let Some(region_seeds) = region {
+            for m in region_seeds.into_iter().flatten() {
+                let mv = MotionVector {
+                    row: i32::from(m.mv[1]) * FULL,
+                    col: i32::from(m.mv[0]) * FULL,
+                };
+                if combined_len < combined_seeds.len()
+                    && !combined_seeds[..combined_len].contains(&mv)
+                {
+                    combined_seeds[combined_len] = mv;
+                    combined_len += 1;
+                }
+            }
+        }
+        let seeds = &combined_seeds[..combined_len];
         if self.fast_me >= 1 || self.fast_md >= 1 {
             let mut fast_seeds = [MotionVector::default(); 16];
             let mut fast_seed_len = 0usize;
@@ -497,7 +541,7 @@ impl MotionSearch {
                             row: (dy * FULL) << coarse,
                             col: (dx * FULL) << coarse,
                         };
-                        Some(u64::from(sad) + self.rate(mv, pred_mv))
+                        Some(u64::from(sad) + self.rate_with(mv_rate, mv, pred_mv))
                     };
                     let open_seeds = open_loop
                         .iter()
@@ -539,13 +583,13 @@ impl MotionSearch {
                     }
                 }
             }
-            let ((dx, dy), vertical_axis, _, exact) = self.fast_fullpel_capped(
+            let ((dx, dy), (vertical_axis, _), _, exact) = self.fast_fullpel_capped(
+                mv_rate,
                 ref_frame,
                 block,
-                &fast_seeds[..fast_seed_len],
+                (&fast_seeds[..fast_seed_len], 16),
                 open_loop.as_ref(),
                 pred,
-                16,
             );
             let mv = MotionVector {
                 row: dy * FULL,
@@ -554,7 +598,14 @@ impl MotionSearch {
             if exact {
                 return Ok(mv);
             }
-            return self.subpel_refine(syntax, ref_frame, block, mv, pred, (true, vertical_axis));
+            return self.subpel_refine_with(
+                syntax,
+                ref_frame,
+                block,
+                (mv, pred),
+                filter,
+                (true, vertical_axis),
+            );
         }
         let (_, _, width, height) = block;
         let coarse = (width.min(height).ilog2().saturating_sub(2) as usize).min(self.max_level());
@@ -569,7 +620,7 @@ impl MotionSearch {
                 row: (dy * FULL) << level,
                 col: (dx * FULL) << level,
             };
-            Some(u64::from(sad) + self.rate(mv, pred))
+            Some(u64::from(sad) + self.rate_with(mv_rate, mv, pred))
         };
         let at_level = |mv: MotionVector, level: usize| {
             let scale = FULL << level;
@@ -591,11 +642,7 @@ impl MotionSearch {
                 let Some((first, row)) = found else {
                     return;
                 };
-                let nearest = MotionVector {
-                    row: (y * FULL) << level,
-                    col: pred_mv.col,
-                };
-                let room = best.0.saturating_sub(self.rate(nearest, pred_mv));
+                let room = best.0;
                 let least = row.iter().copied().min();
                 if least.is_none_or(|sad| u64::from(sad) >= room) {
                     return;
@@ -608,7 +655,7 @@ impl MotionSearch {
                         row: (y * FULL) << level,
                         col: (x * FULL) << level,
                     };
-                    let cost = u64::from(sad) + self.rate(mv, pred_mv);
+                    let cost = u64::from(sad) + self.rate_with(mv_rate, mv, pred_mv);
                     if cost < best.0 {
                         *best = (cost, (x, y));
                     }
@@ -661,16 +708,21 @@ impl MotionSearch {
                 }
             }
         }
-        let best_rate = self.rate(
+        let best_rate = self.rate_with(
+            mv_rate,
             MotionVector {
                 row: best.1.1 * FULL,
                 col: best.1.0 * FULL,
             },
             pred_mv,
         );
-        let mut exact = best.0 <= best_rate;
+        let full_coverage = matches[0]
+            .as_ref()
+            .is_some_and(|matched| by_depth!(matched, m => m.size == (width, height)));
+        let mut exact = full_coverage && best.0 <= best_rate;
         if !exact
-            && let Some((hpos, hcost, hsad)) = self.hash_search_cost(ref_frame, block, pred_mv)
+            && let Some((hpos, hcost, hsad)) =
+                self.hash_search_cost_with(mv_rate, ref_frame, block, pred_mv)
             && hcost <= best.0
         {
             best = (hcost, hpos);
@@ -683,28 +735,33 @@ impl MotionSearch {
         if exact || self.subpel_depth == 0 {
             return Ok(mv);
         }
-        self.subpel_refine(syntax, ref_frame, block, mv, pred, (false, false))
+        self.subpel_refine_with(syntax, ref_frame, block, (mv, pred), filter, (false, false))
     }
 
     /// Full-pel seed evaluation and bounded cardinal diamond refinement at
-    /// level 0 when coarse pyramids are omitted. Returns `((dx, dy), vertical,
-    /// cost, exact)` where `vertical` marks the winning gradient axis for
-    /// level-3 half-pel probing.
+    /// level 0 when coarse pyramids are omitted. Returns `((dx, dy),
+    /// (vertical, full_coverage), cost, exact)` where `vertical` marks the
+    /// winning gradient axis for level-3 half-pel probing and `full_coverage`
+    /// indicates whether the level-0 match covered the entire `block`.
     #[inline(never)]
     fn fast_fullpel_capped(
         &self,
+        mv_rate: Option<(
+            &crate::encoder_syntax::MvRateLut,
+            crate::encoder_syntax::MvRateContext,
+        )>,
         ref_frame: usize,
         block: (usize, usize, usize, usize),
-        seeds: &[MotionVector],
+        (seeds, seed_cap): (&[MotionVector], usize),
         open_loop: Option<&OpenLoopLeaf>,
         pred: MotionVector,
-        seed_cap: usize,
-    ) -> ((i32, i32), bool, u64, bool) {
+    ) -> ((i32, i32), (bool, bool), u64, bool) {
         let (_, _, width, height) = block;
         let decimate = usize::from(self.fast_me >= 3 && height >= 16);
         let Some(matched) = self.block_match(ref_frame, 0, block, 1 << decimate) else {
-            return ((0, 0), false, u64::MAX, false);
+            return ((0, 0), (false, true), u64::MAX, false);
         };
+        let full_coverage = by_depth!(&matched, m => m.size == (width, height));
         let full_sad = |vector| {
             let matched = self.block_match(ref_frame, 0, block, 1)?;
             by_depth!(matched, matched => matched.sad(vector))
@@ -714,7 +771,7 @@ impl MotionSearch {
                 row: dy * FULL,
                 col: dx * FULL,
             };
-            (u64::from(sad) << decimate) + self.rate(mv, pred)
+            (u64::from(sad) << decimate) + self.rate_with(mv_rate, mv, pred)
         };
         let score_sad = |pos: (i32, i32)| -> Option<(u64, u32)> {
             let sad = by_depth!(&matched, matched => matched.sad(pos))?;
@@ -722,6 +779,7 @@ impl MotionSearch {
         };
         let score = |pos: (i32, i32)| -> Option<u64> { score_sad(pos).map(|(cost, _)| cost) };
         let mut best = (u64::MAX, (0, 0));
+        let mut second_best: Option<(u64, (i32, i32))> = None;
         let mut best_sad = u32::MAX;
         let mut seen = [(0i32, 0i32); 16];
         let mut seen_len = 0usize;
@@ -736,11 +794,18 @@ impl MotionSearch {
             }
             seen[seen_len] = pos;
             seen_len += 1;
-            if let Some((cost, sad)) = score_sad(pos)
-                && cost < best.0
-            {
-                best = (cost, pos);
-                best_sad = sad;
+            if let Some((cost, sad)) = score_sad(pos) {
+                if cost < best.0 {
+                    if (best.1.0 - pos.0).abs() + (best.1.1 - pos.1).abs() > 4 {
+                        second_best = (best.0 != u64::MAX).then_some(best);
+                    }
+                    best = (cost, pos);
+                    best_sad = sad;
+                } else if (best.1.0 - pos.0).abs() + (best.1.1 - pos.1).abs() > 4
+                    && second_best.is_none_or(|(sc, _)| cost < sc)
+                {
+                    second_best = Some((cost, pos));
+                }
             }
             true
         };
@@ -779,18 +844,21 @@ impl MotionSearch {
                 }
             }
         }
-        if best_sad == 0 {
+        if best_sad == 0 && full_coverage {
             let exact = decimate == 0 || full_sad(best.1) == Some(0);
             if exact {
-                return (best.1, false, best.0, true);
+                return (best.1, (false, true), best.0, true);
             }
         }
         if (self.fast_me < 2 || (u64::from(best_sad) << decimate) > (width * height) as u64 >> 2)
             && (self.fast_me < 2 || ref_frame == 0 || width.max(height) <= 32)
-            && let Some((hpos, hcost, hsad)) = self.hash_search_cost(ref_frame, block, pred)
+            && let Some((hpos, hcost, hsad)) =
+                self.hash_search_cost_with(mv_rate, ref_frame, block, pred)
         {
             if hsad == 0 {
-                let (full_best_cost, best_exact) = if decimate == 0 {
+                let (full_best_cost, best_exact) = if !full_coverage {
+                    (best.0, false)
+                } else if decimate == 0 {
                     (best.0, best_sad == 0)
                 } else if best.0 == u64::MAX {
                     (u64::MAX, false)
@@ -801,16 +869,16 @@ impl MotionSearch {
                                 row: best.1.1 * FULL,
                                 col: best.1.0 * FULL,
                             };
-                            (u64::from(sad) + self.rate(mv, pred), sad == 0)
+                            (u64::from(sad) + self.rate_with(mv_rate, mv, pred), sad == 0)
                         }
                         None => (u64::MAX, false),
                     }
                 };
                 if best_exact && full_best_cost < hcost {
-                    return (best.1, false, best.0, true);
+                    return (best.1, (false, full_coverage), best.0, full_coverage);
                 }
                 if hcost <= full_best_cost {
-                    return (hpos, false, hcost, true);
+                    return (hpos, (false, full_coverage), hcost, full_coverage);
                 }
             }
             let cand_cost = if decimate == 0 {
@@ -829,7 +897,7 @@ impl MotionSearch {
             || (self.fast_me >= 3
                 && (u64::from(best_sad) << decimate) <= (((width * height) as u64) >> 2))
         {
-            return (best.1, false, best.0, false);
+            return (best.1, (false, full_coverage), best.0, false);
         }
         let origin = best.1;
         let in_range = |(x, y): (i32, i32)| (x - origin.0).abs().max((y - origin.1).abs()) <= limit;
@@ -869,7 +937,65 @@ impl MotionSearch {
             }
             last_costs
         };
-        match self.fast_me {
+        let tz_refine = |best: &mut (u64, (i32, i32)), stride8_scan: bool| {
+            let start = best.1;
+            let mut r = 1i32;
+            let mut stale = 0u8;
+            while r <= limit {
+                let d = (r * 3 + 2) >> 2;
+                let ring = [
+                    (0, r),
+                    (0, -r),
+                    (r, 0),
+                    (-r, 0),
+                    (d, d),
+                    (d, -d),
+                    (-d, d),
+                    (-d, -d),
+                ];
+                let mut improved = false;
+                for (dx, dy) in ring {
+                    let pos = (start.0 + dx, start.1 + dy);
+                    if !in_range(pos) {
+                        continue;
+                    }
+                    if let Some(c) = score(pos)
+                        && c < best.0
+                    {
+                        *best = (c, pos);
+                        improved = true;
+                    }
+                }
+                if improved {
+                    stale = 0;
+                } else {
+                    stale += 1;
+                    if r >= 8 && stale >= 2 {
+                        break;
+                    }
+                }
+                r <<= 1;
+            }
+            if stride8_scan && (best.1.0 - start.0).abs().max((best.1.1 - start.1).abs()) >= 8 {
+                let anchor = best.1;
+                for dy in (-16..=16).step_by(8) {
+                    for dx in (-16..=16).step_by(8) {
+                        let pos = (anchor.0 + dx, anchor.1 + dy);
+                        if in_range(pos)
+                            && let Some(c) = score(pos)
+                            && c < best.0
+                        {
+                            *best = (c, pos);
+                        }
+                    }
+                }
+            }
+            if limit >= 2 {
+                diamond(best, 2, (limit / 2).clamp(1, 8) as usize);
+            }
+            diamond(best, 1, 2);
+        };
+        let result = match self.fast_me {
             1 => {
                 let confident = open_loop
                     .is_some_and(|leaf| leaf.sad <= self.me_seeds.saturating_mul(leaf.samples));
@@ -881,132 +1007,49 @@ impl MotionSearch {
                     }
                     diamond(&mut best, 1, 2);
                 }
-                (best.1, false, best.0, false)
+                (best.1, (false, full_coverage), best.0, false)
             }
             2 => {
                 diamond(&mut best, 1, 3);
-                (best.1, false, best.0, false)
+                (best.1, (false, full_coverage), best.0, false)
             }
             _ => {
-                if self.fast_me < 2 {
+                if self.fast_me == 0 {
                     if best.0 <= (width * height) as u64 {
-                        return (best.1, false, best.0, false);
+                        return (best.1, (false, full_coverage), best.0, false);
                     }
+                    tz_refine(&mut best, true);
+                    (best.1, (false, full_coverage), best.0, false)
                 } else {
                     let area = (width * height) as u64;
                     let thresh = area >> if seed_cap <= 4 { 1 } else { 2 };
                     if (u64::from(best_sad) << decimate) <= thresh {
-                        return (best.1, false, best.0, false);
+                        return (best.1, (false, full_coverage), best.0, false);
                     }
-                }
-                let last_costs = diamond(&mut best, 1, 1);
-                let vertical = if best.1 != origin {
-                    best.1.1 != origin.1
-                } else {
-                    last_costs[0].min(last_costs[1]) < last_costs[2].min(last_costs[3])
-                };
-                (best.1, vertical, best.0, false)
-            }
-        }
-    }
-
-    /// Sub-pixel refinement: full 8-neighbour steps when `!fast`, or the
-    /// `fast_me` patterns when `fast`: at `fast_me` 0 the four directions, with
-    /// the diagonal at the first step, and at `fast_me` 1 [`one_sided_steps`].
-    #[inline(never)]
-    fn subpel_refine(
-        &self,
-        syntax: &IntraTileSyntax,
-        ref_frame: usize,
-        block: (usize, usize, usize, usize),
-        mv: MotionVector,
-        pred: MotionVector,
-        (fast, vertical_axis): (bool, bool),
-    ) -> Result<MotionVector> {
-        if self.subpel_depth == 0 {
-            return Ok(mv);
-        }
-        let filter = if self.fast_me >= 3 && self.fast_md >= 2 {
-            InterpolationFilter::Bilinear
-        } else {
-            InterpolationFilter::EightTap
-        };
-        let steps = [FULL / 2, FULL / 4, FULL / 8];
-        let depth = if !fast || self.fast_me <= 1 {
-            usize::from(self.subpel_depth).min(steps.len())
-        } else {
-            1
-        };
-        let offsets: &[(i32, i32)] = if !fast {
-            &NEIGHBOURS
-        } else if self.fast_me >= 3 {
-            if vertical_axis {
-                &CARDINAL[..2]
-            } else {
-                &CARDINAL[2..]
-            }
-        } else {
-            &CARDINAL
-        };
-        let mut best = (u64::MAX, mv);
-        let decoded = by_depth!(map self.with_decoded(syntax)?, (planes, decoded) => {
-            (planes, decoded, planes.padded(ref_frame)?)
-        });
-        let probe = |best: &mut _, cand| {
-            self.subpel_probe(&decoded, (ref_frame, block, filter, cand), pred, best)
-        };
-        probe(&mut best, mv)?;
-        if fast && self.fast_me == 1 {
-            one_sided_steps(&steps[..depth], &mut best, probe)?;
-        } else {
-            for (index, &step) in steps[..depth].iter().enumerate() {
-                let center = best.1;
-                let mut costs = [u64::MAX; NEIGHBOURS.len()];
-                for (cost, &offset) in costs.iter_mut().zip(offsets) {
-                    *cost = probe(&mut best, offset_by(center, offset, step))?;
-                }
-                if fast && self.fast_me == 0 && index == 0 {
-                    probe(&mut best, offset_by(center, cheaper_sides(&costs), step))?;
+                    let last_costs = diamond(&mut best, 1, 1);
+                    let vertical = if best.1 != origin {
+                        best.1.1 != origin.1
+                    } else {
+                        last_costs[0].min(last_costs[1]) < last_costs[2].min(last_costs[3])
+                    };
+                    return (best.1, (vertical, full_coverage), best.0, false);
                 }
             }
-        }
-        planes::commit_probe();
-        Ok(best.1)
-    }
-
-    #[inline(never)]
-    fn subpel_probe(
-        &self,
-        decoded: &ProbedPlanes<'_>,
-        (ref_frame, block, filter, cand): (
-            usize,
-            (usize, usize, usize, usize),
-            InterpolationFilter,
-            MotionVector,
-        ),
-        pred: MotionVector,
-        best: &mut (u64, MotionVector),
-    ) -> Result<u64> {
-        let (satd, uncached) = if let Some(s) = self.integer_satd(ref_frame, block, cand) {
-            (s, false)
-        } else {
-            by_depth!(decoded, (planes, decoded, padded) => {
-                planes.probe_satd((decoded, padded), (ref_frame, cand), filter, block)
-            })?
         };
-        let cost = satd + self.rate(cand, pred);
-        if cost < best.0 {
-            *best = (cost, cand);
-            planes::promote_probe(uncached);
+        if self.fast_me == 0
+            && let Some(mut alt) = second_best.filter(|&(sc, _)| sc <= best.0 + (best.0 >> 2) + 64)
+        {
+            diamond(&mut alt, 1, 2);
+            if alt.0 < result.2 {
+                return (alt.1, (false, full_coverage), alt.0, false);
+            }
         }
-        Ok(cost)
+        result
     }
 
     /// Fast motion search for `fast_md >= 2`: integer diamond followed by
-    /// Bilinear+SAD subpel probing, returning `(mv, best_sad_with_rate)`: the
-    /// four directions and the two positions beside the winning one, or at
-    /// `fast_me` 3 half samples along the winning gradient axis. Skips subpel refinement if `fullpel_cost`
-    /// already exceeds `cutoff_cost` by more than 25%.
+    /// Bilinear+SAD subpel probing, returning `(mv, best_sad_with_rate)`. Skips
+    /// subpel refinement if `fullpel_cost` already exceeds `cutoff_cost` by > 25%.
     pub(crate) fn search_fast_sad_cost(
         &self,
         syntax: &IntraTileSyntax,
@@ -1015,6 +1058,27 @@ impl MotionSearch {
         seeds: &[MotionVector],
         pred: MotionVector,
         cutoff_cost: u64,
+    ) -> Result<(MotionVector, u64)> {
+        self.search_fast_sad_cost_with_filter(
+            syntax,
+            ref_frame,
+            block,
+            seeds,
+            (pred, cutoff_cost),
+            InterpolationFilter::EightTap,
+        )
+    }
+
+    /// Filter-aware [`Self::search_fast_sad_cost`], preserving `filter` (e.g.,
+    /// `EightTapSharp`) during 1/8-pel SATD tie-breaking.
+    pub(crate) fn search_fast_sad_cost_with_filter(
+        &self,
+        syntax: &IntraTileSyntax,
+        ref_frame: usize,
+        block: (usize, usize, usize, usize),
+        seeds: &[MotionVector],
+        (pred, cutoff_cost): (MotionVector, u64),
+        filter: InterpolationFilter,
     ) -> Result<(MotionVector, u64)> {
         let open_loop = self.open_loop_leaf(ref_frame, block);
         if ref_frame >= self.reference_count() {
@@ -1030,8 +1094,16 @@ impl MotionSearch {
         } else {
             6
         };
-        let (fullpel, vertical_axis, mut fullpel_cost, exact) =
-            self.fast_fullpel_capped(ref_frame, block, seeds, open_loop.as_ref(), pred, seed_cap);
+        let mv_rate_ctx = syntax.mv_rate();
+        let (fullpel, (vertical_axis, full_coverage), mut fullpel_cost, exact) = self
+            .fast_fullpel_capped(
+                mv_rate_ctx,
+                ref_frame,
+                block,
+                (seeds, seed_cap),
+                open_loop.as_ref(),
+                pred,
+            );
         let mv = MotionVector {
             row: fullpel.1 * FULL,
             col: fullpel.0 * FULL,
@@ -1039,8 +1111,11 @@ impl MotionSearch {
         if exact {
             return Ok((mv, fullpel_cost));
         }
-        if self.fast_me >= 3 && block.3 >= 16 && block.3.is_multiple_of(2) {
-            let mv_rate = self.rate(mv, pred);
+        if !full_coverage && fullpel_cost != u64::MAX {
+            let mv_rate = self.rate_with(mv_rate_ctx, mv, pred);
+            fullpel_cost = self.mv_sad_strided(syntax, ref_frame, block, mv, 1)? + mv_rate;
+        } else if self.fast_me >= 3 && block.3 >= 16 && block.3.is_multiple_of(2) {
+            let mv_rate = self.rate_with(mv_rate_ctx, mv, pred);
             if fullpel_cost == mv_rate {
                 fullpel_cost = self.mv_sad_strided(syntax, ref_frame, block, mv, 1)? + mv_rate;
             }
@@ -1054,91 +1129,9 @@ impl MotionSearch {
             ref_frame,
             block,
             (mv, pred),
-            vertical_axis,
-            fullpel_cost,
+            (vertical_axis, fullpel_cost),
+            filter,
         )
-    }
-
-    #[inline(never)]
-    fn fast_subpel_sad(
-        &self,
-        syntax: &IntraTileSyntax,
-        ref_frame: usize,
-        block: (usize, usize, usize, usize),
-        (mut mv, pred): (MotionVector, MotionVector),
-        vertical_axis: bool,
-        fullpel_cost: u64,
-    ) -> Result<(MotionVector, u64)> {
-        let mut best_cost = if fullpel_cost != u64::MAX {
-            fullpel_cost
-        } else {
-            self.subpel_sad_cost(syntax, ref_frame, block, mv, pred)?
-        };
-        if self.subpel_depth == 0 || (self.fast_me >= 3 && self.hash_index.is_some()) {
-            return Ok((mv, best_cost));
-        }
-        let row_step = if self.fast_me >= 3 { 2 } else { 1 };
-        let mut step = FULL / 2;
-        let leaf_ref = syntax.ref_backward_mask() != 0;
-        let max_depth = if self.fast_me >= 3 && (leaf_ref || block.2.min(block.3) >= 32) {
-            1
-        } else {
-            self.subpel_depth.min(2)
-        };
-        let offsets: &[(i32, i32)] =
-            if self.fast_me >= 3 && (leaf_ref || block.2.min(block.3) >= 32) {
-                if vertical_axis {
-                    &CARDINAL[..2]
-                } else {
-                    &CARDINAL[2..]
-                }
-            } else {
-                &CARDINAL
-            };
-        for depth in 0..max_depth {
-            let center = mv;
-            for pair in offsets.as_chunks::<2>().0 {
-                let halves = if depth == 0 {
-                    let vertical = pair[0].1 == 0;
-                    by_depth!(&self.planes, planes => planes.half_sads(ref_frame, block, center, vertical, row_step))
-                } else {
-                    None
-                };
-                for (side, &(dr, dc)) in pair.iter().enumerate() {
-                    let candidate = MotionVector {
-                        row: center.row + dr * step,
-                        col: center.col + dc * step,
-                    };
-                    let cost = match halves {
-                        Some(sads) => sads[side] + self.rate(candidate, pred),
-                        None => self.subpel_sad_cost(syntax, ref_frame, block, candidate, pred)?,
-                    };
-                    if cost < best_cost {
-                        (best_cost, mv) = (cost, candidate);
-                    }
-                }
-            }
-            if self.fast_me < 3 && mv != center {
-                let beside = |d: i32| {
-                    let (row, col) = if mv.row == center.row {
-                        (mv.row + d, mv.col)
-                    } else {
-                        (mv.row, mv.col + d)
-                    };
-                    MotionVector { row, col }
-                };
-                for candidate in [beside(-step), beside(step)] {
-                    let cost = self.subpel_sad_cost(syntax, ref_frame, block, candidate, pred)?;
-                    if cost < best_cost {
-                        (best_cost, mv) = (cost, candidate);
-                    }
-                }
-            }
-            if depth == 0 && step >= 2 {
-                step /= 2;
-            }
-        }
-        Ok((mv, best_cost))
     }
 
     /// Direct luma SAD of `mv` against `ref_frame`, which has the brightness of
@@ -1197,7 +1190,7 @@ impl MotionSearch {
     ) -> Result<u64> {
         let row_step = if self.fast_me >= 3 { 2 } else { 1 };
         let sad = self.mv_sad_strided(syntax, ref_frame, block, mv, row_step)?;
-        Ok(sad + self.rate(mv, pred))
+        Ok(sad + self.rate_with(syntax.mv_rate(), mv, pred))
     }
 
     /// SATD of the luma prediction of the block with `filter` from the one or
@@ -1216,7 +1209,8 @@ impl MotionSearch {
         {
             return Ok(satd);
         }
-        if (filter == InterpolationFilter::Bilinear || self.fast_me >= 3)
+        if (filter == InterpolationFilter::Bilinear
+            || (self.fast_me >= 3 && filter != InterpolationFilter::EightTapSharp))
             && let Some(satd) =
                 by_depth!(&self.planes, planes => planes.bilinear_satd(lists, block)?)
         {
@@ -1234,7 +1228,7 @@ impl MotionSearch {
 
     /// The cost of `bits` in SAD units.
     pub(crate) fn bits_cost(&self, bits: Bits) -> u64 {
-        (bits.0 * self.sad_lambda_q8) >> 16
+        bits.0.saturating_mul(self.sad_lambda_q8) >> 16
     }
 
     /// The cost of one bit in SAD units, in Q8.
@@ -1268,12 +1262,50 @@ impl MotionSearch {
         by_depth!(&self.planes, planes => planes.integer_satd(ref_frame, block, mv))
     }
 
-    /// Full-pel and subpel probes share this approximate SAD penalty of two
-    /// bits per binary order of the joint difference in `NEWMV` steps.
-    pub(crate) fn rate(&self, mv: MotionVector, pred: MotionVector) -> u64 {
+    /// Full-pel and subpel probes share this `0.5x` SAD-domain MV rate cost
+    /// (`sqrt(lambda)/2`) from the tile-cached [`MvRateLut`] when available,
+    /// falling back to a compact shell formula without syntax.
+    pub(crate) fn rate_with(
+        &self,
+        mv_rate: Option<(
+            &crate::encoder_syntax::MvRateLut,
+            crate::encoder_syntax::MvRateContext,
+        )>,
+        mv: MotionVector,
+        pred: MotionVector,
+    ) -> u64 {
+        if let Some((lut, ctx)) = mv_rate {
+            let cost = self.bits_cost(lut.mvd_bits(mv, pred, ctx.frame_precision, ctx));
+            return if self.fast_md < 3 { cost >> 1 } else { cost };
+        }
+        self.rate(mv, pred)
+    }
+
+    /// Exact `1.0x` SAD-domain MV bit cost from the tile-cached [`MvRateLut`]
+    /// (for SATD/mode-decision scoring where `satd_tile` restores RD units).
+    pub(crate) fn exact_rate_with(
+        &self,
+        mv_rate: Option<(
+            &crate::encoder_syntax::MvRateLut,
+            crate::encoder_syntax::MvRateContext,
+        )>,
+        mv: MotionVector,
+        pred: MotionVector,
+    ) -> u64 {
+        if let Some((lut, ctx)) = mv_rate {
+            return self.bits_cost(lut.mvd_bits(mv, pred, ctx.frame_precision, ctx));
+        }
+        self.rate(mv, pred)
+    }
+
+    pub(super) fn rate_raw_bits(&self, mv: MotionVector, pred: MotionVector) -> u64 {
         let shell = ((mv.row - pred.row).unsigned_abs() + (mv.col - pred.col).unsigned_abs())
             / self.mv_step;
-        self.bits_cost(Bits(2 * u64::from(log2_q8(shell + 1)) + 256))
+        2 * u64::from(log2_q8(shell + 1)) + 256
+    }
+
+    pub(crate) fn rate(&self, mv: MotionVector, pred: MotionVector) -> u64 {
+        self.bits_cost(Bits(self.rate_raw_bits(mv, pred)))
     }
 }
 
@@ -1723,7 +1755,8 @@ mod tests {
         let block = (16, 16, 16, 16);
         let zero = MotionVector::default();
         let fullpel = |search: &MotionSearch, block, open: Option<&OpenLoopLeaf>| {
-            let (vector, vertical, ..) = search.fast_fullpel_capped(0, block, &[], open, zero, 16);
+            let (vector, (vertical, _), ..) =
+                search.fast_fullpel_capped(None, 0, block, (&[], 16), open, zero);
             (vector, vertical)
         };
 
@@ -2275,5 +2308,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sb256_edge_search_on_short_frame() {
+        use crate::gop::{frame_tools, plan};
+        use crate::headers::FrameFilterParams;
+        use crate::intra_frame::IntraFrameCoder;
+        use crate::preset::{Levels, PRESETS};
+        use crate::tile_writer::KeyFrameTileWriter;
+
+        let mut cfg = crate::Config::new(264, 136);
+        cfg.rate_control = crate::RateControlMode::ConstantQp { qp: 120 };
+        let preset = PresetParams {
+            max_block_log2: 8,
+            sb256_min_height: 64,
+            min_block_log2: Levels::all(8),
+            ..PRESETS[9]
+        };
+        let mut coder = IntraFrameCoder::with_preset(&cfg, &preset).unwrap();
+        let frames = crate::test_support::moving_frames(&cfg, 2);
+        let [f0, f1] = [&frames[0], &frames[1]];
+        coder.encode_frame(f0, &plan(0, cfg.keyint), 120).unwrap();
+        let context = PresetContext::default();
+        let tools = frame_tools((&preset, context), &coder.tiles, 120);
+        let core = plan(1, cfg.keyint)
+            .header(
+                &coder.sequence,
+                &coder.state.references,
+                120,
+                &FrameFilterParams::default(),
+                tools,
+            )
+            .unwrap();
+        let writer =
+            KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
+        let syntax = writer.syntax();
+        let source = Source::for_tile(f1, cfg.chroma, syntax);
+        let lambda = Lambda::from_qindex(120, cfg.bit_depth).unwrap();
+        let ms = MotionSearch::new(syntax, &source, (&preset, context), lambda, Vec::new())
+            .unwrap()
+            .unwrap();
+        let block = (0, 0, 256, 256);
+        assert!(ms.block_match(0, 0, block, 1).is_some());
+        let (_, cost) = ms
+            .search_fast_sad_cost(syntax, 0, block, &[], MotionVector::default(), u64::MAX)
+            .unwrap();
+        assert!(
+            cost < u64::MAX,
+            "256x256 short-frame ME must stay non-empty"
+        );
     }
 }

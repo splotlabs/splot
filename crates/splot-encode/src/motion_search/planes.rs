@@ -96,9 +96,11 @@ impl<T: ReconSample> Pyramid<T> {
     ) -> Self {
         let coarse = build_coarse.then(|| {
             let read = matched.as_ref().map_or(&*full, |(plane, _)| plane);
+            let half_pad = (full.pad >> 1) + 4;
+            let quarter_pad = (full.pad >> 2) + 4;
             crate::kernels::encode_simd!(backend,simd => {
-                let half = read.halved(simd, (EDGE >> 1) + 4);
-                let quarter = half.halved(simd, (EDGE >> 2) + 4);
+                let half = read.halved(simd, half_pad);
+                let quarter = half.halved(simd, quarter_pad);
                 [half, quarter]
             })
         });
@@ -231,7 +233,7 @@ pub(super) struct BlockMatch<'a, T> {
     /// The step between the rows of the reference that the SAD compares.
     stride: usize,
     corner: (i32, i32),
-    size: (usize, usize),
+    pub(super) size: (usize, usize),
     /// The compared rows only.
     dims: BlockDims,
 }
@@ -453,7 +455,15 @@ impl<T: ReconSample> SearchPlanes<T> {
         let reference = self.references.get(ref_frame)?.level(level)?;
         let source = self.source.level(level)?;
         let corner = ((left >> level) as i32, (top >> level) as i32);
-        let size = (width >> level, height >> level);
+        let mut size = (width >> level, height >> level);
+        let max_w = (reference.width + reference.pad).saturating_sub(corner.0.max(0) as usize);
+        let max_h = (reference.height + reference.pad).saturating_sub(corner.1.max(0) as usize);
+        while size.0 >= 8 && size.0 > max_w {
+            size.0 >>= 1;
+        }
+        while size.1 >= 8 * step.max(1) && size.1 > max_h {
+            size.1 >>= 1;
+        }
         let samples = source.block(corner.0, corner.1, size.0, size.1)?;
         Some(BlockMatch {
             backend: self.backend,
