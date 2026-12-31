@@ -996,7 +996,7 @@ pub struct IntraTileSyntax {
     coeff: TileCoeffContextState,
     mi_sizes: TileMiSizeState,
     intra_facts: TileIntraFactsState,
-    inter: Option<inter::InterLeafState>,
+    inter: Option<Box<inter::InterLeafState>>,
     journal: CdfJournal,
     stamps: search_state::Stamps,
     spare: rollback::Spare,

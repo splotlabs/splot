@@ -413,7 +413,7 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
     let (seq, _) = headers(&coded.temporal_unit);
     assert_eq!(seq.filter.disable_loopfilters_across_tiles, tiled);
     let view = seq.clone();
-    let (_, start, ..) = coded.reference.unwrap();
+    let (_, start, ..) = *coded.reference.unwrap();
     let mut recon = by_depth!(map coded.recon, recon => recon.into_inner().unwrap());
     let cases = [
         ccso_plane((false, 2, false), (1, 0, 3), |k| ((k * 5 + 3) % 8) as u8),

@@ -113,15 +113,15 @@ pub(crate) struct CodedFrame {
     /// The display index of the frame's plan.
     pub(crate) display_index: u64,
     /// What [`IntraFrameCoder::commit`] stores.
-    pub(crate) reference: Option<CodedReference>,
+    pub(crate) reference: Option<Box<CodedReference>>,
     /// What the slots keep of `reference`, which it took.
     pub(crate) settled: Option<Arc<crate::coded_state::SlotFrame>>,
     /// The header of a `TIP_FRAME_AS_OUTPUT` frame, which
     /// [`IntraFrameCoder::commit`] records in place of `reference`.
-    pub(crate) tip_output: Option<FrameHeaderCore>,
+    pub(crate) tip_output: Option<Box<FrameHeaderCore>>,
     /// The header and layers of a whole-frame inactive BRU frame
     /// (`use_bru = 1, bru_inactive = 1`), committed in place of `reference`.
-    pub(crate) bru_inactive: Option<crate::coded_state::StoredFrame>,
+    pub(crate) bru_inactive: Option<Box<crate::coded_state::StoredFrame>>,
     /// Source frame and base qindex cached for slot 0 when `Config::bru` is on.
     pub(crate) bru_source: Option<(std::sync::Arc<SourceFrame>, u32)>,
     /// How the inter frame used warped motion; `None` for key frames and for

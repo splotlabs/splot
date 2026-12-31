@@ -451,7 +451,7 @@ pub(crate) struct EncoderInterTile {
     before_superblock: (usize, usize, usize),
     /// The unit records a TIP trial derives and drops, kept for reuse.
     tip_trial_records: Vec<TemporalMotionBlock>,
-    tip_scratch: tip::TipReconstructScratch,
+    tip_scratch: Option<Box<tip::TipReconstructScratch>>,
     /// The units of the refined compound leaf the facade last predicted.
     refined: mc::RefinedUnits,
     /// Whether [`Self::predict`] leaves the chroma planes as they are.
@@ -658,7 +658,7 @@ impl EncoderInterTile {
             tip_records: Vec::new(),
             before_superblock: (0, 0, 0),
             tip_trial_records: Vec::new(),
-            tip_scratch: tip::TipReconstructScratch::default(),
+            tip_scratch: None,
             refined: mc::RefinedUnits::default(),
             luma_only: false,
             is_intra_frame: false,
@@ -1286,7 +1286,8 @@ impl EncoderInterTile {
             samples.reference_metadata(),
         )?;
         let lists = (&self.ref_frame_idx[..], &self.ref_facts);
-        let output = (&mut self.tip_scratch, records);
+        let tip_scratch = self.tip_scratch.get_or_insert_with(Default::default);
+        let output = (&mut **tip_scratch, records);
         samples.predict_tip(placed, lists, (&plan, temporal, pair), output, predict)
     }
 

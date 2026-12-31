@@ -449,7 +449,7 @@ impl IntraFrameCoder {
                 .map_err(coding("TIP output update"));
         }
         if let Some(inactive) = frame.bru_inactive.take() {
-            return bru::commit_bru_inactive(self, inactive, frame.recon.share());
+            return bru::commit_bru_inactive(self, *inactive, frame.recon.share());
         }
         let core = self.state.store(frame)?;
         let refreshed = core.refresh_frame_flags.unwrap_or(u32::MAX);
@@ -1351,7 +1351,7 @@ impl IntraFrameCoder {
             frame_type: plan.frame_type,
             display_index: plan.display_index,
             settled: None,
-            reference: Some(reference),
+            reference: Some(Box::new(reference)),
             tip_output: None,
             bru_inactive: None,
             bru_source: (self.params.tools.bru && plan.refresh_frame_flags & 1 == 1)
