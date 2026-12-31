@@ -50,12 +50,10 @@ fn kernel_timing_wiener_luma_packed_rows() {
     let (_, pad_w, max_sample, use_eight) =
         prepare_luma_classes(backend, H * STRIDE, &filter, layout, &mut prepared).unwrap();
     let staged = use_eight
-        && prepared.eight_bit.stage(
-            backend,
-            |idx| rows.get(idx).and_then(|r| r.get(..pad_w)),
-            W,
-            H,
-        );
+        && prepared
+            .eight_bit
+            .stage(backend, |i| rows.get(i).and_then(|r| r.get(..pad_w)), W, H);
+    let _ = staged;
     let mut expected = [GUARD; H * STRIDE + 2];
     reference_luma(&mut expected[1..], &filter, Some(&cells), &rows);
     let hash = fingerprint(
