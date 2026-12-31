@@ -624,6 +624,19 @@ fn mvd_bracketing_codes_coarse_precisions_and_amvd_on_any_thread_count() {
     );
 }
 
+/// With `integer_mv = true`, `enable_adaptive_mvd` is gated off in the sequence
+/// header even when `mvd_tools[0]` is requested.
+#[test]
+fn integer_mv_gates_adaptive_mvd() {
+    let mut cfg = config(72, 40, BitDepth::Eight, 6, 120);
+    cfg.preset_overrides = vec![
+        ("integer_mv".to_owned(), "true".to_owned()),
+        ("mvd_tools".to_owned(), "1,1,1".to_owned()),
+    ];
+    let coder = IntraFrameCoder::new(&cfg).unwrap();
+    assert!(!coder.sequence.inter.enable_adaptive_mvd);
+}
+
 /// AVM decodes MVD-bracketing streams (`flex_mvres` alone and all three tools
 /// across eighth-pel and quarter-pel frames) identically to splot.
 #[test]

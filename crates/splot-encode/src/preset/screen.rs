@@ -140,9 +140,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 9 | 10 => Levels::all(2),
                 _ => natural.fast_me,
             },
-            drl_reorder_always: i == 0,
-            mv_traj: i == 0,
+            drl_reorder_always: i <= 1,
+            mv_traj: i <= 1,
             mvd_tools: [false; 3],
+            compound_amvd: false,
+            tip_amvd: false,
             refinemv: i < 5,
             tip: if i < 10 { 1 } else { 0 },
             opfl: i < 10,
@@ -195,7 +197,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             cdef_on_skip: false,
             gdf_candidates: [16, 16, 16, 16, 8, 8, 8, 8, 4, 0, 0][i],
             gdf_unit_sb: i <= 8,
-            interp_filter_search: 0,
+            interp_filter_search: if i <= 1 { 1 } else { 0 },
             ..natural
         };
         i += 1;

@@ -135,6 +135,7 @@ mod loop_filter;
 mod mode_decision;
 mod motion_search;
 pub mod mux;
+mod mvd_interp_search;
 mod padded_source;
 mod palette;
 mod placed;

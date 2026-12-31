@@ -332,9 +332,9 @@ preset_table! {
         "Test more compound modes that use the same reference twice."
         same_ref_modes:        [ true, false, false, false, false, false, false, false, false, false, false],
         "Test adaptive motion-vector differences for compound motion. Requires the first mvd_tools flag."
-        compound_amvd:         [false, false, false, false, false, false, false, false, false, false, false],
+        compound_amvd:         [ true,  true,  true, false, false, false, false, false, false, false, false],
         "Test adaptive motion-vector differences for TIP NEWMV. Requires the first mvd_tools flag and tip_newmv."
-        tip_amvd:              [false, false, false, false, false, false, false, false, false, false, false],
+        tip_amvd:              [ true, false, false, false, false, false, false, false, false, false, false],
         "Test warp with smooth inter-intra masks, wedge masks at level 2, and wedge mode re-search at level 3. Requires warp." [0, 3]
         warp_interintra:       [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test local warp for compound NEW_NEWMV. Requires warp."
@@ -346,14 +346,14 @@ preset_table! {
         "Number of motion-vector stack entries to test, minus one." [1, 5]
         drl_bits:              [    5,     3,     3,     3,     3,     3,     3,     2,     1,     1,     1],
         "Allow dynamic reference list reordering without its usual constraint. Requires mv_prediction."
-        drl_reorder_always:    [ true,  true,  true,  true,  true,  true,  true, false,  true,  true,  true],
+        drl_reorder_always:    [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
         "Allow motion trajectory projection. Requires mv_prediction."
-        mv_traj:               [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
+        mv_traj:               [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
         "Flags for adaptive motion-vector differences, derived motion-vector sign, and flexible motion-vector precision, in that order."
-        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true], [false; 3],
+        mvd_tools:             [[true; 3], [true; 3], [true; 3], [true; 3], [false, true, true], [false, true, true], [false; 3],
                                [false; 3], [false; 3], [false; 3], [false; 3]],
         "Interpolation filter search depth. Zero uses the EIGHTTAP filter." [0, 2]
-        interp_filter_search:  [    0,     0,     0,     0,     0,     0,     0,     0,     1,     1,     1],
+        interp_filter_search:  [    2,     2,     2,     2,     1,     1,     1,     1,     1,     1,     1],
         "Carry symbol probabilities from a reference frame into an inter frame."
         cdf_carry:             [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Average symbol probabilities across tiles. Requires cdf_carry."

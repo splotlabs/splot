@@ -584,11 +584,11 @@ impl Lookahead {
         } else {
             current.abs_diff(reference)
         };
-        Some(hme::search(
+        Some(hme::search_with(
             self.backend,
             levels.0,
             levels.1,
-            distance,
+            (distance, !self.is_screen),
             self.ranges,
             self.pool.as_ref(),
         ))

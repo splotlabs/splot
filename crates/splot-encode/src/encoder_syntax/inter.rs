@@ -807,6 +807,8 @@ pub struct SingleMvs {
 /// copy.
 pub(super) struct InterLeafState {
     pub(super) tile: EncoderInterTile,
+    pub(super) mv_rate: super::mv_rate::MvRateLut,
+    pub(super) mv_rate_ctx: super::mv_rate::MvRateContext,
     planned: Option<PlannedInter>,
     residual_cache: EncoderInterResidual,
     mc_cache: Option<McPredCache>,
@@ -856,45 +858,48 @@ impl InterLeafState {
         temporal: Option<Arc<TemporalMvContext>>,
         tile: (core::ops::Range<usize>, core::ops::Range<usize>),
         (qindex, bit_depth): (u32, BitDepth),
+        cdfs: &mut splot_decode::codec_shared::tile_payload::cdf::TileCdfSubset,
     ) -> Result<Option<Box<Self>>> {
-        if core.frame_is_intra == Some(true) {
-            if core.allow_intrabc != Some(true) {
-                return Ok(None);
-            }
-            let tile = EncoderInterTile::new_intrabc(
+        let intra = core.frame_is_intra == Some(true);
+        if intra && core.allow_intrabc != Some(true) {
+            return Ok(None);
+        }
+        let tile = if intra {
+            EncoderInterTile::new_intrabc(seq, core, refs.metadata(), tile, (qindex, bit_depth))
+        } else {
+            EncoderInterTile::new(
                 seq,
                 core,
                 refs.metadata(),
+                temporal,
                 tile,
                 (qindex, bit_depth),
             )
-            .map_err(EncoderSyntaxError::Unsupported)?;
-            return Ok(Some(Box::new(Self {
-                tile,
-                planned: None,
-                residual_cache: EncoderInterResidual::default(),
-                mc_cache: None,
-                #[cfg(test)]
-                mc_predict_count: 0,
-            })));
         }
-        let tile = EncoderInterTile::new(
-            seq,
-            core,
-            refs.metadata(),
-            temporal,
-            tile,
-            (qindex, bit_depth),
-        )
         .map_err(EncoderSyntaxError::Unsupported)?;
+        let mv_rate_ctx = tile.mv_rate_context();
+        let mv_rate = if intra {
+            super::mv_rate::MvRateLut::default()
+        } else {
+            super::mv_rate::MvRateLut::from_cdfs(cdfs)
+        };
         Ok(Some(Box::new(Self {
             tile,
+            mv_rate,
+            mv_rate_ctx,
             planned: None,
             residual_cache: EncoderInterResidual::default(),
             mc_cache: None,
             #[cfg(test)]
             mc_predict_count: 0,
         })))
+    }
+
+    pub(super) fn refresh_mv_rate(
+        &mut self,
+        cdfs: &mut splot_decode::codec_shared::tile_payload::cdf::TileCdfSubset,
+    ) {
+        self.mv_rate.refresh(cdfs);
     }
 
     #[inline]
@@ -1010,7 +1015,17 @@ impl IntraTileSyntax {
         leaf: &LeafBlock,
         prediction: InterPrediction,
     ) -> Result<Vec<TransformBlock>> {
-        let motion = self.allowed_motion(leaf, prediction)?;
+        self.luma_prediction_with_prec(leaf, prediction, None)
+    }
+
+    /// [`Self::luma_prediction`] with an optional compound block precision (`FLEX_MVRES`).
+    pub(crate) fn luma_prediction_with_prec(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+        compound_precision: Option<u8>,
+    ) -> Result<Vec<TransformBlock>> {
+        let motion = self.allowed_motion_with_prec(leaf, prediction, compound_precision)?;
         self.predict_luma(leaf, motion)
     }
 
@@ -1025,20 +1040,20 @@ impl IntraTileSyntax {
         Ok(blocks)
     }
 
-    /// The motion of `prediction` at `leaf`, which must allow an inter block.
-    fn allowed_motion(
+    pub(super) fn allowed_motion_with_prec(
         &mut self,
         leaf: &LeafBlock,
         prediction: InterPrediction,
+        compound_precision: Option<u8>,
     ) -> Result<EncoderMotion> {
         if !self.inter_allowed(leaf) {
             return Err(EncoderSyntaxError::Unsupported("an inter block here"));
         }
-        self.motion(leaf, prediction)
+        self.motion_with_prec(leaf, prediction, compound_precision)
     }
 
     /// [`Self::luma_prediction`] of `motion`.
-    fn predict_luma(
+    pub(super) fn predict_luma(
         &mut self,
         leaf: &LeafBlock,
         motion: EncoderMotion,
@@ -1062,24 +1077,7 @@ impl IntraTileSyntax {
         leaf: &LeafBlock,
         prediction: InterPrediction,
     ) -> Result<u64> {
-        let motion = self.allowed_motion(leaf, prediction)?;
-        let tile = &mut self.inter_state()?.tile;
-        let key = tile
-            .score_key(&leaf.frontier, motion)
-            .map_err(rule("inter prediction"))?;
-        let kept = key.as_ref().and_then(|key| tile.score(key));
-        if let Some(satd) = kept
-            && !cfg!(debug_assertions)
-        {
-            return Ok(satd);
-        }
-        let blocks = self.predict_luma(leaf, motion)?;
-        let satd = self.samples.blocks_satd(&blocks)?;
-        debug_assert_eq!(kept.unwrap_or(satd), satd, "{motion:?}");
-        if let Some(key) = key {
-            self.inter_state()?.tile.keep_score(key, satd);
-        }
-        Ok(satd)
+        self.luma_prediction_satd_with_prec(leaf, prediction, None)
     }
 
     /// Whether a single-reference leaf `leaf` reads `inter_intra`, and
@@ -1199,6 +1197,37 @@ impl IntraTileSyntax {
         Ok(self.inter_ref()?.tile.newmv_precisions(&leaf.frontier))
     }
 
+    /// Whether `ref_frame` carries a non-identity global motion model.
+    pub(crate) fn has_global_model(&self, ref_frame: usize) -> bool {
+        self.inter
+            .as_ref()
+            .is_some_and(|inter| inter.tile.has_global_model(ref_frame))
+    }
+
+    /// Whether `ref_frame` warps `GLOBALMV` blocks.
+    pub(crate) fn has_global_warp(&self, ref_frame: usize) -> bool {
+        self.inter
+            .as_ref()
+            .is_some_and(|inter| inter.tile.has_global_warp(ref_frame))
+    }
+
+    /// Tile-cached MV CDF bit-cost LUT and context for inter frames.
+    pub(crate) fn mv_rate(
+        &self,
+    ) -> Option<(&super::mv_rate::MvRateLut, super::mv_rate::MvRateContext)> {
+        self.inter
+            .as_ref()
+            .filter(|_| self.inter_frame())
+            .map(|inter| (&inter.mv_rate, inter.mv_rate_ctx))
+    }
+
+    /// Whether the frame allows per-block MV precision (`FLEX_MVRES`).
+    pub(crate) fn per_block_mv_precision(&self) -> bool {
+        self.inter
+            .as_ref()
+            .is_some_and(|inter| inter.tile.per_block_mv_precision())
+    }
+
     /// Whether a `NEWMV` may code adaptive MVD (`enable_adaptive_mvd`).
     #[must_use]
     pub fn adaptive_mvd(&self) -> bool {
@@ -1292,9 +1321,7 @@ impl IntraTileSyntax {
         partition: TxPartition,
         blocks: &mut Vec<TransformBlock>,
     ) -> Result<()> {
-        let split = self.partitioned_tx_size(leaf, partition)?;
-        let motion = self.allowed_motion(leaf, prediction)?;
-        self.plan_motion_leaf(leaf, (motion, None), (partition, split), blocks)
+        self.plan_inter_leaf_into_with_prec(leaf, prediction, partition, None, blocks)
     }
 
     /// Plans the leaf `leaf` of `motion` with the luma transform split by
@@ -1811,13 +1838,12 @@ impl IntraTileSyntax {
         prediction: InterPrediction,
         symbols: &mut RateSink,
     ) -> Result<()> {
-        let motion = self.motion(leaf, prediction)?;
-        self.price_motion(leaf, motion, symbols)
+        self.price_inter_modes_with_prec(leaf, prediction, None, symbols)
     }
 
     /// Prices the modes and the differences of `motion`. A motion that reads
     /// no row twice needs neither the adapted rows nor the journal.
-    fn price_motion(
+    pub(super) fn price_motion(
         &mut self,
         leaf: &LeafBlock,
         motion: EncoderMotion,
@@ -1945,6 +1971,17 @@ impl IntraTileSyntax {
         prediction: InterPrediction,
         symbols: &mut dyn SymbolSink,
     ) -> Result<bool> {
+        self.price_interp_filter_with_prec(leaf, prediction, None, symbols)
+    }
+
+    /// [`Self::price_interp_filter`] with optional compound block precision.
+    pub(crate) fn price_interp_filter_with_prec(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+        compound_precision: Option<u8>,
+        symbols: &mut dyn SymbolSink,
+    ) -> Result<bool> {
         let modes = match prediction {
             InterPrediction::Single(modes) if modes.ref_frame == self.reference_count() => {
                 return Ok(false);
@@ -1952,7 +1989,7 @@ impl IntraTileSyntax {
             InterPrediction::Single(modes) => modes,
             InterPrediction::SkipMode { .. } => return Ok(false),
             InterPrediction::Compound(_) | InterPrediction::Warp(_) => {
-                let motion = self.motion(leaf, prediction)?;
+                let motion = self.motion_with_prec(leaf, prediction, compound_precision)?;
                 let mark = self.journal.mark();
                 let written = self.put_motion_tail(leaf, motion, symbols);
                 self.journal.rollback(&mut self.cdfs, mark)?;

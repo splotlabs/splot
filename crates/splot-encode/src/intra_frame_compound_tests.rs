@@ -227,14 +227,14 @@ fn interintra_streams_decode_on_any_thread_count() {
         ..*crate::test_support::tool_row(6)
     }));
     let stream = |threads: usize| {
-        let mut config = config(136, 72, BitDepth::Ten, 6, 200);
+        let mut config = config(136, 72, BitDepth::Ten, 6, 210);
         config.tiles = TileLayout::Uniform {
             cols_log2: 1,
             rows_log2: 0,
         };
         config.threads = splot_parallel::ThreadCount::from(threads);
         let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
-        super::carry::planned_stream_frames(&config, coder, noisy_panning_frame, 200, 9)
+        super::carry::planned_stream_frames(&config, coder, noisy_panning_frame, 210, 9)
     };
     crate::tile_writer::CODED_TYPES.set([0; 7]);
     crate::tile_writer::CODED_WEDGE_INTERINTRA.set(0);
@@ -782,4 +782,165 @@ fn avm_decodes_searched_compound_modes_like_splot() {
         avm_same_ref == decode(&same_ref),
         "AVM same-ref output differs"
     );
+}
+
+fn flex_mvres_tree(
+    syntax: &mut IntraTileSyntax,
+    node: PartitionNode,
+    rng: &mut Rng,
+    coverage: &mut Coverage,
+    counts: &mut [usize; 2],
+    depth: u8,
+) -> core::result::Result<PartitionTree, TileWriterError> {
+    use crate::encoder_syntax::CompoundMode;
+    if counts[0] > 0 && counts[1] > 0 {
+        return super::random_tree(syntax, node, rng, coverage);
+    }
+    let options = syntax.partition_options(node)?;
+    if depth == 0 && options.allows(Partition::Split) {
+        let mut children = Vec::new();
+        for child in syntax.children(node, Partition::Split)? {
+            children.push(if syntax.in_frame(child) {
+                flex_mvres_tree(syntax, child, rng, coverage, counts, depth + 1)?
+            } else {
+                PartitionTree::Leaf(LeafChoice::DC)
+            });
+        }
+        return Ok(PartitionTree::Split {
+            kind: Partition::Split,
+            children,
+        });
+    }
+    if options.allows(Partition::None) {
+        let leaf = syntax.leaf(node)?;
+        if syntax.compound_allowed(&leaf) {
+            let precisions = syntax.compound_newmv_precisions(&leaf)?;
+            assert!(!precisions.is_empty(), "expected flex_mvres precisions");
+            let pairs = syntax.compound_pairs();
+            if let Some(&refs) = pairs.iter().find(|&&(a, b)| a != b) {
+                let idx = counts[0] + counts[1];
+                let prec = precisions[idx % precisions.len()];
+                let step = syntax.compound_step(Some(prec));
+                let mode = if idx.is_multiple_of(2) {
+                    CompoundMode::JointNew
+                } else {
+                    CompoundMode::NewNew
+                };
+                let template = CompoundModes {
+                    refs,
+                    mode,
+                    drl: [0, 0],
+                    mvs: [MotionVector::default(); 2],
+                    jmvd_scale_mode: 0,
+                    amvd: false,
+                    filter: splot_recon::InterpolationFilter::EightTap,
+                    optflow: false,
+                    refinemv: false,
+                    local_warp: false,
+                    blend: CompoundType::default(),
+                };
+                let bases = syntax
+                    .compound_bases_with_prec(&leaf, &template, Some(prec))
+                    .unwrap_or_else(|e| panic!("bases {mode:?} prec={prec}: {e:?}"));
+                let mvs = match mode {
+                    CompoundMode::JointNew => {
+                        let bl = syntax.compound_joint_base_list(refs).unwrap();
+                        let mut out = [MotionVector::default(); 2];
+                        let b = bases[bl].unwrap();
+                        out[bl] = MotionVector {
+                            row: b.row + step,
+                            col: b.col - 2 * step,
+                        };
+                        out
+                    }
+                    CompoundMode::NewNew => {
+                        let b0 = bases[0].unwrap();
+                        let b1 = bases[1].unwrap();
+                        [
+                            MotionVector {
+                                row: b0.row + step,
+                                col: b0.col + step,
+                            },
+                            MotionVector {
+                                row: b1.row + step,
+                                col: b1.col - step,
+                            },
+                        ]
+                    }
+                    _ => unreachable!(),
+                };
+                let pred = InterPrediction::Compound(CompoundModes { mvs, ..template });
+                let InterPrediction::Compound(snapped) =
+                    crate::tile_writer::snap_leaf_prediction(syntax, &leaf, pred, Some(prec))
+                        .unwrap_or_else(|e| panic!("snap {mode:?} prec={prec}: {e:?}"))
+                else {
+                    unreachable!()
+                };
+                if mode == CompoundMode::NewNew {
+                    let b0 = bases[0].unwrap();
+                    let b1 = bases[1].unwrap();
+                    let nnz = usize::from(snapped.mvs[0].row != b0.row)
+                        + usize::from(snapped.mvs[0].col != b0.col)
+                        + usize::from(snapped.mvs[1].row != b1.row)
+                        + usize::from(snapped.mvs[1].col != b1.col);
+                    assert_eq!(nnz, 4, "NewNew snap must preserve nnz == 4");
+                    counts[1] += 1;
+                } else {
+                    counts[0] += 1;
+                }
+                return Ok(PartitionTree::Leaf(LeafChoice::compound_with_prec(
+                    InterPrediction::Compound(snapped),
+                    Some(prec),
+                )));
+            }
+        }
+    }
+    super::random_tree(syntax, node, rng, coverage)
+}
+
+fn compound_flex_mvres_stream() -> (Vec<Vec<u8>>, Vec<u8>, [usize; 2]) {
+    let mut cfg = config(136, 72, BitDepth::Eight, 6, 140);
+    cfg.preset_overrides
+        .push(("eighth_pel_max_qindex".to_owned(), "0".to_owned()));
+    let mut counts = [0usize; 2];
+    let tree = |syntax: &mut IntraTileSyntax,
+                node: PartitionNode,
+                rng: &mut Rng,
+                coverage: &mut Coverage| {
+        flex_mvres_tree(syntax, node, rng, coverage, &mut counts, 0)
+    };
+    let (units, expected, _) = super::inter_stream_with(&cfg, 0xF1EA, tree);
+    (units, expected, counts)
+}
+
+/// Compound `FLEX_MVRES` and `MVD_SIGN_DERIVE` (`JointNew` `base_list`
+/// perturbation and `NewNew` `nnz == 4` preservation) round-trip cleanly
+/// through `splot-decode`.
+#[test]
+fn compound_flex_mvres_and_sign_derive_round_trip() {
+    let (units, expected, [joint_count, newnew_count]) = compound_flex_mvres_stream();
+    assert!(
+        joint_count > 0 && newnew_count > 0,
+        "expected both JointNew and NewNew flex_mvres leaves: joint={joint_count}, newnew={newnew_count}"
+    );
+    assert_same_samples(
+        &decode(&units.concat()),
+        &expected,
+        "compound flex_mvres + sign_derive",
+    );
+}
+
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_compound_flex_mvres_and_sign_derive_like_splot() {
+    let avmdec = required_avm_decoder();
+    let (units, expected, _) = compound_flex_mvres_stream();
+    let avm = avm_decode(
+        &avmdec,
+        &units,
+        (136, 72),
+        BitDepth::Eight,
+        "compound-flex-mvres",
+    );
+    assert!(avm == expected, "AVM output differs");
 }

@@ -17,10 +17,14 @@ use crate::encoder_syntax::{
 use crate::intra_frame::SourceResidualCoder;
 use crate::mode_decision::{codable, luma_prediction_satd};
 use crate::motion_search::{MotionSearch, one_sided_steps};
+use crate::mvd_interp_search::{
+    choose_compound_precision, mvd_choice_scored, rank_filters_fast, reselect_single_drl,
+    select_drl_bases,
+};
 use crate::preset::FrameKind;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda};
-use crate::tile_writer::{InterMode, InterModes, LeafChoice, snap_mv, snap_prediction};
+use crate::tile_writer::{InterMode, InterModes, LeafChoice, snap_leaf_prediction, snap_mv};
 use crate::trace::{LeafCandidate, ModeOutcome, SearchTrace};
 
 #[derive(Clone, Copy)]
@@ -37,6 +41,7 @@ struct Slots {
     best_new: Option<ScoredCandidate>,
     second_new: Option<ScoredCandidate>,
     best_comp: Option<ScoredCandidate>,
+    second_filter: Option<ScoredCandidate>,
     best_intra: Option<ScoredCandidate>,
 }
 
@@ -146,9 +151,17 @@ impl Slots {
             }
         }
 
-        let mut secondary = [self.second_mvp, self.second_new];
+        let mut secondary = [self.second_mvp, self.second_new, self.second_filter];
         if secondary[1].map_or(u64::MAX, |x| x.cost) < secondary[0].map_or(u64::MAX, |x| x.cost) {
             secondary.swap(0, 1);
+        }
+        if let Some(f) = secondary[2] {
+            if f.cost < secondary[0].map_or(u64::MAX, |x| x.cost) {
+                secondary.swap(1, 2);
+                secondary.swap(0, 1);
+            } else if f.cost < secondary[1].map_or(u64::MAX, |x| x.cost) {
+                secondary.swap(1, 2);
+            }
         }
 
         let best = primary[0];
@@ -180,7 +193,13 @@ impl Slots {
             }
             let mut choice = cand.choice;
             if let Some(pred) = choice.inter_pred() {
-                let Some(snapped) = codable(snap_prediction(syntax, leaf, pred))? else {
+                let Some(snapped) = codable(snap_leaf_prediction(
+                    syntax,
+                    leaf,
+                    pred,
+                    choice.compound_precision,
+                ))?
+                else {
                     continue;
                 };
                 choice.prediction = crate::tile_writer::LeafPrediction::Inter(snapped);
@@ -517,38 +536,88 @@ fn inter_shortlist(
                 seed_len += 1;
             }
         }
-        let search_base = mvs.new_bases.first().copied().unwrap_or_default();
-        let found = motion.search(syntax, rf, rect, &seeds[..seed_len], search_base)?;
-        let mv_step = syntax.mv_step();
-
-        let mut best_new_bits: Option<(Bits, usize, MotionVector)> = None;
-        for (drl, &base) in mvs.new_bases.iter().take(2).enumerate() {
-            let snapped = snap_mv(found, base, mv_step);
-            let modes = single_inter_modes(rf, InterMode::New, drl, snapped);
-            let mut sink = RateSink::adapting();
-            let priced = syntax.price_single_modes(leaf, (modes, base), &mut sink);
-            if codable(priced.map_err(Into::into))?.is_some()
-                && best_new_bits.is_none_or(|(b, ..)| sink.bits < b)
-            {
-                best_new_bits = Some((sink.bits, drl, snapped));
+        let (primary_idx, secondary_idx) =
+            select_drl_bases(syntax, motion, rf, rect, mvs, drl_cap)?;
+        let search_base = mvs.new_bases.get(primary_idx).copied().unwrap_or_default();
+        let found0 = motion.search(syntax, rf, rect, &seeds[..seed_len], search_base)?;
+        let mut found_cands = [found0, MotionVector::default()];
+        let mut found_len = 1usize;
+        if !estimate_res
+            && fast_me == 0
+            && let Some(sec_idx) = secondary_idx
+            && let Some(&sec_base) = mvs.new_bases.get(sec_idx)
+        {
+            let found1 = motion.search(syntax, rf, rect, &seeds[..seed_len], sec_base)?;
+            if found1 != found0 {
+                found_cands[1] = found1;
+                found_len = 2;
             }
         }
-        if let Some((bits, drl, snapped)) = best_new_bits {
+        let mv_step = syntax.mv_step();
+        if let Some((drl, snapped, rate_sad)) = reselect_single_drl(
+            syntax,
+            motion,
+            leaf,
+            rect,
+            (rf, mvs),
+            &found_cands[..found_len],
+            drl_cap,
+        )? {
+            let raw_found = if found_len > 1
+                && snap_mv(found_cands[0], mvs.new_bases[drl], mv_step) != snapped
+            {
+                found_cands[1]
+            } else {
+                found_cands[0]
+            };
             let modes = single_inter_modes(rf, InterMode::New, drl, snapped);
-            let pred = InterPrediction::Single(modes);
-            let satd = costs.satd(syntax, (rf, snapped))?;
-            let cost = satd.saturating_add(rate_scale * motion.bits_cost(bits));
-            best_single_satd = best_single_satd.min(satd);
+            let ((coded_cost, coded_satd, coded_modes), alt) =
+                if syntax.per_block_mv_precision() || syntax.adaptive_mvd() {
+                    mvd_choice_scored(
+                        syntax,
+                        motion,
+                        leaf,
+                        modes,
+                        raw_found,
+                        (mvs.global, &mvs.near),
+                        false,
+                    )?
+                } else {
+                    let satd = costs.satd(syntax, (rf, snapped))?;
+                    let cost = satd.saturating_add(rate_scale * rate_sad);
+                    ((cost, satd, modes), None)
+                };
+            let mut win = (coded_cost, coded_satd, coded_modes);
+            if let Some((alt_cost, alt_satd, alt_modes)) = alt
+                && alt_cost < win.0
+            {
+                win = (alt_cost, alt_satd, alt_modes);
+            }
+            best_single_satd = best_single_satd.min(win.1);
             if rf < searched_mvs.len() {
-                searched_mvs[rf] = Some((snapped, satd));
+                searched_mvs[rf] = Some((win.2.mv, win.1));
             }
-            if best_single.is_none_or(|(_, bc)| cost < bc) {
-                best_single = Some((modes, cost));
+            if best_single.is_none_or(|(_, bc)| win.0 < bc) {
+                best_single = Some((win.2, win.0));
             }
-            let dup =
-                snapped == mvs.global || mvs.near.iter().take(near_limit).any(|&n| n == snapped);
-            if !dup {
-                push_new(&mut slots, coder.trace.as_mut(), (cost, satd, pred));
+            let is_dup = |mv: MotionVector| {
+                mv == mvs.global || mvs.near.iter().take(near_limit).any(|&n| n == mv)
+            };
+            if coded_cost != u64::MAX && !is_dup(coded_modes.mv) {
+                push_new(
+                    &mut slots,
+                    coder.trace.as_mut(),
+                    (coded_cost, coded_satd, InterPrediction::Single(coded_modes)),
+                );
+            }
+            if let Some((alt_cost, alt_satd, alt_modes)) = alt
+                && !is_dup(alt_modes.mv)
+            {
+                push_new(
+                    &mut slots,
+                    coder.trace.as_mut(),
+                    (alt_cost, alt_satd, InterPrediction::Single(alt_modes)),
+                );
             }
         }
     }
@@ -793,6 +862,38 @@ fn inter_shortlist(
                 )?;
             }
         }
+        if let Some(ScoredCandidate {
+            cost: comp_cost,
+            choice:
+                LeafChoice {
+                    prediction:
+                        crate::tile_writer::LeafPrediction::Inter(InterPrediction::Compound(comp)),
+                    ..
+                },
+            ..
+        }) = slots.best_comp
+            && !comp.amvd
+            && !comp.local_warp
+            && comp.mode.has_newmv()
+            && comp.drl[0] == 0
+            && syntax.per_block_mv_precision()
+        {
+            let (prec_comp, prec, prec_cost, prec_satd) =
+                choose_compound_precision(syntax, motion, leaf, comp)?;
+            if prec.is_some() && prec_cost < comp_cost {
+                Slots::update(
+                    &mut slots.best_comp,
+                    ScoredCandidate {
+                        cost: prec_cost,
+                        satd: prec_satd,
+                        choice: LeafChoice::compound_with_prec(
+                            InterPrediction::Compound(prec_comp),
+                            prec,
+                        ),
+                    },
+                );
+            }
+        }
     }
 
     if w.min(h) >= 8
@@ -914,6 +1015,44 @@ fn inter_shortlist(
                 choice: intra_choice,
             },
         );
+    }
+
+    if inputs.preset.interp_filter_search > 0 && fast_me < 3 && !screen_tools {
+        let top_before = slots.best_inter().map(|b| b.choice);
+        for slot in [
+            &mut slots.best_mvp,
+            &mut slots.best_new,
+            &mut slots.best_comp,
+        ] {
+            let Some(cand) = *slot else {
+                continue;
+            };
+            let is_top = top_before == Some(cand.choice);
+            if let Some((win, alt)) = rank_filters_fast(
+                syntax,
+                motion,
+                leaf,
+                (cand.cost, cand.satd, 0, cand.choice),
+                rate_scale,
+                coder.trace.as_mut().map(|t| (t, lambda)),
+            )? {
+                *slot = Some(ScoredCandidate {
+                    cost: win.0,
+                    satd: win.1,
+                    choice: win.3,
+                });
+                if is_top
+                    && inputs.preset.interp_filter_search >= 2
+                    && let Some(alt_cand) = alt
+                {
+                    slots.second_filter = Some(ScoredCandidate {
+                        cost: alt_cand.0,
+                        satd: alt_cand.1,
+                        choice: alt_cand.3,
+                    });
+                }
+            }
+        }
     }
 
     let max_keep = if fast_me >= 2 {

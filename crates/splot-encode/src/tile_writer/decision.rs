@@ -110,6 +110,8 @@ pub(crate) struct LeafChoice {
     pub(crate) tx_partition: TxPartition,
     /// `lossless_tx_size = 1` for an inter or FSC leaf of a lossless frame (§ 5.20.6.1).
     pub(crate) lossless_tx_size: bool,
+    /// Optional block precision override (`FLEX_MVRES`) for a compound `NEWMV` leaf.
+    pub(crate) compound_precision: Option<u8>,
 }
 
 impl LeafChoice {
@@ -122,6 +124,7 @@ impl LeafChoice {
             prediction: LeafPrediction::Intra(modes, Dpcm::OFF),
             tx_partition: TxPartition::None,
             lossless_tx_size: false,
+            compound_precision: None,
         }
     }
 
@@ -131,6 +134,20 @@ impl LeafChoice {
             prediction: LeafPrediction::Inter(prediction),
             tx_partition: TxPartition::None,
             lossless_tx_size: false,
+            compound_precision: None,
+        }
+    }
+
+    /// The compound inter leaf of `prediction` with an explicit block precision.
+    pub(crate) const fn compound_with_prec(
+        prediction: InterPrediction,
+        compound_precision: Option<u8>,
+    ) -> Self {
+        Self {
+            prediction: LeafPrediction::Inter(prediction),
+            tx_partition: TxPartition::None,
+            lossless_tx_size: false,
+            compound_precision,
         }
     }
 
@@ -140,6 +157,7 @@ impl LeafChoice {
             prediction: LeafPrediction::Intrabc(modes),
             tx_partition: TxPartition::None,
             lossless_tx_size: false,
+            compound_precision: None,
         }
     }
 

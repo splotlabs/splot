@@ -28,9 +28,11 @@ pub(crate) use residual_model::kernel_gain_bounds;
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
 use crate::mode_decision::{
-    Guide, SearchedLeaves, ShapeParts, ShapeSearch, SharesShapes, codable, filter_satd,
-    guided_partition, luma_prediction_satd, node_hash, replays, run_search, two_pass_partition,
-    with_filter,
+    Guide, SearchedLeaves, ShapeParts, ShapeSearch, SharesShapes, codable, guided_partition,
+    luma_prediction_satd, node_hash, replays, run_search, two_pass_partition,
+};
+use crate::mvd_interp_search::{
+    FastInterCandidate, mvd_choice_scored, pick_filter_fast, select_matching_drl,
 };
 pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
@@ -46,8 +48,8 @@ use splot_recon::{BitDepth, InterpolationFilter, secondary_transform_layout};
 
 use crate::coded_state::{IntraCells, intra_leaves};
 use crate::encoder_syntax::{
-    CompoundMode, CompoundModes, CompoundType, INTERP_FILTERS, IntraTileSyntax, Ist, LeafBlock,
-    MotionVector, PartitionNode, SyntaxSnapshot, TransformBlock, TxPartition, TxType,
+    CompoundMode, CompoundModes, CompoundType, IntraTileSyntax, Ist, LeafBlock, MotionVector,
+    PartitionNode, SyntaxSnapshot, TransformBlock, TxPartition, TxType,
 };
 use crate::error::{Error, Result, coding};
 use crate::fast_hash::FastMap;
@@ -68,7 +70,7 @@ use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::coeffs::{eob, known_eob};
 use crate::tile_writer::{
     InterMode, InterModes, InterPrediction, KeyFrameTileWriter, LeafChoice, PARTITIONS, Partition,
-    PartitionTree, Rival, SuperblockDecision, TileWriterError, Walk, leaf_distortion, snap_mv,
+    PartitionTree, Rival, SuperblockDecision, TileWriterError, Walk, leaf_distortion,
 };
 use crate::trace::{LeafCandidate, ModeOutcome, ModeStage, PartitionOutcome, SearchTrace};
 
@@ -905,10 +907,6 @@ fn choose_leaf_candidates(
     choose_intra_leaf(syntax, coder, lambda, inputs, leaf, trials)
 }
 
-/// An inter candidate of the single pass: its cost and SATD, its mode bits
-/// without vectors, and its choice.
-type FastInterCandidate = (u64, u64, u32, LeafChoice);
-
 /// Fast inter leaf selection by SATD and mode bits: skip mode, single
 /// references, TIP, compounds, optical flow and the best type of the best
 /// compound, the interpolation filter of the best candidate, and intra modes.
@@ -1153,32 +1151,62 @@ fn choose_inter_leaf_inner(
         };
         let (found, found_sad) =
             motion.search_fast_sad_cost(syntax, 0, rect, &seeds[..seed_len], base, cutoff)?;
-        let snapped = snap_mv(found, base, syntax.mv_step());
-        let dup_zero = snapped == mvs.global || mvs.near.first().is_some_and(|&n| snapped == n);
-        let mut mvd_sad = motion.rate(snapped, base);
+        let (drl, snapped, mvd_sad) = select_matching_drl(
+            motion,
+            syntax.mv_rate(),
+            found,
+            &mvs.new_bases,
+            (syntax.mv_step(), syntax.drl_count()),
+        );
         searched[0] = Some((snapped, mvd_sad));
-        let mut drl = 0;
-        for (index, &other) in mvs.new_bases.iter().enumerate().skip(1) {
-            let rate = motion.rate(snapped, other) + motion.bits_cost(Bits::whole(index as u32));
-            if rate < mvd_sad && snap_mv(snapped, other, syntax.mv_step()) == snapped {
-                (mvd_sad, drl) = (rate, index);
-            }
-        }
         new_ref0 = Some((InterMode::New, drl, snapped, mvd_sad));
         let skip_hopeless = found_sad != u64::MAX
             && ((best_sad != u64::MAX && found_sad > best_sad.saturating_add(best_sad >> 4))
                 || best.is_some_and(|(b_cost, ..)| found_sad > b_cost.saturating_mul(2)));
-        if !dup_zero && !skip_hopeless {
-            let new_modes = single_inter_modes(0, InterMode::New, drl, snapped);
-            let score = costs.satd(syntax, (0, snapped))?;
-            consider(
-                &mut best,
-                coder.trace.as_mut(),
-                score,
-                4,
-                mvd_sad,
-                LeafChoice::inter(InterPrediction::Single(new_modes)),
-            );
+        if !skip_hopeless {
+            let init_modes = single_inter_modes(0, InterMode::New, drl, snapped);
+            let (win_modes, win_satd, win_extra, win_dup) = if syntax.per_block_mv_precision()
+                || syntax.adaptive_mvd()
+            {
+                let ((ec, es, em), alt) = mvd_choice_scored(
+                    syntax,
+                    motion,
+                    leaf,
+                    init_modes,
+                    found,
+                    (mvs.global, &mvs.near),
+                    false,
+                )?;
+                let (wc, ws, wm) = match alt {
+                    Some((ac, asat, am)) if ac < ec => (ac, asat, am),
+                    _ => (ec, es, em),
+                };
+                if wc < u64::MAX {
+                    let base_rate = rate_scale * motion.bits_cost(Bits::whole(4));
+                    let extra = wc.saturating_sub(ws).saturating_sub(base_rate) / rate_scale.max(1);
+                    searched[0] = Some((wm.mv, extra));
+                    new_ref0 = Some((InterMode::New, wm.drl, wm.mv, extra));
+                    let dup = wm.mv == mvs.global || mvs.near.first().is_some_and(|&n| wm.mv == n);
+                    (wm, ws, extra, dup)
+                } else {
+                    let dup =
+                        snapped == mvs.global || mvs.near.first().is_some_and(|&n| snapped == n);
+                    (init_modes, costs.satd(syntax, (0, snapped))?, mvd_sad, dup)
+                }
+            } else {
+                let dup = snapped == mvs.global || mvs.near.first().is_some_and(|&n| snapped == n);
+                (init_modes, costs.satd(syntax, (0, snapped))?, mvd_sad, dup)
+            };
+            if !win_dup {
+                consider(
+                    &mut best,
+                    coder.trace.as_mut(),
+                    win_satd,
+                    4,
+                    win_extra,
+                    LeafChoice::inter(InterPrediction::Single(win_modes)),
+                );
+            }
         }
         if let Some((_, 0, _, choice)) = best {
             return Ok(choice);
@@ -1237,13 +1265,18 @@ fn choose_inter_leaf_inner(
                 base,
                 cutoff,
             )?;
-            let snapped = snap_mv(found, base, syntax.mv_step());
-            let mvd_sad = motion.rate(snapped, base);
+            let (drl, snapped, mvd_sad) = select_matching_drl(
+                motion,
+                syntax.mv_rate(),
+                found,
+                &mvs.new_bases,
+                (syntax.mv_step(), syntax.drl_count()),
+            );
             if ref_frame == 1 {
                 searched[1] = Some((snapped, mvd_sad));
             }
             if mvs.near.first().is_none_or(|&n| snapped != n) {
-                let new_modes = single_inter_modes(ref_frame, InterMode::New, 0, snapped);
+                let new_modes = single_inter_modes(ref_frame, InterMode::New, drl, snapped);
                 let score = costs.satd(syntax, (ref_frame, snapped))?;
                 consider(
                     &mut best,
@@ -1448,7 +1481,7 @@ fn choose_inter_leaf_inner(
         && inputs.preset.fast_me.at(inputs.context) < 3
         && !screen_tools
         && let Some(found) = best
-        && let Some(filtered) = pick_filter(
+        && let Some(filtered) = pick_filter_fast(
             syntax,
             motion,
             leaf,
@@ -1593,66 +1626,6 @@ fn choose_inter_leaf_inner(
     choose_intra_leaf(syntax, coder, lambda, inputs, leaf, None)
 }
 
-/// `best` with the filter of the least SATD and rate; `None` for a leaf that
-/// reads no filter, and for BAWP, optical flow and masks, whose SATD is not
-/// that of the filters alone. The cost of `best` holds no filter rate and the
-/// price of a compound holds bits that the cost has, so a filter costs what it
-/// codes above the cheapest one.
-fn pick_filter(
-    syntax: &mut IntraTileSyntax,
-    motion: &MotionSearch,
-    leaf: &LeafBlock,
-    (cost, dist, bits, choice): FastInterCandidate,
-    rate_scale: u64,
-    mut trace: Option<(&mut SearchTrace, Lambda)>,
-) -> crate::tile_writer::Result<Option<FastInterCandidate>> {
-    let pred = match choice.inter_pred() {
-        Some(pred @ InterPrediction::Single(modes)) if modes.bawp.is_none() => pred,
-        Some(pred @ InterPrediction::Compound(modes))
-            if !modes.optflow && modes.blend == CompoundType::default() =>
-        {
-            pred
-        }
-        _ => return Ok(None),
-    };
-    let mut rates = [Bits::default(); INTERP_FILTERS.len()];
-    for (rate, filter) in rates.iter_mut().zip(INTERP_FILTERS) {
-        let mut sink = RateSink::adapting();
-        if !syntax.price_interp_filter(leaf, with_filter(pred, filter), &mut sink)? {
-            return Ok(None);
-        }
-        *rate = sink.bits;
-    }
-    let least = rates.iter().map(|rate| rate.0).min().unwrap_or(0);
-    let from = trace.as_ref().map_or(0, |(t, _)| t.len());
-    let mut best: Option<FastInterCandidate> = None;
-    for (rate, filter) in rates.into_iter().zip(INTERP_FILTERS) {
-        let pred = with_filter(pred, filter);
-        let satd = if filter == InterpolationFilter::EightTap {
-            dist
-        } else {
-            filter_satd(syntax, motion, leaf, pred)?.unwrap_or(dist)
-        };
-        let cost = satd + (cost - dist) + rate_scale * motion.bits_cost(Bits(rate.0 - least));
-        if let Some((trace, lambda)) = &mut trace {
-            let scale = (*lambda, rate_scale * motion.sad_lambda_q8());
-            let choice = LeafChoice::inter(pred);
-            trace_estimated(trace, leaf, scale, 0..1, choice, (satd, cost - satd));
-        }
-        if best.is_none_or(|(least, ..)| cost < least) {
-            best = Some((cost, satd, bits, LeafChoice::inter(pred)));
-        }
-    }
-    if let (Some((trace, _)), Some((.., winner))) = (trace, best) {
-        trace.settle_unsettled(
-            from,
-            &[winner.into()],
-            (ModeOutcome::Selected, ModeOutcome::Rejected),
-        );
-    }
-    Ok(best)
-}
-
 /// Inserts `candidate`, a cost, a SATD and a choice, into `ranked` in the order
 /// of the costs. Two with one SATD mostly have one prediction: only the cheaper
 /// stays.
@@ -1710,7 +1683,7 @@ pub(super) fn rd_from_satd(
 /// score.
 #[cold]
 #[inline(never)]
-pub(super) fn trace_estimated(
+pub(crate) fn trace_estimated(
     trace: &mut SearchTrace,
     leaf: &LeafBlock,
     (lambda, sad_per_bit_q8): (Lambda, u64),

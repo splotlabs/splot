@@ -995,7 +995,12 @@ impl<'a> Walk<'a> {
                 self.syntax
                     .set_leaf_lossless_tx_size(choice.lossless_tx_size);
             }
-            return self.write_inter_leaf_into(leaf, (modes, choice.tx_partition), coder, blocks);
+            return self.write_inter_leaf_into(
+                leaf,
+                (modes, choice.tx_partition, choice.compound_precision),
+                coder,
+                blocks,
+            );
         }
         self.write_leaf(leaf, choice, coder, planes)?;
         Ok(())
@@ -1022,7 +1027,11 @@ impl<'a> Walk<'a> {
                 self.syntax
                     .set_leaf_lossless_tx_size(choice.lossless_tx_size);
             }
-            return self.write_inter_leaf(leaf, (modes, choice.tx_partition), coder);
+            return self.write_inter_leaf(
+                leaf,
+                (modes, choice.tx_partition, choice.compound_precision),
+                coder,
+            );
         }
         if let Some(modes) = choice.intrabc_modes() {
             if self.syntax.dpcm_allowed() {
@@ -1221,24 +1230,34 @@ impl<'a> Walk<'a> {
     fn write_inter_leaf(
         &mut self,
         leaf: &LeafBlock,
-        (prediction, tx_partition): (InterPrediction, TxPartition),
+        (prediction, tx_partition, compound_precision): (InterPrediction, TxPartition, Option<u8>),
         coder: &mut dyn ResidualCoder,
     ) -> Result<Vec<TransformBlock>> {
         let mut blocks = Vec::with_capacity(8);
-        self.write_inter_leaf_into(leaf, (prediction, tx_partition), coder, &mut blocks)?;
+        self.write_inter_leaf_into(
+            leaf,
+            (prediction, tx_partition, compound_precision),
+            coder,
+            &mut blocks,
+        )?;
         Ok(blocks)
     }
 
     fn write_inter_leaf_into(
         &mut self,
         leaf: &LeafBlock,
-        (prediction, tx_partition): (InterPrediction, TxPartition),
+        (prediction, tx_partition, compound_precision): (InterPrediction, TxPartition, Option<u8>),
         coder: &mut dyn ResidualCoder,
         blocks: &mut Vec<TransformBlock>,
     ) -> Result<()> {
-        let prediction = snap_prediction(self.syntax, leaf, prediction)?;
-        self.syntax
-            .plan_inter_leaf_into(leaf, prediction, tx_partition, blocks)?;
+        let prediction = snap_leaf_prediction(self.syntax, leaf, prediction, compound_precision)?;
+        self.syntax.plan_inter_leaf_into_with_prec(
+            leaf,
+            prediction,
+            tx_partition,
+            compound_precision,
+            blocks,
+        )?;
         let skip = if self.syntax.leaf_segment_skip() {
             for v in &mut self.syntax.residual.levels {
                 v.clear();
@@ -1624,7 +1643,16 @@ pub(crate) fn snap_prediction(
     leaf: &LeafBlock,
     prediction: InterPrediction,
 ) -> Result<InterPrediction> {
-    let step = syntax.mv_step();
+    snap_leaf_prediction(syntax, leaf, prediction, None)
+}
+
+/// [`snap_prediction`] with an optional compound block `precision` (`FLEX_MVRES`).
+pub(crate) fn snap_leaf_prediction(
+    syntax: &mut IntraTileSyntax,
+    leaf: &LeafBlock,
+    prediction: InterPrediction,
+    compound_precision: Option<u8>,
+) -> Result<InterPrediction> {
     let snapped = match prediction {
         InterPrediction::Single(mut modes) if modes.mode == InterMode::New => {
             let base = syntax.newmv_base(leaf, modes)?;
@@ -1641,19 +1669,17 @@ pub(crate) fn snap_prediction(
             InterPrediction::Single(modes)
         }
         InterPrediction::Compound(mut modes) => {
-            if modes.local_warp && syntax.compound_bases(leaf, &modes).is_err() {
+            let precision = compound_precision.filter(|_| modes.mode.has_newmv() && !modes.amvd);
+            if modes.local_warp
+                && syntax
+                    .compound_bases_with_prec(leaf, &modes, precision)
+                    .is_err()
+            {
                 modes.local_warp = false;
             }
-            if modes.local_warp
-                || matches!(
-                    modes.mode,
-                    CompoundMode::NewNear
-                        | CompoundMode::NearNew
-                        | CompoundMode::NewNew
-                        | CompoundMode::JointNew
-                )
-            {
-                let bases = syntax.compound_bases(leaf, &modes)?;
+            if modes.local_warp || modes.mode.has_newmv() {
+                let bases = syntax.compound_bases_with_prec(leaf, &modes, precision)?;
+                let step = syntax.compound_step(precision);
                 for (mv, base) in modes.mvs.iter_mut().zip(bases) {
                     if let Some(base) = base {
                         *mv = if modes.amvd {
@@ -1662,6 +1688,13 @@ pub(crate) fn snap_prediction(
                             snap_mv(*mv, base, step)
                         };
                     }
+                }
+                if precision.is_some()
+                    && !modes.local_warp
+                    && modes.drl[0] == 0
+                    && matches!(modes.mode, CompoundMode::JointNew | CompoundMode::NewNew)
+                {
+                    modes = derivable_compound_sign(syntax, leaf, modes, bases, precision, step)?;
                 }
             }
             InterPrediction::Compound(modes)
@@ -1723,6 +1756,87 @@ fn derivable_sign(
         }
     }
     Err(EncoderSyntaxError::Unsupported("a NEWMV without a codable derived sign").into())
+}
+
+/// Perturbs a compound `JOINT_NEWMV` (`base_list`) or `NEW_NEWMV` (`nnz >= 4`
+/// nonzero components only) by one precision `step` when the derived sign
+/// differs from the parity of the magnitudes (§ 5.20.7.13).
+fn derivable_compound_sign(
+    syntax: &mut IntraTileSyntax,
+    leaf: &LeafBlock,
+    modes: CompoundModes,
+    bases: [Option<MotionVector>; 2],
+    precision: Option<u8>,
+    step: i32,
+) -> Result<CompoundModes> {
+    let base_list = if modes.mode == CompoundMode::JointNew {
+        syntax.compound_joint_base_list(modes.refs)?
+    } else {
+        0
+    };
+    let mut check = |moved: CompoundModes| -> Result<bool> {
+        let mut sink = crate::rd::coeff_rate::RateSink::adapting();
+        match syntax.price_inter_modes_with_prec(
+            leaf,
+            InterPrediction::Compound(moved),
+            precision,
+            &mut sink,
+        ) {
+            Ok(()) => Ok(true),
+            Err(EncoderSyntaxError::Unsupported(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    };
+    if check(modes)? {
+        return Ok(modes);
+    }
+    if modes.mode == CompoundMode::JointNew {
+        for (dr, dc) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+            let mut moved = modes;
+            moved.mvs[base_list].row += dr * step;
+            moved.mvs[base_list].col += dc * step;
+            if check(moved)? {
+                return Ok(moved);
+            }
+        }
+    } else if modes.mode == CompoundMode::NewNew {
+        let diff = |list: usize| {
+            bases[list].map_or(MotionVector::default(), |b| MotionVector {
+                row: modes.mvs[list].row - b.row,
+                col: modes.mvs[list].col - b.col,
+            })
+        };
+        let diffs = [diff(0), diff(1)];
+        for (list, is_col, delta) in [
+            (1usize, true, step),
+            (1, true, -step),
+            (1, false, step),
+            (1, false, -step),
+            (0, true, step),
+            (0, true, -step),
+            (0, false, step),
+            (0, false, -step),
+        ] {
+            let cur = if is_col {
+                diffs[list].col
+            } else {
+                diffs[list].row
+            };
+            if cur == 0 || cur + delta == 0 {
+                continue;
+            }
+            let mut moved = modes;
+            if is_col {
+                moved.mvs[list].col += delta;
+            } else {
+                moved.mvs[list].row += delta;
+            }
+            if check(moved)? {
+                return Ok(moved);
+            }
+        }
+    }
+    Err(EncoderSyntaxError::Unsupported("a compound NEWMV without a codable derived sign").into())
 }
 
 /// `mv` moved to the nearest vector `base` plus a multiple of `step` per

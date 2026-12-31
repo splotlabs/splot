@@ -71,6 +71,9 @@ pub(crate) struct EncoderCompoundMotion {
     pub(crate) jmvd_scale_mode: u8,
     /// `use_amvd`, where the decoder reads it (`allow_amvd_mode`, § 5.20.7.6).
     pub(crate) use_amvd: bool,
+    /// Block `MvPrecision` coded with `use_most_probable_precision = 0`;
+    /// `None` takes `FrameMvPrecision`.
+    pub(crate) precision: Option<u8>,
     /// `interp_filter`, where the decoder reads it.
     pub(crate) interp: ReconInterpolationFilter,
     /// `use_optflow`, where the decoder reads it (§ 5.20.7.6).
@@ -165,6 +168,10 @@ impl EncoderInterTile {
                 precision: Some(precision),
                 ..
             })
+            | EncoderMotion::Compound(EncoderCompoundMotion {
+                precision: Some(precision),
+                ..
+            })
             | EncoderMotion::Warp(EncoderWarpMotion {
                 precision: Some(precision),
                 ..
@@ -237,6 +244,39 @@ impl EncoderInterTile {
     /// Whether the sequence enables adaptive MVD.
     pub(crate) fn enable_adaptive_mvd(&self) -> bool {
         self.sequence.inter.enable_adaptive_mvd
+    }
+
+    /// Whether the frame allows per-block MV precision (`FLEX_MVRES`).
+    pub(crate) fn per_block_mv_precision(&self) -> bool {
+        use_per_block_mv_precision(&self.sequence, &self.core)
+    }
+
+    /// The § 7.12.2.4 `base_list` (`0` or `1`) of `JOINT_NEWMV` for `refs`.
+    pub(crate) fn joint_base_list(&self, refs: (i8, i8)) -> Result<u8> {
+        Ok(self.joint_projection(refs)?.base_list)
+    }
+
+    /// Tile-level context for [`crate::encoder_syntax::MvRateLut`].
+    pub(crate) fn mv_rate_context(&self) -> crate::encoder_syntax::MvRateContext {
+        crate::encoder_syntax::MvRateContext {
+            frame_precision: self.precision,
+            per_block_precision: self.per_block_mv_precision(),
+            use_amvd_frame: self.enable_adaptive_mvd(),
+            mvd_sign_derive: self.sequence.inter.enable_mvd_sign_derive,
+            allow_scc: self
+                .core
+                .allow_screen_content_tools
+                .or_else(|| {
+                    self.core
+                        .inter
+                        .as_ref()
+                        .and_then(|i| i.allow_screen_content_tools)
+                })
+                .unwrap_or(false),
+            is_compound: false,
+            motion_simple: true,
+            ref_mv_idx: 0,
+        }
     }
 
     /// The explicit block precisions a `NEWMV` at `frontier` can code,
@@ -838,7 +878,7 @@ impl EncoderInterTile {
             }
             None => drl_symbols(out, selector, 0, max_drl, compound.ref_mv_idx)?,
         }
-        let precision = BlockPrecisionRecord::most_probable(self.precision);
+        let precision = self.block_precision(EncoderMotion::Compound(compound));
         self.precision_symbols(
             out,
             neighbour,

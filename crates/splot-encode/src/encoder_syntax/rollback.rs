@@ -897,6 +897,9 @@ impl IntraTileSyntax {
         } else {
             self.cdfs.copy_from(&edge.cdfs);
         }
+        if let Some(inter) = &mut self.inter {
+            inter.refresh_mv_rate(&mut self.cdfs);
+        }
     }
 }
 

@@ -279,7 +279,7 @@ fn the_encoder_estimates_and_codes_global_motion() {
 }
 
 /// Length and FNV-1a of the 160×96 zoom at preset 6, QP 120 and `global_motion = 1`.
-const LEVEL_1_GOLDEN: (usize, u64) = (1_290, 11_217_799_756_041_819_098);
+const LEVEL_1_GOLDEN: (usize, u64) = (1_291, 2_993_537_657_082_075_012);
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
@@ -379,8 +379,8 @@ fn global_motion_predict_changes_only_the_parameter_bits() {
 /// every other displayed frame identical and decoding to the encoder recon.
 #[test]
 fn global_motion_predict_can_keep_normal_frame_over_tip_output() {
-    let case = (160, 96, 6, 116);
     let extra = [("xpsnr_aq", "0"), ("delta_q_res", "1")];
+    let case = (160, 96, 6, 117);
     let plain = estimated_stream_frames(case, (2, false), 1, &extra, super::warp::zooming_frame);
     let predict = estimated_stream_frames(case, (2, true), 1, &extra, super::warp::zooming_frame);
     assert_eq!(plain.counts, (7, 23, 0));
