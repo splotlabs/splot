@@ -6,11 +6,11 @@
 use super::{FlatChunks, LumaSubclassLayout, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS};
 use splot_core::simd::SimdBackend;
 
-const UNITS: usize = 14;
+pub(super) const UNITS: usize = 14;
 const LANES: usize = 32;
 const MAX_CLASSES: usize = 16;
 pub(crate) const STAGE_STRIDE: usize = 3 * 512 / 2 + 2 * WIENER_NS_LUMA_TAP_RADIUS;
-const GROUP_ROWS: usize = 12;
+pub(super) const GROUP_ROWS: usize = 12;
 
 #[derive(Clone, Copy)]
 enum Weight {
@@ -38,7 +38,7 @@ const UNIT_WEIGHTS: [[Weight; 2]; UNITS] = [
     [Coeff(3), Coeff(3)],
 ];
 
-type UnitWeights = [[i8; 2]; UNITS];
+pub(super) type UnitWeights = [[i8; 2]; UNITS];
 
 pub(super) fn unit_weights(coeffs: &[i16; WIENER_NS_LUMA_COEFFS]) -> Option<UnitWeights> {
     let coeffs = coeffs.map(i32::from);
@@ -64,11 +64,11 @@ pub(super) fn unit_weights(coeffs: &[i16; WIENER_NS_LUMA_COEFFS]) -> Option<Unit
 }
 
 #[derive(Debug, Default)]
-pub(super) struct EightBitLuma {
-    staged: Vec<[u8; STAGE_STRIDE]>,
-    classes: Vec<UnitWeights>,
+pub(crate) struct EightBitLuma {
+    pub(super) staged: Vec<[u8; STAGE_STRIDE]>,
+    pub(super) classes: Vec<UnitWeights>,
     prepared: Vec<[i16; WIENER_NS_LUMA_COEFFS]>,
-    tables: [[u8; 2 * MAX_CLASSES]; UNITS],
+    pub(super) tables: [[u8; 2 * MAX_CLASSES]; UNITS],
 }
 
 impl EightBitLuma {
@@ -165,31 +165,52 @@ impl EightBitLuma {
         flat: &FlatChunks<WIENER_NS_LUMA_TAP_RADIUS>,
     ) -> usize {
         #[cfg(target_arch = "x86_64")]
-        if let Some(token) = packed_token(backend) {
-            return packed_rows(
-                token,
+        {
+            if let Some(v4) = backend.avx512_v4()
+                && width >= 64
+                && let Some(out_u8) = O::as_u8_slice_mut(output)
+            {
+                return crate::avx512_v4::wiener_luma_u8_rows(
+                    v4,
+                    self,
+                    out_u8,
+                    output_stride,
+                    (first, end, origin),
+                    width,
+                    layout,
+                    flat,
+                );
+            }
+            if let Some(token) = packed_token(backend) {
+                return packed_rows(
+                    token,
+                    self,
+                    output,
+                    output_stride,
+                    (first, end, origin),
+                    width,
+                    layout,
+                    flat,
+                );
+            }
+            0
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (
                 self,
+                backend,
                 output,
                 output_stride,
-                (first, end, origin),
+                first,
+                end,
+                origin,
                 width,
                 layout,
                 flat,
             );
+            0
         }
-        let _ = (
-            self,
-            backend,
-            output,
-            output_stride,
-            first,
-            end,
-            origin,
-            width,
-            layout,
-            flat,
-        );
-        0
     }
 }
 
@@ -250,6 +271,12 @@ fn narrow_row_lanes<S: fearless_simd::Simd>(simd: S, staged: &mut [u8], row: &[u
 
 pub(crate) trait ByteLaneOutput: Copy {
     #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_u8_slice_mut(_: &mut [Self]) -> Option<&mut [u8]> {
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
     fn store16<S: fearless_simd::Simd>(
         simd: S,
         bytes: fearless_simd::u8x16<S>,
@@ -275,6 +302,12 @@ pub(crate) trait ByteLaneOutput: Copy {
 }
 
 impl ByteLaneOutput for u8 {
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_u8_slice_mut(slice: &mut [Self]) -> Option<&mut [u8]> {
+        Some(slice)
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[inline]
     fn store16<S: fearless_simd::Simd>(
