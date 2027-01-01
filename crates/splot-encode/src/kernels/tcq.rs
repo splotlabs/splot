@@ -894,22 +894,22 @@ impl<S: Simd> Paths<S> {
         levels: u32x4<S>,
         alt_levels: u32x4<S>,
     ) {
-        /// The bytes of `levels` by `quantizer << 2 | slot`; byte 1 is zero.
-        const SLOT_BYTES: [u8; LANES] = [1, 0, 4, 1, 1, 8, 12, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        /// The bytes of `levels` by slot and the quantizer bit of `pick`. Byte 1 is zero.
+        const SLOT_BYTES: [u8; LANES] = [1, 0, 4, 1, 1, 1, 1, 1, 1, 8, 12, 1, 1, 1, 1, 1];
         let simd = self.simd;
         let from = if ALT {
             (pick >> 2) & u8x16::splat(simd, 0x0F)
         } else {
             pick >> 2
         };
-        let slot = (pick & u8x16::splat(simd, 3)) + ((from & u8x16::splat(simd, 2)) << 1);
+        let slot = pick & u8x16::splat(simd, 0b1011);
         let candidate = |q: u32x4<S>| {
             if cfg!(target_arch = "x86_64") && S::i32s::LEN == 4 {
                 let at = |i: usize, k: u8| {
                     slot.simd_eq(k)
                         .select(u8x16::splat(simd, q[i] as u8), u8x16::splat(simd, 0))
                 };
-                (at(0, 1) | at(1, 2)) | (at(2, 5) | at(3, 6))
+                (at(0, 1) | at(1, 2)) | (at(2, 9) | at(3, 10))
             } else {
                 let slots =
                     simd.swizzle_dyn_u8x16(q.bitcast(), u8x16::load_array(simd, SLOT_BYTES));
@@ -1042,6 +1042,61 @@ fn stepped<S: Simd, const QM: bool>(
     }
 }
 
+/// Updates `hrLevelAvg` in state order. State `t` follows either state
+/// `2 * (t % 4)` or its odd neighbor. A new path starts with an average of zero.
+#[inline(always)]
+fn next_averages<S: Simd>(
+    simd: S,
+    pick: u8x16<S>,
+    hr: [u32; TCQ_STATES],
+    beyond: [Beyond; LEVELS],
+    alt_b: [Beyond; LEVELS],
+    has_remainder: bool,
+    alt_used: bool,
+) -> [u32; TCQ_STATES] {
+    const NO_REMAINDER: u32 = 1 << 31;
+    let splat = |x: u32| u32x8::splat(simd, x);
+    let (low_picks, high_picks) = simd.widen_u16x8(simd.widen_u8x16(pick).0);
+    let decisions = low_picks.combine(high_picks);
+    let history = u32x8::load_array(simd, hr);
+
+    let (lo, hi) = history.split();
+    let (even, odd) = lo.deinterleave(hi);
+    let predecessor = (decisions & splat(1 << 2))
+        .simd_ne(0)
+        .select(odd.combine(odd), even.combine(even));
+    let before = (decisions & splat(u32::from(START) << 2))
+        .simd_eq(0)
+        .select(predecessor, splat(0));
+    if !has_remainder {
+        return *before;
+    }
+    let remainder = |q: Beyond| q.remainder.unwrap_or(NO_REMAINDER);
+    let selected_remainders = {
+        #[inline(always)]
+        |levels: [Beyond; LEVELS]| {
+            let second_quantizer = (decisions & splat(1 << 3)).simd_ne(0);
+            let even_level =
+                second_quantizer.select(splat(remainder(levels[2])), splat(remainder(levels[0])));
+            let odd_level =
+                second_quantizer.select(splat(remainder(levels[3])), splat(remainder(levels[1])));
+            (decisions & splat(2))
+                .simd_ne(0)
+                .select(odd_level, even_level)
+        }
+    };
+    let near = selected_remainders(beyond);
+    let chosen = if alt_used {
+        (decisions & splat(1 << 6))
+            .simd_ne(0)
+            .select(selected_remainders(alt_b), near)
+    } else {
+        near
+    };
+    let valid = (decisions & splat(3)).simd_ne(0) & chosen.simd_ne(NO_REMAINDER);
+    *valid.select((chosen + before) >> 1, before)
+}
+
 /// [`tcq`] of the coefficients at `scan`, which ends with the last one that
 /// can have a nonzero level.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -1118,8 +1173,11 @@ fn trellis<S: Simd, const QM: bool>(
         let sign = weigh(if c == 0 { dc_sign } else { BIT });
         let costs = *((i64x4::load_array(simd, w_deltas) << 16) + sign);
 
-        let check_alt =
-            lambda > 0 && top >= 3 && quants.iter().any(|&q| (3..=max_base + 3).contains(&q));
+        let check_alt = lambda > 0
+            && top >= 3
+            && (u32x4::load_array(simd, quants) - 3)
+                .simd_le(max_base)
+                .any_true();
         let mut alt_cache: Option<AltCache> = None;
         let mut alt_used = false;
         let mut next = cost;
@@ -1191,10 +1249,7 @@ fn trellis<S: Simd, const QM: bool>(
                 } else {
                     alt_deltas
                 };
-                let r_max = [
-                    (*rate[EVEN]).iter().copied().max().unwrap_or(0),
-                    (*rate[ODD]).iter().copied().max().unwrap_or(0),
-                ];
+                let r_max = [rate[EVEN].reduce_max(), rate[ODD].reduce_max()];
                 let slot_plausible = |k: usize| {
                     (3..=max_base + 3).contains(&quants[k])
                         && ((w_alt_deltas[k] - w_deltas[k]) << 16)
@@ -1478,25 +1533,12 @@ fn trellis<S: Simd, const QM: bool>(
         }
 
         let picks = *pick;
-        if has_remainder || hr != [0; TCQ_STATES] {
+        if has_remainder || u32x8::load_array(simd, hr).simd_ne(0).any_true() {
             let alt_b = alt_cache
                 .and_then(|cache| cache.base_beyond.map(|(_, abey)| abey))
                 .unwrap_or(beyond_alt_for_hr);
-            hr = core::array::from_fn(|t| {
-                let pick_t = picks[t];
-                let (from, k, alt) = (
-                    usize::from((pick_t >> 2) & 0x0F),
-                    usize::from(pick_t & 3),
-                    (pick_t >> 6) & 1 != 0,
-                );
-                let before = hr.get(from).copied().unwrap_or(0);
-                if k == ZERO {
-                    before
-                } else {
-                    let b = if alt { &alt_b } else { &beyond };
-                    b[usize::from(QUANTIZERS[from]) << 1 | (k - EVEN)].next_average(before)
-                }
-            });
+
+            hr = next_averages(simd, pick, hr, beyond, alt_b, has_remainder, alt_used);
         }
         let max_levels =
             u32x4::load_array(simd, [max_level, max_level - 1, max_level, max_level - 1]);
@@ -1598,12 +1640,6 @@ impl Beyond {
     #[inline]
     fn golomb(&self, average: u32) -> u32 {
         self.remainder.map_or(0, |x| golomb_bits(x, average))
-    }
-
-    /// The `hrLevelAvg` after this level.
-    #[inline]
-    fn next_average(&self, average: u32) -> u32 {
-        self.remainder.map_or(average, |x| (x + average) >> 1)
     }
 }
 
