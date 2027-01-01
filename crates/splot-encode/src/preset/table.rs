@@ -196,7 +196,7 @@ preset_table! {
         "Allow separate luma and chroma partition trees."
         sdp:                   [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Search more chroma partitions when separate partition trees are active." [0, 2]
-        sdp_chroma_search:     [    2,     2,     2,     1,     1,     1,     1,     0,     0,     0,     0],
+        sdp_chroma_search:     [    2,     2,     2,     1,     0,     0,     0,     0,     0,     0,     0],
         "Search for isolated chroma regions in separate partition trees." [0, 2]
         extended_sdp:          [    1,     1,     1,     0,     0,     0,     0,     0,     0,     0,     0],
     }

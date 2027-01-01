@@ -20,16 +20,6 @@ use crate::preset::{PresetContext, PresetParams};
 use crate::tile_writer::{LeafChoice, Partition, PartitionTree, TileWriterError};
 use crate::trace::{PartitionOutcome, PartitionPruning};
 
-/// Scales syntax/leaf `rate` by `pct` percent (`100` leaves `rate` unchanged).
-#[inline]
-fn scale_chroma_rate(rate: Bits, pct: u16) -> Bits {
-    if pct == 100 || rate == Bits::IMPOSSIBLE {
-        rate
-    } else {
-        Bits(((u128::from(rate.0) * u128::from(pct) + 50) / 100) as u64)
-    }
-}
-
 /// The luma child nodes and the chroma node of an `INTRA_REGION`.
 pub(crate) type RegionNodes<N> = (Vec<N>, N);
 
@@ -107,10 +97,6 @@ pub(crate) trait PartitionSearch {
     /// Whether `node` is a `CHROMA_PART` node under SDP.
     fn is_chroma_node(&self, _node: Self::Node) -> bool {
         false
-    }
-    /// Percentage scaling `CHROMA_PART` rates into chroma lambda units (`100` = unscaled).
-    fn chroma_rate_pct(&self) -> u16 {
-        100
     }
     /// Source samples for open-loop chroma variance and 1D projection pre-scoring.
     fn samples(&self) -> Option<&Samples> {
@@ -854,14 +840,10 @@ async fn search<S: ShapeHooks + ?Sized>(
             };
             let mut refused = false;
             let cost = recode(coder, node, &mut tree, &mut |coder, node, choice| {
-                let mut cost = coder.try_code_leaf(node, *choice)?.ok_or_else(|| {
+                Ok(coder.try_code_leaf(node, *choice)?.ok_or_else(|| {
                     refused = true;
                     TileWriterError::Shape("a memoized choice that its node cannot code")
-                })?;
-                if coder.is_chroma_node(node) {
-                    cost.rate = scale_chroma_rate(cost.rate, coder.chroma_rate_pct());
-                }
-                Ok(cost)
+                })?)
             });
             match (cost, start) {
                 (Ok(cost), _) => {
@@ -957,13 +939,7 @@ async fn search<S: ShapeHooks + ?Sized>(
         return Ok(Some((tree, luma_cost + chroma_cost)));
     }
     let mut candidates = candidates(coder, node, preset, extended)?;
-    let is_chroma = coder.is_chroma_node(node);
-    let chroma_pct = if is_chroma {
-        coder.chroma_rate_pct()
-    } else {
-        100
-    };
-    if is_chroma && preset.sdp_chroma_search == 1 {
+    if coder.is_chroma_node(node) && preset.sdp_chroma_search == 1 {
         let (w_log2, h_log2) = coder.block_log2(node)?;
         let origin = coder.origin(node);
         let root_flat =
@@ -1110,7 +1086,7 @@ async fn search<S: ShapeHooks + ?Sized>(
         let mut leaf_end = None;
         let shape = fork.as_ref().map(|fork| (fork, index));
         let found = if *partition == Partition::None {
-            let rate = scale_chroma_rate(coder.partition_rate(node, *partition)?, chroma_pct);
+            let rate = coder.partition_rate(node, *partition)?;
             let choices = quadrants.map(parts);
             let merged = match choices.as_ref().or(merge).filter(|_| leaf.is_none()) {
                 Some(choices) => merge_leaf(coder, node, lambda, choices)?,
@@ -1126,7 +1102,7 @@ async fn search<S: ShapeHooks + ?Sized>(
                 }
             };
             leaf = Some(choice);
-            cost.rate = scale_chroma_rate(cost.rate, chroma_pct) + rate;
+            cost.rate += rate;
             let (w, h) = coder.block_log2(node)?;
             let exact_zero_leaf = preset.full_trials.at(coder.context()) == 0
                 && (breakout > 0 || screen)
@@ -1323,21 +1299,13 @@ async fn search_split_guided<S: ShapeHooks + ?Sized>(
     halves: Option<&[Merge; 2]>,
     (start, shape): (Option<&S::Saved>, usize),
 ) -> Result<Found, S::Error> {
-    let rate_pct = if coder.is_chroma_node(node) {
-        coder.chroma_rate_pct()
-    } else {
-        100
-    };
     let mut cost = RdCost {
         distortion: 0,
-        rate: scale_chroma_rate(coder.partition_rate(node, partition)?, rate_pct),
+        rate: coder.partition_rate(node, partition)?,
     };
-    cost.rate += scale_chroma_rate(
-        coder
-            .region_rate(node, partition, false)?
-            .unwrap_or_default(),
-        rate_pct,
-    );
+    cost.rate += coder
+        .region_rate(node, partition, false)?
+        .unwrap_or_default();
     let mut trees = Vec::with_capacity(children.len());
     for (i, &child) in children.iter().enumerate() {
         let spent = cost.cost(lambda);
@@ -1565,14 +1533,7 @@ pub(crate) fn recode<S: PartitionSearch + ?Sized>(
         (PartitionTree::Leaf(_), None) => Partition::None,
         (PartitionTree::Split { kind, .. } | PartitionTree::Region { kind, .. }, None) => *kind,
     };
-    let mut rate = scale_chroma_rate(
-        coder.partition_rate(node, partition)?,
-        if coder.is_chroma_node(node) {
-            coder.chroma_rate_pct()
-        } else {
-            100
-        },
-    );
+    let mut rate = coder.partition_rate(node, partition)?;
     if partition != Partition::None {
         let intra = matches!(tree, PartitionTree::Region { .. });
         match coder.region_rate(node, partition, intra)? {
@@ -2106,7 +2067,7 @@ fn first_pass_levels_in_frame(
         fields,
         in_frame,
         (left, top, side),
-        leaf_cost,
+        (leaf_cost, 1usize << preset.max_block_log2),
         floor,
         &mut levels,
     )?;
@@ -2120,7 +2081,7 @@ fn first_pass_square(
     fields: &[Option<Arc<FrameMotion>>],
     in_frame: &dyn Fn(usize, usize) -> bool,
     (x, y, s): (usize, usize, usize),
-    leaf_cost: u64,
+    (leaf_cost, max_side): (u64, usize),
     floor: Option<DepthFloor>,
     levels: &mut Levels,
 ) -> Option<(u64, u64, bool)> {
@@ -2128,8 +2089,8 @@ fn first_pass_square(
         return Some((0, 0, true));
     }
     let half = s / 2;
-    let whole = s <= 64 || in_frame(x + half, y + half);
-    let (sad, spread_ok, leaf) = if !whole {
+    let can_leaf = s <= max_side && (s <= 64 || in_frame(x + half, y + half));
+    let (sad, spread_ok, leaf) = if !can_leaf {
         (0, false, None)
     } else if s > 64 {
         let region = fields
@@ -2167,7 +2128,7 @@ fn first_pass_square(
                 fields,
                 in_frame,
                 (x + dx, y + dy, half),
-                leaf_cost,
+                (leaf_cost, max_side),
                 floor,
                 levels,
             )?;
@@ -2176,8 +2137,7 @@ fn first_pass_square(
             max_child_sad = max_child_sad.max(child_sad);
             all_uniform &= child_uniform;
         }
-        floored = whole
-            && spread_ok
+        floored = spread_ok
             && leaf.is_some()
             && all_uniform
             && floor.is_some_and(|floor| floor.accepts(sad, min_child_sad, max_child_sad, s));

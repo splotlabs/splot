@@ -265,6 +265,7 @@ fn fast_first_pass_levels(
     (preset, context): (&PresetParams, PresetContext),
 ) -> Option<FastSplitMask> {
     let min_side = (1usize << u32::from(preset.min_block_log2.at(context))).clamp(8, 64);
+    let max_side = 1usize << preset.max_block_log2;
     let leaf_cost = lambda.qp_scaled(u64::from(preset.pd0_leaf_bits)) >> (8 + depth);
     let floor_level = preset.hme_depth_floor.at(context);
     let floor_scale = (floor_level > 0).then(|| lambda.qp_scaled(u64::from(floor_level)));
@@ -274,7 +275,7 @@ fn fast_first_pass_levels(
         fields,
         &in_frame,
         (left, top, side),
-        (min_side, leaf_cost),
+        (min_side, max_side, leaf_cost),
         (floor_level, floor_scale, depth),
         &mut mask,
     )?;
@@ -285,7 +286,7 @@ fn fast_first_pass_square(
     fields: &[Option<Arc<FrameMotion>>],
     in_frame: &dyn Fn(usize, usize) -> bool,
     (x, y, s): (usize, usize, usize),
-    (min_side, leaf_cost): (usize, u64),
+    (min_side, max_side, leaf_cost): (usize, usize, u64),
     floor: (u8, Option<u64>, u32),
     mask: &mut FastSplitMask,
 ) -> Option<(u64, u64, bool)> {
@@ -294,7 +295,8 @@ fn fast_first_pass_square(
     }
     let half = s / 2;
     let whole = s <= 64 || in_frame(x + half, y + half);
-    let (sad, spread_ok, leaf) = if !whole {
+    let can_leaf = s <= max_side && whole;
+    let (sad, spread_ok, leaf) = if !can_leaf {
         (0, false, u64::MAX)
     } else if s > 64 {
         let region = fields
@@ -331,7 +333,7 @@ fn fast_first_pass_square(
                 fields,
                 in_frame,
                 (x + dx, y + dy, half),
-                (min_side, leaf_cost),
+                (min_side, max_side, leaf_cost),
                 floor,
                 mask,
             )?;
@@ -341,7 +343,7 @@ fn fast_first_pass_square(
             all_uniform &= child_uniform;
         }
         let (floor_level, floor_scale, depth) = floor;
-        let floored = whole
+        let floored = can_leaf
             && spread_ok
             && all_uniform
             && floor_scale.is_some_and(|scale| {
@@ -352,11 +354,20 @@ fn fast_first_pass_square(
                     && u128::from(max_child_sad) * 4 <= thresh
                     && spread * 16 <= u128::from(min_child_sad) * u128::from(floor_level) + thresh
             });
-        if !floored && split < leaf {
+        let split_wins = if s > max_side {
+            !all_uniform
+        } else {
+            split < leaf
+        };
+        if !floored && split_wins {
             mask.set_split((x, y, s));
             return Some((split, sad, false));
         }
-        return Some((leaf, sad, floored));
+        return Some((
+            if s > max_side { split } else { leaf },
+            sad,
+            floored || s > max_side,
+        ));
     }
     Some((leaf, sad, s <= min_side || s == 8))
 }

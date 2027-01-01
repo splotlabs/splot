@@ -42,8 +42,6 @@ struct Synthetic<F> {
     slack: u128,
     /// Optional source samples for projection and chroma guidance tests.
     samples: Option<Samples>,
-    /// Percentage scaling `CHROMA_PART` rates when `sdp` is active.
-    chroma_rate: u16,
     /// Enables `region_rescue_candidate` when `extended_sdp == 1`.
     rescue_all: bool,
     /// Offers an intra-region rate when testing `extended_sdp`.
@@ -68,7 +66,6 @@ impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
             admitted: None,
             slack: 1,
             samples: None,
-            chroma_rate: 100,
             rescue_all: false,
             allow_region: false,
         }
@@ -166,10 +163,6 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
         self.sdp.is_some_and(|(_, _, (cx, cy, cw, ch))| {
             x >= cx && y >= cy && x + (1 << w) <= cx + (1 << cw) && y + (1 << h) <= cy + (1 << ch)
         })
-    }
-
-    fn chroma_rate_pct(&self) -> u16 {
-        self.chroma_rate
     }
 
     fn samples(&self) -> Option<&Samples> {
@@ -1993,31 +1986,6 @@ fn luma_projection_scores_prunes_and_chroma_bypasses() {
         ),
         "CHROMA_PART must bypass luma projection gating: {chroma:?}"
     );
-}
-
-/// `Lambda::chroma_rate_pct` scales `CHROMA_PART` rates without re-weighting
-/// chroma distortion (`1.0x` SSE).
-#[test]
-fn sdp_chroma_rate_pct_scales_rates_without_distortion_weight() {
-    assert_eq!(Lambda::chroma_rate_pct(150, 1, 1), 150);
-    assert_eq!(Lambda::chroma_rate_pct(150, 1, 0), 125);
-    assert_eq!(Lambda::chroma_rate_pct(150, 0, 0), 113);
-
-    let mut coder = Synthetic::new(64, |_| RdCost {
-        distortion: 500,
-        rate: Bits::whole(10),
-    });
-    coder.sdp = Some(((0, 0, 5, 5), (32, 0, 5, 5), (0, 32, 5, 5)));
-    coder.chroma_rate = 150;
-    let preset = PresetParams {
-        sdp: true,
-        sdp_chroma_search: 2,
-        ..full_search()
-    };
-    let (tree, cost) = search_partition(&mut coder, (0, 0, 5, 5), &preset, unit_lambda()).unwrap();
-    assert!(matches!(tree, PartitionTree::Sdp { .. }));
-    assert_eq!(cost.distortion, 1000);
-    assert_eq!(cost.rate, Bits::whole(27) + Bits(128));
 }
 
 /// `first_pass_intra_levels` and `first_pass_levels` lift cleanly to `128x128`

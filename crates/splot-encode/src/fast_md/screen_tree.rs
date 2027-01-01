@@ -171,6 +171,7 @@ impl ScreenTree {
             || preset.pd_window.at(context) > 0
             || syntax.inter_frame() != motion.is_some()
             || sb_side != sb_h
+            || sb_side > (1usize << preset.max_block_log2)
             || !matches!(sb_side, 64 | 128 | 256)
         {
             return Ok(None);

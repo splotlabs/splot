@@ -1624,11 +1624,6 @@ impl PartitionSearch for TrialCoder<'_, '_> {
         node.is_chroma_part()
     }
 
-    fn chroma_rate_pct(&self) -> u16 {
-        let (sx, sy) = self.coder.subsampling;
-        Lambda::chroma_rate_pct(self.preset.chroma_lambda_pct, sx, sy)
-    }
-
     fn samples(&self) -> Option<&crate::encoder_syntax::Samples> {
         Some(&self.syntax.samples)
     }

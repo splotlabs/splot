@@ -313,20 +313,6 @@ impl Lambda {
         Self { scale_q16, ..self }
     }
 
-    /// Effective percentage `[1..]` scaling luma syntax rates into chroma
-    /// lambda units while keeping chroma distortion at `1.0x` SSE.
-    #[must_use]
-    pub(crate) const fn chroma_rate_pct(chroma_lambda_pct: u8, sub_x: u8, sub_y: u8) -> u16 {
-        if chroma_lambda_pct == 100 {
-            return 100;
-        }
-        let shift = sub_x.saturating_add(sub_y);
-        let w = 1u32 << if shift > 2 { 2 } else { shift };
-        let eff_q2 = 100 * (4 - w) + chroma_lambda_pct as u32 * w;
-        let pct = (eff_q2 + 2) / 4;
-        if pct == 0 { 1 } else { pct as u16 }
-    }
-
     /// Subsampling-attenuated chroma multiplier: returns `self` unchanged when
     /// `chroma_lambda_pct == 100`. Otherwise attenuates the adjustment from
     /// 100% by chroma sample density (`w = 1 << (sub_x + sub_y)`): full at
