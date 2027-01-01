@@ -114,6 +114,9 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             intra_ist_mode_trials: 0,
             inter_ist_trials: 0,
             inter_ddt: false,
+            quant_matrices: 0,
+            qm_tuning: 0,
+            qm_rdo_alpha: 0,
             motion_range: match i {
                 0 => Levels::all(128),
                 1..=3 => Levels::all(96),

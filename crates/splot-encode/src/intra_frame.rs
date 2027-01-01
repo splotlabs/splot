@@ -855,8 +855,19 @@ impl IntraFrameCoder {
         };
         let qindex = nominal + u32::from(offset);
         let user_qm = self.user_qm.as_deref();
-        let frame_qm = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
-        tools.0.qm_level = frame_qm;
+        let frame_qm = if self.preset.quant_matrices == 0 {
+            None
+        } else {
+            user_qm::frame_qm_levels(
+                user_qm,
+                &self.preset,
+                qindex,
+                self.bit_depth,
+                context.frame,
+                self.sequence.general.chroma_format_idc,
+            )
+        };
+        tools.0.qm_levels = frame_qm;
         if qindex == 0 {
             tools.0.tx_mode = splot_core::headers::frame::TxMode::Only4x4;
         }
@@ -1707,6 +1718,11 @@ impl<'a> SourceResidualCoder<'a> {
         preset: &'a PresetParams,
         lambda: Lambda,
     ) -> Self {
+        let mut fast_zero_cache =
+            crate::fast_md::FastZeroCache::for_frame(preset, lambda, subsampling);
+        if preset.quant_matrices != 0 && preset.qm_rdo_alpha != 0 {
+            fast_zero_cache.freq_weight_alpha = preset.active_qm_rdo_alpha();
+        }
         Self {
             subsampling,
             qindex,
@@ -1722,7 +1738,7 @@ impl<'a> SourceResidualCoder<'a> {
             cctx_mode_trial: false,
             scalar: false,
             tip_satds: crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS),
-            fast_zero_cache: crate::fast_md::FastZeroCache::for_frame(preset, lambda, subsampling),
+            fast_zero_cache,
             scratch: [vec![0; 2048], vec![0; 2048], vec![0; 2048]],
             block: None,
             levels_buf: vec![0; 2048],
@@ -2105,6 +2121,11 @@ impl SourceResidualCoder<'_> {
             plane: tx.plane,
             tx_type: tx.tx_type,
             qm: user_qm::resolve_block_weights(params, user_4x4)?,
+            freq_weight_alpha: if self.preset.quant_matrices == 0 {
+                0
+            } else {
+                self.preset.active_qm_rdo_alpha()
+            },
         })
     }
 

@@ -72,7 +72,7 @@ pub(crate) fn configure_frame(
         u32,
         BitDepth,
         ChromaFormatIdc,
-        Option<u8>,
+        Option<splot_core::headers::frame::QmSetLevels>,
         bool,
     ),
     tools: &mut crate::gop::FrameTools,
@@ -97,7 +97,12 @@ pub(crate) fn configure_frame(
         source,
         importance,
         grid,
-        (qindex, bit_depth, chroma),
+        (
+            qindex,
+            bit_depth,
+            chroma,
+            view.transform_quant_entropy.separate_uv_delta_q,
+        ),
         frame_qm,
         probe.as_ref(),
         refs,
@@ -109,7 +114,7 @@ pub(crate) fn configure_frame(
     };
     tools.0.segmentation = Some(seg.header);
     if let Some(seg_qm) = seg.qm {
-        tools.0.qm_level = None;
+        tools.0.qm_levels = None;
         tools.0.segment_qm = Some(seg_qm);
     }
     Ok(seg.map)
@@ -150,8 +155,8 @@ pub(crate) fn plan_frame(
     source: &SourceFrame,
     importance: Option<tpl::FrameImportance<'_>>,
     grid: (usize, usize, usize),
-    (qindex, bit_depth, chroma): (u32, BitDepth, ChromaFormatIdc),
-    frame_qm_level: Option<u8>,
+    (qindex, bit_depth, chroma, separate_uv): (u32, BitDepth, ChromaFormatIdc, bool),
+    frame_qm_levels: Option<splot_core::headers::frame::QmSetLevels>,
     probe: Option<&FrameHeaderCore>,
     refs: &EncoderReferences,
     global_models: &[Option<[i32; 6]>],
@@ -236,7 +241,7 @@ pub(crate) fn plan_frame(
         9usize
     };
     let (alt_q, has_spread) = assign_quantile_segments(&activity, &mut map, activity_bins, floor);
-    if !has_spread && skip_mask == 0 && globalmv_mask == 0 && frame_qm_level.is_none() {
+    if !has_spread && skip_mask == 0 && globalmv_mask == 0 && frame_qm_levels.is_none() {
         return Ok(None);
     }
 
@@ -245,7 +250,9 @@ pub(crate) fn plan_frame(
             .and_then(|core| refs.primary_segment_map(core))
             .is_some_and(|prev| temporal_match_count(&map, &prev, grid) * 100 >= map.len() * 55);
 
-    let qm = frame_qm_level.map(segment_qm_levels);
+    let band = crate::tx_choice::qm_band(preset.quant_matrices);
+    let qm = frame_qm_levels
+        .map(|base| segment_qm_levels(base, band, chroma.is_monochrome(), separate_uv));
     Ok(Some(FrameSegmentationPlan {
         map,
         header: EncoderSegmentation {
@@ -528,8 +535,10 @@ fn assign_static_segments<T: ReconSample>(
         2u64
     } else if q8 < 144 {
         4u64
-    } else {
+    } else if q8 < 168 {
         8u64
+    } else {
+        12u64
     };
     let skip_satd_px = u64::from((q8 / 16).clamp(4, 16));
     let globalmv_sad_px = u64::from((q8 / 64).clamp(1, 2));
@@ -647,33 +656,60 @@ fn assign_static_segments<T: ReconSample>(
     }
 }
 
-/// Builds 4 distinct QM sets (`pic_qm_num_minus_1 = 3`) in `0..=14` with set 0
-/// equal to `base_level` (used by `> 8x8` transforms and `USER_QM_LEVEL`).
+/// Builds 4 distinct QM sets (`pic_qm_num_minus_1 = 3`) inside `band` with
+/// set 0 equal to `base` (mandatory for all `> 8x8` transforms per § 7.14.4),
+/// sets `1..=3` ordered from steepest to flattest, and per-plane `qm_u`/`qm_v`
+/// delta preserved within `band` (or `0` when monochrome).
 #[cold]
 #[inline(never)]
-pub(crate) fn segment_qm_levels(base_level: u8) -> SegmentQmLevels {
-    let l0 = base_level.min(14);
-    let start = l0.clamp(2, 13) - 2;
-    let mut levels = [l0, 0, 0, 0];
+pub(crate) fn segment_qm_levels(
+    base: splot_core::headers::frame::QmSetLevels,
+    (lo, hi): (u8, u8),
+    is_monochrome: bool,
+    separate_uv: bool,
+) -> SegmentQmLevels {
+    use splot_core::headers::frame::{MAX_PIC_QM_NUM, QmSetLevels};
+
+    let hi = hi.min(14);
+    let lo = lo.min(hi);
+    let l0 = base.qm_y.clamp(lo, hi);
+    let start = l0.saturating_sub(2).clamp(lo, hi.saturating_sub(3));
+    let delta_u = i16::from(base.qm_u) - i16::from(base.qm_y);
+    let delta_v = i16::from(base.qm_v) - i16::from(base.qm_y);
+    let make_set = |qm_y: u8| {
+        if is_monochrome {
+            QmSetLevels {
+                qm_y,
+                qm_u: 0,
+                qm_v: 0,
+            }
+        } else {
+            let qm_u = (i16::from(qm_y) + delta_u).clamp(i16::from(lo), i16::from(hi)) as u8;
+            let qm_v = if separate_uv {
+                (i16::from(qm_y) + delta_v).clamp(i16::from(lo), i16::from(hi)) as u8
+            } else {
+                qm_u
+            };
+            QmSetLevels { qm_y, qm_u, qm_v }
+        }
+    };
+    let mut levels = [make_set(l0); MAX_PIC_QM_NUM];
     let mut next = 1usize;
-    for candidate in start..=start + 3 {
-        if candidate != l0 && next < 4 {
-            levels[next] = candidate;
+    for candidate in start..=(start + 3).min(hi) {
+        if candidate != l0 && next < MAX_PIC_QM_NUM {
+            levels[next] = make_set(candidate);
             next += 1;
         }
     }
     let mut seg_indices = [0u8; MAX_SEGMENTS];
     seg_indices[0] = 3;
     seg_indices[1] = 3;
-    seg_indices[2] = 0;
-    seg_indices[3] = 0;
     seg_indices[4] = 2;
     seg_indices[5] = 2;
     seg_indices[6] = 1;
     seg_indices[7] = 1;
-    seg_indices[8] = 1;
     SegmentQmLevels {
-        count: 4,
+        count: next as u8,
         levels,
         seg_indices,
     }

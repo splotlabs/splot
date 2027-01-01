@@ -50,6 +50,35 @@ pub(crate) const BASE_SYMBOLS: usize = LF_NUM_BASE_LEVELS as usize + 2;
 /// `coeff_br` symbol costs per coefficient.
 pub(crate) const BR_SYMBOLS: usize = COEFF_BASE_RANGE as usize + 1;
 
+/// Maximum value of `W_FULL_Q10` (`m <= 30`, `round(1024^2 / 30^2) = 1165`).
+pub(crate) const MAX_W_Q10: u16 = 1165;
+
+const W_FULL_Q10: [u16; 256] = {
+    let mut lut = [MAX_W_Q10; 256];
+    let mut m = 30usize;
+    while m < 256 {
+        let m2 = m * m;
+        let w = (1024 * 1024 + m2 / 2) / m2;
+        lut[m] = if w > MAX_W_Q10 as usize {
+            MAX_W_Q10
+        } else {
+            w as u16
+        };
+        m += 1;
+    }
+    lut
+};
+
+/// Frequency distortion weight in Q10 (`1024` is identity) for QM weight `m`
+/// and perceptual blend percentage `alpha` (`0..=100`).
+pub(crate) const fn freq_weight_q10(m: u8, alpha: u8) -> u16 {
+    if alpha == 0 || m == 32 {
+        return 1024;
+    }
+    let a = alpha as u32;
+    (((100 - a) * 1024 + a * W_FULL_Q10[m as usize] as u32 + 50) / 100) as u16
+}
+
 /// The quantizer and the adjusted shape of one transform block.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RdoqBlock<'a> {
@@ -71,6 +100,8 @@ pub(crate) struct RdoqBlock<'a> {
     pub(crate) tx_type: TxType,
     /// The § 7.14.4 quantizer-matrix weight of each raster coefficient.
     pub(crate) qm: Option<&'a [u8]>,
+    /// Perceptual frequency-weighting percentage (`0..=100`).
+    pub(crate) freq_weight_alpha: u8,
 }
 
 impl RdoqBlock<'_> {
@@ -81,6 +112,17 @@ impl RdoqBlock<'_> {
             Some(&m) => qm_weighted_quantizer(q, i32::from(m)),
             None => q,
         }
+    }
+
+    /// Frequency distortion weight in Q10 (`1024` is identity) at raster `pos`.
+    #[inline]
+    pub(crate) fn weight_q10(&self, pos: usize) -> u16 {
+        if self.freq_weight_alpha == 0 {
+            return 1024;
+        }
+        self.qm
+            .and_then(|weights| weights.get(pos))
+            .map_or(1024, |&m| freq_weight_q10(m, self.freq_weight_alpha))
     }
 
     /// The [`Quantizer`] of this block with deadzone `rounding_q8`.
@@ -352,8 +394,63 @@ std::thread_local! {
 /// zero reconstruction. A quantized sample has `|q| <= 2^17`, so the delta
 /// `(x - q)² - x² = q(q - 2x)` fits in i64 before scaling by 2^16. Each rate
 /// term is below 2^96. The sum over at most 1024 coefficients fits in i128.
+#[cold]
+#[inline(never)]
+fn rdoq_in_weighted<K: EncoderKernels, R: CoeffRates + ?Sized>(
+    scratch: &mut RdoqScratch,
+    kernels: (&K, SimdBackend),
+    block: &RdoqBlock<'_>,
+    coeffs: &[i32],
+    rate_params: (&mut R, u64),
+    levels: &mut [i32],
+    dequant: &mut [i32],
+) -> Result<(usize, Option<Coded>), KernelError> {
+    rdoq_in_impl::<true, K, R>(
+        scratch,
+        kernels,
+        block,
+        coeffs,
+        rate_params,
+        levels,
+        dequant,
+    )
+}
+
 #[inline(never)]
 fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
+    scratch: &mut RdoqScratch,
+    kernels: (&K, SimdBackend),
+    block: &RdoqBlock<'_>,
+    coeffs: &[i32],
+    rate_params: (&mut R, u64),
+    levels: &mut [i32],
+    dequant: &mut [i32],
+) -> Result<(usize, Option<Coded>), KernelError> {
+    if block.freq_weight_alpha > 0 && block.qm.is_some() {
+        rdoq_in_weighted(
+            scratch,
+            kernels,
+            block,
+            coeffs,
+            rate_params,
+            levels,
+            dequant,
+        )
+    } else {
+        rdoq_in_impl::<false, K, R>(
+            scratch,
+            kernels,
+            block,
+            coeffs,
+            rate_params,
+            levels,
+            dequant,
+        )
+    }
+}
+
+#[inline]
+fn rdoq_in_impl<const WEIGHTED: bool, K: EncoderKernels, R: CoeffRates + ?Sized>(
     scratch: &mut RdoqScratch,
     (kernels, backend): (&K, SimdBackend),
     block: &RdoqBlock<'_>,
@@ -412,14 +509,21 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
         }
         let abs_l = level.unsigned_abs();
         let lo = level - level.signum();
-        let delta = |dq: i32| {
-            let q = i64::from(dq);
-            i128::from(q * (q - 2 * i64::from(coeffs[pos]))) << 16
+        let w_q10 = if WEIGHTED {
+            i128::from(block.weight_q10(pos))
+        } else {
+            1024
         };
         let costs = walk.costs(rates, c, is_last, abs_l, None, coeffs[pos] < 0);
         let price = |value: i32, dq| {
             let (rate, next) = costs.rate(value.unsigned_abs(), walk.hr_level_avg);
-            let d = delta(dq);
+            let q = i64::from(dq);
+            let raw_d = q * (q - 2 * i64::from(coeffs[pos]));
+            let d = if WEIGHTED {
+                (i128::from(raw_d) * w_q10) << 6
+            } else {
+                i128::from(raw_d) << 16
+            };
             (d + rate_cost(rate), value, dq, next, rate, d)
         };
         let mut best = price(level, dequant[pos]);
@@ -488,7 +592,12 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
         }
         let abs = dc.level.unsigned_abs();
         walk.commit(pos, abs, &costs, dc.next_hr);
-        Ok((dc.j, dc.rate, i128::from(dc.d) << 16, abs))
+        let d_cost = if WEIGHTED {
+            weighted_err_q16(block, pos, dc.d)
+        } else {
+            i128::from(dc.d) << 16
+        };
+        Ok((dc.j, dc.rate, d_cost, abs))
     };
     let mut best_eob: Option<usize> = None;
     let mut best_cost = 0i128;
@@ -529,7 +638,12 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
                             quantizer.dequant_at(pos, lv)
                         };
                         let q = i64::from(dq);
-                        let dc = i128::from(q * (q - 2 * i64::from(coeffs[pos]))) << 16;
+                        let raw_d = q * (q - 2 * i64::from(coeffs[pos]));
+                        let dc = if WEIGHTED {
+                            weighted_err_q16(block, pos, raw_d)
+                        } else {
+                            i128::from(raw_d) << 16
+                        };
                         let r = costs.rate(m, 0).0;
                         dc + rate_cost(r) + rate_cost(end) + rate_cost(type_cost)
                     })
@@ -622,6 +736,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
         }
         writes = true;
     }
+    let mut eval_err = None;
     if writes
         && cutoff > 1
         && parity_hiding
@@ -637,10 +752,26 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
             &mut walk,
         )?;
         coded = bits.0;
+        eval_err = Some(err);
         untyped_best = (i128::from(err) << 16) + i128::from(lambda_q8) * i128::from(bits.0);
     }
-    let distortion = (untyped_best - i128::from(lambda_q8) * i128::from(coded)) >> 16;
-    Ok((cutoff, writes.then_some((Bits(coded), distortion as i64))))
+    let distortion = if !writes {
+        None
+    } else if let Some(err) = eval_err {
+        Some((Bits(coded), err))
+    } else if WEIGHTED {
+        let mut unweighted_d = 0i64;
+        for &p in &scan[..cutoff] {
+            let pos = usize::from(p);
+            let q = i64::from(dequant[pos]);
+            unweighted_d += q * (q - 2 * i64::from(coeffs[pos]));
+        }
+        Some((Bits(coded), unweighted_d))
+    } else {
+        let d = (untyped_best - i128::from(lambda_q8) * i128::from(coded)) >> 16;
+        Some((Bits(coded), d as i64))
+    };
+    Ok((cutoff, distortion))
 }
 
 /// Moving one level of a block by one: the `J` delta, the row-major
@@ -701,6 +832,15 @@ fn coeff_err_q16(coeff: i32, dq: i32) -> (i64, i128) {
     (err, i128::from(err) << 16)
 }
 
+#[inline]
+fn weighted_err_q16(block: &RdoqBlock<'_>, pos: usize, err: i64) -> i128 {
+    if block.freq_weight_alpha > 0 && block.qm.is_some() {
+        (i128::from(err) * i128::from(block.weight_q10(pos))) << 6
+    } else {
+        i128::from(err) << 16
+    }
+}
+
 #[inline(never)]
 fn dc_choices<R: CoeffRates + ?Sized>(
     walk: &Walk<'_>,
@@ -730,7 +870,8 @@ fn dc_choices<R: CoeffRates + ?Sized>(
         }
         let level = if m == 0 { 0 } else { sign * m as i32 };
         let dq = dequant_coefficient(level, block.q2(0), block.dq_denom, block.bit_depth);
-        let (d, d_q16) = coeff_err_q16(coeff0, dq);
+        let (d, _) = coeff_err_q16(coeff0, dq);
+        let d_q16 = weighted_err_q16(block, 0, d);
         let (rate, next_hr) = costs.rate(m, hr0);
         let j = d_q16 + i128::from(lambda_q8) * i128::from(rate);
         let slot = &mut pair[(m & 1) as usize];
@@ -765,6 +906,7 @@ fn eval_block_rates<R: CoeffRates + ?Sized>(
     let type_cost = rates.eob_policy().cost_for_eob(end).unwrap_or(0);
     let mut coeff_bits = u64::from(end_rate);
     let mut coeff_err = 0i64;
+    let mut coeff_w_err_q16 = 0i128;
     for c in (start_c..end).rev() {
         let pos = usize::from(walk.scan[c]);
         let lvl = levels[pos];
@@ -776,10 +918,11 @@ fn eval_block_rates<R: CoeffRates + ?Sized>(
         let (err, _) = coeff_err_q16(coeffs[pos], dq);
         coeff_bits += u64::from(rate);
         coeff_err += err;
+        coeff_w_err_q16 += weighted_err_q16(block, pos, err);
         walk.commit(pos, abs_l, &costs, next_hr);
     }
-    let total_j = (i128::from(coeff_err) << 16)
-        + i128::from(lambda_q8) * i128::from(coeff_bits + u64::from(type_cost));
+    let total_j =
+        coeff_w_err_q16 + i128::from(lambda_q8) * i128::from(coeff_bits + u64::from(type_cost));
     Ok((Bits(coeff_bits), coeff_err, total_j))
 }
 
@@ -801,7 +944,7 @@ fn eval_modified_block<R: CoeffRates + ?Sized>(
     (lambda_q8, policy): (u64, EobPolicy),
     (new_eob, hidden): (usize, bool),
 ) -> Result<Option<(i128, DcChoice, Coded)>, KernelError> {
-    let (Bits(bits_no0), err_no0, _) = eval_block_rates(
+    let (Bits(bits_no0), err_no0, j_no0) = eval_block_rates(
         block,
         (coeffs, levels),
         rates,
@@ -835,11 +978,10 @@ fn eval_modified_block<R: CoeffRates + ?Sized>(
     let Some(dc) = dc_pick else {
         return Ok(None);
     };
-    let type_cost = policy.cost_for_eob(new_eob).unwrap_or(0);
+    let _ = policy;
     let total_bits = bits_no0 + u64::from(dc.rate);
     let total_err = err_no0 + dc.d;
-    let total_j = (i128::from(total_err) << 16)
-        + i128::from(lambda_q8) * i128::from(total_bits + u64::from(type_cost));
+    let total_j = j_no0 + dc.j;
     Ok(Some((total_j, dc, (Bits(total_bits), total_err))))
 }
 
@@ -871,6 +1013,11 @@ fn hide_parity_in<R: CoeffRates + ?Sized, E: From<KernelError>>(
         let orig_d = (i64::from(coeffs[pos]) - i64::from(orig_dq))
             .unsigned_abs()
             .pow(2);
+        let w_shift = if block.freq_weight_alpha > 0 && block.qm.is_some() {
+            i128::from(block.weight_q10(pos)) << 6
+        } else {
+            1i128 << 16
+        };
         let mut best: Option<ParityMove> = None;
         for m in [level + 1, level.wrapping_sub(1)] {
             if m >= MAX_QUANT_MAGNITUDE {
@@ -881,7 +1028,7 @@ fn hide_parity_in<R: CoeffRates + ?Sized, E: From<KernelError>>(
                 .unsigned_abs()
                 .pow(2);
             let cand = ParityMove {
-                delta: (i128::from(d) - i128::from(orig_d)) << 16,
+                delta: (i128::from(d) - i128::from(orig_d)) * w_shift,
                 pos,
                 level: sign * m as i32,
                 dequant: dq,
@@ -983,7 +1130,7 @@ fn hide_parity_with_scratch<R: CoeffRates + ?Sized>(
     let orig_end_rate = rates.eob(block, end);
     let orig_type_cost = policy.cost_for_eob(end).unwrap_or(0);
     let mut orig_bits = u64::from(orig_end_rate);
-    let mut orig_err = 0i64;
+    let mut orig_w_err_q16 = 0i128;
     for c in (0..end).rev() {
         let pos = usize::from(scan[c]);
         let lvl = levels[pos];
@@ -997,13 +1144,12 @@ fn hide_parity_with_scratch<R: CoeffRates + ?Sized>(
         orig_rate[c] = rate;
         orig_d[c] = err;
         orig_bits += u64::from(rate);
-        orig_err += err;
+        orig_w_err_q16 += weighted_err_q16(block, pos, err);
         work_walk.commit(pos, abs_l, &costs, next_hr);
         full_walk.commit(pos, abs_l, &costs, next_hr);
     }
-    let orig_total_j =
-        (i128::from(orig_err) << 16) + lambda * i128::from(orig_bits + u64::from(orig_type_cost));
-    let orig_j0 = (i128::from(orig_d[0]) << 16) + lambda * i128::from(orig_rate[0]);
+    let orig_total_j = orig_w_err_q16 + lambda * i128::from(orig_bits + u64::from(orig_type_cost));
+    let orig_j0 = weighted_err_q16(block, 0, orig_d[0]) + lambda * i128::from(orig_rate[0]);
 
     let (dc_pair_0, _) = dc_choices(
         &full_walk, rates, block, coeffs[0], levels[0], orig_hr[0], lambda_q8,
@@ -1038,6 +1184,7 @@ fn hide_parity_with_scratch<R: CoeffRates + ?Sized>(
         }
     }
 
+    let dc0_best = best;
     let tx_class = full_walk.levels.tx_class();
     let tx_class_idx = match tx_class {
         TransformClass::TwoD => 0,
@@ -1122,7 +1269,8 @@ fn hide_parity_with_scratch<R: CoeffRates + ?Sized>(
                     block.bit_depth,
                 );
                 let (err_c, _) = coeff_err_q16(coeffs[pos], dq_m);
-                let d_delta_c = i128::from(err_c - orig_d[c]) << 16;
+                let d_delta_c =
+                    weighted_err_q16(block, pos, err_c) - weighted_err_q16(block, pos, orig_d[c]);
                 if !dc_affects(r_c, col_c) {
                     let Some(dc1) = dc1_cached else {
                         continue;
@@ -1220,7 +1368,7 @@ fn hide_parity_with_scratch<R: CoeffRates + ?Sized>(
             for c in 1..end {
                 let pos = usize::from(scan[c]);
                 if levels[pos].unsigned_abs() == 1 && pos < dequant.len() && n_ones < 5 {
-                    let est = (-i128::from(orig_d[c]) << 16) - lambda * i128::from(BIT);
+                    let est = -weighted_err_q16(block, pos, orig_d[c]) - lambda * i128::from(BIT);
                     ones[n_ones] = (est, c);
                     n_ones += 1;
                 }
@@ -1267,9 +1415,36 @@ fn hide_parity_with_scratch<R: CoeffRates + ?Sized>(
         }
     }
 
-    let Some((best_j, action)) = best else {
-        return Err(KernelError::HiddenParity);
-    };
+    let (mut best_j, mut action) = best.ok_or(KernelError::HiddenParity)?;
+    if action.coded.is_none() && action.move_count > 1 {
+        let mut saved_moves = [(0usize, 0i32, 0i32); 3];
+        for (i, &(pos, lvl, dq)) in action.moves[..action.move_count].iter().enumerate() {
+            saved_moves[i] = (pos, levels[pos], dequant[pos]);
+            levels[pos] = lvl;
+            dequant[pos] = dq;
+        }
+        let (bits, err, exact_j) = eval_block_rates(
+            block,
+            (coeffs, levels),
+            rates,
+            lambda_q8,
+            (0, action.new_eob, true),
+            &mut work_walk,
+        )?;
+        for &(pos, lvl, dq) in saved_moves[..action.move_count].iter().rev() {
+            levels[pos] = lvl;
+            dequant[pos] = dq;
+        }
+        if let Some((dc0_j, dc0_action)) = dc0_best
+            && dc0_j <= exact_j
+        {
+            best_j = dc0_j;
+            action = dc0_action;
+        } else {
+            best_j = exact_j;
+            action.coded = Some((bits, err));
+        }
+    }
     let mut modified = false;
     for &(pos, lvl, dq) in &action.moves[..action.move_count] {
         if levels[pos] != lvl {
@@ -1474,10 +1649,16 @@ impl<'b> Walk<'b> {
                 0
             }
         };
-        let template = &SIG_REF_DIFF_OFFSET[self.levels.tx_class() as usize];
+        let tx_class_idx = self.levels.tx_class() as usize;
+        let template = &SIG_REF_DIFF_OFFSET[tx_class_idx];
         let near = if self.block.plane == 0 { 5 } else { 3 };
         let base: u32 = template[..near].iter().map(|o| at(o, 3)).sum();
-        let br: u32 = template[..3].iter().map(|o| at(o, 5)).sum();
+        let br_near = if tx_class_idx != 0 && self.block.plane > 0 {
+            2
+        } else {
+            3
+        };
+        let br: u32 = template[..br_near].iter().map(|o| at(o, 5)).sum();
         (
             ((base + 1) >> 1).min(4) as usize,
             ((br + 1) >> 1).min(6) as usize,

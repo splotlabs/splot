@@ -344,10 +344,10 @@ fn ext_segmentation_exercises_skip_globalmv_temporal_ext_and_per_segment_qm() {
                     "{name}: expected 4 distinct seg QM levels"
                 );
                 if quant_matrices == 4 {
-                    assert_eq!(
-                        qm.levels[0].qm_y,
-                        crate::user_qm::USER_QM_LEVEL,
-                        "{name}: set 0 must carry user QM level"
+                    assert!(
+                        crate::user_qm::USER_QM_LEVELS.contains(&qm.levels[0].qm_y),
+                        "{name}: set 0 ({}) must lie in USER_QM_LEVELS",
+                        qm.levels[0].qm_y
                     );
                 }
             } else {
@@ -497,6 +497,44 @@ fn avm_decodes_ext_segmentation_and_per_segment_qm_like_splot() {
         assert!(
             avm == recon,
             "{case:?} qm={quant_matrices} dq={strength}: AVM output differs"
+        );
+    }
+}
+
+#[test]
+fn segment_qm_levels_guarantees_four_distinct_levels_and_plane_invariants() {
+    use splot_core::headers::frame::QmSetLevels;
+
+    for base_y in 10..=14u8 {
+        let base = QmSetLevels {
+            qm_y: base_y,
+            qm_u: base_y.saturating_sub(2).max(10),
+            qm_v: base_y.saturating_sub(1).max(10),
+        };
+        let seg = crate::segmentation::segment_qm_levels(base, (10, 14), false, false);
+        let count = usize::from(seg.count);
+        assert_eq!(count, 4);
+        assert_eq!(seg.levels[0].qm_y, base_y);
+        assert!(seg.levels[..count].iter().all(|l| l.qm_v == l.qm_u));
+        for (i, a) in seg.levels[..count].iter().enumerate() {
+            assert!(seg.levels[i + 1..count].iter().all(|b| b.qm_y != a.qm_y));
+        }
+        assert!(seg.levels[1].qm_y < seg.levels[2].qm_y && seg.levels[2].qm_y < seg.levels[3].qm_y);
+        assert!(seg.levels.iter().all(|l| (10..=14).contains(&l.qm_y)));
+        assert_eq!(seg.seg_indices[8], 0);
+        assert_eq!(seg.seg_indices[9], 0);
+        assert_eq!(
+            (seg.seg_indices[6], seg.seg_indices[4], seg.seg_indices[0]),
+            (1, 2, 3)
+        );
+
+        let mono = crate::segmentation::segment_qm_levels(base, (10, 14), true, true);
+        assert!(mono.levels.iter().all(|l| l.qm_u == 0 && l.qm_v == 0));
+
+        let sep = crate::segmentation::segment_qm_levels(base, (10, 14), false, true);
+        assert_eq!(
+            (sep.levels[0].qm_u, sep.levels[0].qm_v),
+            (base.qm_u, base.qm_v)
         );
     }
 }

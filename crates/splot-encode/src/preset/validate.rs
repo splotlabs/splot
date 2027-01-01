@@ -96,6 +96,21 @@ impl PresetParams {
         [self.y_dc_delta_q, self.u_delta_q, self.v_delta_q]
     }
 
+    /// Whether quantizer matrix selection targets PSNR rather than perceptual
+    /// XPSNR (`qm_tuning == 2`, or `qm_tuning == 0` with `xpsnr_aq == 0`).
+    pub(crate) const fn is_psnr_qm(&self) -> bool {
+        self.qm_tuning == 2 || (self.qm_tuning == 0 && self.xpsnr_aq == 0)
+    }
+
+    /// Active perceptual frequency-weighting percentage (`0` under PSNR QM).
+    pub(crate) const fn active_qm_rdo_alpha(&self) -> u8 {
+        if self.is_psnr_qm() {
+            0
+        } else {
+            self.qm_rdo_alpha
+        }
+    }
+
     pub(crate) fn ref_slots(&self) -> u8 {
         match self.num_ref_frames {
             0 => 8,
@@ -376,6 +391,8 @@ impl PresetParams {
         check!(tip_output)?;
         check!(tip_output_search)?;
         check!(quant_matrices)?;
+        check!(qm_tuning)?;
+        check!(qm_rdo_alpha)?;
         check(
             "tip_refinemv",
             u8::from(self.tip_refinemv),

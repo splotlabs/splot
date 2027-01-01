@@ -293,6 +293,10 @@ preset_table! {
         inter_ist_trials:      [    3,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Allow data-driven transforms on inter blocks."
         inter_ddt:             [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
+        "Quantizer matrix curve tuning: 0 auto (follows xpsnr_aq), 1 perceptual/XPSNR, 2 PSNR." [0, 2]
+        qm_tuning:             [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        "Perceptual frequency-weighting percentage for RDOQ and TCQ when not PSNR-tuned." [0, 100]
+        qm_rdo_alpha:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
     }
     Inter {
         "Full-pel motion search radius in luma samples. Values of 128 or more have the same effect."

@@ -1113,6 +1113,7 @@ fn cdf_coeff_rates_models_asymmetric_signs_and_v_eob_u() {
         plane: 2,
         tx_type: v_tx.tx_type,
         qm: None,
+        freq_weight_alpha: 0,
     };
     let expected_false = symbol_cost_n::<2>(syntax.txb_skip_cdf(&v_tx, false).unwrap(), 1).0 as u32;
     let expected_true = symbol_cost_n::<2>(syntax.txb_skip_cdf(&v_tx, true).unwrap(), 1).0 as u32;

@@ -98,7 +98,19 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                         disable_cross_frame_cdf_init: false,
                         choose_primary_ref_frame: false,
                         allow_bawp: true,
-                        qm_level: [None, Some(0), Some(14)][index],
+                        qm_levels: [
+                            None,
+                            Some(QmSetLevels {
+                                qm_y: 0,
+                                qm_u: 0,
+                                qm_v: 0,
+                            }),
+                            Some(QmSetLevels {
+                                qm_y: 14,
+                                qm_u: 12,
+                                qm_v: 12,
+                            }),
+                        ][index],
                         segment_qm: None,
                         plane_delta_q: [0; 3],
                         long_term_id_plus_1: 0,
@@ -139,7 +151,7 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                     let dq = core.delta_q_params.unwrap();
                     assert_eq!(dq.delta_q_present.then_some(dq.delta_q_res), tx.delta_q_res);
                     let qm = core.setup_qm_params.unwrap();
-                    assert_eq!(qm.using_qmatrix.then_some(qm.levels[0].qm_y), tx.qm_level);
+                    assert_eq!(qm.using_qmatrix.then_some(qm.levels[0]), tx.qm_levels);
                     let seg = core.segmentation_params.unwrap();
                     let alt_q: [i16; 4] = core::array::from_fn(|i| seg.features[i][0].data);
                     assert_eq!(
@@ -783,21 +795,103 @@ fn rejects_out_of_range_inputs() {
             Err(EncoderHeaderError::InvalidTxParams { .. })
         ));
     }
-    let qm = KeyFrameTxParams {
-        qm_level: Some(16),
-        ..KeyFrameTxParams::default()
-    };
-    assert!(
-        build_key_frame_header(
-            &view,
-            60,
+    for bad in [
+        QmSetLevels {
+            qm_y: 16,
+            qm_u: 0,
+            qm_v: 0,
+        },
+        QmSetLevels {
+            qm_y: 10,
+            qm_u: 16,
+            qm_v: 10,
+        },
+        QmSetLevels {
+            qm_y: 10,
+            qm_u: 10,
+            qm_v: 16,
+        },
+    ] {
+        let qm = KeyFrameTxParams {
+            qm_levels: Some(bad),
+            ..KeyFrameTxParams::default()
+        };
+        assert!(
+            build_key_frame_header(
+                &view,
+                60,
+                0,
+                &FrameFilterParams::default(),
+                qm,
+                &FrameTiles::default()
+            )
+            .is_err()
+        );
+    }
+    for (separate_uv, chroma, input, expected) in [
+        (
+            true,
+            ChromaFormatIdc::Yuv420,
+            QmSetLevels {
+                qm_y: 14,
+                qm_u: 11,
+                qm_v: 9,
+            },
+            QmSetLevels {
+                qm_y: 14,
+                qm_u: 11,
+                qm_v: 9,
+            },
+        ),
+        (
+            false,
+            ChromaFormatIdc::Yuv420,
+            QmSetLevels {
+                qm_y: 14,
+                qm_u: 11,
+                qm_v: 9,
+            },
+            QmSetLevels {
+                qm_y: 14,
+                qm_u: 11,
+                qm_v: 11,
+            },
+        ),
+        (
+            true,
+            ChromaFormatIdc::Monochrome,
+            QmSetLevels {
+                qm_y: 13,
+                qm_u: 11,
+                qm_v: 9,
+            },
+            QmSetLevels {
+                qm_y: 13,
+                qm_u: 0,
+                qm_v: 0,
+            },
+        ),
+    ] {
+        let mut p = params(200, 136, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+        p.chroma = chroma;
+        p.tools.plane_delta_q = if separate_uv { [0, 1, 0] } else { [0; 3] };
+        let qm_seq = build_encoder_sequence_header(&p).unwrap();
+        let tx = KeyFrameTxParams {
+            qm_levels: Some(input),
+            ..KeyFrameTxParams::default()
+        };
+        let core = build_key_frame_header(
+            &qm_seq,
+            80,
             0,
             &FrameFilterParams::default(),
-            qm,
-            &FrameTiles::default()
+            tx,
+            &FrameTiles::default(),
         )
-        .is_err()
-    );
+        .unwrap();
+        assert_eq!(core.setup_qm_params.unwrap().levels[0], expected);
+        assert_eq!(reparse_core(&core, &qm_seq), core);
+    }
 }
 
 #[test]
@@ -1292,7 +1386,11 @@ fn lossless_key_frame_parses_as_coded_lossless() {
         for (tx, what) in [
             (
                 KeyFrameTxParams {
-                    qm_level: Some(4),
+                    qm_levels: Some(QmSetLevels {
+                        qm_y: 4,
+                        qm_u: 4,
+                        qm_v: 4,
+                    }),
                     ..lossless
                 },
                 "quantizer matrices",

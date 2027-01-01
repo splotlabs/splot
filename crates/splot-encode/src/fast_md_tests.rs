@@ -967,18 +967,23 @@ fn avm_decodes_single_pass_candidates_like_splot() {
 #[test]
 fn blocks_without_a_level_are_found_before_the_transform() {
     use crate::fast_md::EMPTY_BLOCKS;
-    for (preset, bit_depth, qp, content) in [
-        (8, BitDepth::Eight, 190, crate::ContentClass::Auto),
-        (9, BitDepth::Ten, 200, crate::ContentClass::Auto),
-        (10, BitDepth::Eight, 110, crate::ContentClass::Auto),
-        (10, BitDepth::Eight, 200, crate::ContentClass::Auto),
-        (10, BitDepth::Eight, 120, crate::ContentClass::Screen),
+    for (preset, bit_depth, qp, content, qm) in [
+        (8, BitDepth::Eight, 190, crate::ContentClass::Auto, 0u8),
+        (9, BitDepth::Ten, 200, crate::ContentClass::Auto, 0),
+        (10, BitDepth::Eight, 110, crate::ContentClass::Auto, 0),
+        (10, BitDepth::Eight, 200, crate::ContentClass::Auto, 0),
+        (10, BitDepth::Eight, 120, crate::ContentClass::Screen, 0),
+        (9, BitDepth::Eight, 150, crate::ContentClass::Auto, 4),
     ] {
         let mut cfg = Config::new(192, 128);
         cfg.preset = Preset::new(preset).unwrap();
         cfg.bit_depth = bit_depth;
         cfg.content_class = content;
         cfg.rate_control = RateControlMode::ConstantQp { qp };
+        if qm > 0 {
+            cfg.preset_overrides
+                .push(("quant_matrices".into(), qm.to_string()));
+        }
         cfg.threads = splot_parallel::ThreadCount::from(1);
         let [(found, coded), (none, all)] = [true, false].map(|on| {
             EMPTY_BLOCKS.set((on, 0));

@@ -445,13 +445,21 @@ pub struct PresetParams {
     /// they refresh, or none, in `frame_to_refresh` (§ 5.18.2). On in every
     /// row.
     pub short_refresh: bool,
-    /// Quantizer matrices (`using_qmatrix`, § 5.18.6.2), `0..=4`: `0` off; `1`
-    /// (`[10, 14]`), `2` (`[5, 9]`) and `3` (`[0, 14]`) select built-in
-    /// matrices whose level rises linearly with `base_q_idx` over the band; `4`
-    /// emits user-defined radial frequency-tilted `8x8`/`8x4`/`4x8` matrices in
-    /// `OBU_QUANTIZATION_MATRIX` (§ 5.13, § 5.4.11) at level 8 before each key
-    /// frame and reset point.
+    /// Quantizer matrices (`using_qmatrix`, § 5.18.6.2), `0..=4`: `0` off (all
+    /// `PRESETS` and `SCREEN_PRESETS` rows); `1` (`[10, 14]`), `2` (`[5, 9]`)
+    /// and `3` (`[0, 14]`) select built-in matrices; `4` emits anisotropic
+    /// user-defined `8x8`/`8x4`/`4x8` matrices across levels `10..=14` in
+    /// `OBU_QUANTIZATION_MATRIX` (§ 5.13, § 5.4.11) before each key frame and
+    /// reset point. Disabled in screen rows (`palette || integer_mv`) and
+    /// lossless mode.
     pub quant_matrices: u8,
+    /// Quantizer matrix curve tuning, `0..=2`: `0` auto (follows `xpsnr_aq`:
+    /// PSNR when `xpsnr_aq == 0`, perceptual/XPSNR otherwise), `1`
+    /// perceptual/XPSNR, `2` PSNR.
+    pub qm_tuning: u8,
+    /// Perceptual distortion weighting percentage (`0..=100`) applied in
+    /// RDOQ, TCQ, and `FastZeroCache` when not PSNR-tuned.
+    pub qm_rdo_alpha: u8,
     /// Inter frames predict motion vectors from the projected motion fields
     /// of their references and from the reference MV bank, and reorder the
     /// DRL candidates.
