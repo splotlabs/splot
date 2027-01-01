@@ -213,11 +213,10 @@ fn load_u16_quad(pad: &[u16], base: usize, stride: usize) -> __m512i {
     )
 }
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn sum_taps_u16(
-    pad: &[u16],
-    (base_off, stride): (usize, usize),
+fn sum_taps_u16<const N: usize, const STRIDE: usize>(
+    pad: &[u16; N],
     taps: &[u8],
     center: __m512i,
     (thresh, s128): (__m512i, __m128i),
@@ -228,7 +227,7 @@ fn sum_taps_u16(
     let mut acc = zero;
     let [mut min_v, mut max_v] = *minmax;
     for &off in taps {
-        let v = load_u16_quad(pad, base_off + usize::from(off), stride);
+        let v = load_u16_quad(pad, usize::from(off), STRIDE);
         if track_minmax {
             min_v = _mm512_min_epi16(min_v, v);
             max_v = _mm512_max_epi16(max_v, v);
@@ -247,25 +246,22 @@ fn sum_taps_u16(
     acc
 }
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn filter_u16_zmm(
-    pad: &[u16],
-    stride: usize,
-    row_base: usize,
+fn filter_u16_zmm<const N: usize, const STRIDE: usize>(
+    pad: &[u16; N],
     center_off: usize,
     starts: &[u8; 12],
     plan: &CdefFilterPlan,
     mode: u8,
 ) -> __m512i {
-    let base_off = row_base * stride;
     let filter = &plan.filter;
     let has_pri = filter.pri_str != 0;
     let has_sec = filter.sec_str != 0;
     let track = has_pri && has_sec;
     let linear = mode == CDEF_LINEAR;
     let clamped = mode == CDEF_CLAMPED;
-    let center = load_u16_quad(pad, base_off + center_off, stride);
+    let center = load_u16_quad(pad, center_off, STRIDE);
     let mut minmax = [center, center];
     let mut sum = _mm512_setzero_si512();
     if has_pri {
@@ -274,18 +270,16 @@ fn filter_u16_zmm(
             _mm512_set1_epi16(filter.pri_str as i16),
             _mm_cvtsi32_si128(if clamped { 16 } else { i32::from(plan.adj[0]) }),
         );
-        let p0 = sum_taps_u16(
+        let p0 = sum_taps_u16::<N, STRIDE>(
             pad,
-            (base_off, stride),
             &starts[0..2],
             center,
             params,
             (linear, track),
             &mut minmax,
         );
-        let p1 = sum_taps_u16(
+        let p1 = sum_taps_u16::<N, STRIDE>(
             pad,
-            (base_off, stride),
             &starts[2..4],
             center,
             params,
@@ -302,18 +296,16 @@ fn filter_u16_zmm(
             _mm512_set1_epi16(filter.sec_str as i16),
             _mm_cvtsi32_si128(if clamped { 16 } else { i32::from(plan.adj[1]) }),
         );
-        let f0 = sum_taps_u16(
+        let f0 = sum_taps_u16::<N, STRIDE>(
             pad,
-            (base_off, stride),
             &starts[4..8],
             center,
             params,
             (linear, track),
             &mut minmax,
         );
-        let f1 = sum_taps_u16(
+        let f1 = sum_taps_u16::<N, STRIDE>(
             pad,
-            (base_off, stride),
             &starts[8..12],
             center,
             params,
@@ -341,6 +333,7 @@ pub(crate) fn filter_luma_u16_v4(
     plan: &CdefFilterPlan,
     (out, out_stride): (&mut [u16], usize),
 ) -> bool {
+    const REACH: usize = CDEF_SEGMENT_BLOCK_AREA - 4 * CDEF_SEGMENT_STRIDE;
     if !(8..=(1 << 24)).contains(&out_stride) || out.len() < 7 * out_stride + 8 {
         return false;
     }
@@ -348,16 +341,11 @@ pub(crate) fn filter_luma_u16_v4(
     let starts = &CDEF_SEGMENT_TAP_STARTS[plan.filter.dir & 7];
     let center_off = 2 * CDEF_SEGMENT_STRIDE + 2;
     let mut buf = [0u16; 32];
-    for half in 0..2 {
-        let z = filter_u16_zmm(
-            pad,
-            CDEF_SEGMENT_STRIDE,
-            4 * half,
-            center_off,
-            starts,
-            plan,
-            mode,
-        );
+    let (Some(first), Some(last)) = (pad.first_chunk(), pad.last_chunk()) else {
+        return false;
+    };
+    for (half, src) in [first, last].into_iter().enumerate() {
+        let z = filter_u16_zmm::<REACH, CDEF_SEGMENT_STRIDE>(src, center_off, starts, plan, mode);
         store_u16x32(&mut buf, z);
         for (r, src) in buf.chunks_exact(8).enumerate() {
             let at = (4 * half + r) * out_stride;
@@ -379,10 +367,8 @@ pub(crate) fn filter_pair_u16_v4(
 ) -> bool {
     let mode = plan.mode(i32::from(range));
     let starts = &CDEF_PAIR_SEGMENT_TAP_STARTS[plan.filter.dir & 7];
-    let z = filter_u16_zmm(
+    let z = filter_u16_zmm::<CDEF_PAIR_SEGMENT_BLOCK_AREA, CDEF_PAIR_SEGMENT_STRIDE>(
         pad,
-        CDEF_PAIR_SEGMENT_STRIDE,
-        0,
         2 * CDEF_PAIR_SEGMENT_STRIDE + 4,
         starts,
         plan,
