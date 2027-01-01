@@ -11,7 +11,7 @@ use fearless_simd::{Neon, SimdFrom};
 /// Output columns 4..12 of the last block that [`refinemv_window_centre_with`] predicted, with the reference and geometry it read them at.
 #[derive(Default)]
 pub struct BilinearOverlapCarry<'a, T: ReconSample> {
-    source: Option<(&'a [T], usize, [i32; 4])>,
+    source: Option<(&'a [T], [i32; 4])>,
     columns: [[u16; 8]; 12],
 }
 
@@ -31,20 +31,21 @@ pub fn refinemv_window_centre_with<'a, T: ReconSample>(
         return false;
     }
     let (samples, stride) = (plane.view.samples(), plane.view.stride_samples());
-    let row = (y as usize).checked_mul(stride);
-    let origin = row.and_then(|r| r.checked_add(x as usize));
-    let span = SIZE.checked_mul(stride);
-    let end = origin.zip(span.and_then(|r| r.checked_add(SIZE + 1)));
     let (Some(source), Some(output)) = (
-        end.and_then(|(o, s)| samples.get(o..o.checked_add(s)?)),
+        if cfg!(target_pointer_width = "64") && stride <= u32::MAX as usize {
+            let origin = y as usize * stride + x as usize;
+            samples.get(origin..origin + SIZE * stride + SIZE + 1)
+        } else {
+            checked_source(samples, stride, x as usize, y as usize, SIZE)
+        },
         window.get_mut(2 * STRIDE + 2..(SIZE + 2) * STRIDE - 2),
     ) else {
         return false;
     };
     let [h_phase, v_phase] = start.map(|start| start & SUBPEL_MASK);
-    let reuse = carry.source.is_some_and(|(carried, cs, [cx, cy, h, v])| {
-        [cs, carried.len()] == [stride, source.len()]
-            && carried.as_ptr().wrapping_add(8) == source.as_ptr()
+    let reuse = carry.source.is_some_and(|(carried, [cx, cy, h, v])| {
+        carried.as_ptr().wrapping_add(8) == source.as_ptr()
+            && carried.len() == source.len()
             && [cx + 8, cy, h, v] == [x, y, h_phase, v_phase]
     });
     let block = (source, stride, output, STRIDE, &mut carry.columns);
@@ -53,11 +54,18 @@ pub fn refinemv_window_centre_with<'a, T: ReconSample>(
     } else {
         bilinear_12x12_block::<_, T, false>(simd, block, (h_phase, v_phase));
     });
-    carry.source = Some((source, stride, [x, y, h_phase, v_phase]));
+    carry.source = Some((source, [x, y, h_phase, v_phase]));
     true
 }
 
 pub(super) type Block12x12<'s, T> = (&'s [T], usize, &'s mut [u16], usize, &'s mut [[u16; 8]; 12]);
+
+#[cold]
+#[inline(never)]
+fn checked_source<T>(samples: &[T], st: usize, x: usize, y: usize, n: usize) -> Option<&[T]> {
+    let origin = y.checked_mul(st)?.checked_add(x)?;
+    samples.get(origin..origin.checked_add(n.checked_mul(st)?.checked_add(n + 1)?)?)
+}
 
 #[inline(always)]
 pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
@@ -70,16 +78,13 @@ pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
         |line: &[T], col: usize| sample_lanes(simd, line, col)
     };
     let (left_weight, right_weight) = (16 - h_phase as u16, h_phase as u16);
+    let hw = (left_weight | (right_weight << 8)) as i16;
     let horizontal = |line: &[T], col: usize| {
         #[cfg(target_arch = "x86_64")]
         if let Some(avx2) = simd.level().as_avx2()
-            && let Some(src) =
-                T::u8_slice(line).and_then(|bytes| bytes.get(col..)?.first_chunk::<9>())
+            && let Some(src) = T::u8_slice(line).and_then(|b| b.get(col..)?.first_chunk())
         {
-            return u16x8::load_array(
-                simd,
-                byte_pair(avx2, src, (left_weight | (right_weight << 8)) as i16),
-            );
+            return u16x8::load_array(simd, byte_pair(avx2, src, hw));
         }
         lanes(line, col) * left_weight + lanes(line, col + 1) * right_weight
     };
@@ -148,10 +153,8 @@ pub(super) fn bilinear_blend_rows<S: Simd, T: ReconSample>(
 fn blend_words8<S: Simd>(top: u16x8<S>, bottom: u16x8<S>, v: u16) -> u16x8<S> {
     let delta = bottom - top;
     let (lo, hi) = (delta + delta).cast_signed().widening_mul((v << 11) as i16);
-    let scaled = lo
-        .bitcast::<u16x8<S>>()
-        .unzip_high(hi.bitcast::<u16x8<S>>());
-    (top + scaled + 8) >> 4
+    let (lo, hi) = (lo.bitcast::<u16x8<S>>(), hi.bitcast::<u16x8<S>>());
+    (top + lo.unzip_high(hi) + 8) >> 4
 }
 
 #[inline(always)]
