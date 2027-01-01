@@ -22,13 +22,21 @@ impl<'a, T: ReconSample> SearchPlane<'a, T> {
     #[must_use]
     #[inline]
     pub fn new(view: &'a PlaneSlice<'a, T>, last: [i32; 2]) -> Self {
+        let stride = view.stride_samples();
+        let mut cols = (view.width() as i32)
+            .min(last[0].saturating_add(1))
+            .min(stride.min(i32::MAX as usize) as i32);
+        let mut rows = (view.readable_rows() as i32).min(last[1].saturating_add(1));
+        if cols <= 0 || rows <= 0 || view.samples().len() < cols as usize {
+            (cols, rows) = (0, 0);
+        } else {
+            let max_rows = 1 + (view.samples().len() - cols as usize) / stride;
+            rows = rows.min(max_rows.min(i32::MAX as usize) as i32);
+        }
         Self {
             view,
             last,
-            end: [
-                (view.width() as i32).min(last[0].saturating_add(1)),
-                (view.readable_rows() as i32).min(last[1].saturating_add(1)),
-            ],
+            end: [cols, rows],
         }
     }
 
@@ -36,16 +44,17 @@ impl<'a, T: ReconSample> SearchPlane<'a, T> {
     #[must_use]
     #[inline]
     pub fn area(&self, [x, y]: [i32; 2], [w, h]: [usize; 2]) -> Option<(&'a [T], usize)> {
-        let [x, y, cols, rows] = [x, y, self.end[0], self.end[1]].map(usize::try_from);
-        let (x, y, cols, rows) = (x.ok()?, y.ok()?, cols.ok()?, rows.ok()?);
-        let stride = self.view.stride_samples();
-        if w == 0 || h == 0 || cols.checked_sub(x)? < w || rows.checked_sub(y)? < h || stride < w {
+        let [columns, rows] = self.end;
+        if (x | y | columns | rows) < 0
+            || (w.wrapping_sub(1) | h.wrapping_sub(1)) >= i32::MAX as usize
+            || x as u64 + w as u64 > columns as u64
+            || y as u64 + h as u64 > rows as u64
+        {
             return None;
         }
-        let start = y.checked_mul(stride)?.checked_add(x)?;
-        let span = (h - 1).checked_mul(stride)?.checked_add(w)?;
-        let tail = self.view.samples().get(start..)?;
-        (tail.len() >= span).then_some((tail, stride))
+        let stride = self.view.stride_samples();
+        let at = y as usize * stride + x as usize;
+        Some((self.view.samples().get(at..)?, stride))
     }
 
     /// The parameters of the `size` window at `start`, unless the plane lacks its samples.
@@ -95,22 +104,10 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
         return None;
     }
     let geometry = [size[0], size[1] - 4];
-    if let (Some(a), Some(b)) = (
-        P::u8_slice_mut(&mut first[..]),
-        P::u8_slice_mut(&mut second[..]),
-    ) {
+    if let (Some(a), Some(b)) = (P::u8_slice_mut(first), P::u8_slice_mut(second)) {
         #[cfg(target_arch = "x86_64")]
         if let Some(v4) = backend.avx512_v4() {
-            let mut wins = [a, b];
-            return search_windows_u8_v4(
-                backend,
-                v4,
-                &planes,
-                &starts,
-                size,
-                allow_center,
-                &mut wins,
-            );
+            return search_windows_u8_v4(backend, v4, planes, starts, size, allow_center, [a, b]);
         }
         search_window::bilinear_window_u8(backend, planes[0], starts[0], size, a)?;
         search_window::bilinear_window_u8(backend, planes[1], starts[1], size, b)?;
@@ -150,10 +147,8 @@ fn predict_words<T: ReconSample, P: ReconSample>(
         && let Some(samples) = T::u16_slice(plane.view.samples())
     {
         let stride = plane.view.stride_samples();
-        let source = (
-            samples.get((y + 1) as usize * stride + x as usize..)?,
-            stride,
-        );
+        let at = (y + 1) as usize * stride + x as usize;
+        let source = (samples.get(at..)?, stride);
         let phases = start.map(|start| (start & SUBPEL_MASK) as u16);
         let output = output.get_mut(..size[0] * (size[1] - 1))?;
         let done = splot_core::with_simd!(backend, simd => if size[0] == 16 {
@@ -218,18 +213,18 @@ pub(super) fn search_bytes(
 fn search_windows_u8_v4<T: ReconSample>(
     backend: SimdBackend,
     v4: splot_core::simd::Avx512V4,
-    planes: &[&SearchPlane<'_, T>; 2],
-    starts: &[[i32; 2]; 2],
+    planes: [&SearchPlane<'_, T>; 2],
+    starts: [[i32; 2]; 2],
     size: [usize; 2],
     allow_center: bool,
-    windows: &mut [&mut [u8]; 2],
+    [a, b]: [&mut [u8]; 2],
 ) -> Option<(i32, i32)> {
-    search_window::bilinear_window_u8_v4(backend, v4, planes[0], starts[0], size, windows[0])?;
-    search_window::bilinear_window_u8_v4(backend, v4, planes[1], starts[1], size, windows[1])?;
+    search_window::bilinear_window_u8_v4(backend, v4, planes[0], starts[0], size, a)?;
+    search_window::bilinear_window_u8_v4(backend, v4, planes[1], starts[1], size, b)?;
     Some(search_bytes_v4(
         backend,
         v4,
-        [windows[0], windows[1]],
+        [a, b],
         [size[0], size[1] - 4],
         allow_center,
     ))
@@ -346,15 +341,12 @@ pub(super) fn predict_window<T: ReconSample, P: ReconSample>(
     let (plan, size) = (&plan(view, params)?, [params.w, params.h]);
     #[cfg(target_arch = "x86_64")]
     if let Some(tok) = backend.avx2_token()
-        && let (Some(src), Some(dst)) =
-            (T::u16_slice(view.samples()), P::u16_slice_mut(&mut *window))
+        && let (Some(src), Some(dst)) = (T::u16_slice(view.samples()), P::u16_slice_mut(window))
     {
         avx2::window_u16(tok, src, plan, size, dst);
         return Some(());
     }
-    splot_core::with_simd!(backend, simd => {
-        generic::window(simd, view.samples(), plan, size, window);
-    });
+    splot_core::with_simd!(backend, simd => generic::window(simd, view.samples(), plan, size, window));
     Some(())
 }
 
@@ -423,15 +415,12 @@ mod avx2 {
                     {
                         u16x16::simd_from(tok, blend16(top01, bot01)).store_array(slot);
                     }
-                    src_row = next;
-                    top01 = bot01;
+                    (src_row, top01) = (next, bot01);
                 }
                 return;
             }
-            let lw128 = _mm256_castsi256_si128(lw);
-            let rw128 = _mm256_castsi256_si128(rw);
-            let vw128 = _mm256_castsi256_si128(vw);
-            let c8_128 = _mm256_castsi256_si128(c8);
+            let (lw128, rw128) = (_mm256_castsi256_si128(lw), _mm256_castsi256_si128(rw));
+            let (vw128, c8_128) = (_mm256_castsi256_si128(vw), _mm256_castsi256_si128(c8));
             let (shuf2_l, shuf2_r) = (mask(2, 0), mask(2, 1));
             let horiz8 = |row: u32| -> __m128i {
                 let l = _mm_shuffle_epi8(load8(plan.at(row, 2, 0)), shuf2_l);
@@ -461,9 +450,7 @@ mod avx2 {
                 {
                     u16x8::simd_from(tok, b2).store_array(slot);
                 }
-                src_row = next;
-                top01 = bot01;
-                top2 = bot2;
+                (src_row, top01, top2) = (next, bot01, bot2);
             }
         }
     );
@@ -505,16 +492,9 @@ pub(super) mod generic {
         if let Some(source) = T::u8_slice(source) {
             let indices: [u8x16<S>; 3] =
                 core::array::from_fn(|group| lanes(simd, BYTE_TAPS, plan.taps[group][0]).bitcast());
-            let weights = u8x16::load_array(
-                simd,
-                core::array::from_fn(|l| {
-                    if l < 8 {
-                        16 - h_phase as u8
-                    } else {
-                        h_phase as u8
-                    }
-                }),
-            );
+            let hp = h_phase as u8;
+            let ws = core::array::from_fn(|l| [16 - hp, hp][usize::from(l >= 8)]);
+            let weights = u8x16::load_array(simd, ws);
             let horizontal = |row: u32| -> [u16x8<S>; 3] {
                 core::array::from_fn(|group| {
                     if group >= groups {

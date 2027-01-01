@@ -253,8 +253,7 @@ pub(super) fn prepare_bilinear_u8<'a, T: ReconSample>(
 /// The § 7.13.3.6 search positions `(dy, dx)` in `Refinemv_Neighbors` order.
 pub const REFINEMV_NEIGHBORS: [(i32, i32); 24] = {
     let mut out = [(0, 0); 24];
-    let mut index = 0;
-    let mut position = 0;
+    let (mut index, mut position) = (0, 0);
     while position < 25 {
         if position != 12 {
             out[index] = (position / 5 - 2, position % 5 - 2);
@@ -277,12 +276,14 @@ pub fn refinemv_area_sad_with<T: ReconSample>(
     areas: [(&[T], usize); 2],
     size @ [w, h]: [usize; 2],
 ) -> Option<u32> {
+    const MAX_SAD_STRIDE: usize = (usize::MAX - 20) / 18;
     let strides = areas.map(|(_, stride)| stride);
-    if !matches!([w, h], [12 | 20, 12 | 20]) || strides.into_iter().any(|s| s < w) {
+    if !matches!([w, h], [12 | 20, 12 | 20])
+        || (strides[0].wrapping_sub(w) | strides[1].wrapping_sub(w)) > MAX_SAD_STRIDE - 20
+    {
         return None;
     }
-    let [first, second] =
-        areas.map(|(s, st)| s.get(..(h - 2).checked_mul(st)?.checked_add(w.max(16))?));
+    let [first, second] = areas.map(|(s, st)| s.get(..(h - 2) * st + w.max(16)));
     let (first, second) = (first?, second?);
     let (Some(first), Some(second)) = (T::u8_slice(first), T::u8_slice(second)) else {
         let planes = [T::u16_slice(first)?, T::u16_slice(second)?];
@@ -323,8 +324,7 @@ fn best_offset<const STRIDE: usize>(
     }
     let starts = const {
         assert!(4 * STRIDE + 4 <= u8::MAX as usize);
-        let mut starts = [0u8; REFINEMV_NEIGHBORS.len()];
-        let mut k = 0;
+        let (mut starts, mut k) = ([0u8; REFINEMV_NEIGHBORS.len()], 0);
         while k < starts.len() {
             let (dy, dx) = REFINEMV_NEIGHBORS[k];
             starts[k] = ((2 + dy) as usize * STRIDE + (2 + dx) as usize) as u8;
@@ -357,15 +357,13 @@ pub(super) mod avx2 {
     use crate::subpel_mc::refinemv_window::lanes_at;
 
     const fn pairs(first: usize, base: usize, m: usize) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        let mut lane = 0;
+        let (mut out, mut lane) = ([0u8; 32], 0);
         while lane < 16 {
             let column = first + lane;
-            let left = if column == 0 { 0 } else { column - 1 };
+            let left = column.saturating_sub(1);
             let left = if left > m - 1 { m - 1 } else { left };
             let right = if column > m - 1 { m - 1 } else { column };
-            out[2 * lane] = (left - base) as u8;
-            out[2 * lane + 1] = (right - base) as u8;
+            (out[2 * lane], out[2 * lane + 1]) = ((left - base) as u8, (right - base) as u8);
             lane += 1;
         }
         out
@@ -375,27 +373,17 @@ pub(super) mod avx2 {
     const PAIRS_24_LOW: [u8; 32] = pairs(0, 0, 23);
     const PAIRS_24_HIGH: [u8; 32] = pairs(16, 15, 23);
 
-    const fn row_mask(n: usize) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        let mut lane = 0;
-        while lane < n {
-            out[lane] = u8::MAX;
-            lane += 1;
-        }
-        out
-    }
-
-    const MASK_20: [u8; 32] = row_mask(20);
+    const MASK_20: [u8; 32] = [
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
 
     pub(in crate::subpel_mc) const SHIFTS: [[u8; 32]; 5] = {
-        let mut out = [[0x80; 32]; 5];
-        let mut s = 0;
+        let (mut out, mut s) = ([[0x80; 32]; 5], 0);
         while s < 5 {
             let mut lane = 0;
-            while lane < 32 {
-                if lane % 16 < 12 {
-                    out[s][lane] = (s + lane % 16) as u8;
-                }
+            while lane < 12 {
+                (out[s][lane], out[s][lane + 16]) = ((s + lane) as u8, (s + lane) as u8);
                 lane += 1;
             }
             s += 1;
@@ -533,11 +521,9 @@ pub(super) mod avx2 {
     }
 
     const PAIRS_8: [u8; 32] = {
-        let mut out = [0u8; 32];
-        let mut lane = 0;
+        let (mut out, mut lane) = ([0u8; 32], 0);
         while lane < 32 {
-            let column = (lane % 16) / 2;
-            out[lane] = (column + lane % 2) as u8;
+            out[lane] = ((lane % 16) / 2 + lane % 2) as u8;
             lane += 1;
         }
         out
@@ -981,16 +967,14 @@ pub(super) mod generic {
             assert!(
                 3 * SAD_H.div_ceil(2) * BitDepth::Ten.max_sample() as usize <= i16::MAX as usize
             );
-            let last_load_end = if STRIDE == 16 { 16 } else { 20 };
-            let span = (SAD_H - 2) * STRIDE + last_load_end;
+            let span = (SAD_H - 2) * STRIDE + if STRIDE == 16 { 16 } else { 20 };
 
             assert!(4 * STRIDE + 4 + span <= AREA);
             span
         };
         let high = u16x8::load_array(simd, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
         let (a, b) = (&first[a..a + span], &second[b..b + span]);
-        let mut head = u16x16::splat(simd, 0);
-        let mut tail = u16x8::splat(simd, 0);
+        let (mut head, mut tail) = (u16x16::splat(simd, 0), u16x8::splat(simd, 0));
         for row in (0..SAD_H).step_by(2) {
             let at = row * STRIDE;
             let x = u16x16::from_slice(simd, &a[at..at + 16]);
