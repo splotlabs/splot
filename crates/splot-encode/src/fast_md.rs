@@ -704,8 +704,7 @@ fn write_fast_leaf(
     is_chroma_sdp: bool,
 ) -> crate::tile_writer::Result<Option<LeafChoice>> {
     let leaf = walk.syntax.leaf(node)?;
-    let is_screen =
-        state.inputs.preset.palette || state.inputs.preset.fsc || state.coder.intrabc.is_some();
+    let is_screen = state.coder.allow_screen_content_tools || state.coder.intrabc.is_some();
     let tries = is_screen || state.inputs.level == 2 && walk.syntax.inter_frame();
     let mut trials = Vec::new();
     let mut choice = choose_leaf_candidates(
