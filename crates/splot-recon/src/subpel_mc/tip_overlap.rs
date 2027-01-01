@@ -8,19 +8,11 @@ use fearless_simd::{Bytes, Simd, prelude::*, u16x8, u16x16};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{Neon, SimdFrom};
 
-/// Output columns 4..12 of the last block that [`refinemv_window_centre_with`] predicted, with the reference and geometry it read them at.
+/// Output columns 4..12 from [`refinemv_window_centre_with`]. The exact source span identifies the start and row stride.
+#[derive(Default)]
 pub struct BilinearOverlapCarry<'a, T: ReconSample> {
-    source: Option<(&'a [T], [i32; 4])>,
+    source: Option<(&'a [T], [i32; 2])>,
     columns: [[u16; 8]; 12],
-}
-
-impl<T: ReconSample> Default for BilinearOverlapCarry<'_, T> {
-    fn default() -> Self {
-        Self {
-            source: None,
-            columns: [[0; 8]; 12],
-        }
-    }
 }
 
 /// Predicts the 12x12 centre of the 16x16 § 7.13.3.6 search `window` at `start` in 1/16 samples using caller-selected `backend`, or returns `false` without writing when the plane lacks a sample it reads.
@@ -46,17 +38,19 @@ pub fn refinemv_window_centre_with<'a, T: ReconSample>(
     ) else {
         return false;
     };
-    let [h_phase, v_phase] = start.map(|start| start & SUBPEL_MASK);
-    let reuse = carry.source.is_some_and(|(carried, [cx, cy, h, v])| {
-        carried.as_ptr() == samples.as_ptr() && [cx + 8, cy, h, v] == [x, y, h_phase, v_phase]
+    let phase = start.map(|start| start & SUBPEL_MASK);
+    let reuse = carry.source.is_some_and(|(previous, p)| {
+        p == phase
+            && previous.len() == source.len()
+            && previous.as_ptr().wrapping_add(8) == source.as_ptr()
     });
     let block = (source, stride, output, STRIDE, &mut carry.columns);
     splot_core::with_simd!(backend, simd => if reuse {
-        bilinear_12x12_block::<_, T, true>(simd, block, (h_phase, v_phase));
+        bilinear_12x12_block::<_, T, true>(simd, block, phase);
     } else {
-        bilinear_12x12_block::<_, T, false>(simd, block, (h_phase, v_phase));
+        bilinear_12x12_block::<_, T, false>(simd, block, phase);
     });
-    carry.source = Some((samples, [x, y, h_phase, v_phase]));
+    carry.source = Some((source, phase));
     true
 }
 
@@ -66,7 +60,7 @@ pub(super) type Block12x12<'s, T> = (&'s [T], usize, &'s mut [u16], usize, &'s m
 pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
     simd: S,
     block: Block12x12<'_, T>,
-    (h_phase, v_phase): (i32, i32),
+    [h_phase, v_phase]: [i32; 2],
 ) {
     let lanes = {
         #[inline(always)]
@@ -299,6 +293,11 @@ mod tests {
         ] {
             assert!(!overlap(be, &plane, place, &mut out[..len], &mut carry));
         }
+        let other = PlaneSlice::from_strided(samples, 44, 40, 40).unwrap();
+        let other = SearchPlane::new(&other, [39, 39]);
+        assert!(overlap(be, &other, at(7, 2, 5, 9), &mut out, &mut carry));
+        assert!(overlap(be, &plane, at(15, 2, 5, 9), &mut out, &mut carry));
+        assert_eq!(flat(&out), expected(15, 2, 5, 9));
         for poison in [false, true] {
             let mut cur = BilinearOverlapCarry::default();
             assert!(overlap(be, &plane, at(7, 8, 5, 9), &mut out, &mut cur));
