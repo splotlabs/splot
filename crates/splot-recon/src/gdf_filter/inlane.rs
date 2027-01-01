@@ -148,7 +148,13 @@ impl<S: Simd, const NATIVE: bool> RowPairs<S> for InLane<NATIVE> {
         isa: splot_core::simd::SelectedBackend,
     ) -> (String, crate::kernel_timing::KernelSource<'static>) {
         use crate::kernel_timing::KernelSource;
-        if NATIVE && isa == splot_core::simd::SelectedBackend::Avx2 {
+        use splot_core::simd::SelectedBackend;
+        let isa = if isa == SelectedBackend::Avx512 {
+            SelectedBackend::Avx2
+        } else {
+            isa
+        };
+        if NATIVE && isa == SelectedBackend::Avx2 {
             ("gdf.inlane.avx2".into(), KernelSource::NativeSimd("avx2"))
         } else {
             (
