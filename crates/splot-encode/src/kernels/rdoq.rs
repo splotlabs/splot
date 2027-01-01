@@ -938,18 +938,17 @@ struct ParityAction {
 fn eval_modified_block<R: CoeffRates + ?Sized>(
     work_walk: &mut Walk<'_>,
     block: &RdoqBlock<'_>,
-    scan: &[u16],
     (coeffs, levels): (&[i32], &[i32]),
     rates: &mut R,
-    (lambda_q8, policy): (u64, EobPolicy),
-    (new_eob, hidden): (usize, bool),
+    lambda_q8: u64,
+    (new_eob, parity): (usize, Option<bool>),
 ) -> Result<Option<(i128, DcChoice, Coded)>, KernelError> {
     let (Bits(bits_no0), err_no0, j_no0) = eval_block_rates(
         block,
         (coeffs, levels),
         rates,
         lambda_q8,
-        (1, new_eob, hidden),
+        (1, new_eob, parity.is_some()),
         work_walk,
     )?;
     let (pair, _) = dc_choices(
@@ -961,14 +960,8 @@ fn eval_modified_block<R: CoeffRates + ?Sized>(
         work_walk.hr_level_avg,
         lambda_q8,
     );
-    let new_parity = scan[1..new_eob].iter().fold(0u32, |acc, &p| {
-        acc ^ (levels[usize::from(p)]
-            .unsigned_abs()
-            .min(ParityHiding::MAX_AC)
-            & 1)
-    });
-    let dc_pick = if hidden {
-        pair[new_parity as usize]
+    let dc_pick = if let Some(new_parity) = parity {
+        pair[usize::from(new_parity)]
     } else {
         match (pair[0], pair[1]) {
             (Some(a), Some(b)) => Some(if a.j <= b.j { a } else { b }),
@@ -978,7 +971,6 @@ fn eval_modified_block<R: CoeffRates + ?Sized>(
     let Some(dc) = dc_pick else {
         return Ok(None);
     };
-    let _ = policy;
     let total_bits = bits_no0 + u64::from(dc.rate);
     let total_err = err_no0 + dc.d;
     let total_j = j_no0 + dc.j;
@@ -1237,11 +1229,13 @@ fn hide_parity_with_scratch<R: CoeffRates + ?Sized>(
                         let eval = eval_modified_block(
                             &mut work_walk,
                             block,
-                            scan,
                             (coeffs, levels),
                             rates,
-                            (lambda_q8, policy),
-                            (new_eob, new_ac_nz >= ParityHiding::MIN_AC),
+                            lambda_q8,
+                            (
+                                new_eob,
+                                (new_ac_nz >= ParityHiding::MIN_AC).then_some(sum_abs1 == 0),
+                            ),
                         )?;
                         levels[pos] = saved;
                         if let Some((total_j, dc, coded)) = eval
@@ -1389,11 +1383,10 @@ fn hide_parity_with_scratch<R: CoeffRates + ?Sized>(
                         let eval = eval_modified_block(
                             &mut work_walk,
                             block,
-                            scan,
                             (coeffs, levels),
                             rates,
-                            (lambda_q8, policy),
-                            (new_eob, false),
+                            lambda_q8,
+                            (new_eob, None),
                         )?;
                         if let Some((total_j, dc, coded)) = eval
                             && best.is_none_or(|(bj, _)| total_j < bj)
