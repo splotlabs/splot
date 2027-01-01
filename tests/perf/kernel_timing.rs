@@ -194,7 +194,7 @@ pub fn measure_case(label: &str, fixture: &Fixture<'_>, mut run: impl FnMut()) {
         }
         return;
     }
-    let mut batch = |count| {
+    let batch = |count| {
         let start = Instant::now();
         for _ in 0..count {
             run();
@@ -207,15 +207,7 @@ pub fn measure_case(label: &str, fixture: &Fixture<'_>, mut run: impl FnMut()) {
     } else {
         (Duration::from_millis(5), Duration::from_millis(30))
     };
-    let mut count = 1u32;
-    while batch(count) < batch_time && count < 1 << 28 {
-        count *= 2;
-    }
-    let warmup = Instant::now();
-    while warmup.elapsed() < warmup_time {
-        batch(count);
-    }
-    let samples: [Duration; 9] = std::array::from_fn(|_| batch(count));
+    let (count, samples) = timed_batches(batch, batch_time, warmup_time);
     if machine {
         let nanos = samples.map(|sample| sample.as_nanos());
         record(
@@ -231,5 +223,44 @@ pub fn measure_case(label: &str, fixture: &Fixture<'_>, mut run: impl FnMut()) {
             "{label}\t{:.2} ns/call\t[{:.2}, {:.2}]\t{count} calls/batch",
             samples[4], samples[0], samples[8]
         );
+    }
+}
+
+fn timed_batches(
+    mut batch: impl FnMut(u32) -> Duration,
+    batch_time: Duration,
+    warmup_time: Duration,
+) -> (u32, [Duration; 9]) {
+    const LIMIT: u32 = 1 << 28;
+    let mut count = 1;
+    loop {
+        while count < LIMIT && batch(count) < batch_time {
+            count *= 2;
+        }
+        let warmup = Instant::now();
+        while warmup.elapsed() < warmup_time {
+            batch(count);
+        }
+        let samples = std::array::from_fn(|_| batch(count));
+        if count == LIMIT || samples.iter().all(|&d| d >= batch_time / 2) {
+            return (count, samples);
+        }
+        count *= 2;
+    }
+}
+
+#[test]
+fn short_samples_trigger_new_calibration() {
+    let target = Duration::from_micros(100);
+    for short in [Duration::ZERO, target / 4] {
+        let mut first = Some(target);
+        let batch = |calls| {
+            first
+                .take()
+                .unwrap_or(if calls < 4 { short } else { target })
+        };
+        let (count, samples) = timed_batches(batch, target, Duration::ZERO);
+        assert_eq!(count, 4);
+        assert_eq!(samples, [target; 9]);
     }
 }
