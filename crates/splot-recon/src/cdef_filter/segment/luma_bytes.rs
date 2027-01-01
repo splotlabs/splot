@@ -8,7 +8,7 @@ use super::*;
 pub(super) const LUMA_BYTE_STRIDE: usize = 16;
 pub(super) const LUMA_BYTE_BLOCK: usize = 12 * LUMA_BYTE_STRIDE;
 pub(super) const LUMA_BYTE_SPAN: usize = 6 * LUMA_BYTE_STRIDE + 32;
-pub(super) const LUMA_PADDED_BYTES: usize = u8::MAX as usize + LUMA_BYTE_SPAN;
+pub(crate) const LUMA_PADDED_BYTES: usize = u8::MAX as usize + LUMA_BYTE_SPAN;
 pub(super) const LUMA_BYTES_AREA: usize =
     (CDEF_SEGMENT_BLOCKS - 1) * LUMA_BYTE_BLOCK + LUMA_PADDED_BYTES;
 pub(super) const LUMA_BYTE_STARTS: CdefTapStarts = cdef_tap_starts(

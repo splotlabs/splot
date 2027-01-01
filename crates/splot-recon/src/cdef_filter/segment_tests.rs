@@ -167,6 +167,8 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    let avx512 = crate::wide_kernels::test_support::avx512_backend();
     let sets = [
         (4, 2, 3, 1, 4),
         (15, 4, 15, 4, 6),
@@ -250,6 +252,22 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
                     ((&mut oy, 40), Some((&pair, [(&mut ou, 20), (&mut ov, 20)]))),
                 ));
                 assert_eq!((oy, ou, ov), want);
+                #[cfg(target_arch = "x86_64")]
+                if let Some(avx512) = avx512 {
+                    let (mut oy_v4, mut ou_v4, mut ov_v4) = ([7u16; 320], [7u16; 80], [7u16; 80]);
+                    assert!(cdef_filter_segment_with(
+                        avx512,
+                        &luma,
+                        &uf,
+                        blocks,
+                        [true; 3],
+                        (
+                            (&mut oy_v4, 40),
+                            Some((&pair, [(&mut ou_v4, 20), (&mut ov_v4, 20)]))
+                        ),
+                    ));
+                    assert_eq!((oy_v4, ou_v4, ov_v4), want);
+                }
                 if shift == 0 {
                     let (mut oy8, mut ou8, mut ov8) = ([7u8; 320], [7u8; 80], [7u8; 80]);
                     assert!(luma.gather_bytes_with(backend, &l8, width, stride, (4, 3)));
@@ -268,6 +286,25 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
                     assert!(oy8.iter().map(|&val| u16::from(val)).eq(want.0));
                     assert!(ou8.iter().map(|&val| u16::from(val)).eq(want.1));
                     assert!(ov8.iter().map(|&val| u16::from(val)).eq(want.2));
+                    #[cfg(target_arch = "x86_64")]
+                    if let Some(avx512) = avx512 {
+                        let (mut oy8_v4, mut ou8_v4, mut ov8_v4) =
+                            ([7u8; 320], [7u8; 80], [7u8; 80]);
+                        assert!(cdef_filter_segment_with(
+                            avx512,
+                            &luma,
+                            &uf,
+                            blocks,
+                            [true; 3],
+                            (
+                                (&mut oy8_v4, 40),
+                                Some((&pair, [(&mut ou8_v4, 20), (&mut ov8_v4, 20)]))
+                            ),
+                        ));
+                        assert!(oy8_v4.iter().map(|&val| u16::from(val)).eq(want.0));
+                        assert!(ou8_v4.iter().map(|&val| u16::from(val)).eq(want.1));
+                        assert!(ov8_v4.iter().map(|&val| u16::from(val)).eq(want.2));
+                    }
                 }
             }
         }
@@ -297,6 +334,18 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
                 wide[..],
                 reference_block(&ly, stride, (4, 3), (8, 8), &flt)[..]
             );
+            #[cfg(target_arch = "x86_64")]
+            if let Some(v4) = avx512.and_then(SimdBackend::avx512_v4) {
+                let mut v4_out = [0u16; 64];
+                assert!(crate::avx512_v4::cdef_luma_u16(
+                    v4,
+                    luma.block(0).unwrap(),
+                    [base, hi],
+                    &plan,
+                    (&mut v4_out, 8),
+                ));
+                assert_eq!(v4_out, wide);
+            }
         }
     }
 }
@@ -451,7 +500,7 @@ macro_rules! time_segment_routes {
         splot_core::with_simd!($backend, simd => $register!(simd, Ordered, Reduced, "generic", isa, KernelSource::generic(isa)));
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = $backend.avx2_token() {
-            splot_core::in_scope!(token, $register!(token, InLane, MinPos, "native", "avx2", KernelSource::NativeSimd("avx2")));
+            splot_core::in_scope!(token, $register!(token, InLane(None), MinPos, "native", "avx2", KernelSource::NativeSimd("avx2")));
         }
     }};
 }
