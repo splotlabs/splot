@@ -497,40 +497,69 @@ pub(crate) fn residual_energy_f32(backend: SimdBackend, residual: &[i32]) -> f32
     })
 }
 
+pub(super) const LIMITED_BASELINE_MAX: usize = 16;
+
 /// The sums of `min(c * c, limit)` and of `c * c` over the `coeffs`, whose
 /// length is a multiple of eight.
 pub(crate) fn limited_energy(backend: SimdBackend, coeffs: &[i32], limit: f32) -> [f32; 2] {
+    if coeffs.len() <= LIMITED_BASELINE_MAX {
+        return super::encode_simd!(None, simd => limited_groups(simd, coeffs, limit));
+    }
     #[cfg(target_arch = "x86_64")]
     if let Some(simd) = wide_energy_token(backend, coeffs.len()) {
-        return simd.vectorize(
-            #[inline(always)]
-            || {
-                let limit = fearless_simd::f32x16::splat(simd, limit);
+        fearless_simd::kernel!(
+            #[inline]
+            fn limited_wide(simd: Avx512, coeffs: &[i32], limit: f32) -> [f32; 2] {
+                use fearless_simd::f32x16;
+                let limit = f32x16::splat(simd, limit);
                 let terms = {
                     #[inline(always)]
                     |input| {
-                        let value = fearless_simd::f32x16::float_from(input);
+                        let value = f32x16::float_from(input);
                         let energy = value * value;
                         [energy.min(limit), energy]
                     }
                 };
                 let chunks = coeffs.as_chunks::<16>().0;
-
                 energy_pairs(simd, chunks, terms)
-            },
+            }
         );
+        return limited_wide(simd, coeffs, limit);
     }
     super::encode_simd!(Some(backend), simd => {
-        let limit = f32x8::splat(simd, limit);
-        let mut sums = [f32x8::splat(simd, 0.0); 2];
-        for chunk in coeffs.as_chunks::<LANES>().0 {
+        if let Some(batch) = coeffs.as_array::<32>() {
+            limited_groups(simd, batch, limit)
+        } else {
+            limited_groups(simd, coeffs, limit)
+        }
+    })
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn limited_groups<S: Simd>(simd: S, coeffs: &[i32], limit: f32) -> [f32; 2] {
+    let chunks = coeffs.as_chunks::<LANES>().0;
+    let limit = f32x8::splat(simd, limit);
+    let terms = {
+        #[inline(always)]
+        |chunk| {
             let c = f32x8::float_from(i32x8::load_array_ref(simd, chunk));
             let energy = c * c;
-            sums[0] += energy.min(limit);
-            sums[1] += energy;
+            [energy.min(limit), energy]
         }
-        sum_energy(simd, sums)
-    })
+    };
+    let mut chunks = chunks.iter();
+    let mut sums = if let Some(first) = chunks.next() {
+        terms(first)
+    } else {
+        return [0.0; 2];
+    };
+    for chunk in chunks {
+        let [cost, energy] = terms(chunk);
+        sums[0] += cost;
+        sums[1] += energy;
+    }
+    sum_energy(simd, sums)
 }
 
 #[cfg(target_arch = "x86_64")]

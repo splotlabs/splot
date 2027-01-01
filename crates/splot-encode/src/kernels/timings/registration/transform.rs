@@ -247,7 +247,14 @@ fn limited_energy(depth: BitDepth, residual: &[i32]) {
             || fingerprint(values.iter().copied().flat_map(i32::to_le_bytes)),
         );
         case.entry(
-            energy_implementation("encoder-limited-energy", backend, n),
+            if n <= crate::kernels::quantize::LIMITED_BASELINE_MAX {
+                Implementation::new(
+                    "encoder-limited-energy",
+                    KernelSource::generic(build_backend()),
+                )
+            } else {
+                energy_implementation("encoder-limited-energy", backend, n)
+            },
             || (),
             |()| {
                 let mut capped = [0.0f32; 8];
