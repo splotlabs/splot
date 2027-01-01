@@ -934,33 +934,13 @@ impl IntraFrameCoder {
                 }
             } else if crate::resize::any_ref_scaled(&probe, state.references.header_view()) {
                 tools.2.3 = None;
-            } else if let Some(mut tip) = tools.2.3 {
-                if self.preset.tip >= 2 && !self.params.tools.tip_refinemv {
-                    tip.weight = crate::tip_frame::tip_weight(self, source, &probe)?;
-                }
-                if self.preset.tip_hole_fill_choose {
-                    tip.hole_fill = crate::tip_frame::choose_tip_hole_fill(
-                        self, source, plan, qindex, &tools, &probe, tip.weight,
-                    )?;
-                }
+            } else if let Some(mut tip) = tools.2.3
+                && self.preset.tip >= 2
+                && (!self.params.tools.tip_refinemv
+                    || (!self.params.tools.opfl_refine && !self.params.tools.refinemv))
+            {
+                tip.weight = crate::tip_frame::tip_weight(self, source, &probe)?;
                 tools.2.3 = Some(tip);
-            }
-            if self.preset.opfl_refine_choose && tools.2.5 != gop::REFINE_NONE {
-                let probe = plan.header(
-                    &self.sequence,
-                    &state.references,
-                    qindex,
-                    &FrameFilterParams::default(),
-                    tools,
-                )?;
-                tools.2.5 = crate::mode_decision::choose_opfl_refine_type(
-                    &self.sequence,
-                    &probe,
-                    &state.references,
-                    source,
-                    (self.chroma, self.bit_depth, nominal),
-                    (&self.preset, context, &self.cancel),
-                )?;
             }
         }
         let (bru_params, bru_modes) = if self.params.tools.bru {
@@ -971,40 +951,24 @@ impl IntraFrameCoder {
         } else {
             (None, None)
         };
-        let header = |f: &FrameFilterParams| {
-            plan.header_with_bru(
-                &self.sequence,
-                &state.references,
-                qindex,
-                f,
-                tools,
-                bru_params,
-            )
-        };
-        let core = header(&FrameFilterParams::default())?;
-        let start = state
-            .references
-            .frame_start(&core)
-            .map_err(coding("initial CDFs"))?;
-        let initial = user_qm::attach_frame_start(user_qm, start);
-        let new_writer = |tile| {
-            KeyFrameTileWriter::with_start(&self.sequence, &core, &state.references, &initial, tile)
-                .map_err(coding("tile setup"))
-        };
-        let mut writers = (0..tile_count(&core))
-            .map(new_writer)
-            .collect::<Result<Vec<_>>>()?;
-        let bru_tile_active = bru_modes
-            .as_ref()
-            .map(|(modes, cols)| bru::apply_bru_tile_actives(&mut writers, modes, *cols));
-        let first = writers.first().ok_or(Error::Unsupported {
-            what: "a frame without tiles",
-        })?;
-        let (mi_rows, mi_cols) = first.syntax().mi_dimensions();
-        let sb = first.syntax().superblock_size4() * 4;
-        let padded = Source::for_tile(source, self.chroma, first.syntax());
+        let (_, _, sb) = self.superblock_grid(plan, source);
+        let luma_size = source.plane_sizes()[0];
+        let padded = Source::new(
+            source,
+            self.chroma,
+            luma_size.width().div_ceil(8) * 8 + sb,
+            luma_size.height().div_ceil(8) * 8 + sb,
+        );
         let lambda = Lambda::from_qindex(nominal, self.bit_depth).map_err(coding("lambda"))?;
         let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
+        let mut core = plan.header_with_bru(
+            &self.sequence,
+            &state.references,
+            qindex,
+            &FrameFilterParams::default(),
+            tools,
+            bru_params,
+        )?;
         let tip_output = match tools.2.3 {
             Some(tip)
                 if self.params.tools.tip_output
@@ -1027,7 +991,7 @@ impl IntraFrameCoder {
             }
             _ => None,
         };
-        let open_loop = match &core.inter {
+        let mut open_loop = match &core.inter {
             Some(inter) if tools.0.frame_size.is_none() && !self.window.open_loop.is_empty() => {
                 crate::resize::collect_unscaled_open_loop(
                     plan,
@@ -1039,15 +1003,117 @@ impl IntraFrameCoder {
             }
             _ => Vec::new(),
         };
-        let mut motion = MotionSearch::new_cached(
-            first.syntax(),
-            &padded,
-            (&self.preset, context),
-            lambda,
-            open_loop,
-            Some(&state.references),
-        )
-        .map_err(coding("motion search"))?;
+        let mut motion = None;
+        let choose_opfl = self.preset.opfl_refine_choose && tools.2.5 != gop::REFINE_NONE;
+        if choose_opfl {
+            let allowed = crate::mode_decision::opfl_refs_allowed(
+                &core,
+                &state.references,
+                &open_loop,
+                (&self.preset, luma_size),
+            );
+            if allowed {
+                let start = state
+                    .references
+                    .frame_start(&core)
+                    .map_err(coding("initial CDFs"))?;
+                let initial = user_qm::attach_frame_start(user_qm, start);
+                let mut probe_writer = KeyFrameTileWriter::with_start(
+                    &self.sequence,
+                    &core,
+                    &state.references,
+                    &initial,
+                    0,
+                )
+                .map_err(coding("tile setup"))?;
+                motion = MotionSearch::new_cached(
+                    probe_writer.syntax(),
+                    &padded,
+                    (&self.preset, context),
+                    lambda,
+                    core::mem::take(&mut open_loop),
+                    Some(&state.references),
+                )
+                .map_err(coding("motion search"))?;
+                tools.2.5 = crate::mode_decision::choose_opfl_refine_type(
+                    &self.sequence,
+                    &core,
+                    &state.references,
+                    (&mut probe_writer, &padded, motion.as_ref()),
+                    (&self.preset, context, lambda, luma_size, &self.cancel),
+                )?;
+            } else {
+                tools.2.5 = gop::REFINE_NONE;
+            }
+        }
+        if let Some(mut tip) = tools.2.3 {
+            let need_weight = self.preset.tip >= 2
+                && self.params.tools.tip_refinemv
+                && !self.params.tools.refinemv
+                && tools.2.5 == gop::REFINE_NONE;
+            if need_weight || self.preset.tip_hole_fill_choose {
+                let tip_probe = plan.header_with_bru(
+                    &self.sequence,
+                    &state.references,
+                    qindex,
+                    &FrameFilterParams::default(),
+                    tools,
+                    bru_params,
+                )?;
+                if need_weight {
+                    tip.weight = crate::tip_frame::tip_weight(self, source, &tip_probe)?;
+                }
+                if self.preset.tip_hole_fill_choose {
+                    tip.hole_fill = crate::tip_frame::choose_tip_hole_fill(
+                        self, source, plan, qindex, &tools, &tip_probe, tip.weight,
+                    )?;
+                }
+                tools.2.3 = Some(tip);
+            }
+        }
+        let header = |f: &FrameFilterParams| {
+            plan.header_with_bru(
+                &self.sequence,
+                &state.references,
+                qindex,
+                f,
+                tools,
+                bru_params,
+            )
+        };
+        if choose_opfl || tools.2.3.is_some() {
+            core = header(&FrameFilterParams::default())?;
+        }
+        let start = state
+            .references
+            .frame_start(&core)
+            .map_err(coding("initial CDFs"))?;
+        let initial = user_qm::attach_frame_start(user_qm, start);
+        let new_writer = |tile| {
+            KeyFrameTileWriter::with_start(&self.sequence, &core, &state.references, &initial, tile)
+                .map_err(coding("tile setup"))
+        };
+        let mut writers = (0..tile_count(&core))
+            .map(new_writer)
+            .collect::<Result<Vec<_>>>()?;
+        let bru_tile_active = bru_modes
+            .as_ref()
+            .map(|(modes, cols)| bru::apply_bru_tile_actives(&mut writers, modes, *cols));
+        let first = writers.first().ok_or(Error::Unsupported {
+            what: "a frame without tiles",
+        })?;
+        let (mi_rows, mi_cols) = first.syntax().mi_dimensions();
+        if motion.is_none() {
+            motion = MotionSearch::new_cached(
+                first.syntax(),
+                &padded,
+                (&self.preset, context),
+                lambda,
+                open_loop,
+                Some(&state.references),
+            )
+            .map_err(coding("motion search"))?;
+        }
         if let Some(motion) = motion.as_mut().filter(|_| self.preset.warp == 2 && !turns) {
             motion.warp_bits = crate::warp::STEADY_BITS;
         }

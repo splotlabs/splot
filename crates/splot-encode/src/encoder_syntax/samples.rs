@@ -188,6 +188,15 @@ impl Samples {
             query: &InterIntraQuery,
             forced: bool
         ) -> crate::tile_writer::Result<InterIntraCosts>;
+        pub(super) fn bilinear_opfl_active(
+            &mut self,
+            lists: Lists<'_>,
+            rect: LumaRect,
+            refs: (usize, usize),
+            mvs: [MotionVector; 2],
+            distances: [i32; 2],
+            min_sad_quarter: bool
+        ) -> crate::tile_writer::Result<bool>;
 
         pub(super) fn reconstruct_unit(
             &mut self,

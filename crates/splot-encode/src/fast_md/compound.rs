@@ -5,42 +5,20 @@
 //! decision (`fast_md = 1..=3`).
 
 use super::{
-    BlockCosts, FastMdInputs, FastRankedList, FastScoreState, rank_trial, trace_estimated,
+    BlockCosts, FastMdInputs, FastRankedList, FastScoreState, rank_trial, refine, trace_estimated,
 };
 use crate::encoder_syntax::{
-    CompoundBound, CompoundMode, CompoundModes, CompoundQuery, CompoundType, CompoundTypes,
-    InterIntra, InterPrediction, IntraTileSyntax, LeafBlock, MotionVector,
+    CompoundMode, CompoundModes, CompoundType, InterIntra, InterPrediction, IntraTileSyntax,
+    LeafBlock, MotionVector,
 };
 use crate::intra_frame::SourceResidualCoder;
 use crate::mode_decision::{codable, luma_prediction_satd};
 use crate::motion_search::{MotionSearch, one_sided_steps};
 use crate::mvd_interp_search::FastInterCandidate;
-use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda};
 use crate::tile_writer::{InterModes, LeafChoice};
 
-/// Exact mode+MVD Q8 bit cost for `pred` at `leaf`, falling back to
-/// `fallback_bits` if the block syntax rejects it.
-pub(super) fn price_inter_bits(
-    syntax: &mut IntraTileSyntax,
-    leaf: &LeafBlock,
-    pred: InterPrediction,
-    fallback_bits: u32,
-) -> crate::tile_writer::Result<Bits> {
-    let mut sink = RateSink::adapting();
-    let priced = syntax
-        .price_inter_modes(leaf, pred, &mut sink)
-        .and_then(|()| {
-            if matches!(pred, InterPrediction::Compound(_)) {
-                syntax.price_interp_filter(leaf, pred, &mut sink)?;
-            }
-            Ok(())
-        });
-    Ok(match codable(priced.map_err(Into::into))? {
-        Some(()) => sink.bits,
-        None => Bits::whole(fallback_bits),
-    })
-}
+pub(super) use super::refine::price_inter_bits;
 
 fn compound_mvd_satd_cost(
     syntax: &IntraTileSyntax,
@@ -251,60 +229,6 @@ pub(crate) fn analytic_jmvd_seed(
     (seed, residual)
 }
 
-/// The rate-aware compound blend type that minimizes `J_blend` for `best_comp`,
-/// or `None` if `COMPOUND_AVERAGE` is optimal or no typed blend is codable.
-#[inline(never)]
-pub(super) fn eval_compound_blend_rd(
-    syntax: &mut IntraTileSyntax,
-    motion: &MotionSearch,
-    leaf: &LeafBlock,
-    best_comp: CompoundModes,
-    (lambda, satd): (Lambda, u64),
-) -> crate::tile_writer::Result<Option<CompoundType>> {
-    let (w, h) = leaf.dimensions()?;
-    let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
-    let types = syntax.compound_types(leaf, best_comp);
-    let Some(types) = codable(types.map_err(Into::into))? else {
-        return Ok(None);
-    };
-    if !(types.masked || types.wedge || types.cwp.iter().flatten().nth(1).is_some()) {
-        return Ok(None);
-    }
-    let mvs = syntax.inter_mvs(leaf, InterPrediction::Compound(best_comp));
-    let Some(mvs) = codable(mvs.map_err(Into::into))? else {
-        return Ok(None);
-    };
-    let Some(blend_bits) = codable(
-        syntax
-            .compound_blend_costs(leaf, best_comp)
-            .map_err(Into::into),
-    )?
-    else {
-        return Ok(None);
-    };
-    let allow_imp_msk =
-        best_comp.mode != CompoundMode::GlobalGlobal && syntax.implicit_mask_enabled();
-    let scaled = [
-        motion.scaled(best_comp.refs.0),
-        motion.scaled(best_comp.refs.1),
-    ];
-    let costs = syntax.compound_costs(&CompoundQuery {
-        rect,
-        lists: [(best_comp.refs.0, mvs[0]), (best_comp.refs.1, mvs[1])],
-        filter: best_comp.filter,
-        types: CompoundTypes {
-            wedge: types.wedge && satd > 2 * (w * h) as u64,
-            ..types
-        },
-        bound: CompoundBound::Average,
-        rate: Some((lambda, blend_bits)),
-        allow_imp_msk,
-        scaled,
-    })?;
-    let best = costs.types.into_iter().flatten();
-    Ok(best.min_by_key(|&(cost, _)| cost).map(|(_, blend)| blend))
-}
-
 /// Evaluates closed-form `interintra` (`SmoothMask` + optional `WedgeMask`)
 /// on the top single-reference survivor when `single_satd > area >> 1`,
 /// returning up to two `(prediction, satd)` candidates.
@@ -396,8 +320,9 @@ pub(super) fn score_fast_compound(
     };
     let searches = inputs.preset.compound_candidates > 1;
     let drl_pairs = [([0, 0], 4), ([0, 1], 5), ([1, 0], 5), ([1, 1], 6)];
-    let mut best_comp: Option<(u64, u64, u32, u64, CompoundModes)> = None;
+    let mut best_comp: Option<(u64, u64, u32, u64, CompoundModes, [MotionVector; 2])> = None;
     let mut pairs_tried = 0usize;
+    let refine_type = coder.opfl_refine_type;
 
     let record = |(best, ranked): FastScoreState<'_>,
                   trace: Option<&mut crate::trace::SearchTrace>,
@@ -447,6 +372,35 @@ pub(super) fn score_fast_compound(
             blend: CompoundType::default(),
         };
 
+        let mut try_comp = |syntax: &mut IntraTileSyntax,
+                            trace: Option<&mut crate::trace::SearchTrace>,
+                            comp: CompoundModes,
+                            mvs: [MotionVector; 2],
+                            bits: u32,
+                            vectors: u64|
+         -> crate::tile_writer::Result<()> {
+            let pred = InterPrediction::Compound(comp);
+            let refine_all = refine::refine_all_active(syntax, leaf, comp, mvs, refine_type)?;
+            let dist = if refine_all && let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
+                satd
+            } else {
+                costs.average_satd(syntax, [(r0, mvs[0]), (r1, mvs[1])])?
+            };
+            let cost = record(
+                (best, ranked),
+                trace,
+                dist,
+                Bits::whole(bits),
+                bits,
+                vectors,
+                LeafChoice::inter(pred),
+            );
+            if best_comp.is_none_or(|(least, ..)| cost < least) {
+                best_comp = Some((cost, dist, bits, vectors, comp, mvs));
+            }
+            Ok(())
+        };
+
         let first_list = syntax.single_mvs(leaf, r0)?;
         let second_list = syntax.single_mvs(leaf, r1)?;
         for (drl, bits) in drl_pairs.into_iter().take(3 + usize::from(searches)) {
@@ -454,19 +408,7 @@ pub(super) fn score_fast_compound(
                 (first_list.near.get(drl[0]), second_list.near.get(drl[1]))
             {
                 let comp = CompoundModes { drl, ..base_comp };
-                let dist = costs.average_satd(syntax, [(r0, first), (r1, second)])?;
-                let cost = record(
-                    (best, ranked),
-                    coder.trace.as_mut(),
-                    dist,
-                    Bits::whole(bits),
-                    bits,
-                    0,
-                    LeafChoice::inter(InterPrediction::Compound(comp)),
-                );
-                if best_comp.is_none_or(|(least, ..)| cost < least) {
-                    best_comp = Some((cost, dist, bits, 0, comp));
-                }
+                try_comp(syntax, coder.trace.as_mut(), comp, [first, second], bits, 0)?;
             }
         }
         if r0 == 0 && r1 == 1 {
@@ -474,20 +416,14 @@ pub(super) fn score_fast_compound(
                 mode: CompoundMode::GlobalGlobal,
                 ..base_comp
             };
-            let dist =
-                costs.average_satd(syntax, [(r0, first_list.global), (r1, second_list.global)])?;
-            let cost = record(
-                (best, ranked),
+            try_comp(
+                syntax,
                 coder.trace.as_mut(),
-                dist,
-                Bits::whole(4),
+                global,
+                [first_list.global, second_list.global],
                 4,
                 0,
-                LeafChoice::inter(InterPrediction::Compound(global)),
-            );
-            if best_comp.is_none_or(|(least, ..)| cost < least) {
-                best_comp = Some((cost, dist, 4, 0, global));
-            }
+            )?;
         }
         if searches && r0 < searched.len() && r1 < searched.len() {
             let first = searched[r0];
@@ -510,64 +446,67 @@ pub(super) fn score_fast_compound(
                 };
                 let pred = InterPrediction::Compound(comp);
                 if let Some(mvs) = codable(syntax.inter_mvs(leaf, pred).map_err(Into::into))? {
-                    let dist = costs.average_satd(syntax, [(r0, mvs[0]), (r1, mvs[1])])?;
-                    let cost = record(
-                        (best, ranked),
-                        coder.trace.as_mut(),
-                        dist,
-                        Bits::whole(6),
-                        6,
-                        vectors,
-                        LeafChoice::inter(pred),
-                    );
-                    if best_comp.is_none_or(|(least, ..)| cost < least) {
-                        best_comp = Some((cost, dist, 6, vectors, comp));
-                    }
+                    try_comp(syntax, coder.trace.as_mut(), comp, mvs, 6, vectors)?;
                 }
             }
         }
     }
 
-    if coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
-        && let Some((_, dist, bits, vectors, comp)) = best_comp
-        && best.is_some_and(|(_, d, ..)| dist <= d.saturating_mul(5) / 4)
-    {
-        let pred = InterPrediction::Compound(CompoundModes {
-            optflow: true,
-            ..comp
-        });
-        if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
-            let choice = LeafChoice::inter(pred);
-            record(
-                (best, ranked),
-                coder.trace.as_mut(),
-                satd,
-                Bits::whole(bits + 1),
-                bits + 1,
-                vectors,
-                choice,
-            );
+    if let Some((_, dist, bits, vectors, comp, comp_mvs)) = best_comp {
+        if (inputs.preset.opfl || inputs.preset.opfl_refine_choose || inputs.preset.refinemv)
+            && best.is_some_and(|(_, d, ..)| dist <= d.saturating_mul(5) / 4)
+        {
+            refine::eval_compound_refinements(
+                syntax,
+                leaf,
+                comp,
+                (comp_mvs, dist, coder.opfl_refine_type),
+                (
+                    inputs.preset.opfl || inputs.preset.opfl_refine_choose,
+                    inputs.preset.refinemv,
+                ),
+                |syntax, cand, satd| {
+                    let pred = InterPrediction::Compound(cand);
+                    let priced = price_inter_bits(syntax, leaf, pred, bits + 1)?;
+                    let whole = (priced.0 >> 8).min(u64::from(u32::MAX)) as u32;
+                    record(
+                        (best, ranked),
+                        coder.trace.as_mut(),
+                        satd,
+                        priced,
+                        whole,
+                        vectors,
+                        LeafChoice::inter(pred),
+                    );
+                    Ok(())
+                },
+            )?;
         }
-    }
-    if inputs.preset.compound_types > 0
-        && let Some((_, dist, bits, vectors, comp)) = best_comp
-        && best.is_some_and(|(_, d, ..)| dist <= d.saturating_mul(3) / 2)
-        && let Some(blend) = eval_compound_blend_rd(syntax, motion, leaf, comp, (lambda, dist))?
-    {
-        let pred = InterPrediction::Compound(CompoundModes { blend, ..comp });
-        if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
-            let priced = price_inter_bits(syntax, leaf, pred, bits + 2)?;
-            let whole = (priced.0 >> 8).min(u64::from(u32::MAX)) as u32;
-            let choice = LeafChoice::inter(pred);
-            record(
-                (best, ranked),
-                coder.trace.as_mut(),
-                satd,
-                priced,
-                whole,
-                vectors,
-                choice,
-            );
+        if inputs.preset.compound_types > 0
+            && best.is_some_and(|(_, d, ..)| dist <= d.saturating_mul(3) / 2)
+            && let Some(blend_cand) = refine::eval_compound_blend(
+                syntax,
+                motion,
+                leaf,
+                comp,
+                (dist, coder.opfl_refine_type),
+                lambda,
+            )?
+        {
+            let pred = InterPrediction::Compound(blend_cand);
+            if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
+                let priced = price_inter_bits(syntax, leaf, pred, bits + 2)?;
+                let whole = (priced.0 >> 8).min(u64::from(u32::MAX)) as u32;
+                record(
+                    (best, ranked),
+                    coder.trace.as_mut(),
+                    satd,
+                    priced,
+                    whole,
+                    vectors,
+                    LeafChoice::inter(pred),
+                );
+            }
         }
     }
     Ok(())

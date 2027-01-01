@@ -204,7 +204,17 @@ pub(super) fn guide_levels(
     {
         let mask = first_pass
             .get_or_insert_with(|| FirstPass::new(coder.bit_depth))
-            .split_mask(syntax, lambda, motion, rect, (preset, context))?;
+            .split_mask(
+                syntax,
+                lambda,
+                motion,
+                rect,
+                (
+                    preset,
+                    context,
+                    coder.opfl_refine_type != crate::gop::REFINE_NONE,
+                ),
+            )?;
         let floor = preset.hme_depth_floor.at(context) > 0;
         return Ok(Some(Levels::of_mask(&mask, rect, window, floor)));
     }

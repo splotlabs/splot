@@ -112,11 +112,11 @@ impl FirstPass {
         lambda: Lambda,
         motion: Option<&MotionSearch>,
         (left, top, side): (usize, usize, usize),
-        (preset, context): (&PresetParams, PresetContext),
+        (preset, context, opfl_active): (&PresetParams, PresetContext, bool),
     ) -> Costed<FastSplitMask> {
         let mut pass = Pass::new(self, syntax, lambda, (preset, context));
         (pass.motion, pass.mask) = (motion, FastSplitMask::new(left, top));
-        if preset.compound_candidates > 0 && preset.tip > 0 && preset.opfl {
+        if preset.compound_candidates > 0 && preset.tip > 0 && opfl_active {
             pass.later = pass.syntax.ref_backward_mask();
         }
         pass.min_side = pass.min_side.max(8);
@@ -415,7 +415,7 @@ mod tests {
             max_block_log2: side.ilog2() as u8,
             ..PRESETS[10]
         };
-        let presets = (&preset, PresetContext::default());
+        let presets = (&preset, PresetContext::default(), false);
         at_superblock(
             (side, height),
             reference,
