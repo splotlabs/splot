@@ -22,7 +22,10 @@ use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::segment::MAX_SEGMENTS;
 use splot_decode::codec_shared::tile_payload::FrameSegmentIdMap;
-use splot_recon::{BitDepth, DecodedFrame, InterpolationFilter, PlaneId, PlaneSlice, ReconSample};
+use splot_recon::{
+    BitDepth, DecodedFrame, InterpolationFilter, PlaneId, PlaneSlice, PreparedWarpPrediction,
+    ReconSample, WarpPredictBlockParams, WarpShear,
+};
 
 use crate::error::{Result, coding};
 use crate::frame::{SourceFrame, by_depth};
@@ -159,14 +162,11 @@ pub(crate) fn plan_frame(
     }
     let activity: Vec<i32> = importance.map_or_else(
         || vec![0; grid.0 * grid.1],
-        |importance| {
-            let visibility = tpl::FrameImportance {
-                strength: 0,
-                ..importance
-            };
-            let moves = visibility.superblock_quant(grid).into_iter();
-            moves
-                .map(|(_, lambda_log2)| i32::from(lambda_log2))
+        |imp| {
+            tpl::FrameImportance { strength: 0, ..imp }
+                .superblock_quant(grid)
+                .into_iter()
+                .map(|(_, l)| i32::from(l))
                 .collect()
         },
     );
@@ -192,10 +192,15 @@ pub(crate) fn plan_frame(
     } else {
         None
     };
+    let force_integer_mv = probe.is_some_and(|core| {
+        core.force_integer_mv
+            .or_else(|| core.inter.as_ref().and_then(|inter| inter.force_integer_mv))
+            .unwrap_or(false)
+    });
 
     let mut map = vec![0u8; activity.len()];
     if let Some((model, ref_frame)) = skip_ref {
-        let quant = (qindex, bit_depth, chroma);
+        let quant = (qindex, bit_depth, chroma, force_integer_mv);
         let pair = source.depth_views().zip(ref_frame.as_ref());
         by_depth!(pair.map_err(coding("segmentation reference"))?, (source, ref_frame) => {
             assign_static_segments(refs.backend, &mut map, source, ref_frame, grid, quant, model);
@@ -346,36 +351,25 @@ fn temporal_match_count(
     matches
 }
 
-/// Computes block `(SAD, SATD)` with the reference backend.
-/// Returns `None` if the region is not a valid power-of-two `BlockDims` or
-/// falls outside `src`/`ref_plane`.
+/// Computes block `(SAD, SATD)` between `src` at `(x0, y0)` and `(ref_buf, ref_stride)`.
 #[cold]
 #[inline(never)]
-fn plane_dist<T: ReconSample>(
+fn slice_dist<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     src: PlaneSlice<'_, T>,
-    ref_plane: splot_recon::PlaneRef<'_, T>,
     (x0, y0): (usize, usize),
-    (rx0, ry0): (usize, usize),
+    (ref_buf, ref_stride): (&[T], usize),
     (w, h): (usize, usize),
 ) -> Option<(u64, u64)> {
     let dims = crate::kernels::BlockDims::new(w, h).ok()?;
-    let rect = ref_plane.visible_rect();
-    let (src_stride, ref_stride) = (src.stride_samples(), ref_plane.stride_samples());
+    let src_stride = src.stride_samples();
     let src_start = y0.checked_mul(src_stride)?.checked_add(x0)?;
     let src_need = (h - 1).checked_mul(src_stride)?.checked_add(w)?;
     let src_slice = src
         .samples()
         .get(src_start..src_start.checked_add(src_need)?)?;
-    let ref_start = rect
-        .y()
-        .checked_add(ry0)?
-        .checked_mul(ref_stride)?
-        .checked_add(rect.x().checked_add(rx0)?)?;
     let ref_need = (h - 1).checked_mul(ref_stride)?.checked_add(w)?;
-    let ref_slice = ref_plane
-        .samples()
-        .get(ref_start..ref_start.checked_add(ref_need)?)?;
+    let ref_slice = ref_buf.get(..ref_need)?;
     let sad = u64::from(crate::kernels::sad_with(
         Some(backend),
         (src_slice, src_stride),
@@ -395,29 +389,88 @@ fn plane_dist<T: ReconSample>(
     Some((sad, satd))
 }
 
-/// Computes the warped integer displacement `(dx, dy)` at `(cx, cy)` for
-/// an active global motion model `[tx, ty, m2, m3, m4, m5]`.
-fn global_displacement(model: [i32; 6], cx: usize, cy: usize) -> (isize, isize) {
-    let [tx, ty, m2, m3, m4, m5] = model;
-    let (cx, cy) = (cx as i64, cy as i64);
-    let u = (i64::from(m2) * cx + i64::from(m3) * cy + i64::from(tx) + (1 << 15)) >> 16;
-    let v = (i64::from(m4) * cx + i64::from(m5) * cy + i64::from(ty) + (1 << 15)) >> 16;
-    ((u - cx) as isize, (v - cy) as isize)
+/// Prepares the `GLOBALMV` reference block `[x0, y0, bw, bh]` (`pred` via exact
+/// `WarpShear` when available, else integer `GLOBALMV` shift in `ref_plane`).
+/// Returns `(samples, stride, exact_prediction)`.
+#[cold]
+#[inline(never)]
+fn prepare_globalmv_slice<'a, T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
+    ref_plane: splot_recon::PlaneRef<'a, T>,
+    [x0, y0, bw, bh]: [usize; 4],
+    (sx, sy): (u8, u8),
+    (gm_model, force_integer_mv, bit_depth, is_scaled): (Option<[i32; 6]>, bool, BitDepth, bool),
+    pred: &'a mut Vec<T>,
+) -> Option<(&'a [T], usize, bool)> {
+    let rect = ref_plane.visible_rect();
+    let vis = ref_plane.visible_size();
+    let ref_stride = ref_plane.stride_samples();
+    let ref_origin = rect.y().checked_mul(ref_stride)?.checked_add(rect.x())?;
+    let slice_at = |rx: usize, ry: usize| -> Option<(&'a [T], usize)> {
+        let start = ref_origin + ry.checked_mul(ref_stride)? + rx;
+        let need = (bh - 1).checked_mul(ref_stride)?.checked_add(bw)?;
+        Some((
+            ref_plane.samples().get(start..start.checked_add(need)?)?,
+            ref_stride,
+        ))
+    };
+    let Some(gm) = gm_model else {
+        let (buf, stride) = slice_at(x0, y0)?;
+        return Some((buf, stride, true));
+    };
+    if !force_integer_mv && !is_scaled && bw >= 8 && bh >= 8 {
+        let (shear, vw, vh) = (WarpShear::new(gm)?, vis.width(), vis.height());
+        let view =
+            PlaneSlice::from_strided(ref_plane.samples().get(ref_origin..)?, ref_stride, vw, vh)
+                .ok()?;
+        let params = WarpPredictBlockParams {
+            warp_params: gm,
+            block_x: i32::try_from(x0).ok()?,
+            block_y: i32::try_from(y0).ok()?,
+            subsampling_x: sx,
+            subsampling_y: sy,
+            reference_scale_x: 1 << 14,
+            reference_scale_y: 1 << 14,
+            first_x: 0,
+            first_y: 0,
+            last_x: i32::try_from(vw).ok()? - 1,
+            last_y: i32::try_from(vh).ok()? - 1,
+            bit_depth,
+        };
+        let warp = PreparedWarpPrediction::with_shear(&params, shear).ok()?;
+        let area = bw * bh;
+        pred.resize(pred.len().max(area), T::default());
+        warp.predict_clipped_into_with(backend, &view, [x0, y0, bw, bh], &mut pred[..area], bw)
+            .ok()?;
+        return Some((&pred[..area], bw, true));
+    }
+    let (lx, ly) = (
+        ((x0 << sx) + (bw << sx) / 2) as i64,
+        ((y0 << sy) + (bh << sy) / 2) as i64,
+    );
+    let [m0, m1, m2, m3] =
+        [2, 3, 4, 5].map(|i| i64::from(gm[i]) - if i == 2 || i == 5 { 1 << 16 } else { 0 });
+    let dx = ((m0 * lx + m1 * ly + i64::from(gm[0]) + (1 << 15)) >> 16) >> sx;
+    let dy = ((m2 * lx + m3 * ly + i64::from(gm[1]) + (1 << 15)) >> 16) >> sy;
+    let rx = isize::try_from(x0).ok()? + isize::try_from(dx).ok()?;
+    let ry = isize::try_from(y0).ok()? + isize::try_from(dy).ok()?;
+    if rx < 0 || ry < 0 || rx as usize + bw > vis.width() || ry as usize + bh > vis.height() {
+        return None;
+    }
+    let (buf, stride) = slice_at(rx as usize, ry as usize)?;
+    Some((buf, stride, gm == [0, 0, 1 << 16, 0, 0, 1 << 16]))
 }
 
 /// Computes mean-removed (AC) SAD in 8-bit sample scale across `(w, h)`.
 fn centered_sad_8<T: ReconSample>(
     src: PlaneSlice<'_, T>,
-    ref_plane: splot_recon::PlaneRef<'_, T>,
     (x0, y0): (usize, usize),
-    (rx0, ry0): (usize, usize),
+    (ref_buf, ref_stride): (&[T], usize),
     (w, h): (usize, usize),
     shift: u32,
 ) -> Option<u64> {
-    let rect = ref_plane.visible_rect();
-    let (src_stride, ref_stride) = (src.stride_samples(), ref_plane.stride_samples());
+    let src_stride = src.stride_samples();
     let src_samples = src.samples();
-    let ref_samples = ref_plane.samples();
     let mut sum_diff = 0i64;
     let count = (w * h) as i64;
     if count == 0 {
@@ -426,8 +479,8 @@ fn centered_sad_8<T: ReconSample>(
     for dy in 0..h {
         let s_row =
             src_samples.get((y0 + dy) * src_stride + x0..(y0 + dy) * src_stride + x0 + w)?;
-        let r_base = (rect.y() + ry0 + dy) * ref_stride + rect.x() + rx0;
-        let r_row = ref_samples.get(r_base..r_base + w)?;
+        let r_base = dy * ref_stride;
+        let r_row = ref_buf.get(r_base..r_base + w)?;
         for (&s, &r) in s_row.iter().zip(r_row) {
             sum_diff += i64::from(s.to_u16()) - i64::from(r.to_u16());
         }
@@ -436,8 +489,8 @@ fn centered_sad_8<T: ReconSample>(
     let mut ac_sad = 0u64;
     for dy in 0..h {
         let s_row = &src_samples[(y0 + dy) * src_stride + x0..(y0 + dy) * src_stride + x0 + w];
-        let r_base = (rect.y() + ry0 + dy) * ref_stride + rect.x() + rx0;
-        let r_row = &ref_samples[r_base..r_base + w];
+        let r_base = dy * ref_stride;
+        let r_row = &ref_buf[r_base..r_base + w];
         for (&s, &r) in s_row.iter().zip(r_row) {
             let err = i64::from(s.to_u16()) - i64::from(r.to_u16()) - mean_diff;
             ac_sad += err.unsigned_abs();
@@ -449,7 +502,7 @@ fn centered_sad_8<T: ReconSample>(
 /// Assigns static / low-distortion superblocks on an inter frame to
 /// [`SKIP_SEGMENT`] (`SEG_LVL_SKIP`) or [`GLOBALMV_SEGMENT`]
 /// (`SEG_LVL_GLOBALMV`) based on luma and chroma SAD/SATD against
-/// `skip_segment_ref`, using warped coordinates when `global_model` is active.
+/// `skip_segment_ref` (`GLOBALMV` warp when `global_model` is active).
 #[cold]
 #[inline(never)]
 fn assign_static_segments<T: ReconSample>(
@@ -458,27 +511,19 @@ fn assign_static_segments<T: ReconSample>(
     source: [Option<PlaneSlice<'_, T>>; 3],
     ref_frame: &DecodedFrame<T>,
     (sb_cols, sb_rows, sb_size): (usize, usize, usize),
-    (qindex, bit_depth, chroma): (u32, BitDepth, ChromaFormatIdc),
+    (qindex, bit_depth, chroma, force_integer_mv): (u32, BitDepth, ChromaFormatIdc, bool),
     global_model: Option<[i32; 6]>,
 ) {
     let frame_ref = ref_frame.as_frame_ref();
-    let Some(ref_y) = frame_ref.plane(PlaneId::Y) else {
+    let (Some(ref_y), Some(luma)) = (frame_ref.plane(PlaneId::Y), source[0]) else {
         return;
     };
-    let Some(luma) = source[0] else {
-        return;
-    };
-    let (width, height) = (luma.width(), luma.height());
-    let vis = ref_y.visible_size();
-    if vis.width() < width || vis.height() < height {
-        return;
-    }
+    let ((width, height), vis) = ((luma.width(), luma.height()), ref_y.visible_size());
     let shift = u32::from(bit_depth.bits().saturating_sub(8));
     let q8 = crate::rd::qindex_8bit(qindex, bit_depth).max(1);
-    if q8 < 48 {
+    if vis.width() < width || vis.height() < height || q8 < 48 {
         return;
     }
-    let zero_motion = global_model.is_none_or(|m| m == [0, 0, 1 << 16, 0, 0, 1 << 16]);
     let skip_sad_x8 = if q8 < 96 {
         2u64
     } else if q8 < 144 {
@@ -491,158 +536,105 @@ fn assign_static_segments<T: ReconSample>(
     let globalmv_satd_px = u64::from((q8 / 12).clamp(6, 20));
     let uniform_dc_sad_px = u64::from((q8 / 8).clamp(4, 16));
     let (sub_x_flag, sub_y_flag) = chroma.subsampling();
-    let (sub_x, sub_y) = (usize::from(sub_x_flag), usize::from(sub_y_flag));
-    let chroma_planes = [(PlaneId::U, source[1]), (PlaneId::V, source[2])];
-
-    for sb_row in 0..sb_rows {
-        let y0 = sb_row * sb_size;
-        let y1 = (y0 + sb_size).min(height);
-        for sb_col in 0..sb_cols {
-            let x0 = sb_col * sb_size;
-            let x1 = (x0 + sb_size).min(width);
-            let (bw, bh) = (x1 - x0, y1 - y0);
-            let pixels = (bw * bh) as u64;
-            if pixels == 0 {
-                continue;
-            }
-            let (dx, dy) = if zero_motion {
-                (0, 0)
-            } else if let Some(model) = global_model {
-                global_displacement(model, x0 + bw / 2, y0 + bh / 2)
-            } else {
-                (0, 0)
-            };
-            let (rx0, ry0) = (x0 as isize + dx, y0 as isize + dy);
-            if rx0 < 0
-                || ry0 < 0
-                || rx0 as usize + bw > vis.width()
-                || ry0 as usize + bh > vis.height()
-            {
-                continue;
-            }
-            let Some((sad, satd)) = plane_dist(
-                backend,
-                luma,
-                ref_y,
-                (x0, y0),
-                (rx0 as usize, ry0 as usize),
-                (bw, bh),
-            ) else {
-                continue;
-            };
-            let (sad_8, satd_8) = (sad >> shift, satd >> (shift + 4));
-            let mut allow_skip = zero_motion
-                && (sad == 0
-                    || (sad_8.saturating_mul(8) <= pixels.saturating_mul(skip_sad_x8)
-                        && satd_8 <= pixels.saturating_mul(skip_satd_px)));
-            let mut allow_globalmv = allow_skip
-                || (sad_8 <= pixels.saturating_mul(globalmv_sad_px)
-                    && satd_8 <= pixels.saturating_mul(globalmv_satd_px))
-                || (sad_8 <= pixels.saturating_mul(uniform_dc_sad_px)
-                    && centered_sad_8(
-                        luma,
-                        ref_y,
-                        (x0, y0),
-                        (rx0 as usize, ry0 as usize),
-                        (bw, bh),
-                        shift,
-                    )
+    let (sub_x, sub_y, sub_u8) = (
+        usize::from(sub_x_flag),
+        usize::from(sub_y_flag),
+        (u8::from(sub_x_flag), u8::from(sub_y_flag)),
+    );
+    let mut pred = Vec::new();
+    let mut eval = |src_p, ref_p, [bx, by, bw, bh]: [usize; 4], sub, is_sc, check_sub| {
+        let ctx = (global_model, force_integer_mv, bit_depth, is_sc);
+        let (ref_buf, ref_stride, exact_pred) =
+            prepare_globalmv_slice(backend, ref_p, [bx, by, bw, bh], sub, ctx, &mut pred)?;
+        let (sad, satd) = slice_dist(backend, src_p, (bx, by), (ref_buf, ref_stride), (bw, bh))?;
+        let pixels = (bw * bh) as u64;
+        let (sad_8, satd_8) = (sad >> shift, satd >> (shift + 4));
+        let mut allow_skip = exact_pred
+            && (sad == 0
+                || (sad_8.saturating_mul(8) <= pixels.saturating_mul(skip_sad_x8)
+                    && satd_8 <= pixels.saturating_mul(skip_satd_px)));
+        let mut allow_globalmv = allow_skip
+            || (sad_8 <= pixels.saturating_mul(globalmv_sad_px)
+                && satd_8 <= pixels.saturating_mul(globalmv_satd_px))
+            || (sad_8 <= pixels.saturating_mul(uniform_dc_sad_px)
+                && centered_sad_8(src_p, (bx, by), (ref_buf, ref_stride), (bw, bh), shift)
                     .is_some_and(|ac| ac <= pixels.saturating_mul(uniform_dc_sad_px / 2)));
-            if allow_globalmv && sad > 0 && (bw > 16 || bh > 16) {
-                let is_uniform_dc = sad_8 > pixels.saturating_mul(globalmv_sad_px);
-                for qy in (0..bh).step_by(16) {
-                    let qh = 16.min(bh - qy);
-                    for qx in (0..bw).step_by(16) {
-                        let qw = 16.min(bw - qx);
-                        let q_pixels = (qw * qh) as u64;
-                        let Some((qsad, qsatd)) = plane_dist(
-                            backend,
-                            luma,
-                            ref_y,
-                            (x0 + qx, y0 + qy),
-                            (rx0 as usize + qx, ry0 as usize + qy),
-                            (qw, qh),
-                        ) else {
-                            allow_skip = false;
-                            allow_globalmv = false;
-                            break;
-                        };
-                        let (qsad_8, qsatd_8) = (qsad >> shift, qsatd >> (shift + 4));
-                        allow_skip &= qsad == 0
-                            || (qsad_8.saturating_mul(4) <= q_pixels.saturating_mul(skip_sad_x8)
-                                && qsatd_8 <= q_pixels.saturating_mul(skip_satd_px * 2));
-                        if !is_uniform_dc {
-                            allow_globalmv &= qsad_8 <= q_pixels.saturating_mul(uniform_dc_sad_px)
-                                && qsatd_8 <= q_pixels.saturating_mul(globalmv_satd_px * 2);
-                        }
-                    }
-                    if !allow_globalmv {
-                        break;
+        if check_sub && allow_globalmv && sad > 0 && (bw > 16 || bh > 16) {
+            let is_uniform_dc = sad_8 > pixels.saturating_mul(globalmv_sad_px);
+            for qy in (0..bh).step_by(16) {
+                let qh = 16.min(bh - qy);
+                for qx in (0..bw).step_by(16) {
+                    let qw = 16.min(bw - qx);
+                    let q_pixels = (qw * qh) as u64;
+                    let sub_ref = &ref_buf[qy * ref_stride + qx..];
+                    let (qsad, qsatd) = slice_dist(
+                        backend,
+                        src_p,
+                        (bx + qx, by + qy),
+                        (sub_ref, ref_stride),
+                        (qw, qh),
+                    )?;
+                    let (qsad_8, qsatd_8) = (qsad >> shift, qsatd >> (shift + 4));
+                    allow_skip &= qsad == 0
+                        || (qsad_8.saturating_mul(4) <= q_pixels.saturating_mul(skip_sad_x8)
+                            && qsatd_8 <= q_pixels.saturating_mul(skip_satd_px * 2));
+                    if !is_uniform_dc {
+                        allow_globalmv &= qsad_8 <= q_pixels.saturating_mul(uniform_dc_sad_px)
+                            && qsatd_8 <= q_pixels.saturating_mul(globalmv_satd_px * 2);
                     }
                 }
+                if !allow_globalmv {
+                    break;
+                }
             }
+        }
+        Some((allow_skip, allow_globalmv))
+    };
+
+    for sb_row in 0..sb_rows {
+        let (y0, y1) = (sb_row * sb_size, ((sb_row + 1) * sb_size).min(height));
+        for sb_col in 0..sb_cols {
+            let (x0, x1) = (sb_col * sb_size, ((sb_col + 1) * sb_size).min(width));
+            let (bw, bh) = (x1 - x0, y1 - y0);
+            if bw * bh == 0 {
+                continue;
+            }
+            let l_sc = vis.width() != width || vis.height() != height;
+            let Some((mut allow_skip, mut allow_globalmv)) =
+                eval(luma, ref_y, [x0, y0, bw, bh], (0, 0), l_sc, true)
+            else {
+                continue;
+            };
             if allow_globalmv {
-                for (plane_id, view) in chroma_planes {
+                for (plane_id, view) in [(PlaneId::U, source[1]), (PlaneId::V, source[2])] {
                     let (Some(samples), Some(ref_c)) = (view, frame_ref.plane(plane_id)) else {
                         continue;
                     };
-                    let (cw, ch) = (samples.width(), samples.height());
+                    let ((cw, ch), c_vis) =
+                        ((samples.width(), samples.height()), ref_c.visible_size());
                     if cw == 0 || ch == 0 {
                         continue;
                     }
-                    let c_vis = ref_c.visible_size();
                     if c_vis.width() < cw || c_vis.height() < ch {
                         return;
                     }
-                    let cx0 = x0 >> sub_x;
-                    let cx1 = x1.div_ceil(1 << sub_x).min(cw);
-                    let cy0 = y0 >> sub_y;
-                    let cy1 = y1.div_ceil(1 << sub_y).min(ch);
-                    let (cbw, cbh) = (cx1.saturating_sub(cx0), cy1.saturating_sub(cy0));
-                    let c_pixels = (cbw * cbh) as u64;
-                    if c_pixels == 0 {
+                    let (cx0, cy0) = (x0 >> sub_x, y0 >> sub_y);
+                    let (cbw, cbh) = (
+                        x1.div_ceil(1 << sub_x).min(cw).saturating_sub(cx0),
+                        y1.div_ceil(1 << sub_y).min(ch).saturating_sub(cy0),
+                    );
+                    if cbw * cbh == 0 {
                         continue;
                     }
-                    let (crx0, cry0) = (cx0 as isize + (dx >> sub_x), cy0 as isize + (dy >> sub_y));
-                    if crx0 < 0
-                        || cry0 < 0
-                        || crx0 as usize + cbw > c_vis.width()
-                        || cry0 as usize + cbh > c_vis.height()
-                    {
-                        allow_skip = false;
-                        allow_globalmv = false;
-                        break;
-                    }
-                    let Some((c_sad, c_satd)) = plane_dist(
-                        backend,
-                        samples,
-                        ref_c,
-                        (cx0, cy0),
-                        (crx0 as usize, cry0 as usize),
-                        (cbw, cbh),
-                    ) else {
-                        allow_skip = false;
-                        allow_globalmv = false;
+                    let c_sc = c_vis.width() != cw || c_vis.height() != ch;
+                    let Some((c_skip, c_gm)) =
+                        eval(samples, ref_c, [cx0, cy0, cbw, cbh], sub_u8, c_sc, false)
+                    else {
+                        (allow_skip, allow_globalmv) = (false, false);
                         break;
                     };
-                    let (c_sad_8, c_satd_8) = (c_sad >> shift, c_satd >> (shift + 4));
-                    allow_skip &= c_sad == 0
-                        || (c_sad_8.saturating_mul(8) <= c_pixels.saturating_mul(skip_sad_x8)
-                            && c_satd_8 <= c_pixels.saturating_mul(skip_satd_px));
-                    allow_globalmv &= (c_sad_8 <= c_pixels.saturating_mul(globalmv_sad_px)
-                        && c_satd_8 <= c_pixels.saturating_mul(globalmv_satd_px))
-                        || (c_sad_8 <= c_pixels.saturating_mul(uniform_dc_sad_px)
-                            && centered_sad_8(
-                                samples,
-                                ref_c,
-                                (cx0, cy0),
-                                (crx0 as usize, cry0 as usize),
-                                (cbw, cbh),
-                                shift,
-                            )
-                            .is_some_and(|ac| {
-                                ac <= c_pixels.saturating_mul(uniform_dc_sad_px / 2)
-                            }));
+                    allow_skip &= c_skip;
+                    allow_globalmv &= c_gm;
                 }
             }
             let idx = sb_row * sb_cols + sb_col;

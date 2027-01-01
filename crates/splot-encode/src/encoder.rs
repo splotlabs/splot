@@ -1166,8 +1166,14 @@ impl Encoder {
             let models = crate::global_motion::estimate(
                 &mut self.lookahead,
                 &plan,
-                (coded_before, self.row.global_motion, sad_per_bit),
+                (
+                    coded_before,
+                    self.row.global_motion,
+                    sad_per_bit,
+                    self.row.global_motion_predict,
+                ),
                 &sources,
+                &self.global_models,
                 &mut self.global_pairs,
             );
             self.global_models.retain(|&(frame, _), _| frame >= first);
@@ -1676,6 +1682,7 @@ struct RowSettings {
     flight: Flight,
     /// The preset's `global_motion` estimator level.
     global_motion: u8,
+    global_motion_predict: bool,
     /// The preset's temporal filter frames and strengths of key and base frames.
     temporal_filter: [(u8, u8); 2],
     /// The [`PresetParams::key_qindex_boost`] of the coded size.
@@ -1727,6 +1734,7 @@ impl RowSetup {
                 overlap: overlaps(config, params, rc),
                 flight: Flight::new((shared, ahead, lookahead_frames + held), cancel, pool),
                 global_motion: params.global_motion,
+                global_motion_predict: params.global_motion_predict,
                 temporal_filter: [FrameKind::Key, FrameKind::Base].map(|frame| {
                     let context = PresetContext { frame, ..key };
                     (params.tf_frames.at(context), params.tf_strength.at(context))
