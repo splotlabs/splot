@@ -365,6 +365,75 @@ impl IntraTileSyntax {
             })
     }
 
+    /// Plans and predicts U and V of `leaf` with `IntraModes::DC` and
+    /// `enable_ibp` off so CfL reads flat § 7.13.5 DC samples rather than
+    /// IBP-blended edges.
+    fn plan_predict_chroma_flat_dc(&mut self, leaf: &LeafBlock) -> Result<Vec<TransformBlock>> {
+        let ibp = self.tools.enable_ibp;
+        self.tools.enable_ibp = false;
+        let res = (|| {
+            let blocks = self.plan_leaf(leaf, IntraModes::DC)?;
+            for (index, &tx) in blocks.iter().enumerate() {
+                if tx.plane == 1 || tx.plane == 2 {
+                    self.predict(index)?;
+                }
+            }
+            Ok(blocks)
+        })();
+        self.tools.enable_ibp = ibp;
+        res
+    }
+
+    /// Flat non-IBP DC sample of U and V for `leaf` (the CfL DC pivot).
+    pub(crate) fn flat_chroma_dc(&mut self, leaf: &LeafBlock) -> Result<Option<[i32; 2]>> {
+        let blocks = self.plan_predict_chroma_flat_dc(leaf)?;
+        let (mut u, mut v) = (None, None);
+        for tx in &blocks {
+            if tx.plane == 1 {
+                u = Some(self.samples.first_sample(tx)?);
+            } else if tx.plane == 2 {
+                v = Some(self.samples.first_sample(tx)?);
+            }
+        }
+        Ok(u.zip(v).map(|(du, dv)| [du, dv]))
+    }
+
+    /// Single-pass explicit CfL SATD table for `alpha in -8..=8` across U and V.
+    pub(crate) fn cfl_alpha_satds(
+        &mut self,
+        leaf: &LeafBlock,
+    ) -> Result<Option<([u64; 17], [u64; 17])>> {
+        if !self.cfl_allowed(leaf) {
+            return Ok(None);
+        }
+        let blocks = self.plan_predict_chroma_flat_dc(leaf)?;
+        let (sub_x, sub_y) = self.chroma.subsampling();
+        let tile_top = (self.tile.0.start * 4) >> u8::from(sub_y);
+        let tile_left = (self.tile.1.start * 4) >> u8::from(sub_x);
+        let (mut sum_u, mut sum_v) = ([0u64; 17], [0u64; 17]);
+        let mut any = false;
+        let mut u_blocks = blocks.iter().filter(|tx| tx.plane == 1);
+        let mut v_blocks = blocks.iter().filter(|tx| tx.plane == 2);
+        while let (Some(tx_u), Some(tx_v)) = (u_blocks.next(), v_blocks.next()) {
+            let dc_u = self.samples.first_sample(tx_u)?;
+            let dc_v = self.samples.first_sample(tx_v)?;
+            let has_edges = (tx_u.y > tile_top, tx_u.x > tile_left);
+            let (tu, tv) = self.samples.cfl_alpha_satds_for(
+                tx_u,
+                tx_v,
+                (dc_u, dc_v),
+                (self.tools.cfl_ds_filter_index, self.sb_size4),
+                has_edges,
+            )?;
+            for i in 0..17 {
+                sum_u[i] += tu[i];
+                sum_v[i] += tv[i];
+            }
+            any = true;
+        }
+        Ok(any.then_some((sum_u, sum_v)))
+    }
+
     /// Writes the § 5.20.5.5 luma and § 5.20.5.6 chroma mode syntax of `leaf`.
     ///
     /// # Errors
@@ -535,10 +604,17 @@ impl IntraTileSyntax {
     }
 
     /// The rates of the luma modes of `leaf` with the rows as they stand.
+    /// Rates of the luma modes of `leaf` for SATD ranking, always collecting
+    /// mandatory `MrlIndex` and `UseDip` defaults while gating non-default
+    /// `mrl`, `dip`, and `fsc` trials.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for a CDF table defect.
-    pub(crate) fn luma_mode_rates(&mut self, leaf: &LeafBlock) -> Result<LumaModeRates> {
+    pub(crate) fn luma_mode_rates_for(
+        &mut self,
+        leaf: &LeafBlock,
+        (mrl_on, dip_on, fsc_on): (bool, bool, bool),
+    ) -> Result<LumaModeRates> {
         let neighbours = self.intra_neighbours(leaf);
         let ctx = neighbours.y_mode_index_ctx();
         let set = self.symbol_rates(TileCdfSelector::YModeSet)?;
@@ -554,11 +630,36 @@ impl IntraTileSyntax {
         let mrl = if self.tools.enable_mrls {
             let ctx = neighbours.mrl_index_ctx();
             let index = self.symbol_rates(TileCdfSelector::MrlIndex { ctx })?;
-            let ctx = neighbours.mrl_sec_index_ctx();
-            Some((
-                index,
-                self.symbol_rates(TileCdfSelector::MrlSecIndex { ctx })?,
-            ))
+            let secondary = if mrl_on {
+                let ctx = neighbours.mrl_sec_index_ctx();
+                Some(self.symbol_rates(TileCdfSelector::MrlSecIndex { ctx })?)
+            } else {
+                None
+            };
+            Some((index, secondary))
+        } else {
+            None
+        };
+        let dip = if self.dip_allowed(leaf, IntraModes::DC) {
+            let ctx = neighbours.use_dip_ctx();
+            let use_dip = self.symbol_rates(TileCdfSelector::UseDip { ctx })?;
+            let dip_mode = if dip_on {
+                Some(self.symbol_rates(TileCdfSelector::DipMode)?)
+            } else {
+                None
+            };
+            Some((use_dip, dip_mode))
+        } else {
+            None
+        };
+        let fsc = if fsc_on && self.fsc_allowed(leaf) {
+            let ctx = if !self.inter_frame() || !leaf.frontier.is_mixed_region() {
+                neighbours.fsc_mode_ctx()
+            } else {
+                INTER_FSC_MODE_CONTEXT
+            };
+            let bsize_group = fsc_bsize_group(leaf.frontier.b_size);
+            Some(self.symbol_rates(TileCdfSelector::FscMode { ctx, bsize_group })?)
         } else {
             None
         };
@@ -568,12 +669,21 @@ impl IntraTileSyntax {
             set,
             first,
             mrl,
+            dip,
+            fsc,
         })
+    }
+
+    pub(crate) fn luma_mode_rates(&mut self, leaf: &LeafBlock) -> Result<LumaModeRates> {
+        self.luma_mode_rates_for(leaf, (true, true, true))
     }
 
     /// The rate of each symbol of a row. The row stays as it is, so the journal
     /// does not see it.
-    fn symbol_rates<const N: usize>(&mut self, selector: TileCdfSelector) -> Result<[Bits; N]> {
+    pub(super) fn symbol_rates<const N: usize>(
+        &mut self,
+        selector: TileCdfSelector,
+    ) -> Result<[Bits; N]> {
         let row = self.cdfs.row_mut(selector).map_err(rule("CDF row"))?;
         let mut costs = row_costs(row);
         Ok([(); N].map(|()| costs.next().unwrap_or(Bits::IMPOSSIBLE)))
@@ -1328,6 +1438,13 @@ impl IntraTileSyntax {
         self.tools.lossless
     }
 
+    /// Whether `enable_ibp` applies to `Dc` and angular luma modes.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn ibp_enabled(&self) -> bool {
+        self.tools.enable_ibp
+    }
+
     /// The luma of `leaf` for [`Samples::fast_intra_costs`]; `None` at the
     /// borders of the tile and the frame, where the rare block needs
     /// [`Self::plan_leaf`].
@@ -1354,12 +1471,19 @@ impl IntraTileSyntax {
         let below_left = 4 * decoded.count_bottom_left_avail(0, col, row, h / 4);
         let right = (tile_cols.end * 4).min(stored.width());
         let bottom = (tile_rows.end * 4).min(stored.height());
+        let (max_ar, max_bl) =
+            if (w > (h << 2) || h > (w << 2)) && self.dip_allowed(leaf, IntraModes::DC) {
+                (h.max(w >> 2), w.max(h >> 2))
+            } else {
+                (h, w)
+            };
         Ok(Some(FastIntraBlock {
             x,
             y,
             size,
-            above_right: above_right.min(h).min(right.saturating_sub(x + w)),
-            below_left: below_left.min(w).min(bottom.saturating_sub(y + h)),
+            above_right: above_right.min(max_ar).min(right.saturating_sub(x + w)),
+            below_left: below_left.min(max_bl).min(bottom.saturating_sub(y + h)),
+            enable_ibp: self.tools.enable_ibp,
         }))
     }
 
@@ -1382,7 +1506,11 @@ pub(crate) struct LumaModeRates {
     first: [Bits; FIRST_MODE_COUNT],
     /// The rates of the reference line and of its second line, if the frame has
     /// a choice of lines.
-    mrl: Option<([Bits; 4], [Bits; 2])>,
+    mrl: Option<([Bits; 4], Option<[Bits; 2]>)>,
+    /// The rates of `use_dip` and `dip_mode`, when the leaf allows DIP.
+    dip: Option<([Bits; 2], Option<[Bits; 6]>)>,
+    /// The rate of `fsc_mode`, when the leaf allows FSC.
+    fsc: Option<[Bits; 2]>,
 }
 
 impl LumaModeRates {
@@ -1391,6 +1519,7 @@ impl LumaModeRates {
     /// # Errors
     /// Returns [`EncoderSyntaxError::Unsupported`] for a mode without a place in
     /// the list.
+    #[inline]
     pub(crate) fn of(&self, modes: IntraModes) -> Result<Bits> {
         let (w, h) = self.size4;
         let index = modes.joint_mode()?.y_mode_index(self.neighbours, w, h);
@@ -1400,12 +1529,34 @@ impl LumaModeRates {
                 self.set[1 + second / SECOND_MODE_COUNT] + Bits::whole(Y_SECOND_MODE_BITS)
             }
         };
+        if let Some(fsc) = &self.fsc {
+            bits += fsc[usize::from(modes.fsc)];
+        }
         if let Some((index, secondary)) = &self.mrl
             && modes.y_mode.is_directional()
         {
             bits += index[usize::from(modes.mrl.index)];
             if modes.mrl.index > 0 {
+                let secondary = secondary
+                    .as_ref()
+                    .ok_or(EncoderSyntaxError::Unsupported("MRL secondary"))?;
                 bits += secondary[usize::from(modes.mrl.secondary)];
+            }
+        }
+        if let Some((use_dip, dip_mode)) = &self.dip
+            && modes.y_mode == IntraMode::Dc
+            && modes.palette.is_none()
+        {
+            bits += use_dip[usize::from(modes.dip.is_some())];
+            if let Some(dip) = modes.dip {
+                let dip_mode = dip_mode
+                    .as_ref()
+                    .ok_or(EncoderSyntaxError::Unsupported("DIP mode"))?;
+                let mode = dip_mode
+                    .get(usize::from(dip.mode))
+                    .copied()
+                    .ok_or(EncoderSyntaxError::Unsupported("DIP mode"))?;
+                bits += Bits::whole(1) + mode;
             }
         }
         Ok(bits)

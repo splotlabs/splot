@@ -13,6 +13,7 @@ use splot_recon::DpcmDirection;
 use super::intra::{ChromaMode, IntraModes, Mrl};
 use super::{
     EncoderSyntaxError, IntraMode, IntraTileSyntax, LeafBlock, Result, TransformBlock, rule,
+    tx_log2,
 };
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
 use splot_decode::codec_shared::tile_payload::cdf::block_context::IntraJointMode;
@@ -168,5 +169,95 @@ impl IntraTileSyntax {
             )?;
         }
         Ok(dpcm.is_some())
+    }
+
+    /// Pre-screens `[Vertical, Horizontal]` DPCM on `4x4` TU-bounded residuals
+    /// of `V_PRED` / `H_PRED` plus `UseDpcm` / `DpcmMode` syntax penalty.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn dpcm_screen_directions(
+        &mut self,
+        leaf: &LeafBlock,
+        luma: bool,
+    ) -> Result<[bool; 2]> {
+        if !self.dpcm_allowed() || (luma && leaf.is_chroma_part()) || (!luma && !leaf.has_chroma())
+        {
+            return Ok([false, false]);
+        }
+        let use_rates = self.symbol_rates::<2>(if luma {
+            TileCdfSelector::UseDpcmY
+        } else {
+            TileCdfSelector::UseDpcmUv
+        })?;
+        let mode_rates = self.symbol_rates::<2>(if luma {
+            TileCdfSelector::DpcmModeY
+        } else {
+            TileCdfSelector::DpcmModeUv
+        })?;
+        let base = match leaf.chroma_part_luma() {
+            Some((y_mode, angle_delta)) => IntraModes {
+                y_mode,
+                angle_delta,
+                ..IntraModes::DC
+            },
+            None => IntraModes::DC,
+        };
+        let mut keep = [false; 2];
+        let mut residual = Vec::new();
+        for (dir_idx, &mode) in [IntraMode::Vertical, IntraMode::Horizontal]
+            .iter()
+            .enumerate()
+        {
+            self.set_leaf_dpcm(Dpcm::OFF);
+            let modes = if luma {
+                IntraModes {
+                    y_mode: mode,
+                    ..base
+                }
+            } else {
+                IntraModes {
+                    uv_mode: ChromaMode::Intra(mode),
+                    ..base
+                }
+            };
+            let blocks = self.plan_leaf(leaf, modes)?;
+            let (mut raw_sad, mut dpcm_sad) = (0u64, 0u64);
+            for (index, tx) in blocks.iter().enumerate() {
+                if (tx.plane == 0) != luma {
+                    continue;
+                }
+                self.predict(index)?;
+                self.samples.block_residual(tx, &mut residual)?;
+                let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+                let (w, h) = (1usize << log2_w, 1usize << log2_h);
+                let unit = &residual[..w * h];
+                raw_sad += unit
+                    .iter()
+                    .map(|r| u64::from(r.unsigned_abs()))
+                    .sum::<u64>();
+                for y in 0..h {
+                    for x in 0..w {
+                        let cur = unit[y * w + x];
+                        let diff = if dir_idx == 0 {
+                            if y > 0 {
+                                cur - unit[(y - 1) * w + x]
+                            } else {
+                                cur
+                            }
+                        } else if x > 0 {
+                            cur - unit[y * w + x - 1]
+                        } else {
+                            cur
+                        };
+                        dpcm_sad += u64::from(diff.unsigned_abs());
+                    }
+                }
+            }
+            let extra_bits =
+                (use_rates[1].0 + mode_rates[dir_idx].0).saturating_sub(use_rates[0].0);
+            let penalty = extra_bits >> crate::rd::Bits::FRAC_BITS;
+            keep[dir_idx] = raw_sad > 0 && dpcm_sad.saturating_add(penalty) <= raw_sad;
+        }
+        Ok(keep)
     }
 }

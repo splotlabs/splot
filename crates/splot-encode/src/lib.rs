@@ -126,6 +126,8 @@ mod grain;
 pub(crate) mod headers;
 mod hme;
 mod intra_frame;
+#[cfg(test)]
+mod intra_sota_tests;
 mod intrabc;
 pub mod ivf;
 mod kernels;
