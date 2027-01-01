@@ -918,10 +918,11 @@ pub struct PresetParams {
     /// has one reference. On in every row, off at p8-p10 with screen
     /// tools.
     pub bawp: bool,
-    /// BAWP variants past the luma-ranked scale of the cheapest `NEWMV`,
-    /// `0..=2`: `1` adds that scale without chroma weighting
-    /// (`use_bawp_chroma = 0`), `2` also tries BAWP on every single-
-    /// reference `NEARMV` candidate (§ 5.20.7.6). `0` in every row.
+    /// BAWP variants past the Stage-B-ranked scale of the cheapest `NEWMV`,
+    /// `0..=2`: `1` retains both chroma modes when both beat plain `base` and
+    /// tries `bases[1]` plus top-ref `NEARMV` (§ 5.20.7.6); `2` also tries
+    /// every single-reference `NEARMV` candidate. `[2, 2, 1, 1, 1, 0, ...]` in
+    /// `PRESETS` and `[1, 1, 0, ...]` in `SCREEN_PRESETS`.
     pub bawp_search: u8,
     /// TIP blocks also try `NEWMV` (`tip_pred_mode = 1`, § 5.20.7.6): a
     /// shared `TipNewmvSearch` scored by `TipSatds` and `price_inter_modes`

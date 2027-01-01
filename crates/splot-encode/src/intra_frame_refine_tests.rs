@@ -753,7 +753,7 @@ fn near_near_drl_guard_and_paired_drl_decode_cleanly() {
             .any(|inter| inter.opfl_refine_type == Some(1))
     );
     assert_same_samples(&decode(&units), &expected, "near-near switchable");
-    let trace_cfg = config(72, 40, BitDepth::Eight, 6, 180);
+    let trace_cfg = config(96, 56, BitDepth::Eight, 6, 180);
     let (compound, optflow, ..) = traced_compound_counts(
         &trace_cfg,
         &[

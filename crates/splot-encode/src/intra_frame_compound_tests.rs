@@ -471,6 +471,28 @@ fn avm_decodes_bawp_streams_like_splot() {
         let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Ten, "fade");
         assert!(avm == recon, "{case:?}: AVM output differs");
     }
+    for (depth, chroma) in [
+        (BitDepth::Eight, PixelFormat::Yuv420),
+        (BitDepth::Ten, PixelFormat::Yuv422),
+        (BitDepth::Eight, PixelFormat::Yuv444),
+        (BitDepth::Ten, PixelFormat::Monochrome),
+        (BitDepth::Eight, PixelFormat::Monochrome),
+    ] {
+        let (units, recon, bawp, _) = run_divergent_bawp(4, "1", depth, chroma, 1);
+        assert!(bawp > 0, "divergent {depth:?} {chroma:?}: no BAWP");
+        let avm = avm_decode(&avmdec, &units, (136, 72), depth, "bawp-div");
+        assert_same_samples(&avm, &recon, &format!("bawp-div {depth:?} {chroma:?}"));
+    }
+    for (preset_num, depth) in [(8, BitDepth::Eight), (10, BitDepth::Ten)] {
+        let (units, recon, bawp) = run_fast_md_fade(preset_num, "4", depth, 1);
+        assert!(bawp > 0, "fast_md p{preset_num} {depth:?}: no BAWP");
+        let avm = avm_decode(&avmdec, &units, (136, 72), depth, "bawp-fastmd");
+        assert_same_samples(
+            &avm,
+            &recon,
+            &format!("bawp-fastmd p{preset_num} {depth:?}"),
+        );
+    }
 }
 
 /// A BAWP `NEWMV` at a superblock root whose luma template starts at
@@ -1101,5 +1123,138 @@ fn compound_search_round_trips_chroma_formats_and_bit_depths() {
             &format!("compound {depth:?} {chroma:?}"),
         );
         assert!(run(2).0 == one, "compound {depth:?} {chroma:?} 2 threads");
+    }
+}
+
+fn run_divergent_bawp(
+    preset_num: u8,
+    bawp_search: &str,
+    depth: BitDepth,
+    chroma: PixelFormat,
+    threads: usize,
+) -> (Vec<Vec<u8>>, Vec<u8>, usize, usize) {
+    let mut cfg = config(136, 72, depth, preset_num, 130);
+    cfg.chroma = chroma;
+    cfg.preset_overrides = [
+        ("bawp", "true"),
+        ("bawp_search", bawp_search),
+        ("chroma_lambda_pct", "25"),
+    ]
+    .map(|(k, v)| (k.into(), v.into()))
+    .to_vec();
+    cfg.threads = splot_parallel::ThreadCount::from(threads);
+    crate::tile_writer::CODED_TYPES.set([0; 7]);
+    let sizes = cfg.plane_sizes().unwrap();
+    let max = depth.max_sample() as i32;
+    let frames: Vec<SourceFrame> = (0..5)
+        .map(|index| {
+            let mut color_cfg = cfg.clone();
+            color_cfg.chroma = PixelFormat::Yuv420;
+            let mut planes = crate::lookahead::tests::frame(&color_cfg, index, 0, 0).samples();
+            let scale = 16usize.saturating_sub(index as usize * 3).max(4);
+            for s in &mut planes[0] {
+                *s = ((*s as usize) * scale / 16) as u16;
+            }
+            if sizes.len() == 1 {
+                planes[1].clear();
+                planes[2].clear();
+            } else {
+                let chroma_size = sizes[1];
+                let mut c = Vec::with_capacity(chroma_size.width() * chroma_size.height());
+                for y in 0..chroma_size.height() {
+                    for x in 0..chroma_size.width() {
+                        let v = ((((x * 13 + y * 17) % 180) + 32) << (depth.bits() - 8)) as u16;
+                        c.push(v.min(max as u16));
+                    }
+                }
+                planes[1] = c.clone();
+                planes[2] = c;
+            }
+            SourceFrame::new(&cfg, index, planes).unwrap()
+        })
+        .collect();
+    let (units, recon) = encode_frames(&cfg, frames.iter().cloned());
+    let bawp = crate::tile_writer::CODED_TYPES.get()[6];
+    let chroma_zero = if threads == 1 {
+        crate::test_support::count_committed_blocks(&cfg, frames, 1..5, |pred| {
+            matches!(
+                pred,
+                crate::trace::LeafPrediction::Inter(InterPrediction::Single(modes))
+                    if modes.bawp.is_some_and(|b| !b.chroma)
+            )
+        })
+    } else {
+        0
+    };
+    (units, recon, bawp, chroma_zero)
+}
+
+fn run_fast_md_fade(
+    preset_num: u8,
+    extra_val: &str,
+    depth: BitDepth,
+    threads: usize,
+) -> (Vec<Vec<u8>>, Vec<u8>, usize) {
+    let mut cfg = config(136, 72, depth, preset_num, 120);
+    let extra_key = if preset_num < 8 {
+        "bawp_search"
+    } else {
+        "mini_gop_size"
+    };
+    cfg.preset_overrides = vec![
+        ("bawp".into(), "true".into()),
+        (extra_key.into(), extra_val.into()),
+        ("bitrate_mini_gop_size".into(), "4".into()),
+    ];
+    cfg.threads = splot_parallel::ThreadCount::from(threads);
+    crate::tile_writer::CODED_TYPES.set([0; 7]);
+    let frames = (0..6).map(|index| {
+        let shift = if preset_num >= 8 {
+            (index as usize) * 14
+        } else {
+            0
+        };
+        let texture = crate::lookahead::tests::frame(&cfg, index, shift, 0);
+        crate::lookahead::tests::dimmed(&cfg, &texture, 16 - index as usize * 2)
+    });
+    let (units, recon) = encode_frames(&cfg, frames);
+    (units, recon, crate::tile_writer::CODED_TYPES.get()[6])
+}
+
+#[test]
+fn bawp_stage_b_prefers_use_bawp_chroma_0_on_chroma_divergence() {
+    for (preset_num, bawp_search) in [(4, "0"), (6, "0"), (8, "0"), (4, "1")] {
+        let (one, recon, bawp, chroma_zero) = run_divergent_bawp(
+            preset_num,
+            bawp_search,
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            1,
+        );
+        assert!(bawp > 0, "p{preset_num} bawp_search={bawp_search}: no BAWP");
+        assert!(
+            chroma_zero > 0,
+            "p{preset_num} bawp_search={bawp_search}: expected use_bawp_chroma == 0"
+        );
+        assert_same_samples(&decode(&one.concat()), &recon, "chroma-divergent BAWP");
+        let (two, ..) = run_divergent_bawp(
+            preset_num,
+            bawp_search,
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            2,
+        );
+        assert!(two == one, "p{preset_num} bawp_search={bawp_search} 2T");
+    }
+}
+
+#[test]
+fn bawp_search_multi_base_nearmv_and_fast_md_single_pass_without_matched0() {
+    for (preset_num, val) in [(4, "1"), (8, "4"), (10, "4")] {
+        let (one, recon, bawp) = run_fast_md_fade(preset_num, val, BitDepth::Eight, 1);
+        assert!(bawp > 0, "p{preset_num} {val}: no BAWP");
+        assert_same_samples(&decode(&one.concat()), &recon, &format!("p{preset_num}"));
+        let (two, ..) = run_fast_md_fade(preset_num, val, BitDepth::Eight, 2);
+        assert!(two == one, "p{preset_num} 2T");
     }
 }

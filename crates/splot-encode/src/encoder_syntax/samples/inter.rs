@@ -22,6 +22,20 @@ impl<T: ReconSample> TileSamples<T> {
         blocks.iter().map(|tx| self.block_satd(tx)).sum()
     }
 
+    /// Summed [`Self::block_satd`] of `blocks`, split into `(luma, chroma)`.
+    pub(crate) fn blocks_satd_by_plane(&mut self, blocks: &[TransformBlock]) -> Result<(u64, u64)> {
+        let (mut luma, mut chroma) = (0u64, 0u64);
+        for tx in blocks {
+            let satd = self.block_satd(tx)?;
+            if tx.plane == 0 {
+                luma += satd;
+            } else {
+                chroma += satd;
+            }
+        }
+        Ok((luma, chroma))
+    }
+
     /// The squared error of each quadrant of `tx`, in raster order; samples
     /// past the edge of the source or of the frame storage repeat it.
     pub(crate) fn quadrant_sse(&mut self, tx: &TransformBlock) -> Result<[u64; 4]> {

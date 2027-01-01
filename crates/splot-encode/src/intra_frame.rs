@@ -1200,9 +1200,20 @@ impl IntraFrameCoder {
             .frame_start(&core)
             .map_err(coding("initial CDFs"))?;
         let initial = user_qm::attach_frame_start(user_qm, start);
+        let bru_grid: Option<(Arc<[BruMode]>, usize)> = bru_modes
+            .as_ref()
+            .map(|(modes, cols)| (Arc::from(modes.as_slice()), *cols));
         let new_writer = |tile| {
-            KeyFrameTileWriter::with_start(&self.sequence, &core, &state.references, &initial, tile)
-                .map_err(coding("tile setup"))
+            let mut writer = KeyFrameTileWriter::with_start(
+                &self.sequence,
+                &core,
+                &state.references,
+                &initial,
+                tile,
+            )
+            .map_err(coding("tile setup"))?;
+            writer.syntax_mut().set_bru_modes(bru_grid.clone());
+            Ok(writer)
         };
         let mut writers = (0..tile_count(&core))
             .map(new_writer)
@@ -1418,6 +1429,7 @@ impl IntraFrameCoder {
                 let refs = &state.references;
                 let mut syntax =
                     IntraTileSyntax::with_start(&self.sequence, &core, refs, &initial, tile)?;
+                syntax.set_bru_modes(bru_grid.clone());
                 syntax.samples.set_source(padded)?;
                 Ok((syntax, new_coder()))
             };
