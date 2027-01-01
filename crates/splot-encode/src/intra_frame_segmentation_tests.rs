@@ -239,7 +239,22 @@ fn segment_maps_decode_to_the_encoder_recon_on_any_thread_count() {
             let name = format!("{bit_depth:?} {chroma:?} {strength}");
             let (units, recon, tools) = segment_stream(config.clone(), strength, 1);
             assert_same_samples(&decode(&units.concat()), &recon, &name);
-            assert!(tools.iter().all(|t| t[6]), "{name}: {tools:?}");
+            let stream_bytes = units.concat();
+            let tip_count = splot_core::annexb::parse_annex_b_obus_partial(&stream_bytes)
+                .obus
+                .iter()
+                .filter(|obu| obu.header.obu_type == ObuType::RegularTip)
+                .count();
+            assert_eq!(
+                tools.iter().filter(|&&t| !t[6]).count(),
+                tip_count,
+                "{name}: {tools:?}"
+            );
+            assert!(
+                tools.iter().filter(|&&t| !t[6]).all(|&t| t == [false; 7]),
+                "{name}: {tools:?}"
+            );
+            assert!(tools.iter().any(|t| t[6]), "{name}: {tools:?}");
             assert_eq!(tools.iter().any(|t| t[0]), strength > 0, "{name}");
             let used: [bool; 5] = core::array::from_fn(|i| tools.iter().any(|t| t[i + 1]));
             assert_eq!(used, [true; 5], "{name}: {tools:?}");

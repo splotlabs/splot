@@ -793,12 +793,12 @@ impl IntraFrameCoder {
     ) -> Result<CodedFrame> {
         self.cancel.check()?;
         let state = &self.state;
-        let plan = &GopFrame {
+        let plan = GopFrame {
             primary_slot: plan.primary_slot.filter(|_| self.preset.cdf_carry),
             ..*plan
         };
         let qindex = u32::from(qp);
-        let context = self.preset_context(plan, qindex);
+        let context = self.preset_context(&plan, qindex);
         let qindex_8bit = crate::rd::qindex_8bit(qindex, self.bit_depth);
         let mut tools = gop::frame_tools((&self.preset, context), &self.tiles, qindex_8bit);
         if plan.switch.is_some() {
@@ -818,7 +818,7 @@ impl IntraFrameCoder {
         }
         tools.0.disable_cdf_update = self.preset.disable_cdf_update;
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
-        tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
+        tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose && self.preset.cdf_carry;
         tools.0.allow_bawp =
             !self.window.steady_frames.contains(&plan.display_index) && !post_restricted_switch;
         let nominal = qindex;
@@ -840,6 +840,31 @@ impl IntraFrameCoder {
         tools.0.multi_frame_header = self.multi_frame_header;
         let max_size = (self.params.width, self.params.height);
         tools.0.frame_size = crate::resize::frame_size_override(source, max_size);
+        let luma_size = source
+            .plane_sizes()
+            .first()
+            .copied()
+            .map_or((0, 0), |s| (s.width(), s.height()));
+        let frame_size = FrameSize::new(
+            u32::try_from(luma_size.0).unwrap_or(0),
+            u32::try_from(luma_size.1).unwrap_or(0),
+        );
+        gop::resolve_primary_ref(
+            &plan,
+            source,
+            &state.references,
+            (qindex, self.bit_depth),
+            &mut tools.0,
+        );
+        let plan = &plan;
+        tools.3.cdf_update_tile_id = gop::best_cdf_update_tile(
+            &tools.3,
+            &self.sequence,
+            plan.is_intra(),
+            frame_size,
+            self.importance(plan, source),
+            self.preset.cdf_update_tile,
+        );
         #[cfg(test)]
         {
             tools.2.7 = self.global_motion;
@@ -868,9 +893,7 @@ impl IntraFrameCoder {
             2 => true,
             _ => state.warp_gate.allows(plan.layer),
         };
-        let codes_delta_q = sb_quant.iter().any(|&(offset, _)| offset != 0);
-        tools.0.delta_q_res = codes_delta_q.then_some(self.preset.delta_q_res);
-        let segments = if self.preset.segmentation > 0 {
+        let segments = if self.preset.segmentation > 0 && qindex > 0 {
             crate::segmentation::configure_frame(
                 &self.preset,
                 &self.sequence,
@@ -891,6 +914,46 @@ impl IntraFrameCoder {
         } else {
             Vec::new()
         };
+        let skip_mask = crate::segmentation::skip_delta_q_mask(
+            &segments,
+            self.superblock_grid(plan, source),
+            luma_size,
+            &self.preset,
+        );
+        let skip_mask = skip_mask.as_slice();
+        let sb_quant_buf;
+        let sb_quant = if qindex > 0 && !sb_quant.is_empty() {
+            let q8 = u8::try_from(crate::rd::qindex_8bit(qindex, self.bit_depth).min(255))
+                .unwrap_or(255);
+            let auto = self.superblock_quant(plan, source);
+            if sb_quant == auto.as_slice() {
+                sb_quant_buf = crate::tpl::superblock_quant_with_mask(
+                    self.importance(plan, source),
+                    self.superblock_grid(plan, source),
+                    &self.preset,
+                    Some(q8),
+                    skip_mask,
+                );
+                sb_quant_buf.as_slice()
+            } else if skip_mask.iter().any(|&skip| skip) {
+                let mut snapped = sb_quant.to_vec();
+                crate::tpl::snap_delta_q_grid(
+                    &mut snapped,
+                    self.preset.delta_q_res,
+                    self.preset.xpsnr_aq > 0
+                        || (self.preset.psnr_aq > 0 && self.preset.xpsnr_aq == 0),
+                    skip_mask,
+                );
+                sb_quant_buf = snapped;
+                sb_quant_buf.as_slice()
+            } else {
+                sb_quant
+            }
+        } else {
+            sb_quant
+        };
+        let codes_delta_q = qindex > 0 && sb_quant.iter().any(|&(offset, _)| offset != 0);
+        tools.0.delta_q_res = codes_delta_q.then_some(self.preset.delta_q_res);
         let (film_grain, grain_obu) = if self.params.tools.film_grain {
             self.grain.of_frame(plan)?
         } else {
@@ -1195,17 +1258,20 @@ impl IntraFrameCoder {
                 return Ok((bru::non_active_decision(mode), None, None));
             }
             let segment = segments.get(index).copied();
-            let (lambda, target, block_qindex) = crate::fast_md::resolve_superblock_quant(
-                writer.syntax_mut(),
-                coder,
-                (root, sb),
-                &self.preset,
-                tools.0.segmentation.as_ref(),
-                sb_quant.get(index).copied(),
-                segment,
-                (qindex, bit_depth, lambda),
-                wavefront,
-            )?;
+            let skip_sb = skip_mask.get(index).copied().unwrap_or(false);
+            let (lambda, target, block_qindex) =
+                crate::fast_md::resolve_superblock_quant_with_skip(
+                    writer.syntax_mut(),
+                    coder,
+                    (root, sb),
+                    &self.preset,
+                    tools.0.segmentation.as_ref(),
+                    sb_quant.get(index).copied(),
+                    segment,
+                    (qindex, bit_depth, lambda),
+                    wavefront,
+                    skip_sb,
+                )?;
             coder.trace = trace.as_ref().and_then(|trace| {
                 trace.superblock(writer.tile(), root, (block_qindex, lambda, segment))
             });

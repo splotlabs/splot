@@ -574,7 +574,13 @@ impl Encoder {
         };
         let (mut frame, original) =
             if let Some(level) = core::num::NonZeroU8::new(self.config.denoise_noise_level) {
-                let denoised = crate::grain::denoise(backend, &frame, level, &self.cancel)?;
+                let denoised = crate::grain::denoise_with_history(
+                    backend,
+                    &frame,
+                    self.recent[0].as_deref(),
+                    level,
+                    &self.cancel,
+                )?;
                 (denoised, Some(frame))
             } else {
                 (frame, None)
@@ -736,6 +742,7 @@ impl Encoder {
             (_, constraint) => Reservoir::from_constraint(constraint, rc_request.frame_rate),
         };
         self.state = State::Accepting;
+        self.recent = Default::default();
         if self.next_seq_header_id() != seq_header_id {
             seq_header_id = self.next_seq_header_id();
             rows = setups(seq_header_id)?;
@@ -1109,9 +1116,21 @@ impl Encoder {
         let extra_q = u16::from(self.config.bit_depth.bits() - 8) * 24;
         let base = self.base_qindex_estimate();
         let base_q8 = base.saturating_sub(extra_q).min(255) as u8;
+        let window_remaining = if ended {
+            Some(0)
+        } else {
+            window_extent
+                .verified_total()
+                .map(|total| usize::try_from(total.saturating_sub(plan_end)).unwrap_or(usize::MAX))
+        };
+        let per_layer_noise = matches!(self.rc_request.goal, RateGoal::Quality { .. });
         let tpl_opts = tpl::TplOptions {
             dpb_multi_ref: self.row.tpl_pyramid,
             base_q8: Some(base_q8),
+            base_q: Some(base),
+            bit_depth: self.config.bit_depth,
+            per_layer_noise,
+            window_remaining,
             layered,
             low_delay,
             goes_on,
@@ -1222,12 +1241,16 @@ impl Encoder {
                 }
             })
             .collect();
-        if self.row.tpl_delta_q > 0 || self.row.xpsnr_aq > 0 {
+        if self.row.tpl_delta_q > 0 || self.row.xpsnr_aq > 0 || self.row.psnr_aq > 0 {
             let (cols, rows) = self.lookahead.grid();
             self.coder.set_block_importance(tpl::BlockImportance {
                 grid: (cols, rows, self.lookahead.block_luma()),
                 strength: self.row.tpl_delta_q,
-                xpsnr_aq: self.row.xpsnr_aq,
+                xpsnr_aq: if self.row.xpsnr_aq > 0 {
+                    self.row.xpsnr_aq
+                } else {
+                    self.row.psnr_aq
+                },
                 is_screen: self.lookahead.is_screen,
                 frames: self.block_importance.clone(),
             });
@@ -1477,14 +1500,17 @@ impl Encoder {
             self.config.chroma.subsampling_y(),
         ];
         let pool = self.coder.pool();
-        let noise = tpl::quantization_noise(self.base_qindex_estimate(), self.config.bit_depth);
+        let boost = self.config.film_grain && self.config.denoise_noise_level == 0;
         planned
             .iter()
-            .map(|(plan, _)| {
+            .map(|(plan, qp)| {
                 if plan.mlayer.get() > 0 {
                     return None;
                 }
-                crate::temporal_filter::filter_frame(
+                let base_est = self.base_qindex_estimate();
+                let eff_qp = (*qp).max(base_est);
+                let noise = tpl::quantization_noise(eff_qp, self.config.bit_depth);
+                crate::temporal_filter::filter_frame_boosted(
                     &self.lookahead,
                     &sources,
                     plan,
@@ -1492,6 +1518,7 @@ impl Encoder {
                     self.row.temporal_filter,
                     subsampling,
                     pool.as_ref(),
+                    boost,
                 )
             })
             .collect()
@@ -1622,6 +1649,8 @@ struct RowSettings {
     tpl_delta_q: u8,
     /// The preset's `xpsnr_aq` strength in percent.
     xpsnr_aq: u8,
+    /// The preset's `psnr_aq` strength in percent.
+    psnr_aq: u8,
     lambda_pct: u8,
     tpl_pyramid: bool,
     dynamic_mini_gop: bool,
@@ -1675,6 +1704,7 @@ impl RowSetup {
                 lookahead_frames,
                 tpl_delta_q: params.tpl_delta_q,
                 xpsnr_aq: params.xpsnr_aq,
+                psnr_aq: params.psnr_aq,
                 lambda_pct: params.lambda_pct,
                 tpl_pyramid,
                 dynamic_mini_gop: can_adapt_mini_gop(rc, config, params, tpl_pyramid),

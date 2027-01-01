@@ -120,6 +120,8 @@ pub(crate) struct Lookahead {
     bawp: bool,
     /// Whether the preset has an `xpsnr_aq`.
     xpsnr_aq: bool,
+    /// Whether the preset has `psnr_aq` (when `xpsnr_aq` is 0).
+    psnr_aq: bool,
     frames: VecDeque<Analysis>,
     /// The level of the analysis blocks of the frames before [`Self::frames`]
     /// that [`Self::still_scene`] can read.
@@ -175,6 +177,7 @@ impl Lookahead {
             is_screen: false,
             bawp: preset.bawp,
             xpsnr_aq: preset.xpsnr_aq > 0,
+            psnr_aq: preset.psnr_aq > 0,
             frames: VecDeque::new(),
             past: VecDeque::new(),
             motion: BTreeMap::new(),
@@ -222,9 +225,14 @@ impl Lookahead {
             visibility: frame
                 .activity
                 .as_ref()
-                .filter(|_| self.xpsnr_aq)
+                .filter(|_| self.xpsnr_aq || self.psnr_aq)
                 .map_or_else(Vec::new, |activity| {
-                    activity.visibility((self.cols, self.rows, self.block_luma()))
+                    let grid = (self.cols, self.rows, self.block_luma());
+                    if self.xpsnr_aq {
+                        activity.visibility(grid)
+                    } else {
+                        activity.spatial_energy(grid)
+                    }
                 }),
             has_past: (frame.activity.as_ref()).is_some_and(|activity| activity.has_past),
         });

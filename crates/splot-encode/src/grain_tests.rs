@@ -650,6 +650,7 @@ fn grain_modes_calibrate_block_size_overlap_and_clipping() {
             overlap,
             clip_to_restricted_range: clip,
             mc_identity,
+            fast_calibration: false,
         };
         let (frame, clean) =
             noisy_frame(BitDepth::Eight, PixelFormat::Yuv444, (0.0, 0.0), |_, _| 5.0);
@@ -941,4 +942,28 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
         model.is_none(),
         "clean textured frame should not produce a film grain model: {model:?}"
     );
+}
+
+/// Pure axis-aligned ramps (`gx2 > 0, gy2 == 0` or vice versa) are flagged
+/// as strongly anisotropic so `denoised_flat_mask` excludes directional edges,
+/// while truly flat blocks (`gx2 == 0 && gy2 == 0`) keep zero anisotropy.
+#[test]
+fn denoised_flat_mask_rejects_axis_aligned_edges_and_keeps_flat_blocks() {
+    let flat_block = vec![128u8; 16 * 16];
+    assert_eq!(denoised_edge_stats(&flat_block, 16, (16, 16)), (0.0, 0.0));
+
+    let vert_edge: Vec<u8> = (0..16 * 16).map(|i| ((i % 16) * 10) as u8).collect();
+    let (sobel_v, aniso_v) = denoised_edge_stats(&vert_edge, 16, (16, 16));
+    assert!(sobel_v > 0.0 && aniso_v > MAX_NOISE_ANISO);
+
+    let horiz_edge: Vec<u8> = (0..16 * 16).map(|i| ((i / 16) * 10) as u8).collect();
+    let (sobel_h, aniso_h) = denoised_edge_stats(&horiz_edge, 16, (16, 16));
+    assert!(sobel_h > 0.0 && aniso_h > MAX_NOISE_ANISO);
+
+    let mut stats = vec![(0.8, 0.0, 0.0); MIN_BLOCKS + 2];
+    stats.push((0.8, sobel_v, aniso_v));
+    stats.push((0.8, sobel_h, aniso_h));
+    let mask = denoised_flat_mask(&stats, 1.0);
+    assert!(mask[..MIN_BLOCKS + 2].iter().all(|&keep| keep));
+    assert_eq!(mask[MIN_BLOCKS + 2..], [false, false]);
 }

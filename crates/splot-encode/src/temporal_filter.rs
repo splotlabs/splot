@@ -96,6 +96,7 @@ impl Weighting {
 /// (`[key frames, base frames]`); `None` when the frame is not filtered.
 /// `noise` is the [`crate::tpl::quantization_noise`] of the base qindex and
 /// `subsampling` the chroma subsampling `[x, y]`.
+#[cfg(test)]
 pub(crate) fn filter_frame(
     lookahead: &Lookahead,
     sources: Sources<'_>,
@@ -104,6 +105,34 @@ pub(crate) fn filter_frame(
     settings: [(u8, u8); 2],
     subsampling: [u8; 2],
     pool: Option<&WorkerPool>,
+) -> Option<SourceFrame> {
+    filter_frame_boosted(
+        lookahead,
+        sources,
+        plan,
+        noise,
+        settings,
+        subsampling,
+        pool,
+        false,
+    )
+}
+
+/// Like [`filter_frame`], optionally boosting effective noise when
+/// `grain_boost` (`film_grain && !denoise`) is active.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches filter_frame plus grain_boost flag"
+)]
+pub(crate) fn filter_frame_boosted(
+    lookahead: &Lookahead,
+    sources: Sources<'_>,
+    plan: &GopFrame,
+    noise: u32,
+    settings: [(u8, u8); 2],
+    subsampling: [u8; 2],
+    pool: Option<&WorkerPool>,
+    grain_boost: bool,
 ) -> Option<SourceFrame> {
     let key = plan.is_intra();
     let (frames, strength) = settings[usize::from(!key)];
@@ -137,30 +166,55 @@ pub(crate) fn filter_frame(
     if neighbours.is_empty() {
         return None;
     }
-    let weighting = Weighting {
-        noise: (noise / NOISE_DIVISOR).max(1),
-        full: MAX_WEIGHT * u32::from(strength) / 100,
-        bit_depth: centre.bit_depth(),
-    };
+    let filtered: Vec<_> = neighbours
+        .iter()
+        .filter(|neighbour| !dc_flash_or_cut(centre, neighbour.frame))
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    let bit_depth = centre.bit_depth();
+    let d_q4 = (noise / NOISE_DIVISOR).max(1);
+    let full = MAX_WEIGHT * u32::from(strength) / 100;
     let planes = match centre.planes() {
         SourcePlanes::Eight(planes) => {
             let views = centre.views(planes);
+            let plane_noise = if grain_boost {
+                estimate_source_noise_q4(views, bit_depth)
+            } else {
+                [0; 3]
+            };
+            let weightings = plane_noise.map(|sn| Weighting {
+                noise: effective_noise_q4(d_q4, sn, grain_boost),
+                full,
+                bit_depth,
+            });
             PlaneStorage::Eight(filter(
                 lookahead.backend,
                 views,
-                &neighbours,
-                weighting,
+                &filtered,
+                weightings,
                 subsampling,
                 pool,
             )?)
         }
         SourcePlanes::Ten(planes) => {
             let views = centre.views(planes);
+            let plane_noise = if grain_boost {
+                estimate_source_noise_q4(views, bit_depth)
+            } else {
+                [0; 3]
+            };
+            let weightings = plane_noise.map(|sn| Weighting {
+                noise: effective_noise_q4(d_q4, sn, grain_boost),
+                full,
+                bit_depth,
+            });
             PlaneStorage::Ten(filter(
                 lookahead.backend,
                 views,
-                &neighbours,
-                weighting,
+                &filtered,
+                weightings,
                 subsampling,
                 pool,
             )?)
@@ -177,8 +231,8 @@ type Views<'a, T> = [Option<PlaneSlice<'a, T>>; 3];
 fn filter<T: ReconSample>(
     backend: Option<SimdBackend>,
     centre: Views<'_, T>,
-    neighbours: &[Neighbour<'_>],
-    weighting: Weighting,
+    neighbours: &[&Neighbour<'_>],
+    weightings: [Weighting; 3],
     subsampling: [u8; 2],
     pool: Option<&WorkerPool>,
 ) -> Option<[Vec<T>; 3]> {
@@ -211,7 +265,13 @@ fn filter<T: ReconSample>(
     crate::kernels::encode_simd!(backend, simd => {
         let row = |(by, mut out): (usize, [&mut [T]; 3])| {
             splot_core::in_scope!(simd, filter_row(
-                (simd, backend), centre, &neighbours, weighting, subsampling, by, &mut out,
+                (simd, backend),
+                centre,
+                &neighbours,
+                weightings,
+                subsampling,
+                by,
+                &mut out,
             ));
         };
         match pool {
@@ -222,6 +282,133 @@ fn filter<T: ReconSample>(
     Some(planes)
 }
 
+/// Checks strided frame luma DC difference and MAD between `centre` and
+/// `other` to reject scene cuts, flashes and large exposure jumps.
+fn dc_flash_or_cut(centre: &SourceFrame, other: &SourceFrame) -> bool {
+    let bit_depth = centre.bit_depth();
+    if other.bit_depth() != bit_depth || centre.plane_sizes() != other.plane_sizes() {
+        return true;
+    }
+    match (centre.planes(), other.planes()) {
+        (SourcePlanes::Eight(a), SourcePlanes::Eight(b)) => {
+            let views_a = centre.views(a);
+            let views_b = other.views(b);
+            dc_flash_luma(views_a[0], views_b[0], bit_depth)
+        }
+        (SourcePlanes::Ten(a), SourcePlanes::Ten(b)) => {
+            let views_a = centre.views(a);
+            let views_b = other.views(b);
+            dc_flash_luma(views_a[0], views_b[0], bit_depth)
+        }
+        _ => true,
+    }
+}
+
+fn dc_flash_luma<T: ReconSample>(
+    a: Option<PlaneSlice<'_, T>>,
+    b: Option<PlaneSlice<'_, T>>,
+    bit_depth: BitDepth,
+) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let (sa, sb) = (a.stride_samples(), b.stride_samples());
+    let (pa, pb) = (a.samples(), b.samples());
+    let mut sum_a = 0u64;
+    let mut sum_b = 0u64;
+    let mut sum_abs = 0u64;
+    let mut count = 0u64;
+    for y in (0..h).step_by(4) {
+        let ra = &pa[y * sa..y * sa + w];
+        let rb = &pb[y * sb..y * sb + w];
+        for x in (0..w).step_by(4) {
+            let va = u64::from(ra[x].to_u16());
+            let vb = u64::from(rb[x].to_u16());
+            sum_a += va;
+            sum_b += vb;
+            sum_abs += va.abs_diff(vb);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return false;
+    }
+    let shift = u32::from(bit_depth.bits().saturating_sub(8));
+    let mean_a = (sum_a / count) >> shift;
+    let mean_b = (sum_b / count) >> shift;
+    let mad = (sum_abs / count) >> shift;
+    mean_a.abs_diff(mean_b) > 28 || mad > 112
+}
+
+/// Estimates per-plane source noise variance in Q4 8-bit units using the
+/// lower quartile of 2D 3x3 Laplacian responses on strided blocks.
+fn estimate_source_noise_q4<T: ReconSample>(views: Views<'_, T>, bit_depth: BitDepth) -> [u32; 3] {
+    core::array::from_fn(|p| views[p].map_or(0, |plane| plane_noise_q4(plane, bit_depth)))
+}
+
+fn plane_noise_q4<T: ReconSample>(plane: PlaneSlice<'_, T>, bit_depth: BitDepth) -> u32 {
+    let (w, h) = (plane.width(), plane.height());
+    let bs = if w >= 16 && h >= 16 {
+        16usize
+    } else if w >= 8 && h >= 8 {
+        8usize
+    } else {
+        return 0;
+    };
+    let stride = plane.stride_samples();
+    let samples = plane.samples();
+    let shift = u32::from(bit_depth.bits().saturating_sub(8));
+    let blocks_total = (w / bs) * (h / bs);
+    let step = if blocks_total > 256 { bs * 2 } else { bs };
+    let interior = ((bs - 2) * (bs - 2)) as u64;
+    let mut vars = Vec::with_capacity(blocks_total.min(256));
+    for y0 in (0..=h - bs).step_by(step) {
+        for x0 in (0..=w - bs).step_by(step) {
+            let mut lap_sum = 0u64;
+            for y in y0 + 1..y0 + bs - 1 {
+                let top = &samples[(y - 1) * stride..];
+                let mid = &samples[y * stride..];
+                let bot = &samples[(y + 1) * stride..];
+                for x in x0 + 1..x0 + bs - 1 {
+                    let s = |v: T| i32::from(v.to_u16());
+                    let lap = s(top[x - 1]) - 2 * s(top[x]) + s(top[x + 1]) - 2 * s(mid[x - 1])
+                        + 4 * s(mid[x])
+                        - 2 * s(mid[x + 1])
+                        + s(bot[x - 1])
+                        - 2 * s(bot[x])
+                        + s(bot[x + 1]);
+                    lap_sum += u64::from(lap.unsigned_abs());
+                }
+            }
+            let lap_mean_q8 = ((lap_sum >> shift) << 8) / (6 * interior);
+            let sigma_q8 = lap_mean_q8 * 160 / 128;
+            let var_q4 = u32::try_from((sigma_q8 * sigma_q8) >> 12).unwrap_or(u32::MAX);
+            vars.push(var_q4);
+        }
+    }
+    if vars.is_empty() {
+        return 0;
+    }
+    vars.sort_unstable();
+    vars[vars.len() / 4]
+}
+
+fn effective_noise_q4(d_q4: u32, sigma_n_q4: u32, grain_boost: bool) -> u32 {
+    let d_base = u64::from(d_q4.max(1));
+    if !grain_boost || sigma_n_q4 <= 16 {
+        return u32::try_from(d_base).unwrap_or(u32::MAX);
+    }
+    let sigma_n = u64::from(sigma_n_q4);
+    let r_q8 = (sigma_n << 8) / d_base;
+    let raw = (256 * d_base + 128 * sigma_n.min(d_base) + r_q8) >> 8;
+    let d_cap = d_base.saturating_mul(5) / 4;
+    u32::try_from(raw.min(d_cap).max(d_base)).unwrap_or(u32::MAX)
+}
+
 /// Writes the filtered rows of block row `by` of each plane into `out`.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
@@ -229,7 +416,7 @@ fn filter_row<S: Simd, T: ReconSample>(
     (simd, backend): (S, Option<SimdBackend>),
     centre: Views<'_, T>,
     neighbours: &[(Views<'_, T>, &FrameMotion)],
-    weighting: Weighting,
+    weightings: [Weighting; 3],
     subsampling: [u8; 2],
     by: usize,
     out: &mut [&mut [T]; 3],
@@ -238,9 +425,11 @@ fn filter_row<S: Simd, T: ReconSample>(
     let mut own = vec![T::default(); SB * SB];
     let mut accum = vec![0u32; SB * SB];
     let mut pred = [T::default(); QUAD * QUAD];
+    let mut sub_pred = [T::default(); 64];
     let mut found = vec![[None; QUADRANTS]; neighbours.len()];
     for bx in 0..cols {
         for (p, plane) in centre.into_iter().flatten().enumerate() {
+            let weighting = weightings[p];
             let subsampling = if p == 0 { [0, 0] } else { subsampling };
             let [sx, sy] = subsampling;
             let (bw, bh, qw, qh) = (SB >> sx, SB >> sy, QUAD >> sx, QUAD >> sy);
@@ -249,7 +438,10 @@ fn filter_row<S: Simd, T: ReconSample>(
             for (accum, own) in accum.chunks_exact_mut(bw).zip(own.chunks(stride)).take(bh) {
                 initialize(simd, &own[..bw], accum);
             }
-            let mut counts = [MAX_WEIGHT; QUADRANTS];
+            let mut counts = [MAX_WEIGHT; QUADRANTS * 4];
+            let sub_cols = GRID * 2;
+            let sse_split_thresh =
+                (128 * u64::from(weighting.noise)) << (2 * (weighting.bit_depth.bits() - 8));
             for ((planes, field), found) in neighbours.iter().zip(&mut found) {
                 let Some(reference) = planes[p] else {
                     continue;
@@ -272,38 +464,107 @@ fn filter_row<S: Simd, T: ReconSample>(
                         subsampling,
                         bit_depth: weighting.bit_depth,
                     };
-                    let weight = if let Some(whole) = &whole {
-                        *found = whole[q].map(|mv| {
-                            let (mv, sse) = block.align(mv, &mut pred);
-                            (mv, weighting.of(sse, qw * qh))
-                        });
-                        found.map_or(0, |(_, weight)| weight)
-                    } else if let Some((mv, luma)) = found.filter(|&(_, weight)| weight > 0) {
-                        let sse = block.predict(mv, &mut pred);
-                        sse.map_or(0, |sse| weighting.of(sse, qw * qh).min(luma))
-                    } else {
-                        0
+                    let sub_idx = |sub: usize| {
+                        let (sr, sc) = ((q / GRID) * 2 + sub / 2, (q % GRID) * 2 + sub % 2);
+                        sr * sub_cols + sc
                     };
-                    if weight == 0 {
-                        continue;
-                    }
-                    counts[q] += weight;
-                    let rows = accum[start..].chunks_mut(bw).zip(pred.chunks_exact(qw));
-                    for (accum, pred) in rows.take(qh) {
-                        accumulate(simd, pred, weight, &mut accum[..qw]);
+                    if let Some(whole) = &whole {
+                        let Some(mv16) = whole[q] else {
+                            *found = None;
+                            continue;
+                        };
+                        let (mv_aligned, sse_16) = block.align(mv16, &mut pred);
+                        let w16 = weighting.of(sse_16, qw * qh);
+                        *found = Some((mv_aligned, w16));
+                        if qw == QUAD && qh == QUAD && sse_16 > sse_split_thresh {
+                            let base_mv = [
+                                (mv_aligned[0].div_euclid(8)) as i16,
+                                (mv_aligned[1].div_euclid(8)) as i16,
+                            ];
+                            let mut sub_blocks = [([0i32; 2], 0u64, [T::default(); 64]); 4];
+                            let mut sub_sse_total = 0u64;
+                            for (sub, entry) in sub_blocks.iter_mut().enumerate() {
+                                let (ox, oy) = ((sub % 2) * 8, (sub / 2) * 8);
+                                let sub_block = Block {
+                                    simd,
+                                    backend,
+                                    own: &own[(qy + oy) * stride + qx + ox..],
+                                    stride,
+                                    at: [(x0 + qx + ox) as i32, (y0 + qy + oy) as i32],
+                                    size: (8, 8),
+                                    reference,
+                                    subsampling,
+                                    bit_depth: weighting.bit_depth,
+                                };
+                                let (smv, ssse) = sub_block.align(base_mv, &mut sub_pred);
+                                entry.0 = smv;
+                                entry.1 = ssse;
+                                entry.2.copy_from_slice(&sub_pred);
+                                sub_sse_total += ssse;
+                            }
+                            if sub_sse_total * 2 <= sse_16 {
+                                let mut sub_w_sum = 0u32;
+                                for (sub, (_, ssse, sp)) in sub_blocks.iter().enumerate() {
+                                    let w8 = weighting.of(*ssse, 64);
+                                    sub_w_sum += w8;
+                                    if w8 == 0 {
+                                        continue;
+                                    }
+                                    counts[sub_idx(sub)] += w8;
+                                    let (ox, oy) = ((sub % 2) * 8, (sub / 2) * 8);
+                                    let sub_start = (qy + oy) * bw + qx + ox;
+                                    let rows =
+                                        accum[sub_start..].chunks_mut(bw).zip(sp.chunks_exact(8));
+                                    for (accum, sp_row) in rows.take(8) {
+                                        accumulate(simd, sp_row, w8, &mut accum[..8]);
+                                    }
+                                }
+                                *found = Some((mv_aligned, sub_w_sum / 4));
+                                continue;
+                            }
+                        }
+                        if w16 == 0 {
+                            continue;
+                        }
+                        for sub in 0..4 {
+                            counts[sub_idx(sub)] += w16;
+                        }
+                        let rows = accum[start..].chunks_mut(bw).zip(pred.chunks_exact(qw));
+                        for (accum, pred) in rows.take(qh) {
+                            accumulate(simd, pred, w16, &mut accum[..qw]);
+                        }
+                    } else if let Some((mv, luma)) = found.filter(|&(_, weight)| weight > 0) {
+                        let weight = block
+                            .predict(mv, &mut pred[..qw * qh])
+                            .map_or(0, |sse| weighting.of(sse, qw * qh).min(luma));
+                        if weight == 0 {
+                            continue;
+                        }
+                        for sub in 0..4 {
+                            counts[sub_idx(sub)] += weight;
+                        }
+                        let rows = accum[start..]
+                            .chunks_mut(bw)
+                            .zip(pred[..qw * qh].chunks_exact(qw));
+                        for (accum, pred) in rows.take(qh) {
+                            accumulate(simd, pred, weight, &mut accum[..qw]);
+                        }
                     }
                 }
             }
             let width = plane.width();
+            let (sw, sh) = ((qw / 2).max(1), (qh / 2).max(1));
             for (row, line) in out[p].chunks_exact_mut(width).enumerate() {
-                for (q, &count) in counts.iter().enumerate().skip(row / qh * GRID).take(GRID) {
-                    let x = x0 + q % GRID * qw;
+                let srow = row / sh;
+                for scol in 0..sub_cols {
+                    let x = x0 + scol * sw;
                     if x >= width {
                         break;
                     }
-                    let len = qw.min(width - x);
+                    let len = sw.min(width - x);
                     let dst = &mut line[x..x + len];
-                    let offset = q % GRID * qw;
+                    let offset = scol * sw;
+                    let count = counts[srow * sub_cols + scol];
                     if count == MAX_WEIGHT {
                         let i = row * stride + offset;
                         dst.copy_from_slice(&own[i..i + len]);
@@ -366,6 +627,7 @@ impl<S: Simd, T: ReconSample> Block<'_, S, T> {
 
     /// Writes the prediction at `mv`, in eighths of a luma sample, to `out`
     /// and returns its squared error; `None` if the predictor refuses it.
+    #[inline(never)]
     fn predict(&self, mv: [i32; 2], out: &mut [T]) -> Option<u64> {
         let (w, h) = self.size;
         let [start_x, start_y] =
@@ -389,36 +651,60 @@ impl<S: Simd, T: ReconSample> Block<'_, S, T> {
         Some(self.sse(out, w))
     }
 
-    /// Writes the prediction of a luma quadrant near the whole-sample vector
-    /// `mv` to `out`; returns its vector in eighths of a sample and its
-    /// squared error.
-    fn align(&self, mv: [i16; 2], out: &mut [T; QUAD * QUAD]) -> ([i32; 2], u64) {
+    /// Writes the prediction of a luma block near the whole-sample vector
+    /// `mv` to `out`; checks 2D cross and diagonal sub-pel offsets and
+    /// returns its vector in eighths of a sample and its squared error.
+    #[inline(never)]
+    fn align(&self, mv: [i16; 2], out: &mut [T]) -> ([i32; 2], u64) {
         const AREA: usize = QUAD + 2;
+        let (w, h) = self.size;
         let mut area = [T::default(); AREA * AREA];
         let from = [0, 1].map(|i| self.at[i] + i32::from(mv[i]) - 1);
-        let (area, stride) = rows_at(self.reference, from, (AREA, AREA), &mut area);
+        let (area, stride) = rows_at(self.reference, from, (w + 2, h + 2), &mut area);
         let error = |x: usize, y: usize| self.sse(&area[y * stride + x..], stride);
         let whole = error(1, 1);
-        let mv = mv.map(|v| 8 * i32::from(v));
+        let base_mv = mv.map(|v| 8 * i32::from(v));
+        let mut best_mv = base_mv;
+        let mut best_sse = whole;
+        for (out_row, row) in out[..w * h]
+            .chunks_exact_mut(w)
+            .zip(area[stride..].chunks(stride))
+        {
+            out_row.copy_from_slice(&row[1..=w]);
+        }
         if whole > 0 {
-            let offset = [
+            let cross = [
                 vertex(error(0, 1), whole, error(2, 1)),
                 vertex(error(1, 0), whole, error(1, 2)),
             ];
-            let mv = [mv[0] + offset[0], mv[1] + offset[1]];
-            if offset != [0, 0]
-                && let Some(sse) = self.predict(mv, out).filter(|&sse| sse < whole)
-            {
-                return (mv, sse);
+            let mut sub_buf = [T::default(); QUAD * QUAD];
+            if cross != [0, 0] {
+                let cand = [base_mv[0] + cross[0], base_mv[1] + cross[1]];
+                if let Some(sse) = self
+                    .predict(cand, &mut sub_buf[..w * h])
+                    .filter(|&sse| sse < best_sse)
+                {
+                    best_sse = sse;
+                    best_mv = cand;
+                    out[..w * h].copy_from_slice(&sub_buf[..w * h]);
+                }
+            }
+            let d1 = vertex(error(0, 0), whole, error(2, 2));
+            let d2 = vertex(error(2, 0), whole, error(0, 2));
+            let diag = [(d1 - d2) / 2, (d1 + d2) / 2];
+            if diag != [0, 0] {
+                let cand = [base_mv[0] + diag[0], base_mv[1] + diag[1]];
+                if let Some(sse) = self
+                    .predict(cand, &mut sub_buf[..w * h])
+                    .filter(|&sse| sse < best_sse)
+                {
+                    best_sse = sse;
+                    best_mv = cand;
+                    out[..w * h].copy_from_slice(&sub_buf[..w * h]);
+                }
             }
         }
-        for (out, row) in out
-            .chunks_exact_mut(QUAD)
-            .zip(area[stride..].chunks(stride))
-        {
-            out.copy_from_slice(&row[1..=QUAD]);
-        }
-        (mv, whole)
+        (best_mv, best_sse)
     }
 }
 

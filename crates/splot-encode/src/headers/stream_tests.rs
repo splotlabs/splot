@@ -888,6 +888,7 @@ fn uniform_tiles_round_trip_through_header_and_tile_group() {
             rows_log2,
             size_bytes: 2,
             middle_cdf_update_tile: false,
+            cdf_update_tile_id: None,
             reuse_tile_info: true,
             explicit: None,
         };

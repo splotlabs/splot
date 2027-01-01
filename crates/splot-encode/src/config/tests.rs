@@ -40,8 +40,27 @@ fn a_tune_sets_the_weight_of_each_content_class() -> Result<()> {
         let resolved = config.resolve()?;
         for row in [resolved.normal, resolved.screen.unwrap()] {
             assert_eq!(row.params.xpsnr_aq, expected);
+            assert_eq!(row.params.psnr_aq, 0);
         }
     }
+    let mut seg_psnr = Config::new(64, 64);
+    seg_psnr.tune = Tune::Psnr;
+    seg_psnr.preset_overrides = vec![("segmentation".into(), "1".into())];
+    let resolved = seg_psnr.resolve()?;
+    assert_eq!(resolved.normal.params.psnr_aq, 30);
+    assert_eq!(
+        resolved.normal.origin(
+            PresetParams::field("psnr_aq").unwrap(),
+            PresetContext::default()
+        ),
+        PresetOrigin::Tune
+    );
+    seg_psnr
+        .preset_overrides
+        .push(("psnr_aq".into(), "45".into()));
+    assert_eq!(seg_psnr.resolve()?.normal.params.psnr_aq, 45);
+    seg_psnr.rate_control = RateControlMode::ConstantQp { qp: 0 };
+    assert!(seg_psnr.resolve().is_err());
     Ok(())
 }
 

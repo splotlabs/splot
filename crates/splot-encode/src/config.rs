@@ -1249,6 +1249,7 @@ impl Config {
         let mut explicit_intrabc_inter = false;
         let mut explicit_bitrate_mini_gop = false;
         let mut explicit_gdf_unit_sb = false;
+        let mut explicit_psnr_aq = false;
         for (name, value) in &self.preset_overrides {
             if self.is_lossless() && PresetParams::lossless_refuses(name, value) {
                 return Err(Error::LosslessWith { what: name.clone() });
@@ -1258,6 +1259,7 @@ impl Config {
             explicit_intrabc_inter |= field == "intrabc_inter";
             explicit_bitrate_mini_gop |= field == "bitrate_mini_gop_size";
             explicit_gdf_unit_sb |= field == "gdf_unit_sb";
+            explicit_psnr_aq |= field == "psnr_aq";
         }
         if screen_row && !row.intrabc_local && !explicit_intrabc_inter && row.intrabc_inter {
             row.intrabc_inter = false;
@@ -1289,6 +1291,15 @@ impl Config {
             {
                 record("gdf_unit_sb", origin);
             }
+        }
+        if self.tune == Tune::Psnr
+            && row.xpsnr_aq == 0
+            && !explicit_psnr_aq
+            && !self.is_lossless()
+            && row.segmentation > 0
+        {
+            row.psnr_aq = 30;
+            record("psnr_aq", PresetOrigin::Tune);
         }
         if self.is_lossless() {
             row.set_lossless_with(|name| record(name, PresetOrigin::Lossless));

@@ -224,7 +224,7 @@ fn mux_validation_rejects_invalid_inputs() {
         ),
         Err(Error::MuxInputInvalid { xlayer: 1, .. })
     ));
-    let truncated = &stream_b[..stream_b.len() / 2];
+    let truncated = &stream_b[..stream_b.len().saturating_sub(1)];
     assert!(matches!(
         mux_streams(
             &[

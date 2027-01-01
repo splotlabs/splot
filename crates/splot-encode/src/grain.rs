@@ -13,15 +13,21 @@
 //! index; a § 7.21.7 synthesis on a flat frame converts each deviation into a
 //! scaling.
 
-use crate::headers::{MAX_FILM_GRAIN_POINTS, encode_film_grain_obu};
+use crate::headers::MAX_FILM_GRAIN_POINTS;
+#[cfg(test)]
+use crate::headers::encode_film_grain_obu;
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
+#[cfg(test)]
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::simd::SimdBackend;
+#[cfg(test)]
 use splot_core::types::ExtendedLayerId;
 use splot_recon::{PixelFormat, ReconSample};
 
 use crate::config::{Config, FilmGrainBlockSize};
-use crate::error::{Error, Result, coding};
+#[cfg(test)]
+use crate::error::coding;
+use crate::error::{Error, Result};
 use crate::frame::{SourceFrame, SourcePlanes};
 
 #[path = "grain_ar.rs"]
@@ -33,7 +39,7 @@ mod slots;
 
 #[cfg(test)]
 pub(crate) use ar::apply_film_grain;
-pub(crate) use denoise::denoise_frame as denoise;
+pub(crate) use denoise::denoise_with_history;
 pub(crate) use slots::GrainSession;
 
 /// Luma side of a noise block; a chroma block is its co-located area.
@@ -168,6 +174,7 @@ pub(crate) struct GrainModes {
     pub(crate) overlap: bool,
     pub(crate) clip_to_restricted_range: bool,
     pub(crate) mc_identity: bool,
+    pub(crate) fast_calibration: bool,
 }
 
 impl GrainModes {
@@ -179,11 +186,13 @@ impl GrainModes {
             overlap: config.film_grain_overlap,
             clip_to_restricted_range,
             mc_identity,
+            fast_calibration: config.film_grain_update && config.preset.get() >= 4,
         }
     }
 }
 
 /// The encoded `OBU_FILM_GRAIN` of `input`, empty below [`MIN_SIGMA`].
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(crate) fn estimate_obu(
@@ -194,7 +203,7 @@ pub(crate) fn estimate_obu(
     modes: GrainModes,
     xlayer: ExtendedLayerId,
 ) -> Result<Vec<u8>> {
-    let Some(model) = estimate_with_original(backend, input, chroma, modes)? else {
+    let Some(model) = estimate_with_cache(backend, input, chroma, modes, None)? else {
         return Ok(Vec::new());
     };
     encode_film_grain_obu(chroma_idc, &model, xlayer).map_err(coding("film grain"))
@@ -226,6 +235,18 @@ pub(crate) fn estimate_with_original(
     input: GrainInput<'_>,
     chroma: PixelFormat,
     modes: GrainModes,
+) -> Result<Option<FilmGrainModel>> {
+    estimate_with_cache(backend, input, chroma, modes, None)
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn estimate_with_cache(
+    backend: SimdBackend,
+    input: GrainInput<'_>,
+    chroma: PixelFormat,
+    modes: GrainModes,
+    cache: Option<&mut ar::CalibrationCache>,
 ) -> Result<Option<FilmGrainModel>> {
     let (frame, original) = (input.frame, input.original);
     let bit_depth = frame.bit_depth();
@@ -260,11 +281,42 @@ pub(crate) fn estimate_with_original(
     let pad = chroma == PixelFormat::Yuv420 && noisy[1] != noisy[2];
     let fit = ar::fit(backend, &planes, noisy, sub);
     let mut model = model_shape(fit.lag, [noisy[0], noisy[1] || pad, noisy[2] || pad], modes);
-    let calibrate = match frame.planes() {
-        SourcePlanes::Eight(_) => ar::calibrate::<u8>,
-        SourcePlanes::Ten(_) => ar::calibrate::<u16>,
+    let side = ar::calibration_side(modes.fast_calibration);
+    let calib_flags = (from_residual, modes.fast_calibration);
+    let gains = match frame.planes() {
+        SourcePlanes::Eight(_) => {
+            let flat = match cache {
+                Some(cache) => cache.get_eight(backend, chroma, side)?,
+                None => {
+                    std::sync::Arc::new(ar::flat_frame::<u8>(backend, chroma, bit_depth, side)?)
+                }
+            };
+            ar::calibrate::<u8>(
+                backend,
+                &mut model,
+                &fit,
+                &flat,
+                (chroma, bit_depth, side),
+                calib_flags,
+            )?
+        }
+        SourcePlanes::Ten(_) => {
+            let flat = match cache {
+                Some(cache) => cache.get_ten(backend, chroma, bit_depth, side)?,
+                None => {
+                    std::sync::Arc::new(ar::flat_frame::<u16>(backend, chroma, bit_depth, side)?)
+                }
+            };
+            ar::calibrate::<u16>(
+                backend,
+                &mut model,
+                &fit,
+                &flat,
+                (chroma, bit_depth, side),
+                calib_flags,
+            )?
+        }
     };
-    let gains = calibrate(backend, &mut model, &fit, chroma, bit_depth, from_residual)?;
 
     let mut targets: [Vec<(u8, f64)>; 3] = Default::default();
     let mut chroma_blocks: [Vec<(f64, f64, f64)>; 3] = Default::default();
@@ -335,7 +387,8 @@ pub(crate) fn estimate_with_original(
         }
     }
     let unit_gain = gains.map(|gain| gain / step);
-    let from_luma = noisy == [true; 3]
+    let from_luma = !chroma.is_monochrome()
+        && noisy == [true; 3]
         && (1..3).all(|plane| {
             let blocks = &chroma_blocks[plane];
             let own = if plane == 1 {
@@ -647,15 +700,29 @@ fn plane_noise<T: ReconSample>(
                             .store_slice(&mut residual[at..at + 8]);
                     }
                 }
+                let mut block_dof = dof;
+                if fit && w >= 16 && h >= 16 && energy > 0.0 && count > 6.0 {
+                    let (e2, detrended) =
+                        detrend_quadratic_block(&mut residual[base..], width, (w, h), energy);
+                    if detrended {
+                        energy = e2;
+                        block_dof = count - 6.0;
+                    }
+                }
                 if let Some(sigmas) = &mut denoised {
-                    sigmas.push((energy / (count - 3.0)).sqrt());
+                    let (sobel, aniso) = denoised_edge_stats(&samples[base..], width, (w, h));
+                    sigmas.push((
+                        (energy / (count - 3.0).max(1.0)).sqrt(),
+                        sobel,
+                        aniso,
+                    ));
                 }
                 if !fit {
                     energy = stats.noise_energy;
                 }
                 blocks.push(Block {
                     mean: stats.mean / unit,
-                    sigma: (energy / dof).sqrt(),
+                    sigma: (energy / block_dof).sqrt(),
                     lap: stats.lap,
                     aniso: stats.aniso,
                     flat: false,
@@ -676,20 +743,141 @@ fn plane_noise<T: ReconSample>(
     }
 }
 
+/// Applies orthogonal 2nd-order polynomial detrending on 1st-order block residuals
+/// when quadratic curvature explains more than 25% of residual energy.
+fn detrend_quadratic_block(
+    residual: &mut [f32],
+    width: usize,
+    (w, h): (usize, usize),
+    energy1: f64,
+) -> (f64, bool) {
+    let (cx, cy) = ((w - 1) as f64 / 2.0, (h - 1) as f64 / 2.0);
+    let mu_xx = (w * w - 1) as f64 / 12.0;
+    let mu_yy = (h * h - 1) as f64 / 12.0;
+    let mut sum_xx = 0.0;
+    let mut sum_yy = 0.0;
+    let mut sum_xy = 0.0;
+    let mut norm_x2 = 0.0;
+    let mut norm_y2 = 0.0;
+    let mut norm_xx = 0.0;
+    let mut norm_yy = 0.0;
+    for x in 0..w {
+        let xc = x as f64 - cx;
+        let px = xc * xc - mu_xx;
+        norm_x2 += xc * xc;
+        norm_xx += px * px;
+    }
+    for y in 0..h {
+        let yc = y as f64 - cy;
+        let py = yc * yc - mu_yy;
+        norm_y2 += yc * yc;
+        norm_yy += py * py;
+    }
+    norm_xx *= h as f64;
+    norm_yy *= w as f64;
+    let norm_xy = norm_x2 * norm_y2;
+    if norm_xx <= 0.0 || norm_yy <= 0.0 || norm_xy <= 0.0 {
+        return (energy1, false);
+    }
+    for y in 0..h {
+        let yc = y as f64 - cy;
+        let py = yc * yc - mu_yy;
+        let row = &residual[y * width..y * width + w];
+        for (x, &r) in row.iter().enumerate() {
+            let xc = x as f64 - cx;
+            let r = f64::from(r);
+            sum_xx += r * (xc * xc - mu_xx);
+            sum_yy += r * py;
+            sum_xy += r * xc * yc;
+        }
+    }
+    let (qxx, qyy, qxy) = (sum_xx / norm_xx, sum_yy / norm_yy, sum_xy / norm_xy);
+    let energy_q = qxx * sum_xx + qyy * sum_yy + qxy * sum_xy;
+    if energy_q <= 0.25 * energy1 {
+        return (energy1, false);
+    }
+    for y in 0..h {
+        let yc = y as f64 - cy;
+        let py = yc * yc - mu_yy;
+        let row = &mut residual[y * width..y * width + w];
+        for (x, r) in row.iter_mut().enumerate() {
+            let xc = x as f64 - cx;
+            let quad = qxx * (xc * xc - mu_xx) + qyy * py + qxy * xc * yc;
+            *r = (f64::from(*r) - quad) as f32;
+        }
+    }
+    ((energy1 - energy_q).max(0.0), true)
+}
+
+/// Computes interior 3x3 Sobel RMS and directional gradient log-ratio for
+/// denoised block edge masking in `from_residual` mode.
+fn denoised_edge_stats<T: ReconSample>(
+    samples: &[T],
+    width: usize,
+    (w, h): (usize, usize),
+) -> (f64, f64) {
+    if w < 3 || h < 3 {
+        return (0.0, 0.0);
+    }
+    let mut gx2 = 0.0f64;
+    let mut gy2 = 0.0f64;
+    let mut count = 0usize;
+    for y in 1..h - 1 {
+        let r0 = (y - 1) * width;
+        let r1 = y * width;
+        let r2 = (y + 1) * width;
+        for x in 1..w - 1 {
+            let s = |row: usize, dx: isize| {
+                f64::from(samples[(row as isize + x as isize + dx) as usize].to_u16())
+            };
+            let gx =
+                (s(r0, 1) + 2.0 * s(r1, 1) + s(r2, 1)) - (s(r0, -1) + 2.0 * s(r1, -1) + s(r2, -1));
+            let gy =
+                (s(r2, -1) + 2.0 * s(r2, 0) + s(r2, 1)) - (s(r0, -1) + 2.0 * s(r0, 0) + s(r0, 1));
+            gx2 += gx * gx;
+            gy2 += gy * gy;
+            count += 1;
+        }
+    }
+    let n = count.max(1) as f64;
+    let sobel = ((gx2 + gy2) / n).sqrt() / 8.0;
+    let aniso = if gx2 > 0.0 && gy2 > 0.0 {
+        ((gx2 / gy2).sqrt()).ln().abs()
+    } else if gx2 > 0.0 || gy2 > 0.0 {
+        MAX_NOISE_ANISO + 1.0
+    } else {
+        0.0
+    };
+    (sobel, aniso)
+}
+
 /// Marks blocks whose denoised plane-fit deviation stays within
-/// `max(DENOISED_FLAT_FLOOR * unit, DENOISED_FLAT_SPAN * anchor_median)`.
-fn denoised_flat_mask(sigmas: &[f64], unit: f64) -> Vec<bool> {
-    if sigmas.is_empty() {
+/// `max(DENOISED_FLAT_FLOOR * unit, DENOISED_FLAT_SPAN * anchor_median)`
+/// and excludes high-Sobel or strongly anisotropic denoised edge blocks.
+fn denoised_flat_mask(stats: &[(f64, f64, f64)], unit: f64) -> Vec<bool> {
+    if stats.is_empty() {
         return Vec::new();
     }
-    let mut sorted = sigmas.to_vec();
+    let mut sorted: Vec<f64> = stats.iter().map(|s| s.0).collect();
     sorted.sort_by(f64::total_cmp);
     let anchor_len = (sorted.len() / ANCHOR_DIVISOR)
         .max(MIN_BLOCKS)
         .min(sorted.len());
     let floor = sorted[anchor_len / 2];
     let limit = (DENOISED_FLAT_FLOOR * unit).max(DENOISED_FLAT_SPAN * floor);
-    sigmas.iter().map(|&s| s <= limit).collect()
+    let sobel_limit = (6.0 * DENOISED_FLAT_FLOOR * unit).max(4.0 * limit);
+    let strict: Vec<bool> = stats
+        .iter()
+        .map(|&(sigma, sobel, aniso)| {
+            sigma <= limit
+                && sobel <= sobel_limit
+                && (aniso <= MAX_NOISE_ANISO || sobel <= 2.0 * DENOISED_FLAT_FLOOR * unit)
+        })
+        .collect();
+    if strict.iter().filter(|&&ok| ok).count() >= MIN_BLOCKS {
+        return strict;
+    }
+    stats.iter().map(|&(sigma, _, _)| sigma <= limit).collect()
 }
 
 /// Sorts `scored` by its first field, lowest first; ties keep their order.

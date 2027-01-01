@@ -357,7 +357,7 @@ preset_table! {
         "Carry symbol probabilities from a reference frame into an inter frame."
         cdf_carry:             [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Average symbol probabilities across tiles. Requires cdf_carry."
-        cdf_avg_across_tiles:  [false, false, false, false, false, false, false, false,  true,  true,  true],
+        cdf_avg_across_tiles:  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Keep the primary reference and start from default symbol probabilities. Requires cdf_carry."
         primary_default_cdfs:  [false, false, false, false, false, false, false, false, false, false, false],
         "Keep symbol probabilities fixed during each frame."
@@ -365,7 +365,7 @@ preset_table! {
         "Save symbol probabilities from the first tile at 0 or the middle tile at 1." [0, 1]
         cdf_update_tile:       [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Omit the primary reference index when the decoder can derive the same reference."
-        primary_ref_choose:    [ true,  true,  true, false, false, false, false, false, false, false, false],
+        primary_ref_choose:    [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Number of bits for long-term key-frame identifiers. Requires open_loop_key to be zero." [0, 7]
         long_term_id_bits:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Show a hidden reference frame without a show-existing frame."
@@ -550,7 +550,9 @@ preset_table! {
         tpl_pyramid:           [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Strength of adaptive quantization with the XPSNR weights of the source, in percent." [0, 200]
         xpsnr_aq:              [   50,    50,    50,    50,    50,    50,    50,    50,    50,    50,    50],
-        "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). It needs xpsnr_aq. Lossless requires 0." [0, 2]
+        "Strength of spatial variance adaptive quantization under PSNR tune, in percent." [0, 200]
+        psnr_aq:               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). It needs xpsnr_aq or psnr_aq. Lossless requires 0." [0, 2]
         segmentation:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Number of neighboring frames per side for temporal filtering. Zero disables it." [0, 8]
         tf_frames:             frames([[8; 11], [2; 11], [0; 11], [0; 11]]),

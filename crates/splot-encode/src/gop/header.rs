@@ -3,7 +3,8 @@
 
 //! The frame-level tools, frame headers and OBUs of the planned frames.
 
-use crate::encoder_syntax::EncoderReferences;
+use crate::encoder_syntax::{EncoderReferences, SharedRecon};
+use crate::frame::{SourceFrame, by_depth};
 use crate::headers::{
     BruFrameParams, EncodedFrameHeader, EncoderHeaderError, EncoderStreamParams, FrameFilmGrain,
     FrameFilterParams, FrameTiles, InterFrameParams, KeyFrameTxParams, ShowExistingFrameOptions,
@@ -19,11 +20,13 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileStarts};
 use splot_core::types::{ExtendedLayerId, TemporalLayerId};
+use splot_recon::{BitDepth, PlaneId, ReconSample};
 
 use crate::config::{Config, TileLayout};
 use crate::error::{Error, Result, coding};
 use crate::preset::{FrameKind, PresetContext, PresetParams};
 use crate::rate_control::FrameType;
+use crate::tpl::FrameImportance;
 
 use super::{GopFrame, ShowExistingFlags, SwitchKind};
 
@@ -764,6 +767,136 @@ fn adaptive_tx_params(
         };
     }
     tx
+}
+
+/// Checks `plan.primary_slot` after final `qindex` (§ 5.18.7.1) and resets
+/// stale cross-frame CDF initialization on extreme QP jumps (`> 128`) or large
+/// luma DC shifts (`> 48 << shift`) while keeping `primary_slot` intact.
+pub(crate) fn resolve_primary_ref(
+    plan: &GopFrame,
+    source: &SourceFrame,
+    refs: &EncoderReferences,
+    (qindex, bit_depth): (u32, BitDepth),
+    tx: &mut KeyFrameTxParams,
+) {
+    let Some(slot) = plan.primary_slot else {
+        return;
+    };
+    let header_view = refs.header_view();
+    let slot_idx = usize::try_from(slot).unwrap_or(usize::MAX);
+    let qp_jump = header_view
+        .slot_facts_or_default(slot_idx)
+        .is_some_and(|facts| facts.base_q_idx.abs_diff(qindex) > 128);
+    let dc_jump = refs
+        .reference_slot_frame(slot)
+        .is_some_and(|ref_frame| dc_mean_jump(source, &ref_frame, bit_depth));
+    if qp_jump || dc_jump {
+        tx.disable_cross_frame_cdf_init = true;
+    }
+}
+
+/// Returns `true` when global luma mean shifts by more than `48 << shift`
+/// between `source` and reconstructed `ref_frame`.
+fn dc_mean_jump(source: &SourceFrame, ref_frame: &SharedRecon, bit_depth: BitDepth) -> bool {
+    let shift = bit_depth.bits().saturating_sub(8);
+    let Ok(pair) = source.depth_views().zip(ref_frame.as_ref()) else {
+        return false;
+    };
+    by_depth!(pair, (src_views, ref_decoded) => {
+        let Some(src) = src_views[0] else {
+            return false;
+        };
+        let Some(ref_plane) = ref_decoded.as_frame_ref().plane(PlaneId::Y) else {
+            return false;
+        };
+        if ref_plane.visible_size() != src.visible_size() {
+            return false;
+        }
+        let w = src.width();
+        let h = src.height();
+        let rect = ref_plane.visible_rect();
+        let ref_samples = ref_plane.samples();
+        let ref_stride = ref_plane.stride_samples();
+        let mut src_sum = 0u64;
+        let mut ref_sum = 0u64;
+        let mut count = 0u64;
+        for y in (0..h).step_by(4) {
+            let s_row = src.row(y);
+            let r_base = (rect.y() + y) * ref_stride + rect.x();
+            for x in (0..w).step_by(4) {
+                src_sum += u64::from(s_row[x].to_u16());
+                ref_sum += u64::from(ref_samples[r_base + x].to_u16());
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return false;
+        }
+        (src_sum / count).abs_diff(ref_sum / count) > (48u64 << shift)
+    })
+}
+
+/// Chooses the `context_update_tile_id` with highest lookahead complexity inside
+/// tile bounds when `avg_cdf_type == 0` on multi-tile frames and `cdf_update_tile == 0`.
+pub(crate) fn best_cdf_update_tile(
+    tiles: &FrameTiles,
+    seq: &SequenceHeader,
+    frame_is_intra: bool,
+    frame_size: FrameSize,
+    importance: Option<FrameImportance<'_>>,
+    cdf_update_tile: u8,
+) -> Option<u32> {
+    if cdf_update_tile != 0 {
+        return None;
+    }
+    let tq = &seq.transform_quant_entropy;
+    if tq.enable_avg_cdf && tq.avg_cdf_type != 0 {
+        return None;
+    }
+    let importance = importance?;
+    let ([cols, rows], sb_shift2) = tiles.tile_layout(seq, frame_is_intra, frame_size)?;
+    if cols.count * rows.count <= 1 {
+        return None;
+    }
+    let (imp_cols, imp_rows, side) = importance.grid;
+    if imp_cols == 0 || imp_rows == 0 || side == 0 {
+        return None;
+    }
+    let mut best = None;
+    for tr in 0..rows.count {
+        let y0 = (rows.starts[tr as usize] as usize) << (sb_shift2 + 2);
+        let y1 = rows
+            .starts
+            .get(tr as usize + 1)
+            .map_or(frame_size.height as usize, |&s| {
+                (s as usize) << (sb_shift2 + 2)
+            });
+        for tc in 0..cols.count {
+            let x0 = (cols.starts[tc as usize] as usize) << (sb_shift2 + 2);
+            let x1 = cols
+                .starts
+                .get(tc as usize + 1)
+                .map_or(frame_size.width as usize, |&s| {
+                    (s as usize) << (sb_shift2 + 2)
+                });
+            let c0 = x0 / side;
+            let c1 = x1.div_ceil(side).min(imp_cols);
+            let r0 = y0 / side;
+            let r1 = y1.div_ceil(side).min(imp_rows);
+            let mut score = 0u64;
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    let block = importance.logs[r * imp_cols + c];
+                    score += u64::from(block.weight.max(1)) * (u64::from(block.log2) + 1);
+                }
+            }
+            let id = tr * cols.count + tc;
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, id));
+            }
+        }
+    }
+    best.map(|(_, id)| id)
 }
 
 #[cfg(test)]

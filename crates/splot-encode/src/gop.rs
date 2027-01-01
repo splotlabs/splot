@@ -1573,7 +1573,8 @@ pub(crate) fn frames_before<'a>(
     earlier: impl DoubleEndedIterator<Item = &'a GopFrame> + ExactSizeIterator,
     frame: &GopFrame,
 ) -> Vec<usize> {
-    let mut slots = frame.ref_slots | frame.hint_slots;
+    let mut slots =
+        frame.ref_slots | frame.hint_slots | frame.primary_slot.map_or(0, |slot| 1u32 << slot);
     let mut before = Vec::new();
     for (index, other) in earlier.enumerate().rev() {
         if other.refresh_frame_flags & slots != 0 {
@@ -1601,8 +1602,9 @@ pub(crate) fn plan(frame_index: u64, keyint: NonZeroU32) -> GopFrame {
 mod header;
 mod repack;
 pub(crate) use header::{
-    FrameTools, REFINE_ALL, REFINE_NONE, REFINE_SWITCHABLE, TipFrameChoice, coded_grain_seed,
-    frame_tiles, frame_tools, show_existing_unit, shown_grain_seed,
+    FrameTools, REFINE_ALL, REFINE_NONE, REFINE_SWITCHABLE, TipFrameChoice, best_cdf_update_tile,
+    coded_grain_seed, frame_tiles, frame_tools, resolve_primary_ref, show_existing_unit,
+    shown_grain_seed,
 };
 use repack::PendingSef;
 

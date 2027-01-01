@@ -116,6 +116,33 @@ pub(crate) fn resolve_superblock_quant(
     (qindex, bit_depth, lambda): (u32, BitDepth, Lambda),
     wavefront: bool,
 ) -> Result<(Lambda, Option<u32>, u32)> {
+    resolve_superblock_quant_with_skip(
+        syntax,
+        coder,
+        superblock,
+        preset,
+        segmentation,
+        sb_quant,
+        segment,
+        (qindex, bit_depth, lambda),
+        wavefront,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
+pub(crate) fn resolve_superblock_quant_with_skip(
+    syntax: &mut IntraTileSyntax,
+    coder: &mut SourceResidualCoder<'_>,
+    superblock: (PartitionNode, usize),
+    preset: &PresetParams,
+    segmentation: Option<&EncoderSegmentation>,
+    sb_quant: Option<(i16, i16)>,
+    segment: Option<u8>,
+    (qindex, bit_depth, lambda): (u32, BitDepth, Lambda),
+    wavefront: bool,
+    skip_sb: bool,
+) -> Result<(Lambda, Option<u32>, u32)> {
     if sb_quant.is_none() && segment.is_none() {
         coder.start_superblock(superblock, (qindex, lambda));
         return Ok((lambda, None, qindex));
@@ -123,7 +150,7 @@ pub(crate) fn resolve_superblock_quant(
     let (offset, mut lambda_log2) = sb_quant.map_or((0, 0), |(o, l)| (o, i32::from(l)));
     let mut block_qindex = qindex;
     let mut target = None;
-    if sb_quant.is_some() && syntax.codes_delta_q() {
+    if sb_quant.is_some() && !skip_sb && syntax.codes_delta_q() {
         let mut want = qindex.saturating_add_signed(i32::from(offset));
         if wavefront {
             let step = 1 << preset.delta_q_res;
@@ -135,22 +162,60 @@ pub(crate) fn resolve_superblock_quant(
             .map_err(coding("delta-q"))?;
         target = Some(block_qindex);
     }
+    let psnr_aq_only = preset.psnr_aq > 0 && preset.xpsnr_aq == 0;
+    let mut seg_lambda_log2 = 0;
     if let Some(segment) = segment {
         block_qindex = syntax
             .set_superblock_segment(segment)
             .map_err(coding("segment"))?;
-        lambda_log2 += crate::segmentation::segment_lambda_log2(preset, segmentation, segment);
+        if !psnr_aq_only {
+            seg_lambda_log2 =
+                crate::segmentation::segment_lambda_log2(preset, segmentation, segment);
+            lambda_log2 += seg_lambda_log2;
+        }
     }
-    let applied = 2 * (block_qindex as i32 - qindex as i32);
-    let clip_slack = (1 << preset.delta_q_res) + 1;
-    let per_octave = crate::tpl::QINDEX_PER_IMPORTANCE_OCTAVE as i32;
-    let lambda_log2 = lambda_log2.clamp(
-        (applied - clip_slack) * 128 / per_octave,
-        (applied + clip_slack) * 128 / per_octave,
-    );
+    if !psnr_aq_only {
+        (lambda_log2, seg_lambda_log2) = clamp_aq_lambda(
+            qindex,
+            target.unwrap_or(qindex),
+            block_qindex,
+            preset.delta_q_res,
+            lambda_log2,
+            seg_lambda_log2,
+        );
+    }
     let lambda = lambda.scaled(lambda_log2);
     coder.start_superblock(superblock, (block_qindex, lambda));
+    if preset.segmentation > 0 && preset.xpsnr_aq > 0 {
+        coder.set_segment_lambda_log2(seg_lambda_log2);
+    }
     Ok((lambda, target, block_qindex))
+}
+
+/// Clamps pre-segment and post-segment superblock `lambda_log2` around their
+/// respective applied qindex jumps (`pre_qindex` vs `block_qindex`) and returns
+/// `(clamped_lambda_log2, clamped_segment_delta)` so leaf AQ subtracts only
+/// the segment offset that survived clamping.
+pub(crate) fn clamp_aq_lambda(
+    qindex: u32,
+    pre_qindex: u32,
+    block_qindex: u32,
+    delta_q_res: u8,
+    lambda_log2: i32,
+    seg_lambda_log2: i32,
+) -> (i32, i32) {
+    let clip_slack = (1 << delta_q_res) + 1;
+    let per_octave = crate::tpl::QINDEX_PER_IMPORTANCE_OCTAVE as i32;
+    let clamp_at = |q: u32, v: i32| {
+        let applied = 2 * (q as i32 - qindex as i32);
+        v.clamp(
+            (applied - clip_slack) * 128 / per_octave,
+            (applied + clip_slack) * 128 / per_octave,
+        )
+    };
+    let pre = clamp_at(pre_qindex, lambda_log2 - seg_lambda_log2);
+    let post = clamp_at(block_qindex, lambda_log2);
+    (post, post - pre)
 }
 
 /// The row and column of a node in 4x4 units, its width and its height.
