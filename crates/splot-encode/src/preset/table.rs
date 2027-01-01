@@ -413,7 +413,7 @@ preset_table! {
         "Choose per-frame optical flow refinement type (none, switchable, or all)."
         opfl_refine_choose:    [false, false, false, false, false, false, false, false, false, false, false],
         "Score use_optflow in the compound shortlist and compare compound types against it on REFINE_SWITCHABLE frames. Requires opfl or opfl_refine_choose."
-        optflow_typed_rank:    [false, false, false, false, false, false, false, false, false, false, false],
+        optflow_typed_rank:    [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Allow decoder-side motion vector refinement."
         refinemv:              [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Refine TIP motion vectors. Requires opfl or refinemv."

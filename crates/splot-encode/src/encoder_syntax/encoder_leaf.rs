@@ -418,8 +418,8 @@ pub(crate) struct EncoderInterTile {
     restricted_refs: u8,
     /// The reference list index `skip_segment_ref` (§ 5.20.7.10).
     skip_segment_ref: usize,
-    order_hints: Vec<Option<u32>>,
-    current_order_hint: u32,
+    pub(super) order_hints: Vec<Option<u32>>,
+    pub(super) current_order_hint: u32,
     temporal_first: bool,
     core: FrameHeaderCore,
     sequence: SequenceHeader,
@@ -431,7 +431,7 @@ pub(crate) struct EncoderInterTile {
     /// The first luma 4x4 row and column of the tile.
     tile_start: (usize, usize),
     /// `enable_cwp || enable_masked_compound` and `enable_imp_msk_bld`.
-    blend_tools: (bool, bool),
+    pub(super) blend_tools: (bool, bool),
     /// `interpolation_filter == SWITCHABLE`.
     interp_switchable: bool,
     num_same_ref_compound: u8,

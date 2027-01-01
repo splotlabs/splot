@@ -1922,11 +1922,11 @@ impl TrialCoder<'_, '_> {
 
 #[path = "compound_search.rs"]
 mod compound_search;
-pub(crate) use compound_search::choose_opfl_refine_type;
 #[cfg(test)]
 pub(crate) use compound_search::{
     COMPOUND_DEDUP_REPLACED, SAME_REF_PARTNER_STATS, TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS,
 };
+pub(crate) use compound_search::{choose_opfl_refine_type, opfl_refs_allowed};
 #[path = "estimate_search.rs"]
 pub(crate) mod estimate_search;
 #[path = "interintra_search.rs"]

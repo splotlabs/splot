@@ -230,6 +230,13 @@ impl<'a, T: ReconSample> ReferenceLuma<'a, T> {
         (self.samples.backend, self.samples.info().bit_depth())
     }
 
+    /// Whether list reference `ref_frame` has a non-unit scale factor.
+    pub(crate) fn is_scaled(&self, ref_frame: usize) -> super::Result<bool> {
+        self.read(ref_frame, |_, params| {
+            params.step_x != 1024 || params.step_y != 1024
+        })
+    }
+
     /// Calls `read` with the luma of list reference `ref_frame` and the
     /// § 7.11.3.3 parameters of the zero vector at the origin, whose steps
     /// tell the scale of a reference of another size.

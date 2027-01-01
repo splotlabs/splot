@@ -440,6 +440,65 @@ impl IntraTileSyntax {
         leaf: &LeafBlock,
         modes: CompoundModes,
     ) -> Result<(bool, bool, bool)> {
+        let (reads_optflow, reads_rmv, use_optflow, _) =
+            self.compound_refinement_detail(leaf, modes)?;
+        Ok((reads_optflow, reads_rmv, use_optflow))
+    }
+
+    /// Bilinear `SAD(p0, p1)` and § 7.13.3.8 non-zero OPFL delta check for
+    /// `leaf` using the tile's order-hint distances and reusable scratch.
+    pub(crate) fn opfl_bilinear_active(
+        &mut self,
+        leaf: &LeafBlock,
+        refs: (usize, usize),
+        mvs: [MotionVector; 2],
+        min_sad_quarter: bool,
+    ) -> crate::tile_writer::Result<bool> {
+        let (w, h) = leaf.dimensions()?;
+        let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
+        let inter = self.inter.as_ref().ok_or(super::inter::INTRA_FRAME)?;
+        let (cur_oh, h0, h1) = (
+            inter.tile.current_order_hint,
+            inter.tile.order_hints.get(refs.0).copied().flatten(),
+            inter.tile.order_hints.get(refs.1).copied().flatten(),
+        );
+        let (Some(h0), Some(h1)) = (h0, h1) else {
+            return Ok(false);
+        };
+        if h0 == splot_core::headers::frame::RESTRICTED_ORDER_HINT
+            || h1 == splot_core::headers::frame::RESTRICTED_ORDER_HINT
+        {
+            return Ok(false);
+        }
+        let (Ok(cur), Ok(o0), Ok(o1)) =
+            (i32::try_from(cur_oh), i32::try_from(h0), i32::try_from(h1))
+        else {
+            return Ok(false);
+        };
+        let (d0, d1) = (
+            splot_core::headers::frame::get_relative_dist(cur, o0),
+            splot_core::headers::frame::get_relative_dist(cur, o1),
+        );
+        if (d0 <= 0) == (d1 <= 0) {
+            return Ok(false);
+        }
+        self.samples.bilinear_opfl_active(
+            inter.tile.lists(),
+            rect,
+            refs,
+            mvs,
+            [d0, d1],
+            min_sad_quarter,
+        )
+    }
+
+    /// Detailed refinement flags `(reads_optflow, reads_refinemv, use_optflow,
+    /// use_refinemv)` including inferred `use_refinemv` (§ 5.20.7.17).
+    pub(crate) fn compound_refinement_detail(
+        &mut self,
+        leaf: &LeafBlock,
+        modes: CompoundModes,
+    ) -> Result<(bool, bool, bool, bool)> {
         let plain = CompoundModes {
             optflow: false,
             refinemv: false,
@@ -459,6 +518,7 @@ impl IntraTileSyntax {
             refinement.reads_optflow,
             refinement.refinemv_selector.is_some(),
             refinement.use_optflow,
+            refinement.use_refinemv(),
         ))
     }
 

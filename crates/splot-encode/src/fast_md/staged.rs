@@ -5,14 +5,12 @@
 
 use splot_recon::InterpolationFilter;
 
-use super::compound::{
-    analytic_jmvd_seed, eval_compound_blend_rd, eval_fast_interintra, price_inter_bits,
-    refine_compound_mvs,
-};
+use super::compound::{analytic_jmvd_seed, eval_fast_interintra, refine_compound_mvs};
 use super::intra::{
     IntraRates, PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
     score_intra_modes, try_intrabc_leaf, widen_intra_modes,
 };
+use super::refine;
 use super::{BlockCosts, FastMdInputs, single_inter_modes, tip_satd, trace_estimated};
 use crate::encoder_syntax::{
     Bawp, CompoundMode, CompoundModes, CompoundType, InterPrediction, IntraTileSyntax, LeafBlock,
@@ -107,7 +105,7 @@ impl Slots {
         if satd >= also && last.is_some_and(|last| satd >= last.cost) {
             return Ok(u64::MAX);
         }
-        let bits = price_inter_bits(syntax, leaf, pred, fallback_bits)?;
+        let bits = refine::price_inter_bits(syntax, leaf, pred, fallback_bits)?;
         let cost = satd.saturating_add(rate_scale * motion.bits_cost(bits));
         let choice = LeafChoice::inter(pred);
         if let Some((trace, lambda)) = trace {
@@ -628,13 +626,20 @@ fn inter_shortlist(
                 blend: CompoundType::default(),
             };
 
+            let refine_type = coder.opfl_refine_type;
             let mut score_comp = |syntax: &mut IntraTileSyntax,
                                   (costs, slots): (&mut BlockCosts<'_>, &mut Slots),
                                   comp: CompoundModes,
                                   mvs: [MotionVector; 2]|
              -> crate::tile_writer::Result<()> {
                 let pred = InterPrediction::Compound(comp);
-                let satd = costs.average_satd(syntax, [(r0, mvs[0]), (r1, mvs[1])])?;
+                let refine_all = refine::refine_all_active(syntax, leaf, comp, mvs, refine_type)?;
+                let satd =
+                    if refine_all && let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
+                        satd
+                    } else {
+                        costs.average_satd(syntax, [(r0, mvs[0]), (r1, mvs[1])])?
+                    };
                 let cost = Slots::push_inter(
                     &mut slots.best_comp,
                     Some(&mut slots.second_comp),
@@ -877,11 +882,49 @@ fn inter_shortlist(
         }) = slots.best_comp
             && let Some(InterPrediction::Compound(best_comp)) = choice.inter_pred()
         {
-            let mut try_comp = |syntax: &mut IntraTileSyntax,
-                                slots: &mut Slots,
-                                cand: CompoundModes|
-             -> crate::tile_writer::Result<()> {
-                let pred = InterPrediction::Compound(cand);
+            if (inputs.preset.opfl || inputs.preset.opfl_refine_choose || inputs.preset.refinemv)
+                && let Some(comp_mvs) = codable(
+                    syntax
+                        .inter_mvs(leaf, InterPrediction::Compound(best_comp))
+                        .map_err(Into::into),
+                )?
+            {
+                refine::eval_compound_refinements(
+                    syntax,
+                    leaf,
+                    best_comp,
+                    (comp_mvs, best_comp_satd, coder.opfl_refine_type),
+                    (
+                        inputs.preset.opfl || inputs.preset.opfl_refine_choose,
+                        inputs.preset.refinemv,
+                    ),
+                    |syntax, cand, satd| {
+                        Slots::push_inter(
+                            &mut slots.best_comp,
+                            Some(&mut slots.second_comp),
+                            (syntax, motion, leaf, rate_scale),
+                            coder.trace.as_mut().map(|t| (t, lambda)),
+                            InterPrediction::Compound(cand),
+                            (satd, 0),
+                            7,
+                        )?;
+                        Ok(())
+                    },
+                )?;
+            }
+
+            if inputs.preset.compound_types > 0
+                && best_comp_satd > (area >> 1)
+                && let Some(blend_cand) = refine::eval_compound_blend(
+                    syntax,
+                    motion,
+                    leaf,
+                    best_comp,
+                    (best_comp_satd, coder.opfl_refine_type),
+                    lambda,
+                )?
+            {
+                let pred = InterPrediction::Compound(blend_cand);
                 if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
                     Slots::push_inter(
                         &mut slots.best_comp,
@@ -893,57 +936,6 @@ fn inter_shortlist(
                         7,
                     )?;
                 }
-                Ok(())
-            };
-            if (inputs.preset.opfl || inputs.preset.refinemv)
-                && let Some((reads_opfl, reads_rmv, _)) = codable(
-                    syntax
-                        .compound_refinements(leaf, best_comp)
-                        .map_err(Into::into),
-                )?
-            {
-                for (ok, cand) in [
-                    (
-                        reads_opfl && inputs.preset.opfl,
-                        CompoundModes {
-                            optflow: true,
-                            ..best_comp
-                        },
-                    ),
-                    (
-                        reads_rmv && inputs.preset.refinemv,
-                        CompoundModes {
-                            refinemv: true,
-                            ..best_comp
-                        },
-                    ),
-                ] {
-                    if ok {
-                        try_comp(syntax, &mut slots, cand)?;
-                    }
-                }
-            }
-
-            if inputs.preset.compound_types > 0
-                && best_comp_satd > (area >> 1)
-                && let Some(blend) = eval_compound_blend_rd(
-                    syntax,
-                    motion,
-                    leaf,
-                    best_comp,
-                    (lambda, best_comp_satd),
-                )?
-            {
-                try_comp(
-                    syntax,
-                    &mut slots,
-                    CompoundModes {
-                        blend,
-                        optflow: false,
-                        refinemv: false,
-                        ..best_comp
-                    },
-                )?;
             }
         }
         if let Some(ScoredCandidate {

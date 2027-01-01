@@ -9,14 +9,20 @@
 use crate::encoder_syntax::{
     CompoundBound, CompoundQuery, EncoderReferences, JMVD_SCALE_MODES, tile_count,
 };
-use splot_core::headers::frame::{FrameHeaderCore, FrameType};
+use splot_core::headers::frame::{
+    FrameHeaderCore, FrameType, RESTRICTED_ORDER_HINT, get_relative_dist,
+};
 use splot_core::headers::sequence::SequenceHeader;
-use splot_recon::{BitDepth, PixelFormat};
 
 use super::*;
+use crate::Error;
 use crate::error::coding;
-use crate::frame::SourceFrame;
+use crate::fast_md::refine::{
+    low_residual_compound, price_inter_bits, refinement_geometry_ok, second_drl_safe,
+};
+use crate::frame::ByDepth;
 use crate::gop::{REFINE_ALL, REFINE_NONE, REFINE_SWITCHABLE};
+use crate::hme::FrameMotion;
 use crate::padded_source::Source;
 use crate::preset::PresetContext;
 use crate::tile_writer::KeyFrameTileWriter;
@@ -83,8 +89,27 @@ impl TrialCoder<'_, '_> {
         else {
             return none();
         };
-        let refined_sse = if self.coder.opfl_refine_type == REFINE_ALL {
-            self.refined_sse(leaf, trial)?
+        let (reads_rmv, use_opfl, use_rmv) = match codable(
+            self.syntax
+                .compound_refinement_detail(leaf, base)
+                .map_err(Into::into),
+        )? {
+            Some((_, rmv, opfl, inf_rmv)) => (rmv, opfl, inf_rmv),
+            None => (false, false, false),
+        };
+        let inferred_rmv = use_rmv && !reads_rmv;
+        let query_filter = if inferred_rmv {
+            InterpolationFilter::EightTapSharp
+        } else {
+            base.filter
+        };
+        let typed_base = CompoundModes {
+            filter: query_filter,
+            ..base
+        };
+        let refined_sse = if (self.coder.opfl_refine_type == REFINE_ALL && use_opfl) || inferred_rmv
+        {
+            prediction_sse(self.syntax, leaf, typed_base)?
         } else {
             None
         };
@@ -102,7 +127,7 @@ impl TrialCoder<'_, '_> {
         let query = CompoundQuery {
             rect: leaf_rect(leaf)?,
             lists: [(base.refs.0, mvs[0]), (base.refs.1, mvs[1])],
-            filter: base.filter,
+            filter: query_filter,
             types,
             bound: match (refined_sse, optflow_sse) {
                 (Some(sse), _) => CompoundBound::Refined(sse),
@@ -116,13 +141,19 @@ impl TrialCoder<'_, '_> {
         };
         let costs = self.syntax.compound_costs(&query)?;
         #[cfg(test)]
-        self.count_typed(leaf, base, &query, costs.bound)?;
+        self.count_typed(leaf, typed_base, &query, costs.bound)?;
         let mut out = empty();
         for (cost, blend) in costs.types.into_iter().flatten() {
-            out.push((cost, CompoundModes { blend, ..base }))
-                .ok_or(TileWriterError::Shape(
-                    "more compound type families than variant slots",
-                ))?;
+            out.push((
+                cost,
+                CompoundModes {
+                    blend,
+                    ..typed_base
+                },
+            ))
+            .ok_or(TileWriterError::Shape(
+                "more compound type families than variant slots",
+            ))?;
         }
         Ok((costs.bound, out))
     }
@@ -161,34 +192,43 @@ impl TrialCoder<'_, '_> {
         Ok(())
     }
 
-    /// The luma squared error of the decoder's prediction of `trial` when the
-    /// decoder refines it with optical flow (`REFINE_ALL`), `None` otherwise.
-    fn refined_sse(&mut self, leaf: &LeafBlock, trial: CompoundModes) -> Result<Option<u64>> {
-        let refinements = self.syntax.compound_refinements(leaf, trial);
-        if !codable(refinements.map_err(Into::into))?.is_some_and(|(.., refined)| refined) {
-            return Ok(None);
-        }
-        prediction_sse(self.syntax, leaf, trial)
-    }
-
     /// For `trial` on a `REFINE_SWITCHABLE` leaf that reads `use_optflow`, the
-    /// shortlist cost (luma SATD plus mode rate) and the luma squared error of
-    /// the decoder's prediction with `use_optflow = 1`; `None` otherwise or
-    /// when not codable.
+    /// shortlist cost (luma SATD plus mode/filter rate) and the luma squared
+    /// error of the decoder's prediction with `use_optflow = 1` and
+    /// `EightTapSharp`; `None` otherwise or when filtered out.
     pub(super) fn switchable_optflow(
         &mut self,
         leaf: &LeafBlock,
         motion: &MotionSearch,
         trial: CompoundModes,
     ) -> Result<Option<(u64, u64)>> {
+        if !second_drl_safe(trial) {
+            return Ok(None);
+        }
         let refinements = self.syntax.compound_refinements(leaf, trial);
         if !codable(refinements.map_err(Into::into))?
             .is_some_and(|(reads_optflow, ..)| reads_optflow)
         {
             return Ok(None);
         }
+        let Some(mvs) = codable(
+            self.syntax
+                .inter_mvs(leaf, InterPrediction::Compound(trial))
+                .map_err(Into::into),
+        )?
+        else {
+            return Ok(None);
+        };
+        if !refinement_geometry_ok(leaf, trial, mvs, false)?
+            || !self
+                .syntax
+                .opfl_bilinear_active(leaf, trial.refs, mvs, false)?
+        {
+            return Ok(None);
+        }
         let prediction = InterPrediction::Compound(CompoundModes {
             optflow: true,
+            filter: InterpolationFilter::EightTapSharp,
             ..trial
         });
         let blocks = self.syntax.luma_prediction(leaf, prediction);
@@ -196,13 +236,13 @@ impl TrialCoder<'_, '_> {
             return Ok(None);
         };
         let satd = self.syntax.samples.blocks_satd(&blocks)?;
+        let dims = leaf.dimensions()?;
+        if low_residual_compound(self.syntax, satd, (dims.0 * dims.1) as u64)? {
+            return Ok(None);
+        }
         let sse = self.syntax.samples.blocks_sse(&blocks)?;
-        let mut sink = RateSink::adapting();
-        self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
-        Ok(Some((
-            satd + motion.satd_bits_cost(leaf.dimensions()?, sink.bits),
-            sse,
-        )))
+        let bits = price_inter_bits(self.syntax, leaf, prediction, 8)?;
+        Ok(Some((satd + motion.satd_bits_cost(dims, bits), sse)))
     }
 
     fn same_ref_best_single(
@@ -703,9 +743,6 @@ impl TrialCoder<'_, '_> {
 /// The compound shortlist prices the syntax of this many times as many of
 /// its lowest-SATD candidates as it keeps.
 const PRICED_COMPOUND_SHARE: usize = 2;
-/// A `use_refinemv` variant wins only below this percentage of the cost of
-/// the best other variant.
-const REFINEMV_MARGIN_PCT: u64 = 97;
 
 /// The shortlist cost `cost` of a compound candidate scaled by the ratio of
 /// the blend RD score `best` of its best compound type to that of its average,
@@ -860,6 +897,13 @@ impl<'a> TrialCoder<'a, '_> {
                         CompoundMode::NewNear,
                     ] {
                         trials.push(modes(mode, [0; 2], [first, second]));
+                    }
+                    if self.coder.opfl_refine_type == REFINE_SWITCHABLE
+                        && self.preset.compound_candidates >= 2
+                    {
+                        for drl in 1..self.syntax.drl_count().min(3) {
+                            trials.push(modes(CompoundMode::NearNew, [drl, drl], [first, second]));
+                        }
                     }
                     if self.preset.jmvd_scales > 1 {
                         self.push_refined_joint_new(
@@ -1102,10 +1146,9 @@ impl<'a> TrialCoder<'a, '_> {
         let mut priced = Vec::with_capacity(ranked.len());
         for (mut cost, _, trial) in ranked {
             if !rate_aware {
-                let mut sink = RateSink::adapting();
-                self.syntax
-                    .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)?;
-                cost += motion.satd_bits_cost(dims, sink.bits);
+                let bits =
+                    price_inter_bits(self.syntax, leaf, InterPrediction::Compound(trial), 8)?;
+                cost += motion.satd_bits_cost(dims, bits);
             }
             let optflow_sse = if self.preset.optflow_typed_rank
                 && self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
@@ -1339,26 +1382,58 @@ impl<'a> TrialCoder<'a, '_> {
         trial: CompoundModes,
         typed: &[(i64, CompoundModes)],
     ) -> Result<(CompoundModes, Option<CompoundModes>)> {
-        let mut variants = [trial; 7];
+        let dims = leaf.dimensions()?;
+        let area = (dims.0 * dims.1) as u64;
+        let base_pred = InterPrediction::Compound(trial);
+        let base_satd = luma_prediction_satd(self.syntax, leaf, base_pred)?;
+        let mvs = codable(self.syntax.inter_mvs(leaf, base_pred).map_err(Into::into))?
+            .unwrap_or(trial.mvs);
+        let mut variants = [trial; 8];
         let mut len = 1;
-        if self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE || self.preset.refinemv {
-            let (reads_optflow, ..) = self.syntax.compound_refinements(leaf, trial)?;
-            if reads_optflow {
-                variants[len] = CompoundModes {
-                    optflow: true,
-                    ..trial
-                };
-                len += 1;
-            }
-            let base = len;
-            for index in 0..base {
-                let variant = variants[index];
-                if self.syntax.compound_refinements(leaf, variant)?.1 {
-                    variants[len] = CompoundModes {
-                        refinemv: true,
-                        ..variant
+        let refine_eligible = refinement_geometry_ok(leaf, trial, mvs, false)?
+            && !matches!(base_satd, Some(s) if low_residual_compound(self.syntax, s, area)?);
+        if refine_eligible
+            && (self.coder.opfl_refine_type == REFINE_SWITCHABLE || self.preset.refinemv)
+        {
+            if self.coder.opfl_refine_type == REFINE_SWITCHABLE {
+                let (reads_optflow, ..) = self.syntax.compound_refinements(leaf, trial)?;
+                if reads_optflow {
+                    let optfl_cand = CompoundModes {
+                        optflow: true,
+                        filter: InterpolationFilter::EightTapSharp,
+                        ..trial
                     };
-                    len += 1;
+                    let opfl_mvs = if second_drl_safe(trial) {
+                        Some(mvs)
+                    } else {
+                        codable(
+                            self.syntax
+                                .inter_mvs(leaf, InterPrediction::Compound(optfl_cand))
+                                .map_err(Into::into),
+                        )?
+                    };
+                    if let Some(opfl_mvs) = opfl_mvs
+                        && self
+                            .syntax
+                            .opfl_bilinear_active(leaf, trial.refs, opfl_mvs, false)?
+                    {
+                        variants[len] = optfl_cand;
+                        len += 1;
+                    }
+                }
+            }
+            if self.preset.refinemv && dims.0.max(dims.1) >= 16 {
+                let base = len;
+                for index in 0..base {
+                    let variant = variants[index];
+                    if self.syntax.compound_refinements(leaf, variant)?.1 {
+                        variants[len] = CompoundModes {
+                            refinemv: true,
+                            filter: InterpolationFilter::EightTapSharp,
+                            ..variant
+                        };
+                        len += 1;
+                    }
                 }
             }
         }
@@ -1371,31 +1446,30 @@ impl<'a> TrialCoder<'a, '_> {
         if len == 1 {
             return Ok((trial, None));
         }
-        let dims = leaf.dimensions()?;
         let mut best_unmasked: Option<(u64, CompoundModes, u64, Bits)> = None;
         let mut best_masked: Option<(u64, CompoundModes, u64, Bits)> = None;
-        for &variant in &variants[..len] {
+        for (idx, &variant) in variants[..len].iter().enumerate() {
             let prediction = InterPrediction::Compound(variant);
-            let Some(satd) = luma_prediction_satd(self.syntax, leaf, prediction)? else {
-                continue;
-            };
-            let mut sink = RateSink::adapting();
-            self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
-            self.syntax
-                .price_interp_filter(leaf, prediction, &mut sink)?;
-            let cost = satd + motion.satd_bits_cost(dims, sink.bits);
-            let cost = if variant.refinemv {
-                cost.saturating_mul(100) / REFINEMV_MARGIN_PCT
+            let satd = if idx == 0 {
+                match base_satd {
+                    Some(s) => s,
+                    None => continue,
+                }
             } else {
-                cost
+                let Some(s) = luma_prediction_satd(self.syntax, leaf, prediction)? else {
+                    continue;
+                };
+                s
             };
+            let bits = price_inter_bits(self.syntax, leaf, prediction, 8)?;
+            let cost = satd + motion.satd_bits_cost(dims, bits);
             let slot = if matches!(variant.blend, CompoundType::Average { .. }) {
                 &mut best_unmasked
             } else {
                 &mut best_masked
             };
             if slot.is_none_or(|(best_cost, ..)| cost < best_cost) {
-                *slot = Some((cost, variant, satd, sink.bits));
+                *slot = Some((cost, variant, satd, bits));
             }
         }
         let (first, second) = match (best_unmasked, best_masked) {
@@ -1553,21 +1627,142 @@ fn prediction_sse(
     Ok(Some(syntax.samples.blocks_sse(&blocks)?))
 }
 
+/// Maximum number of `16x16` blocks sampled across a frame for `choose_opfl_refine_type`.
+const OPFL_PROBE_CAP: usize = 96;
+
+/// Signed order-hint distance `[d0, d1]` and whether `opfl_allowed_for_refs` holds for `pair`.
+fn pair_opfl_distances(
+    core: &FrameHeaderCore,
+    references: &EncoderReferences,
+    (slot0, slot1): (usize, usize),
+    frame_dims: (u32, u32),
+) -> Option<[i32; 2]> {
+    if core.frame_type == Some(FrameType::Switch) {
+        return None;
+    }
+    let cur_oh = i32::try_from(core.order_hint?).ok()?;
+    let view = references.header_view();
+    let (f0, f1) = (view.valid_facts(slot0)?, view.valid_facts(slot1)?);
+    if f0.order_hint == RESTRICTED_ORDER_HINT
+        || f1.order_hint == RESTRICTED_ORDER_HINT
+        || (f0.width, f0.height) != frame_dims
+        || (f1.width, f1.height) != frame_dims
+    {
+        return None;
+    }
+    let (h0, h1) = (
+        i32::try_from(f0.order_hint).ok()?,
+        i32::try_from(f1.order_hint).ok()?,
+    );
+    let (d0, d1) = (get_relative_dist(cur_oh, h0), get_relative_dist(cur_oh, h1));
+    ((d0 <= 0) != (d1 <= 0)).then_some([d0, d1])
+}
+
+/// Tier-0 instant eligibility check for `choose_opfl_refine_type` before allocating probe tiles.
+#[cold]
+#[inline(never)]
+pub(crate) fn opfl_refs_allowed(
+    core: &FrameHeaderCore,
+    references: &EncoderReferences,
+    open_loop: &[Option<std::sync::Arc<FrameMotion>>],
+    (preset, luma_size): (&PresetParams, splot_recon::PlaneSize),
+) -> bool {
+    if core.frame_type == Some(FrameType::Switch) || preset.compound_candidates == 0 {
+        return false;
+    }
+    let Some(inter) = core.inter.as_ref() else {
+        return false;
+    };
+    let Some(num_refs) = inter.num_total_refs.and_then(|n| usize::try_from(n).ok()) else {
+        return false;
+    };
+    let (Ok(fw), Ok(fh)) = (
+        u32::try_from(luma_size.width()),
+        u32::try_from(luma_size.height()),
+    ) else {
+        return false;
+    };
+    let dims = (fw, fh);
+    let mut eligible_mask = 0u16;
+    let count = num_refs.min(inter.ref_frame_idx.len());
+    for i in 0..count {
+        for j in 0..count {
+            let (s0, s1) = (
+                inter.ref_frame_idx[i] as usize,
+                inter.ref_frame_idx[j] as usize,
+            );
+            if pair_opfl_distances(core, references, (s0, s1), dims).is_some() {
+                eligible_mask |= (1u16 << i) | (1u16 << j);
+            }
+        }
+    }
+    if eligible_mask == 0 {
+        return false;
+    }
+    if open_loop.is_empty() {
+        return true;
+    }
+    let mut all_present = true;
+    let mut any_motion = false;
+    for r in 0..count.min(16) {
+        if (eligible_mask >> r) & 1 == 0 {
+            continue;
+        }
+        let Some(fm) = open_loop.get(r).and_then(|opt| opt.as_ref()) else {
+            all_present = false;
+            break;
+        };
+        if fm.blocks(1).1.iter().any(|m| m.sad != 0 || m.mv != [0, 0]) {
+            any_motion = true;
+            break;
+        }
+    }
+    !all_present || any_motion
+}
+
+/// Open-loop `16x16` motion-vector seed pair when both references exist in `motion`.
+fn open_loop_seed_pair(
+    motion: Option<&MotionSearch>,
+    (r0, r1): (usize, usize),
+    (left, top): (usize, usize),
+) -> Option<[MotionVector; 2]> {
+    let ol = motion?.open_loop();
+    let lookup = |r: usize| {
+        let fm = ol.get(r)?.as_ref()?;
+        let (cols, blocks) = fm.blocks(1);
+        let idx = (top / 16) * cols + (left / 16);
+        let m = blocks.get(idx)?;
+        Some(MotionVector {
+            row: i32::from(m.mv[1]) * 8,
+            col: i32::from(m.mv[0]) * 8,
+        })
+    };
+    Some([lookup(r0)?, lookup(r1)?])
+}
+
 /// Chooses `opfl_refine_type` (§ 5.18.3.2) for an eligible inter frame with a
-/// frame-level probe heuristic: samples bidirectional `NEW_NEWMV` blocks over
-/// up to the two closest `use_optflow`-eligible reference pairs with and
-/// without optical flow against `source`, and compares `RdCost` across
-/// `REFINE_NONE`, `REFINE_SWITCHABLE` (priced by § 8.2.6 per-tile adaptive
-/// binary CDF bits), and `REFINE_ALL`.
+/// budgeted `<= 96`-block Bilinear/OPFL probe reusing tile 0's `probe_writer`
+/// and the frame's shared `MotionSearch`: seeds from `open_loop` or
+/// `near_near_mvs`, gates OPFL via AV2 § 7.13.3.8 Bilinear `SAD(p0, p1)` and
+/// zero-delta checks, and arbitrates `NONE`/`SWITCHABLE`/`ALL` with hysteresis.
 #[cold]
 #[inline(never)]
 pub(crate) fn choose_opfl_refine_type(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
     references: &EncoderReferences,
-    source: &SourceFrame,
-    (chroma, bit_depth, qindex): (PixelFormat, BitDepth, u32),
-    (preset, context, cancel): (&PresetParams, PresetContext, &crate::cancel::CancelToken),
+    (probe_writer, padded, motion_search): (
+        &mut KeyFrameTileWriter,
+        &Source,
+        Option<&MotionSearch>,
+    ),
+    (preset, _context, lambda, _luma_size, cancel): (
+        &PresetParams,
+        PresetContext,
+        Lambda,
+        splot_recon::PlaneSize,
+        &crate::cancel::CancelToken,
+    ),
 ) -> crate::Result<u8> {
     if core.frame_type == Some(FrameType::Switch)
         || core.inter.is_none()
@@ -1575,93 +1770,106 @@ pub(crate) fn choose_opfl_refine_type(
     {
         return Ok(REFINE_NONE);
     }
-    let initial = references
-        .frame_start(core)
-        .map_err(coding("initial CDFs"))?;
-    let lambda = Lambda::from_qindex(qindex, bit_depth)
-        .map_err(coding("lambda"))?
-        .with_scale_pct(u16::from(preset.lambda_pct));
-    let mut padded = None;
-    let mut motion = None;
+    let Some(motion_search) = motion_search else {
+        return Ok(REFINE_NONE);
+    };
+    let tiles = tile_count(core);
+    let extra_start = (tiles > 1)
+        .then(|| references.frame_start(core).map_err(coding("initial CDFs")))
+        .transpose()?;
     let mut none_sse = 0u64;
     let mut all_sse = 0u64;
     let mut switch_sse = 0u64;
     let mut switch_bits = Bits(0);
-    let mut probed = 0u32;
-    let mut eligible_pairs: Option<Vec<(usize, usize)>> = None;
+    let mut probed = 0usize;
+    let mut opfl_wins = 0usize;
     let mut nodes = Vec::new();
     let mut seeds0 = Vec::new();
     let mut seeds1 = Vec::new();
-    for tile in 0..tile_count(core) {
+    let mut extra_writer;
+    for tile in 0..tiles {
+        let remaining = OPFL_PROBE_CAP.saturating_sub(probed);
+        if remaining == 0 {
+            break;
+        }
+        let tile_cap = remaining.div_ceil((tiles - tile).max(1));
         cancel.check()?;
         let mut tile_rate = OpflSwitchRate::default();
-        let mut writer = KeyFrameTileWriter::with_start(sequence, core, references, &initial, tile)
-            .map_err(coding("tile setup"))?;
-        let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-        let padded =
-            padded.get_or_insert_with(|| Source::for_tile(source, chroma, writer.syntax()));
-        let samples = &mut writer.syntax_mut().samples;
-        samples.set_source(padded).map_err(coding("tile source"))?;
-        if motion.is_none() {
-            motion = MotionSearch::new_cached(
-                writer.syntax(),
-                padded,
-                (preset, context),
-                lambda,
-                Vec::new(),
-                Some(references),
-            )
-            .map_err(coding("motion search"))?;
-        }
-        let Some(motion_search) = motion.as_ref() else {
-            return Ok(REFINE_NONE);
+        let writer: &mut KeyFrameTileWriter = if tile == 0 {
+            probe_writer
+        } else {
+            let initial = extra_start.as_ref().ok_or(Error::Unsupported {
+                what: "missing initial CDFs for multi-tile OPFL probe",
+            })?;
+            extra_writer =
+                KeyFrameTileWriter::with_start(sequence, core, references, initial, tile)
+                    .map_err(coding("tile setup"))?;
+            &mut extra_writer
         };
+        writer
+            .syntax_mut()
+            .samples
+            .set_source(padded)
+            .map_err(coding("tile source"))?;
+        let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
         let probe4 = if mi_rows >= 4 && mi_cols >= 4 { 4 } else { 2 };
         let step4 = if mi_rows.max(mi_cols) >= 64 {
             16
         } else {
             probe4
         };
+        let grid_est = (mi_rows / step4).max(1) * (mi_cols / step4).max(1) / tiles.max(1);
+        let stride = grid_est.div_ceil(tile_cap.max(1)).max(1);
+        let mut seen = 0usize;
+        let mut tile_probed = 0usize;
         writer
             .probe_superblocks(|syntax, root| {
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || tile_probed >= tile_cap {
                     return Ok(());
                 }
                 nodes.clear();
                 collect_probe_nodes(syntax, root, (mi_rows, mi_cols, probe4, step4), &mut nodes)?;
                 for &node in &nodes {
-                    if cancel.is_cancelled() {
+                    if cancel.is_cancelled() || tile_probed >= tile_cap {
                         return Ok(());
+                    }
+                    let slot = seen;
+                    seen += 1;
+                    if !slot.is_multiple_of(stride) {
+                        continue;
                     }
                     let leaf = syntax.leaf(node)?;
                     if !syntax.compound_allowed(&leaf) {
                         continue;
                     }
-                    let pairs = if let Some(pairs) = eligible_pairs.as_deref() {
-                        pairs
-                    } else {
-                        let found = opfl_pairs(syntax, &leaf)?;
-                        if found.is_empty() {
-                            continue;
-                        }
-                        eligible_pairs.insert(found).as_slice()
-                    };
+                    let pairs = opfl_pairs(syntax, &leaf)?;
+                    if pairs.is_empty() {
+                        continue;
+                    }
                     let rect = leaf_rect(&leaf)?;
+                    let area = (rect.2 * rect.3) as u64;
                     let mut best_plain_sse: Option<u64> = None;
                     let mut best_opfl_sse: Option<u64> = None;
-                    for &pair in pairs {
-                        let near = syntax.near_near_mvs(&leaf, pair)?;
-                        seeds0.clear();
-                        seeds1.clear();
-                        for &(_, mvs) in &near {
-                            seeds0.push(mvs[0]);
-                            seeds1.push(mvs[1]);
-                        }
-                        let pred0 = seeds0.first().copied().unwrap_or_default();
-                        let pred1 = seeds1.first().copied().unwrap_or_default();
-                        let mv0 = motion_search.search(syntax, pair.0, rect, &seeds0, pred0)?;
-                        let mv1 = motion_search.search(syntax, pair.1, rect, &seeds1, pred1)?;
-                        let base = probe_compound_modes(pair, [mv0, mv1]);
+                    for pair in pairs {
+                        let ol = open_loop_seed_pair(Some(motion_search), pair, (rect.0, rect.1));
+                        let mvs = if let Some(mvs) = ol {
+                            mvs
+                        } else {
+                            let near = syntax.near_near_mvs(&leaf, pair)?;
+                            seeds0.clear();
+                            seeds1.clear();
+                            for &(_, pair_mvs) in &near {
+                                seeds0.push(pair_mvs[0]);
+                                seeds1.push(pair_mvs[1]);
+                            }
+                            let pred0 = seeds0.first().copied().unwrap_or_default();
+                            let pred1 = seeds1.first().copied().unwrap_or_default();
+                            [
+                                motion_search.search(syntax, pair.0, rect, &seeds0, pred0)?,
+                                motion_search.search(syntax, pair.1, rect, &seeds1, pred1)?,
+                            ]
+                        };
+                        let base = probe_compound_modes(pair, mvs);
                         let Some(InterPrediction::Compound(plain)) = codable(snap_prediction(
                             syntax,
                             &leaf,
@@ -1679,45 +1887,67 @@ pub(crate) fn choose_opfl_refine_type(
                         {
                             continue;
                         }
-                        let refined = CompoundModes {
-                            optflow: true,
-                            filter: InterpolationFilter::EightTapSharp,
-                            mvs: [
-                                motion_search.polish_subpel_filter(
-                                    syntax,
-                                    pair.0,
-                                    rect,
-                                    (plain.mvs[0], pred0),
-                                    InterpolationFilter::EightTapSharp,
-                                    syntax.mv_step(),
-                                )?,
-                                motion_search.polish_subpel_filter(
-                                    syntax,
-                                    pair.1,
-                                    rect,
-                                    (plain.mvs[1], pred1),
-                                    InterpolationFilter::EightTapSharp,
-                                    syntax.mv_step(),
-                                )?,
-                            ],
-                            ..plain
+                        let Some(plain_sse) = prediction_sse(syntax, &leaf, plain)? else {
+                            continue;
                         };
-                        if let (Some(plain_sse), Some(opfl_sse)) = (
-                            prediction_sse(syntax, &leaf, plain)?,
-                            prediction_sse(syntax, &leaf, refined)?,
-                        ) {
-                            best_plain_sse =
-                                Some(best_plain_sse.map_or(plain_sse, |b| b.min(plain_sse)));
-                            best_opfl_sse =
-                                Some(best_opfl_sse.map_or(opfl_sse, |b| b.min(opfl_sse)));
-                        }
+                        let shift2 = match syntax.reference_luma()? {
+                            ByDepth::Eight(_) => 0,
+                            ByDepth::Ten(_) => 4,
+                        };
+                        let low_residual = (plain_sse >> shift2) <= (area >> 4);
+                        let probe_opfl = !low_residual
+                            && syntax.opfl_bilinear_active(&leaf, pair, plain.mvs, true)?;
+                        let opfl_sse = if probe_opfl {
+                            let pred0 = if ol.is_some() {
+                                plain.mvs[0]
+                            } else {
+                                seeds0.first().copied().unwrap_or_default()
+                            };
+                            let pred1 = if ol.is_some() {
+                                plain.mvs[1]
+                            } else {
+                                seeds1.first().copied().unwrap_or_default()
+                            };
+                            let refined = CompoundModes {
+                                optflow: true,
+                                filter: InterpolationFilter::EightTapSharp,
+                                mvs: [
+                                    motion_search.polish_subpel_filter(
+                                        syntax,
+                                        pair.0,
+                                        rect,
+                                        (plain.mvs[0], pred0),
+                                        InterpolationFilter::EightTapSharp,
+                                        syntax.mv_step(),
+                                    )?,
+                                    motion_search.polish_subpel_filter(
+                                        syntax,
+                                        pair.1,
+                                        rect,
+                                        (plain.mvs[1], pred1),
+                                        InterpolationFilter::EightTapSharp,
+                                        syntax.mv_step(),
+                                    )?,
+                                ],
+                                ..plain
+                            };
+                            prediction_sse(syntax, &leaf, refined)?.unwrap_or(plain_sse)
+                        } else {
+                            plain_sse
+                        };
+                        best_plain_sse =
+                            Some(best_plain_sse.map_or(plain_sse, |b| b.min(plain_sse)));
+                        best_opfl_sse = Some(best_opfl_sse.map_or(opfl_sse, |b| b.min(opfl_sse)));
                     }
                     if let (Some(plain_sse), Some(opfl_sse)) = (best_plain_sse, best_opfl_sse) {
+                        let wins = opfl_sse < plain_sse;
+                        opfl_wins += usize::from(wins);
                         none_sse = none_sse.saturating_add(plain_sse);
                         all_sse = all_sse.saturating_add(opfl_sse);
                         switch_sse = switch_sse.saturating_add(plain_sse.min(opfl_sse));
-                        switch_bits += tile_rate.record(opfl_sse < plain_sse);
+                        switch_bits += tile_rate.record(wins);
                         probed += 1;
+                        tile_probed += 1;
                     }
                 }
                 Ok(())
@@ -1725,7 +1955,7 @@ pub(crate) fn choose_opfl_refine_type(
             .map_err(coding("OPFL refine choice"))?;
         cancel.check()?;
     }
-    if probed == 0 {
+    if probed == 0 || (opfl_wins * 100) < probed * 12 {
         return Ok(REFINE_NONE);
     }
     let none_cost = RdCost {
@@ -1743,9 +1973,10 @@ pub(crate) fn choose_opfl_refine_type(
         rate: Bits::whole(1) + switch_bits,
     }
     .cost(lambda);
-    if none_cost <= all_cost && none_cost <= switch_cost {
-        Ok(REFINE_NONE)
-    } else if all_cost <= switch_cost {
+    if all_cost.min(switch_cost) * 200 >= none_cost * 199 {
+        return Ok(REFINE_NONE);
+    }
+    if all_cost <= switch_cost {
         Ok(REFINE_ALL)
     } else {
         Ok(REFINE_SWITCHABLE)

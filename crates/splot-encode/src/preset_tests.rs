@@ -181,6 +181,11 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.df_sub_pu <= slow.df_sub_pu);
         assert!(fast.inter_ist_trials <= slow.inter_ist_trials);
         assert!(fast.tip <= slow.tip);
+        assert!(fast.opfl <= slow.opfl);
+        assert!(fast.opfl_refine_choose <= slow.opfl_refine_choose);
+        assert!(fast.optflow_typed_rank <= slow.optflow_typed_rank);
+        assert!(fast.refinemv <= slow.refinemv);
+        assert!(fast.tip_refinemv <= slow.tip_refinemv);
         assert!(fast.warp <= slow.warp);
         assert!(fast.global_motion <= slow.global_motion);
         assert!(fast.global_motion_predict <= slow.global_motion_predict);
@@ -988,4 +993,16 @@ fn rejects_out_of_range_preset() {
         Preset::new(Preset::MAX + 1),
         Err(Error::InvalidPreset { preset: 11 })
     ));
+}
+
+/// `SCREEN_PRESETS` explicitly pins optical-flow selection fields rather than
+/// silently inheriting `PRESETS[3]` or `PRESETS[9]`.
+#[test]
+fn screen_presets_keep_explicit_opfl_policy() {
+    for (i, row) in SCREEN_PRESETS.iter().enumerate() {
+        assert!(!row.opfl_refine_all, "p{i}");
+        assert_eq!(row.opfl_refine_choose, i < 7, "p{i}");
+        assert_eq!(row.optflow_typed_rank, i < 7, "p{i}");
+        assert_eq!(row.opfl, i < 10, "p{i}");
+    }
 }

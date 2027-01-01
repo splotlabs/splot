@@ -11,6 +11,7 @@ mod compound;
 mod first_pass;
 mod intra;
 mod partition;
+pub(crate) mod refine;
 mod residual_model;
 mod screen_tree;
 mod staged;
@@ -468,7 +469,17 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
             FastLevels::Mask(Box::new(
                 first_pass
                     .get_or_insert_with(|| FirstPass::new(bit_depth))
-                    .split_mask(writer.syntax_mut(), lambda, inputs.motion, rect, presets)
+                    .split_mask(
+                        writer.syntax_mut(),
+                        lambda,
+                        inputs.motion,
+                        rect,
+                        (
+                            inputs.preset,
+                            inputs.context,
+                            coder.opfl_refine_type != crate::gop::REFINE_NONE,
+                        ),
+                    )
                     .map_err(coding("first partition pass"))?,
             ))
         } else {

@@ -677,3 +677,323 @@ fn avm_decodes_switchable_optflow_typed_rank_like_splot() {
         );
     }
 }
+
+/// Collects `(compound, optflow, refinemv, blended)` committed block counts from
+/// encoding 8 panning frames with `cfg` + `overrides`.
+fn traced_compound_counts(
+    cfg: &Config,
+    overrides: &[(&str, &str)],
+    frame_fn: impl Fn(&Config, u32) -> crate::SourceFrame,
+) -> (usize, usize, usize, usize, usize) {
+    let mut cfg = cfg.clone();
+    cfg.preset_overrides
+        .extend(overrides.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())));
+    let mut encoder = crate::Encoder::new(cfg.clone()).unwrap();
+    encoder.start_decision_trace(
+        crate::trace::DecisionTraceRequest::new(0..8, usize::MAX, usize::MAX)
+            .with_kind(crate::trace::DecisionKind::CommittedBlocks),
+    );
+    for idx in 0..8 {
+        encoder.send_frame(frame_fn(&cfg, idx)).unwrap();
+    }
+    encoder.flush().unwrap();
+    while encoder.receive_packet().unwrap().is_some() {}
+    let (mut compound, mut optflow, mut refinemv, mut blended, mut near_near) = (0, 0, 0, 0, 0);
+    for event in encoder.take_decision_trace().unwrap().events {
+        if let crate::trace::DecisionEvent::Committed(node) = event
+            && let crate::trace::CommittedData::Block(leaf) = node.data
+            && let crate::trace::LeafPrediction::Inter(InterPrediction::Compound(modes)) =
+                leaf.prediction
+        {
+            compound += 1;
+            optflow += usize::from(modes.optflow);
+            refinemv += usize::from(modes.refinemv);
+            blended += usize::from(modes.blend != crate::encoder_syntax::CompoundType::default());
+            near_near += usize::from(
+                modes.mode == crate::encoder_syntax::CompoundMode::NearNear
+                    && !modes.optflow
+                    && !modes.refinemv,
+            );
+        }
+    }
+    (compound, optflow, refinemv, blended, near_near)
+}
+
+/// `REFINE_SWITCHABLE` keeps `NEAR_NEARMV`/`NEAR_NEWMV` second-DRL vectors exact
+/// and produces bit-exact decoded samples on single- and multi-threaded tiles.
+#[test]
+fn near_near_drl_guard_and_paired_drl_decode_cleanly() {
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        opfl: true,
+        opfl_refine_choose: false,
+        opfl_refine_all: false,
+        compound_candidates: 4,
+        compound_types: 0,
+        fast_md: crate::preset::Levels::all(0),
+        tip_output: 0,
+        ..fast_p6()
+    }));
+    let stream = |width: u32, height: u32, tiled: bool, threads: usize| {
+        let mut cfg = config(width, height, BitDepth::Eight, 6, 180);
+        if tiled {
+            cfg.tiles = TileLayout::Uniform {
+                cols_log2: 1,
+                rows_log2: 0,
+            };
+        }
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        super::carry::planned_stream_of(&cfg, coder, panning_frame, 180)
+    };
+    let (units, expected, cores, _) = stream(72, 40, false, 1);
+    assert!(
+        cores
+            .iter()
+            .filter_map(|core| core.inter.as_ref())
+            .any(|inter| inter.opfl_refine_type == Some(1))
+    );
+    assert_same_samples(&decode(&units), &expected, "near-near switchable");
+    let trace_cfg = config(72, 40, BitDepth::Eight, 6, 180);
+    let (compound, optflow, ..) = traced_compound_counts(
+        &trace_cfg,
+        &[
+            ("opfl", "true"),
+            ("opfl_refine_choose", "false"),
+            ("opfl_refine_all", "false"),
+            ("compound_candidates", "4"),
+            ("compound_types", "0"),
+            ("fast_md", "0"),
+            ("tip_output", "0"),
+        ],
+        panning_frame,
+    );
+    assert!(compound > 0 && optflow > 0, "{compound} {optflow}");
+    let (tiled1, tiled_expected, ..) = stream(136, 72, true, 1);
+    assert_same_samples(&decode(&tiled1), &tiled_expected, "tiled 1T");
+    assert!(stream(136, 72, true, 2).0 == tiled1, "2T parity");
+}
+
+/// `refinemv`, `implicit_mask`, and `compound_types` decode bit-exactly across
+/// `4:0:0` monochrome, `4:2:2` 8-bit, and `4:4:4` 10-bit streams.
+#[test]
+fn inferred_refinemv_implicit_mask_and_monochrome_decode_cleanly() {
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        opfl: true,
+        refinemv: true,
+        implicit_mask: true,
+        compound_candidates: 4,
+        compound_types: 2,
+        fast_md: crate::preset::Levels::all(0),
+        tip_output: 0,
+        ..fast_p6()
+    }));
+    let (compound, optflow, refinemv, _, near_near) = traced_compound_counts(
+        &config(72, 40, BitDepth::Eight, 6, 180),
+        &[
+            ("opfl", "true"),
+            ("refinemv", "true"),
+            ("opfl_refine_choose", "false"),
+            ("opfl_refine_all", "false"),
+            ("compound_candidates", "4"),
+            ("compound_types", "0"),
+            ("fast_md", "0"),
+            ("tip_output", "0"),
+        ],
+        panning_frame,
+    );
+    assert!(
+        compound > 0 && (optflow > 0 || refinemv > 0 || near_near > 0),
+        "{compound} {optflow} {refinemv} {near_near}"
+    );
+    let (compound, _, _, blended, _) = traced_compound_counts(
+        &config(136, 72, BitDepth::Eight, 6, 150),
+        &[
+            ("opfl", "true"),
+            ("refinemv", "true"),
+            ("implicit_mask", "true"),
+            ("compound_candidates", "4"),
+            ("compound_types", "2"),
+            ("fast_md", "0"),
+            ("tip_output", "0"),
+        ],
+        super::compound::noisy_panning_frame,
+    );
+    assert!(compound > 0 && blended > 0, "{compound} {blended}");
+    for (chroma, bit_depth) in [
+        (PixelFormat::Monochrome, BitDepth::Eight),
+        (PixelFormat::Monochrome, BitDepth::Ten),
+        (PixelFormat::Yuv422, BitDepth::Eight),
+        (PixelFormat::Yuv444, BitDepth::Ten),
+    ] {
+        let mut cfg = config(72, 40, bit_depth, 6, 180);
+        cfg.chroma = chroma;
+        cfg.threads = splot_parallel::ThreadCount::from(1);
+        let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        let (one, expected, ..) = super::carry::planned_stream_of(&cfg, coder, panning_frame, 180);
+        assert_same_samples(
+            &decode(&one),
+            &expected,
+            &format!("{chroma:?} {bit_depth:?}"),
+        );
+        cfg.threads = splot_parallel::ThreadCount::from(2);
+        let coder2 = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        let (two, ..) = super::carry::planned_stream_of(&cfg, coder2, panning_frame, 180);
+        assert!(two == one, "{chroma:?} {bit_depth:?}: 2T mismatch");
+    }
+}
+
+/// Staged (`fast_md = 1`) and direct (`fast_md = 2`) compound refinement and
+/// `implicit_mask` paths match encoder reconstruction identically across threads.
+#[test]
+fn fast_md_levels_compound_refinement_and_switchable_decode_cleanly() {
+    for (fast_md, refine_all, refine_choose) in [
+        (1, false, false),
+        (1, false, true),
+        (1, true, false),
+        (2, false, false),
+    ] {
+        let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+            opfl: true,
+            refinemv: true,
+            implicit_mask: true,
+            opfl_refine_all: refine_all,
+            opfl_refine_choose: refine_choose,
+            compound_candidates: 4,
+            compound_types: 2,
+            fast_md: crate::preset::Levels::all(fast_md),
+            tip_output: 0,
+            ..fast_p6()
+        }));
+        let (frame_fn, qp): (fn(&Config, u32) -> crate::SourceFrame, u16) = if refine_choose {
+            (super::compound::noisy_panning_frame, 150)
+        } else {
+            (panning_frame, 180)
+        };
+        let stream = |width: u32, height: u32, tiled: bool, threads: usize| {
+            let mut cfg = config(width, height, BitDepth::Eight, 6, qp);
+            if tiled {
+                cfg.tiles = TileLayout::Uniform {
+                    cols_log2: 1,
+                    rows_log2: 0,
+                };
+            }
+            cfg.threads = splot_parallel::ThreadCount::from(threads);
+            let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+            super::carry::planned_stream_of(&cfg, coder, frame_fn, qp)
+        };
+        let (one, expected, cores, _) = stream(136, 72, true, 1);
+        assert!(
+            cores
+                .iter()
+                .filter_map(|core| core.inter.as_ref())
+                .any(|inter| {
+                    if refine_choose {
+                        matches!(inter.opfl_refine_type, Some(1 | 2))
+                    } else if refine_all {
+                        inter.opfl_refine_type == Some(2)
+                    } else {
+                        inter.opfl_refine_type == Some(1)
+                    }
+                }),
+            "fast_md={fast_md} refine_all={refine_all} refine_choose={refine_choose}: missing opfl_refine_type"
+        );
+        assert_same_samples(
+            &decode(&one),
+            &expected,
+            &format!("fast_md={fast_md} refine_all={refine_all} refine_choose={refine_choose}"),
+        );
+        let (compound, optflow, ..) = traced_compound_counts(
+            &config(136, 72, BitDepth::Eight, 9, 80),
+            &[
+                ("max_block_log2", "7"),
+                ("mini_gop_size", "4"),
+                ("tip", "0"),
+                ("tip_output", "0"),
+                ("opfl", "true"),
+                ("refinemv", "false"),
+                ("opfl_refine_all", if refine_all { "true" } else { "false" }),
+                ("opfl_refine_choose", "false"),
+                ("compound_candidates", "4"),
+                ("compound_types", "0"),
+                ("fast_md", &fast_md.to_string()),
+            ],
+            zoom_then_static_frame,
+        );
+        assert!(
+            compound > 0 && (refine_all || optflow > 0),
+            "fast_md={fast_md} refine_all={refine_all} refine_choose={refine_choose}: {compound} {optflow}"
+        );
+        let (compound, _, _, blended, _) = traced_compound_counts(
+            &config(136, 72, BitDepth::Eight, 6, 150),
+            &[
+                ("opfl", "true"),
+                ("refinemv", "true"),
+                ("implicit_mask", "true"),
+                ("opfl_refine_all", if refine_all { "true" } else { "false" }),
+                (
+                    "opfl_refine_choose",
+                    if refine_choose { "true" } else { "false" },
+                ),
+                ("compound_candidates", "4"),
+                ("compound_types", "2"),
+                ("fast_md", &fast_md.to_string()),
+                ("tip_output", "0"),
+            ],
+            super::compound::noisy_panning_frame,
+        );
+        assert!(
+            compound > 0 && blended > 0,
+            "fast_md={fast_md} refine_all={refine_all} refine_choose={refine_choose}: {compound} {blended}"
+        );
+        assert!(
+            stream(136, 72, true, 2).0 == one,
+            "fast_md={fast_md} refine_all={refine_all} refine_choose={refine_choose}: 2T mismatch"
+        );
+    }
+}
+
+/// AVM decodes `fast_md = 1/2`, `refinemv`, `implicit_mask`, and `Monochrome`
+/// / `Yuv444` streams bit-identically to splot reconstruction.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_m2_fast_md_refinemv_and_monochrome_like_splot() {
+    let avmdec = required_avm_decoder();
+    for (chroma, bit_depth, fast_md) in [
+        (PixelFormat::Monochrome, BitDepth::Eight, 0),
+        (PixelFormat::Yuv420, BitDepth::Eight, 1),
+        (PixelFormat::Yuv420, BitDepth::Eight, 2),
+        (PixelFormat::Yuv444, BitDepth::Ten, 1),
+    ] {
+        let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+            opfl: true,
+            refinemv: true,
+            implicit_mask: true,
+            compound_candidates: 4,
+            compound_types: 2,
+            fast_md: crate::preset::Levels::all(fast_md),
+            tip_output: 0,
+            ..fast_p6()
+        }));
+        let mut cfg = config(72, 40, bit_depth, 6, 180);
+        cfg.chroma = chroma;
+        let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        let (units, expected, ..) =
+            super::carry::planned_stream_of(&cfg, coder, panning_frame, 180);
+        assert_same_samples(
+            &decode(&units),
+            &expected,
+            &format!("splot {chroma:?} {bit_depth:?} fm={fast_md}"),
+        );
+        let avm = avm_decode(
+            &avmdec,
+            &[units],
+            (cfg.width, cfg.height),
+            cfg.bit_depth,
+            &format!("m2-{chroma:?}-{bit_depth:?}-fm{fast_md}"),
+        );
+        assert!(
+            avm == expected,
+            "{chroma:?} {bit_depth:?} fm={fast_md}: AVM output differs"
+        );
+    }
+}

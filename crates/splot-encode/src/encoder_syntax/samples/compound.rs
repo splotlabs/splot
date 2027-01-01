@@ -13,9 +13,10 @@ use std::sync::OnceLock;
 use splot_core::simd::SimdBackend;
 use splot_recon::{
     CurrentFrameIntraEdges, InterpolationFilter, IntraCardinalDirection, IntraDcEdges,
-    IntraDirectionalAngleEdges, IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode, PlaneId,
-    ReconSample, predict_intra_cardinal_directional_rect_into, predict_intra_dc_rect_value,
-    predict_intra_ibp_dc_rect_into_with, predict_intra_smooth_rect_into_with,
+    IntraDirectionalAngleEdges, IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode,
+    OptflowScratch, PlaneId, ReconSample, predict_intra_cardinal_directional_rect_into,
+    predict_intra_dc_rect_value, predict_intra_ibp_dc_rect_into_with,
+    predict_intra_smooth_rect_into_with,
 };
 
 use super::super::compound::CompoundTypes;
@@ -27,7 +28,7 @@ use super::{
 };
 use crate::kernels::compound::{CELLS, mask_cells};
 use crate::rd::Lambda;
-use crate::tile_writer::Result;
+use crate::tile_writer::{Result, TileWriterError};
 
 /// `MAX_WEDGE_TYPES`: the `WedgeIndex` values of `Wedge_Angle_Dist_2_Index`
 /// (§ 5.20.7.18).
@@ -308,6 +309,7 @@ pub(super) struct CompoundScratch<T> {
     de: Vec<i32>,
     ee: Vec<i32>,
     mask: Vec<u8>,
+    optflow: OptflowScratch,
 }
 
 /// The prediction that a compound type must beat.
@@ -414,6 +416,75 @@ impl<T: ReconSample> TileSamples<T> {
         self.scratch_costs(query)
     }
 
+    /// Bilinear SAD `(p0, p1)` and § 7.13.3.8 non-zero OPFL delta check over
+    /// reusable compound scratch buffers without allocating temporary planes.
+    pub(super) fn bilinear_opfl_active(
+        &mut self,
+        lists: Lists<'_>,
+        rect: super::LumaRect,
+        refs: (usize, usize),
+        mvs: [MotionVector; 2],
+        distances: [i32; 2],
+        min_sad_quarter: bool,
+    ) -> Result<bool> {
+        let luma = ReferenceLuma::new(self, lists);
+        if luma.is_scaled(refs.0)? || luma.is_scaled(refs.1)? {
+            return Ok(false);
+        }
+        let mut predictions = core::mem::take(&mut self.compound.predictions);
+        let res = (|| -> Result<bool> {
+            let luma = ReferenceLuma::new(self, lists);
+            luma.predict_into(
+                refs.0,
+                rect,
+                (mvs[0], InterpolationFilter::Bilinear),
+                &mut predictions[0],
+            )?;
+            luma.predict_into(
+                refs.1,
+                rect,
+                (mvs[1], InterpolationFilter::Bilinear),
+                &mut predictions[1],
+            )?;
+            let (w, h) = (rect.2, rect.3);
+            let len = w * h;
+            let [p0, p1] = [&predictions[0][..len], &predictions[1][..len]];
+            let sad: u64 = p0
+                .iter()
+                .zip(p1)
+                .map(|(&a, &b)| u64::from(a.to_u16().abs_diff(b.to_u16())))
+                .sum();
+            let shift = u32::from(self.workspace.info().bit_depth().bits() - 8);
+            let min_sad = if min_sad_quarter {
+                ((len as u64) << shift) / 4
+            } else {
+                1
+            };
+            if sad < min_sad {
+                return Ok(false);
+            }
+            let unit_size = if w <= 8 && h <= 8 { 4 } else { 8 };
+            let deltas = splot_recon::derive_optflow_mv_deltas_into_with(
+                self.backend,
+                [p0, p1],
+                [0; 2],
+                w,
+                [w, h],
+                unit_size,
+                self.workspace.info().bit_depth(),
+                distances,
+                &mut self.compound.optflow,
+            )
+            .map_err(|_| TileWriterError::Unsupported("invalid optflow block"))?;
+            let all_zero = deltas.iter().all(|&d| d == [[0, 0]; 2]);
+            let full_pel =
+                (mvs[0].row | mvs[0].col | mvs[1].row | mvs[1].col).trailing_zeros() >= 3;
+            Ok(!(all_zero && full_pel))
+        })();
+        self.compound.predictions = predictions;
+        res
+    }
+
     /// [`Self::compound_costs`] of the two predictions in the scratch.
     fn scratch_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
         let (left, top, w, h) = query.rect;
@@ -426,6 +497,7 @@ impl<T: ReconSample> TileSamples<T> {
             de,
             ee,
             mask,
+            ..
         } = &mut self.compound;
         if de.len() < len {
             de.resize(len, 0);
@@ -1382,6 +1454,77 @@ mod tests {
                 assert!(sc < plain_limit, "{rect:?} {sc} >= {plain_limit}");
                 assert_eq!(sc, exact_score(usize::from(m), Some(idx)), "{rect:?}");
             }
+        }
+    }
+
+    /// Implicit boundary blending (`allow_imp = true`) masks only samples
+    /// outside `[0, storage_w) x [0, storage_h)` (`MiCols * 4 x MiRows * 4`),
+    /// keeping padded alignment columns `[frame_w, storage_w)` unmasked.
+    #[test]
+    fn implicit_mask_border_blend_matches_storage_luma_bounds() {
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            let shift = usize::from(bit_depth.bits() - 8);
+            let (width, height) = (34usize, 26usize);
+            let mut config = Config::new(width as u32, height as u32);
+            config.chroma = PixelFormat::Monochrome;
+            config.bit_depth = bit_depth;
+            let mut rng = Rng::new(7);
+            let mut next =
+                |from: u64, range: u64| ((from + rng.below(range)) >> (2 - shift)) as u16;
+            let luma: Vec<u16> = (0..width * height).map(|_| next(200, 600)).collect();
+            let frame =
+                SourceFrame::new(&config, 0, [luma.clone(), Vec::new(), Vec::new()]).unwrap();
+            let mut tile = super::super::tests::tile(
+                (width, height),
+                ChromaFormatIdc::Monochrome,
+                config.bit_depth,
+            );
+            let padded = Source::new(&frame, config.chroma, width + 67, height + 66);
+            tile.set_source(&padded).unwrap();
+            let storage = by_depth!(&tile, tile => tile.workspace.info().storage_luma_size());
+            let (sw, sh) = (storage.width(), storage.height());
+            assert!(
+                (sw, sh) == (40, 32),
+                "expected 8x8 storage alignment, got {sw}x{sh}"
+            );
+
+            let rect = (16, 8, 16, 16);
+            let (left, top, w, h) = rect;
+            let len = w * h;
+            let predictions = [(0, 1024), (300, 500)]
+                .map(|(from, range)| (0..len).map(|_| next(from, range)).collect::<Vec<_>>());
+            by_depth!(&mut tile, tile => {
+                let typed = |&sample: &u16| ReconSample::try_from_u16(sample).unwrap();
+                tile.compound.predictions =
+                    predictions.each_ref().map(|list| list.iter().map(typed).collect());
+            });
+            let mv0 = MotionVector::default();
+            let mv1 = MotionVector {
+                row: 0,
+                col: 20 << 3,
+            };
+            let query = CompoundQuery {
+                rect,
+                lists: [(0, mv0), (1, mv1)],
+                filter: InterpolationFilter::EightTap,
+                types: CompoundTypes::default(),
+                bound: CompoundBound::Average,
+                rate: None,
+                allow_imp_msk: true,
+                scaled: [false; 2],
+            };
+            let got = by_depth!(&mut tile, tile => tile.scratch_costs(&query).unwrap());
+            let mut expected = 0i64;
+            for idx in 0..len {
+                let (col, row) = (left + idx % w, top + idx / w);
+                let src = luma[row.min(height - 1) * width + col.min(width - 1)];
+                let in1 = row < sh && (col + 20) < sw;
+                let weight = if in1 { 32 } else { 64 };
+                let [p0, p1] = [0, 1].map(|k| i64::from(predictions[k][idx]));
+                let pred = weight * p0 + (64 - weight) * p1;
+                expected += (64 * i64::from(src) - pred).pow(2);
+            }
+            assert_eq!(got.bound, expected, "{bit_depth:?}");
         }
     }
 }
