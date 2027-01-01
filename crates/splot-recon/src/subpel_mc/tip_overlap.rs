@@ -32,7 +32,7 @@ pub fn refinemv_window_centre_with<'a, T: ReconSample>(
     }
     let (samples, stride) = (plane.view.samples(), plane.view.stride_samples());
     let (Some(source), Some(output)) = (
-        if cfg!(target_pointer_width = "64") && stride <= u32::MAX as usize {
+        if cfg!(target_pointer_width = "64") && u32::try_from(stride).is_ok() {
             let origin = y as usize * stride + x as usize;
             samples.get(origin..origin + SIZE * stride + SIZE + 1)
         } else {
@@ -78,12 +78,12 @@ pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
         |line: &[T], col: usize| sample_lanes(simd, line, col)
     };
     let (left_weight, right_weight) = (16 - h_phase as u16, h_phase as u16);
-    let hw = (left_weight | (right_weight << 8)) as i16;
     let horizontal = |line: &[T], col: usize| {
         #[cfg(target_arch = "x86_64")]
         if let Some(avx2) = simd.level().as_avx2()
             && let Some(src) = T::u8_slice(line).and_then(|b| b.get(col..)?.first_chunk())
         {
+            let hw = (left_weight | (right_weight << 8)) as i16;
             return u16x8::load_array(simd, byte_pair(avx2, src, hw));
         }
         lanes(line, col) * left_weight + lanes(line, col + 1) * right_weight
