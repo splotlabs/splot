@@ -76,14 +76,14 @@ impl EncoderSegmentation {
 }
 
 /// Per-segment quantizer matrix levels (§ 5.18.6.2, § 5.18.2): up to
-/// [`MAX_PIC_QM_NUM`] (`4`) `qm_y = qm_u = qm_v` sets (`pic_qm_num_minus_1 = count - 1`)
+/// [`MAX_PIC_QM_NUM`] (`4`) [`QmSetLevels`] sets (`pic_qm_num_minus_1 = count - 1`)
 /// and the set index (`0..count`) assigned to each segment `0..MaxSegments`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SegmentQmLevels {
     /// Number of signalled QM sets (`1..=4`).
     pub count: u8,
-    /// `qm_y = qm_u = qm_v` (`0..=15`) of sets `0..count`; entries at `>= count` are `0`.
-    pub levels: [u8; MAX_PIC_QM_NUM],
+    /// `QmSetLevels` (`0..=15`) of sets `0..count`; entries at `>= count` are default `0`.
+    pub levels: [QmSetLevels; MAX_PIC_QM_NUM],
     /// Set index (`0..count`) of each segment `0..MaxSegments`.
     pub seg_indices: [u8; MAX_SEGMENTS],
 }
@@ -524,12 +524,12 @@ pub struct KeyFrameTxParams {
     /// `long_term_id_plus_1` of a key frame (§ 5.18.2), below
     /// `1 << long_term_frame_id_bits`; `0` gives it no long-term id.
     pub long_term_id_plus_1: u32,
-    /// `using_qmatrix = 1` with this § 5.18.6.2 level, `0..=15`, in `qm_y`,
-    /// `qm_u` and `qm_v` (`pic_qm_num_minus_1 = 0`); `None` codes
-    /// `using_qmatrix = 0` unless [`Self::segment_qm`] is set.
-    pub qm_level: Option<u8>,
+    /// `using_qmatrix = 1` with § 5.18.6.2 `(qm_y, qm_u, qm_v)` in `0..=15`
+    /// (`pic_qm_num_minus_1 = 0`); `None` codes `using_qmatrix = 0` unless
+    /// [`Self::segment_qm`] is set.
+    pub qm_levels: Option<QmSetLevels>,
     /// Per-segment quantizer matrix levels (§ 5.18.6.2, § 5.18.2); mutually
-    /// exclusive with [`Self::qm_level`]. Sets `count > 1` require
+    /// exclusive with [`Self::qm_levels`]. Sets `count > 1` require
     /// [`Self::segmentation`].
     pub segment_qm: Option<SegmentQmLevels>,
     /// `[DeltaQYDc, DeltaQUDc = DeltaQUAc, DeltaQVDc = DeltaQVAc]` (§ 5.18.6.1),
@@ -566,7 +566,7 @@ impl Default for KeyFrameTxParams {
             choose_primary_ref_frame: false,
             allow_bawp: true,
             long_term_id_plus_1: 0,
-            qm_level: None,
+            qm_levels: None,
             segment_qm: None,
             plane_delta_q: [0; 3],
             segmentation: None,
@@ -1568,7 +1568,7 @@ pub(super) fn write_quant_and_filters(
         (allow_tcq, "allow_tcq"),
         (tx.segmentation.is_some(), "segmentation"),
         (
-            tx.qm_level.is_some() || tx.segment_qm.is_some(),
+            tx.qm_levels.is_some() || tx.segment_qm.is_some(),
             "quantizer matrices",
         ),
         (tx.plane_delta_q != [0; 3], "plane quantizer deltas"),
@@ -1576,9 +1576,9 @@ pub(super) fn write_quant_and_filters(
     if let Some(&(_, what)) = refused.iter().find(|&&(on, _)| on && lossless) {
         return Err(EncoderHeaderError::LosslessWith { what });
     }
-    if tx.qm_level.is_some() && tx.segment_qm.is_some() {
+    if tx.qm_levels.is_some() && tx.segment_qm.is_some() {
         return Err(WriteError::NonCanonicalFrameHeader {
-            what: "qm_level_and_segment_qm",
+            what: "qm_levels_and_segment_qm",
         }
         .into());
     }
@@ -1615,8 +1615,26 @@ pub(super) fn write_quant_and_filters(
     let (spacing, sb_shift) = write_encoder_tile_info(w, seq, &tiles, frame_is_intra, frame_size)?;
     write_quantization_params(w, &quant_params, seq, false)?;
     write_inter_segmentation_params(w, &seg_params, (segment, None), coded_map)?;
-    let chroma = |level| if seq.num_planes() > 1 { level } else { 0 };
-    let qm = match (tx.qm_level, tx.segment_qm) {
+    let monochrome = seq.num_planes() <= 1;
+    let separate_uv = seq.transform_quant_entropy.separate_uv_delta_q;
+    let canonical_qm = |set: QmSetLevels| -> Result<QmSetLevels, EncoderHeaderError> {
+        if set.qm_y >= 16 || set.qm_u >= 16 || set.qm_v >= 16 {
+            return Err(WriteError::NonCanonicalFrameHeader { what: "qm_level" }.into());
+        }
+        let (qm_u, qm_v) = if monochrome {
+            (0, 0)
+        } else if separate_uv {
+            (set.qm_u, set.qm_v)
+        } else {
+            (set.qm_u, set.qm_u)
+        };
+        Ok(QmSetLevels {
+            qm_y: set.qm_y,
+            qm_u,
+            qm_v,
+        })
+    };
+    let qm = match (tx.qm_levels, tx.segment_qm) {
         (None, Some(seg_qm)) => {
             let count = usize::from(seg_qm.count);
             if count == 0 || count > MAX_PIC_QM_NUM {
@@ -1625,7 +1643,9 @@ pub(super) fn write_quant_and_filters(
                 }
                 .into());
             }
-            if seg_qm.levels[count..].iter().any(|&l| l != 0)
+            if seg_qm.levels[count..]
+                .iter()
+                .any(|&l| l != QmSetLevels::default())
                 || seg_qm.seg_indices[..max_segments]
                     .iter()
                     .any(|&idx| usize::from(idx) >= count)
@@ -1638,38 +1658,25 @@ pub(super) fn write_quant_and_filters(
                 }
                 .into());
             }
+            let mut levels = [QmSetLevels::default(); MAX_PIC_QM_NUM];
+            for (dst, &src) in levels[..count].iter_mut().zip(&seg_qm.levels[..count]) {
+                *dst = canonical_qm(src)?;
+            }
             SetupQmParams {
                 using_qmatrix: true,
                 pic_qm_num_minus_1: seg_qm.count - 1,
-                levels: core::array::from_fn(|i| {
-                    if i < count {
-                        let level = seg_qm.levels[i];
-                        QmSetLevels {
-                            qm_y: level,
-                            qm_u: chroma(level),
-                            qm_v: chroma(level),
-                        }
-                    } else {
-                        QmSetLevels::default()
-                    }
-                }),
+                levels,
             }
         }
-        (Some(level), None) => SetupQmParams {
-            using_qmatrix: true,
-            pic_qm_num_minus_1: 0,
-            levels: core::array::from_fn(|i| {
-                if i == 0 {
-                    QmSetLevels {
-                        qm_y: level,
-                        qm_u: chroma(level),
-                        qm_v: chroma(level),
-                    }
-                } else {
-                    QmSetLevels::default()
-                }
-            }),
-        },
+        (Some(set), None) => {
+            let mut levels = [QmSetLevels::default(); MAX_PIC_QM_NUM];
+            levels[0] = canonical_qm(set)?;
+            SetupQmParams {
+                using_qmatrix: true,
+                pic_qm_num_minus_1: 0,
+                levels,
+            }
+        }
         _ => SetupQmParams {
             using_qmatrix: false,
             pic_qm_num_minus_1: 0,

@@ -55,7 +55,7 @@ pub(crate) fn key_frame_tx_params(
     }
 }
 
-/// The § 5.18.6.2 level `qm_y = qm_u = qm_v` of a frame at `qindex`:
+/// The § 5.18.6.2 level `qm_y` of a frame at `qindex`:
 /// `min + qindex * (max - min + 1) / (MaxQ + 1)` over the built-in band of
 /// [`PresetParams::quant_matrices`] (`1..=3`), [`crate::user_qm::USER_QM_LEVEL`]
 /// for `4` (user-defined matrices), or `None` (`using_qmatrix = 0`) for `0`.
@@ -71,6 +71,115 @@ pub(crate) fn qm_level(preset: &PresetParams, qindex: u32, bit_depth: BitDepth) 
     };
     let range = u32::from(crate::rate_control::max_qindex(bit_depth)) + 1;
     Some(min + (qindex.min(range - 1) * u32::from(max - min + 1) / range) as u8)
+}
+
+/// Inclusive QM level band `(min, max)` associated with `quant_matrices`.
+pub(crate) const fn qm_band(quant_matrices: u8) -> (u8, u8) {
+    match quant_matrices {
+        1 | 4 => (10, 14),
+        2 => (5, 9),
+        _ => (0, 14),
+    }
+}
+
+/// Resolves the § 5.18.6.2 frame-header `(qm_y, qm_u, qm_v)` level triple for
+/// `preset`, `qindex`, `kind`, `chroma`, and optional active `user_qm`.
+///
+/// Returns `None` for lossless frames, disabled QM, or screen-content tools
+/// (`palette || integer_mv`), and keeps `qm_u = qm_v = 0` for monochrome.
+pub(crate) fn frame_qm_levels(
+    preset: &PresetParams,
+    qindex: u32,
+    bit_depth: BitDepth,
+    kind: crate::preset::FrameKind,
+    chroma: splot_core::headers::sequence::ChromaFormatIdc,
+    user_qm: Option<&crate::user_qm::UserQmConfig>,
+) -> Option<splot_core::headers::frame::QmSetLevels> {
+    use crate::preset::FrameKind;
+    use splot_core::headers::frame::QmSetLevels;
+    use splot_core::headers::sequence::ChromaFormatIdc;
+
+    if qindex == 0 || preset.quant_matrices == 0 || preset.palette || preset.integer_mv {
+        return None;
+    }
+    let range = u32::from(crate::rate_control::max_qindex(bit_depth)) + 1;
+    let q_clamped = qindex.min(range - 1);
+    let q8 = crate::rd::qindex_8bit(qindex, bit_depth);
+    let base_10_14 = 10 + (q_clamped * 5 / range) as u8;
+    let min_uv = qm_band(preset.quant_matrices).0;
+    let (qm_y, mut qm_uv) = if preset.is_psnr_qm() {
+        match preset.quant_matrices {
+            1 => {
+                let qm_y = if preset.segmentation == 2 || q8 < 180 {
+                    14
+                } else {
+                    15
+                };
+                (qm_y, base_10_14.clamp(11, 13))
+            }
+            4 => (base_10_14, base_10_14.saturating_sub(1).clamp(10, 14)),
+            2 | 3 => {
+                let qm_y = qm_level(preset, qindex, bit_depth)?;
+                (qm_y, qm_y.saturating_sub(1).clamp(min_uv, 14))
+            }
+            _ => return None,
+        }
+    } else {
+        let qm_y = match preset.quant_matrices {
+            1 | 4 => {
+                let base_y = if q8 >= 192 {
+                    13 + u8::from(q8 >= 224)
+                } else {
+                    base_10_14
+                };
+                match kind {
+                    FrameKind::Key | FrameKind::Base => base_y.max(11),
+                    FrameKind::Mid | FrameKind::Leaf => base_y,
+                }
+            }
+            2 | 3 => qm_level(preset, qindex, bit_depth)?,
+            _ => return None,
+        };
+        let uv_offset = if chroma == ChromaFormatIdc::Yuv420 {
+            2
+        } else {
+            1
+        };
+        (qm_y, qm_y.saturating_sub(uv_offset).clamp(min_uv, 14))
+    };
+    let mono = chroma.is_monochrome();
+    if mono {
+        qm_uv = 0;
+    }
+    if preset.quant_matrices == 4
+        && let Some(user) = user_qm
+    {
+        let mask = user.available_mask();
+        if mask == 0 {
+            return None;
+        }
+        let pick = |lvl: u8| {
+            if lvl >= 15 || (mask & (1u16 << lvl)) != 0 {
+                lvl
+            } else {
+                (0..15u8)
+                    .filter(|&bit| mask & (1u16 << bit) != 0)
+                    .min_by_key(|&bit| bit.abs_diff(lvl))
+                    .unwrap_or(user.level)
+            }
+        };
+        let uv = if mono { 0 } else { pick(qm_uv) };
+        return Some(QmSetLevels {
+            qm_y: pick(qm_y),
+            qm_u: uv,
+            qm_v: uv,
+        });
+    }
+    Some(QmSetLevels {
+        qm_y,
+        qm_u: qm_uv,
+        qm_v: qm_uv,
+    })
 }
 
 /// The number of offered luma types `preset` tries in `context`: `2 * tx_type_depth + 1`.

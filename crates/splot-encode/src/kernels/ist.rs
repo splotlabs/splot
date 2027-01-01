@@ -647,6 +647,7 @@ mod tests {
             plane: 0,
             tx_type: TxType::DctDct,
             qm: None,
+            freq_weight_alpha: 0,
         };
         let ist_score = rd_score(backend, &layout, &corner, &block, &score_params);
         assert!(ist_score > 0);

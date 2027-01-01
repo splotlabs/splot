@@ -494,6 +494,7 @@ pub(in crate::kernels) fn register_trellis(bit_depth: BitDepth, residual: &[i32]
             plane: 0,
             tx_type: TxType::DctDct,
             qm,
+            freq_weight_alpha: 0,
         };
         let mut coeffs = vec![0i32; w * h];
         for &idx in &scan[..span] {
@@ -605,6 +606,7 @@ fn trellis_is_optimal_on_small_blocks() {
             plane: 0,
             tx_type: TxType::DctDct,
             qm: None,
+            freq_weight_alpha: 0,
         };
         let scan = CoeffLevels::new(1 << log2, 1 << log2, TxType::DctDct)
             .unwrap()
@@ -657,6 +659,7 @@ fn trellis_matches_brute_force_when_neighbors_are_invariant() {
         plane: 0,
         tx_type: TxType::DctDct,
         qm: None,
+        freq_weight_alpha: 0,
     };
     let scan = CoeffLevels::new(4, 4, TxType::DctDct).unwrap().scan();
     let (mut rows, mut scratch) = (RowCaches::default(), TcqScratch::default());
@@ -709,6 +712,7 @@ fn step_down_candidates_win_at_rate_cliffs_and_starts() {
         plane: 0,
         tx_type: TxType::DctDct,
         qm: None,
+        freq_weight_alpha: 0,
     };
     let scan = CoeffLevels::new(4, 4, TxType::DctDct).unwrap().scan();
     let (mut rows, mut scratch) = (RowCaches::default(), TcqScratch::default());
@@ -836,6 +840,7 @@ fn starts_with_unplausible_interior_alt_and_br_preserves_exact_rate() {
         plane: 0,
         tx_type: TxType::DctDct,
         qm: None,
+        freq_weight_alpha: 0,
     };
     let scan = CoeffLevels::new(4, 4, TxType::DctDct).unwrap().scan();
     let (mut rows, mut scratch) = (RowCaches::default(), TcqScratch::default());
@@ -884,6 +889,7 @@ fn skewed_dc_sign_cdf_uses_exact_sign_rate() {
         plane: 0,
         tx_type: TxType::DctDct,
         qm: None,
+        freq_weight_alpha: 0,
     };
     if let Some(cdf) = syntax.sign_cdf_origin(&block).unwrap() {
         cdf[0] = 32_500;
@@ -946,6 +952,7 @@ fn eob_policy_enforces_constraints_and_preserves_coded_purity() {
         plane: 0,
         tx_type: TxType::DctDct,
         qm: None,
+        freq_weight_alpha: 0,
     };
     let scan = CoeffLevels::new(8, 8, TxType::DctDct).unwrap().scan();
     let (mut rows, mut scratch) = (RowCaches::default(), TcqScratch::default());
@@ -1087,8 +1094,9 @@ fn max_quant_magnitude_boundary_for_extreme_10bit_coeffs() {
         plane: 0,
         tx_type: TxType::DctDct,
         qm: None,
+        freq_weight_alpha: 0,
     };
-    let step = AcStep::for_block(&b).unwrap();
+    let step = AcStep::for_block(&b, &[]).unwrap();
     for coeff in [i32::MAX, i32::MIN, 1 << 20, -(1 << 20)] {
         let scalar = candidates(&b, 1, coeff);
         let simd = crate::kernels::encode_simd!(simd => step.candidates(simd, coeff));
@@ -1150,6 +1158,7 @@ fn rates_and_indices_of_dense_blocks_are_those_of_the_syntax() {
             plane: 0,
             tx_type: TxType::DctDct,
             qm: None,
+            freq_weight_alpha: 0,
         };
         let coeffs: Vec<_> = (0..1 << (2 * log2))
             .map(|_| (next() % (40 << (next() % 6))) as i32 * [1, -1][(next() % 2) as usize])
@@ -1219,6 +1228,7 @@ fn candidates_bracket_the_coefficient() {
         plane: 0,
         tx_type: TxType::DctDct,
         qm: None,
+        freq_weight_alpha: 0,
     };
     for coeff in -2000..2000 {
         let (quants, deltas) = candidates(&b, 1, coeff);
@@ -1274,6 +1284,7 @@ fn trellis_prefix_matches_the_quantized_scan() {
                         plane: 0,
                         tx_type,
                         qm,
+                        freq_weight_alpha: 0,
                     };
                     for count in [0, 1, 2, 3, 4, 5, n / 2, n - 1, n] {
                         coeffs.fill(0);
@@ -1331,8 +1342,9 @@ fn ac_step_matches_candidates_and_all_zero_early_exit() {
                     plane: 0,
                     tx_type: TxType::DctDct,
                     qm: None,
+                    freq_weight_alpha: 0,
                 };
-                let step = super::AcStep::for_block(&b).unwrap();
+                let step = super::AcStep::for_block(&b, &[]).unwrap();
                 let t = ac_q2.div_ceil(8 * dq_denom) as i32;
                 let mut edges = vec![
                     0,
@@ -1377,6 +1389,7 @@ fn ac_step_matches_candidates_and_all_zero_early_exit() {
         plane: 0,
         tx_type: TxType::DctDct,
         qm: None,
+        freq_weight_alpha: 0,
     };
     let mut rows = RowCaches::default();
     let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
@@ -1394,4 +1407,170 @@ fn ac_step_matches_candidates_and_all_zero_early_exit() {
     .unwrap();
     assert_eq!(eob, 0);
     assert!(levels.iter().all(|&l| l == 0));
+}
+
+#[test]
+fn ac_step_qm_matches_scalar_and_weighted_tcq_preserves_coded_purity() {
+    let n = 64usize;
+    let weights: Vec<u8> = (0..n).map(|i| 30 + ((i * 7) % 50) as u8).collect();
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        for dq_denom in [1, 2, 4, 8] {
+            for ac_q2 in [320u32, 4096] {
+                let b = RdoqBlock {
+                    dc_q2: 320,
+                    ac_q2,
+                    dq_denom,
+                    bit_depth,
+                    log2_width: 3,
+                    log2_height: 3,
+                    plane: 0,
+                    tx_type: TxType::DctDct,
+                    qm: Some(&weights),
+                    freq_weight_alpha: 0,
+                };
+                let q2_buf: Vec<u32> = (0..n).map(|pos| b.q2(pos)).collect();
+                let step = super::AcStep::for_block(&b, &q2_buf).unwrap();
+                for pos in 1..n {
+                    for coeff in [-1024, -17, 0, 29, 2500] {
+                        let got = crate::kernels::encode_simd!(
+                            simd => step.candidates_with_q2(simd, coeff, q2_buf[pos])
+                        );
+                        let expected = candidates(&b, pos, coeff);
+                        assert_eq!(got, expected, "pos={pos} c={coeff}");
+                        let got_alt = crate::kernels::encode_simd!(
+                            simd => step.alt_candidates_with_q2(simd, coeff, got.0, q2_buf[pos])
+                        );
+                        let exp_alt = super::alt_candidates(&b, pos, coeff, expected.0, expected.1);
+                        assert_eq!(got_alt, exp_alt, "alt pos={pos} c={coeff}");
+                    }
+                }
+            }
+        }
+    }
+
+    let mut bad_q2 = vec![320u32; 16];
+    bad_q2[3] = 1;
+    let short_weights = [32u8; 15];
+    let ok_weights = [32u8; 16];
+    let base = RdoqBlock {
+        dc_q2: 320,
+        ac_q2: 320,
+        dq_denom: 1,
+        bit_depth: BitDepth::Eight,
+        log2_width: 2,
+        log2_height: 2,
+        plane: 0,
+        tx_type: TxType::DctDct,
+        qm: Some(&ok_weights),
+        freq_weight_alpha: 0,
+    };
+    assert!(super::AcStep::for_block(&base, &bad_q2).is_none());
+    assert!(
+        super::AcStep::for_block(
+            &RdoqBlock {
+                qm: Some(&short_weights),
+                ..base
+            },
+            &[320u32; 16],
+        )
+        .is_none()
+    );
+
+    let mut weights16 = [32u8; 16];
+    weights16[15] = 64;
+    let b_weighted = RdoqBlock {
+        dc_q2: 64,
+        ac_q2: 64,
+        dq_denom: 1,
+        bit_depth: BitDepth::Eight,
+        log2_width: 2,
+        log2_height: 2,
+        plane: 0,
+        tx_type: TxType::DctDct,
+        qm: Some(&weights16),
+        freq_weight_alpha: 100,
+    };
+    let mut coeffs = [0i32; 16];
+    coeffs[0] = 64;
+    coeffs[15] = 48;
+    let mut syntax = tcq_syntax(BitDepthIdc::Eight);
+    let block = tx(0, 0, TxType::DctDct);
+    let mut rows = RowCaches::default();
+    let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
+    let mut scratch = TcqScratch::default();
+    let mut levels = [0i32; 16];
+    let (eob, coded) = tcq(
+        crate::test_simd_backend(),
+        &b_weighted,
+        &coeffs,
+        (&mut rates, &mut scratch),
+        20 << 8,
+        &mut levels,
+    )
+    .unwrap();
+    assert!(eob >= 1);
+    let (_, dist) = coded.unwrap();
+    let energy: i64 = coeffs.iter().map(|&c| i64::from(c).pow(2)).sum();
+    let expected_dist =
+        (path_cost(&mut rates, &b_weighted, &coeffs, &levels, 0) >> 16) as i64 - energy;
+    assert_eq!(dist, expected_dist);
+
+    let w30 = [30u8; 16];
+    let b_ceil = RdoqBlock {
+        dc_q2: 64,
+        ac_q2: 64,
+        dq_denom: 1,
+        bit_depth: BitDepth::Eight,
+        log2_width: 2,
+        log2_height: 2,
+        plane: 0,
+        tx_type: TxType::DctDct,
+        qm: Some(&w30),
+        freq_weight_alpha: 100,
+    };
+    let mut c_ceil = [0i32; 16];
+    c_ceil[0] = 15;
+    assert_eq!(super::eff_weighted_zero_dist(&b_ceil, &c_ceil, &[0]), 256);
+    c_ceil[1] = 15;
+    assert_eq!(
+        super::eff_weighted_zero_dist(&b_ceil, &c_ceil, &[0, 1]),
+        512
+    );
+    let c_one = [15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let q2_buf: Vec<u32> = (0..16).map(|pos| b_ceil.q2(pos)).collect();
+    let w_buf: Vec<u16> = (0..16).map(|pos| b_ceil.weight_q10(pos)).collect();
+    let mut lv = [0i32; 16];
+    let mut steps = vec![([0u8; 16], [0u32; 4], [0i64; 4]); 1];
+    let dc_sign = rates.dc_sign_for(false);
+    let policy = rates.eob_policy();
+    let ac_step = super::AcStep::for_block(&b_ceil, &q2_buf);
+    let cost_at_1 = crate::kernels::encode_simd!(
+        simd => super::trellis::<_, true>(
+            simd,
+            &b_ceil,
+            ac_step.as_ref(),
+            (&c_one, &[0], &q2_buf, &w_buf),
+            (&mut rates, &mut steps),
+            (1, dc_sign, policy),
+        )
+    )
+    .into_iter()
+    .min()
+    .unwrap();
+    let nz_rate = cost_at_1 + (256i64 << 16);
+    let zero_r = i64::from(rates.eob(&b_ceil, 0));
+    let net_r = (nz_rate - zero_r).max(1);
+    let gap_lambda = ((255i64 << 16) + 32_768) / net_r;
+    assert!(gap_lambda * net_r > (255i64 << 16) && gap_lambda * net_r < (256i64 << 16));
+    let (eob_c, _) = tcq(
+        crate::test_simd_backend(),
+        &b_ceil,
+        &c_one,
+        (&mut rates, &mut scratch),
+        gap_lambda as u64,
+        &mut lv,
+    )
+    .unwrap();
+    assert_eq!(eob_c, 1);
+    assert_eq!(lv[0], 1);
 }

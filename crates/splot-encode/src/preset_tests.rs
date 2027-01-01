@@ -180,6 +180,9 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.deblock_offset_bits <= slow.deblock_offset_bits);
         assert!(fast.df_sub_pu <= slow.df_sub_pu);
         assert!(fast.inter_ist_trials <= slow.inter_ist_trials);
+        assert!(fast.quant_matrices <= slow.quant_matrices);
+        assert!(fast.qm_tuning <= slow.qm_tuning);
+        assert!(fast.qm_rdo_alpha <= slow.qm_rdo_alpha);
         assert!(fast.tip <= slow.tip);
         assert!(fast.opfl <= slow.opfl);
         assert!(fast.opfl_refine_choose <= slow.opfl_refine_choose);
@@ -638,6 +641,11 @@ fn screen_rows_up_to_p9_keep_the_full_search() {
         assert_eq!(params.hme_depth_floor, Levels::all(0));
     }
     assert!(SCREEN_PRESETS.iter().all(|row| row.ref_intra_margin == 255));
+    assert!(
+        SCREEN_PRESETS
+            .iter()
+            .all(|row| row.quant_matrices == 0 && row.qm_tuning == 0 && row.qm_rdo_alpha == 0)
+    );
 }
 
 #[test]
@@ -731,6 +739,8 @@ fn validate_rejects_unsupported_ranges() {
         (&[("tip_output", "201")], "tip_output"),
         (&[("tip_output_search", "3")], "tip_output_search"),
         (&[("quant_matrices", "5")], "quant_matrices"),
+        (&[("qm_tuning", "3")], "qm_tuning"),
+        (&[("qm_rdo_alpha", "101")], "qm_rdo_alpha"),
         (&[("opfl", "false")], "tip_refinemv"),
         (&[("warp", "5")], "warp"),
         (&[("global_motion", "3")], "global_motion"),

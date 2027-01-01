@@ -141,7 +141,7 @@ impl Case {
                 disable_cross_frame_cdf_init: false,
                 choose_primary_ref_frame: false,
                 allow_bawp: true,
-                qm_level: None,
+                qm_levels: None,
                 segment_qm: None,
                 plane_delta_q: [0; 3],
                 long_term_id_plus_1: 0,
@@ -855,7 +855,13 @@ fn superblock_segments_round_trip_over_delta_q() {
                 case.tx.segmentation = Some(crate::headers::EncoderSegmentation::alt_q_4([
                     -49, -3, 4, 40,
                 ]));
-                case.tx.qm_level = (chroma == ChromaFormatIdc::Yuv444).then_some(12);
+                case.tx.qm_levels = (chroma == ChromaFormatIdc::Yuv444).then_some(
+                    splot_core::headers::frame::QmSetLevels {
+                        qm_y: 12,
+                        qm_u: 12,
+                        qm_v: 12,
+                    },
+                );
                 assert_round_trip(&case, 0x5e9 + seed as u64);
             }
         }

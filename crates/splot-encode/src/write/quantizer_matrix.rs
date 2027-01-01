@@ -132,18 +132,46 @@ fn write_user_defined_qm_plane(
     }
     let scan = diagonal_scan_2d(w, h);
     let mut quant = INITIAL_QM_QUANT;
-    for &pos in scan {
+    for (idx, &pos) in scan.iter().enumerate() {
         let row = pos / w;
         let col = pos % w;
         if t == 0 && symmetric && col > row {
             quant = i32::from(plane.values[col * w + row]);
             continue;
         }
+        if compact
+            && scan[idx..]
+                .iter()
+                .all(|&p| i32::from(plane.values[p]) == quant)
+        {
+            let repeat_delta = if quant <= 128 {
+                -quant
+            } else {
+                QUANT_MODULUS - quant
+            };
+            let remaining_coded = scan[idx..]
+                .iter()
+                .filter(|&&p| !(t == 0 && symmetric && (p % w) > (p / w)))
+                .count();
+            if svlc_bits(repeat_delta) < remaining_coded {
+                scratch.write_svlc(repeat_delta)?;
+                return Ok(());
+            }
+        }
         let target = i32::from(plane.values[pos]);
         scratch.write_svlc(quant_delta_for(quant, target))?;
         quant = target;
     }
     Ok(())
+}
+
+fn svlc_bits(value: i32) -> usize {
+    let u = if value > 0 {
+        2 * i64::from(value) - 1
+    } else {
+        -2 * i64::from(value)
+    };
+    2 * usize::try_from((u as u64 + 1).ilog2()).unwrap_or(0) + 1
 }
 
 fn is_symmetric_8x8(values: &[u8]) -> bool {

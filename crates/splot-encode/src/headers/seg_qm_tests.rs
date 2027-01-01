@@ -86,9 +86,10 @@ fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
             temporal_update: false,
         };
         let seg_indices: [u8; MAX_SEGMENTS] = core::array::from_fn(|i| (i % 4) as u8);
+        let set = |qm_y, qm_u, qm_v| QmSetLevels { qm_y, qm_u, qm_v };
         let seg_qm = SegmentQmLevels {
             count: 4,
-            levels: [8, 6, 7, 9],
+            levels: [set(8, 6, 7), set(6, 5, 5), set(7, 6, 6), set(9, 8, 8)],
             seg_indices,
         };
         let key_tx = KeyFrameTxParams {
@@ -127,7 +128,7 @@ fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
             let expected = seg_qm.levels[usize::from(seg_indices[i])];
             assert_eq!(
                 lossless.seg_qm_levels[i],
-                [expected, uv(expected), uv(expected)]
+                [expected.qm_y, uv(expected.qm_u), uv(expected.qm_u)]
             );
         }
 
@@ -137,7 +138,12 @@ fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
         inter_seg.temporal_update = true;
         let inter_qm = SegmentQmLevels {
             count: 3,
-            levels: [10, 5, 12, 0],
+            levels: [
+                set(10, 9, 9),
+                set(5, 4, 4),
+                set(12, 11, 11),
+                QmSetLevels::default(),
+            ],
             seg_indices: core::array::from_fn(|i| (i % 3) as u8),
         };
         let inter = build_inter_frame_header(
@@ -170,7 +176,7 @@ fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
             let expected = inter_qm.levels[i % 3];
             assert_eq!(
                 ilossless.seg_qm_levels[i],
-                [expected, uv(expected), uv(expected)]
+                [expected.qm_y, uv(expected.qm_u), uv(expected.qm_u)]
             );
         }
 
@@ -345,9 +351,15 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
         .is_ok()
     );
 
+    let set = |qm_y, qm_u, qm_v| QmSetLevels { qm_y, qm_u, qm_v };
     let valid_qm = SegmentQmLevels {
         count: 2,
-        levels: [6, 10, 0, 0],
+        levels: [
+            set(6, 5, 5),
+            set(10, 9, 9),
+            QmSetLevels::default(),
+            QmSetLevels::default(),
+        ],
         seg_indices: [0; MAX_SEGMENTS],
     };
     for tx in [
@@ -356,7 +368,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
             ..KeyFrameTxParams::default()
         },
         KeyFrameTxParams {
-            qm_level: Some(8),
+            qm_levels: Some(set(8, 8, 8)),
             segment_qm: Some(valid_qm),
             segmentation: Some(EncoderSegmentation::alt_q_4([0; 4])),
             ..KeyFrameTxParams::default()
@@ -364,7 +376,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
         KeyFrameTxParams {
             segment_qm: Some(SegmentQmLevels {
                 count: 0,
-                levels: [0; 4],
+                levels: [QmSetLevels::default(); 4],
                 seg_indices: [0; MAX_SEGMENTS],
             }),
             segmentation: Some(EncoderSegmentation::alt_q_4([0; 4])),
@@ -373,7 +385,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
         KeyFrameTxParams {
             segment_qm: Some(SegmentQmLevels {
                 count: 5,
-                levels: [1, 2, 3, 4],
+                levels: [set(1, 1, 1), set(2, 2, 2), set(3, 3, 3), set(4, 4, 4)],
                 seg_indices: [0; MAX_SEGMENTS],
             }),
             segmentation: Some(EncoderSegmentation::alt_q_4([0; 4])),
@@ -382,7 +394,26 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
         KeyFrameTxParams {
             segment_qm: Some(SegmentQmLevels {
                 count: 2,
-                levels: [8, 16, 0, 0],
+                levels: [
+                    set(8, 8, 8),
+                    set(16, 10, 10),
+                    QmSetLevels::default(),
+                    QmSetLevels::default(),
+                ],
+                seg_indices: [0; MAX_SEGMENTS],
+            }),
+            segmentation: Some(EncoderSegmentation::alt_q_4([0; 4])),
+            ..KeyFrameTxParams::default()
+        },
+        KeyFrameTxParams {
+            segment_qm: Some(SegmentQmLevels {
+                count: 1,
+                levels: [
+                    set(8, 8, 8),
+                    set(1, 0, 0),
+                    QmSetLevels::default(),
+                    QmSetLevels::default(),
+                ],
                 seg_indices: [0; MAX_SEGMENTS],
             }),
             segmentation: Some(EncoderSegmentation::alt_q_4([0; 4])),
@@ -391,7 +422,12 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
         KeyFrameTxParams {
             segment_qm: Some(SegmentQmLevels {
                 count: 2,
-                levels: [8, 10, 0, 0],
+                levels: [
+                    set(8, 8, 8),
+                    set(10, 10, 10),
+                    QmSetLevels::default(),
+                    QmSetLevels::default(),
+                ],
                 seg_indices: {
                     let mut idx = [0u8; MAX_SEGMENTS];
                     idx[3] = 2;
@@ -426,7 +462,12 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
                 tx_mode: TxMode::Only4x4,
                 segment_qm: Some(SegmentQmLevels {
                     count: 1,
-                    levels: [8, 0, 0, 0],
+                    levels: [
+                        set(8, 8, 8),
+                        QmSetLevels::default(),
+                        QmSetLevels::default(),
+                        QmSetLevels::default()
+                    ],
                     seg_indices: [0; MAX_SEGMENTS],
                 }),
                 ..KeyFrameTxParams::default()
@@ -437,6 +478,46 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
             what: "quantizer matrices"
         })
     ));
+
+    let sep_params = EncoderStreamParams {
+        width: 136,
+        height: 72,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            ext_seg: true,
+            plane_delta_q: [0, 1, 0],
+            ..EncoderToolFlags::default()
+        },
+    };
+    let sep_seq = build_encoder_sequence_header(&sep_params).unwrap();
+    let sep_seg = SegmentQmLevels {
+        count: 2,
+        levels: [
+            set(14, 12, 10),
+            set(11, 9, 8),
+            QmSetLevels::default(),
+            QmSetLevels::default(),
+        ],
+        seg_indices: [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+    };
+    let sep_key = build_key_frame_header(
+        &sep_seq,
+        100,
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams {
+            segmentation: Some(EncoderSegmentation::alt_q_4([-4, 0, 4, 8])),
+            segment_qm: Some(sep_seg),
+            ..KeyFrameTxParams::default()
+        },
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    let sep_info = sep_key.lossless_info.as_ref().unwrap();
+    assert_eq!(sep_info.seg_qm_levels[0], [14, 12, 10]);
+    assert_eq!(sep_info.seg_qm_levels[1], [11, 9, 8]);
 }
 
 #[test]

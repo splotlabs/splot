@@ -540,6 +540,7 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
             plane: 0,
             tx_type: TxType::DctDct,
             qm: weighted.then_some(&weights[..values.len()]),
+            freq_weight_alpha: 0,
         };
         for (tcq_on, mode) in [(false, ""), (true, "/tcq")] {
             let params = ist::IstScoreParams {

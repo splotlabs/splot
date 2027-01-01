@@ -25,119 +25,103 @@ use crate::intra_frame::coding;
 use crate::preset::PresetParams;
 use crate::tile_writer::TileWriterError;
 
-/// Custom quantizer-matrix level used by `PresetParams::quant_matrices == 4`.
-///
-/// Sits toward the flatter end of `0..15` so blocks larger than 8x8 (which
-/// fall back to the built-in `Quantizer_Matrix[12]` table per § 7.14.4) share
-/// a gentle tilt with the user-defined `<= 8x8` matrices.
+/// Default reference level inside [`USER_QM_LEVELS`] for `quant_matrices == 4`.
 pub(crate) const USER_QM_LEVEL: u8 = 12;
 
-/// Radial frequency-tilt slopes at `(fx, fy) = (7, 7)` (`r^2 = 98`):
-/// `w(row, col) = 32 + round(r^2 * slope / 98)`, where `fx = col * (8 / w)`
-/// and `fy = row * (8 / h)`.
-///
-/// Luma tilts gently from `32` (DC identity) to `44`; chroma tilts from `32`
-/// to `40`. Every weight stays `>= 32`, preserving `q2 >= 8 * dqDenom` at
-/// every lossy `qindex`.
-const LUMA_RADIAL_SLOPE: usize = 12;
-const CHROMA_RADIAL_SLOPE: usize = 8;
-const MAX_RADIAL_R2: usize = 7 * 7 + 7 * 7;
+/// Multi-level custom QM ladder (`10..=14`, matching `qm_bit_map = 0x7C00`)
+/// emitted for `quant_matrices == 4`.
+pub(crate) const USER_QM_LEVELS: [u8; 5] = [10, 11, 12, 13, 14];
+
+/// Bitmask declaring [`USER_QM_LEVELS`] in `OBU_QUANTIZATION_MATRIX`.
+pub(crate) const USER_QM_BIT_MAP: u16 = 0x7C00;
+
+/// Minimum allowed weight preserving `Step::new` (`q2 >= 8 * dq_denom`) at
+/// every lossy `qindex >= 1`, and maximum allowed weight preventing `IDTX`/1D
+/// bias.
+const MIN_USER_QM_WEIGHT: usize = 30;
+const MAX_USER_QM_WEIGHT: usize = 128;
 const BASE_WEIGHT: usize = 32;
+const XPSNR_BETA_DIAG_PCT: usize = 35;
+const PSNR_BETA_DIAG_PCT: usize = 15;
+const XPSNR_LUMA_SLOPES: [usize; 5] = [24, 19, 14, 9, 4];
+const XPSNR_CHROMA_SLOPES: [usize; 5] = [26, 21, 16, 11, 6];
+const PSNR_LUMA_SLOPES: [usize; 5] = [6, 5, 3, 2, 0];
+const PSNR_CHROMA_SLOPES: [usize; 5] = [14, 11, 8, 5, 2];
 
 /// Active user quantizer-matrix definition and encoder-facade tables.
 pub(crate) struct UserQmConfig {
-    /// Custom QM level in `0..15` referenced by frame headers.
+    /// Default fallback QM level in `0..15` referenced when a single-level
+    /// custom OBU is provided.
     pub(crate) level: u8,
+    available_mask: u16,
     obu: QuantizerMatrixObu,
     pub(crate) facade: EncoderUserQm,
 }
 
 impl UserQmConfig {
-    /// Builds the active user QM config when `preset.quant_matrices == 4`.
+    /// Bitmask of declared levels `0..15` present in this QM OBU.
+    pub(crate) const fn available_mask(&self) -> u16 {
+        self.available_mask
+    }
+
+    /// Builds the active user QM config when `preset.quant_matrices == 4` and
+    /// screen-content tools (`palette || integer_mv`) are inactive.
     pub(crate) fn for_preset(
         preset: &PresetParams,
         chroma: ChromaFormatIdc,
     ) -> Result<Option<Self>> {
-        (preset.quant_matrices == 4)
-            .then(|| {
-                if preset.segmentation == 2 {
-                    let levels = crate::segmentation::segment_qm_levels(USER_QM_LEVEL);
-                    Self::default_for_with_defaults(
-                        chroma,
-                        &levels.levels[1..usize::from(levels.count)],
-                    )
-                } else {
-                    Self::default_for(chroma)
-                }
-            })
+        (preset.quant_matrices == 4 && !preset.palette && !preset.integer_mv)
+            .then(|| Self::default_for_tuning(chroma, preset.is_psnr_qm()))
             .transpose()
     }
 
-    /// Builds the default smooth radial frequency-tilted user matrices at
-    /// [`USER_QM_LEVEL`] for `chroma`.
-    ///
-    /// The 8x8 matrices are symmetric (`qm_8x8_is_symmetric = 1`), the 4x8
-    /// matrices are the exact transpose of 8x4 (`qm_4x8_is_transpose_of_8x4 = 1`),
-    /// and V matches U (`qm_copy_from_previous_plane = 1`).
+    /// Builds the 5-level anisotropic CSF (`!psnr`) or PSNR (`psnr`) custom
+    /// ladder across levels `10..=14` (`qm_bit_map = 0x7C00`).
     #[cold]
     #[inline(never)]
-    pub(crate) fn default_for(chroma: ChromaFormatIdc) -> Result<Self> {
-        Self::default_for_with_defaults(chroma, &[])
-    }
-
-    /// Like [`Self::default_for`], additionally declaring radial
-    /// [`QuantizerMatrixLevel::user_defined`] matrices at each distinct level in
-    /// `extra_defaults` below `15` so per-segment QM headers satisfy § 7.3.8.9
-    /// availability.
-    #[cold]
-    #[inline(never)]
-    fn default_for_with_defaults(chroma: ChromaFormatIdc, extra_defaults: &[u8]) -> Result<Self> {
+    pub(crate) fn default_for_tuning(chroma: ChromaFormatIdc, psnr: bool) -> Result<Self> {
         let chroma_present = !chroma.is_monochrome();
-        let radial_transforms =
-            |luma_slope: usize, chroma_slope: usize| -> Vec<UserDefinedQmTransform> {
-                FundamentalQmTransform::ALL
+        let (beta_pct, luma_slopes, chroma_slopes) = if psnr {
+            (PSNR_BETA_DIAG_PCT, PSNR_LUMA_SLOPES, PSNR_CHROMA_SLOPES)
+        } else {
+            (XPSNR_BETA_DIAG_PCT, XPSNR_LUMA_SLOPES, XPSNR_CHROMA_SLOPES)
+        };
+        let levels = USER_QM_LEVELS
+            .into_iter()
+            .enumerate()
+            .map(|(idx, level)| {
+                let luma_slope = luma_slopes[idx];
+                let chroma_slope = chroma_slopes[idx];
+                let transforms = FundamentalQmTransform::ALL
                     .into_iter()
                     .map(|transform| {
                         let (w, h) = transform.dimensions();
-                        let y = radial_plane(usize::from(w), usize::from(h), luma_slope);
+                        let y = anisotropic_plane(
+                            usize::from(w),
+                            usize::from(h),
+                            luma_slope,
+                            beta_pct,
+                            psnr,
+                        );
                         let planes = if chroma_present {
-                            let uv = radial_plane(usize::from(w), usize::from(h), chroma_slope);
+                            let uv = anisotropic_plane(
+                                usize::from(w),
+                                usize::from(h),
+                                chroma_slope,
+                                beta_pct,
+                                psnr,
+                            );
                             vec![y, uv.clone(), uv]
                         } else {
                             vec![y]
                         };
                         UserDefinedQmTransform::new(transform, planes)
                     })
-                    .collect()
-            };
-        let mut bit_map = 1u16 << USER_QM_LEVEL;
-        let mut levels = vec![QuantizerMatrixLevel::user_defined(
-            USER_QM_LEVEL,
-            radial_transforms(LUMA_RADIAL_SLOPE, CHROMA_RADIAL_SLOPE),
-        )];
-        let base_span = usize::from(15 - USER_QM_LEVEL);
-        for &level in extra_defaults {
-            if level != USER_QM_LEVEL && level < 15 && bit_map & (1u16 << level) == 0 {
-                bit_map |= 1u16 << level;
-                let span = 15usize.saturating_sub(usize::from(level)).max(1);
-                let luma_slope = (LUMA_RADIAL_SLOPE * span).div_ceil(base_span).clamp(4, 24);
-                let chroma_slope = (CHROMA_RADIAL_SLOPE * span)
-                    .div_ceil(base_span)
-                    .clamp(3, 18);
-                levels.push(QuantizerMatrixLevel::user_defined(
-                    level,
-                    radial_transforms(luma_slope, chroma_slope),
-                ));
-            }
-        }
-        for i in 1..levels.len() {
-            let mut j = i;
-            while j > 0 && levels[j - 1].level > levels[j].level {
-                levels.swap(j - 1, j);
-                j -= 1;
-            }
-        }
-        let obu = QuantizerMatrixObu::new(bit_map, chroma_present, levels);
+                    .collect();
+                QuantizerMatrixLevel::user_defined(level, transforms)
+            })
+            .collect();
+        let obu = QuantizerMatrixObu::new(USER_QM_BIT_MAP, chroma_present, levels);
         Self::from_obu(USER_QM_LEVEL, obu)
     }
 
@@ -146,12 +130,18 @@ impl UserQmConfig {
     #[cold]
     #[inline(never)]
     pub(crate) fn from_obu(level: u8, obu: QuantizerMatrixObu) -> Result<Self> {
+        let available_mask = obu.qm_bit_map;
         let facade = EncoderUserQm::from_obu(&obu)
             .map_err(coding("user quantizer matrix"))?
             .ok_or(Error::Unsupported {
                 what: "user quantizer matrix without user data",
             })?;
-        Ok(Self { level, obu, facade })
+        Ok(Self {
+            level,
+            available_mask,
+            obu,
+            facade,
+        })
     }
 
     /// Encodes the `OBU_QUANTIZATION_MATRIX` for `chroma` in `scope`.
@@ -167,21 +157,17 @@ impl UserQmConfig {
     }
 }
 
-/// Resolves the frame-header `qm_level`, preferring active user QM over
-/// `tx_choice::qm_level`.
-pub(crate) fn frame_qm_level(
+/// Resolves the frame-header `QmSetLevels` triple via
+/// [`crate::tx_choice::frame_qm_levels`].
+pub(crate) fn frame_qm_levels(
     user_qm: Option<&UserQmConfig>,
     preset: &PresetParams,
     qindex: u32,
     bit_depth: splot_recon::BitDepth,
-) -> Option<u8> {
-    if qindex == 0 {
-        return None;
-    }
-    user_qm.map_or_else(
-        || crate::tx_choice::qm_level(preset, qindex, bit_depth),
-        |qm| Some(qm.level),
-    )
+    kind: crate::preset::FrameKind,
+    chroma: ChromaFormatIdc,
+) -> Option<splot_core::headers::frame::QmSetLevels> {
+    crate::tx_choice::frame_qm_levels(preset, qindex, bit_depth, kind, chroma, user_qm)
 }
 
 /// Declares active matrices before a key frame, RAS frame or restricted
@@ -193,6 +179,9 @@ pub(crate) fn obu_for_frame(
     xlayer: ExtendedLayerId,
     plan: &GopFrame,
 ) -> Result<Vec<u8>> {
+    if preset.palette || preset.integer_mv {
+        return Ok(Vec::new());
+    }
     if !plan.is_random_access() && plan.switch != Some(SwitchKind::Restricted) {
         return Ok(Vec::new());
     }
@@ -223,22 +212,69 @@ pub(crate) fn attach_frame_start(
     }
 }
 
+const fn r_eff_q8(fx: usize, fy: usize, beta_pct: usize) -> usize {
+    let fx2 = fx * fx;
+    let fy2 = fy * fy;
+    let r2 = fx2 + fy2;
+    let diag_q8 = (256 * 2 * fx2 * fy2 * beta_pct) / ((r2 + 1) * 100);
+    r2 * 256 + diag_q8
+}
+
 #[cold]
 #[inline(never)]
-fn radial_plane(w: usize, h: usize, slope: usize) -> UserDefinedQmPlane {
+fn anisotropic_plane(
+    w: usize,
+    h: usize,
+    slope: usize,
+    beta_pct: usize,
+    pin_inner_core: bool,
+) -> UserDefinedQmPlane {
     let mut values = Vec::with_capacity(w * h);
     let sx = 8 / w;
     let sy = 8 / h;
+    let max_r_eff = r_eff_q8(7, 7, beta_pct);
     for row in 0..h {
         let fy = row * sy;
         for col in 0..w {
             let fx = col * sx;
-            let r2 = fx * fx + fy * fy;
-            let weight = BASE_WEIGHT + (r2 * slope + MAX_RADIAL_R2 / 2) / MAX_RADIAL_R2;
-            values.push(weight as u8);
+            let weight = if pin_inner_core && fx * fx + fy * fy <= 4 {
+                BASE_WEIGHT
+            } else {
+                BASE_WEIGHT + (r_eff_q8(fx, fy, beta_pct) * slope + max_r_eff / 2) / max_r_eff
+            };
+            values.push(weight.clamp(MIN_USER_QM_WEIGHT, MAX_USER_QM_WEIGHT) as u8);
         }
     }
     UserDefinedQmPlane::new(w as u8, h as u8, values)
+}
+
+/// Returns the minimum § 7.14.4 quantization-matrix weight of `tx`, or `32`
+/// when `using_qmatrix == 0` or the effective level disables QM (`15`).
+pub(crate) fn min_block_weight(
+    syntax: &crate::encoder_syntax::IntraTileSyntax,
+    tx: &crate::encoder_syntax::TransformBlock,
+) -> core::result::Result<u8, TileWriterError> {
+    let Some(qm) = syntax.quant_matrices() else {
+        return Ok(32);
+    };
+    let (log2_w, log2_h) = crate::encoder_syntax::tx_log2(tx.tx_size)?;
+    let (params, _) = crate::encoder_syntax::recon_params_for_segment(
+        120,
+        crate::intra_frame::plane_id(tx.plane)?,
+        (log2_w, log2_h),
+        (crate::encoder_syntax::TxType::DctDct, false, false),
+        (
+            splot_recon::BitDepth::Eight,
+            Some(qm),
+            splot_recon::QuantizerDeltas::default(),
+        ),
+        syntax.user_quant_matrices(),
+        syntax.leaf_segment_id(),
+    )?;
+    let mut buf_4x4 = [0u8; 16];
+    Ok(resolve_block_weights(&params, &mut buf_4x4)?
+        .and_then(|weights| weights.iter().copied().min())
+        .unwrap_or(32))
 }
 
 /// Resolves the row-major raster quantization-matrix weights of `params`
@@ -310,52 +346,57 @@ pub(crate) fn block_user_weights<'a>(
 }
 
 /// Builds a `QuantizerMatrixObu` carrying the AV2 § 9.4 built-in default
-/// `8x8`, `8x4`, and `4x8` matrices of `level` as user-defined matrices.
+/// `8x8`, `8x4`, and `4x8` matrices for every level in `levels` as
+/// user-defined matrices.
 #[cfg(test)]
-pub(crate) fn builtin_as_user_obu(level: u8, chroma: ChromaFormatIdc) -> QuantizerMatrixObu {
+pub(crate) fn builtin_as_user_obu(levels: &[u8], chroma: ChromaFormatIdc) -> QuantizerMatrixObu {
     use crate::encoder_syntax::{TxType, recon_params};
     use splot_recon::{BitDepth, PlaneId, QmFrameLevels, QuantizerDeltas};
 
-    let qm_levels = QmFrameLevels {
-        levels_gt8: [level; 3],
-        levels_le8: [[level; 3]; 16],
-    };
     let planes: &[PlaneId] = if chroma.is_monochrome() {
         &[PlaneId::Y]
     } else {
         &[PlaneId::Y, PlaneId::U, PlaneId::V]
     };
-    let transforms = FundamentalQmTransform::ALL
-        .into_iter()
-        .map(|transform| {
-            let (w, h) = transform.dimensions();
-            let log2 = (u32::from(w).ilog2(), u32::from(h).ilog2());
-            let plane_entries = planes
-                .iter()
-                .map(|&plane| {
-                    let (params, _) = recon_params(
-                        120,
-                        plane,
-                        log2,
-                        (TxType::DctDct, false, false),
-                        (BitDepth::Eight, Some(qm_levels), QuantizerDeltas::default()),
-                    )
-                    .unwrap();
-                    let weights = params
-                        .qm
-                        .unwrap()
-                        .built_in_weights(usize::from(w) * usize::from(h))
-                        .unwrap()
-                        .to_vec();
-                    UserDefinedQmPlane::new(w, h, weights)
+    let mut bit_map = 0u16;
+    let entries = levels
+        .iter()
+        .map(|&level| {
+            bit_map |= 1u16 << level;
+            let qm_levels = QmFrameLevels {
+                levels_gt8: [level; 3],
+                levels_le8: [[level; 3]; 16],
+            };
+            let transforms = FundamentalQmTransform::ALL
+                .into_iter()
+                .map(|transform| {
+                    let (w, h) = transform.dimensions();
+                    let log2 = (u32::from(w).ilog2(), u32::from(h).ilog2());
+                    let plane_entries = planes
+                        .iter()
+                        .map(|&plane| {
+                            let (params, _) = recon_params(
+                                120,
+                                plane,
+                                log2,
+                                (TxType::DctDct, false, false),
+                                (BitDepth::Eight, Some(qm_levels), QuantizerDeltas::default()),
+                            )
+                            .unwrap();
+                            let weights = params
+                                .qm
+                                .unwrap()
+                                .built_in_weights(usize::from(w) * usize::from(h))
+                                .unwrap()
+                                .to_vec();
+                            UserDefinedQmPlane::new(w, h, weights)
+                        })
+                        .collect();
+                    UserDefinedQmTransform::new(transform, plane_entries)
                 })
                 .collect();
-            UserDefinedQmTransform::new(transform, plane_entries)
+            QuantizerMatrixLevel::user_defined(level, transforms)
         })
         .collect();
-    QuantizerMatrixObu::new(
-        1u16 << level,
-        !chroma.is_monochrome(),
-        vec![QuantizerMatrixLevel::user_defined(level, transforms)],
-    )
+    QuantizerMatrixObu::new(bit_map, !chroma.is_monochrome(), entries)
 }

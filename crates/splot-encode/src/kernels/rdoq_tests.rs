@@ -209,6 +209,7 @@ fn block() -> impl Strategy<Value = RdoqBlock<'static>> {
                     plane,
                     tx_type,
                     qm: None,
+                    freq_weight_alpha: 0,
                 }
             },
         )
@@ -794,6 +795,7 @@ fn small_block() -> RdoqBlock<'static> {
         plane: 0,
         tx_type: TxType::DctDct,
         qm: None,
+        freq_weight_alpha: 0,
     }
 }
 
@@ -2044,6 +2046,7 @@ fn hidden_dc_signs_and_1d_coded_match_writer() {
             plane: 0,
             tx_type,
             qm: None,
+            freq_weight_alpha: 0,
         };
         let mut coeffs = vec![0i32; len];
         coeffs[0] = 48;
@@ -2294,6 +2297,7 @@ fn cdf_parity_hiding_neighbor_pred_delta_and_ac_promotion() {
                 plane: 0,
                 tx_type,
                 qm: None,
+                freq_weight_alpha: 0,
             };
             let scan = level_grid(&blk).unwrap().scan();
             let parity = syntax.parity_hiding(&btx).unwrap();
@@ -2402,4 +2406,87 @@ fn cdf_parity_hiding_neighbor_pred_delta_and_ac_promotion() {
             }
         }
     }
+}
+
+#[test]
+fn freq_weight_q10_and_weighted_rdoq_preserve_unweighted_coded_distortion() {
+    assert_eq!(super::freq_weight_q10(26, 100), super::MAX_W_Q10);
+    assert_eq!(super::freq_weight_q10(30, 100), 1165);
+    assert_eq!(super::freq_weight_q10(32, 100), 1024);
+    assert_eq!(super::freq_weight_q10(48, 100), 455);
+    assert_eq!(super::freq_weight_q10(64, 100), 256);
+    assert_eq!(super::freq_weight_q10(64, 0), 1024);
+    assert_eq!(super::freq_weight_q10(64, 50), 640);
+
+    let mut weights = [32u8; 16];
+    weights[15] = 64;
+    let b_unweighted = RdoqBlock {
+        dc_q2: 64,
+        ac_q2: 64,
+        qm: Some(&weights),
+        freq_weight_alpha: 0,
+        ..small_block()
+    };
+    let b_weighted = RdoqBlock {
+        freq_weight_alpha: 100,
+        ..b_unweighted
+    };
+    let mut coeffs = [0i32; 16];
+    coeffs[0] = 48;
+    coeffs[15] = 20;
+    let lambda_q8 = 20 << 8;
+
+    let expected_err = |c: &[i32], d: &[i32]| -> i64 {
+        c.iter()
+            .zip(d)
+            .map(|(&x, &dq)| super::coeff_err_q16(x, dq).0)
+            .sum()
+    };
+    let run_block = |blk: &RdoqBlock<'_>| {
+        let (mut l, mut dq) = (vec![0; 16], vec![0; 16]);
+        let (eob, coded) = rdoq(
+            (&SimdKernels, crate::test_simd_backend()),
+            blk,
+            &coeffs,
+            &mut ApproxCoeffRates,
+            lambda_q8,
+            &mut l,
+            &mut dq,
+        )
+        .unwrap();
+        assert_eq!(coded.unwrap().1, expected_err(&coeffs, &dq));
+        (eob, l)
+    };
+    let (eob_u, l_unw) = run_block(&b_unweighted);
+    let (eob_w, l_w) = run_block(&b_weighted);
+    assert!(eob_u > 1 && l_unw[15] != 0 && eob_w < eob_u && l_w[15] == 0);
+
+    let (mut hp_c, mut hp_l, mut hp_dq) = (vec![0i32; 16], vec![0i32; 16], vec![0i32; 16]);
+    for &p in &[0usize, 1, 2, 4, 8] {
+        hp_l[p] = if p == 0 { 1 } else { 2 };
+        hp_dq[p] = dequant_coefficient(
+            hp_l[p],
+            b_weighted.q2(p),
+            b_weighted.dq_denom,
+            b_weighted.bit_depth,
+        );
+        hp_c[p] = hp_dq[p];
+    }
+    let holds = |l: &[i32]| {
+        let p = l[1..]
+            .iter()
+            .fold(0u32, |a, &v| a ^ (v.unsigned_abs().min(4) & 1));
+        Ok::<_, KernelError>((l[0].unsigned_abs() & 1) == p)
+    };
+    let (_, hp_eob, hp_coded) = hide_parity_coded(
+        holds,
+        &b_weighted,
+        &hp_c,
+        Some((&mut ApproxCoeffRates, QuantizedSpan::End(16))),
+        lambda_q8,
+        (&mut hp_l, &mut hp_dq),
+    )
+    .unwrap();
+    assert!(holds(&hp_l).unwrap() && hp_eob <= 16);
+    assert_eq!(hp_coded.unwrap().1, expected_err(&hp_c, &hp_dq));
 }

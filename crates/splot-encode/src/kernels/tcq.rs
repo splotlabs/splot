@@ -39,7 +39,9 @@ use splot_core::simd::{SimdBackend, lanes_from_fn};
 use splot_decode::codec_shared::tile_payload::cdf::coeff_context::coeff_base_eob_ctx;
 use splot_recon::{TransformClass, dequant_coefficient, tx_class};
 
-use super::rdoq::{BIT, BR_SYMBOLS, Coded, CoeffRates as _, RdoqBlock, base_levels, golomb_bits};
+use super::rdoq::{
+    BIT, BR_SYMBOLS, Coded, CoeffRates as _, MAX_W_Q10, RdoqBlock, base_levels, golomb_bits,
+};
 use super::{KernelBuffer, KernelError};
 
 /// The candidate slots of a coefficient in one state: zero, the even nonzero
@@ -76,9 +78,23 @@ const MAX_LAMBDA: u64 = 1 << 30;
 /// each of `32 * 32` coefficients changes the distortion by less than
 /// [`MAX_DIST`] and has a rate below `2^16`.
 pub(crate) const COST_LIMIT: i64 = (32 * 32 * (MAX_DIST + MAX_LAMBDA) as i64) << 16;
+/// Maximum absolute weighted path cost with [`MAX_W_Q10`] frequency scaling.
+pub(crate) const WEIGHTED_COST_LIMIT: i64 = ((COST_LIMIT as i128 * MAX_W_Q10 as i128) >> 10) as i64;
 /// The cost of a state no path reaches. Plain adds keep it above all path costs.
 pub(crate) const UNREACHED: i64 = 5 << 60;
-const _: () = assert!(UNREACHED - COST_LIMIT > COST_LIMIT && UNREACHED < i64::MAX - COST_LIMIT);
+const _: () = assert!(
+    UNREACHED - WEIGHTED_COST_LIMIT > WEIGHTED_COST_LIMIT
+        && UNREACHED < i64::MAX - WEIGHTED_COST_LIMIT
+);
+
+#[inline]
+fn weight_delta(delta: i64, w_q10: u16) -> i64 {
+    if w_q10 == 1024 {
+        delta
+    } else {
+        ((i128::from(delta) * i128::from(w_q10)) >> 10) as i64
+    }
+}
 
 /// What each slot adds to the path cost at one coefficient.
 #[cfg(test)]
@@ -485,12 +501,14 @@ struct AcStep {
 }
 
 impl AcStep {
-    fn for_block(block: &RdoqBlock<'_>) -> Option<Self> {
+    fn for_block(block: &RdoqBlock<'_>, q2_buf: &[u32]) -> Option<Self> {
         let (q2, denom) = (block.ac_q2, block.dq_denom);
-        if block.qm.is_some()
-            || !denom.is_power_of_two()
-            || denom > 8
-            || !(2..=(1 << 24)).contains(&q2)
+        if !denom.is_power_of_two() || denom > 8 || !(2..=(1 << 24)).contains(&q2) {
+            return None;
+        }
+        if let Some(weights) = block.qm
+            && (weights.len() < q2_buf.len()
+                || q2_buf.iter().any(|&v| !(2..=(1 << 24)).contains(&v)))
         {
             return None;
         }
@@ -503,35 +521,65 @@ impl AcStep {
     }
 
     #[inline]
-    fn deltas<S: Simd>(&self, simd: S, coeff: i32, quants: u32x4<S>) -> [i64; LEVELS] {
+    fn deltas_with_q2<S: Simd>(
+        &self,
+        simd: S,
+        coeff: i32,
+        quants: u32x4<S>,
+        q2: u32,
+    ) -> [i64; LEVELS] {
         let splat = |x: u32| u32x4::splat(simd, x);
         let abs = coeff.unsigned_abs().min(MAX_COEFF);
         let quantizer = u32x4::load_array(simd, [0, 0, 1, 1]);
         let index = (quants + quants).max(quantizer) - quantizer;
-        let dq = (((index * splat(self.q2)) & splat(0xFF_FFFF)) + splat(4)) >> self.shift;
+        let dq = (((index * splat(q2)) & splat(0xFF_FFFF)) + splat(4)) >> self.shift;
         let dq = dq.min(splat((self.bound - i32::from(coeff >= 0)) as u32));
         let (lo, hi) = simd.widening_mul_i32x4(dq.bitcast(), (dq - splat(2 * abs)).bitcast());
         *lo.combine(hi)
     }
 
     #[inline]
-    fn candidates<S: Simd>(&self, simd: S, coeff: i32) -> Candidates {
+    fn candidates_from_below<S: Simd>(
+        &self,
+        simd: S,
+        coeff: i32,
+        below: u32,
+        q2: u32,
+    ) -> Candidates {
         let splat = |x: u32| u32x4::splat(simd, x);
-        let abs = coeff.unsigned_abs().min(MAX_COEFF);
-        let below = ((u128::from(u64::from(abs) << self.shift) * self.recip) >> 64) as u32;
         let quantizer = u32x4::load_array(simd, [0, 0, 1, 1]);
         let odd = u32x4::load_array(simd, [0, 1, 0, 1]);
         let low = ((splat(below) + quantizer) >> 1).min(splat(MAX_TCQ_QUANT));
         let quants = ((low + (odd ^ splat(1))) & splat(!1)) | odd;
-        (*quants, self.deltas(simd, coeff, quants))
+        (*quants, self.deltas_with_q2(simd, coeff, quants, q2))
     }
 
     #[inline]
-    fn alt_candidates<S: Simd>(&self, simd: S, coeff: i32, quants: [u32; LEVELS]) -> Candidates {
+    fn candidates<S: Simd>(&self, simd: S, coeff: i32) -> Candidates {
+        let abs = coeff.unsigned_abs().min(MAX_COEFF);
+        let below = ((u128::from(u64::from(abs) << self.shift) * self.recip) >> 64) as u32;
+        self.candidates_from_below(simd, coeff, below, self.q2)
+    }
+
+    #[inline]
+    fn candidates_with_q2<S: Simd>(&self, simd: S, coeff: i32, q2: u32) -> Candidates {
+        let abs = coeff.unsigned_abs().min(MAX_COEFF);
+        let below = ((u64::from(abs) << self.shift) / u64::from(q2)) as u32;
+        self.candidates_from_below(simd, coeff, below, q2)
+    }
+
+    #[inline]
+    fn alt_candidates_with_q2<S: Simd>(
+        &self,
+        simd: S,
+        coeff: i32,
+        quants: [u32; LEVELS],
+        q2: u32,
+    ) -> Candidates {
         let alt_quants = quants.map(|q| if q >= 3 { q - 2 } else { q });
         (
             alt_quants,
-            self.deltas(simd, coeff, u32x4::load_array(simd, alt_quants)),
+            self.deltas_with_q2(simd, coeff, u32x4::load_array(simd, alt_quants), q2),
         )
     }
 }
@@ -539,10 +587,60 @@ impl AcStep {
 /// The picks of a coefficient, and the [`Candidates`] they choose from.
 type StepRow = ([u8; LANES], [u32; LEVELS], [i64; LEVELS]);
 
+/// Lazy per-position QM buffers for [`TcqScratch`], allocated only when
+/// quantizer matrices or frequency weights are active.
+#[derive(Debug, Default)]
+struct TcqQmScratch {
+    q2: Vec<u32>,
+    w: Vec<u16>,
+}
+
 /// The buffers of [`tcq`], kept across blocks.
 #[derive(Debug, Default)]
 pub(crate) struct TcqScratch {
     steps: Vec<StepRow>,
+    qm: Option<Box<TcqQmScratch>>,
+}
+
+#[cold]
+#[inline(never)]
+fn eff_weighted_zero_dist(block: &RdoqBlock<'_>, coeffs: &[i32], scan: &[u16]) -> i64 {
+    let mut sum = 0u128;
+    for &p in scan {
+        let pos = usize::from(p);
+        let abs = u128::from(coeffs[pos].unsigned_abs().min(MAX_COEFF));
+        let e_i = abs * abs;
+        let w_i = u128::from(block.weight_q10(pos));
+        sum += (e_i * w_i + 1023) >> 10;
+    }
+    sum.min((WEIGHTED_COST_LIMIT as u128) >> 16) as i64
+}
+
+#[cold]
+#[inline(never)]
+fn prepare_qm_scratch<'s>(
+    slot: &'s mut Option<Box<TcqQmScratch>>,
+    block: &RdoqBlock<'_>,
+    full_n: usize,
+) -> (&'s [u32], &'s [u16]) {
+    let bufs = slot.get_or_insert_with(Box::default);
+    if block.qm.is_some() {
+        bufs.q2.resize(full_n, 0);
+        for (pos, dst) in bufs.q2.iter_mut().enumerate() {
+            *dst = block.q2(pos);
+        }
+    } else {
+        bufs.q2.clear();
+    }
+    if block.freq_weight_alpha > 0 && block.qm.is_some() {
+        bufs.w.resize(full_n, 1024);
+        for (pos, dst) in bufs.w.iter_mut().enumerate() {
+            *dst = block.weight_q10(pos);
+        }
+    } else {
+        bufs.w.clear();
+    }
+    (&bufs.q2, &bufs.w)
 }
 
 /// TCQ-quantizes `coeffs` (adjusted, row-major) into the coded `levels` of a
@@ -582,6 +680,7 @@ pub(crate) fn tcq(
             return Err(KernelError::buffer_length(buffer, scan.len(), len));
         }
     }
+    let full_n = scan.len();
     levels.fill(0);
     let (end, zero_dist) = trellis_prefix(backend, block, coeffs, scan);
     if end == 0 {
@@ -613,24 +712,37 @@ pub(crate) fn tcq(
     let dc_sign = rates.dc_sign_for(coeffs[0] < 0);
     let min_sign = if end == 1 { dc_sign } else { BIT.min(dc_sign) };
     let min_base_rate = min_eob.saturating_add(min_sign).saturating_add(min_type);
-    if ((zero_dist as i64) << 16) + zero_cost <= weigh(min_base_rate) {
+    let use_weights = block.freq_weight_alpha > 0 && block.qm.is_some();
+    let eff_zero_dist = if use_weights {
+        eff_weighted_zero_dist(block, coeffs, scan)
+    } else {
+        zero_dist as i64
+    };
+    if (eff_zero_dist << 16) + zero_cost <= weigh(min_base_rate) {
         return Ok(zero);
     }
-    if ((zero_dist as i64) << 16) + zero_cost <= weigh(min_base_rate.saturating_add(8 * BIT)) {
+    if (eff_zero_dist << 16) + zero_cost <= weigh(min_base_rate.saturating_add(8 * BIT)) {
         let min_base_eob = min_base_eob_cost(rates, block, scan, end);
-        if ((zero_dist as i64) << 16) + zero_cost
-            <= weigh(min_base_rate.saturating_add(min_base_eob))
-        {
+        if (eff_zero_dist << 16) + zero_cost <= weigh(min_base_rate.saturating_add(min_base_eob)) {
             return Ok(zero);
         }
     }
-    let TcqScratch { steps } = scratch;
+    let TcqScratch { steps, qm } = scratch;
     if steps.len() < end {
         steps.resize(end, StepRow::default());
     }
-    let ac = AcStep::for_block(block);
+    let (q2_buf, w_buf): (&[u32], &[u16]) = if block.qm.is_some() {
+        prepare_qm_scratch(qm, block, full_n)
+    } else {
+        (&[], &[])
+    };
+    let ac = AcStep::for_block(block, q2_buf);
     let final_cost = super::encode_simd!(Some(backend), simd => {
-        trellis(simd, block, ac.as_ref(), (coeffs, scan), (rates, steps), (lambda, dc_sign, policy))
+        if q2_buf.is_empty() && w_buf.is_empty() {
+            trellis::<_, false>(simd, block, ac.as_ref(), (coeffs, scan, &[], &[]), (rates, steps), (lambda, dc_sign, policy))
+        } else {
+            trellis::<_, true>(simd, block, ac.as_ref(), (coeffs, scan, q2_buf, w_buf), (rates, steps), (lambda, dc_sign, policy))
+        }
     });
     let (mut state, best) = (0..TCQ_STATES)
         .map(|t| (t, final_cost[t]))
@@ -639,7 +751,7 @@ pub(crate) fn tcq(
     if zero_cost <= best {
         return Ok(zero);
     }
-    let (mut eob, mut distortion) = (end, 0);
+    let (mut eob, mut distortion, mut w_distortion) = (end, 0i64, 0i64);
     for (c, ((picks, magnitudes, deltas), &pos)) in steps.iter().zip(scan).enumerate() {
         let pick = picks[state];
         let (from, k, alt) = (
@@ -661,6 +773,9 @@ pub(crate) fn tcq(
             let level = mag as i32;
             levels[pos] = if coeffs[pos] < 0 { -level } else { level };
             distortion += delta;
+            if use_weights {
+                w_distortion += weight_delta(delta, w_buf[pos]);
+            }
         }
         if from >= TCQ_STATES {
             eob = c + 1;
@@ -668,8 +783,11 @@ pub(crate) fn tcq(
         }
         state = from;
     }
+    if !use_weights {
+        w_distortion = distortion;
+    }
     let type_cost = weigh(policy.cost_for_eob(eob).unwrap_or(0));
-    let rate = (best - type_cost - (distortion << 16)).checked_div(i64::from(lambda));
+    let rate = (best - type_cost - (w_distortion << 16)).checked_div(i64::from(lambda));
     Ok((eob, rate.map(|rate| (Bits(rate as u64), distortion))))
 }
 
@@ -867,18 +985,47 @@ struct AltCache {
 
 /// [`tcq`] of the coefficients at `scan`, which ends with the last one that
 /// can have a nonzero level.
-#[inline]
-fn trellis<S: Simd>(
+#[inline(never)]
+fn trellis<S: Simd, const QM: bool>(
     simd: S,
     block: &RdoqBlock<'_>,
     ac: Option<&AcStep>,
-    (coeffs, scan): (&[i32], &[u16]),
+    (coeffs, scan, q2_buf, w_buf): (&[i32], &[u16], &[u32], &[u16]),
     (rates, steps): (&mut CdfCoeffRates<'_>, &mut [StepRow]),
     (lambda, dc_sign, policy): (u32, u32, EobPolicy),
 ) -> [i64; TCQ_STATES] {
     let end = scan.len();
     let weigh = |rate: u32| i64::from(lambda) * i64::from(rate);
+    let cand_for = |pos: usize| {
+        if QM && !q2_buf.is_empty() {
+            match ac {
+                Some(ac) if pos != 0 => ac.candidates_with_q2(simd, coeffs[pos], q2_buf[pos]),
+                _ => candidates(block, pos, coeffs[pos]),
+            }
+        } else {
+            match ac {
+                Some(ac) if pos != 0 => ac.candidates(simd, coeffs[pos]),
+                _ => candidates(block, pos, coeffs[pos]),
+            }
+        }
+    };
+    let alt_cand_for = |pos: usize, quants: [u32; LEVELS], deltas: [i64; LEVELS]| {
+        if QM && !q2_buf.is_empty() {
+            match ac {
+                Some(ac) if pos != 0 => {
+                    ac.alt_candidates_with_q2(simd, coeffs[pos], quants, q2_buf[pos])
+                }
+                _ => alt_candidates(block, pos, coeffs[pos], quants, deltas),
+            }
+        } else {
+            match ac {
+                Some(ac) if pos != 0 => ac.alt_candidates_with_q2(simd, coeffs[pos], quants, ac.q2),
+                _ => alt_candidates(block, pos, coeffs[pos], quants, deltas),
+            }
+        }
+    };
 
+    let weighted = QM && !w_buf.is_empty();
     let mut paths = Paths::new(simd);
     let splat = |limits: [u8; 2]| limits.map(|limit| u8x16::splat(simd, limit));
     let br_limits = splat([5, 6]);
@@ -906,9 +1053,12 @@ fn trellis<S: Simd>(
         }
         let is_lf = diagonal < 4;
         let br_band = if is_lf { usize::from(c > 0) } else { 2 };
-        let (quants, deltas) = match ac {
-            Some(ac) if pos != 0 => ac.candidates(simd, coeffs[pos]),
-            _ => candidates(block, pos, coeffs[pos]),
+        let (quants, deltas) = cand_for(pos);
+        let w_q10 = if weighted { w_buf[pos] } else { 1024 };
+        let w_deltas = if weighted {
+            deltas.map(|d| weight_delta(d, w_q10))
+        } else {
+            deltas
         };
         let max_base = base_levels(is_lf) + 1;
         let max_level = visible_max_level(is_lf, 0);
@@ -922,7 +1072,7 @@ fn trellis<S: Simd>(
         };
 
         let sign = weigh(if c == 0 { dc_sign } else { BIT });
-        let costs = *((i64x4::load_array(simd, deltas) << 16) + sign);
+        let costs = *((i64x4::load_array(simd, w_deltas) << 16) + sign);
 
         let check_alt =
             lambda > 0 && top >= 3 && quants.iter().any(|&q| (3..=max_base + 3).contains(&q));
@@ -994,9 +1144,11 @@ fn trellis<S: Simd>(
                 super::tcq::weigh(simd, rate[ODD], lambda) + level_costs(simd, &costs, 1);
 
             if check_alt {
-                let (alt_quants, alt_deltas) = match ac {
-                    Some(ac) if pos != 0 => ac.alt_candidates(simd, coeffs[pos], quants),
-                    _ => alt_candidates(block, pos, coeffs[pos], quants, deltas),
+                let (alt_quants, alt_deltas) = alt_cand_for(pos, quants, deltas);
+                let w_alt_deltas = if weighted {
+                    alt_deltas.map(|d| weight_delta(d, w_q10))
+                } else {
+                    alt_deltas
                 };
                 let r_max = [
                     (*rate[EVEN]).iter().copied().max().unwrap_or(0),
@@ -1004,7 +1156,7 @@ fn trellis<S: Simd>(
                 ];
                 let slot_plausible = |k: usize| {
                     (3..=max_base + 3).contains(&quants[k])
-                        && ((alt_deltas[k] - deltas[k]) << 16)
+                        && ((w_alt_deltas[k] - w_deltas[k]) << 16)
                             < i64::from(lambda) * i64::from(r_max[k & 1])
                 };
                 let plausible_even = slot_plausible(0) || slot_plausible(2);
@@ -1028,7 +1180,7 @@ fn trellis<S: Simd>(
                         && (alt_beyond[1].br != beyond[1].br || alt_beyond[3].br != beyond[3].br);
                     if alt_even_base || alt_odd_base || alt_even_br || alt_odd_br {
                         alt_used = true;
-                        let alt_costs = *((i64x4::load_array(simd, alt_deltas) << 16) + sign);
+                        let alt_costs = *((i64x4::load_array(simd, w_alt_deltas) << 16) + sign);
                         let (mut alt_even, mut alt_odd) = match (rows_arr, base_places) {
                             (Some(rows_arr), None) => {
                                 let table = rates.luma_base(rows_arr);
@@ -1161,13 +1313,13 @@ fn trellis<S: Simd>(
                     }
                     alt_cache = Some(AltCache {
                         quants: alt_quants,
-                        deltas: alt_deltas,
+                        deltas: w_alt_deltas,
                         base_beyond: Some((alt_base, alt_beyond)),
                     });
                 } else {
                     alt_cache = Some(AltCache {
                         quants: alt_quants,
-                        deltas: alt_deltas,
+                        deltas: w_alt_deltas,
                         base_beyond: None,
                     });
                 }
@@ -1181,7 +1333,7 @@ fn trellis<S: Simd>(
                 );
             }
             debug_assert!(next.iter().all(|&cost| {
-                cost.abs() <= COST_LIMIT || (cost - UNREACHED).abs() <= COST_LIMIT
+                cost.abs() <= WEIGHTED_COST_LIMIT || (cost - UNREACHED).abs() <= WEIGHTED_COST_LIMIT
             }));
         }
 
@@ -1191,21 +1343,23 @@ fn trellis<S: Simd>(
             let mut reached = *next;
             let start_near = starts
                 .iter()
-                .any(|&(level, t)| deltas[level] < 0 && costs[level] < reached[t]);
+                .any(|&(level, t)| w_deltas[level] < 0 && costs[level] < reached[t]);
             let start_alt_eligible = check_alt
                 && starts
                     .iter()
                     .any(|&(level, _)| (3..=max_base + 3).contains(&quants[level]));
             if start_near || start_alt_eligible {
-                let (alt_quants, alt_deltas, alt_base, alt_beyond) = if start_alt_eligible {
-                    let (aq, ad, base_beyond) = if let Some(cache) = alt_cache {
+                let (alt_quants, w_alt_deltas, alt_base, alt_beyond) = if start_alt_eligible {
+                    let (aq, w_ad, base_beyond) = if let Some(cache) = alt_cache {
                         (cache.quants, cache.deltas, cache.base_beyond)
                     } else {
-                        let (aq, ad) = match ac {
-                            Some(ac) if pos != 0 => ac.alt_candidates(simd, coeffs[pos], quants),
-                            _ => alt_candidates(block, pos, coeffs[pos], quants, deltas),
+                        let (aq, ad) = alt_cand_for(pos, quants, deltas);
+                        let w_ad = if weighted {
+                            ad.map(|d| weight_delta(d, w_q10))
+                        } else {
+                            ad
                         };
-                        (aq, ad, None)
+                        (aq, w_ad, None)
                     };
                     let (ab, abey) = base_beyond.unwrap_or_else(|| {
                         let ab = aq.map(|quant| quant.min(max_base) as usize);
@@ -1216,16 +1370,16 @@ fn trellis<S: Simd>(
                         };
                         (ab, abey)
                     });
-                    (aq, ad, ab, abey)
+                    (aq, w_ad, ab, abey)
                 } else {
-                    (quants, deltas, base, [Beyond::NOTHING; LEVELS])
+                    (quants, w_deltas, base, [Beyond::NOTHING; LEVELS])
                 };
-                let alt_costs = *((i64x4::load_array(simd, alt_deltas) << 16) + sign);
+                let alt_costs = *((i64x4::load_array(simd, w_alt_deltas) << 16) + sign);
                 if start_near
                     || (start_alt_eligible
                         && starts.iter().any(|&(level, t)| {
                             (3..=max_base + 3).contains(&quants[level])
-                                && alt_deltas[level] < 0
+                                && w_alt_deltas[level] < 0
                                 && alt_costs[level] < reached[t]
                         }))
                 {
@@ -1240,11 +1394,11 @@ fn trellis<S: Simd>(
                     let mut start_alt_used = false;
                     for (level, t) in starts {
                         let rate = base_rates[base[level]] + beyond[level].rate(&br, 0);
-                        let mut best_start = (deltas[level] < 0)
+                        let mut best_start = (w_deltas[level] < 0)
                             .then_some((start + costs[level] + weigh(rate), 0u8));
                         if start_alt_eligible
                             && (3..=max_base + 3).contains(&quants[level])
-                            && alt_deltas[level] < 0
+                            && w_alt_deltas[level] < 0
                         {
                             let alt_r =
                                 base_rates[alt_base[level]] + alt_beyond[level].rate(&br, 0);
@@ -1270,7 +1424,7 @@ fn trellis<S: Simd>(
                     if start_alt_used {
                         alt_cache = Some(AltCache {
                             quants: alt_quants,
-                            deltas: alt_deltas,
+                            deltas: w_alt_deltas,
                             base_beyond: Some((alt_base, alt_beyond)),
                         });
                     }
