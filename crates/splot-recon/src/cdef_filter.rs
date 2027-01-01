@@ -1221,7 +1221,7 @@ fn cdef_filter_block_chroma_pair_rows<S: SimdToken>(
 
 #[cfg(any(test, feature = "test-oracle"))]
 mod oracle;
-mod segment;
+pub(crate) mod segment;
 #[cfg(any(test, feature = "test-oracle"))]
 pub use oracle::{CdefSampleTaps, CdefTap, cdef_direction, cdef_filter_sample};
 pub use segment::{
