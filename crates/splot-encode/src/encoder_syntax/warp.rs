@@ -61,6 +61,63 @@ impl IntraTileSyntax {
         self.newmv_precisions(leaf)
     }
 
+    /// Predicts `modes` (`mv` already snapped) at `leaf` and fills `src` (`u16`)
+    /// and `err` (`src - pred`, `i32`), returning `(satd, bit_depth_bits)` or
+    /// `None` if `WarpShear` fails.
+    #[inline(never)]
+    pub(crate) fn warp_luma_error(
+        &mut self,
+        leaf: &LeafBlock,
+        modes: WarpModes,
+        base: MotionVector,
+        src: &mut Vec<u16>,
+        err: &mut Vec<i32>,
+        tmp: &mut Vec<i32>,
+    ) -> Result<Option<(u64, u8)>> {
+        let (_, warp) = self.warp_trial(leaf, (modes, base))?;
+        if warp
+            .model()
+            .1
+            .is_some_and(|p| splot_recon::WarpShear::new(p).is_none())
+        {
+            return Ok(None);
+        }
+        let satd = self.warp_satd(leaf, &warp)?;
+        let (w, h) = leaf.dimensions()?;
+        let (x0, y0) = (leaf.frontier.c * 4, leaf.frontier.r * 4);
+        self.samples.luma_values((x0, y0, w, h), src)?;
+        err.resize(w * h, 0);
+        let units = splot_decode::codec_shared::prediction::inter::inter_residual_units(
+            &leaf.frontier,
+            splot_core::headers::sequence::ChromaFormatIdc::Monochrome,
+            false,
+        )
+        .map_err(rule("warp residual"))?;
+        for &(plane, ux, uy, tx_size, fills_block) in &units {
+            if plane != 0 {
+                continue;
+            }
+            let (log2_w, log2_h) = super::tx_log2(tx_size)?;
+            let (uw, uh) = (1usize << log2_w, 1usize << log2_h);
+            let tx = super::TransformBlock {
+                tx_type: super::TxType::DctDct,
+                plane,
+                x: ux,
+                y: uy,
+                tx_size,
+                fills_block,
+                ist: super::Ist::OFF,
+                cctx: 0,
+            };
+            self.samples.block_residual(&tx, tmp)?;
+            for row in 0..uh {
+                let dst = (uy - y0 + row) * w + (ux - x0);
+                err[dst..dst + uw].copy_from_slice(&tmp[row * uw..(row + 1) * uw]);
+            }
+        }
+        Ok(Some((satd, self.samples.info().bit_depth().bits())))
+    }
+
     /// The vector a difference of `modes` at `leaf` adds to: the DRL
     /// candidate of a `WARP_NEWMV` at its precision, the candidate vector of a
     /// `WARPMV` at the frame precision.
@@ -220,7 +277,6 @@ impl IntraTileSyntax {
             .map_err(|_| NO_WARP_MODES)
     }
 
-    /// The warp syntax of `modes` with a zero difference.
     fn unchecked_warp_choice(
         &self,
         leaf: &LeafBlock,
@@ -256,7 +312,6 @@ impl IntraTileSyntax {
         })
     }
 
-    /// The decoder's list reference of index `ref_frame`.
     fn list_reference(&self, ref_frame: usize) -> Result<i8> {
         i8::try_from(ref_frame)
             .ok()

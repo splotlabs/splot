@@ -108,7 +108,9 @@ pub(super) fn zooming_frame(config: &Config, index: u32) -> SourceFrame {
     let sizes = config.plane_sizes().unwrap();
     let (scale, turn) = (1024 - 16 * i64::from(index), 8 * i64::from(index));
     let planes = core::array::from_fn(|plane| {
-        let size = sizes[plane];
+        let Some(&size) = sizes.get(plane) else {
+            return Vec::new();
+        };
         let (sx, sy) = match plane {
             0 => (0, 0),
             _ => (config.chroma.subsampling_x(), config.chroma.subsampling_y()),
@@ -502,6 +504,7 @@ fn warp_tools_stream(level: u8, threads: usize) -> (WarpStream, [usize; 2]) {
     config.threads = splot_parallel::ThreadCount::from(threads);
     crate::tile_writer::CODED_WARP_TOOLS.set([0; 2]);
     let preset = with_warp(|p| {
+        p.compound_candidates = 2;
         p.warp_interintra = level;
         p.compound_local_warp = true;
         p.mds0_budgets = crate::preset::Levels::all([u8::MAX; 3]);
@@ -615,4 +618,290 @@ fn snapping_drops_compound_local_warp_a_block_cannot_code() {
     };
     super::inter_stream_with(&config, 0x10CA, tree);
     assert!(checked > 0);
+}
+
+/// Texture warped by arbitrary 2x2 linear matrix `[m2, m3, m4, m5]` around frame center.
+fn affine_frame(config: &Config, index: u32, [m2, m3, m4, m5]: [i64; 4]) -> SourceFrame {
+    let max = i64::from(config.bit_depth.max_sample());
+    let sizes = config.plane_sizes().unwrap();
+    let planes = core::array::from_fn(|plane| {
+        let Some(&size) = sizes.get(plane) else {
+            return Vec::new();
+        };
+        let (sx, sy) = match plane {
+            0 => (0, 0),
+            _ => (config.chroma.subsampling_x(), config.chroma.subsampling_y()),
+        };
+        let (cx, cy) = (size.width() as i64 / 2, size.height() as i64 / 2);
+        let [m20, m21, m40, m41] = if index == 0 {
+            [1024, 0, 0, 1024]
+        } else {
+            [m2, m3, m4, m5]
+        };
+        (0..size.height() as i64)
+            .flat_map(|y| (0..size.width() as i64).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let (dx, dy) = ((x - cx) << sx, (y - cy) << sy);
+                let u = (dx * m20 + dy * m21) / 1024 + 4096;
+                let v = (dx * m40 + dy * m41) / 1024 + 4096;
+                let wave = |t: i64, period: i64| (t.rem_euclid(period) - period / 2).abs();
+                let value =
+                    (wave(u, 40) * 3 + wave(v, 28) * 4 + wave(u + v, 52) * 2 + plane as i64) * max
+                        / 220;
+                value.clamp(0, max) as u16
+            })
+            .collect()
+    });
+    SourceFrame::new(config, u64::from(index), planes).unwrap()
+}
+
+/// Helper to build a single inter `KeyFrameTileWriter` and `MotionSearch` at frame 1.
+fn warp_frame_writer(
+    cfg: &Config,
+    preset: &PresetParams,
+    qp: u16,
+    frame0: &SourceFrame,
+    frame1: &SourceFrame,
+) -> (KeyFrameTileWriter, MotionSearch) {
+    let mut coder = IntraFrameCoder::with_preset(cfg, preset).unwrap();
+    let mut key = coder
+        .code_frame(frame0, &crate::gop::plan(0, cfg.keyint), qp, &[])
+        .unwrap();
+    coder.commit(&mut key).unwrap();
+    let plan = crate::gop::plan(1, cfg.keyint);
+    let q = u32::from(qp);
+    let core = plan
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            q,
+            &FrameFilterParams::default(),
+            crate::gop::frame_tools(
+                (preset, crate::preset::PresetContext::default()),
+                &coder.tiles,
+                q,
+            ),
+        )
+        .unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
+    let padded = install_source(writer.syntax_mut(), frame1, coder.chroma);
+    let lambda = Lambda::from_qindex(q, cfg.bit_depth).unwrap();
+    let motion = MotionSearch::new(
+        writer.syntax(),
+        &padded,
+        (preset, crate::preset::PresetContext::default()),
+        lambda,
+        Vec::new(),
+    )
+    .unwrap()
+    .unwrap();
+    (writer, motion)
+}
+
+/// M2: `DELTAWARP` evaluates both `RefWarpIdx == 0` (2-DOF) and `RefWarpIdx == 1`
+/// (4-DOF with `enable_six_param_warp_delta`) without dropping `idx = 1` prior to
+/// refinement or double-applying `base_stack`, and enforces `WarpShear::new`.
+#[test]
+fn delta_warp_two_and_four_dof_and_shear_gate_work_cleanly() {
+    assert!(splot_recon::WarpShear::new([0, 0, 1 << 16, 1 << 16, 0, 1 << 16]).is_none());
+    let cfg = config(64, 64, BitDepth::Eight, 6, 80);
+    let preset = with_warp(|p| {
+        p.warp = 4;
+        p.global_motion = 0;
+        p.max_block_log2 = 6;
+    });
+    let frame0 = affine_frame(&cfg, 0, [1024, 0, 0, 1024]);
+    let frame1 = affine_frame(&cfg, 1, [960, 48, -16, 1056]);
+    let (mut writer, motion) = warp_frame_writer(&cfg, preset, 80, &frame0, &frame1);
+    let mut saw_six_param = false;
+    let mut all_valid_shear = true;
+    writer
+        .search_superblock(|syntax, root| {
+            let leaf = syntax.leaf(root)?;
+            let warps =
+                crate::warp::search(syntax, &motion, &leaf, (0, MotionVector::default(), u64::MAX), 4)?;
+            for &(.., pred) in &warps {
+                if let InterPrediction::Warp(m) = pred {
+                    if m.warp_idx == 1
+                        && matches!(m.model, WarpModel::Delta { values, .. } if values[2] != 0 || values[3] != 0)
+                    {
+                        saw_six_param = true;
+                    }
+                    let base = if m.mv.is_some() {
+                        syntax.warp_base(&leaf, m)?
+                    } else {
+                        MotionVector::default()
+                    };
+                    let (_, placed) = syntax.warp_trial(&leaf, (m, base))?;
+                    if let Some(model) = placed.model().1 {
+                        all_valid_shear &= splot_recon::WarpShear::new(model).is_some();
+                    }
+                }
+            }
+            Ok(PartitionTree::Leaf(LeafChoice::DC))
+        })
+        .unwrap();
+    assert!(all_valid_shear);
+    assert!(
+        saw_six_param,
+        "warp=4 should discover 4-DOF RefWarpIdx=1 DELTAWARP"
+    );
+}
+
+/// M2: `STEADY_BITS` suppresses steady no-local blocks while adaptive gating
+/// preserves `LOCALWARP` / `EXTENDWARP` / `WARPMV` whenever local warp samples
+/// exist and `beat > area / 2`.
+#[test]
+fn adaptive_steady_gate_keeps_local_warp_and_flex_mvres_probes_precision() {
+    let mut cfg = config(64, 64, BitDepth::Eight, 2, 160);
+    cfg.preset = crate::Preset::new(2).unwrap();
+    cfg.preset_overrides = vec![
+        ("warp".to_owned(), "3".to_owned()),
+        ("drl_bits".to_owned(), "3".to_owned()),
+        ("mvd_tools".to_owned(), "0,1,0".to_owned()),
+        ("mini_gop_size".to_owned(), "4".to_owned()),
+        ("lookahead_frames".to_owned(), "4".to_owned()),
+    ];
+    let preset = PresetParams {
+        warp: 3,
+        drl_bits: 3,
+        mvd_tools: [false, true, false],
+        global_motion: 0,
+        max_block_log2: 6,
+        ..*crate::test_support::tool_row(5)
+    };
+    let one = {
+        cfg.threads = splot_parallel::ThreadCount::from(1);
+        let coder = IntraFrameCoder::with_preset(&cfg, &preset).unwrap();
+        let stream = zooming_stream(&cfg, coder, |coded| coded.warp.map_or((0, 0), |u| u.leaves));
+        assert_warp_records_consumed(&stream.frames, "flex-drl");
+        assert_same_samples(&decode(&stream.units), &stream.expected, "flex-drl");
+        stream.units
+    };
+    cfg.threads = splot_parallel::ThreadCount::from(2);
+    let two = {
+        let coder = IntraFrameCoder::with_preset(&cfg, &preset).unwrap();
+        zooming_stream(&cfg, coder, |coded| coded.warp.map_or((0, 0), |u| u.leaves)).units
+    };
+    assert_eq!(one, two);
+
+    let frame0 = zooming_frame(&cfg, 0);
+    let frame1 = zooming_frame(&cfg, 1);
+    let (mut writer, mut motion) = warp_frame_writer(&cfg, &preset, 160, &frame0, &frame1);
+    motion.warp_bits = crate::warp::STEADY_BITS;
+    let mut tested_steady = false;
+    writer
+        .search_superblock(|syntax, root| {
+            let leaf = syntax.leaf(root)?;
+            if let Some(opts) = syntax.warp_options(&leaf, 0)?
+                && !opts.local
+                && !opts.extend
+            {
+                let (w, h) = leaf.dimensions()?;
+                let small_beat = ((w * h) as u64) / 2 + 1;
+                if small_beat
+                    < motion.bits_cost(crate::rd::Bits(
+                        (w as u64 * h as u64 * motion.warp_bits) << crate::rd::Bits::FRAC_BITS,
+                    ))
+                {
+                    assert!(
+                        crate::warp::search(
+                            syntax,
+                            &motion,
+                            &leaf,
+                            (0, MotionVector::default(), small_beat),
+                            2
+                        )?
+                        .is_empty()
+                    );
+                    tested_steady = true;
+                }
+            }
+            Ok(PartitionTree::Leaf(LeafChoice::DC))
+        })
+        .unwrap();
+    assert!(tested_steady);
+}
+
+/// M2: `fast_md/staged.rs` (`fast_md = 1`) invokes `warp::search` with preset-derived
+/// level, codes warp leaves deterministically across threads, and matches decoder recon.
+#[test]
+fn staged_fast_md_discovers_warp_at_preset_level() {
+    let mut cfg = config(96, 64, BitDepth::Eight, 4, 130);
+    cfg.preset = crate::Preset::new(4).unwrap();
+    let mut run = |threads: usize| {
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        let preset = with_warp(|p| {
+            p.warp = 3;
+            p.fast_md = crate::preset::Levels::all(1);
+            p.global_motion = 0;
+            p.max_block_log2 = 6;
+        });
+        let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        zooming_stream(&cfg, coder, |coded| coded.warp.map_or((0, 0), |u| u.leaves))
+    };
+    let one = run(1);
+    assert!(one.frames.iter().map(|(_, (w, _))| *w).sum::<usize>() > 0);
+    assert_same_samples(&decode(&one.units), &one.expected, "staged-warp");
+    assert_eq!(run(2).units, one.units);
+}
+
+/// AVM decodes `warp = 4` (`6-param DELTAWARP`, `LOCALWARP`, `EXTENDWARP`),
+/// `compound_local_warp`, `warp_interintra`, `force_integer_mv`, and
+/// `1T == 8T` tiled determinism across all 8 combinations of 8/10-bit x
+/// 4:2:0 / 4:2:2 / 4:4:4 / 4:0:0 (Monochrome).
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_warp_six_formats_and_tools_like_splot() {
+    let avmdec = required_avm_decoder();
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        for chroma in [
+            PixelFormat::Yuv420,
+            PixelFormat::Yuv422,
+            PixelFormat::Yuv444,
+            PixelFormat::Monochrome,
+        ] {
+            for integer_mv in [false, true] {
+                let mut cfg = config(136, 72, bit_depth, 2, 120);
+                cfg.chroma = chroma;
+                cfg.preset = crate::Preset::new(2).unwrap();
+                cfg.tiles = TileLayout::Uniform {
+                    cols_log2: 1,
+                    rows_log2: 0,
+                };
+                let run = |threads: usize| {
+                    let mut c = cfg.clone();
+                    c.threads = splot_parallel::ThreadCount::from(threads);
+                    let preset = Box::leak(Box::new(PresetParams {
+                        warp: 4,
+                        global_motion: 2,
+                        global_motion_predict: true,
+                        warp_interintra: 2,
+                        compound_local_warp: !integer_mv,
+                        integer_mv,
+                        max_block_log2: 6,
+                        ..*crate::test_support::tool_row(8)
+                    }));
+                    let coder = IntraFrameCoder::with_preset(&c, preset).unwrap();
+                    zooming_stream(&c, coder, |coded| coded.warp.map_or((0, 0), |u| u.leaves))
+                };
+                let one = run(1);
+                assert_eq!(
+                    run(8).units,
+                    one.units,
+                    "{bit_depth:?}/{chroma:?}/{integer_mv}"
+                );
+                let tag = format!("warp-{bit_depth:?}-{chroma:?}-int{integer_mv}");
+                let avm = avm_decode(
+                    &avmdec,
+                    &[one.units],
+                    (cfg.width, cfg.height),
+                    bit_depth,
+                    &tag,
+                );
+                assert_same_samples(&avm, &one.expected, &tag);
+            }
+        }
+    }
 }

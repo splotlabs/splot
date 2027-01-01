@@ -22,10 +22,11 @@ use crate::encoder_syntax::{
     EncoderSyntaxError, IntraTileSyntax, LeafBlock, MotionVector, WARP_CANDIDATES,
     WARP_DELTA_HIGH_MAX, WARP_DELTA_LOW_MAX, WarpModel, WarpModes,
 };
-
+use crate::global_motion_search::solve_linear;
 use crate::motion_search::MotionSearch;
 use crate::rd::{Bits, coeff_rate::RateSink};
 use crate::tile_writer::{InterPrediction, Result, snap_mv};
+use splot_recon::WarpShear;
 
 /// The warp leaves per thousand inter leaves below which a layer stops coding
 /// warp.
@@ -58,12 +59,21 @@ pub(crate) fn search(
 ) -> Result<Vec<(u64, u64, InterPrediction)>> {
     let (width, height) = leaf.dimensions()?;
     let area = (width * height) as u64;
-    if beat < motion.bits_cost(Bits((area * motion.warp_bits) << Bits::FRAC_BITS)) {
+    let Some(options) = syntax.warp_options(leaf, ref_frame)? else {
+        return Ok(Vec::new());
+    };
+    if options.local || options.extend {
+        if beat <= area / 2 {
+            return Ok(Vec::new());
+        }
+    } else if beat < motion.bits_cost(Bits((area * motion.warp_bits) << Bits::FRAC_BITS)) {
         return Ok(Vec::new());
     }
     let keep = if level >= 3 { 2 } else { 1 };
-    let Some(options) = syntax.warp_options(leaf, ref_frame)? else {
-        return Ok(Vec::new());
+    let drl_limit = if level >= 2 {
+        syntax.drl_count().min(2)
+    } else {
+        1
     };
     let mut scorer = Scorer {
         syntax,
@@ -72,7 +82,8 @@ pub(crate) fn search(
         dims: (width, height),
         found,
         scored: Vec::new(),
-        bases: [None; WARP_CANDIDATES + 1],
+        cand_bases: [None; WARP_CANDIDATES],
+        drl_bases: [None; 8],
         predictions: Vec::new(),
     };
     let base = WarpModes {
@@ -88,39 +99,79 @@ pub(crate) fn search(
         scorer.score(WarpModes { warp_idx, ..base }, beat)?;
     }
     for warp_idx in 0..2 {
-        let modes = WarpModes {
-            warp_idx,
-            mv: Some(found),
-            ..base
-        };
-        scorer.score(modes, beat)?;
+        scorer.score(
+            WarpModes {
+                warp_idx,
+                mv: Some(found),
+                ..base
+            },
+            beat,
+        )?;
     }
     if options.newmv {
         let zero = WarpModel::Delta {
             high_precision: false,
             values: [0; 4],
         };
-        let newmv = [
+        if options.extend {
+            for drl in 0..drl_limit {
+                scorer.score(
+                    WarpModes {
+                        model: WarpModel::Extend,
+                        drl,
+                        mv: Some(found),
+                        ..base
+                    },
+                    beat,
+                )?;
+            }
+        }
+        let seeds = [
             Some((zero, 0)),
             options.six_param.then_some((zero, 1)),
             options.local.then_some((WarpModel::Local, 0)),
-            options.extend.then_some((WarpModel::Extend, 0)),
         ];
-        for (model, warp_idx) in newmv.into_iter().flatten() {
-            let modes = WarpModes {
-                model,
-                warp_idx,
-                mv: Some(found),
-                ..base
-            };
-            scorer.score(modes, beat)?;
+        for (model, warp_idx) in seeds.into_iter().flatten() {
+            for drl in 0..drl_limit {
+                scorer.score(
+                    WarpModes {
+                        model,
+                        warp_idx,
+                        drl,
+                        mv: Some(found),
+                        ..base
+                    },
+                    beat,
+                )?;
+            }
         }
         let bar = beat.saturating_mul(REFINE_MAX_PERCENT) / 100;
-        if scorer.scored.iter().any(|&(cost, ..)| cost <= bar) {
-            scorer.refine_delta(options.six_param, level >= 4)?;
-            scorer.refine_vector()?;
+        let near_bar = beat.saturating_add(beat / 12);
+        if level >= 2
+            && (scorer.scored.iter().any(|&(c, ..)| c <= bar)
+                || (level >= 3 && scorer.scored.iter().any(|&(c, ..)| c <= near_bar)))
+        {
+            scorer.analytical_delta_seeds(ref_frame, options.six_param, level >= 3, beat)?;
         }
-        scorer.refine_precision()?;
+        if scorer.scored.iter().any(|&(cost, ..)| cost <= bar) {
+            let mv_before = scorer.best_newmv().and_then(|(_, m)| m.mv);
+            scorer.refine_delta_all(options.six_param, false, level >= 4)?;
+            let vec_moved = scorer.refine_vector()?;
+            let mv_after = scorer.best_newmv().and_then(|(_, m)| m.mv);
+            if level >= 2 && vec_moved && mv_after != mv_before {
+                scorer.refine_delta_all(options.six_param, false, false)?;
+                if level >= 3 {
+                    scorer.refine_vector()?;
+                }
+            }
+            if level >= 3 {
+                let hp_improved = scorer.refine_delta_high_prec(options.six_param, level >= 4)?;
+                if level >= 4 && hp_improved {
+                    scorer.refine_vector()?;
+                }
+            }
+        }
+        scorer.refine_precision(level >= 3)?;
     }
     let mut scored = scorer.scored;
     crate::sort_small_by_key(&mut scored, |&(cost, ..)| cost);
@@ -145,14 +196,47 @@ struct Scorer<'a, 'b> {
     dims: (usize, usize),
     found: MotionVector,
     scored: Vec<(u64, u64, WarpModes)>,
-    /// The difference base of each `WARPMV` candidate, then the one every
-    /// `WARP_NEWMV` model shares.
-    bases: [Option<MotionVector>; WARP_CANDIDATES + 1],
+    /// The difference base of each `WARPMV` candidate.
+    cand_bases: [Option<MotionVector>; WARP_CANDIDATES],
+    /// The difference base of each `WARP_NEWMV` `DRL` index.
+    drl_bases: [Option<MotionVector>; 8],
     /// The luma SATD of each predicted [`ResolvedWarp`].
     predictions: Vec<(ResolvedWarp, u64)>,
 }
 
 impl Scorer<'_, '_> {
+    fn base_for(
+        &mut self,
+        modes: WarpModes,
+    ) -> core::result::Result<MotionVector, EncoderSyntaxError> {
+        let candidate = modes.model == WarpModel::Candidate;
+        let slot = if candidate {
+            self.cand_bases.get_mut(modes.warp_idx)
+        } else {
+            self.drl_bases.get_mut(modes.drl)
+        };
+        if modes.precision.is_none()
+            && let Some(Some(cached)) = slot.as_deref()
+        {
+            return Ok(*cached);
+        }
+        let base = self.syntax.warp_base(self.leaf, modes)?;
+        if modes.precision.is_none()
+            && let Some(cell) = slot
+        {
+            *cell = Some(base);
+        }
+        Ok(base)
+    }
+
+    fn best_newmv(&self) -> Option<(u64, WarpModes)> {
+        self.scored
+            .iter()
+            .filter(|&&(cost, _, modes)| cost < u64::MAX && modes.model != WarpModel::Candidate)
+            .min_by_key(|&&(cost, ..)| cost)
+            .map(|&(cost, _, modes)| (cost, modes))
+    }
+
     /// Scores `modes`, its vector snapped to its lattice, by luma SATD plus
     /// the rate of its mode, difference and warp syntax, or `u64::MAX` when the
     /// SATD alone reaches `bar`; `None` where the leaf cannot code it.
@@ -174,19 +258,7 @@ impl Scorer<'_, '_> {
     ) -> core::result::Result<(u64, u64), EncoderSyntaxError> {
         let base = match modes.mv {
             Some(target) => {
-                let candidate = modes.model == WarpModel::Candidate;
-                let key = if candidate {
-                    modes.warp_idx
-                } else {
-                    WARP_CANDIDATES
-                };
-                let base = match self.bases[key].filter(|_| modes.precision.is_none()) {
-                    Some(base) => base,
-                    None => self.syntax.warp_base(self.leaf, *modes)?,
-                };
-                if modes.precision.is_none() {
-                    self.bases[key] = Some(base);
-                }
+                let base = self.base_for(*modes)?;
                 modes.mv = Some(snap_mv(target, base, self.syntax.warp_step(modes)));
                 base
             }
@@ -194,6 +266,9 @@ impl Scorer<'_, '_> {
         };
         let (motion, warp) = self.syntax.warp_trial(self.leaf, (*modes, base))?;
         let model = warp.model();
+        if model.1.is_some_and(|p| WarpShear::new(p).is_none()) {
+            return Ok((u64::MAX, u64::MAX));
+        }
         let seen = self.predictions.iter().find(|(seen, _)| *seen == model);
         let satd = if let Some(&(_, satd)) = seen {
             satd
@@ -213,19 +288,15 @@ impl Scorer<'_, '_> {
 
     /// Moves the vector of the cheapest `WARP_NEWMV` candidate by one
     /// difference step to the neighbour that lowers its cost, twice.
-    fn refine_vector(&mut self) -> Result<()> {
-        let Some(&(mut best, _, mut modes)) = self
-            .scored
-            .iter()
-            .filter(|&&(cost, _, modes)| cost < u64::MAX && modes.model != WarpModel::Candidate)
-            .min_by_key(|&&(cost, ..)| cost)
-        else {
-            return Ok(());
+    fn refine_vector(&mut self) -> Result<bool> {
+        let Some((mut best, mut modes)) = self.best_newmv() else {
+            return Ok(false);
         };
+        let mut moved_any = false;
         let step = self.syntax.warp_step(&modes);
         for _ in 0..2 {
             let Some(center) = modes.mv else {
-                return Ok(());
+                return Ok(moved_any);
             };
             let mut improved = None;
             for (dr, dc) in [
@@ -255,58 +326,219 @@ impl Scorer<'_, '_> {
                 }
             }
             match improved {
-                Some(candidate) => modes = candidate,
-                None => return Ok(()),
+                Some(candidate) => {
+                    modes = candidate;
+                    moved_any = true;
+                }
+                None => return Ok(moved_any),
+            }
+        }
+        Ok(moved_any)
+    }
+
+    /// Analytical 2-DOF (`RefWarpIdx == 0` / `!six_param`) and 4-DOF
+    /// (`RefWarpIdx == 1 && six_param`) Gauss-Newton `DELTAWARP` seeds
+    /// linearized around each `base_stack` zero-delta prediction.
+    fn analytical_delta_seeds(
+        &mut self,
+        ref_frame: usize,
+        six_param: bool,
+        allow_hp: bool,
+        beat: u64,
+    ) -> Result<()> {
+        let (mut src, mut err, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
+        let indices = [Some(0usize), six_param.then_some(1)];
+        for warp_idx in indices.into_iter().flatten() {
+            let best_for_idx = self
+                .scored
+                .iter()
+                .filter(|&&(cost, _, m)| {
+                    cost < u64::MAX
+                        && m.warp_idx == warp_idx
+                        && matches!(m.model, WarpModel::Delta { .. })
+                })
+                .min_by_key(|&&(cost, ..)| cost);
+            let drl = best_for_idx.map_or(0, |&(.., m)| m.drl);
+            let mut probe = WarpModes {
+                ref_frame,
+                model: WarpModel::Delta {
+                    high_precision: false,
+                    values: [0; 4],
+                },
+                warp_idx,
+                drl,
+                mv: Some(self.found),
+                precision: None,
+                interintra: None,
+            };
+            let Ok(base) = self.base_for(probe) else {
+                continue;
+            };
+            probe.mv = Some(snap_mv(self.found, base, self.syntax.warp_step(&probe)));
+            let ok = self
+                .syntax
+                .warp_luma_error(self.leaf, probe, base, &mut src, &mut err, &mut tmp);
+            let Some((satd, bd_bits)) = (match ok {
+                Ok(v) => v,
+                Err(EncoderSyntaxError::Samples(_) | EncoderSyntaxError::Unsupported(_)) => None,
+                Err(e) => return Err(e.into()),
+            }) else {
+                continue;
+            };
+            if satd == 0 || src.len() != self.dims.0 * self.dims.1 {
+                continue;
+            }
+            let count = if six_param && warp_idx == 1 { 4 } else { 2 };
+            let bd_shift = 2 * u32::from(bd_bits.saturating_sub(8));
+            let Some(p) = fit_delta_gn(self.dims, &src, &err, count, f64::from(1u32 << bd_shift))
+            else {
+                continue;
+            };
+            let project = |scale: f64, limit: i32| {
+                let mut vals = [0i32; 4];
+                for k in 0..count {
+                    vals[k] = (p[k] * scale).round().clamp(-limit as f64, limit as f64) as i32;
+                }
+                vals
+            };
+            let low = project(32.0, WARP_DELTA_LOW_MAX);
+            if low != [0; 4] {
+                let cand = WarpModes {
+                    model: WarpModel::Delta {
+                        high_precision: false,
+                        values: low,
+                    },
+                    ..probe
+                };
+                if !self.scored.iter().any(|&(.., seen)| seen == cand) {
+                    self.score(cand, beat)?;
+                }
+            }
+            if allow_hp {
+                let hp = project(64.0, WARP_DELTA_HIGH_MAX);
+                if hp != [0; 4]
+                    && hp
+                        .iter()
+                        .any(|&v| v & 1 != 0 || v.abs() > WARP_DELTA_LOW_MAX * 2)
+                {
+                    let cand = WarpModes {
+                        model: WarpModel::Delta {
+                            high_precision: true,
+                            values: hp,
+                        },
+                        ..probe
+                    };
+                    if !self.scored.iter().any(|&(.., seen)| seen == cand) {
+                        self.score(cand, beat)?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    /// Moves each coded parameter of the cheapest `DELTAWARP` candidate by
-    /// one low-precision step where that lowers its cost: two parameters,
-    /// four with `six_param` on `RefWarpIdx` 1. With `high_precision`,
-    /// descends multi-step across `WARP_DELTA_LOW_MAX` and then refines on
-    /// the half-step `warp_delta_precision = 1` lattice (§ 5.20.7.7).
-    fn refine_delta(&mut self, six_param: bool, high_precision: bool) -> Result<()> {
-        let Some(&(mut best, _, mut modes)) = self
-            .scored
-            .iter()
-            .filter(|&&(cost, _, modes)| {
-                cost < u64::MAX && matches!(modes.model, WarpModel::Delta { .. })
-            })
-            .min_by_key(|&&(cost, ..)| cost)
-        else {
-            return Ok(());
-        };
-        let count = if six_param && modes.warp_idx == 1 {
-            4
-        } else {
-            2
-        };
-        modes.mv = Some(self.found);
-        if !high_precision {
-            self.refine_delta_axes(&mut best, &mut modes, count, false, 1)?;
-            return Ok(());
-        }
-        for step in [2, 1] {
-            while self.refine_delta_axes(&mut best, &mut modes, count, false, step)? {}
-        }
-        let WarpModel::Delta { values, .. } = modes.model else {
-            return Ok(());
-        };
-        let mut hp_modes = WarpModes {
-            model: WarpModel::Delta {
-                high_precision: true,
-                values: values.map(|v| v * 2),
-            },
-            ..modes
-        };
-        for _ in 0..2 {
-            if !self.refine_delta_axes(&mut best, &mut hp_modes, count, true, 1)? {
-                break;
+    /// Refines the top candidate of each valid `RefWarpIdx` (`0` = 2-DOF,
+    /// `1 && six_param` = 4-DOF) across `steps` without dropping `idx = 1`
+    /// prior to refinement.
+    fn refine_delta_all(
+        &mut self,
+        six_param: bool,
+        high_precision: bool,
+        multi_step: bool,
+    ) -> Result<()> {
+        let indices = [Some(0usize), six_param.then_some(1)];
+        let steps: &[i32] = if multi_step { &[2, 1] } else { &[1] };
+        for warp_idx in indices.into_iter().flatten() {
+            let Some(&(mut best, _, mut modes)) = self
+                .scored
+                .iter()
+                .filter(|&&(cost, _, m)| {
+                    cost < u64::MAX
+                        && m.warp_idx == warp_idx
+                        && matches!(m.model, WarpModel::Delta { high_precision: hp, .. } if hp == high_precision)
+                })
+                .min_by_key(|&&(cost, ..)| cost)
+            else {
+                continue;
+            };
+            let count = if six_param && warp_idx == 1 { 4 } else { 2 };
+            for &step in steps {
+                if multi_step {
+                    while self.refine_delta_axes(
+                        &mut best,
+                        &mut modes,
+                        count,
+                        high_precision,
+                        step,
+                    )? {}
+                } else {
+                    self.refine_delta_axes(&mut best, &mut modes, count, high_precision, step)?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Refines `high_precision = true` (`§ 5.20.7.7`): 1 bounded pass on the
+    /// single best `Delta` model when `!full`, or 2 passes on both `idx = 0`
+    /// and `1` when `full`.
+    fn refine_delta_high_prec(&mut self, six_param: bool, full: bool) -> Result<bool> {
+        let indices: [Option<usize>; 2] = if full {
+            [Some(0), six_param.then_some(1)]
+        } else {
+            let top = self
+                .scored
+                .iter()
+                .filter(|&&(cost, _, m)| {
+                    cost < u64::MAX && matches!(m.model, WarpModel::Delta { .. })
+                })
+                .min_by_key(|&&(cost, ..)| cost)
+                .map(|&(.., m)| m.warp_idx);
+            [top, None]
+        };
+        let mut improved_any = false;
+        let passes = if full { 2 } else { 1 };
+        for warp_idx in indices.into_iter().flatten() {
+            let Some(&(mut best, _, modes)) = self
+                .scored
+                .iter()
+                .filter(|&&(cost, _, m)| {
+                    cost < u64::MAX
+                        && m.warp_idx == warp_idx
+                        && matches!(m.model, WarpModel::Delta { .. })
+                })
+                .min_by_key(|&&(cost, ..)| cost)
+            else {
+                continue;
+            };
+            let WarpModel::Delta {
+                high_precision,
+                values,
+            } = modes.model
+            else {
+                continue;
+            };
+            let count = if six_param && warp_idx == 1 { 4 } else { 2 };
+            let mut hp_modes = WarpModes {
+                model: WarpModel::Delta {
+                    high_precision: true,
+                    values: if high_precision {
+                        values
+                    } else {
+                        values.map(|v| (v * 2).clamp(-WARP_DELTA_HIGH_MAX, WARP_DELTA_HIGH_MAX))
+                    },
+                },
+                ..modes
+            };
+            for _ in 0..passes {
+                let moved = self.refine_delta_axes(&mut best, &mut hp_modes, count, true, 1)?;
+                improved_any |= moved;
+                if !moved {
+                    break;
+                }
+            }
+        }
+        Ok(improved_any)
     }
 
     /// Tests `±step` on each coded axis `0..count` at `high_precision`,
@@ -362,37 +594,41 @@ impl Scorer<'_, '_> {
 
     /// Evaluates coarser `FLEX_MVRES` block precisions for the winning
     /// `WARP_NEWMV` model when `enable_flex_mvres` is active.
-    fn refine_precision(&mut self) -> Result<()> {
+    fn refine_precision(&mut self, check_aligned: bool) -> Result<()> {
         if !self.syntax.per_block_mv_precision() {
             return Ok(());
         }
-        let Some(&(mut best, _, best_modes)) = self
-            .scored
-            .iter()
-            .filter(|&&(cost, _, modes)| {
-                cost < u64::MAX && modes.model != WarpModel::Candidate && modes.mv.is_some()
-            })
-            .min_by_key(|&&(cost, ..)| cost)
-        else {
+        let Some((mut best, best_modes)) = self.best_newmv().filter(|(_, m)| m.mv.is_some()) else {
             return Ok(());
         };
         let precisions = self
             .syntax
             .warp_newmv_precisions(self.leaf, best_modes.ref_frame)?;
+        if precisions.is_empty() {
+            return Ok(());
+        }
         let mv_target = best_modes.mv.unwrap_or(self.found);
-        let mvd_l1 = self.bases[WARP_CANDIDATES].map_or(0, |b| {
+        let base = self.base_for(best_modes).ok();
+        let mvd_l1 = base.map_or(0, |b| {
             (mv_target.row - b.row).abs() + (mv_target.col - b.col).abs()
         });
         let qindex = self.syntax.qindex();
         for prec in precisions {
-            if !crate::mvd_interp_search::retain_precision(prec, mvd_l1, qindex) {
-                continue;
-            }
             let cand = WarpModes {
                 precision: Some(prec),
                 mv: Some(mv_target),
                 ..best_modes
             };
+            let aligned = check_aligned
+                && base.is_some_and(|b| {
+                    snap_mv(mv_target, b, self.syntax.warp_step(&cand)) == mv_target
+                });
+            if !aligned && !crate::mvd_interp_search::retain_precision(prec, mvd_l1, qindex) {
+                continue;
+            }
+            if self.scored.iter().any(|&(.., seen)| seen == cand) {
+                continue;
+            }
             if let Some(cost) = self.score(cand, best)?
                 && cost < best
             {
@@ -401,6 +637,59 @@ impl Scorer<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Solves `(J^T J + λI) Δp = J^T (src - pred)` for 2-DOF (`ROTZOOM`) or 4-DOF
+/// (`6-param`) linear increments in normalized fixed-point `1/65536` units.
+#[inline(never)]
+fn fit_delta_gn(
+    (w, h): (usize, usize),
+    src: &[u16],
+    err: &[i32],
+    dof: usize,
+    bd_scale: f64,
+) -> Option<[f64; 4]> {
+    if w < 4 || h < 4 {
+        return None;
+    }
+    let (cx, cy) = ((w / 2) as f64 - 1.0, (h / 2) as f64 - 1.0);
+    let step = if w * h > 1024 { 2 } else { 1 };
+    let (mut hessian, mut rhs, mut used) = ([[0.0f64; 6]; 6], [0.0f64; 6], 0usize);
+    let pred = |x: usize, y: usize| -> f64 {
+        let idx = y * w + x;
+        f64::from(src[idx]) - f64::from(err[idx])
+    };
+    for y in (1..h - 1).step_by(step) {
+        let dy = y as f64 - cy;
+        for x in (1..w - 1).step_by(step) {
+            let dx = x as f64 - cx;
+            let ix = 0.5 * (pred(x + 1, y) - pred(x - 1, y));
+            let iy = 0.5 * (pred(x, y + 1) - pred(x, y - 1));
+            let jac = if dof == 2 {
+                [ix * dx + iy * dy, ix * dy - iy * dx, 0.0, 0.0]
+            } else {
+                [ix * dx, ix * dy, iy * dx, iy * dy]
+            };
+            let r = f64::from(err[y * w + x]);
+            for row in 0..dof {
+                rhs[row] += jac[row] * r;
+                for col in 0..dof {
+                    hessian[row][col] += jac[row] * jac[col];
+                }
+            }
+            used += 1;
+        }
+    }
+    if used < 16 {
+        return None;
+    }
+    let diag_mean: f64 = (0..dof).map(|i| hessian[i][i]).sum::<f64>() / dof as f64;
+    let lambda = diag_mean * 0.02 + 16.0 * bd_scale * f64::from((w * h) as u32);
+    for (i, row) in hessian.iter_mut().enumerate().take(dof) {
+        row[i] += lambda;
+    }
+    let dp = solve_linear(&mut hessian, &mut rhs, dof)?;
+    Some([dp[0], dp[1], dp[2], dp[3]])
 }
 
 /// How one frame used warp: its temporal layer, whether it coded warp, and
@@ -598,8 +887,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let mut saw_hp = false;
         let mut saw_low_only = true;
+        let mut saw_hp_3 = false;
+        let mut saw_hp = false;
         let mut strictly_cheaper = false;
         let mut low_seen = Vec::new();
         let mut hp_seen = Vec::new();
@@ -610,7 +900,7 @@ mod tests {
                     let found = (0, MotionVector::default(), u64::MAX);
                     search(syntax, &motion, &leaf, found, level)
                 };
-                let (low, hp) = (at(3)?, at(4)?);
+                let (low, mid, hp) = (at(2)?, at(3)?, at(4)?);
                 low_seen.extend_from_slice(&low);
                 hp_seen.extend_from_slice(&hp);
                 saw_low_only &= low.iter().all(|&(.., p)| {
@@ -625,18 +915,22 @@ mod tests {
                         })
                     )
                 });
-                saw_hp |= hp.iter().any(|&(.., p)| {
-                    matches!(
-                        p,
-                        InterPrediction::Warp(WarpModes {
-                            model: WarpModel::Delta {
-                                high_precision: true,
+                let has_hp = |list: &[(u64, u64, InterPrediction)]| {
+                    list.iter().any(|&(.., p)| {
+                        matches!(
+                            p,
+                            InterPrediction::Warp(WarpModes {
+                                model: WarpModel::Delta {
+                                    high_precision: true,
+                                    ..
+                                },
                                 ..
-                            },
-                            ..
-                        })
-                    )
-                });
+                            })
+                        )
+                    })
+                };
+                saw_hp_3 |= has_hp(&mid);
+                saw_hp |= has_hp(&hp);
                 if let (Some(&(low_cost, ..)), Some(&(hp_cost, ..))) = (low.first(), hp.first()) {
                     strictly_cheaper |= hp_cost < low_cost;
                 }
@@ -645,14 +939,18 @@ mod tests {
                 ))
             })
             .unwrap();
-        assert!(saw_low_only, "warp=3 must never emit high-precision deltas");
+        assert!(saw_low_only, "warp=2 must never emit high-precision deltas");
+        assert!(
+            saw_hp_3,
+            "warp=3 should discover bounded high-precision DELTAWARP"
+        );
         assert!(
             saw_hp,
             "warp=4 should discover a high-precision DELTAWARP model; low={low_seen:?} hp={hp_seen:?}"
         );
         assert!(
             strictly_cheaper,
-            "warp=4 should strictly beat warp=3 on half-step zoom/turn; low={low_seen:?} hp={hp_seen:?}"
+            "warp=4 should strictly beat warp=2 on half-step zoom/turn; low={low_seen:?} hp={hp_seen:?}"
         );
     }
 

@@ -336,13 +336,14 @@ pub struct PresetParams {
     /// also tries `use_amvd` (§ 5.20.7.6 `allow_amvd_mode`) and keeps the
     /// cheaper coding. On at p0; off in p1..=p10 and `SCREEN_PRESETS`.
     pub tip_amvd: bool,
-    /// With `warp`, the best `WARPMV` of a leaf also tries each smooth-mask
-    /// `warp_inter_intra` mode (§ 5.20.7.15), at `2` each wedge under that
-    /// mode, and at `3` all modes again under the winning wedge, by luma SATD,
-    /// `0..=3`. `0` in every row.
+    /// With `warp`, the best `WARPMV` survivors of a leaf also try each
+    /// smooth-mask `warp_inter_intra` mode (§ 5.20.7.15), at `2` each wedge
+    /// under that mode, and at `3` all modes again under the winning wedge, by
+    /// luma SATD, `0..=3`. `3` at p0, `2` at p1-p2, `1` at p3, `0` from p4.
     pub warp_interintra: u8,
-    /// With `warp`, each compound `NEW_NEWMV` trial also tries
-    /// `use_local_warp` (§ 5.20.7.14). Off in every row.
+    /// With `warp`, each compound `NEW_NEWMV` trial also tries SATD+rate
+    /// pre-screened `use_local_warp` (§ 5.20.7.14). On at p0-p2, off from p3
+    /// and in `SCREEN_PRESETS`.
     pub compound_local_warp: bool,
     /// Inter frames start from the saved CDFs of a reference frame instead of
     /// the default CDFs, and the sequence enables CDF averaging.
@@ -876,9 +877,10 @@ pub struct PresetParams {
     /// `EXTENDWARP`), `0..=4`: inter frames code `allow_warpmv_mode`, at `1`
     /// where `global_motion` finds that content turns/zooms, at `2` also in
     /// other frames for leaves with a residual, at `3..=4` by layer gate. Each
-    /// leaf trials one model beating its `NEWMV`, two from `3`; `4` adds
-    /// multi-step and high-precision `DELTAWARP` (§ 5.20.7.7). `3` at p0, `2`
-    /// at p1-p6, `1` at p7, `0` from p8.
+    /// leaf trials one model beating its `NEWMV`, two from `3`; `3` adds
+    /// bounded and `4` full multi-step + high-precision `DELTAWARP`
+    /// (§ 5.20.7.7). `4` at p0, `3` at p1-p2, `2` at p3-p6, `1` at p7, `0`
+    /// from p8.
     pub warp: u8,
     /// Global motion (`enable_global_motion`), `0..=2`: inter frames code
     /// `use_global_motion` with the models the lookahead estimates; `2`
