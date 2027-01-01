@@ -382,6 +382,21 @@ impl IntraTileSyntax {
         self.write_dip(leaf, modes, symbols)
     }
 
+    /// Writes only the luma intra mode syntax (`y_mode`, `fsc_mode`, palette, DIP).
+    pub(crate) fn write_luma_intra_modes(
+        &mut self,
+        leaf: &LeafBlock,
+        modes: IntraModes,
+        symbols: &mut dyn SymbolSink,
+    ) -> Result<()> {
+        let modes = part_modes(leaf, modes)?;
+        if !leaf.is_chroma_part() {
+            self.write_y_modes(leaf, modes, symbols)?;
+        }
+        self.write_palette_mode_info(leaf, modes, symbols)?;
+        self.write_dip(leaf, modes, symbols)
+    }
+
     /// Whether `leaf` codes `use_dip` under the luma mode of `modes` (§ 5.20.7.9).
     #[must_use]
     pub fn dip_allowed(&self, leaf: &LeafBlock, modes: IntraModes) -> bool {

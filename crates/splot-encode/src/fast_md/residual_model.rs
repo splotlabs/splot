@@ -16,6 +16,7 @@ use super::*;
 use crate::encoder_syntax::{ParityHiding, coefficient_scan, tx_log2};
 use crate::intra_frame::PrimaryBlock;
 use crate::kernels::ist::{self, Corner, IstScoreParams};
+use crate::kernels::rdoq::{FscCosts, fsc_rate_q8};
 use crate::kernels::{ForwardTransform2d, Quantizer};
 use crate::rd::coeff_rate::ProxyCoeffTables;
 use crate::rd::symbol_cost;
@@ -237,15 +238,69 @@ struct ProxyContext<'a> {
     log2_w: u32,
     log2_h: u32,
     eob_multisize: u32,
-    fsc: bool,
+    fsc_costs: Option<&'a FscCosts>,
     use_ddt: bool,
     tcq_frame: bool,
+    allow_all_zero: bool,
+    skip_zero_bits: u64,
+    skip_nonzero_bits: u64,
+    eob_pt_costs: [u64; 8],
+    eob_extra_costs: [u64; 2],
+    tables: &'a ProxyCoeffTables,
+    type_costs: Option<&'a TypeCostTable>,
+}
+
+struct ProxySetup {
+    log2_w: u32,
+    log2_h: u32,
+    eob_multisize: u32,
+    fsc_costs: Option<FscCosts>,
+    use_ddt: bool,
     skip_zero_bits: u64,
     skip_nonzero_bits: u64,
     eob_pt_costs: [u64; 8],
     eob_extra_costs: [u64; 2],
     tables: ProxyCoeffTables,
-    type_costs: Option<&'a TypeCostTable>,
+    type_costs: Option<TypeCostTable>,
+}
+
+impl ProxySetup {
+    fn context(&self, tcq_frame: bool, allow_all_zero: bool) -> ProxyContext<'_> {
+        ProxyContext {
+            log2_w: self.log2_w,
+            log2_h: self.log2_h,
+            eob_multisize: self.eob_multisize,
+            fsc_costs: self.fsc_costs.as_ref(),
+            use_ddt: self.use_ddt,
+            tcq_frame,
+            allow_all_zero,
+            skip_zero_bits: self.skip_zero_bits,
+            skip_nonzero_bits: self.skip_nonzero_bits,
+            eob_pt_costs: self.eob_pt_costs,
+            eob_extra_costs: self.eob_extra_costs,
+            tables: &self.tables,
+            type_costs: self.type_costs.as_ref(),
+        }
+    }
+}
+
+fn eob_rate_q8(ctx: &ProxyContext<'_>, eob_nz: usize) -> u64 {
+    let eob_pt = if eob_nz <= 2 {
+        eob_nz
+    } else {
+        (eob_nz - 1).ilog2() as usize + 2
+    };
+    let sym = (eob_pt - 1).min(7);
+    let mut eob_bits = ctx.skip_nonzero_bits + ctx.eob_pt_costs[sym];
+    if ctx.eob_multisize >= 4 && sym == 7 {
+        eob_bits += if ctx.eob_multisize == 4 { 256 } else { 512 };
+    }
+    if eob_pt >= 3 {
+        let offset = eob_nz - ((1 << (eob_pt - 2)) + 1);
+        let high = eob_pt - 3;
+        eob_bits += ctx.eob_extra_costs[(offset >> high) & 1] + (u64::from(high as u32) << 8);
+    }
+    eob_bits
 }
 
 impl SourceResidualCoder<'_> {
@@ -363,23 +418,25 @@ impl SourceResidualCoder<'_> {
         self.model_ranking_for(syntax, tx, types, self.preset.tx_eob_skip)
     }
 
-    fn model_ranking_for(
+    fn build_proxy_setup(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        types: &[TxType],
-        eob_skip: u8,
-    ) -> core::result::Result<splot_core::tile::InlineVec<(u128, usize), 16>, TileWriterError> {
-        let mut ranked = splot_core::tile::InlineVec::empty((0u128, 0usize));
-        if types.is_empty() {
-            return Ok(ranked);
-        }
+        check_fsc: bool,
+    ) -> core::result::Result<ProxySetup, TileWriterError> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let is_inter = syntax.leaf_is_inter();
-        let fsc = syntax.uses_fsc(tx);
+        let idtx_tx = TransformBlock {
+            tx_type: TxType::Idtx,
+            ..*tx
+        };
+        let fsc_costs = if check_fsc && syntax.uses_fsc(&idtx_tx) {
+            Some(CdfCoeffRates::new(syntax, &idtx_tx, &mut self.rates.0).fsc()?)
+        } else {
+            None
+        };
         let use_ddt = syntax.uses_ddt();
-        let tcq_frame = syntax.tcq_enabled() && !self.candidate && !self.trial && !fsc;
-        let type_costs = if !self.lossless && !fsc {
+        let type_costs = if !self.lossless && (fsc_costs.is_none() || is_inter) {
             if is_inter {
                 Some(TypeCostTable::Inter(
                     syntax.cached_inter_tx_type_costs(tx, &mut self.rates.0)?,
@@ -408,39 +465,125 @@ impl SourceResidualCoder<'_> {
             symbol_cost(eob_extra_row, 1).0,
         ];
         let eob_multisize = log2_w.min(5) + log2_h.min(5) - 4;
-
         let tables = {
             let mut coeff_rates = CdfCoeffRates::new(syntax, tx, &mut self.rates.0);
             coeff_rates.proxy_coeff_tables()
         };
-
-        let mut buffers = self.block.take().unwrap_or_default();
-        let keep_mask = if is_inter && types.len() >= 8 && log2_w <= 4 && log2_h <= 4 {
-            self.separable_pre_prune(
-                syntax,
-                tx,
-                types,
-                &mut buffers,
-                (eob_skip, tcq_frame, use_ddt, type_costs.as_ref()),
-            )?
-        } else {
-            u16::MAX
-        };
-        syntax.set_scalar_trial(true);
-        let ctx = ProxyContext {
+        Ok(ProxySetup {
             log2_w,
             log2_h,
             eob_multisize,
-            fsc,
+            fsc_costs,
             use_ddt,
-            tcq_frame,
             skip_zero_bits,
             skip_nonzero_bits,
             eob_pt_costs,
             eob_extra_costs,
             tables,
-            type_costs: type_costs.as_ref(),
+            type_costs,
+        })
+    }
+
+    /// Analytical Level-0 RD proxy for an intra `LeafChoice` (`FSC` vs `DCT_DCT`)
+    /// across its planned luma blocks, in the same sample Q24 unit as [`RdCost::cost`].
+    pub(crate) fn fsc_proxy_cost(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        leaf: &LeafBlock,
+        choice: crate::tile_writer::LeafChoice,
+    ) -> core::result::Result<Option<u128>, TileWriterError> {
+        let modes = choice.intra_modes();
+        if let Some(palette) = modes.palette.as_ref() {
+            syntax.set_palette_map(self.palette.map(&syntax.samples, leaf, palette)?);
+        }
+        let blocks = syntax.plan_leaf_partitioned(leaf, modes, choice.tx_partition)?;
+        let Some(first) = blocks.iter().find(|t| t.plane == 0).copied() else {
+            return Ok(None);
         };
+        let mut hdr_sink = crate::rd::coeff_rate::RateSink::frozen();
+        if syntax
+            .write_luma_intra_modes(leaf, modes, &mut hdr_sink)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let (log2_w, log2_h) = tx_log2(first.tx_size)?;
+        let dq = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
+        let dq_sq_4 = 4 * u128::from(dq) * u128::from(dq);
+        let lambda_q8 = self.coeff_lambda_q8(&first)?;
+        let hdr_rd = u128::from(lambda_q8) * u128::from(hdr_sink.bits.0) * dq_sq_4;
+
+        let setup = self.build_proxy_setup(syntax, &first, modes.fsc)?;
+        syntax.set_scalar_trial(true);
+        let mut total_rd = Some(hdr_rd);
+        for (idx, &tx) in blocks.iter().enumerate() {
+            if tx.plane != 0 {
+                continue;
+            }
+            syntax.predict(idx)?;
+            self.start_block(syntax, &tx)?;
+            let tx_type = if modes.fsc
+                && syntax.uses_fsc(&TransformBlock {
+                    tx_type: TxType::Idtx,
+                    ..tx
+                }) {
+                TxType::Idtx
+            } else {
+                TxType::DctDct
+            };
+            let tx = TransformBlock { tx_type, ..tx };
+            let block_setup = (tx.tx_size != first.tx_size)
+                .then(|| self.build_proxy_setup(syntax, &tx, modes.fsc))
+                .transpose()?;
+            let block_ctx = block_setup
+                .as_ref()
+                .map_or_else(|| setup.context(false, true), |s| s.context(false, true));
+            let mut buffers = self.block.take().unwrap_or_default();
+            let rd = self.proxy_model_cost(syntax, &tx, &mut buffers, &block_ctx);
+            self.block = Some(buffers);
+            let Some(rd) = rd? else {
+                total_rd = None;
+                break;
+            };
+            total_rd = total_rd.map(|sum| sum.saturating_add(rd));
+        }
+        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
+        Ok(total_rd)
+    }
+
+    fn model_ranking_for(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        types: &[TxType],
+        eob_skip: u8,
+    ) -> core::result::Result<splot_core::tile::InlineVec<(u128, usize), 16>, TileWriterError> {
+        let mut ranked = splot_core::tile::InlineVec::empty((0u128, 0usize));
+        if types.is_empty() {
+            return Ok(ranked);
+        }
+        let is_inter = syntax.leaf_is_inter();
+        let tcq_frame = syntax.tcq_enabled() && !self.candidate && !self.trial;
+        let setup = self.build_proxy_setup(syntax, tx, types.contains(&TxType::Idtx))?;
+        let mut buffers = self.block.take().unwrap_or_default();
+        let keep_mask = if is_inter && types.len() >= 8 && setup.log2_w <= 4 && setup.log2_h <= 4 {
+            self.separable_pre_prune(
+                syntax,
+                tx,
+                types,
+                &mut buffers,
+                (
+                    eob_skip,
+                    tcq_frame,
+                    setup.use_ddt,
+                    setup.type_costs.as_ref(),
+                ),
+            )?
+        } else {
+            u16::MAX
+        };
+        syntax.set_scalar_trial(true);
+        let ctx = setup.context(tcq_frame, false);
         let found = types
             .iter()
             .enumerate()
@@ -589,8 +732,10 @@ impl SourceResidualCoder<'_> {
                 .iter()
                 .enumerate()
                 .any(|(k, &(s, tc))| tc == c && (k < 2 || s <= col_limit));
+            let idtx_fsc =
+                tx_type == TxType::Idtx && syntax.uses_fsc(&TransformBlock { tx_type, ..*tx });
             let protected = is_protected_tx(syntax, tx_type, eob_skip)
-                || (tx_type == TxType::Idtx && sparse)
+                || (tx_type == TxType::Idtx && (sparse || idtx_fsc))
                 || (r != InverseTransform2dDim::Identity && r == c)
                 || (r != InverseTransform2dDim::Identity
                     && c != InverseTransform2dDim::Identity
@@ -626,12 +771,23 @@ impl SourceResidualCoder<'_> {
         (block, [levels, dequant]): &mut (PrimaryBlock, [Vec<i32>; 2]),
         ctx: &ProxyContext<'_>,
     ) -> core::result::Result<Option<u128>, TileWriterError> {
+        let lambda_q8 = self.coeff_lambda_q8(tx)?;
+        let dq = Quantizer::dq_denom_without_tcq(ctx.log2_w, ctx.log2_h);
+        let dq_sq_4 = 4 * u128::from(dq) * u128::from(dq);
+        if block.empty {
+            if tx.tx_type != TxType::DctDct && !ctx.allow_all_zero {
+                return Ok(None);
+            }
+            let rd = u128::from(lambda_q8) * u128::from(ctx.skip_zero_bits) * dq_sq_4;
+            return Ok(Some(rd));
+        }
         let (params, forward, coeffs) = self.primary(syntax, tx, block)?;
         let len = coeffs.len();
         let mut user_4x4 = [0u8; 16];
         let rdoq_block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
-        let lambda_q8 = self.coeff_lambda_q8(tx)?;
-        let tcq_2d = ctx.tcq_frame && tx_class(tx.tx_type as usize) == TransformClass::TwoD;
+        let tx_fsc = ctx.fsc_costs.is_some() && syntax.uses_fsc(tx);
+        let tcq_2d =
+            ctx.tcq_frame && !tx_fsc && tx_class(tx.tx_type as usize) == TransformClass::TwoD;
         let quantizer = rdoq_block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
         levels.resize(len, 0);
         if dequant.len() < len {
@@ -647,24 +803,24 @@ impl SourceResidualCoder<'_> {
                 dequant_slice,
             )
             .map_err(kernel)?;
-        let dq = Quantizer::dq_denom_without_tcq(ctx.log2_w, ctx.log2_h);
-        let dq_sq_4 = 4 * u128::from(dq) * u128::from(dq);
         let (_, _, mean_gain) = kernel_gain_bounds(tx.tx_type, ctx.log2_w, ctx.log2_h, ctx.use_ddt);
         let gain_q16 = (mean_gain * 65536.0).round().max(1.0) as u128;
+        let ac_nz_in = nonzero.saturating_sub(usize::from(levels[0] != 0));
         let parity = syntax
             .parity_hiding(tx)
-            .filter(|_| nonzero >= ParityHiding::MIN_AC as usize);
+            .filter(|_| ac_nz_in >= ParityHiding::MIN_AC as usize);
         let moved = hide::<CdfCoeffRates>(
             parity,
             (&rdoq_block, coeffs, lambda_q8),
             None,
             (levels, dequant_slice),
         )?;
+        let moved_q16 = (moved * (gain_q16 as i128)) >> 16;
         if nonzero == 0 {
-            if tx.tx_type != TxType::DctDct {
+            if tx.tx_type != TxType::DctDct && !ctx.allow_all_zero {
                 return Ok(None);
             }
-            let scaled_err_q16 = (u128::from(error) * gain_q16).saturating_add_signed(moved);
+            let scaled_err_q16 = (u128::from(error) * gain_q16).saturating_add_signed(moved_q16);
             let rd =
                 (scaled_err_q16 + u128::from(lambda_q8) * u128::from(ctx.skip_zero_bits)) * dq_sq_4;
             return Ok(Some(rd));
@@ -682,7 +838,7 @@ impl SourceResidualCoder<'_> {
                 {
                     return Ok(None);
                 }
-                if self.lossless || ctx.fsc {
+                if self.lossless || (tx_fsc && !syntax.leaf_is_inter()) {
                     return Ok(Some(0));
                 }
                 let Some(costs) = ctx.type_costs else {
@@ -700,31 +856,43 @@ impl SourceResidualCoder<'_> {
                         if cand_eob == 1
                             && syntax.inferred_luma_tx_type(tx, 1)? == Some(TxType::DctDct)
                         {
-                            0
-                        } else {
-                            let (adj_w, adj_h) = (ctx.log2_w.min(5), ctx.log2_h.min(5));
-                            let max_diag = (1usize << adj_w) + (1usize << adj_h) - 4;
-                            let p = cand_eob - 1;
-                            let eoby = p >> adj_w;
-                            let diag = (p - (eoby << adj_w)) + eoby;
-                            let diag_ctx = if diag < 2 {
-                                1
-                            } else if diag > max_diag {
-                                2
-                            } else {
-                                0
-                            };
-                            c[diag_ctx][tx.tx_type as usize]
+                            return Ok((tx.tx_type == TxType::DctDct).then_some(0));
                         }
+                        let (adj_w, adj_h) = (ctx.log2_w.min(5), ctx.log2_h.min(5));
+                        let max_diag = (1usize << adj_w) + (1usize << adj_h) - 4;
+                        let p = cand_eob - 1;
+                        let eoby = p >> adj_w;
+                        let diag = (p - (eoby << adj_w)) + eoby;
+                        let diag_ctx = if diag < 2 {
+                            1
+                        } else if diag > max_diag {
+                            2
+                        } else {
+                            0
+                        };
+                        c[diag_ctx][tx.tx_type as usize]
                     }
                 };
                 Ok((cost != u32::MAX).then_some(cost))
             };
         let scan = coefficient_scan(tx)?;
+        let scaled_err_q16 = (u128::from(error) * gain_q16).saturating_add_signed(moved_q16);
+        if tx_fsc && let Some(fsc_costs) = ctx.fsc_costs {
+            let Some((coded_eob, fsc_bits)) =
+                fsc_rate_q8(fsc_costs, scan, ctx.log2_w.min(5), levels)
+            else {
+                return Ok(None);
+            };
+            let Some(type_cost) = type_cost_for(coded_eob)? else {
+                return Ok(None);
+            };
+            let rate_q8 = eob_rate_q8(ctx, coded_eob) + fsc_bits + u64::from(type_cost);
+            let rd = (scaled_err_q16 + u128::from(lambda_q8) * u128::from(rate_q8)) * dq_sq_4;
+            return Ok(Some(rd));
+        }
         let Some(type_cost) = type_cost_for(eob_nz)? else {
             return Ok(None);
         };
-        let scaled_err_q16 = (u128::from(error) * gain_q16).saturating_add_signed(moved);
         let adj_w = ctx.log2_w.min(5);
         let w_stride = 1usize << adj_w;
         let w_mask = w_stride - 1;
@@ -734,6 +902,7 @@ impl SourceResidualCoder<'_> {
         let mut hr_level_avg = 0u32;
         let mut mag_bits = 0u64;
         let mut zero_bits = 0u64;
+        let mut ac_nz = 0usize;
         for (idx, &pos_u16) in scan[..eob_nz].iter().enumerate() {
             let pos = usize::from(pos_u16);
             let row = pos >> adj_w;
@@ -799,6 +968,9 @@ impl SourceResidualCoder<'_> {
                 zero_bits += u64::from(base[0]);
                 continue;
             }
+            if idx > 0 {
+                ac_nz += 1;
+            }
             let base_lim = if is_lf { 4u32 } else { 2u32 };
             let br_row = &ctx.tables.br[usize::from(!is_lf)][tier];
             if abs <= base_lim {
@@ -839,21 +1011,10 @@ impl SourceResidualCoder<'_> {
                 mag_bits += cost;
             }
         }
-        let eob_pt = if eob_nz <= 2 {
-            eob_nz
-        } else {
-            (eob_nz - 1).ilog2() as usize + 2
-        };
-        let sym = (eob_pt - 1).min(7);
-        let mut eob_bits = ctx.skip_nonzero_bits + ctx.eob_pt_costs[sym];
-        if ctx.eob_multisize >= 4 && sym == 7 {
-            eob_bits += if ctx.eob_multisize == 4 { 256 } else { 512 };
+        if parity.is_some() && ac_nz >= ParityHiding::MIN_AC as usize {
+            mag_bits = mag_bits.saturating_sub(192);
         }
-        if eob_pt >= 3 {
-            let offset = eob_nz - ((1 << (eob_pt - 2)) + 1);
-            let high = eob_pt - 3;
-            eob_bits += ctx.eob_extra_costs[(offset >> high) & 1] + (u64::from(high as u32) << 8);
-        }
+        let eob_bits = eob_rate_q8(ctx, eob_nz);
         let rate_q8 = eob_bits + mag_bits + zero_bits + u64::from(type_cost);
         let mut rd = (scaled_err_q16 + u128::from(lambda_q8) * u128::from(rate_q8)) * dq_sq_4;
         if tcq_2d {
@@ -1265,6 +1426,190 @@ mod tests {
                 if cand_cost.is_some() {
                     assert!(!pruned, "winning IST {ist:?} was pruned");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn fsc_proxy_rate_matches_writer_for_intra_and_inter() {
+        use crate::headers::{FrameFilterParams, InterFrameParams, build_inter_frame_header};
+        use crate::rd::coeff_rate::{RateSink, block_rate};
+
+        for bit_depth in [BitDepthIdc::Eight, BitDepthIdc::Ten] {
+            let depth = if matches!(bit_depth, BitDepthIdc::Eight) {
+                BitDepth::Eight
+            } else {
+                BitDepth::Ten
+            };
+            let seq = build_encoder_sequence_header(&EncoderStreamParams {
+                width: 128,
+                height: 128,
+                bit_depth,
+                chroma: ChromaFormatIdc::Yuv420,
+                sb_size: SuperblockSize::Block64x64,
+                tools: EncoderToolFlags {
+                    fsc: true,
+                    ..EncoderToolFlags::default()
+                },
+            })
+            .unwrap();
+            let mut refs = refs_for(&seq);
+            let key_core = build_key_frame_header(
+                &seq,
+                96,
+                0,
+                &FrameFilterParams::default(),
+                KeyFrameTxParams::default(),
+                &FrameTiles::default(),
+            )
+            .unwrap();
+            let key_start = refs.frame_start(&key_core).unwrap();
+            let mut key_syn =
+                IntraTileSyntax::with_start(&seq, &key_core, &refs, &key_start, 0).unwrap();
+            let kroot = key_syn.superblock_root(0, 0);
+            key_syn.begin_superblock(kroot);
+            let mut knode = kroot;
+            for part in [
+                Partition::Horz,
+                Partition::Vert,
+                Partition::Horz,
+                Partition::Vert,
+            ] {
+                knode = key_syn.children(knode, part).unwrap()[0];
+            }
+            let kleaf = key_syn.leaf(knode).unwrap();
+            let ktx = key_syn
+                .plan_leaf(
+                    &kleaf,
+                    IntraModes {
+                        fsc: true,
+                        ..IntraModes::DC
+                    },
+                )
+                .unwrap()[0];
+            let lambda = Lambda::from_qindex(96, depth).unwrap();
+            let mut kcoder = SourceResidualCoder::new((1, 1), 96, depth, &PRESETS[6], lambda);
+            let ksetup = kcoder.build_proxy_setup(&mut key_syn, &ktx, true).unwrap();
+            let kctx = ksetup.context(false, false);
+            let kscan = coefficient_scan(&ktx).unwrap();
+            let mut klevels = vec![0i32; kscan.len()];
+            for (bob, vals) in [
+                (0usize, &[(0usize, 3i32), (1, -20), (3, 1)][..]),
+                (kscan.len() / 2, &[(0, -2), (4, 18), (5, -1)][..]),
+                (kscan.len() - 1, &[(0, 5)][..]),
+            ] {
+                klevels.fill(0);
+                for &(off, v) in vals {
+                    klevels[usize::from(kscan[bob + off])] = v;
+                }
+                let (coded_eob, fsc_bits) =
+                    fsc_rate_q8(kctx.fsc_costs.unwrap(), kscan, kctx.log2_w.min(5), &klevels)
+                        .unwrap();
+                let proxy_bits = eob_rate_q8(&kctx, coded_eob) + fsc_bits;
+                let mut sink = RateSink::frozen();
+                let writer_bits = block_rate(
+                    &mut key_syn,
+                    &mut sink,
+                    &ktx,
+                    &klevels,
+                    false,
+                    Some(coded_eob),
+                )
+                .unwrap();
+                assert_eq!(Bits(proxy_bits), writer_bits, "intra {depth:?} bob={bob}");
+            }
+
+            let (recon, tend) = key_syn.finish();
+            let settled = refs
+                .settled(
+                    key_core,
+                    crate::encoder_syntax::SharedRecon::new(recon.freeze()),
+                    &key_start,
+                    &[tend],
+                    &[],
+                )
+                .unwrap();
+            refs.store(settled, Default::default()).unwrap();
+            let inter_core = build_inter_frame_header(
+                &seq,
+                refs.header_view(),
+                &InterFrameParams {
+                    base_q_idx: 96,
+                    order_hint: 1,
+                    refresh_frame_flags: 1 << 1,
+                    show_frame: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut isyn = IntraTileSyntax::new(&seq, &inter_core.core, &refs, 0).unwrap();
+            let iroot = isyn.superblock_root(0, 0);
+            isyn.begin_superblock(iroot);
+            let mut inode = iroot;
+            for part in [
+                Partition::Horz,
+                Partition::Vert,
+                Partition::Horz,
+                Partition::Vert,
+            ] {
+                inode = isyn.children(inode, part).unwrap()[0];
+            }
+            let ileaf = isyn.leaf(inode).unwrap();
+            let itx = TransformBlock {
+                tx_type: TxType::Idtx,
+                ..isyn
+                    .plan_inter_leaf(
+                        &ileaf,
+                        crate::encoder_syntax::InterPrediction::Single(
+                            crate::encoder_syntax::InterModes {
+                                ref_frame: 0,
+                                mode: crate::encoder_syntax::InterMode::Global,
+                                drl: 0,
+                                mv: crate::encoder_syntax::MotionVector::default(),
+                                filter: splot_recon::InterpolationFilter::EightTap,
+                                precision: None,
+                                amvd: false,
+                                interintra: None,
+                                bawp: None,
+                            },
+                        ),
+                    )
+                    .unwrap()[0]
+            };
+            let mut icoder = SourceResidualCoder::new((1, 1), 96, depth, &PRESETS[6], lambda);
+            let isetup = icoder.build_proxy_setup(&mut isyn, &itx, true).unwrap();
+            let ictx = isetup.context(false, false);
+            let iscan = coefficient_scan(&itx).unwrap();
+            let mut ilevels = vec![0i32; iscan.len()];
+            for bob in [0usize, 5, iscan.len() - 2] {
+                ilevels.fill(0);
+                ilevels[usize::from(iscan[bob])] = 4;
+                ilevels[usize::from(iscan[bob + 1])] = -25;
+                let (coded_eob, fsc_bits) =
+                    fsc_rate_q8(ictx.fsc_costs.unwrap(), iscan, ictx.log2_w.min(5), &ilevels)
+                        .unwrap();
+                let TypeCostTable::Inter(c) = ictx.type_costs.unwrap() else {
+                    panic!("expected inter type costs");
+                };
+                let (adj_w, adj_h) = (ictx.log2_w.min(5), ictx.log2_h.min(5));
+                let max_diag = (1usize << adj_w) + (1usize << adj_h) - 4;
+                let p = coded_eob - 1;
+                let eoby = p >> adj_w;
+                let diag = (p - (eoby << adj_w)) + eoby;
+                let diag_ctx = if diag < 2 {
+                    1
+                } else if diag > max_diag {
+                    2
+                } else {
+                    0
+                };
+                let type_cost = c[diag_ctx][itx.tx_type as usize];
+                let proxy_bits = eob_rate_q8(&ictx, coded_eob) + fsc_bits + u64::from(type_cost);
+                let mut sink = RateSink::frozen();
+                let writer_bits =
+                    block_rate(&mut isyn, &mut sink, &itx, &ilevels, false, Some(coded_eob))
+                        .unwrap();
+                assert_eq!(Bits(proxy_bits), writer_bits, "inter {depth:?} bob={bob}");
             }
         }
     }

@@ -28,13 +28,14 @@ mod eob;
 pub(super) mod fsc;
 
 pub(crate) use eob::{coded_len, ranks_2d, raster_end, scan_end, short_end};
-pub(crate) use fsc::{FscCosts, rdoq_fsc};
+pub(crate) use fsc::{FscCosts, fsc_rate_q8, rdoq_fsc};
 
 use crate::encoder_syntax::{
     CoeffLevels, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE, ParityHiding, TxType, type_scan,
 };
 use splot_core::coefficient::{COEFF_BASE_RANGE, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
 use splot_core::simd::SimdBackend;
+use splot_core::tables::conversion::SIG_REF_DIFF_OFFSET;
 use splot_recon::{BitDepth, TransformClass, dequant_coefficient, qm_weighted_quantizer};
 
 use crate::rd::Bits;
@@ -155,6 +156,11 @@ pub(crate) trait CoeffRates {
     fn eob_policy(&self) -> EobPolicy {
         EobPolicy::UNCONSTRAINED
     }
+
+    /// Whether parity hiding may trigger on this luma block.
+    fn parity_hiding(&self) -> bool {
+        false
+    }
 }
 
 /// A static rate model that needs no CDF state.
@@ -264,9 +270,19 @@ pub(crate) type Coded = (Bits, i64);
 struct RdoqScratch {
     grids: Option<Box<[CoeffLevels; 2]>>,
     saved: Vec<(i32, i32)>,
+    orig_hr: Vec<u32>,
+    orig_rate: Vec<u32>,
+    orig_d: Vec<i64>,
 }
 
 type RdoqBuffers<'a> = (&'a mut [CoeffLevels; 2], &'a mut Vec<(i32, i32)>);
+
+type ParityBuffers<'a> = (
+    &'a mut [CoeffLevels; 2],
+    &'a mut Vec<u32>,
+    &'a mut Vec<u32>,
+    &'a mut Vec<i64>,
+);
 
 impl RdoqScratch {
     /// Two zero grids of the shape and type of `block`, plus reusable level backup storage.
@@ -285,6 +301,36 @@ impl RdoqScratch {
             .as_deref_mut()
             .ok_or_else(|| shape_error(block))?;
         Ok((grids, &mut self.saved))
+    }
+
+    /// Grids and baseline buffers sized to `end` for parity optimization.
+    fn parity_buffers(
+        &mut self,
+        block: &RdoqBlock<'_>,
+        end: usize,
+    ) -> Result<ParityBuffers<'_>, KernelError> {
+        let (width, height) = (1 << block.log2_width, 1 << block.log2_height);
+        if let Some(grids) = &mut self.grids {
+            for grid in grids.iter_mut() {
+                grid.reset(width, height, block.tx_type)
+                    .map_err(|_| shape_error(block))?;
+            }
+        } else {
+            self.grids = Some(Box::new([level_grid(block)?, level_grid(block)?]));
+        }
+        self.orig_hr.resize(end, 0);
+        self.orig_rate.resize(end, 0);
+        self.orig_d.resize(end, 0);
+        let grids = self
+            .grids
+            .as_deref_mut()
+            .ok_or_else(|| shape_error(block))?;
+        Ok((
+            grids,
+            &mut self.orig_hr,
+            &mut self.orig_rate,
+            &mut self.orig_d,
+        ))
     }
 }
 
@@ -416,19 +462,88 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
         (j, rate, d_cost, selected_abs)
     };
 
+    let parity_hiding = rates.parity_hiding();
+    let pick_hidden_dc = |walk: &mut Walk<'_>,
+                          rates: &mut R,
+                          levels: &mut [i32],
+                          dequant: &mut [i32],
+                          pos: usize,
+                          ac_sum_abs1: u32|
+     -> Result<(i128, u32, i128, u32), KernelError> {
+        walk.levels.set_hidden(true);
+        let orig_dc = levels[pos];
+        let (pair, costs) = dc_choices(
+            walk,
+            rates,
+            block,
+            coeffs[pos],
+            orig_dc,
+            walk.hr_level_avg,
+            lambda_q8,
+        );
+        let dc = pair[ac_sum_abs1 as usize].ok_or(KernelError::HiddenParity)?;
+        if dc.level != orig_dc {
+            levels[pos] = dc.level;
+            dequant[pos] = dc.dequant;
+        }
+        let abs = dc.level.unsigned_abs();
+        walk.commit(pos, abs, &costs, dc.next_hr);
+        Ok((dc.j, dc.rate, i128::from(dc.d) << 16, abs))
+    };
     let mut best_eob: Option<usize> = None;
     let mut best_cost = 0i128;
     let (mut coded, mut writes, mut later) = (0u64, false, usize::MAX);
+    let (mut ac_nz, mut ac_sum_abs1) = (0u32, 0u32);
     for c in (0..eob).rev() {
         let pos = usize::from(scan[c]);
         let is_last = c + 1 == eob;
-        let (j, rate, d_cost, level) =
-            eval_coeff(&mut walk, rates, levels, dequant, c, pos, is_last);
+        let (j, rate, d_cost, level) = if c == 0 && parity_hiding && ac_nz >= ParityHiding::MIN_AC {
+            pick_hidden_dc(&mut walk, rates, levels, dequant, pos, ac_sum_abs1)?
+        } else {
+            let res = eval_coeff(&mut walk, rates, levels, dequant, c, pos, is_last);
+            if c > 0 && res.3 > 0 {
+                ac_nz += 1;
+                ac_sum_abs1 = (ac_sum_abs1 + res.3.min(ParityHiding::MAX_AC)) & 1;
+            }
+            res
+        };
         if best_eob.is_some() {
             best_cost += j;
             coded += u64::from(rate);
         }
-        if level != 0
+        if c == 0 && parity_hiding && ac_nz >= ParityHiding::MIN_AC {
+            if let Some(type_cost) = policy.cost_for_eob(1) {
+                let end = rates.eob(block, 1);
+                let orig_dc = saved.first().map_or(levels[pos], |&(l, _)| l);
+                let orig_dq = saved.first().map_or(dequant[pos], |&(_, dq)| dq);
+                let abs_l = orig_dc.unsigned_abs();
+                let costs = walk.costs(rates, 0, true, abs_l.max(1), Some(empty), coeffs[pos] < 0);
+                let best_unhidden = [abs_l, abs_l.saturating_sub(1)]
+                    .into_iter()
+                    .filter(|&m| m > 0)
+                    .map(|m| {
+                        let lv = if orig_dc < 0 { -(m as i32) } else { m as i32 };
+                        let dq = if m == abs_l {
+                            orig_dq
+                        } else {
+                            quantizer.dequant_at(pos, lv)
+                        };
+                        let q = i64::from(dq);
+                        let dc = i128::from(q * (q - 2 * i64::from(coeffs[pos]))) << 16;
+                        let r = costs.rate(m, 0).0;
+                        dc + rate_cost(r) + rate_cost(end) + rate_cost(type_cost)
+                    })
+                    .min();
+                if let Some(typed) = best_unhidden
+                    && best_eob.is_none_or(|_| typed < best_cost)
+                {
+                    best_eob = Some(1);
+                    best_cost = typed;
+                    coded = u64::from(end);
+                    writes = later == usize::MAX;
+                }
+            }
+        } else if level != 0
             && (best_eob.is_none() || d_cost < best_cost)
             && let Some(type_cost) = policy.cost_for_eob(c + 1)
         {
@@ -445,7 +560,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
                 best_eob = Some(c + 1);
                 best_cost = typed;
                 coded = u64::from(last_rate) + u64::from(end);
-                writes = later == usize::MAX || walk.starts_at(c, later);
+                writes = later == usize::MAX || (!parity_hiding && walk.starts_at(c, later));
             }
         }
         if level != 0 {
@@ -467,6 +582,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     if cutoff < eob {
         eob::clear(backend, block, scan, cutoff..eob, levels, dequant)?;
     }
+    let mut final_ac_nz = ac_nz;
     if cutoff > 0 && cutoff < eob && !writes {
         for (&p, &(lvl, dq)) in scan[..cutoff].iter().zip(saved.iter()) {
             let pos = usize::from(p);
@@ -478,21 +594,50 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
         let end = rates.eob(block, cutoff);
         untyped_best = rate_cost(end);
         coded = u64::from(end);
+        let (mut nz2, mut sum2) = (0u32, 0u32);
         for c in (0..cutoff).rev() {
             let pos = usize::from(scan[c]);
-            let (j, rate, _, _) =
-                eval_coeff(&mut walk, rates, levels, dequant, c, pos, c + 1 == cutoff);
+            let (j, rate, _, abs) = if c == 0 && parity_hiding && nz2 >= ParityHiding::MIN_AC {
+                pick_hidden_dc(&mut walk, rates, levels, dequant, pos, sum2)?
+            } else {
+                let res = eval_coeff(&mut walk, rates, levels, dequant, c, pos, c + 1 == cutoff);
+                if c > 0 && res.3 > 0 {
+                    nz2 += 1;
+                    sum2 = (sum2 + res.3.min(ParityHiding::MAX_AC)) & 1;
+                }
+                res
+            };
+            let _ = abs;
             untyped_best += j;
             coded += u64::from(rate);
         }
+        final_ac_nz = nz2;
         let type_cost = policy.cost_for_eob(cutoff).unwrap_or(0);
         if rate_cost(skip) < untyped_best + rate_cost(type_cost) {
             eob::clear(backend, block, scan, 0..cutoff, levels, dequant)?;
             cutoff = 0;
             coded = u64::from(skip);
             untyped_best = rate_cost(skip);
+            final_ac_nz = 0;
         }
         writes = true;
+    }
+    if writes
+        && cutoff > 1
+        && parity_hiding
+        && final_ac_nz >= ParityHiding::MIN_AC
+        && walk.levels.tx_class() != TransformClass::TwoD
+    {
+        let (bits, err, _) = eval_block_rates(
+            block,
+            (coeffs, levels),
+            rates,
+            lambda_q8,
+            (0, cutoff, true),
+            &mut walk,
+        )?;
+        coded = bits.0;
+        untyped_best = (i128::from(err) << 16) + i128::from(lambda_q8) * i128::from(bits.0);
     }
     let distortion = (untyped_best - i128::from(lambda_q8) * i128::from(coded)) >> 16;
     Ok((cutoff, writes.then_some((Bits(coded), distortion as i64))))
@@ -514,9 +659,7 @@ pub(crate) enum QuantizedSpan {
     Nonzero(SimdBackend, usize),
 }
 
-/// Repair a hidden parity mismatch. A unit change at DC always flips it.
-/// At an AC position the clipped magnitude must change. A move below the
-/// nonzero threshold also satisfies this because it removes a one.
+/// Repair a hidden parity mismatch and jointly optimize `(DC, AC)` choices.
 /// Without rates only DC moves and no reverse context walk is needed.
 pub(crate) fn hide_parity<R: CoeffRates + ?Sized, E: From<KernelError>>(
     holds: impl FnOnce(&[i32]) -> Result<bool, E>,
@@ -524,84 +667,651 @@ pub(crate) fn hide_parity<R: CoeffRates + ?Sized, E: From<KernelError>>(
     coeffs: &[i32],
     rates: Option<(&mut R, QuantizedSpan)>,
     lambda_q8: u64,
-    (levels, dequant): (&mut [i32], &mut [i32]),
+    buffers: (&mut [i32], &mut [i32]),
 ) -> Result<i128, E> {
-    if holds(levels)? {
-        return Ok(0);
+    hide_parity_in(holds, block, coeffs, rates, lambda_q8, buffers, false).map(|(d, _, _)| d)
+}
+
+/// Like [`hide_parity`], returning `(delta, new_eob, Option<Coded>)` for
+/// updating cached block rates when the block or parity state changes.
+pub(crate) fn hide_parity_coded<R: CoeffRates + ?Sized, E: From<KernelError>>(
+    holds: impl FnOnce(&[i32]) -> Result<bool, E>,
+    block: &RdoqBlock<'_>,
+    coeffs: &[i32],
+    rates: Option<(&mut R, QuantizedSpan)>,
+    lambda_q8: u64,
+    buffers: (&mut [i32], &mut [i32]),
+) -> Result<(i128, usize, Option<Coded>), E> {
+    hide_parity_in(holds, block, coeffs, rates, lambda_q8, buffers, true)
+}
+
+#[derive(Clone, Copy)]
+struct DcChoice {
+    j: i128,
+    rate: u32,
+    d: i64,
+    level: i32,
+    dequant: i32,
+    next_hr: u32,
+}
+
+fn coeff_err_q16(coeff: i32, dq: i32) -> (i64, i128) {
+    let q = i64::from(dq);
+    let err = q * (q - 2 * i64::from(coeff));
+    (err, i128::from(err) << 16)
+}
+
+#[inline(never)]
+fn dc_choices<R: CoeffRates + ?Sized>(
+    walk: &Walk<'_>,
+    rates: &mut R,
+    block: &RdoqBlock<'_>,
+    coeff0: i32,
+    orig_dc: i32,
+    hr0: u32,
+    lambda_q8: u64,
+) -> ([Option<DcChoice>; 2], LevelCosts) {
+    let abs_l = orig_dc.unsigned_abs();
+    let negative = orig_dc < 0 || (orig_dc == 0 && coeff0 < 0);
+    let sign = if negative { -1 } else { 1 };
+    let costs = walk.costs(
+        rates,
+        0,
+        false,
+        abs_l.saturating_add(1).max(1),
+        None,
+        negative,
+    );
+    let cands = [abs_l.saturating_sub(1), abs_l, abs_l + 1, 0, 1];
+    let mut pair: [Option<DcChoice>; 2] = [None; 2];
+    for (idx, &m) in cands.iter().enumerate() {
+        if m >= MAX_QUANT_MAGNITUDE || cands[..idx].contains(&m) {
+            continue;
+        }
+        let level = if m == 0 { 0 } else { sign * m as i32 };
+        let dq = dequant_coefficient(level, block.q2(0), block.dq_denom, block.bit_depth);
+        let (d, d_q16) = coeff_err_q16(coeff0, dq);
+        let (rate, next_hr) = costs.rate(m, hr0);
+        let j = d_q16 + i128::from(lambda_q8) * i128::from(rate);
+        let slot = &mut pair[(m & 1) as usize];
+        if slot.is_none_or(|b| j < b.j || (j == b.j && m < b.level.unsigned_abs())) {
+            *slot = Some(DcChoice {
+                j,
+                rate,
+                d,
+                level,
+                dequant: dq,
+                next_hr,
+            });
+        }
     }
+    (pair, costs)
+}
+
+#[inline(never)]
+fn eval_block_rates<R: CoeffRates + ?Sized>(
+    block: &RdoqBlock<'_>,
+    (coeffs, levels): (&[i32], &[i32]),
+    rates: &mut R,
+    lambda_q8: u64,
+    (start_c, end, hidden): (usize, usize, bool),
+    walk: &mut Walk<'_>,
+) -> Result<(Bits, i64, i128), KernelError> {
+    let (width, height) = (1 << block.log2_width, 1 << block.log2_height);
+    walk.reset(width, height, block.tx_type)
+        .map_err(|_| shape_error(block))?;
+    walk.levels.set_hidden(hidden);
+    let end_rate = rates.eob(block, end);
+    let type_cost = rates.eob_policy().cost_for_eob(end).unwrap_or(0);
+    let mut coeff_bits = u64::from(end_rate);
+    let mut coeff_err = 0i64;
+    for c in (start_c..end).rev() {
+        let pos = usize::from(walk.scan[c]);
+        let lvl = levels[pos];
+        let abs_l = lvl.unsigned_abs();
+        let neg = lvl < 0 || (lvl == 0 && coeffs[pos] < 0);
+        let costs = walk.costs(rates, c, c + 1 == end, abs_l.max(1), None, neg);
+        let (rate, next_hr) = costs.rate(abs_l, walk.hr_level_avg);
+        let dq = dequant_coefficient(lvl, block.q2(pos), block.dq_denom, block.bit_depth);
+        let (err, _) = coeff_err_q16(coeffs[pos], dq);
+        coeff_bits += u64::from(rate);
+        coeff_err += err;
+        walk.commit(pos, abs_l, &costs, next_hr);
+    }
+    let total_j = (i128::from(coeff_err) << 16)
+        + i128::from(lambda_q8) * i128::from(coeff_bits + u64::from(type_cost));
+    Ok((Bits(coeff_bits), coeff_err, total_j))
+}
+
+#[derive(Clone, Copy)]
+struct ParityAction {
+    moves: [(usize, i32, i32); 3],
+    move_count: usize,
+    new_eob: usize,
+    coded: Option<Coded>,
+}
+
+#[inline(never)]
+fn eval_modified_block<R: CoeffRates + ?Sized>(
+    work_walk: &mut Walk<'_>,
+    block: &RdoqBlock<'_>,
+    scan: &[u16],
+    (coeffs, levels): (&[i32], &[i32]),
+    rates: &mut R,
+    (lambda_q8, policy): (u64, EobPolicy),
+    (new_eob, hidden): (usize, bool),
+) -> Result<Option<(i128, DcChoice, Coded)>, KernelError> {
+    let (Bits(bits_no0), err_no0, _) = eval_block_rates(
+        block,
+        (coeffs, levels),
+        rates,
+        lambda_q8,
+        (1, new_eob, hidden),
+        work_walk,
+    )?;
+    let (pair, _) = dc_choices(
+        work_walk,
+        rates,
+        block,
+        coeffs[0],
+        levels[0],
+        work_walk.hr_level_avg,
+        lambda_q8,
+    );
+    let new_parity = scan[1..new_eob].iter().fold(0u32, |acc, &p| {
+        acc ^ (levels[usize::from(p)]
+            .unsigned_abs()
+            .min(ParityHiding::MAX_AC)
+            & 1)
+    });
+    let dc_pick = if hidden {
+        pair[new_parity as usize]
+    } else {
+        match (pair[0], pair[1]) {
+            (Some(a), Some(b)) => Some(if a.j <= b.j { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    };
+    let Some(dc) = dc_pick else {
+        return Ok(None);
+    };
+    let type_cost = policy.cost_for_eob(new_eob).unwrap_or(0);
+    let total_bits = bits_no0 + u64::from(dc.rate);
+    let total_err = err_no0 + dc.d;
+    let total_j = (i128::from(total_err) << 16)
+        + i128::from(lambda_q8) * i128::from(total_bits + u64::from(type_cost));
+    Ok(Some((total_j, dc, (Bits(total_bits), total_err))))
+}
+
+fn hide_parity_in<R: CoeffRates + ?Sized, E: From<KernelError>>(
+    holds: impl FnOnce(&[i32]) -> Result<bool, E>,
+    block: &RdoqBlock<'_>,
+    coeffs: &[i32],
+    rates: Option<(&mut R, QuantizedSpan)>,
+    lambda_q8: u64,
+    (levels, dequant): (&mut [i32], &mut [i32]),
+    want_coded: bool,
+) -> Result<(i128, usize, Option<Coded>), E> {
+    let Some((rates, span)) = rates else {
+        if holds(levels)? {
+            return Ok((0, 0, None));
+        }
+        let shape = || shape_error(block);
+        let scan = type_scan(1 << block.log2_width, 1 << block.log2_height, block.tx_type)
+            .map_err(|_| shape())?;
+        if coeffs.len() != scan.len() || levels.len() != scan.len() || dequant.is_empty() {
+            return Err(KernelError::HiddenParity.into());
+        }
+        let pos = usize::from(scan[0]);
+        let level = levels[pos].unsigned_abs();
+        let negative = levels[pos] < 0 || (levels[pos] == 0 && coeffs[pos] < 0);
+        let sign = if negative { -1 } else { 1 };
+        let q2 = block.q2(pos);
+        let orig_dq = dequant_coefficient(levels[pos], q2, block.dq_denom, block.bit_depth);
+        let orig_d = (i64::from(coeffs[pos]) - i64::from(orig_dq))
+            .unsigned_abs()
+            .pow(2);
+        let mut best: Option<ParityMove> = None;
+        for m in [level + 1, level.wrapping_sub(1)] {
+            if m >= MAX_QUANT_MAGNITUDE {
+                continue;
+            }
+            let dq = dequant_coefficient(sign * m as i32, q2, block.dq_denom, block.bit_depth);
+            let d = (i64::from(coeffs[pos]) - i64::from(dq))
+                .unsigned_abs()
+                .pow(2);
+            let cand = ParityMove {
+                delta: (i128::from(d) - i128::from(orig_d)) << 16,
+                pos,
+                level: sign * m as i32,
+                dequant: dq,
+            };
+            if best.is_none_or(|b| cand < b) {
+                best = Some(cand);
+            }
+        }
+        let mv = best.ok_or(KernelError::HiddenParity)?;
+        levels[mv.pos] = mv.level;
+        dequant[mv.pos] = mv.dequant;
+        return Ok((mv.delta, 0, None));
+    };
+
     let shape = || shape_error(block);
     let scan = type_scan(1 << block.log2_width, 1 << block.log2_height, block.tx_type)
         .map_err(|_| shape())?;
     if coeffs.len() != scan.len() || levels.len() != scan.len() {
         return Err(shape().into());
     }
-    let (mut rates, end) = match rates {
-        Some((rates, QuantizedSpan::End(end))) => (Some(rates), end),
-        Some((rates, QuantizedSpan::Nonzero(backend, count))) => {
-            (Some(rates), eob::end(backend, block, scan, levels, count)?)
-        }
-        None => (None, 1),
+    let mut end = match span {
+        QuantizedSpan::End(end) => end,
+        QuantizedSpan::Nonzero(backend, count) => eob::end(backend, block, scan, levels, count)?,
     };
-    let mut grid = rates.is_some().then(|| level_grid(block)).transpose()?;
-    let mut walk = grid.as_mut().map(|grid| Walk::new(block, grid));
-    if let Some(walk) = &mut walk {
-        walk.levels.set_hidden(true);
+    while end > 0 && levels[usize::from(scan[end - 1])] == 0 {
+        end -= 1;
     }
+    if end <= ParityHiding::MIN_AC as usize {
+        if !holds(levels)? {
+            return Err(KernelError::HiddenParity.into());
+        }
+        return Ok((0, end, None));
+    }
+    let mut ac_nz = 0u32;
+    let mut sum_abs1 = 0u32;
+    for &p in &scan[1..end] {
+        let abs = levels[usize::from(p)].unsigned_abs();
+        if abs > 0 {
+            ac_nz += 1;
+            sum_abs1 ^= abs.min(ParityHiding::MAX_AC) & 1;
+        }
+    }
+    if ac_nz < ParityHiding::MIN_AC {
+        if !holds(levels)? {
+            return Err(KernelError::HiddenParity.into());
+        }
+        return Ok((0, end, None));
+    }
+    let already_holds = holds(levels)?;
+    let mut scratch = RDOQ_SCRATCH.take();
+    let res = hide_parity_with_scratch(
+        &mut scratch,
+        already_holds,
+        (ac_nz, sum_abs1, end),
+        block,
+        coeffs,
+        rates,
+        lambda_q8,
+        (levels, dequant),
+        want_coded,
+    );
+    RDOQ_SCRATCH.set(scratch);
+    Ok(res?)
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "joint parity optimizer carries block state cleanly"
+)]
+fn hide_parity_with_scratch<R: CoeffRates + ?Sized>(
+    scratch: &mut RdoqScratch,
+    already_holds: bool,
+    (ac_nz, sum_abs1, end): (u32, u32, usize),
+    block: &RdoqBlock<'_>,
+    coeffs: &[i32],
+    rates: &mut R,
+    lambda_q8: u64,
+    (levels, dequant): (&mut [i32], &mut [i32]),
+    want_coded: bool,
+) -> Result<(i128, usize, Option<Coded>), KernelError> {
+    let width = 1usize << block.log2_width;
+    let scan =
+        type_scan(width, 1 << block.log2_height, block.tx_type).map_err(|_| shape_error(block))?;
+    let ([full_grid, work_grid], orig_hr, orig_rate, orig_d) =
+        scratch.parity_buffers(block, end)?;
     let lambda = i128::from(lambda_q8);
-    let mut best = None;
+    let policy = rates.eob_policy();
+
+    let mut scan_inv = [u16::MAX; 1024];
+    for (c, &p) in scan[..end].iter().enumerate() {
+        scan_inv[usize::from(p)] = c as u16;
+    }
+
+    work_grid.set_hidden(true);
+    full_grid.set_hidden(true);
+    let mut work_walk = Walk::new(block, work_grid);
+    let mut full_walk = Walk::new(block, full_grid);
+    let orig_end_rate = rates.eob(block, end);
+    let orig_type_cost = policy.cost_for_eob(end).unwrap_or(0);
+    let mut orig_bits = u64::from(orig_end_rate);
+    let mut orig_err = 0i64;
     for c in (0..end).rev() {
         let pos = usize::from(scan[c]);
-        let level = levels[pos].unsigned_abs();
-        let negative = levels[pos] < 0 || (levels[pos] == 0 && coeffs[pos] < 0);
-        let costs = rates
-            .as_deref_mut()
-            .zip(walk.as_ref())
-            .map(|(rates, walk)| {
-                (
-                    walk.costs(rates, c, c + 1 == end, level + 1, None, negative),
-                    walk.hr_level_avg,
-                )
-            });
-        let q2 = block.q2(pos);
-        let sign = if negative { -1 } else { 1 };
-        let price = |m: u32| {
-            let dq = dequant_coefficient(sign * m as i32, q2, block.dq_denom, block.bit_depth);
-            let d = (i64::from(coeffs[pos]) - i64::from(dq))
-                .unsigned_abs()
-                .pow(2);
-            let (rate, next) = costs
-                .as_ref()
-                .map_or((0, 0), |(costs, hr)| costs.rate(m, *hr));
-            ((i128::from(d) << 16) + lambda * i128::from(rate), dq, next)
-        };
-        let (kept, _, next) = price(level);
-        if pos < dequant.len() && (c == 0 || level <= ParityHiding::MAX_AC) {
-            for m in [level + 1, level.wrapping_sub(1)] {
-                if m >= MAX_QUANT_MAGNITUDE
-                    || (c != 0 && (m.min(level) >= ParityHiding::MAX_AC || m == 0 && c + 1 == end))
-                {
+        let lvl = levels[pos];
+        let abs_l = lvl.unsigned_abs();
+        let neg = lvl < 0 || (lvl == 0 && coeffs[pos] < 0);
+        orig_hr[c] = work_walk.hr_level_avg;
+        let costs = work_walk.costs(rates, c, c + 1 == end, abs_l + 1, None, neg);
+        let (rate, next_hr) = costs.rate(abs_l, work_walk.hr_level_avg);
+        let dq = dequant_coefficient(lvl, block.q2(pos), block.dq_denom, block.bit_depth);
+        let (err, _) = coeff_err_q16(coeffs[pos], dq);
+        orig_rate[c] = rate;
+        orig_d[c] = err;
+        orig_bits += u64::from(rate);
+        orig_err += err;
+        work_walk.commit(pos, abs_l, &costs, next_hr);
+        full_walk.commit(pos, abs_l, &costs, next_hr);
+    }
+    let orig_total_j =
+        (i128::from(orig_err) << 16) + lambda * i128::from(orig_bits + u64::from(orig_type_cost));
+    let orig_j0 = (i128::from(orig_d[0]) << 16) + lambda * i128::from(orig_rate[0]);
+
+    let (dc_pair_0, _) = dc_choices(
+        &full_walk, rates, block, coeffs[0], levels[0], orig_hr[0], lambda_q8,
+    );
+    let mut best: Option<(i128, ParityAction)> = if already_holds {
+        Some((
+            orig_total_j,
+            ParityAction {
+                moves: [(0, 0, 0); 3],
+                move_count: 0,
+                new_eob: end,
+                coded: None,
+            },
+        ))
+    } else {
+        None
+    };
+    if !dequant.is_empty()
+        && let Some(dc0) = dc_pair_0[sum_abs1 as usize]
+    {
+        let total_j = orig_total_j - orig_j0 + dc0.j;
+        if best.is_none_or(|(bj, _)| total_j < bj) {
+            best = Some((
+                total_j,
+                ParityAction {
+                    moves: [(0, dc0.level, dc0.dequant), (0, 0, 0), (0, 0, 0)],
+                    move_count: usize::from(dc0.level != levels[0]),
+                    new_eob: end,
+                    coded: None,
+                },
+            ));
+        }
+    }
+
+    let tx_class = full_walk.levels.tx_class();
+    let tx_class_idx = match tx_class {
+        TransformClass::TwoD => 0,
+        TransformClass::Horizontal => 1,
+        TransformClass::Vertical => 2,
+    };
+
+    let dc1_cached = dc_pair_0[(1 ^ sum_abs1) as usize];
+    let dc_affects = |row: usize, col: usize| {
+        SIG_REF_DIFF_OFFSET[tx_class_idx].contains(&[row as i32, col as i32])
+    };
+    if !dequant.is_empty() {
+        for c in 1..end {
+            let pos = usize::from(scan[c]);
+            let level = levels[pos].unsigned_abs();
+            if pos >= dequant.len() || level > ParityHiding::MAX_AC {
+                continue;
+            }
+            if level == 0 {
+                let step = dequant_coefficient(1, block.q2(pos), block.dq_denom, block.bit_depth)
+                    .unsigned_abs();
+                if coeffs[pos].unsigned_abs().saturating_mul(4) < step {
                     continue;
                 }
-                let (j, dq, _) = price(m);
-                let candidate = ParityMove {
-                    delta: j - kept,
-                    pos,
-                    level: sign * m as i32,
-                    dequant: dq,
+            }
+            let negative = levels[pos] < 0 || (levels[pos] == 0 && coeffs[pos] < 0);
+            let sign = if negative { -1 } else { 1 };
+            let (r_c, col_c) = (pos >> block.log2_width, pos & (width - 1));
+            let cands = if level == 0 {
+                [1, 0]
+            } else {
+                [level + 1, level - 1]
+            };
+            for m in cands {
+                if m == level || m >= MAX_QUANT_MAGNITUDE || m.min(level) >= ParityHiding::MAX_AC {
+                    continue;
+                }
+                let new_ac_nz = ac_nz + u32::from(level == 0) - u32::from(m == 0);
+                if m == 0 && (c + 1 == end || new_ac_nz < ParityHiding::MIN_AC) {
+                    let new_eob = if c + 1 < end {
+                        end
+                    } else {
+                        (0..c)
+                            .rfind(|&k| k == 0 || levels[usize::from(scan[k])] != 0)
+                            .map_or(0, |k| k + 1)
+                    };
+                    if new_eob >= 2 && policy.cost_for_eob(new_eob).is_some() {
+                        let saved = levels[pos];
+                        levels[pos] = 0;
+                        let eval = eval_modified_block(
+                            &mut work_walk,
+                            block,
+                            scan,
+                            (coeffs, levels),
+                            rates,
+                            (lambda_q8, policy),
+                            (new_eob, new_ac_nz >= ParityHiding::MIN_AC),
+                        )?;
+                        levels[pos] = saved;
+                        if let Some((total_j, dc, coded)) = eval
+                            && best.is_none_or(|(bj, _)| total_j < bj)
+                        {
+                            best = Some((
+                                total_j,
+                                ParityAction {
+                                    moves: [(pos, 0, 0), (0, dc.level, dc.dequant), (0, 0, 0)],
+                                    move_count: 2,
+                                    new_eob,
+                                    coded: Some(coded),
+                                },
+                            ));
+                        }
+                    }
+                    continue;
+                }
+
+                let is_last = c + 1 == end;
+                let dq_m = dequant_coefficient(
+                    sign * m as i32,
+                    block.q2(pos),
+                    block.dq_denom,
+                    block.bit_depth,
+                );
+                let (err_c, _) = coeff_err_q16(coeffs[pos], dq_m);
+                let d_delta_c = i128::from(err_c - orig_d[c]) << 16;
+                if !dc_affects(r_c, col_c) {
+                    let Some(dc1) = dc1_cached else {
+                        continue;
+                    };
+                    if let Some((bj, _)) = best {
+                        let max_save_bits = if m == 0 { 16 } else { 8 };
+                        let slack = max_save_bits * i128::from(BIT) * lambda;
+                        if orig_total_j + d_delta_c + (dc1.j - orig_j0) - slack >= bj {
+                            continue;
+                        }
+                    }
+                }
+                let costs_c =
+                    full_walk.costs(rates, c, is_last, level.max(m).max(1), None, negative);
+                let (rate_c, _) = costs_c.rate(m, orig_hr[c]);
+                let c_delta = d_delta_c + lambda * (i128::from(rate_c) - i128::from(orig_rate[c]));
+
+                let old_cap = level.min(costs_c.max);
+                let new_cap = m.min(costs_c.max);
+                let cap_changed = old_cap.min(5) != new_cap.min(5);
+                let mut pred_delta = 0i128;
+                let dc1 = if cap_changed {
+                    full_walk.levels.set_in_bounds(r_c, col_c, new_cap);
+                    #[cfg(test)]
+                    {
+                        full_walk.chosen[pos] = new_cap as u8;
+                    }
+                    for &[dr, dc_off] in &SIG_REF_DIFF_OFFSET[tx_class_idx] {
+                        let (dr_u, dc_u) = (dr as usize, dc_off as usize);
+                        if r_c >= dr_u && col_c >= dc_u {
+                            let (pr, pc) = (r_c - dr_u, col_c - dc_u);
+                            if (pr, pc) != (0, 0) {
+                                let p_pos = pr * width + pc;
+                                let c_prime = usize::from(scan_inv[p_pos]);
+                                if c_prime < c {
+                                    let p_lvl = levels[p_pos];
+                                    let p_abs = p_lvl.unsigned_abs();
+                                    let p_neg = p_lvl < 0 || (p_lvl == 0 && coeffs[p_pos] < 0);
+                                    let p_costs = full_walk.costs(
+                                        rates,
+                                        c_prime,
+                                        false,
+                                        p_abs.max(1),
+                                        None,
+                                        p_neg,
+                                    );
+                                    let (new_p_rate, _) = p_costs.rate(p_abs, orig_hr[c_prime]);
+                                    pred_delta += lambda
+                                        * (i128::from(new_p_rate) - i128::from(orig_rate[c_prime]));
+                                }
+                            }
+                        }
+                    }
+                    let dc_opt = if dc_affects(r_c, col_c) {
+                        dc_choices(
+                            &full_walk, rates, block, coeffs[0], levels[0], orig_hr[0], lambda_q8,
+                        )
+                        .0[(1 ^ sum_abs1) as usize]
+                    } else {
+                        dc1_cached
+                    };
+                    full_walk.levels.set_in_bounds(r_c, col_c, old_cap);
+                    #[cfg(test)]
+                    {
+                        full_walk.chosen[pos] = old_cap as u8;
+                    }
+                    dc_opt
+                } else {
+                    dc1_cached
                 };
-                if best.is_none_or(|b| candidate < b) {
-                    best = Some(candidate);
+                if let Some(dc1) = dc1 {
+                    let total_j = orig_total_j + c_delta + pred_delta + (dc1.j - orig_j0);
+                    if best.is_none_or(|(bj, _)| total_j < bj) {
+                        best = Some((
+                            total_j,
+                            ParityAction {
+                                moves: [
+                                    (pos, sign * m as i32, dq_m),
+                                    (0, dc1.level, dc1.dequant),
+                                    (0, 0, 0),
+                                ],
+                                move_count: 2,
+                                new_eob: end,
+                                coded: None,
+                            },
+                        ));
+                    }
                 }
             }
         }
-        if let (Some(walk), Some((costs, _))) = (&mut walk, &costs) {
-            walk.commit(pos, level, costs, next);
+
+        if ac_nz == ParityHiding::MIN_AC + 1 {
+            let mut ones = [(0i128, 0usize); 5];
+            let mut n_ones = 0usize;
+            for c in 1..end {
+                let pos = usize::from(scan[c]);
+                if levels[pos].unsigned_abs() == 1 && pos < dequant.len() && n_ones < 5 {
+                    let est = (-i128::from(orig_d[c]) << 16) - lambda * i128::from(BIT);
+                    ones[n_ones] = (est, c);
+                    n_ones += 1;
+                }
+            }
+            if n_ones >= 2 {
+                ones[..n_ones].sort_unstable_by_key(|x| x.0);
+                for &(a, b) in &[(0, 1), (0, 2), (1, 2)] {
+                    if b >= n_ones {
+                        continue;
+                    }
+                    let (pos0, pos1) = (usize::from(scan[ones[a].1]), usize::from(scan[ones[b].1]));
+                    let (s0, s1) = (levels[pos0], levels[pos1]);
+                    (levels[pos0], levels[pos1]) = (0, 0);
+                    let new_eob = (0..end)
+                        .rfind(|&k| k == 0 || levels[usize::from(scan[k])] != 0)
+                        .map_or(0, |k| k + 1);
+                    if new_eob >= 2 && policy.cost_for_eob(new_eob).is_some() {
+                        let eval = eval_modified_block(
+                            &mut work_walk,
+                            block,
+                            scan,
+                            (coeffs, levels),
+                            rates,
+                            (lambda_q8, policy),
+                            (new_eob, false),
+                        )?;
+                        if let Some((total_j, dc, coded)) = eval
+                            && best.is_none_or(|(bj, _)| total_j < bj)
+                        {
+                            best = Some((
+                                total_j,
+                                ParityAction {
+                                    moves: [(pos0, 0, 0), (pos1, 0, 0), (0, dc.level, dc.dequant)],
+                                    move_count: 3,
+                                    new_eob,
+                                    coded: Some(coded),
+                                },
+                            ));
+                        }
+                    }
+                    (levels[pos0], levels[pos1]) = (s0, s1);
+                }
+            }
         }
     }
-    let mv = best.ok_or(KernelError::HiddenParity)?;
-    levels[mv.pos] = mv.level;
-    dequant[mv.pos] = mv.dequant;
-    Ok(mv.delta)
+
+    let Some((best_j, action)) = best else {
+        return Err(KernelError::HiddenParity);
+    };
+    let mut modified = false;
+    for &(pos, lvl, dq) in &action.moves[..action.move_count] {
+        if levels[pos] != lvl {
+            levels[pos] = lvl;
+            dequant[pos] = dq;
+            modified = true;
+        }
+    }
+    if action.new_eob < end {
+        for &p in &scan[action.new_eob..end] {
+            let pos = usize::from(p);
+            levels[pos] = 0;
+            if pos < dequant.len() {
+                dequant[pos] = 0;
+            }
+        }
+        modified = true;
+    }
+    let coded = if want_coded {
+        if let Some(c) = action.coded {
+            Some(c)
+        } else if modified || tx_class != TransformClass::TwoD {
+            let final_ac = scan[1..action.new_eob]
+                .iter()
+                .filter(|&&p| levels[usize::from(p)] != 0)
+                .count() as u32;
+            let (bits, err, _) = eval_block_rates(
+                block,
+                (coeffs, levels),
+                rates,
+                lambda_q8,
+                (0, action.new_eob, final_ac >= ParityHiding::MIN_AC),
+                &mut work_walk,
+            )?;
+            Some((bits, err))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((best_j - orig_total_j, action.new_eob, coded))
 }
 
 /// The writer's reverse-scan state: the level grids and `hrLevelAvg`.

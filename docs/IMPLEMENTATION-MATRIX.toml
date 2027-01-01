@@ -5254,7 +5254,7 @@ module = "crates/splot-encode/src/kernels/rdoq.rs"
 change_id = "enc-parity-model"
 owner = "encoder"
 risk = "medium"
-notes = "2026-11-22: the transform-type model (tx_type_model_keep) hides the parity of its deadzone levels like the quantizer, so parity_hiding no longer fails a frame at p6. PresetParams::rdoq_every_type (on with rdoq, presets 0-6) lets RDOQ take the scan, contexts and sign rows of IDTX and 1D types instead of the deadzone, outside mode trials. PresetParams::parity_hiding sets enable_parity_hiding, and every frame without TCQ then codes allow_parity_hiding = 1 (a TCQ frame infers 0, § 5.18.2); it is off in every row because its BD-rate per CPU does not beat the next slower row. The encoder_syntax facade publishes the decoder rule (ParityHiding::sum_abs1 and holds run the decoder first coefficient pass) and the hidden-level coding (CoeffLevels::hides, max_level, the PH base row and the isHidden sign group). After the quantizer, a block that hides the other parity moves the one level by one with the lowest J delta: the exact distortion and the rate of that level symbols in the writer contexts from the live CDFs. Mode trials move only the scan index 0 level."
+notes = "2026-12-31: RDOQ (kernels/rdoq.rs) tracks ac_nz and ac_sum_abs1 when parity_hiding is active, evaluates hidden DC under TileCoeffBasePhCdf and TileCdfSelector::DcSign { group: 1 }, and hide_parity_coded jointly compares keeping DC-matched vs 1-AC flips (including SIG_REF_DIFF_OFFSET causal neighbor deltas and tail trim) and 4->3 / 5->3 un-hiding under EobPolicy constraints; fast_md/residual_model prices parity-hiding credit accurately. PRESETS keep parity_hiding off while TCQ is active; SCREEN_PRESETS enable parity_hiding = true across 0..=7 (active on non-TCQ mid/leaf frames; off on fast presets 8..=10)."
 
 [feature.status]
 mapped = "done"
@@ -5269,7 +5269,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/intra_frame_tests.rs", "crates/splot-encode/src/tile_writer/tests.rs", "crates/splot-encode/src/kernels/rdoq_tests.rs"]
+tests = ["crates/splot-encode/src/intra_frame_tests.rs", "crates/splot-encode/src/intra_frame_parity_tests.rs", "crates/splot-encode/src/tile_writer/tests.rs", "crates/splot-encode/src/kernels/rdoq_tests.rs"]
 fixtures = []
 diagnostics = []
 
@@ -5842,7 +5842,7 @@ module = "crates/splot-encode/src/tile_writer/coeffs.rs"
 change_id = "enc-idtx-intra"
 owner = "encoder"
 risk = "medium"
-notes = "Implemented, OFF in every PRESETS row; ON in SCREEN_PRESETS, which a sequence uses when ENC-SCREEN-DETECT flags the frames at its start. PresetParams::fsc (off disables enable_fsc): the winning luma mode of an intra leaf gets one RD trial with fsc_mode. The encoder_syntax facade takes IntraModes::fsc, writes fsc_mode (neighbour context, or the inter context for intra leaves in mixed regions of inter frames), plans IDTX-only luma, uses the FSC transform-partition rows and txb_skip context, and offers the FSC coefficient rows (coeff_base_bob, coeff_base_idtx, coeff_br_idtx, idtx_sign); the tile writer codes FSC levels from the first nonzero scan position, also for inter IDTX blocks. FSC blocks skip TCQ (uses_tcq excludes useFsc). With palette, so in the screen rows, one forward pass over the scan (kernels/rdoq/fsc.rs) chooses each lossy level among the nearest, one less and 0, and the first coded position, by rate and distortion; its rate replaces the pricing walk of the trial. Other rows take the deadzone levels. On at p6 against main: screendata intra -28.01% (0.69x CPU), inter -24.45% (0.87x); paris intra +1.02%, inter +0.92%; park_joy intra +0.14%. Off writes the old stream byte-identically. PresetParams::idtx_intra (change enc-idtx-intra, 2026-11-21; off in every row until its p0 table passes): without fsc the sequence codes enable_fsc = 0 with enable_idtx_intra = 1, and the same final fsc_mode trial codes a plain IDTX intra block without the FSC coefficient path (§ 5.20.5.5)."
+notes = "2026-12-31: Implemented on PRESETS[0] and SCREEN_PRESETS[0..=10] (fsc = true; idtx_intra = false). PresetParams::fsc enables enable_fsc and tests winning intra luma modes with fsc_mode; tile_writer/coeffs.rs codes FSC levels from the first nonzero scan position for both intra FSC and inter IDTX blocks. kernels/rdoq/fsc.rs runs two-pass prefix-exact RDOQ under EobPolicy (including inter_tx_type constraints) without the spurious !palette coupling, fast_md/residual_model scores inter IDTX candidates via fsc_rate_q8 + eob_rate_q8 and provides fsc_proxy_cost for split TxPartition FSC screening, md_intra gates lossless_fsc (lossless_tx_size = 1) to != 1 nonzero 4x4 subblocks, and fast_md/zero skips tail trimming on FSC blocks. PresetParams::idtx_intra remains off across PRESETS until a Pareto-positive natural tier is established."
 
 [feature.status]
 mapped = "done"

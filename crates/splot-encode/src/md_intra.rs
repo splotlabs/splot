@@ -383,15 +383,15 @@ impl TrialCoder<'_, '_> {
                 crate::palette::PaletteSearch::trial_sizes(distinct)
             }
         } else {
-            &[]
+            &[][..]
         };
         let prev_estimate = self.estimate;
-        if staged
+        let use_staged_estimate = staged
             && !prev_estimate
             && self.preset.tcq_type_trellis
             && self.preset.tx_type_depth.at(self.coder.context) >= 2
-            && !self.syntax.dpcm_allowed()
-        {
+            && !self.syntax.dpcm_allowed();
+        if use_staged_estimate {
             self.estimate = true;
         }
         let tx_search = self.preset.tx_partition_search.at(self.coder.context);
@@ -409,9 +409,7 @@ impl TrialCoder<'_, '_> {
                 self.coder.ist_mode_trial = false;
                 (res?, None)
             };
-            if screen {
-                self.estimate = prev_estimate;
-            }
+            self.estimate = prev_estimate;
             if !pal_sizes.is_empty() {
                 let mut candidates = vec![choice];
                 let (cache, cache_len) = if self.preset.palette_rdo {
@@ -454,15 +452,28 @@ impl TrialCoder<'_, '_> {
                     ..choice.intra_modes()
                 });
                 let mut candidates = vec![choice, fsc];
-                if self.syntax.lossless_tx_size_allowed(leaf) {
-                    candidates.push(LeafChoice {
-                        lossless_tx_size: true,
-                        ..fsc
-                    });
+                if self.coder.lossless && self.syntax.lossless_tx_size_allowed(leaf) {
+                    let forced = {
+                        #[cfg(test)]
+                        {
+                            FORCE_LOSSLESS_FSC.get()
+                        }
+                        #[cfg(not(test))]
+                        {
+                            false
+                        }
+                    };
+                    if forced || fsc_lossless_multi_subblock(self.coder, self.syntax, leaf, fsc)? {
+                        candidates.push(LeafChoice {
+                            lossless_tx_size: true,
+                            ..fsc
+                        });
+                    }
                     #[cfg(test)]
                     if FORCE_LOSSLESS_FSC.get() {
                         candidates.retain(|c| c.lossless_tx_size);
                     }
+                    self.syntax.restore(start)?;
                 }
                 choice = self.best(leaf, candidates, LUMA, start)?;
             }
@@ -476,6 +487,9 @@ impl TrialCoder<'_, '_> {
         if choice.intra_modes().palette.is_none() && tx_search {
             let partitions = self.syntax.luma_tx_partitions(leaf)?;
             if partitions.len() > 1 {
+                if use_staged_estimate && !screen {
+                    self.estimate = true;
+                }
                 choice = self.search_intra_tx_partitions(
                     leaf,
                     choice,
@@ -658,6 +672,44 @@ impl TrialCoder<'_, '_> {
                 }
             }
         }
+        if !choice.intra_modes().fsc
+            && best_choice.tx_partition != partitions[0]
+            && !self.coder.lossless
+            && (self.preset.fsc || self.preset.idtx_intra)
+            && self.syntax.fsc_allowed(leaf)
+        {
+            let split_fsc = best_choice.with_modes(IntraModes {
+                fsc: true,
+                ..best_choice.intra_modes()
+            });
+            self.syntax.restore(start)?;
+            let base_proxy = self.coder.fsc_proxy_cost(self.syntax, leaf, best_choice)?;
+            self.syntax.restore(start)?;
+            let fsc_proxy = self.coder.fsc_proxy_cost(self.syntax, leaf, split_fsc)?;
+            if let (Some(base_proxy), Some(fsc_proxy)) = (base_proxy, fsc_proxy)
+                && fsc_proxy < base_proxy
+            {
+                let p_idx = partitions
+                    .iter()
+                    .position(|&p| p == best_choice.tx_partition)
+                    .unwrap_or(0);
+                let p_cost = part_costs.get(p_idx).copied().unwrap_or(0);
+                let total_luma =
+                    crate::tx_partition::partition_subblock_count(best_choice.tx_partition);
+                let trial = trial_idx;
+                if let Some(cost) = self.coded_trial_with_cutoff(
+                    leaf,
+                    split_fsc,
+                    LUMA,
+                    start,
+                    (best_rd, p_cost, total_luma),
+                )? && cost < best_rd
+                {
+                    best_choice = split_fsc;
+                    best_trial = trial;
+                }
+            }
+        }
         if let Some(trace) = &mut self.coder.trace {
             let outcomes = (ModeOutcome::Selected, ModeOutcome::Rejected);
             trace.settle(traced, [best_trial], outcomes);
@@ -665,6 +717,55 @@ impl TrialCoder<'_, '_> {
         self.syntax.restore(start)?;
         Ok(best_choice)
     }
+}
+
+fn fsc_lossless_multi_subblock(
+    coder: &mut SourceResidualCoder<'_>,
+    syntax: &mut IntraTileSyntax,
+    leaf: &LeafBlock,
+    fsc: LeafChoice,
+) -> Result<bool> {
+    let modes = fsc.intra_modes();
+    if let Some(palette) = modes.palette.as_ref() {
+        syntax.set_palette_map(coder.palette.map(&syntax.samples, leaf, palette)?);
+    }
+    syntax.set_leaf_lossless_tx_size(true);
+    let blocks = syntax.plan_leaf(leaf, modes)?;
+    let Some(&tx) = blocks.first().filter(|t| t.plane == 0) else {
+        return Ok(false);
+    };
+    syntax.predict(0)?;
+    coder.start_block(syntax, &tx)?;
+    let (log2_w, log2_h) = crate::encoder_syntax::tx_log2(tx.tx_size)?;
+    let (w, h) = (1usize << log2_w, 1usize << log2_h);
+    let Some(bx) = &coder.block else {
+        return Ok(false);
+    };
+    let block = &bx.0;
+    if block.empty {
+        return Ok(true);
+    }
+    if block.residual.len() < w * h {
+        return Ok(false);
+    }
+    let (w4, h4) = (w / 4, h / 4);
+    let mut nz_sub = 0u32;
+    for sy in 0..h4 {
+        for sx in 0..w4 {
+            let sub_nz = (0..4).any(|dy| {
+                block.residual[(sy * 4 + dy) * w + sx * 4..][..4]
+                    .iter()
+                    .any(|&v| v != 0)
+            });
+            if sub_nz {
+                nz_sub += 1;
+                if nz_sub >= 2 {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(nz_sub != 1)
 }
 
 const fn is_smooth_intra(mode: IntraMode) -> bool {

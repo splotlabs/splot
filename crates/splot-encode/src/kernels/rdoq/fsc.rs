@@ -45,6 +45,17 @@ impl FscCosts {
     #[inline]
     fn level(&self, level: u8, left: u8, up: u8) -> u32 {
         let base = self.base[usize::from(left.min(3) + up.min(3))][usize::from(level.min(3))];
+        self.br_cost(base, level, left, up)
+    }
+
+    #[inline]
+    fn first_level(&self, level: u8, bob_ctx: usize, left: u8, up: u8) -> u32 {
+        let base = self.first[bob_ctx][usize::from(level.min(3)) - 1];
+        self.br_cost(base, level, left, up)
+    }
+
+    #[inline]
+    fn br_cost(&self, base: u32, level: u8, left: u8, up: u8) -> u32 {
         if level < 3 {
             return base;
         }
@@ -136,9 +147,14 @@ struct Sums {
     levels: usize,
 }
 
-/// Writes the levels of `coeffs` into `levels` and returns how many are not zero and, when no
-/// context of the writer has a level that the start drops, their rate and error as [`Coded`].
-/// `end` gives the rate of the number of coded positions, 0 for an empty block.
+#[inline]
+fn fsc_price(lambda_q8: u64, rate: i64, error: i64) -> i128 {
+    (i128::from(error) << 16) + i128::from(lambda_q8) * i128::from(rate)
+}
+
+/// Writes the levels of `coeffs` into `levels` and returns how many are nonzero
+/// alongside their exact untyped [`Coded`] rate and error. `end` gives the rate
+/// of the number of coded positions, `0` for an empty block.
 pub(crate) fn rdoq_fsc<K: EncoderKernels>(
     (kernels, backend): (&K, SimdBackend),
     block: &RdoqBlock<'_>,
@@ -162,14 +178,14 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
     let mut grid = [0u8; SIDE * SIDE];
     let mut signs = [0i8; SIDE * SIDE];
     magnitude_grid(backend, width, levels, &mut grid);
-    let price = |rate: i64, error: i64| {
-        (i128::from(error) << 16) + i128::from(lambda_q8) * i128::from(rate)
-    };
     let mut sums = Sums::default();
     let mut remainder = 0u32;
     let mut start: Option<(i128, usize, i64, Sums)> = None;
-    let leading = scan.iter().position(|&pos| levels[usize::from(pos)] != 0);
-    for (c, &pos) in scan.iter().enumerate().skip(leading.unwrap_or(scan.len())) {
+    let leading = scan
+        .iter()
+        .position(|&pos| levels[usize::from(pos)] != 0)
+        .unwrap_or(scan.len());
+    for (c, &pos) in scan.iter().enumerate().skip(leading) {
         let pos = usize::from(pos);
         let at = pos + (pos >> block.log2_width) + stride + 1;
         let (left, up) = (grid[at - 1], grid[at - stride]);
@@ -186,6 +202,7 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
         let sum = signs[at - 1] + signs[at - stride] + signs[at - stride - 1];
         let negative = levels[pos] < 0;
         let magnitude = i64::from(coeffs[pos].unsigned_abs());
+        let bob_ctx = coeff_base_bob_ctx(c, scan.len());
         let candidate = |level: u32| {
             let own = level.min(FSC_MAX_LEVEL) as u8;
             let mut rate = costs.level(own, left, up);
@@ -218,7 +235,14 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
             if let Some((below, before)) = around[1] {
                 both += costs.level(below, before, own);
             }
-            (price(i64::from(both), error), level, rate, error, next, dq)
+            (
+                fsc_price(lambda_q8, i64::from(both), error),
+                level,
+                rate,
+                error,
+                next,
+                dq,
+            )
         };
         let mut best = candidate(nearest);
         let cliff = if nearest <= 5 {
@@ -256,15 +280,14 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
             signs[at] = if negative { -1 } else { 1 };
             let symbol = level.min(3) as usize;
             let context = usize::from(left.min(3) + up.min(3));
-            let first = i64::from(costs.first[coeff_base_bob_ctx(c, scan.len())][symbol - 1])
+            let first_delta = i64::from(costs.first[bob_ctx][symbol - 1])
                 - i64::from(costs.base[context][symbol]);
-            let least = start.map_or(i128::MAX, |start| start.0);
-            let before = price(first - sums.rate as i64, -sums.error);
-            if before < least {
-                let own = first + i64::from(end(scan.len() - c));
-                let here = price(own - sums.rate as i64, -sums.error);
+            let least = start.map_or(i128::MAX, |s| s.0);
+            if fsc_price(lambda_q8, first_delta - sums.rate as i64, -sums.error) < least {
+                let own_untyped = first_delta + i64::from(end(scan.len() - c));
+                let here = fsc_price(lambda_q8, own_untyped - sums.rate as i64, -sums.error);
                 if here < least {
-                    start = Some((here, c, own, sums));
+                    start = Some((here, c, own_untyped, sums));
                 }
             }
             sums.levels += 1;
@@ -272,24 +295,68 @@ pub(crate) fn rdoq_fsc<K: EncoderKernels>(
         sums.rate += u64::from(rate);
         sums.error += error;
     }
-    let total = price(sums.rate as i64, sums.error);
-    let start = start.filter(|start| total + start.0 < price(i64::from(empty), 0));
-    let Some((_, first, own, before)) = start else {
+    let total = fsc_price(lambda_q8, sums.rate as i64, sums.error);
+    let Some((_, first, own_untyped, before)) =
+        start.filter(|s| total + s.0 < fsc_price(lambda_q8, i64::from(empty), 0))
+    else {
         levels.fill(0);
         dequant.fill(0);
         return Ok((0, Some((Bits(u64::from(empty)), 0))));
     };
+    let error = sums.error - before.error;
+    let nonzero = sums.levels - before.levels;
     if before.levels > 0 {
         for &pos in &scan[..first] {
             let p = usize::from(pos);
             levels[p] = 0;
             dequant[p] = 0;
         }
+        let coded = fsc_rate_q8(costs, scan, block.log2_width, levels)
+            .map(|(coded_eob, coeff_bits)| (Bits(coeff_bits + u64::from(end(coded_eob))), error));
+        return Ok((nonzero, coded));
     }
-    let rate = (sums.rate - before.rate).saturating_add_signed(own);
-    let coded = (Bits(rate), sums.error - before.error);
-    Ok((
-        sums.levels - before.levels,
-        (before.levels == 0).then_some(coded),
-    ))
+    let rate = (sums.rate - before.rate).saturating_add_signed(own_untyped);
+    Ok((nonzero, Some((Bits(rate), error))))
+}
+
+/// Exact non-RDOQ FSC coefficient bit rate `(coded_eob, coeff_bits_q8)` for `levels`.
+pub(crate) fn fsc_rate_q8(
+    costs: &FscCosts,
+    scan: &[u16],
+    log2_w: u32,
+    levels: &[i32],
+) -> Option<(usize, u64)> {
+    let bob = scan.iter().position(|&p| levels[usize::from(p)] != 0)?;
+    let width = 1usize << log2_w;
+    let stride = width + 1;
+    let mut grid = [0u8; SIDE * SIDE];
+    let mut signs = [0i8; SIDE * SIDE];
+    let mut remainder = 0u32;
+    let mut rate = 0u64;
+    for (c, &pos) in scan.iter().enumerate().skip(bob) {
+        let pos = usize::from(pos);
+        let at = pos + (pos >> log2_w) + stride + 1;
+        let (left, up) = (grid[at - 1], grid[at - stride]);
+        let abs_l = levels[pos].unsigned_abs();
+        let own = abs_l.min(FSC_MAX_LEVEL) as u8;
+        rate += u64::from(if c == bob {
+            costs.first_level(own, coeff_base_bob_ctx(bob, scan.len()), left, up)
+        } else {
+            costs.level(own, left, up)
+        });
+        if abs_l > 0 {
+            let sum = signs[at - 1] + signs[at - stride] + signs[at - stride - 1];
+            let ctx = SIGN_CONTEXTS[usize::from(abs_l > 3)][(sum + 3) as usize];
+            let negative = levels[pos] < 0;
+            rate += u64::from(costs.sign[usize::from(ctx)][usize::from(negative)]);
+            if abs_l >= FSC_MAX_LEVEL {
+                let rest = abs_l - FSC_MAX_LEVEL;
+                rate += u64::from(golomb_bits(rest, remainder));
+                remainder = (rest + remainder) >> 1;
+            }
+            grid[at] = own;
+            signs[at] = if negative { -1 } else { 1 };
+        }
+    }
+    Some((scan.len() - bob, rate))
 }

@@ -23,7 +23,8 @@ use splot_recon::{BitDepth, PlaneId, dequant_coefficient, max_quantizer_index, q
 use super::super::{EncoderKernels, ForwardTransform2d, Quantizer, ScalarKernels, SimdKernels};
 use super::{
     ApproxCoeffRates, BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, KernelError, LevelContext,
-    QuantizedSpan, RdoqBlock, Walk, base_levels, hide_parity, level_grid, rdoq, rdoq_fsc,
+    QuantizedSpan, RdoqBlock, Walk, base_levels, hide_parity, hide_parity_coded, level_grid, rdoq,
+    rdoq_fsc,
 };
 
 /// One type of each class: 2D, identity, vertical and horizontal.
@@ -484,7 +485,7 @@ fn fsc_levels_cost_less_at_the_rate_of_the_writer() {
     let mut node = syntax.superblock_root(0, 0);
     syntax.begin_superblock(node);
     let mut rng = Residuals(11);
-    let (mut priced, mut dropped, mut empty) = (0, 0, 0);
+    let (mut priced, mut trimmed, mut empty) = (0, 0, 0);
     for log2 in (2..=5).rev() {
         for half in [Partition::Horz, Partition::Vert] {
             node = syntax.children(node, half).unwrap()[0];
@@ -496,6 +497,7 @@ fn fsc_levels_cost_less_at_the_rate_of_the_writer() {
         };
         let tx = syntax.plan_leaf(&leaf, modes).unwrap()[0];
         assert!(syntax.uses_fsc(&tx), "side {}", 1 << log2);
+        let scan = crate::encoder_syntax::coefficient_scan(&tx).unwrap();
         let b = RdoqBlock {
             dc_q2: 320,
             ac_q2: 320,
@@ -550,13 +552,12 @@ fn fsc_levels_cost_less_at_the_rate_of_the_writer() {
                     .map(|(pos, &c)| kept(pos) * (kept(pos) - 2 * i64::from(c)))
                     .sum()
             };
-            match coded {
-                Some(coded) => {
-                    assert_eq!(coded, (rate, error(&levels)), "side {} {case}", 1 << log2);
-                    priced += 1;
-                }
-                None => dropped += 1,
-            }
+            let coded = coded.expect("rdoq_fsc always returns exact Coded after prefix pass");
+            assert_eq!(coded, (rate, error(&levels)), "side {} {case}", 1 << log2);
+            priced += 1;
+            let nearest_first = scan.iter().position(|&pos| nearest[usize::from(pos)] != 0);
+            let chosen_first = scan.iter().position(|&pos| levels[usize::from(pos)] != 0);
+            trimmed += usize::from(nearest_first < chosen_first && chosen_first.is_some());
             empty += usize::from(nonzero == 0);
             for (total, (levels, rate)) in totals.iter_mut().zip([
                 (&deadzone, plain[0]),
@@ -571,8 +572,8 @@ fn fsc_levels_cost_less_at_the_rate_of_the_writer() {
         assert!(chosen < deadzone && chosen < nearest, "{log2}: {totals:?}");
     }
     assert!(
-        priced > 0 && dropped > 0 && empty > 0,
-        "{priced} {dropped} {empty}"
+        priced > 0 && trimmed > 0 && empty > 0,
+        "{priced} {trimmed} {empty}"
     );
 }
 
@@ -684,20 +685,79 @@ proptest! {
         let count = levels.iter().filter(|&&v| v != 0).count();
         let rates = exact.then_some((&mut approx, QuantizedSpan::Nonzero(crate::test_simd_backend(), count)));
         let holds = |l: &[i32]| Ok::<_, KernelError>(rule_holds(scan, l));
-        let mut known = before.clone();
-        let mut dq = dequant.clone();
+        let dq = dequant.clone();
         let delta = hide_parity(holds, &b, &coeffs, rates, lambda, (&mut levels, &mut dequant)).unwrap();
         if exact {
             let rates = Some((&mut approx, QuantizedSpan::End(end)));
-            let moved = hide_parity(holds, &b, &coeffs, rates, lambda, (&mut known, &mut dq)).unwrap();
-            prop_assert_eq!((delta, &levels, &dequant), (moved, &known, &dq));
+            let (mut j_lvl, mut j_dq) = (before.clone(), dq.clone());
+            let (moved, new_eob, opt_coded) = hide_parity_coded(
+                holds,
+                &b,
+                &coeffs,
+                rates,
+                lambda,
+                (&mut j_lvl, &mut j_dq),
+            )
+            .unwrap();
+            prop_assert_eq!((delta, &levels, &dequant), (moved, &j_lvl, &j_dq));
+
+            let mut grid = level_grid(&b).unwrap();
+            let mut walk = super::Walk::new(&b, &mut grid);
+            let (j_bits, j_err, j_total) = super::eval_block_rates(
+                &b,
+                (&coeffs, &levels),
+                &mut approx,
+                lambda,
+                (0, new_eob, rule_holds(scan, &levels) && new_eob > 1),
+                &mut walk,
+            )
+            .unwrap();
+            if let Some(coded) = opt_coded {
+                prop_assert_eq!(coded, (j_bits, j_err));
+            }
+            let exact_err: i64 = (0..levels.len())
+                .map(|i| super::coeff_err_q16(coeffs[i], dequant[i]).0)
+                .sum();
+            prop_assert_eq!(j_err, exact_err);
+
+            let (mut dc_lvl, mut dc_dq) = (before.clone(), dq);
+            if hide_parity(holds, &b, &coeffs, None::<(&mut ApproxCoeffRates, QuantizedSpan)>, lambda, (&mut dc_lvl, &mut dc_dq)).is_ok() {
+                let mut grid2 = level_grid(&b).unwrap();
+                let mut walk2 = super::Walk::new(&b, &mut grid2);
+                let dc_end = scan
+                    .iter()
+                    .rposition(|&p| dc_lvl[usize::from(p)] != 0)
+                    .map_or(0, |l| l + 1);
+                let dc_ac = scan.get(1..).map_or(0, |s| {
+                    s.iter().filter(|&&p| dc_lvl[usize::from(p)] != 0).count()
+                });
+                let (_, _, dc_total) = super::eval_block_rates(
+                    &b,
+                    (&coeffs, &dc_lvl),
+                    &mut approx,
+                    lambda,
+                    (0, dc_end, dc_ac >= 4),
+                    &mut walk2,
+                )
+                .unwrap();
+                prop_assert!(j_total <= dc_total);
+            }
         }
         prop_assert!(rule_holds(scan, &levels));
         let changed: Vec<_> = (0..levels.len()).filter(|&i| levels[i] != before[i]).collect();
-        prop_assert_eq!(changed.len(), usize::from(!held));
-        for i in changed {
-            prop_assert_eq!((levels[i] - before[i]).abs(), 1);
-            prop_assert!(exact || i == usize::from(scan[0]));
+        if !exact {
+            prop_assert_eq!(changed.len(), usize::from(!held));
+            for i in changed {
+                prop_assert_eq!((levels[i] - before[i]).abs(), 1);
+                prop_assert_eq!(i, usize::from(scan[0]));
+            }
+        } else if held {
+            prop_assert!(delta <= 0);
+        } else {
+            prop_assert!(!changed.is_empty());
+            for i in changed {
+                prop_assert!(i == usize::from(scan[0]) || (levels[i] - before[i]).abs() == 1);
+            }
         }
         for (i, (&level, &dq)) in levels.iter().zip(&dequant).enumerate() {
             let q2 = if i == 0 { b.dc_q2 } else { b.ac_q2 };
@@ -1671,4 +1731,654 @@ fn fsc_zeros_large_levels_and_updates_dequant() {
     assert_eq!(z_res, (0, Some((Bits(u64::from(BIT / 4)), 0))));
     assert!(z_levels.iter().all(|&v| v == 0));
     assert!(z_dequant.iter().all(|&v| v == 0));
+}
+
+#[test]
+fn fsc_prefix_trim_and_inter_eob_policy_match_writer() {
+    use crate::rd::coeff_rate::typed_rate;
+
+    let mut syntax = key_frame_syntax(EncoderToolFlags {
+        fsc: true,
+        ..EncoderToolFlags::default()
+    });
+    let mut node = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(node);
+    for half in [
+        Partition::Horz,
+        Partition::Vert,
+        Partition::Horz,
+        Partition::Vert,
+    ] {
+        node = syntax.children(node, half).unwrap()[0];
+    }
+    let leaf = syntax.leaf(node).unwrap();
+    let tx = syntax
+        .plan_leaf(
+            &leaf,
+            IntraModes {
+                fsc: true,
+                ..IntraModes::DC
+            },
+        )
+        .unwrap()[0];
+    let b = RdoqBlock {
+        dc_q2: 320,
+        ac_q2: 320,
+        dq_denom: 1,
+        log2_width: 4,
+        log2_height: 4,
+        tx_type: TxType::Idtx,
+        ..small_block()
+    };
+    let mut coeffs = [0i32; 256];
+    coeffs[0] = 24;
+    coeffs[255] = 400;
+    let mut rows = RowCaches::default();
+    let (mut levels, mut dequant) = (vec![0; 256], vec![0; 256]);
+    let (nonzero, coded) = {
+        let mut rates = CdfCoeffRates::new(&mut syntax, &tx, &mut rows);
+        let costs = rates.fsc().unwrap();
+        rdoq_fsc(
+            (&SimdKernels, crate::test_simd_backend()),
+            &b,
+            &coeffs,
+            &costs,
+            |n| rates.eob(&b, n),
+            1600 * 40,
+            (&mut levels, &mut dequant),
+        )
+        .unwrap()
+    };
+    assert_eq!(nonzero, 1);
+    assert_eq!(levels[0], 0);
+    assert!(levels[255] > 0);
+    let mut sink = RateSink::frozen();
+    let writer_rate =
+        block_rate_of_writer(&mut syntax, &mut sink, &tx, &levels, false, None).unwrap();
+    let coded = coded.expect("trimmed prefix still returns exact Coded");
+    assert_eq!(coded.0, writer_rate);
+
+    let seq = crate::headers::build_encoder_sequence_header(&crate::headers::EncoderStreamParams {
+        width: 128,
+        height: 128,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            fsc: true,
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let mut refs = crate::test_support::refs_for(&seq);
+    let key_core = crate::headers::build_key_frame_header(
+        &seq,
+        90,
+        0,
+        &crate::headers::FrameFilterParams::default(),
+        crate::headers::KeyFrameTxParams::default(),
+        &crate::headers::FrameTiles::default(),
+    )
+    .unwrap();
+    let key_start = refs.frame_start(&key_core).unwrap();
+    let ks = IntraTileSyntax::with_start(&seq, &key_core, &refs, &key_start, 0).unwrap();
+    let (recon, tend) = ks.finish();
+    let settled = refs
+        .settled(
+            key_core,
+            crate::encoder_syntax::SharedRecon::new(recon.freeze()),
+            &key_start,
+            &[tend],
+            &[],
+        )
+        .unwrap();
+    refs.store(settled, Default::default()).unwrap();
+    let inter_core = crate::headers::build_inter_frame_header(
+        &seq,
+        refs.header_view(),
+        &crate::headers::InterFrameParams {
+            base_q_idx: 90,
+            order_hint: 1,
+            refresh_frame_flags: 1 << 1,
+            show_frame: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut isyn = IntraTileSyntax::new(&seq, &inter_core.core, &refs, 0).unwrap();
+    let iroot = isyn.superblock_root(0, 0);
+    isyn.begin_superblock(iroot);
+    let mut ileaf_node = iroot;
+    for half in [
+        Partition::Horz,
+        Partition::Vert,
+        Partition::Horz,
+        Partition::Vert,
+    ] {
+        ileaf_node = isyn.children(ileaf_node, half).unwrap()[0];
+    }
+    let ileaf = isyn.leaf(ileaf_node).unwrap();
+    let iblocks = isyn
+        .plan_inter_leaf(
+            &ileaf,
+            crate::encoder_syntax::InterPrediction::Single(crate::encoder_syntax::InterModes {
+                ref_frame: 0,
+                mode: crate::encoder_syntax::InterMode::Global,
+                drl: 0,
+                mv: crate::encoder_syntax::MotionVector::default(),
+                filter: splot_recon::InterpolationFilter::EightTap,
+                precision: None,
+                amvd: false,
+                interintra: None,
+                bawp: None,
+            }),
+        )
+        .unwrap();
+    let itx = TransformBlock {
+        tx_type: TxType::Idtx,
+        ..iblocks[0]
+    };
+    assert!(isyn.uses_fsc(&itx));
+    let mut irows = RowCaches::default();
+    let ipolicy = isyn.quant_eob_policy(&itx, &mut irows).unwrap();
+    assert_eq!(ipolicy, EobPolicy::UNCONSTRAINED);
+    let (ilog2_w, ilog2_h) = crate::encoder_syntax::tx_log2(itx.tx_size).unwrap();
+    let ib = RdoqBlock {
+        dc_q2: 320,
+        ac_q2: 320,
+        dq_denom: 1,
+        log2_width: ilog2_w,
+        log2_height: ilog2_h,
+        tx_type: TxType::Idtx,
+        ..small_block()
+    };
+    let ilen = 1usize << (ilog2_w + ilog2_h);
+    let mut icoeffs = vec![0i32; ilen];
+    icoeffs[0] = 24;
+    icoeffs[ilen - 2] = 400;
+    icoeffs[ilen - 1] = 400;
+    let (mut ilevels, mut idequant) = (vec![0; ilen], vec![0; ilen]);
+    let (inz, icoded) = {
+        let mut irates = CdfCoeffRates::new(&mut isyn, &itx, &mut irows);
+        let icosts = irates.fsc().unwrap();
+        rdoq_fsc(
+            (&SimdKernels, crate::test_simd_backend()),
+            &ib,
+            &icoeffs,
+            &icosts,
+            |n| irates.eob(&ib, n),
+            1600 * 40,
+            (&mut ilevels, &mut idequant),
+        )
+        .unwrap()
+    };
+    assert!(inz >= 2);
+    assert_eq!(ilevels[0], 0);
+    let icoded = icoded.expect("inter FSC returns exact untyped Coded");
+    let typed = typed_rate(&mut isyn, &itx, (&ilevels, inz), icoded.0).unwrap();
+    let mut isink = RateSink::frozen();
+    let iwalked = block_rate_of_writer(&mut isyn, &mut isink, &itx, &ilevels, false, None).unwrap();
+    assert_eq!(typed, iwalked);
+}
+
+#[test]
+fn hidden_dc_signs_and_1d_coded_match_writer() {
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 128,
+        height: 128,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            parity_hiding: true,
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let refs = refs_for(&seq);
+    let key_core = build_key_frame_header(
+        &seq,
+        100,
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams {
+            tx_mode: TxMode::Select,
+            reduced_tx_set: 0,
+            ..KeyFrameTxParams::default()
+        },
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    let start = refs.frame_start(&key_core).unwrap();
+    let mut syntax = IntraTileSyntax::with_start(&seq, &key_core, &refs, &start, 0).unwrap();
+    let mut node = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(node);
+    for half in [
+        Partition::Horz,
+        Partition::Vert,
+        Partition::Horz,
+        Partition::Vert,
+    ] {
+        node = syntax.children(node, half).unwrap()[0];
+    }
+    let leaf = syntax.leaf(node).unwrap();
+    let base_tx = syntax
+        .plan_leaf(
+            &leaf,
+            IntraModes {
+                y_mode: IntraMode::Paeth,
+                ..IntraModes::DC
+            },
+        )
+        .unwrap()[0];
+    let (log2_w, log2_h) = crate::encoder_syntax::tx_log2(base_tx.tx_size).unwrap();
+    let mut grid = level_grid(&RdoqBlock {
+        log2_width: log2_w,
+        log2_height: log2_h,
+        tx_type: TxType::HDct,
+        ..small_block()
+    })
+    .unwrap();
+    grid.set_hidden(true);
+    syntax.sign_cdf(&base_tx, &grid, (0, 0)).unwrap().unwrap()[0] = 30_000;
+    let mut rows = RowCaches::default();
+    let (plain_signs, hidden_signs) = {
+        let mut r = CdfCoeffRates::new(&mut syntax, &base_tx, &mut rows).with_parity_hiding(true);
+        grid.set_hidden(false);
+        let p = r.sign(&LevelContext {
+            levels: &grid,
+            c: 0,
+            row: 0,
+            col: 0,
+            is_lf: true,
+            is_last: false,
+            base_class: 0,
+            br_class: 0,
+        });
+        grid.set_hidden(true);
+        let h = r.sign(&LevelContext {
+            levels: &grid,
+            c: 0,
+            row: 0,
+            col: 0,
+            is_lf: true,
+            is_last: false,
+            base_class: 0,
+            br_class: 0,
+        });
+        (p, h)
+    };
+    assert_ne!(plain_signs, hidden_signs);
+
+    let len = 1usize << (log2_w + log2_h);
+    for tx_type in [TxType::DctDct, TxType::HDct, TxType::VDct] {
+        let btx = TransformBlock { tx_type, ..base_tx };
+        let blk = RdoqBlock {
+            dc_q2: 96,
+            ac_q2: 96,
+            dq_denom: 1,
+            bit_depth: BitDepth::Eight,
+            log2_width: log2_w,
+            log2_height: log2_h,
+            plane: 0,
+            tx_type,
+            qm: None,
+        };
+        let mut coeffs = vec![0i32; len];
+        coeffs[0] = 48;
+        for (i, slot) in coeffs[1..len.min(10)].iter_mut().enumerate() {
+            *slot = if i % 2 == 0 { 24 } else { -24 };
+        }
+        let (mut levels, mut dequant) = (vec![0; len], vec![0; len]);
+        let parity = syntax.parity_hiding(&btx).unwrap();
+        let (new_eob, final_coded) = {
+            let mut rows = RowCaches::default();
+            let policy = syntax.quant_eob_policy(&btx, &mut rows).unwrap();
+            let mut rates = CdfCoeffRates::new(&mut syntax, &btx, &mut rows)
+                .with_eob_policy(policy)
+                .with_parity_hiding(true);
+            let (eob, coded) = rdoq(
+                (&SimdKernels, crate::test_simd_backend()),
+                &blk,
+                &coeffs,
+                &mut rates,
+                1600,
+                &mut levels,
+                &mut dequant,
+            )
+            .unwrap();
+            let (_, new_eob, opt_coded) = hide_parity_coded(
+                |l| Ok::<_, KernelError>(parity.holds(l).unwrap()),
+                &blk,
+                &coeffs,
+                Some((&mut rates, QuantizedSpan::End(eob))),
+                1600,
+                (&mut levels, &mut dequant),
+            )
+            .unwrap();
+            (
+                new_eob,
+                opt_coded
+                    .or(coded)
+                    .expect("parity block keeps exact coded rate"),
+            )
+        };
+        assert!(parity.holds(&levels).unwrap());
+        let typed = typed_rate(&mut syntax, &btx, (&levels, new_eob), final_coded.0).unwrap();
+        let mut sink = RateSink::frozen();
+        let walked =
+            block_rate_of_writer(&mut syntax, &mut sink, &btx, &levels, false, None).unwrap();
+        assert_eq!(typed, walked, "{tx_type:?}");
+    }
+}
+
+#[test]
+fn joint_parity_unhide_and_ist_eob_constraints() {
+    struct IstPolicyRates(EobPolicy);
+    impl CoeffRates for IstPolicyRates {
+        fn eob(&mut self, block: &RdoqBlock<'_>, eob: usize) -> u32 {
+            ApproxCoeffRates.eob(block, eob)
+        }
+        fn base(&mut self, ctx: &LevelContext<'_>) -> [u32; BASE_SYMBOLS] {
+            ApproxCoeffRates.base(ctx)
+        }
+        fn br(&mut self, ctx: &LevelContext<'_>) -> [u32; BR_SYMBOLS] {
+            ApproxCoeffRates.br(ctx)
+        }
+        fn sign(&mut self, ctx: &LevelContext<'_>) -> u32 {
+            ApproxCoeffRates.sign(ctx)
+        }
+        fn eob_policy(&self) -> EobPolicy {
+            self.0
+        }
+    }
+
+    let blk = small_block();
+    let scan = level_grid(&blk).unwrap().scan();
+
+    let mut coeffs4 = [0i32; 16];
+    let mut levels4 = [0i32; 16];
+    let mut dq4 = [0i32; 16];
+    coeffs4[usize::from(scan[0])] = 8;
+    levels4[usize::from(scan[0])] = 1;
+    dq4[usize::from(scan[0])] = 8;
+    for &p in &scan[1..=3] {
+        coeffs4[usize::from(p)] = 16;
+        levels4[usize::from(p)] = 2;
+        dq4[usize::from(p)] = 16;
+    }
+    coeffs4[usize::from(scan[4])] = 1;
+    levels4[usize::from(scan[4])] = 1;
+    dq4[usize::from(scan[4])] = 8;
+
+    let (mut dc_lvl, mut dc_dq) = (levels4, dq4);
+    let dc_delta = hide_parity(
+        |l| Ok::<_, KernelError>(rule_holds(scan, l)),
+        &blk,
+        &coeffs4,
+        None::<(&mut ApproxCoeffRates, QuantizedSpan)>,
+        4096,
+        (&mut dc_lvl, &mut dc_dq),
+    )
+    .unwrap();
+    let (mut j_lvl, mut j_dq) = (levels4, dq4);
+    let (j_delta, new_eob, _) = hide_parity_coded(
+        |l| Ok::<_, KernelError>(rule_holds(scan, l)),
+        &blk,
+        &coeffs4,
+        Some((&mut ApproxCoeffRates, QuantizedSpan::End(5))),
+        4096,
+        (&mut j_lvl, &mut j_dq),
+    )
+    .unwrap();
+    assert!(rule_holds(scan, &j_lvl));
+    assert_eq!(new_eob, 4);
+    assert_eq!(j_lvl[usize::from(scan[4])], 0);
+    assert!(j_delta < dc_delta);
+
+    let mut coeffs5 = coeffs4;
+    let mut levels5 = levels4;
+    let mut dq5 = dq4;
+    for &p in &scan[1..=5] {
+        coeffs5[usize::from(p)] = 8;
+        levels5[usize::from(p)] = 1;
+        dq5[usize::from(p)] = 8;
+    }
+    coeffs5[usize::from(scan[4])] = 1;
+    coeffs5[usize::from(scan[5])] = 1;
+    let (_, eob5, _) = hide_parity_coded(
+        |l| Ok::<_, KernelError>(rule_holds(scan, l)),
+        &blk,
+        &coeffs5,
+        Some((&mut ApproxCoeffRates, QuantizedSpan::End(6))),
+        8192,
+        (&mut levels5, &mut dq5),
+    )
+    .unwrap();
+    assert!(rule_holds(scan, &levels5));
+    assert_eq!(eob5, 4);
+    assert_eq!(
+        scan[1..]
+            .iter()
+            .filter(|&&p| levels5[usize::from(p)] != 0)
+            .count(),
+        3
+    );
+
+    let ist_policy = EobPolicy {
+        ist_required: true,
+        ist_min_eob: 6,
+        ist_max_eob: 16,
+        ..EobPolicy::UNCONSTRAINED
+    };
+    let mut ist_rates = IstPolicyRates(ist_policy);
+    let mut ilvl = [0i32; 16];
+    let mut idq = [0i32; 16];
+    let mut icoeffs = [0i32; 16];
+    icoeffs[0] = 8;
+    ilvl[0] = 1;
+    idq[0] = 8;
+    for &p in &scan[1..=4] {
+        icoeffs[usize::from(p)] = 16;
+        ilvl[usize::from(p)] = 2;
+        idq[usize::from(p)] = 16;
+    }
+    icoeffs[usize::from(scan[5])] = 1;
+    ilvl[usize::from(scan[5])] = 1;
+    idq[usize::from(scan[5])] = 8;
+    let (_, ist_eob, _) = hide_parity_coded(
+        |l| Ok::<_, KernelError>(rule_holds(scan, l)),
+        &blk,
+        &icoeffs,
+        Some((&mut ist_rates, QuantizedSpan::End(6))),
+        8192,
+        (&mut ilvl, &mut idq),
+    )
+    .unwrap();
+    assert!(rule_holds(scan, &ilvl));
+    assert!(ist_eob >= 6, "IST requires eob >= 6, got {ist_eob}");
+}
+
+#[test]
+fn cdf_parity_hiding_neighbor_pred_delta_and_ac_promotion() {
+    for bit_depth_idc in [BitDepthIdc::Eight, BitDepthIdc::Ten] {
+        let bit_depth = if bit_depth_idc == BitDepthIdc::Eight {
+            BitDepth::Eight
+        } else {
+            BitDepth::Ten
+        };
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: 64,
+            height: 64,
+            bit_depth: bit_depth_idc,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags {
+                parity_hiding: true,
+                tcq: false,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let refs = refs_for(&seq);
+        let frame = build_key_frame_header(
+            &seq,
+            120,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams {
+                tx_mode: TxMode::Select,
+                reduced_tx_set: 0,
+                ..KeyFrameTxParams::default()
+            },
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let mut syntax = IntraTileSyntax::new(&seq, &frame, &refs, 0).unwrap();
+        let mut node = syntax.superblock_root(0, 0);
+        syntax.begin_superblock(node);
+        for half in [
+            Partition::Horz,
+            Partition::Vert,
+            Partition::Horz,
+            Partition::Vert,
+        ] {
+            node = syntax.children(node, half).unwrap()[0];
+        }
+        let leaf = syntax.leaf(node).unwrap();
+        let blocks = syntax
+            .plan_leaf(
+                &leaf,
+                IntraModes {
+                    y_mode: IntraMode::Paeth,
+                    ..IntraModes::DC
+                },
+            )
+            .unwrap();
+        let base_tx = blocks[0];
+        let (log2_w, log2_h) = crate::encoder_syntax::tx_log2(base_tx.tx_size).unwrap();
+        let (log2_w, log2_h) = (log2_w.min(5), log2_h.min(5));
+        let len = 1usize << (log2_w + log2_h);
+        let width = 1usize << log2_w;
+
+        for tx_type in [TxType::DctDct, TxType::HDct, TxType::VDct] {
+            let btx = TransformBlock { tx_type, ..base_tx };
+            let blk = RdoqBlock {
+                dc_q2: 96,
+                ac_q2: 96,
+                dq_denom: 1,
+                bit_depth,
+                log2_width: log2_w,
+                log2_height: log2_h,
+                plane: 0,
+                tx_type,
+                qm: None,
+            };
+            let scan = level_grid(&blk).unwrap().scan();
+            let parity = syntax.parity_hiding(&btx).unwrap();
+
+            let mut coeffs = vec![0i32; len];
+            coeffs[0] = 96;
+            for &p in &scan[1..=4] {
+                coeffs[usize::from(p)] = 96;
+            }
+            let neighbor_pos = match tx_type {
+                TxType::DctDct | TxType::VDct => width,
+                _ => 1,
+            };
+            let neighbor_c = scan
+                .iter()
+                .position(|&p| usize::from(p) == neighbor_pos)
+                .unwrap();
+            let step = dequant_coefficient(1, blk.q2(neighbor_pos), blk.dq_denom, bit_depth);
+            coeffs[neighbor_pos] = (step / 2).max(1);
+
+            let mut levels = vec![0i32; len];
+            let mut dequant = vec![0i32; len];
+            let end = neighbor_c.max(4) + 1;
+            for &p in &scan[..=4] {
+                let idx = usize::from(p);
+                levels[idx] = 1;
+                dequant[idx] = dequant_coefficient(1, blk.q2(idx), blk.dq_denom, bit_depth);
+            }
+            if !parity.holds(&levels).unwrap() {
+                levels[0] = 2;
+                dequant[0] = dequant_coefficient(2, blk.q2(0), blk.dq_denom, bit_depth);
+            }
+
+            let (_, new_eob, opt_coded) = {
+                let mut rows = RowCaches::default();
+                let policy = syntax.quant_eob_policy(&btx, &mut rows).unwrap();
+                let mut rates = CdfCoeffRates::new(&mut syntax, &btx, &mut rows)
+                    .with_eob_policy(policy)
+                    .with_parity_hiding(true);
+                hide_parity_coded(
+                    |l| Ok::<_, KernelError>(parity.holds(l).unwrap()),
+                    &blk,
+                    &coeffs,
+                    Some((&mut rates, QuantizedSpan::End(end))),
+                    0,
+                    (&mut levels, &mut dequant),
+                )
+                .unwrap()
+            };
+            assert!(parity.holds(&levels).unwrap());
+            let coded = opt_coded.expect("non-trivial parity step returns coded stats");
+            let expected_err: i64 = (0..len)
+                .map(|i| super::coeff_err_q16(coeffs[i], dequant[i]).0)
+                .sum();
+            assert_eq!(coded.1, expected_err, "{bit_depth_idc:?}/{tx_type:?}");
+            let typed = typed_rate(&mut syntax, &btx, (&levels, new_eob), coded.0).unwrap();
+            let mut sink = RateSink::frozen();
+            let walked =
+                block_rate_of_writer(&mut syntax, &mut sink, &btx, &levels, false, None).unwrap();
+            assert_eq!(typed, walked, "{bit_depth_idc:?}/{tx_type:?}");
+
+            let mut p_coeffs = vec![0i32; len];
+            let mut p_levels = vec![0i32; len];
+            let mut p_dequant = vec![0i32; len];
+            p_levels[0] = 1;
+            p_dequant[0] = dequant_coefficient(1, blk.q2(0), blk.dq_denom, bit_depth);
+            p_coeffs[0] = p_dequant[0];
+            for &p in &[scan[1], scan[2], scan[3], scan[5]] {
+                let idx = usize::from(p);
+                p_levels[idx] = 2;
+                p_dequant[idx] = dequant_coefficient(2, blk.q2(idx), blk.dq_denom, bit_depth);
+                p_coeffs[idx] = p_dequant[idx];
+            }
+            let ac4 = usize::from(scan[4]);
+            let ac4_step = dequant_coefficient(1, blk.q2(ac4), blk.dq_denom, bit_depth);
+            p_coeffs[ac4] = (ac4_step * 2 / 5).max(1);
+            let (_, p_eob, p_coded) = {
+                let mut rows = RowCaches::default();
+                let policy = syntax.quant_eob_policy(&btx, &mut rows).unwrap();
+                let mut rates = CdfCoeffRates::new(&mut syntax, &btx, &mut rows)
+                    .with_eob_policy(policy)
+                    .with_parity_hiding(true);
+                hide_parity_coded(
+                    |l| Ok::<_, KernelError>(parity.holds(l).unwrap()),
+                    &blk,
+                    &p_coeffs,
+                    Some((&mut rates, QuantizedSpan::End(6))),
+                    0,
+                    (&mut p_levels, &mut p_dequant),
+                )
+                .unwrap()
+            };
+            assert!(parity.holds(&p_levels).unwrap());
+            assert_ne!(p_levels[ac4], 0, "0 -> 1 AC promotion should fire");
+            if let Some(pc) = p_coded {
+                let expected_p_err: i64 = (0..len)
+                    .map(|i| super::coeff_err_q16(p_coeffs[i], p_dequant[i]).0)
+                    .sum();
+                assert_eq!(pc.1, expected_p_err);
+                let typed_p = typed_rate(&mut syntax, &btx, (&p_levels, p_eob), pc.0).unwrap();
+                let mut sink_p = RateSink::frozen();
+                let walked_p =
+                    block_rate_of_writer(&mut syntax, &mut sink_p, &btx, &p_levels, false, None)
+                        .unwrap();
+                assert_eq!(typed_p, walked_p);
+            }
+        }
+    }
 }
