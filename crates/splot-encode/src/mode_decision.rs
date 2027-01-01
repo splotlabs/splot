@@ -1641,7 +1641,12 @@ impl TrialCoder<'_, '_> {
                 return cost;
             }
             this.coder.scalar = !this.preset.tcq_search_trellis;
+            let prev_pt = core::mem::replace(
+                &mut this.coder.partition_trial,
+                !this.preset.rdoq_every_type,
+            );
             let cost = this.trial(&leaf, choice, ALL);
+            this.coder.partition_trial = prev_pt;
             this.coder.scalar = false;
             cost
         };

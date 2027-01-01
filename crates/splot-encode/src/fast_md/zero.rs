@@ -147,6 +147,7 @@ impl FastZeroCache {
             || tx.ist != crate::encoder_syntax::Ist::default()
             || tx.cctx != 0
             || syntax.parity_hiding(tx).is_some()
+            || syntax.uses_fsc(tx)
             || dq_denom == 0
         {
             return;

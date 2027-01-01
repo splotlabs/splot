@@ -367,6 +367,7 @@ fn parity_hiding_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     each_case([(1u8, 40, 24), (6, 72, 40)], |(preset, width, height)| {
         let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
             parity_hiding: true,
+            tcq: Levels::all(false),
             ..*crate::test_support::tool_row(preset)
         }));
         let mut config = config(width, height, BitDepth::Ten, preset, 60);
@@ -2371,6 +2372,9 @@ fn order_hints_map_references_to_display_pairs() {
 }
 
 /// A 72x40 panning stream at preset 6 with custom config tweaks.
+#[path = "intra_frame_parity_tests.rs"]
+mod parity;
+
 fn panning_p6_stream(
     (chroma, bit_depth): (PixelFormat, BitDepth),
     frames: u32,

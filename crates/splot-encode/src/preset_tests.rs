@@ -291,6 +291,10 @@ fn screen_presets_transform_fields_are_monotone() {
     for params in &SCREEN_PRESETS[7..=10] {
         assert_eq!(params.tx_eob_skip, 3);
     }
+    for (i, params) in SCREEN_PRESETS.iter().enumerate() {
+        assert!(!params.idtx_intra);
+        assert_eq!(params.parity_hiding, i < 8);
+    }
 }
 
 /// The measured placement of the MVD tools: `[true; 3]` at p0-p3,
