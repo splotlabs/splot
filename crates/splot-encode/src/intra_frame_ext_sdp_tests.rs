@@ -18,42 +18,68 @@ const FORMATS: [PixelFormat; 3] = [
     PixelFormat::Yuv444,
 ];
 
-/// Frame `index` of a pan whose inter frames show a new object: a square of
-/// noise that changes from frame to frame, which no reference predicts.
-fn object_frame(config: &Config, index: u32) -> SourceFrame {
+/// Frame `index` of a pan whose inter frames show a new object: either white
+/// noise or an occluded two-band block unpredicted by the panning reference.
+fn object_frame_kind(config: &Config, index: u32, banded: bool) -> SourceFrame {
     let frame = panning_frame(config, index);
     if index == 0 {
         return frame;
     }
     let mut planes = frame.samples();
     let max = config.bit_depth.max_sample();
+    let (y0, y1) = if banded { (32, 64) } else { (24, 56) };
     for (plane, samples) in planes.iter_mut().enumerate() {
         let (sx, sy) = match plane {
             0 => (0, 0),
             _ => (config.chroma.subsampling_x(), config.chroma.subsampling_y()),
         };
         let width = (config.width as usize + (1 << sx) - 1) >> sx;
-        for y in (32 >> sy)..(64 >> sy) {
+        for y in (y0 >> sy)..(y1 >> sy) {
             for x in (32 >> sx)..(64 >> sx) {
-                let hash = (x * 0x9E37 + y * 0x85EB + index as usize * 0x2C1B) as u32;
-                samples[y * width + x] = (hash.wrapping_mul(0x2545_F491) >> 20) as u16 % (max + 1);
+                samples[y * width + x] = if banded {
+                    if plane == 0 {
+                        if y < 48 { 20 } else { max - 20 }
+                    } else {
+                        128
+                    }
+                } else {
+                    let hash = (x * 0x9E37 + y * 0x85EB + index as usize * 0x2C1B) as u32;
+                    ((hash.wrapping_mul(0x2545_F491) >> 20) as u16) % (max + 1)
+                };
             }
         }
     }
     SourceFrame::new(config, frame.pts(), planes).unwrap()
 }
 
+fn object_frame(config: &Config, index: u32) -> SourceFrame {
+    object_frame_kind(config, index, false)
+}
+
 /// A key frame and two inter frames of [`object_frame`] at `extended_sdp`
 /// `level` in `chroma` on `threads` threads: the units, the encoder recon,
 /// and the `INTRA_REGION` nodes the final pass coded.
-fn region_stream(level: u8, chroma: PixelFormat, threads: usize) -> (Vec<u8>, Vec<u8>, usize) {
+fn region_stream_with(
+    level: u8,
+    chroma: PixelFormat,
+    threads: usize,
+    fast_md: u8,
+    static_frame: bool,
+) -> (Vec<u8>, Vec<u8>, usize) {
     let mut config = config(96, 80, BitDepth::Eight, 6, QP);
     config.chroma = chroma;
     config.threads = splot_parallel::ThreadCount::from(threads);
+    let base = crate::test_support::tool_row(config.preset.get());
     let preset = PresetParams {
         sdp: true,
         extended_sdp: level,
-        ..*crate::test_support::tool_row(config.preset.get())
+        fast_md: Levels::all(fast_md),
+        fast_partition: Levels::all(if fast_md >= 2 {
+            4
+        } else {
+            base.fast_partition.at(PresetContext::default())
+        }),
+        ..*base
     };
     let mut coder = IntraFrameCoder::with_preset(&config, &preset).unwrap();
     assert_eq!(coder.sequence.partition.enable_extended_sdp, level > 0);
@@ -61,7 +87,11 @@ fn region_stream(level: u8, chroma: PixelFormat, threads: usize) -> (Vec<u8>, Ve
     let (mut units, mut recon) = (Vec::new(), Vec::new());
     for index in 0..3 {
         let plan = crate::gop::plan(u64::from(index), config.keyint);
-        let source = object_frame(&config, index);
+        let source = if static_frame {
+            object_frame(&config, 0)
+        } else {
+            object_frame_kind(&config, index, fast_md >= 2)
+        };
         let coded = coder.encode_frame(&source, &plan, QP).unwrap();
         recon.extend(recon_bytes(&coded, config.bit_depth));
         units.push(coded.temporal_unit);
@@ -71,6 +101,10 @@ fn region_stream(level: u8, chroma: PixelFormat, threads: usize) -> (Vec<u8>, Ve
         recon,
         crate::tile_writer::CODED_REGIONS.get(),
     )
+}
+
+fn region_stream(level: u8, chroma: PixelFormat, threads: usize) -> (Vec<u8>, Vec<u8>, usize) {
+    region_stream_with(level, chroma, threads, 0, false)
 }
 
 /// At `extended_sdp` 2 the inter frames code `INTRA_REGION` nodes over the
@@ -180,4 +214,140 @@ fn avm_decodes_extended_sdp_streams_like_splot() {
             "level {level} {chroma:?}: AVM output differs"
         );
     }
+    let (fast_units, fast_expected, regions) =
+        region_stream_with(2, PixelFormat::Yuv420, 1, 2, false);
+    assert!(regions > 0, "fast_md=2 did not emit any INTRA_REGION");
+    let avm = avm_decode(
+        &avmdec,
+        &[fast_units],
+        (96, 80),
+        BitDepth::Eight,
+        "fast-ext-sdp",
+    );
+    assert!(avm == fast_expected, "fast_md=2: AVM output differs");
+}
+
+/// Verifies M3 `fast_md = 2` `INTRA_REGION` emission + `1T == 2T` determinism,
+/// static-frame `extended_sdp = 2` skip, `extended_sdp = 1` 4:2:0 sub-`8x8`
+/// rescue, `ShapeCosts` `LUMA_PART` disambiguation, and `128x128` breakout
+/// spread guard.
+#[test]
+fn fast_md_regions_and_m3_guards_decode_cleanly() {
+    let (one, expected, fast_regions) = region_stream_with(2, PixelFormat::Yuv420, 1, 2, false);
+    assert!(fast_regions > 0, "fast_md=2 should emit INTRA_REGION");
+    assert_same_samples(&decode(&one), &expected, "fast_md=2 4:2:0");
+    let (two, _, _) = region_stream_with(2, PixelFormat::Yuv420, 2, 2, false);
+    assert!(one == two, "fast_md=2 1T != 2T");
+
+    let (skip_units, skip_recon, skip_regions) =
+        region_stream_with(2, PixelFormat::Yuv420, 1, 0, true);
+    assert_eq!(
+        skip_regions, 0,
+        "static identical frames must skip INTRA_REGION"
+    );
+    assert_same_samples(&decode(&skip_units), &skip_recon, "static skip");
+
+    let (rescue_units, rescue_recon, rescue_420) = region_stream(1, PixelFormat::Yuv420, 1);
+    assert_same_samples(&decode(&rescue_units), &rescue_recon, "level 1 4:2:0");
+    assert!(rescue_420 > 0, "extended_sdp=1 should rescue 4:2:0 sub-8x8");
+
+    let cfg = config(96, 80, BitDepth::Eight, 6, QP);
+    let plan = crate::gop::plan(1, cfg.keyint);
+    let preset = PresetParams {
+        sdp: true,
+        extended_sdp: 2,
+        ..*crate::test_support::tool_row(6)
+    };
+    let mut coder = IntraFrameCoder::with_preset(&cfg, &preset).unwrap();
+    coder
+        .encode_frame(&object_frame(&cfg, 0), &crate::gop::plan(0, cfg.keyint), QP)
+        .unwrap();
+    let tools = crate::gop::frame_tools(
+        (&coder.preset, PresetContext::default()),
+        &coder.tiles,
+        u32::from(QP),
+    );
+    let core = plan
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            u32::from(QP),
+            &FrameFilterParams::default(),
+            tools,
+        )
+        .unwrap();
+    let mut syntax =
+        IntraTileSyntax::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
+    let mut sink = crate::rd::coeff_rate::RateSink::adapting();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    syntax
+        .write_partition(root, Partition::Split, &mut sink)
+        .unwrap();
+    let node = syntax.children(root, Partition::Split).unwrap()[0];
+    syntax
+        .write_partition(node, Partition::Horz, &mut sink)
+        .unwrap();
+    syntax
+        .write_region_type(node, Partition::Horz, true, &mut sink)
+        .unwrap();
+    let (luma, _) = syntax.region_children(node, Partition::Horz).unwrap();
+    let mut costs = crate::fast_md::ShapeCosts::new(10);
+    costs.record(luma[0], Partition::Vert, 100);
+    assert!(!costs.admits(luma[0], Partition::Horz));
+    let shared_child = syntax.children(node, Partition::Horz).unwrap()[0];
+    assert!(costs.admits(shared_child, Partition::Horz));
+
+    let motion_with = |spread: bool| {
+        std::sync::Arc::new(crate::hme::FrameMotion::from_fn(
+            (2, 2),
+            |size, col, row| {
+                let side = 8usize << size;
+                crate::kernels::motion::Motion {
+                    sad: 0,
+                    mv: if spread && col * side < 64 && row * side < 64 {
+                        [20, 0]
+                    } else {
+                        [0, 0]
+                    },
+                }
+            },
+        ))
+    };
+    let mut sb_cfg = config(128, 128, BitDepth::Eight, 6, QP);
+    sb_cfg.preset = crate::preset::Preset::new(0).unwrap();
+    let sb_coder = IntraFrameCoder::with_preset(
+        &sb_cfg,
+        &PresetParams {
+            max_block_log2: 7,
+            ..*crate::test_support::tool_row(0)
+        },
+    )
+    .unwrap();
+    let sb_tools = crate::gop::frame_tools(
+        (&sb_coder.preset, PresetContext::default()),
+        &sb_coder.tiles,
+        u32::from(QP),
+    );
+    let sb_core = crate::gop::plan(0, sb_cfg.keyint)
+        .header(
+            &sb_coder.sequence,
+            &sb_coder.state.references,
+            u32::from(QP),
+            &FrameFilterParams::default(),
+            sb_tools,
+        )
+        .unwrap();
+    let mut sb_syntax =
+        IntraTileSyntax::new(&sb_coder.sequence, &sb_core, &sb_coder.state.references, 0).unwrap();
+    let sb_root = sb_syntax.superblock_root(0, 0);
+    sb_syntax.begin_superblock(sb_root);
+    assert!(crate::fast_md::allows_none_breakout(
+        &[Some(motion_with(false))],
+        sb_root
+    ));
+    assert!(!crate::fast_md::allows_none_breakout(
+        &[Some(motion_with(true))],
+        sb_root
+    ));
 }

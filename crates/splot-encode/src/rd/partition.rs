@@ -135,6 +135,10 @@ pub(crate) trait PartitionSearch {
     ) -> bool {
         false
     }
+    /// Whether `NONE` breakout (`breakout_area` / `cheap`) is permitted at `node`.
+    fn allows_none_breakout(&self, _node: Self::Node) -> bool {
+        true
+    }
     /// The cost that stops a shape after another one of cost `best`.
     fn slack(&self, best: u128) -> u128 {
         best
@@ -591,6 +595,28 @@ impl Levels {
             }
         }
         true
+    }
+
+    /// Whether a `128x128` / `256x256` node is homogeneous enough in `levels`
+    /// (`cell_bounds` and `floors`) to permit early `NONE` breakout.
+    pub(crate) fn allows_breakout(&self, origin: (usize, usize), (w, h): (u32, u32)) -> bool {
+        if w.max(h) < 7 {
+            return true;
+        }
+        let level = (w + h) as u8;
+        if self
+            .cell_bounds(origin, (w, h))
+            .is_some_and(|(lo, _)| lo < level)
+        {
+            return false;
+        }
+        self.floors.len() != self.cells.len()
+            || self.cell_range(origin, (w, h)).is_none_or(|(cols, rows)| {
+                rows.into_iter().all(|row| {
+                    cols.clone()
+                        .all(|col| self.floors[row * self.stride + col] >= level)
+                })
+            })
     }
 }
 
@@ -1112,10 +1138,13 @@ async fn search<S: ShapeHooks + ?Sized>(
                 && !coder.leaf_coded()
                 && cost.distortion == 0
                 && choice.intra_modes().palette.is_none();
-            ends = exact_zero_leaf
-                || (breakout > 0
-                    && ((!coder.leaf_coded() && w + h <= u32::from(area))
-                        || cheap(cost, (w, h), lambda, breakout)));
+            let breakout_safe = coder.allows_none_breakout(node)
+                && levels.is_none_or(|levels| levels.allows_breakout(coder.origin(node), (w, h)));
+            ends = breakout_safe
+                && (exact_zero_leaf
+                    || (breakout > 0
+                        && ((!coder.leaf_coded() && w + h <= u32::from(area))
+                            || cheap(cost, (w, h), lambda, breakout))));
             if let Some(shape) = shape {
                 coder.end_shape(shape, Some(cost.cost(lambda)));
             }

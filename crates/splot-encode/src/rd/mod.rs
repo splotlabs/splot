@@ -315,10 +315,6 @@ impl Lambda {
 
     /// Effective percentage `[1..]` scaling luma syntax rates into chroma
     /// lambda units while keeping chroma distortion at `1.0x` SSE.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by M3 PartitionSearch::chroma_rate_pct")
-    )]
     #[must_use]
     pub(crate) const fn chroma_rate_pct(chroma_lambda_pct: u8, sub_x: u8, sub_y: u8) -> u16 {
         if chroma_lambda_pct == 100 {
