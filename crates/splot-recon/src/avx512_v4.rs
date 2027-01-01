@@ -34,6 +34,8 @@ use crate::subpel_mc::block::{Block, Sink, Window};
 use crate::subpel_mc::cell::{Cell, Plane, Shape, Written};
 use crate::warp_prediction::eight_bit::{RowProjection, Window as WarpWindow};
 use crate::warp_prediction::{ProjectedCenter, WarpPredictBlockParams};
+use crate::wienerns_filter::eight_bit::EightBitLuma;
+use crate::wienerns_filter::{FlatChunks, LumaSubclassLayout, WIENER_NS_LUMA_TAP_RADIUS};
 
 macro_rules! v4_loads {
     ($($name:ident($ty:ty; $n:literal) -> $vec:ty = $intr:ident;)*) => {
@@ -196,6 +198,7 @@ v4_entries! {
     fn film_grain_stripe_u8(src_samples: &[u8], src_stride: usize, luma_samples: &[u8], luma_stride: usize, dst_samples: &mut [u8], dst_stride: usize, fresh_stripe: &[i16], old_stripe: &[i16], stripe_width: usize, noise_scratch: &mut [i16], lut: &ScaleLut, cfg: StripeV4Params) => crate::film_grain::avx512::apply_stripe_u8_v4;
     fn film_grain_stripe_u16(src_samples: &[u16], src_stride: usize, luma_samples: &[u16], luma_stride: usize, dst_samples: &mut [u16], dst_stride: usize, fresh_stripe: &[i16], old_stripe: &[i16], stripe_width: usize, noise_scratch: &mut [i16], lut: &ScaleLut, cfg: StripeV4Params) => crate::film_grain::avx512::apply_stripe_u16_v4;
     fn gdf_slot_rows(window: &[u16; GDF_TILE_SPAN], out: [&mut [i8; 16]; 2], table: &[i8; 1 << 16], classes: [i32; 8], params: &GdfSymParams) => crate::gdf_filter::avx512::gdf_slot_rows_v4;
+    fn wiener_luma_u8_rows(luma: &EightBitLuma, output: &mut [u8], output_stride: usize, rows: (usize, usize, usize), width: usize, layout: LumaSubclassLayout<'_>, flat: &FlatChunks<WIENER_NS_LUMA_TAP_RADIUS>) -> usize => crate::wienerns_filter::avx512::filter_cell_rows_u8_v4;
     fn wienerns_downsample_u8(mode: u8, output: &mut [u16], output_stride: usize, source: &[&[u8]], scale_y: usize) -> bool => crate::wienerns_chroma_filter::avx512::downsample_window_u8_v4;
     fn ccso_unit_u16(dst: &mut [u16], dst_geom: (usize, usize, usize), luma: &[u16], luma_geom: (usize, usize, usize, usize), y_range: (usize, usize), col_span: (usize, usize), luma_y_clamp: (usize, usize), sub_y: usize, bo_only: bool, config: &CcsoRowConfig) -> bool => crate::ccso_filter::avx512::ccso_unit_u16_v4;
     fn sample_peak_u16(samples: &[u16], max: u16) -> bool => crate::sample_range::u16_peak_exceeds_v4;

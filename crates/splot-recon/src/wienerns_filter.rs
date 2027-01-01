@@ -18,6 +18,9 @@ use crate::sample_range::CheckedRows;
 use crate::{BitDepth, ReconError, ReconSample, Result};
 use splot_core::simd::SimdBackend;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "wienerns_luma_avx512.rs"]
+pub(crate) mod avx512;
 #[path = "wienerns_luma_u8.rs"]
 pub(crate) mod eight_bit;
 #[path = "wienerns_flat.rs"]
@@ -84,7 +87,7 @@ const MADD_PAIRS: usize = WIENER_NS_LUMA_COEFFS / 2;
 const LUMA_WINDOW_ROWS: usize = 2 * WIENER_NS_LUMA_TAP_RADIUS + 1;
 
 #[derive(Clone, Copy)]
-enum LumaSubclassLayout<'a> {
+pub(crate) enum LumaSubclassLayout<'a> {
     Uniform,
     Cells { values: &'a [u8], cols: usize },
 }
