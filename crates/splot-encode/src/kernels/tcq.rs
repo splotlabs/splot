@@ -209,6 +209,18 @@ fn by_quantizer<S: Simd>(simd: S, rate: [u32; TCQ_STATES]) -> u32x8<S> {
     q0.combine(q1)
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn golomb_cost<S: Simd>(
+    simd: S,
+    hr: &[u32; TCQ_STATES],
+    b: &[Beyond; LEVELS],
+    parity: usize,
+) -> u32x8<S> {
+    let state = |s| b[tcq_quantizer(s) << 1 | parity].golomb(hr[s]);
+    by_quantizer(simd, lanes_from_fn(state))
+}
+
 /// `lambda * rate` of each state, from the order of [`RATE_STATES`].
 #[inline]
 fn weigh<S: Simd>(simd: S, rate: u32x8<S>, lambda: u32) -> i64x8<S> {
@@ -249,7 +261,8 @@ fn narrow_masks<S: Simd>(simd: S, low: mask64x8<S>, high: mask64x8<S>) -> u8x16<
 /// keeps the cheaper branch into each next state (the first on a tie), and encodes
 /// `slot | (from << 2)` (plus `alt_mask` bit 6 when `ALT`) in the lower eight picks
 /// and [`START`] in the upper eight.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn step<const ALT: bool, S: Simd>(
     simd: S,
     prev: i64x8<S>,
@@ -267,12 +280,17 @@ fn step<const ALT: bool, S: Simd>(
     } else {
         base
     };
-    let lanes = mask8x16::from_vector(simd.slide_u8x16::<TCQ_STATES>(masks, masks).bitcast())
-        .select(
-            u8x16::load_array(simd, byte_lanes(SECOND)),
-            u8x16::load_array(simd, byte_lanes(FIRST)),
-        );
-    let picked = simd.swizzle_dyn_u8x16(picks, lanes);
+    let from_second = mask8x16::from_vector(simd.slide_u8x16::<TCQ_STATES>(masks, masks).bitcast());
+    let first_lanes = u8x16::load_array(simd, byte_lanes(FIRST));
+    let second_lanes = u8x16::load_array(simd, byte_lanes(SECOND));
+    let picked = if cfg!(target_arch = "x86_64") && S::i32s::LEN == 4 {
+        from_second.select(
+            simd.swizzle_dyn_u8x16(picks, second_lanes),
+            simd.swizzle_dyn_u8x16(picks, first_lanes),
+        )
+    } else {
+        simd.swizzle_dyn_u8x16(picks, from_second.select(second_lanes, first_lanes))
+    };
     let starts = u8x16::splat(simd, START << 2);
     let picked = simd.zip_low_u64x2(picked.bitcast(), starts.bitcast::<u64x2<S>>());
     (take_second.select(second, first), picked.bitcast())
@@ -520,7 +538,8 @@ impl AcStep {
         })
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     fn deltas_with_q2<S: Simd>(
         &self,
         simd: S,
@@ -538,7 +557,8 @@ impl AcStep {
         *lo.combine(hi)
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     fn candidates_from_below<S: Simd>(
         &self,
         simd: S,
@@ -554,21 +574,24 @@ impl AcStep {
         (*quants, self.deltas_with_q2(simd, coeff, quants, q2))
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     fn candidates<S: Simd>(&self, simd: S, coeff: i32) -> Candidates {
         let abs = coeff.unsigned_abs().min(MAX_COEFF);
         let below = ((u128::from(u64::from(abs) << self.shift) * self.recip) >> 64) as u32;
         self.candidates_from_below(simd, coeff, below, self.q2)
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     fn candidates_with_q2<S: Simd>(&self, simd: S, coeff: i32, q2: u32) -> Candidates {
         let abs = coeff.unsigned_abs().min(MAX_COEFF);
         let below = ((u64::from(abs) << self.shift) / u64::from(q2)) as u32;
         self.candidates_from_below(simd, coeff, below, q2)
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     fn alt_candidates_with_q2<S: Simd>(
         &self,
         simd: S,
@@ -837,7 +860,8 @@ impl<S: Simd> Paths<S> {
     }
 
     /// Goes on to the next diagonal of a block.
-    #[inline]
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     fn end_diagonal(&mut self) {
         let simd = self.simd;
         let zero = u8x16::splat(simd, 0);
@@ -862,7 +886,7 @@ impl<S: Simd> Paths<S> {
 
     /// Adds the coefficient in `row` with the nonzero `levels`, using `alt_levels`
     /// where bit 6 of `pick` selects the stepped-down candidate.
-    #[inline]
+    #[inline(always)]
     fn push<const ALT: bool>(
         &mut self,
         row: usize,
@@ -878,15 +902,24 @@ impl<S: Simd> Paths<S> {
         } else {
             pick >> 2
         };
-        let quantizer = u8x16::load_array(simd, QUANTIZERS) << 2;
-        let slot = (pick & u8x16::splat(simd, 3)) + simd.swizzle_dyn_u8x16(quantizer, from);
-        let slots = simd.swizzle_dyn_u8x16(levels.bitcast(), u8x16::load_array(simd, SLOT_BYTES));
-        let near = simd.swizzle_dyn_u8x16(slots, slot);
+        let slot = (pick & u8x16::splat(simd, 3)) + ((from & u8x16::splat(simd, 2)) << 1);
+        let candidate = |q: u32x4<S>| {
+            if cfg!(target_arch = "x86_64") && S::i32s::LEN == 4 {
+                let at = |i: usize, k: u8| {
+                    slot.simd_eq(k)
+                        .select(u8x16::splat(simd, q[i] as u8), u8x16::splat(simd, 0))
+                };
+                (at(0, 1) | at(1, 2)) | (at(2, 5) | at(3, 6))
+            } else {
+                let slots =
+                    simd.swizzle_dyn_u8x16(q.bitcast(), u8x16::load_array(simd, SLOT_BYTES));
+                simd.swizzle_dyn_u8x16(slots, slot)
+            }
+        };
+        let near = candidate(levels);
         let level = if ALT {
-            let alt_slots =
-                simd.swizzle_dyn_u8x16(alt_levels.bitcast(), u8x16::load_array(simd, SLOT_BYTES));
             let take_alt = (pick & u8x16::splat(simd, 1 << 6)).simd_ne(0);
-            take_alt.select(simd.swizzle_dyn_u8x16(alt_slots, slot), near)
+            take_alt.select(candidate(alt_levels), near)
         } else {
             near
         };
@@ -897,7 +930,8 @@ impl<S: Simd> Paths<S> {
 
     /// `(sum + 1) >> 1`, at most `cap`, over the levels at the given places of
     /// `near` and `far` from `row` on, each at most `limit`, in each state.
-    #[inline]
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     fn contexts<const N: usize, const F: usize>(
         &self,
         row: usize,
@@ -958,7 +992,8 @@ impl<S: Simd> Places<S> {
 
     /// The costs in the vector `q0` of `band` for the states of quantizer 0, and in `q1` for
     /// the others. SSE2 has no shuffle by a vector of places and reads one state at a time.
-    #[inline]
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     fn costs<const N: usize>(self, simd: S, band: &BandCosts<N>, q0: usize, q1: usize) -> u32x8<S> {
         let (q0, q1) = (&band.0[q0], &band.0[q1]);
         if cfg!(target_arch = "x86_64") && S::i32s::LEN == 4 {
@@ -983,9 +1018,34 @@ struct AltCache {
     base_beyond: Option<([usize; LEVELS], [Beyond; LEVELS])>,
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn stepped<S: Simd, const QM: bool>(
+    simd: S,
+    block: &RdoqBlock<'_>,
+    ac: Option<&AcStep>,
+    pos: usize,
+    coeff: i32,
+    q2_buf: &[u32],
+    (quants, deltas): Candidates,
+) -> Candidates {
+    match ac {
+        Some(ac) if pos != 0 => {
+            let q2 = if QM && !q2_buf.is_empty() {
+                q2_buf[pos]
+            } else {
+                ac.q2
+            };
+            ac.alt_candidates_with_q2(simd, coeff, quants, q2)
+        }
+        _ => alt_candidates(block, pos, coeff, quants, deltas),
+    }
+}
+
 /// [`tcq`] of the coefficients at `scan`, which ends with the last one that
 /// can have a nonzero level.
-#[inline(never)]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn trellis<S: Simd, const QM: bool>(
     simd: S,
     block: &RdoqBlock<'_>,
@@ -1009,22 +1069,6 @@ fn trellis<S: Simd, const QM: bool>(
             }
         }
     };
-    let alt_cand_for = |pos: usize, quants: [u32; LEVELS], deltas: [i64; LEVELS]| {
-        if QM && !q2_buf.is_empty() {
-            match ac {
-                Some(ac) if pos != 0 => {
-                    ac.alt_candidates_with_q2(simd, coeffs[pos], quants, q2_buf[pos])
-                }
-                _ => alt_candidates(block, pos, coeffs[pos], quants, deltas),
-            }
-        } else {
-            match ac {
-                Some(ac) if pos != 0 => ac.alt_candidates_with_q2(simd, coeffs[pos], quants, ac.q2),
-                _ => alt_candidates(block, pos, coeffs[pos], quants, deltas),
-            }
-        }
-    };
-
     let weighted = QM && !w_buf.is_empty();
     let mut paths = Paths::new(simd);
     let splat = |limits: [u8; 2]| limits.map(|limit| u8x16::splat(simd, limit));
@@ -1125,12 +1169,8 @@ fn trellis<S: Simd, const QM: bool>(
                 None
             };
             let rem_info = if has_remainder {
-                let golomb = |b: &[Beyond; LEVELS], parity: usize| {
-                    let state = |s| b[tcq_quantizer(s) << 1 | parity].golomb(hr[s]);
-                    by_quantizer(simd, lanes_from_fn(state))
-                };
-                let rem_even = golomb(&beyond, 0);
-                let rem_odd = golomb(&beyond, 1);
+                let rem_even = golomb_cost(simd, &hr, &beyond, 0);
+                let rem_odd = golomb_cost(simd, &hr, &beyond, 1);
                 rate[EVEN] += rem_even;
                 rate[ODD] += rem_odd;
                 Some((rem_even, rem_odd))
@@ -1144,7 +1184,8 @@ fn trellis<S: Simd, const QM: bool>(
                 super::tcq::weigh(simd, rate[ODD], lambda) + level_costs(simd, &costs, 1);
 
             if check_alt {
-                let (alt_quants, alt_deltas) = alt_cand_for(pos, quants, deltas);
+                let (alt_quants, alt_deltas) =
+                    stepped::<_, QM>(simd, block, ac, pos, coeffs[pos], q2_buf, (quants, deltas));
                 let w_alt_deltas = if weighted {
                     alt_deltas.map(|d| weight_delta(d, w_q10))
                 } else {
@@ -1269,12 +1310,8 @@ fn trellis<S: Simd, const QM: bool>(
                             }
                         }
                         if let Some((rem_even, rem_odd)) = rem_info {
-                            let golomb = |b: &[Beyond; LEVELS], parity: usize| {
-                                let state = |s| b[tcq_quantizer(s) << 1 | parity].golomb(hr[s]);
-                                by_quantizer(simd, lanes_from_fn(state))
-                            };
                             if alt_even_base || alt_even_br {
-                                let add = golomb(&alt_beyond, 0);
+                                let add = golomb_cost(simd, &hr, &alt_beyond, 0);
                                 alt_even = if alt_even_base {
                                     alt_even + add
                                 } else {
@@ -1282,7 +1319,7 @@ fn trellis<S: Simd, const QM: bool>(
                                 };
                             }
                             if alt_odd_base || alt_odd_br {
-                                let add = golomb(&alt_beyond, 1);
+                                let add = golomb_cost(simd, &hr, &alt_beyond, 1);
                                 alt_odd = if alt_odd_base {
                                     alt_odd + add
                                 } else {
@@ -1353,7 +1390,15 @@ fn trellis<S: Simd, const QM: bool>(
                     let (aq, w_ad, base_beyond) = if let Some(cache) = alt_cache {
                         (cache.quants, cache.deltas, cache.base_beyond)
                     } else {
-                        let (aq, ad) = alt_cand_for(pos, quants, deltas);
+                        let (aq, ad) = stepped::<_, QM>(
+                            simd,
+                            block,
+                            ac,
+                            pos,
+                            coeffs[pos],
+                            q2_buf,
+                            (quants, deltas),
+                        );
                         let w_ad = if weighted {
                             ad.map(|d| weight_delta(d, w_q10))
                         } else {
