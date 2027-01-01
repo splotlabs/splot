@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! 512-bit `x86-64-v4` AVX-512 64-pixel 8-bit `vpmaddubsw` kernel for AV2 § 7.20.3 (`docs/spec/av2/v1.0.0/sections/07_decoding_process.md`) luma Wiener-NS restoration.
+//! 512-bit `x86-64-v4` AVX-512 kernels for AV2 § 7.20.3 (`docs/spec/av2/v1.0.0/sections/07_decoding_process.md`) luma Wiener-NS restoration
+//! (64-pixel 8-bit `vpmaddubsw` and 32-pixel 10/12-bit `vpmaddwd`).
 
 use core::arch::x86_64::*;
 
-use crate::avx512_v4::{load_u8x16, load_u8x32, load_u8x64, store_u8x64};
+use crate::avx512_v4::{
+    load_u8x16, load_u8x32, load_u8x64, load_u16x32, store_u8x64, store_u16x32,
+};
+use crate::lr_madd::{Classes, LaneClass};
 
 use super::eight_bit::{EightBitLuma, GROUP_ROWS, STAGE_STRIDE, UNITS, UnitWeights};
-use super::{FlatChunks, LumaSubclassLayout, WIENER_NS_LUMA_TAP_RADIUS};
+use super::{FlatChunks, LumaSubclassLayout, WIENER_NS_CONFIG_Y_PAIRS, WIENER_NS_LUMA_TAP_RADIUS};
 
 const LANES_U8: usize = 64;
 const REACH_U8: usize = LANES_U8 + 2 * WIENER_NS_LUMA_TAP_RADIUS;
@@ -241,4 +245,233 @@ pub(crate) fn filter_cell_rows_u8_v4(
         x += LANES_U8;
     }
     x
+}
+
+const LANES_U16: usize = 32;
+const REACH_U16: usize = LANES_U16 + 2 * WIENER_NS_LUMA_TAP_RADIUS;
+const LUMA_PAIRS: usize = 8;
+type WeightsU16 = [[__m512i; 2]; LUMA_PAIRS + 1];
+
+#[inline]
+fn pair_i32(class: &LaneClass, pair: usize) -> i32 {
+    i32::from(class.0[2 * pair] as u16) | (i32::from(class.0[2 * pair + 1] as u16) << 16)
+}
+
+#[inline]
+fn center_i32(class: &LaneClass) -> i32 {
+    i32::from(class.1 as u16) | (1 << 22)
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn fill_uniform_weights_u16(out: &mut WeightsU16, class: &LaneClass) {
+    for (p, slot) in out[..LUMA_PAIRS].iter_mut().enumerate() {
+        let v = _mm512_set1_epi32(pair_i32(class, p));
+        *slot = [v, v];
+    }
+    let c = _mm512_set1_epi32(center_i32(class));
+    out[LUMA_PAIRS] = [c, c];
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn fill_mixed_weights_u16(out: &mut WeightsU16, cells: [&LaneClass; 8]) {
+    let perm = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    let pack = |a: i32, b: i32, c: i32, d: i32| {
+        _mm512_permutexvar_epi32(perm, _mm512_castsi128_si512(_mm_setr_epi32(a, b, c, d)))
+    };
+    for (p, slot) in out[..LUMA_PAIRS].iter_mut().enumerate() {
+        *slot = [
+            pack(
+                pair_i32(cells[0], p),
+                pair_i32(cells[2], p),
+                pair_i32(cells[4], p),
+                pair_i32(cells[6], p),
+            ),
+            pack(
+                pair_i32(cells[1], p),
+                pair_i32(cells[3], p),
+                pair_i32(cells[5], p),
+                pair_i32(cells[7], p),
+            ),
+        ];
+    }
+    out[LUMA_PAIRS] = [
+        pack(
+            center_i32(cells[0]),
+            center_i32(cells[2]),
+            center_i32(cells[4]),
+            center_i32(cells[6]),
+        ),
+        pack(
+            center_i32(cells[1]),
+            center_i32(cells[3]),
+            center_i32(cells[5]),
+            center_i32(cells[7]),
+        ),
+    ];
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn load_u16_off(row: &[u16; REACH_U16], col: usize) -> __m512i {
+    let col = col.min(2 * WIENER_NS_LUMA_TAP_RADIUS);
+    match row.get(col..).and_then(<[u16]>::first_chunk::<LANES_U16>) {
+        Some(chunk) => load_u16x32(chunk),
+        None => _mm512_setzero_si512(),
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn filter_u16_row_v4(
+    rows: &[&[u16; REACH_U16]; 9],
+    weights: &WeightsU16,
+    max_sample: u16,
+) -> __m512i {
+    const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
+    let term = |(dy, dx, _): (isize, isize, usize)| {
+        let r_pos = R.wrapping_add_signed(dy).min(8);
+        let r_neg = R.wrapping_add_signed(-dy).min(8);
+        _mm512_add_epi16(
+            load_u16_off(rows[r_pos], R.wrapping_add_signed(dx)),
+            load_u16_off(rows[r_neg], R.wrapping_add_signed(-dx)),
+        )
+    };
+    let mut lo = _mm512_setzero_si512();
+    let mut hi = _mm512_setzero_si512();
+    let mut accum = |a: __m512i, b: __m512i, [w_lo, w_hi]: [__m512i; 2]| {
+        lo = _mm512_add_epi32(lo, _mm512_madd_epi16(_mm512_unpacklo_epi16(a, b), w_lo));
+        hi = _mm512_add_epi32(hi, _mm512_madd_epi16(_mm512_unpackhi_epi16(a, b), w_hi));
+    };
+    let (tap_pairs, _) = WIENER_NS_CONFIG_Y_PAIRS.as_chunks::<2>();
+    for (&[t0, t1], &wp) in tap_pairs[..7].iter().zip(&weights[..7]) {
+        accum(term(t0), term(t1), wp);
+    }
+    accum(
+        load_u16_off(rows[R], R),
+        _mm512_set1_epi16(1),
+        weights[LUMA_PAIRS],
+    );
+    let w7 = weights[7];
+    let mask7 = _mm512_or_si512(w7[0], w7[1]);
+    if _mm512_test_epi64_mask(mask7, mask7) != 0
+        && let Some(&[t0, t1]) = tap_pairs.get(7)
+    {
+        accum(term(t0), term(t1), w7);
+    }
+    _mm512_min_epu16(
+        _mm512_packus_epi32(_mm512_srai_epi32::<7>(lo), _mm512_srai_epi32::<7>(hi)),
+        _mm512_set1_epi16(max_sample as i16),
+    )
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn filter_luma_u16_run_v4(
+    window: &[&[u16]],
+    rows: usize,
+    (x, end): (usize, usize),
+    classes: Classes<'_>,
+    (output, stride): (&mut [u16], usize),
+    max_sample: u16,
+) -> bool {
+    const MAX_ROWS: usize = 16;
+    let span = end.saturating_sub(x) & !15;
+    if span < LANES_U16 || rows == 0 {
+        return false;
+    }
+    let need = rows + 2 * WIENER_NS_LUMA_TAP_RADIUS;
+    let reach = span + 2 * WIENER_NS_LUMA_TAP_RADIUS;
+    let Some(first) = window.first().and_then(|row| row.get(x..x + reach)) else {
+        return false;
+    };
+    if need > MAX_ROWS || window.len() < need {
+        return false;
+    }
+    let mut source = [first; MAX_ROWS];
+    for (slot, row) in source.iter_mut().zip(window).take(need) {
+        let Some(row) = row.get(x..x + reach) else {
+            return false;
+        };
+        *slot = row;
+    }
+    let mut targets: [&mut [u16]; MAX_ROWS] = Default::default();
+    let mut rest = output;
+    for (r, slot) in targets.iter_mut().enumerate().take(rows) {
+        let skip = if r == 0 {
+            Some(x)
+        } else {
+            stride.checked_sub(span)
+        };
+        let Some(after) = skip
+            .and_then(|skip| rest.get_mut(skip..))
+            .filter(|after| after.len() >= span)
+        else {
+            return false;
+        };
+        (*slot, rest) = after.split_at_mut(span);
+    }
+    let mut weights: WeightsU16 = [[_mm512_setzero_si512(); 2]; LUMA_PAIRS + 1];
+    let is_uniform = match classes {
+        Classes::Uniform(class) => {
+            fill_uniform_weights_u16(&mut weights, class);
+            true
+        }
+        Classes::Cells { .. } => false,
+    };
+    let mut col = 0;
+    loop {
+        let at = col.min(span - LANES_U16);
+        if !is_uniform {
+            match classes {
+                Classes::Cells { cells, table } => {
+                    let Some(ids) = cells.get(at / 4..).and_then(<[u8]>::first_chunk::<8>) else {
+                        return false;
+                    };
+                    let Some(first_cls) = table.first() else {
+                        return false;
+                    };
+                    let mut group_cells = [first_cls; 8];
+                    for (dst, &id) in group_cells.iter_mut().zip(ids) {
+                        let Some(cls) = table.get(usize::from(id) % table.len()) else {
+                            return false;
+                        };
+                        *dst = cls;
+                    }
+                    fill_mixed_weights_u16(&mut weights, group_cells);
+                }
+                Classes::Uniform(_) => return false,
+            }
+        }
+        let Some(head) = first.get(at..).and_then(<[u16]>::first_chunk::<REACH_U16>) else {
+            return false;
+        };
+        let mut group = [head; MAX_ROWS];
+        for (slot, row) in group.iter_mut().zip(&source).take(need) {
+            let Some(chunk) = row.get(at..).and_then(<[u16]>::first_chunk::<REACH_U16>) else {
+                return false;
+            };
+            *slot = chunk;
+        }
+        for (r, target) in targets.iter_mut().enumerate().take(rows) {
+            let Some(row_win) = group
+                .get(r..)
+                .and_then(<[&[u16; REACH_U16]]>::first_chunk::<9>)
+            else {
+                return false;
+            };
+            let Some(dst) = target
+                .get_mut(at..)
+                .and_then(<[u16]>::first_chunk_mut::<LANES_U16>)
+            else {
+                return false;
+            };
+            store_u16x32(dst, filter_u16_row_v4(row_win, &weights, max_sample));
+        }
+        if at + LANES_U16 >= span {
+            break;
+        }
+        col += LANES_U16;
+    }
+    true
 }
