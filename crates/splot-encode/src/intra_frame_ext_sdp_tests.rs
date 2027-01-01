@@ -27,14 +27,13 @@ fn object_frame_kind(config: &Config, index: u32, banded: bool) -> SourceFrame {
     }
     let mut planes = frame.samples();
     let max = config.bit_depth.max_sample();
-    let (y0, y1) = if banded { (32, 64) } else { (24, 56) };
     for (plane, samples) in planes.iter_mut().enumerate() {
         let (sx, sy) = match plane {
             0 => (0, 0),
             _ => (config.chroma.subsampling_x(), config.chroma.subsampling_y()),
         };
         let width = (config.width as usize + (1 << sx) - 1) >> sx;
-        for y in (y0 >> sy)..(y1 >> sy) {
+        for y in (32 >> sy)..(64 >> sy) {
             for x in (32 >> sx)..(64 >> sx) {
                 samples[y * width + x] = if banded {
                     if plane == 0 {

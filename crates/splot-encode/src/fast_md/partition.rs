@@ -289,7 +289,7 @@ fn fast_first_pass_square(
     floor: (u8, Option<u64>, u32),
     mask: &mut FastSplitMask,
 ) -> Option<(u64, u64, bool)> {
-    if !in_frame(x, y) {
+    if s > 64 && !in_frame(x, y) {
         return Some((0, 0, true));
     }
     let half = s / 2;
@@ -370,11 +370,10 @@ pub(crate) fn allows_none_breakout(
     let Ok((w, h)) = node.dimensions() else {
         return true;
     };
-    let side = w.max(h);
-    if side < 128 {
+    if w != h || w < 128 {
         return true;
     }
-    let rect = (node.col4() * 4, node.row4() * 4, side);
+    let rect = (node.col4() * 4, node.row4() * 4, w);
     open_loop
         .iter()
         .flatten()

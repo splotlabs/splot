@@ -1028,12 +1028,13 @@ mod tests {
     #[test]
     fn local_regions_of_256_superblocks_guard_z_order_and_out_of_frame_aliases() {
         let coded = |row: usize, col: usize| (row < 32 && col < 48).then_some(col / 16 * 16);
-        let (at, len) = local_regions((16, 32), 256, false, coded);
+        let (at, len) = local_regions((16, 32), 256, false, coded, |_, _| false);
         assert_eq!(at[..len], [(1, 2), (0, 2), (1, 1)]);
-        let (at_split_miss, len_split_miss) = local_regions((32, 0), 256, false, coded);
+        let (at_split_miss, len_split_miss) =
+            local_regions((32, 0), 256, false, coded, |_, _| false);
         assert_eq!(at_split_miss[..len_split_miss], [(2, 0), (1, 2)]);
         let full = |row: usize, col: usize| (row < 32 && col < 64).then_some(col / 16 * 16);
-        let (all, all_len) = local_regions((32, 0), 256, false, full);
+        let (all, all_len) = local_regions((32, 0), 256, false, full, |_, _| false);
         assert_eq!(all[..all_len], [(2, 0), (1, 3), (1, 2), (0, 3)]);
     }
 

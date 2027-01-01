@@ -343,7 +343,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.sdp_chroma_search,
             p0.extended_sdp,
         ),
-        (0, 8, 4, 1, 1)
+        (0, 8, 4, 2, 1)
     );
     assert_eq!(
         (p0.cfl_zero_alpha, p0.mhccp, p0.dip, p0.dip_trials),
@@ -396,7 +396,19 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
         (2, 4, 4, true, 64, false, true)
     );
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
-        assert_eq!(row.sdp_chroma_search, u8::from(i < 2));
+        let expected_sdp_chroma = if i < 3 { 2 } else { u8::from(i <= 7) };
+        assert_eq!(row.sdp_chroma_search, expected_sdp_chroma);
+        assert_eq!(row.extended_sdp, u8::from(i <= 3));
+        assert_eq!(
+            (
+                row.max_block_log2,
+                row.sb256_min_height,
+                row.ext_partitions,
+                row.ext_three_way_margin,
+                row.ext_four_way_margin,
+            ),
+            (6, 720, u8::from(i < 4), if i < 4 { 4 } else { 0 }, 0)
+        );
         assert!(!row.cdef_damping_search && !row.cdef_on_skip && !row.wiener_ns_all_refs);
         assert_eq!(row.tip_output_search, 0);
         assert!(
@@ -413,7 +425,6 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
         assert_eq!(row.tip_hole_fill_choose, i <= 1);
         assert_eq!(row.tip_newmv, i <= 2);
     }
-    assert_eq!(SCREEN_PRESETS[0].extended_sdp, 0);
 }
 
 #[test]
@@ -730,7 +741,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("jmvd_scales", "0")], "jmvd_scales"),
         (&[("jmvd_scales", "6")], "jmvd_scales"),
         (&[("interintra_search", "2")], "interintra_search"),
-        (&[("sdp_chroma_search", "2")], "sdp_chroma_search"),
+        (&[("sdp_chroma_search", "3")], "sdp_chroma_search"),
         (&[("extended_sdp", "3")], "extended_sdp"),
         (&[("warp_interintra", "4")], "warp_interintra"),
         (&[("bawp_search", "3")], "bawp_search"),

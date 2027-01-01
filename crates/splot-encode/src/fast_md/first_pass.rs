@@ -222,15 +222,13 @@ impl<'a> Pass<'a> {
         } else {
             (true, true)
         };
-        let block_none =
-            large && self.motion.is_some() && !homogeneous && (!all_quads_flat || !quads_uniform);
-        if !block_none && flat && large && (all_quads_flat || quads_uniform) {
+        if flat && large && (homogeneous || all_quads_flat || quads_uniform) {
             self.mask.set_flat((x, y, s));
         }
-        if split < leaf || block_none {
+        if split < leaf {
             self.mask.set_split((x, y, s));
         }
-        let mut best = if block_none { split } else { split.min(leaf) };
+        let mut best = split.min(leaf);
         if s <= self.max_side && x + s <= self.frame.0 && y + s <= self.frame.1 {
             best = self.cut((x, y, s), best, &costs, &vectors)?;
         }

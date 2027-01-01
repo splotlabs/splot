@@ -2374,6 +2374,17 @@ impl IntraTileSyntax {
             }
             motion.bawp = Some(bawp);
         }
+        if self.leaf_segment_forces_globalmv() {
+            self.check_segment_forced_globalmv(EncoderMotion::Single(motion))?;
+        } else {
+            let tile = &self.inter_ref()?.tile;
+            let coded = tile
+                .mode_symbols(&leaf.frontier, EncoderMotion::Single(motion))
+                .map_err(|_| {
+                    EncoderSyntaxError::Unsupported("single modes this block cannot code")
+                })?;
+            tile.keep_symbols(coded);
+        }
         Ok(motion)
     }
 

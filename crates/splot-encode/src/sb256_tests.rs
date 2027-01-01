@@ -280,3 +280,86 @@ fn avm_decodes_sb256_screen_and_fast_md_streams_like_splot() {
         assert!(avm == expected, "{dims:?} {screen}: AVM output differs");
     }
 }
+
+/// Merging or coding an inter-intra single-reference mode above 64x64 must
+/// fail syntax validation cleanly as `Unsupported` so partition merges reject
+/// it rather than panicking inside prediction or mode-symbol writing.
+#[test]
+fn large_inter_block_rejects_interintra_as_unsupported_and_p5_sdp1_decodes() {
+    let mut cfg = config(256, 128, BitDepth::Eight, 5, 140);
+    cfg.keyint = core::num::NonZeroU32::new(4).unwrap();
+    cfg.preset_overrides.extend([
+        ("max_block_log2".into(), "7".into()),
+        ("sdp_chroma_search".into(), "1".into()),
+    ]);
+    let frames: Vec<_> = (0u32..4).map(|index| panning_frame(&cfg, index)).collect();
+    let (units, recon) = crate::test_support::encode_base_layer(&cfg, frames.iter().cloned());
+    assert_same_samples(&decode(&units.concat()), &recon.concat(), "p5 max7 sdp1");
+
+    let mut coder = IntraFrameCoder::with_preset(
+        &cfg,
+        &PresetParams {
+            max_block_log2: 7,
+            sdp_chroma_search: 1,
+            ..PRESETS[5]
+        },
+    )
+    .unwrap();
+    coder
+        .encode_frame(&frames[0], &crate::gop::plan(0, cfg.keyint), 140)
+        .unwrap();
+    let plan = crate::gop::plan(1, cfg.keyint);
+    let core = plan
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            140,
+            &FrameFilterParams::default(),
+            crate::gop::frame_tools(
+                (&coder.preset, crate::preset::PresetContext::default()),
+                &coder.tiles,
+                140,
+            ),
+        )
+        .unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
+    let _padded = install_source(writer.syntax_mut(), &frames[1], coder.chroma);
+    let root = writer.next_superblock_root().unwrap();
+    writer
+        .search_superblock(|syntax, _| {
+            let children = syntax.children(root, Partition::Horz)?;
+            let large = syntax.leaf(children[0])?;
+            assert_eq!(large.dimensions()?, (128, 64));
+            let err = syntax
+                .luma_prediction(
+                    &large,
+                    crate::encoder_syntax::InterPrediction::Single(
+                        crate::tile_writer::InterModes {
+                            ref_frame: 0,
+                            mode: crate::tile_writer::InterMode::Near,
+                            drl: 0,
+                            mv: MotionVector::default(),
+                            filter: splot_recon::InterpolationFilter::EightTap,
+                            precision: None,
+                            amvd: false,
+                            interintra: Some(crate::encoder_syntax::InterIntra {
+                                mode: 0,
+                                wedge: None,
+                            }),
+                            bawp: None,
+                        },
+                    ),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::encoder_syntax::EncoderSyntaxError::Unsupported(_)
+                ),
+                "expected Unsupported for interintra on 128x64, got {err:?}"
+            );
+            Ok::<_, TileWriterError>(())
+        })
+        .unwrap();
+}
