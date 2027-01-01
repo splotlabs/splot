@@ -615,6 +615,12 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
         macro_rules! register {
             ($simd:ident, $quads:expr, $bounds:expr, $name:literal, $isa:expr, $source:expr) => {{
                 let selected = selected_route(backend, $name);
+                #[cfg(target_arch = "x86_64")]
+                let selected = if resolved.avx512_v4().is_some() {
+                    $name == "avx512"
+                } else {
+                    selected
+                };
                 let alias = (mask == "all" && selected).then(|| match (depth, PACKED, spread) {
                     (8, true, _) => format!("recon/cdef_segment_bytes/32x8/{depth}bit"),
                     (10, false, 127 | 255) => {
@@ -674,6 +680,21 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
             }};
         }
         time_segment_routes!(backend, register);
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(token), Some(v4)) = (resolved.avx2_token(), resolved.avx512_v4()) {
+            use crate::kernel_timing::KernelSource;
+            splot_core::in_scope!(
+                token,
+                register!(
+                    token,
+                    InLane(Some(v4)),
+                    MinPos,
+                    "avx512",
+                    "avx512",
+                    KernelSource::NativeSimd("avx512")
+                )
+            );
+        }
     }
 }
 
