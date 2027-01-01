@@ -975,9 +975,12 @@ mod tests {
                                 3 => [i32::MIN, i32::MAX][idx % 2],
                                 4 => [-32769, -32768, 32767, 32768][idx % 4],
                                 _ => {
-                                    (((crate::lcg_next(&mut st) >> 40) as i32) - (1 << 23)) >> range
+                                    (((crate::lcg_next(&mut st) >> 7) as i32) - (1 << 23)) >> range
                                 }
                             });
+                            if pat == 5 {
+                                assert!(base.iter().any(|&v| v > 0) && base.iter().any(|&v| v < 0));
+                            }
                             for cnt in [1, 7, 8, 9, 15, 16, 17, 20, 31, IST_8X8_HEIGHT] {
                                 check_ref(
                                     base,
@@ -994,7 +997,7 @@ mod tests {
                     0 => 0,
                     1 => bound - 1,
                     2 => -bound,
-                    _ => (((crate::lcg_next(&mut st) >> 40) as i32) - (1 << 23)) >> range,
+                    _ => (((crate::lcg_next(&mut st) >> 7) as i32) - (1 << 23)) >> range,
                 });
                 check_ref(
                     small,

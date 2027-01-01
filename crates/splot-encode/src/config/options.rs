@@ -252,16 +252,15 @@ pub const CONTENT_CLASSES: &[VariantDescription] = &[
 
 /// The supported tune values.
 pub const TUNES: &[VariantDescription] = &[
-    variant("psnr", &[], "Use the preset without overrides."),
     variant(
-        "ssim",
+        "xpsnr",
         &[],
-        "Use adaptive quantization based on local variance.",
+        "Use the preset without overrides; weight block errors by XPSNR activity.",
     ),
     variant(
-        "vq",
+        "psnr",
         &[],
-        "Use adaptive quantization and retain source AC energy.",
+        "Give each squared error equal weight (xpsnr_aq=0).",
     ),
 ];
 
@@ -489,6 +488,30 @@ mod tests {
             assert!(config.validate().is_ok());
             config.rate_control = RateControlMode::ConstantQp { qp: qp + 1 };
             assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn tunes_match_supported_tune_variants() {
+        use crate::Tune;
+
+        let keys: Vec<&str> = TUNES.iter().map(|variant| variant.key).collect();
+        assert_eq!(keys, ["xpsnr", "psnr"]);
+        let tune_option = OPTIONS.iter().find(|option| option.key == "tune").unwrap();
+        assert_eq!(tune_option.shape, ValueShape::Choice(TUNES));
+        for (index, variant) in TUNES.iter().enumerate() {
+            let tune = match variant.key {
+                "xpsnr" => {
+                    assert_eq!(index, 0);
+                    Tune::default()
+                }
+                "psnr" => Tune::Psnr,
+                other => panic!("unexpected tune variant {other}"),
+            };
+            let mut config = Config::new(64, 64);
+            config.tune = tune;
+            let resolved = config.resolve().unwrap();
+            assert_eq!(resolved.normal.params.xpsnr_aq == 0, tune == Tune::Psnr);
         }
     }
 }
