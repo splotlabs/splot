@@ -4,11 +4,11 @@
 //! The sequence's `cfl_ds_filter_index` (§ 6.4.5): the luma down-sampling of
 //! CfL prediction (§ 7.13.5) and of the chroma Wiener-NS luma taps (§ 7.20.3).
 
-#[cfg(test)]
 use crate::encoder_syntax::{CFL_FILTERS_420, CFL_FILTERS_422};
 
 use crate::frame::SourceFrame;
 use crate::kernels::kernels;
+use splot_recon::ReconSample;
 
 /// The `cfl_ds_filter_index` in `0..=2` whose CfL down-sampled luma of
 /// `frame` best predicts its chroma: the lowest sum, over the whole 8x8
@@ -20,10 +20,12 @@ pub(crate) fn cfl_ds_filter(backend: splot_core::simd::SimdBackend, frame: &Sour
     (0..3u8).min_by_key(|&i| costs[usize::from(i)]).unwrap_or(0)
 }
 
-#[cfg(test)]
-pub(crate) fn luma_at(
-    plane: &[u16],
-    width: usize,
+/// Sub-sampled luma prediction at chroma `(x, y)` in Q3 (`sum` of 8-weight
+/// filter taps) for `cfl_ds_filter_index` `index`.
+pub(crate) fn luma_at_strided<T: ReconSample>(
+    plane: &[T],
+    stride: usize,
+    (luma_width, luma_height): (usize, usize),
     vertical: bool,
     index: usize,
     x: usize,
@@ -38,40 +40,64 @@ pub(crate) fn luma_at(
     for (dy, taps) in [-1isize, 0, 1].into_iter().zip(weights) {
         let row = (y << usize::from(vertical))
             .saturating_add_signed(dy)
-            .min(plane.len() / width - 1);
+            .min(luma_height - 1);
         for (dx, w) in [-1isize, 0, 1].into_iter().zip(taps) {
-            let col = (2 * x).saturating_add_signed(dx).min(width - 1);
-            sum += w * i32::from(plane[row * width + col]);
+            let col = (2 * x).saturating_add_signed(dx).min(luma_width - 1);
+            sum += w * i32::from(plane[row * stride + col].to_u16());
         }
     }
     sum
 }
 
-/// A 64x48 frame of `chroma` whose U and V are its luma down-sampled by
+#[cfg(test)]
+pub(crate) fn luma_at(
+    plane: &[u16],
+    width: usize,
+    vertical: bool,
+    index: usize,
+    x: usize,
+    y: usize,
+) -> i32 {
+    luma_at_strided(
+        plane,
+        width,
+        (width, plane.len() / width),
+        vertical,
+        index,
+        x,
+        y,
+    )
+}
+
+/// A `(w x h)` frame of `chroma` whose U and V are its luma down-sampled by
 /// CfL filter `index`, scaled and offset per plane, over a luma texture
 /// that differs between neighbouring columns and rows.
 #[cfg(test)]
-pub(crate) fn sited_frame(
+pub(crate) fn sited_frame_of(
+    w: u32,
+    h: u32,
     chroma: crate::PixelFormat,
     index: usize,
     depth: crate::BitDepth,
 ) -> SourceFrame {
-    let mut config = crate::config::Config::new(64, 48);
+    let mut config = crate::config::Config::new(w, h);
     config.bit_depth = depth;
     config.chroma = chroma;
-    let luma: Vec<u16> = (0..64 * 48)
+    let sizes = config.plane_sizes().unwrap();
+    let (lw, lh) = (sizes[0].width(), sizes[0].height());
+    let luma: Vec<u16> = (0..lw * lh)
         .map(|i| {
-            ((i % 64) * 37 + (i / 64) * 91 + (i % 7) * (i / 64 % 5) * 29) as u16
+            ((i % lw) * 37 + (i / lw) * 91 + (i % 7) * (i / lw % 5) * 29) as u16
                 & depth.max_sample()
         })
         .collect();
-    let size = config.plane_sizes().unwrap()[1];
+    let size = sizes[1];
     let down: Vec<i32> = (0..size.width() * size.height())
         .map(|i| {
             luma_at(
                 &luma,
-                64,
-                size.height() == 24,
+                lw,
+                size.height() < lh,
                 index,
                 i % size.width(),
                 i / size.width(),
@@ -85,6 +111,18 @@ pub(crate) fn sited_frame(
         .map(|&s| (scale(900) - s * 3 / 4) as u16)
         .collect();
     SourceFrame::new(&config, 0, [luma, u, v]).unwrap()
+}
+
+/// A 64x48 frame of `chroma` whose U and V are its luma down-sampled by
+/// CfL filter `index`, scaled and offset per plane, over a luma texture
+/// that differs between neighbouring columns and rows.
+#[cfg(test)]
+pub(crate) fn sited_frame(
+    chroma: crate::PixelFormat,
+    index: usize,
+    depth: crate::BitDepth,
+) -> SourceFrame {
+    sited_frame_of(64, 48, chroma, index, depth)
 }
 
 #[cfg(test)]
@@ -124,6 +162,20 @@ mod tests {
                     usize::from(cfl_ds_filter(crate::test_simd_backend(), &partial)),
                     index,
                     "{chroma:?}"
+                );
+            }
+        }
+        for (w, h, chroma) in [
+            (12, 12, PixelFormat::Yuv420),
+            (12, 8, PixelFormat::Yuv422),
+            (15, 16, PixelFormat::Yuv420),
+        ] {
+            for index in 0..3 {
+                let small = sited_frame_of(w, h, chroma, index, BitDepth::Eight);
+                assert_eq!(
+                    usize::from(cfl_ds_filter(crate::test_simd_backend(), &small)),
+                    index,
+                    "{w}x{h} {chroma:?}"
                 );
             }
         }

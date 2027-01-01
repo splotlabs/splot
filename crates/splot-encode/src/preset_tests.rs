@@ -155,6 +155,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.lr_unit_sizes <= slow.lr_unit_sizes);
         assert!(fast.lr_chroma_unit_sizes <= slow.lr_chroma_unit_sizes);
         assert!(fast.mrl_trials <= slow.mrl_trials);
+        assert!(fast.mrl_modes <= slow.mrl_modes);
         assert!(fast.intra_ist_trials <= slow.intra_ist_trials);
         assert!(fast.intra_ist_mode_trials <= slow.intra_ist_mode_trials);
         assert!(fast.cctx <= slow.cctx);
@@ -166,8 +167,10 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.integer_mv <= slow.integer_mv);
         assert!(fast.cfl_filter <= slow.cfl_filter);
         assert!(fast.cfl_zero_alpha <= slow.cfl_zero_alpha);
+        assert!(fast.cfl_rdo <= slow.cfl_rdo);
         assert!(fast.dip <= slow.dip);
         assert!(fast.dip_trials <= slow.dip_trials);
+        assert!(fast.intra_rate_rank <= slow.intra_rate_rank);
         assert!(fast.large_inter <= slow.large_inter);
         assert!(fast.gdf_candidates <= slow.gdf_candidates);
         assert!(fast.cdef_strengths <= slow.cdef_strengths);
