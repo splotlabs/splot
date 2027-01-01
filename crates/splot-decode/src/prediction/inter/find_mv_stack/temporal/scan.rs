@@ -58,6 +58,35 @@ pub(super) struct ChunkLanes {
     same_cell: bool,
 }
 
+struct RawTargetTables {
+    allow: [u8; TARGETS],
+    divisor: [[u8; TARGETS]; 2],
+    end_numerator: [u8; TARGETS],
+    source_to_current: i32,
+    negate: i32,
+}
+
+impl RawTargetTables {
+    fn new(prepared: &TemporalProjectionSource, trajectory_refs: usize) -> Self {
+        let tracked = usize::from(prepared.source_ref) < trajectory_refs;
+        let mut allow = [0u8; TARGETS];
+        let mut end_numerator = [0u8; TARGETS];
+        for (index, target) in prepared.targets.iter().enumerate() {
+            let projects = u8::from(target.projects) * (PROJECT | OBSERVE);
+            let intersects = tracked && usize::from(target.end_ref) < trajectory_refs;
+            allow[index] = REVERSE | END_WRITE | projects | if intersects { INTERSECT } else { 0 };
+            end_numerator[index] = target.end_numerator as u8;
+        }
+        Self {
+            allow,
+            divisor: prepared.divisor,
+            end_numerator,
+            source_to_current: prepared.source_to_current,
+            negate: -i32::from(prepared.side),
+        }
+    }
+}
+
 struct TargetTables<S: Simd> {
     simd: S,
     allow: u8x16<S>,
@@ -68,23 +97,23 @@ struct TargetTables<S: Simd> {
 }
 
 impl<S: Simd> TargetTables<S> {
+    #[cfg(test)]
     fn new(simd: S, prepared: &TemporalProjectionSource, trajectory_refs: usize) -> Self {
-        let tracked = usize::from(prepared.source_ref) < trajectory_refs;
-        let allow = |index: usize| {
-            let target = prepared.targets[index];
-            let projects = u8::from(target.projects) * (PROJECT | OBSERVE);
-            let intersects = tracked && usize::from(target.end_ref) < trajectory_refs;
-            REVERSE | END_WRITE | projects | if intersects { INTERSECT } else { 0 }
-        };
+        Self::from_raw(simd, &RawTargetTables::new(prepared, trajectory_refs))
+    }
+
+    #[inline]
+    fn from_raw(simd: S, raw: &RawTargetTables) -> Self {
         Self {
             simd,
-            allow: u8x16::from_fn(simd, allow),
-            divisor: prepared.divisor.map(|bytes| u8x16::simd_from(simd, bytes)),
-            end_numerator: u8x16::from_fn(simd, |index| {
-                prepared.targets[index].end_numerator as u8
-            }),
-            source_to_current: prepared.source_to_current,
-            negate: -i32::from(prepared.side),
+            allow: u8x16::simd_from(simd, raw.allow),
+            divisor: [
+                u8x16::simd_from(simd, raw.divisor[0]),
+                u8x16::simd_from(simd, raw.divisor[1]),
+            ],
+            end_numerator: u8x16::simd_from(simd, raw.end_numerator),
+            source_to_current: raw.source_to_current,
+            negate: raw.negate,
         }
     }
 
@@ -223,19 +252,58 @@ pub(super) fn project_temporal_motion_field(
     };
     let refs = band.map_or(0, |band| band.reference_count);
     let rows = rows.start..rows.end.min(prepared.layout.height8());
+    let raw = RawTargetTables::new(prepared, refs);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = backend.avx512_token()
+        && let Some(traj) = trajectories
+    {
+        project_tracked_rows_avx512(
+            simd, &raw, lanes, prepared, source, rows, geometry, traj, output,
+        );
+        return;
+    }
     splot_core::with_simd!(backend, simd => {
-        let tables = TargetTables::new(simd, prepared, refs);
+        let tables = TargetTables::from_raw(simd, &raw);
         project_rows((&tables, lanes), prepared, source, rows, geometry, trajectories, output);
     });
 }
 
-fn project_rows<S: Simd>(
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "out-of-line AVX-512 entry mirroring project_temporal_motion_field"
+)]
+fn project_tracked_rows_avx512(
+    simd: fearless_simd::Avx512,
+    raw: &RawTargetTables,
+    lanes: &mut ChunkLanes,
+    prepared: &TemporalProjectionSource,
+    source: &dyn TemporalMotionRows,
+    rows: Range<usize>,
+    geometry: LaneGeometry,
+    traj: &mut TrajectoryBand<'_>,
+    output: &mut ProjectedFieldBand<'_>,
+) {
+    let tables = TargetTables::from_raw(simd, raw);
+    project_tracked_rows(
+        (&tables, lanes),
+        prepared,
+        source,
+        rows,
+        geometry,
+        traj,
+        output,
+    );
+}
+
+fn project_tracked_rows<S: Simd>(
     (tables, lanes): (&TargetTables<S>, &mut ChunkLanes),
     prepared: &TemporalProjectionSource,
     source: &dyn TemporalMotionRows,
     rows: Range<usize>,
     geometry: LaneGeometry,
-    mut trajectories: Option<&mut TrajectoryBand<'_>>,
+    traj: &mut TrajectoryBand<'_>,
     output: &mut ProjectedFieldBand<'_>,
 ) {
     let step = geometry.step;
@@ -250,41 +318,70 @@ fn project_rows<S: Simd>(
             let chunk = &row[x_base..];
             let held: &[ProjectedTemporalMotionCell] =
                 if skips_held { &*output.cells } else { &[] };
-            let chunk = (chunk, held);
-            if let Some(traj) = trajectories.as_deref_mut() {
-                let Some(walk) = tables.simd.vectorize(
-                    #[inline(always)]
-                    || chunk_lanes::<S, true>(lanes, chunk, side, tables, y8, x_base, geometry),
-                ) else {
-                    return;
+            let Some(walk) = tables.simd.vectorize(
+                #[inline(always)]
+                || chunk_lanes::<S, true>(lanes, (chunk, held), side, tables, y8, x_base, geometry),
+            ) else {
+                return;
+            };
+            if walk != 0 {
+                let same = row_out
+                    .filter(|_| lanes.same_cell)
+                    .map(|r| r + x_base)
+                    .filter(|s| s + CHUNK <= output.cells.len());
+                let (same, out) = match same {
+                    Some(s) => (true, &mut output.cells[s..s + CHUNK]),
+                    None => (false, &mut *output.cells),
                 };
-                if walk != 0 {
-                    let same = row_out
-                        .filter(|_| lanes.same_cell)
-                        .map(|r| r + x_base)
-                        .filter(|s| s + CHUNK <= output.cells.len());
-                    let (same, out) = match same {
-                        Some(s) => (true, &mut output.cells[s..s + CHUNK]),
-                        None => (false, &mut *output.cells),
-                    };
-                    let (pos, s) = ((y8, x_base, step), prepared);
-                    match (same, geometry.track_history) {
-                        (true, true) => tracked::<true, true>(lanes, walk, pos, s, traj, out),
-                        (true, false) => tracked::<false, true>(lanes, walk, pos, s, traj, out),
-                        (false, true) => tracked::<true, false>(lanes, walk, pos, s, traj, out),
-                        (false, false) => tracked::<false, false>(lanes, walk, pos, s, traj, out),
-                    }
+                let (pos, s) = ((y8, x_base, step), prepared);
+                match (same, geometry.track_history) {
+                    (true, true) => tracked::<true, true>(lanes, walk, pos, s, traj, out),
+                    (true, false) => tracked::<false, true>(lanes, walk, pos, s, traj, out),
+                    (false, true) => tracked::<true, false>(lanes, walk, pos, s, traj, out),
+                    (false, false) => tracked::<false, false>(lanes, walk, pos, s, traj, out),
                 }
-            } else {
-                let Some(walk) = tables.simd.vectorize(
-                    #[inline(always)]
-                    || chunk_lanes::<S, false>(lanes, chunk, side, tables, y8, x_base, geometry),
-                ) else {
-                    return;
-                };
-                if walk != 0 {
-                    project_untracked(lanes, walk, prepared, output);
-                }
+            }
+        }
+    }
+}
+
+fn project_rows<S: Simd>(
+    (tables, lanes): (&TargetTables<S>, &mut ChunkLanes),
+    prepared: &TemporalProjectionSource,
+    source: &dyn TemporalMotionRows,
+    rows: Range<usize>,
+    geometry: LaneGeometry,
+    trajectories: Option<&mut TrajectoryBand<'_>>,
+    output: &mut ProjectedFieldBand<'_>,
+) {
+    if let Some(traj) = trajectories {
+        project_tracked_rows(
+            (tables, lanes),
+            prepared,
+            source,
+            rows,
+            geometry,
+            traj,
+            output,
+        );
+        return;
+    }
+    let step = geometry.step;
+    let side = usize::from(prepared.side);
+    for y8 in rows.step_by(step) {
+        let Some(row) = source.row(y8) else {
+            continue;
+        };
+        for x_base in (0..row.len()).step_by(CHUNK * step) {
+            let chunk = (&row[x_base..], &[][..]);
+            let Some(walk) = tables.simd.vectorize(
+                #[inline(always)]
+                || chunk_lanes::<S, false>(lanes, chunk, side, tables, y8, x_base, geometry),
+            ) else {
+                return;
+            };
+            if walk != 0 {
+                project_untracked(lanes, walk, prepared, output);
             }
         }
     }
@@ -349,7 +446,10 @@ fn tracked<const EXTEND: bool, const SAME_CELL: bool>(
             && bits & OBSERVE != 0
         {
             let slot = TrajectorySlot::from_lane(int(TRAJECTORY, lane));
-            let mvs = [SOURCE_MV, END_MV].map(|r| PackedTrajectoryMv::from_lane(int(r, lane)));
+            let mvs = [
+                PackedTrajectoryMv::from_lane(int(SOURCE_MV, lane)),
+                PackedTrajectoryMv::from_lane(int(END_MV, lane)),
+            ];
             let end_pos = (bits & (INTERSECT | END_WRITE) == INTERSECT | END_WRITE).then(end_at);
             trajectories
                 .observe_projection_at::<SAME_CELL>(source, end, position, slot, mvs, end_pos);
