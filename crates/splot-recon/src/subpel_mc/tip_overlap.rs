@@ -9,18 +9,10 @@ use fearless_simd::{Bytes, Simd, prelude::*, u16x8, u16x16};
 use fearless_simd::{Neon, SimdFrom};
 
 /// Output columns 4..12 of the last block that [`refinemv_window_centre_with`] predicted, with the reference and geometry it read them at.
+#[derive(Default)]
 pub struct BilinearOverlapCarry<'a, T: ReconSample> {
-    source: Option<(&'a [T], [i32; 4])>,
+    source: Option<(&'a [T], usize, [i32; 4])>,
     columns: [[u16; 8]; 12],
-}
-
-impl<T: ReconSample> Default for BilinearOverlapCarry<'_, T> {
-    fn default() -> Self {
-        Self {
-            source: None,
-            columns: [[0; 8]; 12],
-        }
-    }
 }
 
 /// Predicts the 12x12 centre of the 16x16 § 7.13.3.6 search `window` at `start` in 1/16 samples using caller-selected `backend`, or returns `false` without writing when the plane lacks a sample it reads.
@@ -39,16 +31,21 @@ pub fn refinemv_window_centre_with<'a, T: ReconSample>(
         return false;
     }
     let (samples, stride) = (plane.view.samples(), plane.view.stride_samples());
-    let origin = y as usize * stride + x as usize;
+    let row = (y as usize).checked_mul(stride);
+    let origin = row.and_then(|r| r.checked_add(x as usize));
+    let span = SIZE.checked_mul(stride);
+    let end = origin.zip(span.and_then(|r| r.checked_add(SIZE + 1)));
     let (Some(source), Some(output)) = (
-        samples.get(origin..origin + SIZE * stride + SIZE + 1),
+        end.and_then(|(o, s)| samples.get(o..o.checked_add(s)?)),
         window.get_mut(2 * STRIDE + 2..(SIZE + 2) * STRIDE - 2),
     ) else {
         return false;
     };
     let [h_phase, v_phase] = start.map(|start| start & SUBPEL_MASK);
-    let reuse = carry.source.is_some_and(|(carried, [cx, cy, h, v])| {
-        carried.as_ptr() == samples.as_ptr() && [cx + 8, cy, h, v] == [x, y, h_phase, v_phase]
+    let reuse = carry.source.is_some_and(|(carried, cs, [cx, cy, h, v])| {
+        [cs, carried.len()] == [stride, source.len()]
+            && carried.as_ptr().wrapping_add(8) == source.as_ptr()
+            && [cx + 8, cy, h, v] == [x, y, h_phase, v_phase]
     });
     let block = (source, stride, output, STRIDE, &mut carry.columns);
     splot_core::with_simd!(backend, simd => if reuse {
@@ -56,7 +53,7 @@ pub fn refinemv_window_centre_with<'a, T: ReconSample>(
     } else {
         bilinear_12x12_block::<_, T, false>(simd, block, (h_phase, v_phase));
     });
-    carry.source = Some((samples, [x, y, h_phase, v_phase]));
+    carry.source = Some((source, stride, [x, y, h_phase, v_phase]));
     true
 }
 
@@ -312,6 +309,50 @@ mod tests {
         for (x, y, h, v) in [(15, 9, 5, 9), (11, 8, 5, 9), (15, 8, 6, 9)] {
             assert!(overlap(be, &plane, at(x, y, h, v), &mut out, &mut carry));
             assert_eq!(flat(&out), expected(x as usize, y as usize, h, v));
+        }
+    }
+
+    #[test]
+    fn stride_change_and_overflow_reject_carry_reuse() {
+        fn check<T: ReconSample>(be: SimdBackend, samples: &[T; 468]) {
+            let view1 = PlaneSlice::from_strided(samples, 32, 21, 13).unwrap();
+            let view2 = PlaneSlice::from_strided(samples, 36, 21, 13).unwrap();
+            let p1 = SearchPlane::new(&view1, [20, 12]);
+            let p2 = SearchPlane::new(&view2, [20, 12]);
+            for (first, second) in [([-32, -32], [96, -32]), ([-27, -23], [101, -23])] {
+                let (mut reused, mut fresh) = ([0u16; 256], [0u16; 256]);
+                let mut carry = BilinearOverlapCarry::default();
+                assert!(overlap(be, &p1, first, &mut reused, &mut carry));
+                assert!(overlap(be, &p2, second, &mut reused, &mut carry));
+                assert!(overlap(
+                    be,
+                    &p2,
+                    second,
+                    &mut fresh,
+                    &mut BilinearOverlapCarry::default()
+                ));
+                assert_eq!(reused, fresh);
+            }
+            let huge = PlaneSlice::from_parts(
+                samples,
+                usize::MAX,
+                crate::PlaneSize::new_unchecked(21, 13),
+                crate::PlaneRect::new_unchecked(0, 0, 21, 13),
+            );
+            let mut unchanged = [0u16; 256];
+            assert!(!overlap(
+                be,
+                &SearchPlane::new(&huge, [20, 12]),
+                [96, -32],
+                &mut unchanged,
+                &mut BilinearOverlapCarry::default(),
+            ));
+        }
+        let bytes: [u8; 468] = core::array::from_fn(|i| (i % 251) as u8);
+        let words = bytes.map(|b| u16::from(b) << 2);
+        for be in crate::wide_kernels::test_support::host_backends() {
+            check(be, &bytes);
+            check(be, &words);
         }
     }
 }
