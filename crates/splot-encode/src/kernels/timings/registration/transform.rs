@@ -541,74 +541,78 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
             tx_type: TxType::DctDct,
             qm: weighted.then_some(&weights[..values.len()]),
         };
-        let params = ist::IstScoreParams {
-            coeff_unit_q24: 3_456_789,
-            dq_no_tcq: 1,
-            tcq_on: transpose,
-            base_sign_lf_q8: 512,
-            base_sign_hf_q8: 640,
-        };
-        let fields = format!(
-            r#""coefficients":{},"sample_bytes":4,"seeds":[1,7],"qm":{weighted},"tcq":{transpose},"q2":[288,416],"unit_q24":3456789,"sign_q8":[512,640],{geometry}"#,
-            values.len()
-        );
-        let digest = || {
-            fingerprint(
-                values
-                    .iter()
-                    .copied()
-                    .flat_map(i32::to_le_bytes)
-                    .chain(block.qm.unwrap_or_default().iter().copied()),
-            )
-        };
-        let rank = Workload::new(
-            depth,
-            &format!("ist_rd_score{suffix}"),
-            "ist-rd-score",
-            format_args!("{fields}"),
-            digest,
-        );
-        rank.entry(
-            "encoder-ist-rd-score",
-            || (),
-            |()| {
-                let mut output = [0; 256];
-                ist::forward_scalar(backend, &layout, values, &mut output[..values.len()]).unwrap();
-                score_reference(&output, layout.inputs, &block, &params)
-            },
-            |()| {
-                ist::rd_score(
-                    backend,
-                    black_box(&layout),
-                    black_box(&corner),
-                    black_box(&block),
-                    black_box(&params),
+        for (tcq_on, mode) in [(false, ""), (true, "/tcq")] {
+            let params = ist::IstScoreParams {
+                coeff_unit_q24: 3_456_789,
+                dq_no_tcq: 1,
+                tcq_on,
+                base_sign_lf_q8: 512,
+                base_sign_hf_q8: 640,
+            };
+            let fields = format!(
+                r#""coefficients":{},"sample_bytes":4,"seeds":[1,7],"qm":{weighted},"tcq":{tcq_on},"q2":[288,416],"unit_q24":3456789,"sign_q8":[512,640],{geometry}"#,
+                values.len()
+            );
+            let digest = || {
+                fingerprint(
+                    values
+                        .iter()
+                        .copied()
+                        .flat_map(i32::to_le_bytes)
+                        .chain(block.qm.unwrap_or_default().iter().copied()),
                 )
-            },
-        );
-        if matches!(suffix, "" | "/4x4" | "/16x16") {
-            let positions = type_scan(side, side, block.tx_type).unwrap();
-            let plain = Workload::new(
+            };
+            let rank = Workload::new(
                 depth,
-                &format!("ist_plain_score{suffix}"),
-                "ist-plain-score",
+                &format!("ist_rd_score{suffix}{mode}"),
+                "ist-rd-score",
                 format_args!("{fields}"),
                 digest,
             );
-            plain.variant(
-                "scalar",
-                Implementation::new("encoder-ist-plain-score", KernelSource::Scalar).production(),
+            rank.entry(
+                "encoder-ist-rd-score",
                 || (),
                 |()| {
-                    ist::plain_rd_score(
+                    let mut output = [0; 256];
+                    ist::forward_scalar(backend, &layout, values, &mut output[..values.len()])
+                        .unwrap();
+                    score_reference(&output, layout.inputs, &block, &params)
+                },
+                |()| {
+                    ist::rd_score(
+                        backend,
+                        black_box(&layout),
+                        black_box(&corner),
                         black_box(&block),
-                        black_box(values),
-                        black_box(positions),
                         black_box(&params),
                     )
                 },
-                |()| score_reference(values, &positions[..n], &block, &params),
             );
+            if matches!(suffix, "" | "/4x4" | "/16x16") {
+                let positions = type_scan(side, side, block.tx_type).unwrap();
+                let plain = Workload::new(
+                    depth,
+                    &format!("ist_plain_score{suffix}{mode}"),
+                    "ist-plain-score",
+                    format_args!("{fields}"),
+                    digest,
+                );
+                plain.variant(
+                    "scalar",
+                    Implementation::new("encoder-ist-plain-score", KernelSource::Scalar)
+                        .production(),
+                    || (),
+                    |()| {
+                        ist::plain_rd_score(
+                            black_box(&block),
+                            black_box(values),
+                            black_box(positions),
+                            black_box(&params),
+                        )
+                    },
+                    |()| score_reference(values, &positions[..n], &block, &params),
+                );
+            }
         }
     }
 }
