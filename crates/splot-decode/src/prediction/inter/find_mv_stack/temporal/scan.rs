@@ -254,17 +254,20 @@ pub(super) fn project_temporal_motion_field(
     let rows = rows.start..rows.end.min(prepared.layout.height8());
     let raw = RawTargetTables::new(prepared, refs);
     #[cfg(target_arch = "x86_64")]
-    if let Some(simd) = backend.avx512_token()
-        && let Some(traj) = trajectories
-    {
-        project_tracked_rows_avx512(
-            simd, &raw, lanes, prepared, source, rows, geometry, traj, output,
-        );
-        return;
-    }
+    let avx512 = backend.avx512_token();
     splot_core::with_simd!(backend, simd => {
         let tables = TargetTables::from_raw(simd, &raw);
-        project_rows((&tables, lanes), prepared, source, rows, geometry, trajectories, output);
+        project_rows(
+            (&tables, lanes),
+            #[cfg(target_arch = "x86_64")]
+            (avx512, &raw),
+            prepared,
+            source,
+            rows,
+            geometry,
+            trajectories,
+            output,
+        );
     });
 }
 
@@ -272,38 +275,39 @@ pub(super) fn project_temporal_motion_field(
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "out-of-line AVX-512 entry mirroring project_temporal_motion_field"
+    reason = "out-of-line AVX-512 tracked chunk entry mirroring chunk_lanes"
 )]
-fn project_tracked_rows_avx512(
+fn chunk_lanes_tracked_avx512(
     simd: fearless_simd::Avx512,
-    raw: &RawTargetTables,
     lanes: &mut ChunkLanes,
-    prepared: &TemporalProjectionSource,
-    source: &dyn TemporalMotionRows,
-    rows: Range<usize>,
+    chunk: (&[StoredTemporalCell], &[ProjectedTemporalMotionCell]),
+    side: usize,
+    raw: &RawTargetTables,
+    y8: usize,
+    x_base: usize,
     geometry: LaneGeometry,
-    traj: &mut TrajectoryBand<'_>,
-    output: &mut ProjectedFieldBand<'_>,
-) {
-    let tables = TargetTables::from_raw(simd, raw);
-    project_tracked_rows(
-        (&tables, lanes),
-        prepared,
-        source,
-        rows,
-        geometry,
-        traj,
-        output,
-    );
+) -> Option<u64> {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let tables = TargetTables::from_raw(simd, raw);
+            chunk_lanes::<_, true>(lanes, chunk, side, &tables, y8, x_base, geometry)
+        },
+    )
 }
 
-fn project_tracked_rows<S: Simd>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single row-scanning loop shared across tracked, untracked, and AVX-512 paths"
+)]
+fn project_rows<S: Simd>(
     (tables, lanes): (&TargetTables<S>, &mut ChunkLanes),
+    #[cfg(target_arch = "x86_64")] (avx512, raw): (Option<fearless_simd::Avx512>, &RawTargetTables),
     prepared: &TemporalProjectionSource,
     source: &dyn TemporalMotionRows,
     rows: Range<usize>,
     geometry: LaneGeometry,
-    traj: &mut TrajectoryBand<'_>,
+    mut trajectories: Option<&mut TrajectoryBand<'_>>,
     output: &mut ProjectedFieldBand<'_>,
 ) {
     let step = geometry.step;
@@ -316,72 +320,64 @@ fn project_tracked_rows<S: Simd>(
         let row_out = y8.checked_sub(output.row_base).map(|r| r * output.width8);
         for x_base in (0..row.len()).step_by(CHUNK * step) {
             let chunk = &row[x_base..];
-            let held: &[ProjectedTemporalMotionCell] =
-                if skips_held { &*output.cells } else { &[] };
-            let Some(walk) = tables.simd.vectorize(
-                #[inline(always)]
-                || chunk_lanes::<S, true>(lanes, (chunk, held), side, tables, y8, x_base, geometry),
-            ) else {
-                return;
-            };
-            if walk != 0 {
-                let same = row_out
-                    .filter(|_| lanes.same_cell)
-                    .map(|r| r + x_base)
-                    .filter(|s| s + CHUNK <= output.cells.len());
-                let (same, out) = match same {
-                    Some(s) => (true, &mut output.cells[s..s + CHUNK]),
-                    None => (false, &mut *output.cells),
+            if let Some(traj) = trajectories.as_deref_mut() {
+                let held: &[ProjectedTemporalMotionCell] =
+                    if skips_held { &*output.cells } else { &[] };
+                let chunk = (chunk, held);
+                #[cfg(target_arch = "x86_64")]
+                let walk = if let Some(simd) = avx512 {
+                    chunk_lanes_tracked_avx512(simd, lanes, chunk, side, raw, y8, x_base, geometry)
+                } else {
+                    tables.simd.vectorize(
+                        #[inline(always)]
+                        || chunk_lanes::<S, true>(lanes, chunk, side, tables, y8, x_base, geometry),
+                    )
                 };
-                let (pos, s) = ((y8, x_base, step), prepared);
-                match (same, geometry.track_history) {
-                    (true, true) => tracked::<true, true>(lanes, walk, pos, s, traj, out),
-                    (true, false) => tracked::<false, true>(lanes, walk, pos, s, traj, out),
-                    (false, true) => tracked::<true, false>(lanes, walk, pos, s, traj, out),
-                    (false, false) => tracked::<false, false>(lanes, walk, pos, s, traj, out),
+                #[cfg(not(target_arch = "x86_64"))]
+                let walk = tables.simd.vectorize(
+                    #[inline(always)]
+                    || chunk_lanes::<S, true>(lanes, chunk, side, tables, y8, x_base, geometry),
+                );
+                let Some(walk) = walk else {
+                    return;
+                };
+                if walk != 0 {
+                    let same = row_out
+                        .filter(|_| lanes.same_cell)
+                        .map(|r| r + x_base)
+                        .filter(|s| s + CHUNK <= output.cells.len());
+                    let (same, out) = match same {
+                        Some(s) => (true, &mut output.cells[s..s + CHUNK]),
+                        None => (false, &mut *output.cells),
+                    };
+                    let (pos, s) = ((y8, x_base, step), prepared);
+                    match (same, geometry.track_history) {
+                        (true, true) => tracked::<true, true>(lanes, walk, pos, s, traj, out),
+                        (true, false) => tracked::<false, true>(lanes, walk, pos, s, traj, out),
+                        (false, true) => tracked::<true, false>(lanes, walk, pos, s, traj, out),
+                        (false, false) => tracked::<false, false>(lanes, walk, pos, s, traj, out),
+                    }
                 }
-            }
-        }
-    }
-}
-
-fn project_rows<S: Simd>(
-    (tables, lanes): (&TargetTables<S>, &mut ChunkLanes),
-    prepared: &TemporalProjectionSource,
-    source: &dyn TemporalMotionRows,
-    rows: Range<usize>,
-    geometry: LaneGeometry,
-    trajectories: Option<&mut TrajectoryBand<'_>>,
-    output: &mut ProjectedFieldBand<'_>,
-) {
-    if let Some(traj) = trajectories {
-        project_tracked_rows(
-            (tables, lanes),
-            prepared,
-            source,
-            rows,
-            geometry,
-            traj,
-            output,
-        );
-        return;
-    }
-    let step = geometry.step;
-    let side = usize::from(prepared.side);
-    for y8 in rows.step_by(step) {
-        let Some(row) = source.row(y8) else {
-            continue;
-        };
-        for x_base in (0..row.len()).step_by(CHUNK * step) {
-            let chunk = (&row[x_base..], &[][..]);
-            let Some(walk) = tables.simd.vectorize(
-                #[inline(always)]
-                || chunk_lanes::<S, false>(lanes, chunk, side, tables, y8, x_base, geometry),
-            ) else {
-                return;
-            };
-            if walk != 0 {
-                project_untracked(lanes, walk, prepared, output);
+            } else {
+                let Some(walk) = tables.simd.vectorize(
+                    #[inline(always)]
+                    || {
+                        chunk_lanes::<S, false>(
+                            lanes,
+                            (chunk, &[]),
+                            side,
+                            tables,
+                            y8,
+                            x_base,
+                            geometry,
+                        )
+                    },
+                ) else {
+                    return;
+                };
+                if walk != 0 {
+                    project_untracked(lanes, walk, prepared, output);
+                }
             }
         }
     }
