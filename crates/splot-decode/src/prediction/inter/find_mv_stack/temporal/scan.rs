@@ -296,9 +296,12 @@ fn chunk_lanes_tracked_avx512(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single row-scanning loop shared across tracked, untracked, and AVX-512 paths"
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(
+        clippy::too_many_arguments,
+        reason = "single row-scanning loop shared across tracked, untracked, and AVX-512 paths"
+    )
 )]
 fn project_rows<S: Simd>(
     (tables, lanes): (&TargetTables<S>, &mut ChunkLanes),
