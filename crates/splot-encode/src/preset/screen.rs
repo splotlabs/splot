@@ -183,7 +183,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             auto_tiles: false,
             warp: [3, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
-            global_motion_predict: i == 0,
+            global_motion_predict: i < 5,
             bawp: !fast,
             chroma_fast: Levels::all(false),
             leaf_refine: Levels::all(LeafRefine::Off),

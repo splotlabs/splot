@@ -130,36 +130,55 @@ impl TrialCoder<'_, '_> {
         base: WarpModes,
     ) -> Result<[Option<InterPrediction>; 2]> {
         let _ = motion;
-        let (reads, _) = self.syntax.warp_interintra_reads(leaf)?;
-        if !reads {
-            return Ok([None, None]);
-        }
-        let (avail_up, avail_left) = self.syntax.interintra_availability(leaf);
-        if !avail_up && !avail_left {
-            return Ok([None, None]);
-        }
-        let clean = WarpModes {
-            interintra: None,
-            ..base
-        };
-        let costs = self.syntax.interintra_costs(
+        warp_interintra_candidates(
+            self.syntax,
             leaf,
-            InterPrediction::Warp(clean),
             self.lambda,
-            self.preset.warp_interintra >= 2,
-            false,
-        )?;
-        let wrap = |mode, wedge| {
-            InterPrediction::Warp(WarpModes {
-                interintra: Some(InterIntra { mode, wedge }),
-                ..clean
-            })
-        };
-        Ok([
-            costs.best_smooth.map(|(_, mode)| wrap(mode, None)),
-            costs
-                .best_wedge
-                .map(|(_, mode, index)| wrap(mode, Some(index))),
-        ])
+            self.preset.warp_interintra,
+            base,
+        )
     }
+}
+
+/// Shared closed-form `WARPMV` inter-intra probe (`smooth` + `wedge` at
+/// `level >= 2`) used by both `TrialCoder` and `fast_md::staged`.
+#[inline(never)]
+pub(crate) fn warp_interintra_candidates(
+    syntax: &mut IntraTileSyntax,
+    leaf: &LeafBlock,
+    lambda: Lambda,
+    level: u8,
+    base: WarpModes,
+) -> Result<[Option<InterPrediction>; 2]> {
+    let (reads, _) = syntax.warp_interintra_reads(leaf)?;
+    if !reads {
+        return Ok([None, None]);
+    }
+    let (avail_up, avail_left) = syntax.interintra_availability(leaf);
+    if !avail_up && !avail_left {
+        return Ok([None, None]);
+    }
+    let clean = WarpModes {
+        interintra: None,
+        ..base
+    };
+    let costs = syntax.interintra_costs(
+        leaf,
+        InterPrediction::Warp(clean),
+        lambda,
+        level >= 2,
+        false,
+    )?;
+    let wrap = |mode, wedge| {
+        InterPrediction::Warp(WarpModes {
+            interintra: Some(InterIntra { mode, wedge }),
+            ..clean
+        })
+    };
+    Ok([
+        costs.best_smooth.map(|(_, mode)| wrap(mode, None)),
+        costs
+            .best_wedge
+            .map(|(_, mode, index)| wrap(mode, Some(index))),
+    ])
 }

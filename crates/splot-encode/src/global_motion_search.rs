@@ -20,25 +20,28 @@
 
 use crate::write::BitWriter;
 use crate::write::global_motion::write_global_param;
+use splot_core::simd::SimdBackend;
 use splot_recon::{
-    BitDepth, InterpolationFilter, PlaneSlice, PreparedWarpPrediction, ReconSample,
-    SubpelPredictParams, WarpPredictBlockParams, subpel_predict_block_strided_into_with,
+    BitDepth, PlaneSlice, PreparedWarpPrediction, ReconSample, WarpPredictBlockParams, WarpShear,
 };
 
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::global_motion::{
-    ALPHA_MAX, ALPHA_STEP, IDENTITY, MIN_CORNER_SAMPLES, MIN_INLIER_PERCENT, MIN_PAIRS,
-    MIN_TEXTURE, Model, PREC, Pair, TRANS_MAX, TRANS_STEP, centroid, linear_motion, quantize,
-    sampler, select_inliers,
+    ALPHA_MAX, ALPHA_STEP, IDENTITY, MIN_CORNER_SAMPLES, MIN_INLIER_PERCENT, MIN_PAIRS, Model,
+    PREC, Pair, PairMotion, TRANS_MAX, TRANS_STEP, detect_consensus, draw_stratified, irls_fit,
+    linear_motion, quadrant_buckets, quantize, sampler, select_inliers,
 };
 use crate::kernels::{BlockDims, sad_with};
 use crate::lookahead::BlockMotion;
-use splot_core::simd::SimdBackend;
 
 /// RANSAC hypotheses per pair of frames.
 const ITERATIONS: usize = 128;
 /// The distance, in full-resolution luma samples, within which a pair fits.
 const INLIER_SAMPLES: f64 = 1.0;
+/// Minimum structure-tensor trace (`Sxx + Syy`) on an 8x8 patch at 8-bit.
+const MIN_PATCH_GRAD: f64 = 256.0;
+/// Harris cornerness constant `k` (`det(S) - k * trace(S)^2 > 0`).
+const CORNER_K: f64 = 0.04;
 /// The largest step multiple of the lattice descent.
 const DESCENT_START: i32 = 8;
 /// The grid of the pixel cost: one 8x8 block per this many luma samples.
@@ -51,6 +54,47 @@ const MAX_ERROR_RATIO_NUM: u128 = 85;
 /// Denominator of [`MAX_ERROR_RATIO_NUM`].
 const MAX_ERROR_RATIO_DEN: u128 = 100;
 
+#[derive(Clone, Copy)]
+enum PlaneSamples<'a> {
+    U8(&'a [u8]),
+    U16(&'a [u16]),
+}
+
+impl PlaneSamples<'_> {
+    #[inline]
+    fn at(self, idx: usize) -> u32 {
+        match self {
+            Self::U8(s) => u32::from(s[idx]),
+            Self::U16(s) => u32::from(s[idx]),
+        }
+    }
+    #[inline]
+    fn f64_at(self, idx: usize) -> f64 {
+        f64::from(self.at(idx))
+    }
+    #[inline]
+    const fn len(self) -> usize {
+        match self {
+            Self::U8(s) => s.len(),
+            Self::U16(s) => s.len(),
+        }
+    }
+}
+
+trait SampleView: ReconSample {
+    fn as_samples(slice: &[Self]) -> PlaneSamples<'_>;
+}
+impl SampleView for u8 {
+    fn as_samples(slice: &[Self]) -> PlaneSamples<'_> {
+        PlaneSamples::U8(slice)
+    }
+}
+impl SampleView for u16 {
+    fn as_samples(slice: &[Self]) -> PlaneSamples<'_> {
+        PlaneSamples::U16(slice)
+    }
+}
+
 /// The packed luma of the current and the reference source frames.
 struct LumaPair<'a, T> {
     backend: SimdBackend,
@@ -61,7 +105,7 @@ struct LumaPair<'a, T> {
     bit_depth: BitDepth,
 }
 
-impl<'a, T: ReconSample> LumaPair<'a, T> {
+impl<'a, T: SampleView> LumaPair<'a, T> {
     /// The pair of `current`, whose luma is `luma`, and `reference`.
     fn new(
         backend: SimdBackend,
@@ -80,82 +124,73 @@ impl<'a, T: ReconSample> LumaPair<'a, T> {
         })
     }
 
+    fn samples(&self) -> (PlaneSamples<'a>, PlaneSamples<'a>) {
+        (T::as_samples(self.current), T::as_samples(self.reference))
+    }
+
     fn sad(&self, src: &[T], other: (&[T], usize), dims: BlockDims) -> u64 {
         u64::from(sad_with(Some(self.backend), (src, self.width), other, dims))
     }
 }
 
-/// The kept `gm_params` of the frames `(current, reference)` of one sequence,
-/// from the lookahead vectors of the textured blocks of the `grid`
-/// `((columns, rows), side)` and their intra SATDs in `blocks`; `sad_per_bit`
-/// (Q8) weighs the parameter bits; `seed` makes the sampling deterministic.
+/// The kept [`PairMotion`] (`gm_params` and `turns`) of `(current, reference)`
+/// from stratified corner features, pyramidal Gauss-Newton alignment,
+/// stratified RANSAC + Huber IRLS, global Gauss-Newton, and predictive lattice
+/// descent weighing bits against `pred_bases` by `sad_per_bit` (Q8).
 pub(crate) fn estimate(
     backend: SimdBackend,
     (current, reference): (&SourceFrame, &SourceFrame),
     blocks: (&[BlockMotion], &[u32]),
     grid: ((usize, usize), usize),
-    sad_per_bit: u64,
-    seed: u64,
-) -> Option<[i32; 6]> {
+    (pred_bases, sad_per_bit, seed): (&[[i32; 6]], u64, u64),
+) -> Option<PairMotion> {
     match current.planes() {
         SourcePlanes::Eight([(luma, _), ..]) => {
             let frames = LumaPair::new(backend, luma, current, reference)?;
-            estimate_pair(&frames, blocks, grid, sad_per_bit, seed)
+            estimate_pair(&frames, blocks, grid, (pred_bases, sad_per_bit, seed))
         }
         SourcePlanes::Ten([(luma, _), ..]) => {
             let frames = LumaPair::new(backend, luma, current, reference)?;
-            estimate_pair(&frames, blocks, grid, sad_per_bit, seed)
+            estimate_pair(&frames, blocks, grid, (pred_bases, sad_per_bit, seed))
         }
     }
 }
 
 /// [`estimate`] for one sample type.
-fn estimate_pair<T: ReconSample>(
+fn estimate_pair<T: SampleView>(
     frames: &LumaPair<'_, T>,
-    (motion, intra): (&[BlockMotion], &[u32]),
-    ((cols, rows), block): ((usize, usize), usize),
-    sad_per_bit: u64,
-    seed: u64,
-) -> Option<[i32; 6]> {
-    let scale = (block / crate::lookahead::BLOCK) as i32;
-    let mut pairs = Vec::new();
-    let mut predicted = vec![T::default(); block * block];
-    let mut seen = Vec::new();
-    for row in 0..rows {
-        for col in 0..cols {
-            let index = row * cols + col;
-            let (Some(found), Some(&cost)) = (motion.get(index), intra.get(index)) else {
-                continue;
-            };
-            if cost < MIN_TEXTURE || found.cost >= cost {
-                continue;
-            }
-            let (x, y) = (col * block, row * block);
-            let start = (found.mv.0 * scale * 8, found.mv.1 * scale * 8);
-            if let Some((dx, dy)) = refine_vector(
-                frames,
-                (x, y, block),
-                start,
-                scale * 8,
-                &mut predicted,
-                &mut seen,
-            ) {
-                let (cx, cy) = (x as f64 + block as f64 / 2.0, y as f64 + block as f64 / 2.0);
-                pairs.push([cx, cy, cx + f64::from(dx) / 8.0, cy + f64::from(dy) / 8.0]);
-            }
-        }
-    }
-    let inliers = ransac(pairs, seed)?;
-    let [rotzoom_ls, affine_ls] = least_squares(&inliers);
+    (motion, _intra): (&[BlockMotion], &[u32]),
+    ((cols, _rows), block): ((usize, usize), usize),
+    (pred_bases, sad_per_bit, seed): (&[[i32; 6]], u64, u64),
+) -> Option<PairMotion> {
+    let (cur_s, ref_s) = frames.samples();
+    let pairs = collect_pairs(
+        cur_s,
+        ref_s,
+        (frames.width, frames.height, frames.bit_depth),
+        motion,
+        (cols, block),
+    );
+    let (_, turns) = detect_consensus(
+        &pairs,
+        (frames.width as f64, frames.height as f64),
+        INLIER_SAMPLES,
+        ITERATIONS,
+        seed,
+    )
+    .unwrap_or((Vec::new(), false));
+    let Some(inliers) = ransac(pairs, frames.width, frames.height, seed) else {
+        return turns.then_some(PairMotion { model: None, turns });
+    };
+    let [rotzoom_ls, affine_ls] = irls_fit(&inliers, false, INLIER_SAMPLES)?;
     let max_ls_corner = [rotzoom_ls, affine_ls]
         .into_iter()
         .flatten()
         .map(|m| linear_motion(m, frames.width as f64, frames.height as f64))
         .fold(0.0, f64::max);
     if max_ls_corner < MIN_CORNER_SAMPLES * 0.5 {
-        return None;
+        return turns.then_some(PairMotion { model: None, turns });
     }
-    let bits = |params: &[i32; 6]| param_bits(params).map(|b| b * sad_per_bit / 256);
     let zero = warp_sad(frames, &IDENTITY)?;
     let n = inliers.len() as f64;
     let shift = [2, 3].map(|k| inliers.iter().map(|p| p[k] - p[k - 2]).sum::<f64>() / n);
@@ -163,20 +198,37 @@ fn estimate_pair<T: ReconSample>(
         .and_then(|params| Some((warp_sad(frames, &params)?, params)))
         .filter(|&(sad, _)| sad < zero)
         .unwrap_or((zero, IDENTITY));
-    let (translation, _) = descend_from(trans_start, &[0, 1], true, |params| {
-        warp_sad(frames, params)
-    });
+    let (translation, _) = descend_from(trans_start, &[0, 1], true, |p| warp_sad(frames, p));
     let baseline = zero.min(translation);
-    let mut best: Option<(u64, [i32; 6])> = None;
+    let cost = |params: &[i32; 6]| {
+        Some(warp_sad(frames, params)? + param_bits(params, pred_bases)? * sad_per_bit / 256)
+    };
+    let mut seeds: Vec<(bool, [i32; 6])> = Vec::new();
+    let mut push_seed = |rz, s| {
+        if !seeds.iter().any(|&(_, x)| x == s) {
+            seeds.push((rz, s));
+        }
+    };
+    let dims = (frames.width, frames.height, frames.bit_depth);
     for (rotzoom, model_ls) in [(true, rotzoom_ls), (false, affine_ls)] {
-        let Some(start) = model_ls.and_then(quantize) else {
-            continue;
-        };
-        let cost = |params: &[i32; 6]| Some(warp_sad(frames, params)? + bits(params)?);
-        let terms: &[usize] = if rotzoom {
-            &[2, 3, 0, 1]
+        if let Some(ls) = model_ls {
+            let gn = refine_model_gn(cur_s, ref_s, dims, &inliers, ls, rotzoom);
+            for cand in [Some(ls), gn].into_iter().flatten().filter_map(quantize) {
+                push_seed(rotzoom, cand);
+            }
+        }
+    }
+    for &prev in pred_bases {
+        if prev != IDENTITY && on_lattice(&prev) && WarpShear::new(prev).is_some() {
+            push_seed(prev[4] == -prev[3] && prev[5] == prev[2], prev);
+        }
+    }
+    let mut best: Option<(u64, [i32; 6])> = None;
+    for (rotzoom, start) in seeds {
+        let terms = if rotzoom {
+            &[2, 3, 0, 1][..]
         } else {
-            &[2, 3, 4, 5, 0, 1]
+            &[2, 3, 4, 5, 0, 1][..]
         };
         if let Some(initial) = cost(&start) {
             let (total, params) = descend_from((initial, start), terms, rotzoom, cost);
@@ -189,108 +241,347 @@ fn estimate_pair<T: ReconSample>(
             }
         }
     }
-    best.map(|(_, params)| params)
+    let model = best.map(|(_, params)| params);
+    (model.is_some() || turns).then_some(PairMotion {
+        model,
+        turns: model.is_some() || turns,
+    })
 }
 
-/// The vector of the block `(x, y, side)` in 1/8 samples from `start`: a
-/// diamond descent on the source luma by `range`, then by halves down to a
-/// quarter sample; `None` for a block outside the frame.
-fn refine_vector<T: ReconSample>(
-    frames: &LumaPair<'_, T>,
-    (x, y, side): (usize, usize, usize),
-    start: (i32, i32),
-    range: i32,
-    predicted: &mut [T],
-    seen: &mut Vec<(i32, i32)>,
-) -> Option<(i32, i32)> {
-    if x + side > frames.width || y + side > frames.height {
+/// Bit-depth scale factor `1 << (2 * (bd - 8))` (`1.0` at 8-bit, `16.0` at 10-bit).
+#[inline]
+fn bd_variance_scale(bit_depth: BitDepth) -> f64 {
+    f64::from(1u32 << (2 * u32::from(bit_depth.bits().saturating_sub(8))))
+}
+
+/// Collects subpixel point pairs from structure-tensor corner patches using
+/// coarse-to-fine (`2x -> 1x`) damped 2x2 Gauss-Newton patch alignment.
+#[inline(never)]
+fn collect_pairs(
+    cur: PlaneSamples<'_>,
+    reference: PlaneSamples<'_>,
+    (width, height, bit_depth): (usize, usize, BitDepth),
+    motion: &[BlockMotion],
+    (cols, block): (usize, usize),
+) -> Vec<Pair> {
+    if width < 12 || height < 12 {
+        return Vec::new();
+    }
+    let half_cur = downsample_2x(cur, width, height);
+    let half_ref = downsample_2x(reference, width, height);
+    let (half_cur_s, half_ref_s) = (PlaneSamples::U16(&half_cur), PlaneSamples::U16(&half_ref));
+    let (hw, hh) = (width / 2, height / 2);
+    let scale = f64::from((block / crate::lookahead::BLOCK) as i32);
+    let bd_scale = bd_variance_scale(bit_depth);
+    let step = if width * height > 320 * 240 {
+        block.max(8)
+    } else {
+        (block / 2).max(8)
+    };
+    let mut pairs = Vec::new();
+    for y in (1..height.saturating_sub(9)).step_by(step) {
+        for x in (1..width.saturating_sub(9)).step_by(step) {
+            let Some([sxx, sxy, syy]) = structure_tensor_8x8(cur, width, x, y) else {
+                continue;
+            };
+            let (trace, det) = (sxx + syy, sxx * syy - sxy * sxy);
+            if trace < MIN_PATCH_GRAD * bd_scale || det - CORNER_K * trace * trace <= 0.0 {
+                continue;
+            }
+            let block_idx = (y / block.max(1)) * cols + (x / block.max(1));
+            let look_mv = motion.get(block_idx).map_or((0.0, 0.0), |m| {
+                (f64::from(m.mv.0) * scale, f64::from(m.mv.1) * scale)
+            });
+            let (hx, hy) = (x / 2, y / 2);
+            let seed_half = (look_mv.0 * 0.5, look_mv.1 * 0.5);
+            let half_ssd = |v| patch_ssd_f64(half_cur_s, hw, half_ref_s, (hw, hh), (hx, hy, 4), v);
+            let half_v = if hw >= 6 && hh >= 6 && hx >= 1 && hy >= 1 {
+                let zero_better = half_ssd((0.0, 0.0)) < half_ssd(seed_half);
+                let init = if seed_half != (0.0, 0.0) && zero_better {
+                    (0.0, 0.0)
+                } else {
+                    seed_half
+                };
+                align_patch_gn(
+                    (half_cur_s, hw),
+                    (half_ref_s, (hw, hh)),
+                    (hx, hy, 4),
+                    init,
+                    32.0 * bd_scale,
+                )
+            } else {
+                seed_half
+            };
+            let (vx, vy) = align_patch_gn(
+                (cur, width),
+                (reference, (width, height)),
+                (x, y, 8),
+                (half_v.0 * 2.0, half_v.1 * 2.0),
+                64.0 * bd_scale,
+            );
+            let (cx, cy) = (x as f64 + 4.0, y as f64 + 4.0);
+            pairs.push([cx, cy, cx + vx, cy + vy]);
+        }
+    }
+    pairs
+}
+
+#[inline]
+fn luma_grad(plane: PlaneSamples<'_>, stride: usize, x: usize, y: usize) -> (f64, f64) {
+    let row = y * stride + x;
+    (
+        0.5 * (plane.f64_at(row + 1) - plane.f64_at(row - 1)),
+        0.5 * (plane.f64_at(row + stride) - plane.f64_at(row - stride)),
+    )
+}
+
+#[inline(never)]
+fn downsample_2x(plane: PlaneSamples<'_>, w: usize, h: usize) -> Vec<u16> {
+    let (hw, hh) = (w / 2, h / 2);
+    (0..hh)
+        .flat_map(|y| {
+            let (r0, r1) = (2 * y * w, (2 * y + 1) * w);
+            (0..hw).map(move |x| {
+                let s = plane.at(r0 + 2 * x)
+                    + plane.at(r0 + 2 * x + 1)
+                    + plane.at(r1 + 2 * x)
+                    + plane.at(r1 + 2 * x + 1);
+                ((s + 2) >> 2) as u16
+            })
+        })
+        .collect()
+}
+
+fn structure_tensor_8x8(
+    plane: PlaneSamples<'_>,
+    stride: usize,
+    x0: usize,
+    y0: usize,
+) -> Option<[f64; 3]> {
+    if y0 == 0 || (y0 + 8) * stride + x0 + 9 >= plane.len() {
         return None;
     }
-    seen.clear();
-    seen.push(start);
-    let mut best = (block_sad(frames, (x, y, side), start, predicted)?, start);
-    let mut step = range.max(8);
-    while step >= 2 {
-        let mut moved = true;
-        while moved {
-            moved = false;
-            let (_, (mx, my)) = best;
-            for (dx, dy) in [
-                (-1, 0),
-                (1, 0),
-                (0, -1),
-                (0, 1),
-                (-1, -1),
-                (1, 1),
-                (-1, 1),
-                (1, -1),
-            ] {
-                let mv = (mx + dx * step, my + dy * step);
-                if (mv.0 - start.0).abs() > range + 8
-                    || (mv.1 - start.1).abs() > range + 8
-                    || seen.contains(&mv)
-                {
-                    continue;
+    let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
+    for dy in 0..8 {
+        for dx in 0..8 {
+            let (ix, iy) = luma_grad(plane, stride, x0 + dx, y0 + dy);
+            (sxx, sxy, syy) = (sxx + ix * ix, sxy + ix * iy, syy + iy * iy);
+        }
+    }
+    Some([sxx, sxy, syy])
+}
+
+#[inline]
+fn sample_bilinear(plane: PlaneSamples<'_>, (w, h): (usize, usize), x: f64, y: f64) -> Option<f64> {
+    if x < 0.0 || y < 0.0 || x > (w.saturating_sub(2)) as f64 || y > (h.saturating_sub(2)) as f64 {
+        return None;
+    }
+    let (xi, yi) = (x.floor() as usize, y.floor() as usize);
+    let (fx, fy) = (x - xi as f64, y - yi as f64);
+    let idx = yi * w + xi;
+    let [p00, p10, p01, p11] = [
+        plane.f64_at(idx),
+        plane.f64_at(idx + 1),
+        plane.f64_at(idx + w),
+        plane.f64_at(idx + w + 1),
+    ];
+    Some((1.0 - fy) * ((1.0 - fx) * p00 + fx * p10) + fy * ((1.0 - fx) * p01 + fx * p11))
+}
+
+fn patch_ssd_f64(
+    cur: PlaneSamples<'_>,
+    cur_stride: usize,
+    ref_p: PlaneSamples<'_>,
+    ref_dims: (usize, usize),
+    (x0, y0, side): (usize, usize, usize),
+    (vx, vy): (f64, f64),
+) -> Option<f64> {
+    let mut ssd = 0.0;
+    for dy in 0..side {
+        for dx in 0..side {
+            let r_val = sample_bilinear(
+                ref_p,
+                ref_dims,
+                (x0 + dx) as f64 + vx,
+                (y0 + dy) as f64 + vy,
+            )?;
+            let err = r_val - cur.f64_at((y0 + dy) * cur_stride + (x0 + dx));
+            ssd += err * err;
+        }
+    }
+    Some(ssd)
+}
+
+#[inline(never)]
+fn align_patch_gn(
+    (cur, cur_stride): (PlaneSamples<'_>, usize),
+    (ref_p, ref_dims): (PlaneSamples<'_>, (usize, usize)),
+    (x0, y0, side): (usize, usize, usize),
+    init: (f64, f64),
+    damping: f64,
+) -> (f64, f64) {
+    let (mut vx, mut vy) = init;
+    let Some(mut best_ssd) =
+        patch_ssd_f64(cur, cur_stride, ref_p, ref_dims, (x0, y0, side), (vx, vy))
+    else {
+        return init;
+    };
+    let cur_h = cur.len() / cur_stride;
+    for _ in 0..4 {
+        let (mut sxx, mut sxy, mut syy, mut gx, mut gy) = (damping, 0.0, damping, 0.0, 0.0);
+        let mut ok = true;
+        'rows: for dy in 0..side {
+            let py = y0 + dy;
+            if py == 0 || py + 1 >= cur_h {
+                ok = false;
+                break;
+            }
+            for dx in 0..side {
+                let px = x0 + dx;
+                if px == 0 || px + 1 >= cur_stride {
+                    ok = false;
+                    break 'rows;
                 }
-                seen.push(mv);
-                if let Some(sad) = block_sad(frames, (x, y, side), mv, predicted)
-                    && sad < best.0
-                {
-                    (best, moved) = ((sad, mv), true);
+                let Some(r_val) = sample_bilinear(ref_p, ref_dims, px as f64 + vx, py as f64 + vy)
+                else {
+                    ok = false;
+                    break 'rows;
+                };
+                let err = r_val - cur.f64_at(py * cur_stride + px);
+                let (ix, iy) = luma_grad(cur, cur_stride, px, py);
+                (sxx, sxy, syy) = (sxx + ix * ix, sxy + ix * iy, syy + iy * iy);
+                (gx, gy) = (gx + ix * err, gy + iy * err);
+            }
+        }
+        let det = sxx * syy - sxy * sxy;
+        if !ok || det <= 1e-6 {
+            break;
+        }
+        let dvx = (-(syy * gx - sxy * gy) / det).clamp(-1.5, 1.5);
+        let dvy = (-(-sxy * gx + sxx * gy) / det).clamp(-1.5, 1.5);
+        if dvx.hypot(dvy) < 0.02 {
+            break;
+        }
+        let (nx, ny) = (vx + dvx, vy + dvy);
+        let Some(ssd) = patch_ssd_f64(cur, cur_stride, ref_p, ref_dims, (x0, y0, side), (nx, ny))
+        else {
+            break;
+        };
+        if ssd >= best_ssd {
+            break;
+        }
+        (vx, vy, best_ssd) = (nx, ny, ssd);
+    }
+    (vx, vy)
+}
+
+/// Damped intensity-domain Gauss-Newton refinement `(J^T J + λI) Δp = -J^T r`
+/// over inlier patches before lattice quantization (`4` DOF for `ROTZOOM`,
+/// `6` DOF for `AFFINE`).
+#[inline(never)]
+fn refine_model_gn(
+    cur: PlaneSamples<'_>,
+    reference: PlaneSamples<'_>,
+    (w, h, bit_depth): (usize, usize, BitDepth),
+    inliers: &[Pair],
+    init: Model,
+    rotzoom: bool,
+) -> Option<Model> {
+    let mut model = init;
+    let lambda = 64.0 * bd_variance_scale(bit_depth);
+    let (dof, stride) = (if rotzoom { 4 } else { 6 }, (inliers.len() / 48).max(1));
+    for _ in 0..3 {
+        let (mut hessian, mut grad, mut used) = ([[0.0f64; 6]; 6], [0.0f64; 6], 0usize);
+        let [m2, m3, m4, m5, tx, ty] = model;
+        for &[cx, cy, ..] in inliers.iter().step_by(stride) {
+            let (px0, py0) = (
+                (cx as usize).saturating_sub(4),
+                (cy as usize).saturating_sub(4),
+            );
+            if px0 < 1 || py0 < 1 || px0 + 9 >= w || py0 + 9 >= h {
+                continue;
+            }
+            for dy in (0..8).step_by(2) {
+                let py = py0 + dy;
+                for dx in (0..8).step_by(2) {
+                    let (px, xf, yf) = (px0 + dx, (px0 + dx) as f64, py as f64);
+                    let Some(r_val) = sample_bilinear(
+                        reference,
+                        (w, h),
+                        m2 * xf + m3 * yf + tx,
+                        m4 * xf + m5 * yf + ty,
+                    ) else {
+                        continue;
+                    };
+                    let (ix, iy) = luma_grad(cur, w, px, py);
+                    let neg_err = cur.f64_at(py * w + px) - r_val;
+                    let jac = if rotzoom {
+                        [ix * xf + iy * yf, ix * yf - iy * xf, ix, iy, 0.0, 0.0]
+                    } else {
+                        [ix * xf, ix * yf, iy * xf, iy * yf, ix, iy]
+                    };
+                    for row in 0..dof {
+                        grad[row] += jac[row] * neg_err;
+                        for col in 0..dof {
+                            hessian[row][col] += jac[row] * jac[col];
+                        }
+                    }
+                    used += 1;
                 }
             }
         }
-        step /= 2;
+        if used < 32 {
+            break;
+        }
+        for (i, row) in hessian.iter_mut().enumerate().take(dof) {
+            row[i] += lambda;
+        }
+        let [d0, d1, d2, d3, d4, d5] = solve_linear(&mut hessian, &mut grad, dof)?;
+        let next = if rotzoom {
+            [m2 + d0, m3 + d1, m4 - d1, m5 + d0, tx + d2, ty + d3]
+        } else {
+            [m2 + d0, m3 + d1, m4 + d2, m5 + d3, tx + d4, ty + d5]
+        };
+        if (next[4] - tx).hypot(next[5] - ty) > 4.0 {
+            break;
+        }
+        model = next;
     }
-    Some(best.1)
+    Some(model)
 }
 
-/// The luma SAD of the block `(x, y, side)` against its 8-tap prediction
-/// from the reference at `mv` (1/8 samples).
-fn block_sad<T: ReconSample>(
-    frames: &LumaPair<'_, T>,
-    (x, y, side): (usize, usize, usize),
-    (mx, my): (i32, i32),
-    predicted: &mut [T],
-) -> Option<u64> {
-    let dims = BlockDims::new(side, side).ok()?;
-    let src = frames.current.get(y * frames.width + x..)?;
-    if mx.trailing_zeros() >= 3 && my.trailing_zeros() >= 3 {
-        let rx = isize::try_from(x).ok()? + isize::try_from(mx >> 3).ok()?;
-        let ry = isize::try_from(y).ok()? + isize::try_from(my >> 3).ok()?;
-        if rx >= 0
-            && ry >= 0
-            && (rx as usize) + side <= frames.width
-            && (ry as usize) + side <= frames.height
-        {
-            let reference = frames
-                .reference
-                .get(ry as usize * frames.width + rx as usize..)?;
-            return Some(frames.sad(src, (reference, frames.width), dims));
+/// Solves `a * x = b` for an `n x n` (`n <= 6`) linear system with partial pivoting.
+#[inline(never)]
+pub(crate) fn solve_linear(a: &mut [[f64; 6]; 6], b: &mut [f64; 6], n: usize) -> Option<[f64; 6]> {
+    for i in 0..n {
+        let pivot = (i..n).max_by(|&r1, &r2| a[r1][i].abs().total_cmp(&a[r2][i].abs()))?;
+        if a[pivot][i].abs() < 1e-9 {
+            return None;
+        }
+        a.swap(i, pivot);
+        b.swap(i, pivot);
+        let inv = 1.0 / a[i][i];
+        for r in (i + 1)..n {
+            let factor = a[r][i] * inv;
+            for c in i..n {
+                a[r][c] -= factor * a[i][c];
+            }
+            b[r] -= factor * b[i];
         }
     }
-    let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
-    let params = SubpelPredictParams {
-        interp: InterpolationFilter::EightTap,
-        w: side,
-        h: side,
-        start_x: ((x as i32) * 8 + mx) << 7,
-        start_y: ((y as i32) * 8 + my) << 7,
-        step_x: 1 << 10,
-        step_y: 1 << 10,
-        first_x: 0,
-        first_y: 0,
-        last_x: frames.width as i32 - 1,
-        last_y: frames.height as i32 - 1,
-        bit_depth: frames.bit_depth,
-    };
-    subpel_predict_block_strided_into_with(frames.backend, &view, &params, predicted, side).ok()?;
-    Some(frames.sad(src, (predicted, side), dims))
+    let mut x = [0.0f64; 6];
+    for i in (0..n).rev() {
+        let sum = b[i] - ((i + 1)..n).map(|c| a[i][c] * x[c]).sum::<f64>();
+        x[i] = sum / a[i][i];
+    }
+    Some(x)
 }
 
 /// The luma SAD of the decoder's block warp with `params` over the cost grid;
 /// `None` for a model whose shear the decoder refuses.
-fn warp_sad<T: ReconSample>(frames: &LumaPair<'_, T>, params: &[i32; 6]) -> Option<u64> {
+#[inline(never)]
+fn warp_sad<T: SampleView>(frames: &LumaPair<'_, T>, params: &[i32; 6]) -> Option<u64> {
+    let shear = WarpShear::new(*params)?;
     let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
     let block = WarpPredictBlockParams {
         warp_params: *params,
@@ -306,15 +597,18 @@ fn warp_sad<T: ReconSample>(frames: &LumaPair<'_, T>, params: &[i32; 6]) -> Opti
         last_y: frames.height as i32 - 1,
         bit_depth: frames.bit_depth,
     };
-    let warp = PreparedWarpPrediction::new(&block).ok()?;
+    let warp = PreparedWarpPrediction::with_shear(&block, shear).ok()?;
     let mut predicted = [T::default(); 64];
     let mut sad = 0;
     for y in (0..frames.height.saturating_sub(7)).step_by(COST_GRID) {
         for x in (0..frames.width.saturating_sub(7)).step_by(COST_GRID) {
             warp.predict_clipped_into_with(frames.backend, &view, [x, y, 8, 8], &mut predicted, 8)
                 .ok()?;
-            let src = &frames.current[y * frames.width + x..];
-            sad += frames.sad(src, (&predicted, 8), BlockDims::SQUARE_8);
+            sad += frames.sad(
+                &frames.current[y * frames.width + x..],
+                (&predicted, 8),
+                BlockDims::SQUARE_8,
+            );
         }
     }
     Some(sad)
@@ -323,19 +617,23 @@ fn warp_sad<T: ReconSample>(frames: &LumaPair<'_, T>, params: &[i32; 6]) -> Opti
 /// The inliers of the `ROTZOOM` or `AFFINE` hypothesis that most pairs fit;
 /// `None` when fewer than [`MIN_PAIRS`] or [`MIN_INLIER_PERCENT`]% of `pairs`
 /// agree.
-fn ransac(pairs: Vec<Pair>, seed: u64) -> Option<Vec<Pair>> {
+fn ransac(pairs: Vec<Pair>, width: usize, height: usize, seed: u64) -> Option<Vec<Pair>> {
     let mut next = sampler(seed);
     let required = (pairs.len() * MIN_INLIER_PERCENT)
         .div_ceil(100)
         .max(MIN_PAIRS);
+    let buckets = quadrant_buckets(&pairs, width as f64, height as f64);
     select_inliers(
         pairs,
         required,
         ITERATIONS,
         |pairs| {
-            let picked =
-                [next(pairs.len()), next(pairs.len()), next(pairs.len())].map(|i| pairs[i]);
-            [least_squares(&picked[..2])[0], least_squares(&picked)[1]]
+            let [i, j, k] = draw_stratified(pairs, &buckets, 3, &mut next);
+            let picked = [pairs[i], pairs[j], pairs[k]];
+            [
+                crate::global_motion::weighted_least_squares(&picked[..2], None, true)[0],
+                crate::global_motion::weighted_least_squares(&picked, None, false)[1],
+            ]
         },
         INLIER_SAMPLES,
     )
@@ -346,34 +644,6 @@ fn ransac(pairs: Vec<Pair>, seed: u64) -> Option<Vec<Pair>> {
 fn corner_motion(params: &[i32; 6], width: usize, height: usize) -> f64 {
     let [_, _, a, b, c, d] = params.map(|v| f64::from(v) / PREC);
     linear_motion([a, b, c, d, 0.0, 0.0], width as f64, height as f64)
-}
-
-/// The rotation-zoom and affine fits share the same centred moments.
-#[inline]
-fn least_squares(pairs: &[Pair]) -> [Option<Model>; 2] {
-    let [mx, my, mu, mv] = centroid(pairs);
-    let centred = pairs
-        .iter()
-        .map(|&[x, y, u, v]| (x - mx, y - my, u - mu, v - mv));
-    let (mut sxx, mut sxy, mut syy, mut sxu, mut syu, mut sxv, mut syv) =
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for (x, y, u, v) in centred {
-        (sxx, sxy, syy) = (sxx + x * x, sxy + x * y, syy + y * y);
-        (sxu, syu, sxv, syv) = (sxu + x * u, syu + y * u, sxv + x * v, syv + y * v);
-    }
-    let model = |a, b, c, d| [a, b, c, d, mu - a * mx - b * my, mv - c * mx - d * my];
-    let den = sxx + syy;
-    let det = sxx * syy - sxy * sxy;
-    let rotzoom = (den >= 1.0).then(|| {
-        let (a, c) = ((sxu + syv) / den, (syu - sxv) / den);
-        model(a, c, -c, a)
-    });
-    let affine = (det.abs() >= 1.0).then(|| {
-        let solve = |bx: f64, by: f64| ((bx * syy - by * sxy) / det, (by * sxx - bx * sxy) / det);
-        let ((a, b), (c, d)) = (solve(sxu, syu), solve(sxv, syv));
-        model(a, b, c, d)
-    });
-    [rotzoom, affine]
 }
 
 /// The coordinate descent of `start` over `terms` on the coded lattice under
@@ -427,20 +697,31 @@ fn on_lattice(params: &[i32; 6]) -> bool {
     })
 }
 
-/// The bits of `is_global`, `is_rot_zoom` and the coded terms of `params`
-/// against `Default_Warp_Params` (§ 5.18.9.1, § 5.18.9.2).
-fn param_bits(params: &[i32; 6]) -> Option<u64> {
+/// The minimum bits of `is_global`, `is_rot_zoom` and the coded terms of
+/// `params` against any legal `PrevGmParams` in `pred_bases` (§ 5.18.9.1,
+/// § 5.18.9.2).
+fn param_bits(params: &[i32; 6], pred_bases: &[[i32; 6]]) -> Option<u64> {
     let rotzoom = params[4] == -params[3] && params[5] == params[2];
-    let terms: &[usize] = if rotzoom {
-        &[2, 3, 0, 1]
+    let terms = if rotzoom {
+        &[2, 3, 0, 1][..]
     } else {
-        &[2, 3, 4, 5, 0, 1]
+        &[2, 3, 4, 5, 0, 1][..]
     };
-    let mut writer = BitWriter::new();
-    for &term in terms {
-        write_global_param(&mut writer, term, IDENTITY[term], params[term]).ok()?;
+    let bases = if pred_bases.is_empty() {
+        &[IDENTITY][..]
+    } else {
+        pred_bases
+    };
+    let mut min_bits: Option<u64> = None;
+    for prev in bases {
+        let mut writer = BitWriter::new();
+        for &term in terms {
+            write_global_param(&mut writer, term, prev[term], params[term]).ok()?;
+        }
+        let len = writer.bit_len() + 2;
+        min_bits = Some(min_bits.map_or(len, |m| m.min(len)));
     }
-    Some(writer.bit_len() + 2)
+    min_bits
 }
 
 #[cfg(test)]
@@ -492,11 +773,11 @@ mod tests {
         sad_per_bit: u64,
         seed: u64,
     ) -> Option<[i32; 6]> {
-        fn model<T: ReconSample>(
+        fn model<T: SampleView>(
             current: &[T],
             reference: &[T],
             motion: &[BlockMotion],
-            (sad_per_bit, seed): (u64, u64),
+            search: (u64, u64),
         ) -> Option<[i32; 6]> {
             let frames = LumaPair {
                 backend: crate::test_simd_backend(),
@@ -506,23 +787,28 @@ mod tests {
                 height: 192,
                 bit_depth: BitDepth::Eight,
             };
-            let blocks = (motion, &[1000; 16 * 12][..]);
-            estimate_pair(&frames, blocks, ((16, 12), 16), sad_per_bit, seed)
+            estimate_pair(
+                &frames,
+                (motion, &[1000; 16 * 12][..]),
+                ((16, 12), 16),
+                (&[IDENTITY], search.0, search.1),
+            )
+            .and_then(|pm| pm.model)
         }
         let search = (sad_per_bit, seed);
         let wide = model(current, reference, motion, search);
-        let [current, reference] =
-            [current, reference].map(|plane| plane.iter().map(|&v| v as u8).collect::<Vec<_>>());
-        assert_eq!(model(&current, &reference, motion, search), wide);
+        let [cur_u8, ref_u8] =
+            [current, reference].map(|p| p.iter().map(|&v| v as u8).collect::<Vec<_>>());
+        assert_eq!(model(&cur_u8, &ref_u8, motion, search), wide);
         wide
     }
 
     #[test]
     fn warp_cost_reads_complete_cells_at_frame_stride() {
         for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            let peak = bit_depth.max_sample();
-            let current: Vec<_> = (0..25 * 24).map(|p| (p * 13) & peak).collect();
-            let reference = [peak; 25 * 24];
+            let p = bit_depth.max_sample();
+            let current: Vec<_> = (0..25 * 24).map(|i| (i * 13) & p).collect();
+            let reference = [p; 25 * 24];
             let frames = LumaPair {
                 backend: crate::test_simd_backend(),
                 current: &current,
@@ -535,7 +821,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| i % 25 % 16 < 8 && i / 25 % 16 < 8)
-                .map(|(_, &v)| u64::from(peak - v))
+                .map(|(_, &v)| u64::from(p - v))
                 .sum();
             assert_eq!(warp_sad(&frames, &IDENTITY), Some(sad));
             assert_eq!(
@@ -544,16 +830,17 @@ mod tests {
             );
             assert_eq!(warp_sad(&frames, &[0; 6]), None);
             if bit_depth == BitDepth::Eight {
-                let current: Vec<u8> = current.iter().map(|&v| v as u8).collect();
-                let frames = LumaPair {
-                    backend: crate::test_simd_backend(),
-                    current: &current,
-                    reference: &[u8::MAX; 25 * 24],
+                let c8: Vec<u8> = current.iter().map(|&v| v as u8).collect();
+                let r8 = [u8::MAX; 25 * 24];
+                let f8 = LumaPair {
+                    backend: frames.backend,
+                    current: &c8,
+                    reference: &r8,
                     width: 25,
                     height: 24,
                     bit_depth,
                 };
-                assert_eq!(warp_sad(&frames, &IDENTITY), Some(sad));
+                assert_eq!(warp_sad(&f8, &IDENTITY), Some(sad));
             }
         }
     }
@@ -569,7 +856,7 @@ mod tests {
     /// two coded steps of each term.
     #[test]
     fn the_estimator_recovers_an_affine_model() {
-        let params = [
+        let p = [
             1.0 + 1.0 / 64.0,
             1.0 / 128.0,
             -1.0 / 96.0,
@@ -577,29 +864,25 @@ mod tests {
             2.25,
             -1.5,
         ];
-        let found = run(params).unwrap();
-        let want = quantize(params).unwrap();
+        let (found, want) = (run(p).unwrap(), quantize(p).unwrap());
         for term in 2..6 {
             assert!(
                 (found[term] - want[term]).abs() <= 2 * ALPHA_STEP,
-                "{found:?} {want:?}"
+                "{found:?}"
             );
         }
         assert!(found[4] != -found[3], "{found:?} is no AFFINE model");
     }
 
-    /// A pure translation codes no model: blocks code it as vectors.
     #[test]
     fn a_translation_codes_no_model() {
         assert_eq!(run([1.0, 0.0, 0.0, 1.0, 3.25, -2.5]), None);
     }
 
-    /// A rotation-zoom background with a 35% static foreground occlusion still
-    /// passes inlier and pixel-domain verification and recovers `ROTZOOM`.
     #[test]
     fn recovers_rotzoom_with_foreground_outliers() {
         let (w, h, cols, rows) = (256, 192, 16, 12);
-        let params = [
+        let p = [
             1.0 + 1.0 / 64.0,
             1.0 / 128.0,
             -1.0 / 128.0,
@@ -607,13 +890,11 @@ mod tests {
             -2.0,
             -1.5,
         ];
-        let (mut current, reference) = warped(w, h, params);
+        let (mut current, reference) = warped(w, h, p);
         for y in 40..152 {
-            for x in 64..192 {
-                current[y * w + x] = reference[y * w + x];
-            }
+            current[y * w + 64..y * w + 192].copy_from_slice(&reference[y * w + 64..y * w + 192]);
         }
-        let mut motion = lookahead_vectors(params, (cols, rows));
+        let mut motion = lookahead_vectors(p, (cols, rows));
         for row in 3..9 {
             for col in 4..12 {
                 motion[row * cols + col].mv = (0, 0);
@@ -621,16 +902,12 @@ mod tests {
         }
         let found = run_grid(&current, &reference, &motion, 3045, 3).unwrap();
         assert!(corner_motion(&found, w, h) >= MIN_CORNER_SAMPLES);
-        assert_eq!(
-            (found[4], found[5]),
-            (-found[3], found[2]),
-            "{found:?} must keep ROTZOOM parameter ties"
-        );
-        let want = quantize(params).unwrap();
+        assert_eq!((found[4], found[5]), (-found[3], found[2]), "{found:?}");
+        let want = quantize(p).unwrap();
         for term in 2..6 {
             assert!(
                 (found[term] - want[term]).abs() <= 4 * ALPHA_STEP,
-                "{found:?} {want:?}"
+                "{found:?}"
             );
         }
     }
@@ -641,10 +918,8 @@ mod tests {
     fn rejects_subpixel_warps_low_inlier_coverage_and_parallax_pans() {
         assert_eq!(
             run([1.0 + 1.0 / 512.0, 0.0, 0.0, 1.0 + 1.0 / 512.0, 0.0, 0.0]),
-            None,
-            "sub-pixel corner motion must not emit a global model"
+            None
         );
-
         let (w, h, cols, rows) = (256, 192, 16, 12);
         let zoom = [1.0 + 1.0 / 32.0, 0.0, 0.0, 1.0 + 1.0 / 32.0, -4.0, -3.0];
         let (zoomed, reference) = warped(w, h, zoom);
@@ -656,9 +931,10 @@ mod tests {
         let mut motion = lookahead_vectors([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], (cols, rows));
         for row in 4..rows {
             for col in 0..cols {
-                let dx = ((row * 7 + col * 5) % 15) as i32 - 7;
-                let dy = ((row * 3 + col * 11) % 13) as i32 - 6;
-                motion[row * cols + col].mv = (dx, dy);
+                motion[row * cols + col].mv = (
+                    ((row * 7 + col * 5) % 15) as i32 - 7,
+                    ((row * 3 + col * 11) % 13) as i32 - 6,
+                );
             }
         }
         let zoom_mv = lookahead_vectors(zoom, (cols, rows));
@@ -666,7 +942,7 @@ mod tests {
         assert_eq!(
             run_grid(&partial, &reference, &motion, 3045, 5),
             None,
-            "33% inlier zoom must be rejected"
+            "33% inlier must fail"
         );
 
         let build_pairs = |inlier_count: u32| -> Vec<Pair> {
@@ -682,22 +958,13 @@ mod tests {
                         ]
                     } else {
                         let dx = f64::from((i * 19) % 29) - 14.0;
-                        let dy = f64::from((i * 13) % 27) - 13.0;
-                        [x, y, x + dx, y + dy]
+                        [x, y, x + dx, y + f64::from((i * 13) % 27) - 13.0]
                     }
                 })
                 .collect()
         };
-        assert_eq!(
-            ransac(build_pairs(19), 5),
-            None,
-            "19/40 (47.5%) inliers must fail the 50% coverage gate"
-        );
-        assert_eq!(
-            ransac(build_pairs(20), 5).map(|v| v.len()),
-            Some(20),
-            "20/40 (50%) inliers must pass the 50% coverage gate"
-        );
+        assert_eq!(ransac(build_pairs(19), w, h, 5), None, "47.5% fails");
+        assert_eq!(ransac(build_pairs(20), w, h, 5).map(|v| v.len()), Some(20));
 
         let (pan_bg, _) = warped(w, h, [1.0, 0.0, 0.0, 1.0, 3.0, 0.0]);
         let (pan_fg, _) = warped(w, h, [1.0, 0.0, 0.0, 1.0, 7.0, 0.0]);
@@ -714,10 +981,6 @@ mod tests {
                 pan_mv[row * cols + col] = fg_mv[row * cols + col];
             }
         }
-        assert_eq!(
-            run_grid(&parallax, &reference, &pan_mv, 3045, 9),
-            None,
-            "pan with foreground parallax must not beat descended translation by margin"
-        );
+        assert_eq!(run_grid(&parallax, &reference, &pan_mv, 3045, 9), None);
     }
 }

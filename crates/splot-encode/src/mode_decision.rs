@@ -910,6 +910,7 @@ impl TrialCoder<'_, '_> {
             _ => usize::MAX,
         });
         let beat = bases.first().map_or(0, |&(cost, ..)| cost);
+        let mut ii_warps = 0usize;
         for (index, &(_, _, found, modes)) in bases.iter().enumerate() {
             let Some(motion) = self.motion else { break };
             let mut warps = crate::warp::search(
@@ -922,14 +923,27 @@ impl TrialCoder<'_, '_> {
             if index > 0 {
                 warps.truncate(1);
             }
-            let candidate = warps.iter().find_map(|&(.., warp)| match warp {
-                InterPrediction::Warp(modes) if modes.model == WarpModel::Candidate => Some(modes),
-                _ => None,
-            });
+            let mut candidates = [None; 2];
+            let mut cand_len = 0usize;
+            for &(.., warp) in &warps {
+                if let InterPrediction::Warp(wm) = warp
+                    && wm.model == WarpModel::Candidate
+                    && cand_len < 2
+                {
+                    candidates[cand_len] = Some(wm);
+                    cand_len += 1;
+                }
+            }
             choices.extend(warps.into_iter().map(|(.., warp)| LeafChoice::inter(warp)));
-            if let (Some(base), true) = (candidate, index == 0 && self.preset.warp_interintra > 0) {
-                let found = self.warp_interintra_choice(leaf, motion, base)?;
-                choices.extend(found.into_iter().flatten().map(LeafChoice::inter));
+            if self.preset.warp_interintra > 0 {
+                for base in candidates.into_iter().flatten() {
+                    if ii_warps >= 2 {
+                        break;
+                    }
+                    let found = self.warp_interintra_choice(leaf, motion, base)?;
+                    choices.extend(found.into_iter().flatten().map(LeafChoice::inter));
+                    ii_warps += 1;
+                }
             }
         }
         if self.preset.compound_candidates > 0 && self.syntax.skip_mode_allowed(leaf) {
@@ -1931,6 +1945,7 @@ pub(crate) use compound_search::{choose_opfl_refine_type, opfl_refs_allowed};
 pub(crate) mod estimate_search;
 #[path = "interintra_search.rs"]
 mod interintra_search;
+pub(crate) use interintra_search::warp_interintra_candidates;
 #[path = "leaf_refine.rs"]
 mod leaf_refine;
 pub(crate) use leaf_refine::refine_tree;

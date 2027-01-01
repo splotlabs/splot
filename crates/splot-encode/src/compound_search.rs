@@ -692,16 +692,16 @@ impl TrialCoder<'_, '_> {
         }
         let bits = sink.bits;
         let rate_cost = motion.satd_bits_cost(leaf.dimensions()?, bits);
-        if let Some(pos) = ranked
-            .iter()
-            .position(|(_, seen, other)| *seen == mvs && other.refs == trial.refs)
-        {
-            if self.preset.compound_local_warp
-                && ranked[pos].2.mode == CompoundMode::NewNew
-                && trial.mode != CompoundMode::NewNew
-            {
-                return Ok(());
-            }
+        let local_warp_sep = |a: CompoundMode, b: CompoundMode, refs: (usize, usize)| {
+            self.preset.compound_local_warp
+                && refs.0 != refs.1
+                && (a == CompoundMode::NewNew) != (b == CompoundMode::NewNew)
+        };
+        if let Some(pos) = ranked.iter().position(|(_, seen, other)| {
+            *seen == mvs
+                && other.refs == trial.refs
+                && !local_warp_sep(other.mode, trial.mode, trial.refs)
+        }) {
             let use_luma = self.coder.opfl_refine_type == crate::gop::REFINE_ALL
                 || (self.preset.implicit_mask
                     && !self.is_interior_unscaled_compound(leaf, motion, trial, mvs)?);
@@ -1069,7 +1069,13 @@ impl<'a> TrialCoder<'a, '_> {
                     continue;
                 }
                 if ranked.iter().any(|(_, seen, other)| {
-                    *seen == mvs && other.refs == refs && other.amvd == trial.amvd
+                    *seen == mvs
+                        && other.refs == refs
+                        && other.amvd == trial.amvd
+                        && !(self.preset.compound_local_warp
+                            && refs.0 != refs.1
+                            && (other.mode == CompoundMode::NewNew)
+                                != (trial.mode == CompoundMode::NewNew))
                 }) {
                     continue;
                 }

@@ -21,6 +21,9 @@
 
 use std::collections::BTreeMap;
 
+use splot_core::headers::frame::global_motion::base_prediction;
+use splot_core::headers::frame::{RESTRICTED_ORDER_HINT, get_relative_dist};
+
 use crate::gop::GopFrame;
 use crate::lookahead::{BLOCK, BlockMotion, Lookahead, Sources, nearest};
 use crate::rate_control::FrameType;
@@ -29,18 +32,19 @@ use crate::rate_control::FrameType;
 /// global model or turn.
 pub(crate) type GlobalModels = BTreeMap<(u64, u64), PairMotion>;
 
-/// The `(frame, reference)` pairs that level 2 searched, and the weight of the
-/// parameter bits in the last search of each: a frame stays in the plans of
-/// several mini-GOPs, and the same search finds the same model.
-pub(crate) type SearchedPairs = BTreeMap<(u64, u64), u64>;
+/// The `(frame, reference)` pairs that level 2 searched, cached by
+/// `(sad_per_bit, pred_context_key)`: a frame stays in the plans of several
+/// mini-GOPs, and the same search finds the same model whenever both bit weight
+/// and predicted-parameter context match.
+pub(crate) type SearchedPairs = BTreeMap<(u64, u64), (u64, u64)>;
 
 /// The motion of the content between a frame and a reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PairMotion {
-    /// The `ROTZOOM` `gm_params` of the global model.
+    /// The coded `gm_params` of the global model (`ROTZOOM` or `AFFINE`).
     pub(crate) model: Option<[i32; 6]>,
     /// Whether the content turns or zooms, with or without a model.
-    turns: bool,
+    pub(crate) turns: bool,
 }
 
 /// Whether the content of frame `display` turns or zooms against a reference.
@@ -80,19 +84,22 @@ pub(crate) const TRANS_MAX: i32 = 16383;
 /// The models of the frames of `plan`, in coding order, against their
 /// nearest past and future coded frames, or with `level` 2 by
 /// [`crate::global_motion_search`] against every coded frame whose source is
-/// held, weighing parameter bits by `sad_per_bit` (Q8); `coded_before` is the
-/// last frame coded before the plan. The motion search reads `sources` and
-/// skips the pairs that it `searched` before with the same `sad_per_bit`.
+/// held, weighing parameter bits by `sad_per_bit` (Q8) and coding context
+/// (`predict`, prior coded `GlobalModels`); `coded_before` is the last frame
+/// coded before the plan. The motion search reads `sources` and skips pairs
+/// already searched with the same `(sad_per_bit, pred_context_key)`.
 pub(crate) fn estimate(
     lookahead: &mut Lookahead,
     plan: &[GopFrame],
-    (coded_before, level, sad_per_bit): (Option<u64>, u8, u64),
+    (coded_before, level, sad_per_bit, predict): (Option<u64>, u8, u64, bool),
     sources: Sources<'_>,
+    prior: &GlobalModels,
     searched: &mut SearchedPairs,
 ) -> GlobalModels {
     let (cols, rows) = lookahead.grid();
     let block = lookahead.block_luma();
     let mut coded: Vec<u64> = coded_before.into_iter().collect();
+    let hints = collect_order_hints(plan, prior);
     let mut models = GlobalModels::new();
     let mut new_pairs = Vec::new();
     for frame in plan {
@@ -105,16 +112,23 @@ pub(crate) fn estimate(
         } else {
             nearest(&coded, display).collect()
         };
-        coded.push(display);
         if level >= 2 {
-            let pairs = references.into_iter().map(|reference| (display, reference));
-            new_pairs.extend(pairs.filter(|&(display, reference)| {
-                sources(display).is_some()
-                    && sources(reference).is_some()
-                    && searched.insert((display, reference), sad_per_bit) != Some(sad_per_bit)
-            }));
+            for reference in references {
+                if sources(display).is_some() && sources(reference).is_some() {
+                    let pred_bases =
+                        prediction_bases(frame, reference, &coded, &hints, prior, predict);
+                    let ctx_key = pred_context_hash(predict, &pred_bases);
+                    if searched.insert((display, reference), (sad_per_bit, ctx_key))
+                        != Some((sad_per_bit, ctx_key))
+                    {
+                        new_pairs.push((display, reference, pred_bases));
+                    }
+                }
+            }
+            coded.push(display);
             continue;
         }
+        coded.push(display);
         let Some(intra) = lookahead.intra(display).map(<[u32]>::to_vec) else {
             continue;
         };
@@ -123,15 +137,15 @@ pub(crate) fn estimate(
                 continue;
             };
             let pairs = pairs(motion, &intra, (cols, rows), block);
-            let frame = ((cols * block) as f64, (rows * block) as f64);
-            if let Some(model) = fit(pairs, frame, display ^ reference.rotate_left(32)) {
+            let frame_size = ((cols * block) as f64, (rows * block) as f64);
+            if let Some(model) = fit(&pairs, frame_size, display ^ reference.rotate_left(32)) {
                 models.insert((display, reference), model);
             }
         }
     }
     let lookahead = &*lookahead;
-    let found = lookahead.map(new_pairs, |(display, reference)| {
-        let model = crate::global_motion_search::estimate(
+    let found = lookahead.map(new_pairs, |(display, reference, pred_bases)| {
+        let pair_motion = crate::global_motion_search::estimate(
             lookahead.backend?,
             (sources(display)?, sources(reference)?),
             (
@@ -139,14 +153,109 @@ pub(crate) fn estimate(
                 lookahead.intra(display)?,
             ),
             ((cols, rows), block),
-            sad_per_bit,
-            display ^ reference.rotate_left(32),
+            (
+                &pred_bases,
+                sad_per_bit,
+                display ^ reference.rotate_left(32),
+            ),
         )?;
-        let (model, turns) = (Some(model), true);
-        Some(((display, reference), PairMotion { model, turns }))
+        Some(((display, reference), pair_motion))
     });
     models.extend(found.into_iter().flatten());
     models
+}
+
+/// Maps every frame display index in `plan` (and prior same-scene frames in
+/// `prior`) to its AV2 `OrderHint` (`RESTRICTED_ORDER_HINT` when restricted).
+fn collect_order_hints(plan: &[GopFrame], prior: &GlobalModels) -> BTreeMap<u64, u32> {
+    let mut hints = BTreeMap::new();
+    for frame in plan {
+        hints.insert(frame.display_index, frame.order_hint);
+    }
+    if let Some(first) = plan.first()
+        && first.order_hint != RESTRICTED_ORDER_HINT
+        && let Some(key_display) = first.display_index.checked_sub(u64::from(first.order_hint))
+    {
+        for &(f, r) in prior.keys() {
+            for d in [f, r] {
+                if d < first.display_index && !hints.contains_key(&d) {
+                    let oh = d
+                        .checked_sub(key_display)
+                        .and_then(|delta| u32::try_from(delta).ok())
+                        .unwrap_or(RESTRICTED_ORDER_HINT);
+                    hints.insert(d, oh);
+                }
+            }
+        }
+    }
+    hints
+}
+
+/// Legal `PrevGmParams` predictions (§ 5.18.9.1) for `(frame, reference)`
+/// excluding `FrameType::Switch`, `RESTRICTED_OH`, and `!predict`.
+fn prediction_bases(
+    frame: &GopFrame,
+    reference: u64,
+    coded: &[u64],
+    hints: &BTreeMap<u64, u32>,
+    prior: &GlobalModels,
+    predict: bool,
+) -> Vec<[i32; 6]> {
+    let mut bases = vec![IDENTITY];
+    if !predict || frame.switch.is_some() || frame.order_hint == RESTRICTED_ORDER_HINT {
+        return bases;
+    }
+    let Some(&ref_hint) = hints
+        .get(&reference)
+        .filter(|&&oh| oh != RESTRICTED_ORDER_HINT)
+    else {
+        return bases;
+    };
+    let hint_i32 = |d| {
+        hints
+            .get(&d)
+            .copied()
+            .filter(|&oh| oh != RESTRICTED_ORDER_HINT)
+            .and_then(|oh| i32::try_from(oh).ok())
+    };
+    for &our_display in coded {
+        if our_display == frame.display_index {
+            continue;
+        }
+        let Some(our_i32) = hint_i32(our_display) else {
+            continue;
+        };
+        for (&(_, their_display), pair) in prior.range((our_display, 0)..=(our_display, u64::MAX)) {
+            let Some(saved_params) = pair.model else {
+                continue;
+            };
+            let Some(their_i32) = hint_i32(their_display) else {
+                continue;
+            };
+            let base_dist = get_relative_dist(our_i32, their_i32);
+            if base_dist != 0
+                && let Some(pred) =
+                    base_prediction(frame.order_hint, ref_hint, (saved_params, base_dist))
+                && !bases.contains(&pred)
+            {
+                bases.push(pred);
+                if bases.len() >= 8 {
+                    return bases;
+                }
+            }
+        }
+    }
+    bases
+}
+
+fn pred_context_hash(predict: bool, bases: &[[i32; 6]]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(predict);
+    for params in bases {
+        for &v in params {
+            hash = (hash ^ u64::from(v.cast_unsigned())).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 /// A block centre and where its vector moves it, in luma samples.
@@ -190,40 +299,163 @@ pub(super) type Model = [f64; 6];
 /// `Default_Warp_Params`.
 pub(super) const IDENTITY: [i32; 6] = [0, 0, 1 << 16, 0, 0, 1 << 16];
 
-/// The [`GlobalModels`] entry that RANSAC over `pairs` of a `(width, height)`
-/// frame finds, if any; `seed` makes the sampling deterministic.
-fn fit(pairs: Vec<Pair>, (width, height): (f64, f64), seed: u64) -> Option<PairMotion> {
+/// The [`GlobalModels`] entry that stratified RANSAC + Huber IRLS over `pairs`
+/// of a `(width, height)` frame finds, if any; `seed` makes sampling deterministic.
+fn fit(pairs: &[Pair], (width, height): (f64, f64), seed: u64) -> Option<PairMotion> {
     let total = pairs.len();
+    let (inliers, turns) =
+        detect_consensus(pairs, (width, height), INLIER_SAMPLES, ITERATIONS, seed)?;
+    let model = irls_fit(&inliers, true, INLIER_SAMPLES)
+        .and_then(|models| models[0])
+        .filter(|_| inliers.len() * 100 >= total * MIN_INLIER_PERCENT)
+        .filter(|&m| linear_motion(m, width, height) >= MIN_CORNER_SAMPLES)
+        .and_then(quantize)
+        .filter(|params| *params != IDENTITY);
+    (model.is_some() || turns).then_some(PairMotion { model, turns })
+}
+
+/// Stratified quadrant consensus detecting `(rotzoom_inliers, turns)` where
+/// `turns` compares rotational/zoom inlier consensus against the best pure
+/// translation cluster independently of the 50% `MIN_INLIER_PERCENT` threshold.
+pub(super) fn detect_consensus(
+    pairs: &[Pair],
+    (width, height): (f64, f64),
+    radius: f64,
+    iterations: usize,
+    seed: u64,
+) -> Option<(Vec<Pair>, bool)> {
     let shift = |[x, y, u, v]: Pair| Some([1.0, 0.0, 0.0, 1.0, u - x, v - y]);
+    let buckets = quadrant_buckets(pairs, width, height);
     let mut next = sampler(seed);
     let shifted = select_inliers(
-        pairs.clone(),
+        pairs.to_vec(),
         1,
-        ITERATIONS,
+        iterations,
         |pairs| [shift(pairs[next(pairs.len())]), None],
-        INLIER_SAMPLES,
+        radius,
     )?;
     let mut next = sampler(seed);
     let inliers = select_inliers(
-        pairs,
+        pairs.to_vec(),
         1,
-        ITERATIONS,
+        iterations,
         |pairs| {
-            let (i, j) = (next(pairs.len()), next(pairs.len()));
-            [shift(pairs[i]), two_point(pairs[i], pairs[j])]
+            let (p0, p1) = draw_stratified_pair(pairs, &buckets, &mut next);
+            [shift(p0), two_point(p0, p1)]
         },
-        INLIER_SAMPLES,
+        radius,
     )?;
-    let model = least_squares(&inliers)?;
-    let corner = linear_motion(model, width, height);
-    let model = (inliers.len() * 100 >= total * MIN_INLIER_PERCENT && corner >= MIN_CORNER_SAMPLES)
-        .then(|| quantize(model))
-        .flatten()
-        .filter(|params| *params != IDENTITY);
+    let ls = irls_fit(&inliers, true, radius).and_then(|models| models[0]);
+    let corner = ls.map_or(0.0, |m| linear_motion(m, width, height));
     let turns = inliers.len() >= MIN_PAIRS
         && corner >= INLIER_SAMPLES
         && inliers.len() * 100 >= shifted.len() * MIN_TURN_PERCENT;
-    (model.is_some() || turns).then_some(PairMotion { model, turns })
+    Some((inliers, turns))
+}
+
+/// Buckets `pairs` into four frame quadrants `(right, bottom)` for stratified sampling.
+pub(super) fn quadrant_buckets(pairs: &[Pair], width: f64, height: f64) -> [Vec<usize>; 4] {
+    let (hx, hy) = (width * 0.5, height * 0.5);
+    let mut buckets: [Vec<usize>; 4] = Default::default();
+    for (i, &[x, y, ..]) in pairs.iter().enumerate() {
+        let q = usize::from(x >= hx) + 2 * usize::from(y >= hy);
+        buckets[q].push(i);
+    }
+    buckets
+}
+
+/// Draws up to `k` (`k <= 3`) indices preferring distinct populated quadrants.
+pub(super) fn draw_stratified(
+    pairs: &[Pair],
+    buckets: &[Vec<usize>; 4],
+    k: usize,
+    next: &mut impl FnMut(usize) -> usize,
+) -> [usize; 3] {
+    let non_empty: Vec<usize> = (0..4).filter(|&q| !buckets[q].is_empty()).collect();
+    let mut picked = [0usize; 3];
+    if non_empty.len() >= k {
+        let start = next(non_empty.len());
+        for (slot, dst) in picked.iter_mut().take(k).enumerate() {
+            let q = non_empty[(start + slot) % non_empty.len()];
+            *dst = buckets[q][next(buckets[q].len())];
+        }
+    } else {
+        for dst in picked.iter_mut().take(k) {
+            *dst = next(pairs.len());
+        }
+    }
+    picked
+}
+
+fn draw_stratified_pair(
+    pairs: &[Pair],
+    buckets: &[Vec<usize>; 4],
+    next: &mut impl FnMut(usize) -> usize,
+) -> (Pair, Pair) {
+    let [i, j, _] = draw_stratified(pairs, buckets, 2, next);
+    (pairs[i], pairs[j])
+}
+
+/// Weighted least-squares (`ROTZOOM` and `AFFINE`) with Huber IRLS passes.
+pub(super) fn irls_fit(pairs: &[Pair], rotzoom_only: bool, tau: f64) -> Option<[Option<Model>; 2]> {
+    let mut models = weighted_least_squares(pairs, None, rotzoom_only);
+    let idx = usize::from(!rotzoom_only);
+    let mut model = models[idx].or(models[0])?;
+    let mut weights = vec![1.0; pairs.len()];
+    for _ in 0..2 {
+        let [a, b, c, d, tx, ty] = model;
+        for (w, &[x, y, u, v]) in weights.iter_mut().zip(pairs) {
+            let err = (a * x + b * y + tx - u).hypot(c * x + d * y + ty - v);
+            *w = if err <= tau { 1.0 } else { tau / err };
+        }
+        models = weighted_least_squares(pairs, Some(&weights), rotzoom_only);
+        model = models[idx].or(models[0])?;
+    }
+    Some(models)
+}
+
+/// Weighted rotation-zoom (slot 0) and affine (slot 1) fits over `pairs`.
+pub(super) fn weighted_least_squares(
+    pairs: &[Pair],
+    weights: Option<&[f64]>,
+    rotzoom_only: bool,
+) -> [Option<Model>; 2] {
+    let w_at = |i: usize| weights.and_then(|w| w.get(i).copied()).unwrap_or(1.0);
+    let (mut sw, mut sx, mut sy, mut su, mut sv) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (i, &[x, y, u, v]) in pairs.iter().enumerate() {
+        let w = w_at(i);
+        (sw, sx, sy, su, sv) = (sw + w, sx + w * x, sy + w * y, su + w * u, sv + w * v);
+    }
+    if sw <= 0.0 {
+        return [None, None];
+    }
+    let (mx, my, mu, mv) = (sx / sw, sy / sw, su / sw, sv / sw);
+    let (mut sxx, mut sxy, mut syy, mut sxu, mut syu, mut sxv, mut syv) =
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (i, &[x, y, u, v]) in pairs.iter().enumerate() {
+        let w = w_at(i);
+        let (x, y, u, v) = (x - mx, y - my, u - mu, v - mv);
+        (sxx, sxy, syy) = (sxx + w * x * x, sxy + w * x * y, syy + w * y * y);
+        (sxu, syu, sxv, syv) = (
+            sxu + w * x * u,
+            syu + w * y * u,
+            sxv + w * x * v,
+            syv + w * y * v,
+        );
+    }
+    let model = |a, b, c, d| [a, b, c, d, mu - a * mx - b * my, mv - c * mx - d * my];
+    let den = sxx + syy;
+    let rotzoom = (den >= 1.0).then(|| {
+        let (a, c) = ((sxu + syv) / den, (syu - sxv) / den);
+        model(a, c, -c, a)
+    });
+    let det = sxx * syy - sxy * sxy;
+    let affine = (!rotzoom_only && det.abs() >= 1.0).then(|| {
+        let solve = |bx: f64, by: f64| ((bx * syy - by * sxy) / det, (by * sxx - bx * sxy) / det);
+        let ((a, b), (c, d)) = (solve(sxu, syu), solve(sxv, syv));
+        model(a, b, c, d)
+    });
+    [rotzoom, affine]
 }
 
 pub(super) fn linear_motion([a, b, c, d, ..]: Model, w: f64, h: f64) -> f64 {
@@ -299,31 +531,6 @@ fn two_point([x1, y1, u1, v1]: Pair, [x2, y2, u2, v2]: Pair) -> Option<Model> {
     Some([a, c, -c, a, u1 - a * x1 - c * y1, v1 + c * x1 - a * y1])
 }
 
-#[inline]
-pub(super) fn centroid(pairs: &[Pair]) -> Pair {
-    pairs
-        .iter()
-        .fold([-0.0; 4], |sum, p| std::array::from_fn(|i| sum[i] + p[i]))
-        .map(|s| s / pairs.len() as f64)
-}
-
-/// The least-squares rotation-zoom of `pairs`.
-fn least_squares(pairs: &[Pair]) -> Option<Model> {
-    let [mx, my, mu, mv] = centroid(pairs);
-    let (mut num_a, mut num_c, mut den) = (0.0, 0.0, 0.0);
-    for &[x, y, u, v] in pairs {
-        let (x, y, u, v) = (x - mx, y - my, u - mu, v - mv);
-        num_a += x * u + y * v;
-        num_c += y * u - x * v;
-        den += x * x + y * y;
-    }
-    if den < 1.0 {
-        return None;
-    }
-    let (a, c) = (num_a / den, num_c / den);
-    Some([a, c, -c, a, mu - a * mx - c * my, mv + c * mx - a * my])
-}
-
 /// A fitted model on the coded lattice, if its terms fit the coded ranges.
 pub(super) fn quantize([m2, m3, m4, m5, tx, ty]: Model) -> Option<[i32; 6]> {
     let steps = |value: f64, step: i32, max: i32| {
@@ -376,7 +583,7 @@ mod tests {
                 pairs.push([x, y, (u + shift).round(), (v - shift).round()]);
             }
         }
-        let params = fit(pairs, (256.0, 192.0), 7).unwrap().model.unwrap();
+        let params = fit(&pairs, (256.0, 192.0), 7).unwrap().model.unwrap();
         let step = |value: f64| (value * PREC / 64.0).round() as i32 * 64;
         assert!(
             (params[2] - (1 << 16) - step(a - 1.0)).abs() <= 64,
@@ -398,8 +605,8 @@ mod tests {
         let still: Vec<Pair> = (0..40)
             .map(|i| [f64::from(i) * 8.0, 4.0, f64::from(i) * 8.0, 4.0])
             .collect();
-        assert_eq!(fit(still[..8].to_vec(), (320.0, 8.0), 1), None);
-        assert_eq!(fit(still, (320.0, 8.0), 1), None);
+        assert_eq!(fit(&still[..8], (320.0, 8.0), 1), None);
+        assert_eq!(fit(&still, (320.0, 8.0), 1), None);
         let noise: Vec<Pair> = (0..40)
             .map(|i| {
                 let x = f64::from(i) * 8.0;
@@ -411,12 +618,12 @@ mod tests {
                 ]
             })
             .collect();
-        assert_eq!(fit(noise, (320.0, 8.0), 1), None);
+        assert_eq!(fit(&noise, (320.0, 8.0), 1), None);
         let pan: Vec<Pair> = (0..40)
             .map(|i| [f64::from(i) * 8.0, 4.0, f64::from(i) * 8.0 + 3.0, 2.0])
             .collect();
         assert_eq!(
-            fit(pan, (320.0, 8.0), 1),
+            fit(&pan, (320.0, 8.0), 1),
             None,
             "a pan is a translational vector"
         );
@@ -456,7 +663,7 @@ mod tests {
                 let (u, v) = (a * x + c * y + tx + near, a * y - c * x + ty);
                 [x, y, (u + far * dx).round(), (v - far * dy).round()]
             });
-            let found = fit(pairs.collect(), (352.0, 288.0), 3);
+            let found = fit(&pairs.collect::<Vec<_>>(), (352.0, 288.0), 3);
             let shown = found.map_or((false, false), |pair| (pair.model.is_some(), pair.turns));
             assert_eq!(
                 shown,

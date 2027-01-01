@@ -14,10 +14,10 @@ use super::refine;
 use super::{BlockCosts, FastMdInputs, single_inter_modes, tip_satd, trace_estimated};
 use crate::encoder_syntax::{
     Bawp, CompoundMode, CompoundModes, CompoundType, InterPrediction, IntraTileSyntax, LeafBlock,
-    MotionVector,
+    MotionVector, WarpModel,
 };
 use crate::intra_frame::SourceResidualCoder;
-use crate::mode_decision::{codable, luma_prediction_satd};
+use crate::mode_decision::{codable, luma_prediction_satd, warp_interintra_candidates};
 use crate::motion_search::MotionSearch;
 use crate::mvd_interp_search::{
     choose_compound_precision, mvd_choice_scored, rank_filters_fast, reselect_single_drl,
@@ -619,6 +619,7 @@ fn inter_shortlist(
             usize::from(inputs.preset.compound_refs).clamp(1, 2)
         };
         let mut refine_pool: [Option<CompoundRefineCandidate>; 2] = [None; 2];
+        let mut best_newnew: Option<(u64, u64, CompoundModes)> = None;
         for (r0, r1) in pairs {
             if bru_ref == Some(r0) || bru_ref == Some(r1) {
                 continue;
@@ -668,6 +669,15 @@ fn inter_shortlist(
                     (satd, 0),
                     6,
                 )?;
+                if cost < u64::MAX
+                    && comp.mode == CompoundMode::NewNew
+                    && comp.refs.0 != comp.refs.1
+                    && !comp.amvd
+                    && satd > (area >> 1)
+                    && best_newnew.is_none_or(|(c, ..)| cost < c)
+                {
+                    best_newnew = Some((cost, satd, CompoundModes { mvs, ..comp }));
+                }
                 if cost < u64::MAX
                     && satd > (area >> 2)
                     && matches!(
@@ -894,6 +904,34 @@ fn inter_shortlist(
             }
         }
 
+        if inputs.preset.compound_local_warp
+            && let Some((plain_cost, avg_satd, nn)) = best_newnew
+            && avg_satd > (area >> 1)
+        {
+            let local = CompoundModes {
+                local_warp: true,
+                filter: InterpolationFilter::EightTap,
+                optflow: false,
+                refinemv: false,
+                blend: CompoundType::default(),
+                ..nn
+            };
+            let pred = InterPrediction::Compound(local);
+            if codable(syntax.inter_mvs(leaf, pred).map_err(Into::into))?.is_some()
+                && let Some(local_satd) = luma_prediction_satd(syntax, leaf, pred)?
+            {
+                Slots::push_inter(
+                    &mut slots.best_comp,
+                    Some(&mut slots.second_comp),
+                    (syntax, motion, leaf, rate_scale),
+                    coder.trace.as_mut().map(|t| (t, lambda)),
+                    pred,
+                    (local_satd, plain_cost),
+                    7,
+                )?;
+            }
+        }
+
         if let Some(ScoredCandidate {
             satd: best_comp_satd,
             choice,
@@ -1016,7 +1054,7 @@ fn inter_shortlist(
     }
 
     if w.min(h) >= 8
-        && best_single_satd > area
+        && best_single_satd > area / 2
         && let Some((modes, cost)) = best_single
     {
         if inputs.preset.warp > 0 {
@@ -1026,12 +1064,46 @@ fn inter_shortlist(
                 .and_then(|x| *x)
                 .map_or(modes.mv, |(m, _)| m);
             let beat = slots.best_comp.map_or(cost, |comp| cost.min(comp.cost));
-            let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, beat), 1)?;
-            if let Some(&warp) = warps.first() {
+            let warps = crate::warp::search(
+                syntax,
+                motion,
+                leaf,
+                (rf, warp_mv, beat),
+                inputs.preset.warp,
+            )?;
+            let mut ii_warps = 0usize;
+            for warp in warps {
                 push_new(&mut slots, coder.trace.as_mut(), warp);
+                if inputs.preset.warp_interintra > 0
+                    && ii_warps < 2
+                    && let InterPrediction::Warp(wm) = warp.2
+                    && wm.model == WarpModel::Candidate
+                {
+                    let cands = warp_interintra_candidates(
+                        syntax,
+                        leaf,
+                        lambda,
+                        inputs.preset.warp_interintra,
+                        wm,
+                    )?;
+                    for pred in cands.into_iter().flatten() {
+                        if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
+                            Slots::push_inter(
+                                &mut slots.best_new,
+                                Some(&mut slots.second_new),
+                                (syntax, motion, leaf, rate_scale),
+                                coder.trace.as_mut().map(|t| (t, lambda)),
+                                pred,
+                                (satd, 0),
+                                6,
+                            )?;
+                        }
+                    }
+                    ii_warps += 1;
+                }
             }
         }
-        if syntax.allow_bawp() {
+        if best_single_satd > area && syntax.allow_bawp() {
             let scales: &[Option<bool>] = if fast_me == 0 {
                 &[None, Some(true), Some(false)]
             } else {
