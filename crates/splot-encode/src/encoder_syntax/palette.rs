@@ -206,7 +206,6 @@ impl IntraTileSyntax {
 
     /// The rate of `palette` with the `w x h` color `map`, with the rows of the
     /// tile as they stand and no color in the palette cache.
-    #[cfg(test)]
     pub(crate) fn palette_rate(
         &mut self,
         palette: &Palette,

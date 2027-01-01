@@ -28,6 +28,7 @@ use crate::kernels::motion::{Motion, block_sads, nine_sads};
 use crate::kernels::{encode_simd, intra_costs8x8, satd8x8_with};
 use crate::preset::PresetParams;
 use crate::rate_control::FrameType;
+use crate::screen::{FrameScreenClass, ScreenMap, classify_frame};
 
 /// The open-loop motion of `(frame, reference)` pairs of display indices.
 pub(crate) type OpenLoopMotion = BTreeMap<(u64, u64), Arc<FrameMotion>>;
@@ -101,6 +102,8 @@ struct Analysis {
     visibility: Vec<u32>,
     /// [`Activity::has_past`].
     has_past: bool,
+    screen_decision: Option<bool>,
+    screen_map: Option<ScreenMap>,
 }
 
 /// The last scene cut that is no flash so far.
@@ -125,6 +128,8 @@ pub(crate) struct Lookahead {
     fast_analysis: bool,
     /// Whether the frames are screen content.
     pub(crate) is_screen: bool,
+    /// Check fractional scroll only at unscaled coded resolution (`FirstPass` scales by 1/2).
+    check_frac_motion: bool,
     /// The preset's `bawp`.
     bawp: bool,
     /// Collect detailed MAD/UV region fade cues (skipped on unmatched fast_md >= 3).
@@ -188,6 +193,7 @@ impl Lookahead {
             pool,
             fast_analysis,
             is_screen: false,
+            check_frac_motion: config.resize_denominator.is_none(),
             bawp: preset.bawp,
             detailed_bawp: preset.bawp
                 && (preset.bawp_search > 0 || preset.fast_md.values().iter().any(|&v| v < 3)),
@@ -222,9 +228,42 @@ impl Lookahead {
         BLOCK << self.shift
     }
 
+    pub(crate) fn screen_map(&self, display_index: u64) -> Option<&ScreenMap> {
+        self.frame(display_index)
+            .and_then(|f| f.screen_map.as_ref())
+    }
+
+    pub(crate) fn screen_decision(&self, display_index: u64) -> Option<bool> {
+        self.frame(display_index).and_then(|f| f.screen_decision)
+    }
+
     /// Analyses `frame`, the frame after the last one pushed, and returns the
     /// change of the scene that it shows.
+    #[cfg(test)]
     pub(crate) fn push(&mut self, frame: &SourceFrame, display_index: u64) -> Option<SceneChange> {
+        self.push_with_screen(frame, display_index, None)
+    }
+
+    pub(crate) fn push_with_screen(
+        &mut self,
+        frame: &SourceFrame,
+        display_index: u64,
+        cached_screen: Option<(Option<bool>, ScreenMap)>,
+    ) -> Option<SceneChange> {
+        let (screen_decision, screen_map) = if self.is_screen {
+            let (decision, map) =
+                cached_screen.unwrap_or_else(|| classify_frame(self.backend, frame));
+            (decision, Some(map))
+        } else if let Some((decision, map)) = cached_screen {
+            (decision, Some(map))
+        } else {
+            (None, None)
+        };
+        let check_frac = self.check_frac_motion
+            && self.is_screen
+            && screen_map
+                .as_ref()
+                .is_some_and(|map| map.class == FrameScreenClass::ScreenPure);
         let (full, pyramid) = Pyramid::from_frame(self.backend, frame);
         let intra = self.intra_costs(pyramid.level(self.shift as usize));
         let regions = if self.bawp {
@@ -274,7 +313,27 @@ impl Lookahead {
                     }
                 }),
             has_past: (frame.activity.as_ref()).is_some_and(|activity| activity.has_past),
+            screen_decision,
+            screen_map,
         });
+        let change = self.detect_scene_change(display_index);
+        if check_frac
+            && let Some(previous) = display_index.checked_sub(1)
+            && change.as_ref().is_none_or(|c| c.kind == ChangeKind::Return)
+        {
+            let frac = self.has_dominant_frac_motion(display_index, previous);
+            if let Some(map) = self
+                .frames
+                .back_mut()
+                .and_then(|last| last.screen_map.as_mut())
+            {
+                map.frac_motion_dominant = frac;
+            }
+        }
+        change
+    }
+
+    fn detect_scene_change(&mut self, display_index: u64) -> Option<SceneChange> {
         let previous = display_index.checked_sub(1)?;
         let blocks = (self.cols * self.rows) as u64;
         let stands_out =
@@ -349,6 +408,107 @@ impl Lookahead {
         }
         let still = self.still_scene(display_index)?;
         Some(change(still..still, ChangeKind::Cut))
+    }
+
+    /// Checks up to 64 sampled textured blocks between `display_index` and
+    /// `previous` to see whether half-sample interpolation cuts moving SAD by
+    /// more than 12% over whole-sample alignment.
+    fn has_dominant_frac_motion(&self, display_index: u64, previous: u64) -> bool {
+        let (Some(cur_a), Some(prev_a)) = (self.frame(display_index), self.frame(previous)) else {
+            return false;
+        };
+        let (cur_full, prev_full) = (&cur_a.full, &prev_a.full);
+        let total = self.rows * self.cols;
+        let step = (total / 64).max(1);
+        let motion = self.motion.get(&(display_index, previous));
+        let (cur_lvl, prev_lvl) = (self.level(display_index), self.level(previous));
+        let mut moving = 0usize;
+        let mut int_sad_sum = 0u64;
+        let mut half_sad_sum = 0u64;
+        for idx in (0..total).step_by(step) {
+            if cur_a.intra.get(idx).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            let (col, row) = (idx % self.cols, idx / self.cols);
+            let (fx, fy) = (
+                (col * (BLOCK << self.shift)) as i32,
+                (row * (BLOCK << self.shift)) as i32,
+            );
+            let Some(src) = cur_full.block(fx, fy, BLOCK, BLOCK) else {
+                continue;
+            };
+            let zero_sad = prev_full.block(fx, fy, BLOCK, BLOCK).map_or(u32::MAX, |p| {
+                block_sad_u8((src, cur_full.stride), (p, prev_full.stride))
+            });
+            if zero_sad == 0 {
+                continue;
+            }
+            let mut seed = motion.and_then(|m| m.get(idx)).map_or((0i32, 0i32), |b| {
+                (b.mv.0 << self.shift, b.mv.1 << self.shift)
+            });
+            if motion.is_none()
+                && let (Some(cl), Some(pl)) = (cur_lvl, prev_lvl)
+                && let (Some(cs), Some(win)) = (
+                    cl.block((col * BLOCK) as i32, (row * BLOCK) as i32, BLOCK, BLOCK),
+                    pl.block(
+                        (col * BLOCK) as i32 - 4,
+                        (row * BLOCK) as i32 - 4,
+                        BLOCK + 8,
+                        BLOCK + 8,
+                    ),
+                )
+            {
+                let mut best = (u32::MAX, 0i32, 0i32);
+                for dy in -4..=4 {
+                    for dx in -4..=4 {
+                        let off = ((dy + 4) as usize) * pl.stride + (dx + 4) as usize;
+                        let s = block_sad_u8((cs, cl.stride), (&win[off..], pl.stride));
+                        if s < best.0 {
+                            best = (s, dx, dy);
+                        }
+                    }
+                }
+                seed = (best.1 << self.shift, best.2 << self.shift);
+            }
+            let mut best_int = (zero_sad, 0i32, 0i32);
+            let r = 1i32 << self.shift.saturating_sub(1);
+            for dy in seed.1 - r..=seed.1 + r {
+                for dx in seed.0 - r..=seed.0 + r {
+                    if let Some(p) = prev_full.block(fx + dx, fy + dy, BLOCK, BLOCK) {
+                        let s = block_sad_u8((src, cur_full.stride), (p, prev_full.stride));
+                        if s < best_int.0 {
+                            best_int = (s, dx, dy);
+                        }
+                    }
+                }
+            }
+            let mut best_half = best_int.0;
+            for hy in -1..=1 {
+                for hx in -1..=1 {
+                    if hx == 0 && hy == 0 {
+                        continue;
+                    }
+                    let (ax, ay) = (
+                        best_int.1 - i32::from(hx < 0),
+                        best_int.2 - i32::from(hy < 0),
+                    );
+                    let Some(p) = prev_full.block(fx + ax, fy + ay, BLOCK + 1, BLOCK + 1) else {
+                        continue;
+                    };
+                    let s = halfpel_sad_u8(
+                        (src, cur_full.stride),
+                        (p, prev_full.stride),
+                        hx != 0,
+                        hy != 0,
+                    );
+                    best_half = best_half.min(s);
+                }
+            }
+            moving += 1;
+            int_sad_sum += u64::from(best_int.0);
+            half_sad_sum += u64::from(best_half);
+        }
+        moving >= 8 && int_sad_sum > 0 && half_sad_sum * 100 < int_sad_sum * 75
     }
 
     /// The first frame of a still scene after a dissolve or a fade, which are bad
@@ -1099,6 +1259,48 @@ fn region_sums<S: fearless_simd::Simd>(simd: S, plane: &Plane, size: PlaneSize) 
         }
     }
     sums
+}
+
+fn block_sad_u8((src, ss): (&[u8], usize), (pred, ps): (&[u8], usize)) -> u32 {
+    let mut sad = 0u32;
+    for r in 0..BLOCK {
+        let s_row = &src[r * ss..r * ss + BLOCK];
+        let p_row = &pred[r * ps..r * ps + BLOCK];
+        for (&a, &b) in s_row.iter().zip(p_row) {
+            sad += u32::from(a.abs_diff(b));
+        }
+    }
+    sad
+}
+
+fn halfpel_sad_u8(
+    (src, ss): (&[u8], usize),
+    (pred, ps): (&[u8], usize),
+    hx: bool,
+    hy: bool,
+) -> u32 {
+    let mut sad = 0u32;
+    for r in 0..BLOCK {
+        let s_row = &src[r * ss..r * ss + BLOCK];
+        let p0 = &pred[r * ps..=r * ps + BLOCK];
+        let p1 = &pred[(r + 1) * ps..=(r + 1) * ps + BLOCK];
+        for c in 0..BLOCK {
+            let est = match (hx, hy) {
+                (true, false) => (u16::from(p0[c]) + u16::from(p0[c + 1]) + 1) >> 1,
+                (false, true) => (u16::from(p0[c]) + u16::from(p1[c]) + 1) >> 1,
+                _ => {
+                    (u16::from(p0[c])
+                        + u16::from(p0[c + 1])
+                        + u16::from(p1[c])
+                        + u16::from(p1[c + 1])
+                        + 2)
+                        >> 2
+                }
+            } as u8;
+            sad += u32::from(s_row[c].abs_diff(est));
+        }
+    }
+    sad
 }
 
 /// Maps `items` in input order, using `pool` when there is one and more than

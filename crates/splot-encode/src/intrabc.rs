@@ -22,6 +22,7 @@ use crate::mode_decision::leaf_rect;
 use crate::padded_source::Source;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda, RdCost};
+use crate::screen::FrameScreenClass;
 use crate::tile_writer::{LeafChoice, Result};
 use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::IntrabcRefMvs;
@@ -625,13 +626,117 @@ impl BvSearch {
             score,
         ))
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LumaPlane<'a> {
+    Eight(&'a [u8], usize),
+    Ten(&'a [u16], usize),
+}
+
+pub(crate) trait IntrabcSample: ReconSample {
+    fn luma_plane(luma: &[Self], stride: usize) -> LumaPlane<'_>;
+}
+
+impl IntrabcSample for u8 {
+    fn luma_plane(luma: &[Self], stride: usize) -> LumaPlane<'_> {
+        LumaPlane::Eight(luma, stride)
+    }
+}
+
+impl IntrabcSample for u16 {
+    fn luma_plane(luma: &[Self], stride: usize) -> LumaPlane<'_> {
+        LumaPlane::Ten(luma, stride)
+    }
+}
+
+impl BvSearch {
+    fn is_uniform_plane(&self, plane: LumaPlane<'_>, at: (usize, usize), small: bool) -> bool {
+        match plane {
+            LumaPlane::Eight(s, st) => self.is_uniform((s, st), at, small),
+            LumaPlane::Ten(s, st) => self.is_uniform((s, st), at, small),
+        }
+    }
+
+    fn ensure_prev4_plane(&self, plane: LumaPlane<'_>) -> &[u32] {
+        match plane {
+            LumaPlane::Eight(s, st) => self.ensure_prev4(s, st),
+            LumaPlane::Ten(s, st) => self.ensure_prev4(s, st),
+        }
+    }
+
+    fn ensure_shifted_plane(
+        &self,
+        plane: LumaPlane<'_>,
+        small: bool,
+        grad: bool,
+        shift: u32,
+    ) -> &[u32] {
+        match (plane, small, grad) {
+            (LumaPlane::Eight(s, st), false, false) => {
+                self.ensure_shifted::<_, SIDE, false>(s, st, shift)
+            }
+            (LumaPlane::Ten(s, st), false, false) => {
+                self.ensure_shifted::<_, SIDE, false>(s, st, shift)
+            }
+            (LumaPlane::Eight(s, st), true, false) => {
+                self.ensure_shifted::<_, SMALL_SIDE, false>(s, st, shift)
+            }
+            (LumaPlane::Ten(s, st), true, false) => {
+                self.ensure_shifted::<_, SMALL_SIDE, false>(s, st, shift)
+            }
+            (LumaPlane::Eight(s, st), false, true) => {
+                self.ensure_shifted::<_, SIDE, true>(s, st, shift)
+            }
+            (LumaPlane::Ten(s, st), false, true) => {
+                self.ensure_shifted::<_, SIDE, true>(s, st, shift)
+            }
+            (LumaPlane::Eight(s, st), true, true) => {
+                self.ensure_shifted::<_, SMALL_SIDE, true>(s, st, shift)
+            }
+            (LumaPlane::Ten(s, st), true, true) => {
+                self.ensure_shifted::<_, SMALL_SIDE, true>(s, st, shift)
+            }
+        }
+    }
+
+    fn copy_metric_plane(
+        &self,
+        plane: LumaPlane<'_>,
+        rect: (usize, usize, usize, usize),
+        valid: &dyn Fn([i32; 2]) -> bool,
+        step: (i64, i64),
+        dc_invariant: bool,
+    ) -> Option<([i32; 2], u64)> {
+        match (plane, dc_invariant) {
+            (LumaPlane::Eight(s, st), false) => copy_cost(self.backend, (s, st), rect, valid, step),
+            (LumaPlane::Ten(s, st), false) => copy_cost(self.backend, (s, st), rect, valid, step),
+            (LumaPlane::Eight(s, st), true) => {
+                copy_dc_sse(self.backend, (s, st), rect, valid, step)
+            }
+            (LumaPlane::Ten(s, st), true) => copy_dc_sse(self.backend, (s, st), rect, valid, step),
+        }
+    }
 
     /// Multi-seed whole-sample search collecting up to `max_seeds` distinct-region
     /// candidates across spatial/BVP seeds, exact hashes, shifted/gradient fallbacks,
     /// and a compact `+-2` diamond polish of the top seeds.
-    pub(crate) fn search_candidates<T: ReconSample>(
+    pub(crate) fn search_candidates<T: IntrabcSample>(
         &self,
         (luma, stride): (&[T], usize),
+        rect: (usize, usize, usize, usize),
+        valid: &dyn Fn([i32; 2]) -> bool,
+        opts: (bool, usize, bool),
+        rd: (&[MotionVector], Lambda, u32),
+        tol_bd: u64,
+    ) -> Vec<([i32; 2], u64)> {
+        self.search_candidates_slices(T::luma_plane(luma, stride), rect, valid, opts, rd, tol_bd)
+    }
+
+    #[inline(never)]
+    fn search_candidates_slices(
+        &self,
+        plane: LumaPlane<'_>,
         (x, y, w, h): (usize, usize, usize, usize),
         valid: &dyn Fn([i32; 2]) -> bool,
         (small, max_seeds, force_integer_mv): (bool, usize, bool),
@@ -647,9 +752,8 @@ impl BvSearch {
         }
         .cost(lambda);
         let score = |mv, sse| approx_bv_rd(mv, sse, refs, lambda);
-        let cost = |dy: i64, dx: i64| {
-            copy_cost(self.backend, (luma, stride), (x, y, w, h), valid, (dy, dx))
-        };
+        let cost =
+            |dy: i64, dx: i64| self.copy_metric_plane(plane, (x, y, w, h), valid, (dy, dx), false);
         let mut pool = SeedPool::new(max_seeds);
         let _ = force_integer_mv;
         let ref_sse_cap = ((w * h) as u64).saturating_mul(256 << (shift.saturating_sub(4) * 2));
@@ -671,7 +775,7 @@ impl BvSearch {
                              limits: (usize, usize, u128),
                              sse_cap: u64| {
             let (ax, ay) = (x + ox, y + oy);
-            if ax >= cols || ay >= rows || self.is_uniform((luma, stride), (ax, ay), is_small) {
+            if ax >= cols || ay >= rows || self.is_uniform_plane(plane, (ax, ay), is_small) {
                 return false;
             }
             Self::scan_chain_with(
@@ -690,7 +794,7 @@ impl BvSearch {
             )
         };
         if w < SIDE || h < SIDE {
-            let prev4 = self.ensure_prev4(luma, stride);
+            let prev4 = self.ensure_prev4_plane(plane);
             if w >= SMALL_SIDE && h >= SMALL_SIDE {
                 for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
                     for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
@@ -725,7 +829,7 @@ impl BvSearch {
                 );
             }
             if pool.best_sse().is_none_or(|s| s > tol_bd) && w >= SMALL_SIDE && h >= SMALL_SIDE {
-                let prev4_q = self.ensure_shifted::<_, SMALL_SIDE, false>(luma, stride, shift);
+                let prev4_q = self.ensure_shifted_plane(plane, true, false, shift);
                 for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
                     for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
                         if collect_exact(
@@ -743,7 +847,7 @@ impl BvSearch {
                     }
                 }
                 if pool.best_sse().is_none_or(|s| s > tol_bd) {
-                    let prev4_g = self.ensure_shifted::<_, SMALL_SIDE, true>(luma, stride, shift);
+                    let prev4_g = self.ensure_shifted_plane(plane, true, true, shift);
                     for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
                         for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
                             if collect_exact(
@@ -773,8 +877,7 @@ impl BvSearch {
                 (MAX_SCAN, MAX_CANDIDATES, min_score),
                 u64::MAX,
             );
-            if !exact_done
-                && (w > SIDE || h > SIDE || self.is_uniform((luma, stride), (x, y), false))
+            if !exact_done && (w > SIDE || h > SIDE || self.is_uniform_plane(plane, (x, y), false))
             {
                 let probes = hash_probes(w, h);
                 for &(ox, oy) in &probes {
@@ -796,7 +899,7 @@ impl BvSearch {
                 }
             }
             if pool.best_sse().is_none_or(|s| s > tol_bd) {
-                let prev8_q = self.ensure_shifted::<_, SIDE, false>(luma, stride, shift);
+                let prev8_q = self.ensure_shifted_plane(plane, false, false, shift);
                 collect_exact(
                     &mut pool,
                     prev8_q,
@@ -808,7 +911,7 @@ impl BvSearch {
                     max_coarse_sse,
                 );
                 if pool.best_sse().is_none_or(|s| s > tol_bd) {
-                    let prev8_g = self.ensure_shifted::<_, SIDE, true>(luma, stride, shift);
+                    let prev8_g = self.ensure_shifted_plane(plane, false, true, shift);
                     collect_exact(
                         &mut pool,
                         prev8_g,
@@ -834,9 +937,29 @@ impl BvSearch {
 
     /// Searches the DC-invariant gradient hash chain returning up to 2
     /// distinct-region brightness-shifted copies for § 7.13.3.26 `morph_pred`.
-    pub(crate) fn search_morph_candidates<T: ReconSample>(
+    pub(crate) fn search_morph_candidates<T: IntrabcSample>(
         &self,
         (luma, stride): (&[T], usize),
+        rect: (usize, usize, usize, usize),
+        valid: &dyn Fn([i32; 2]) -> bool,
+        small: bool,
+        shift: u32,
+        price: Option<(&[MotionVector], Lambda)>,
+    ) -> Vec<([i32; 2], u64)> {
+        self.search_morph_candidates_slices(
+            T::luma_plane(luma, stride),
+            rect,
+            valid,
+            small,
+            shift,
+            price,
+        )
+    }
+
+    #[inline(never)]
+    fn search_morph_candidates_slices(
+        &self,
+        plane: LumaPlane<'_>,
         (x, y, w, h): (usize, usize, usize, usize),
         valid: &dyn Fn([i32; 2]) -> bool,
         small: bool,
@@ -856,18 +979,17 @@ impl BvSearch {
             .cost(l)
         });
         let score = |mv, s| price.map_or_else(|| u128::from(s), |(r, l)| approx_bv_rd(mv, s, r, l));
-        let cost = |dy: i64, dx: i64| {
-            copy_dc_sse(self.backend, (luma, stride), (x, y, w, h), valid, (dy, dx))
-        };
+        let cost =
+            |dy: i64, dx: i64| self.copy_metric_plane(plane, (x, y, w, h), valid, (dy, dx), true);
         let (prev, cols, rows) = if is_small {
             (
-                self.ensure_shifted::<_, SMALL_SIDE, true>(luma, stride, shift),
+                self.ensure_shifted_plane(plane, true, true, shift),
                 self.columns4,
                 self.rows4,
             )
         } else {
             (
-                self.ensure_shifted::<_, SIDE, true>(luma, stride, shift),
+                self.ensure_shifted_plane(plane, false, true, shift),
                 self.columns,
                 self.rows,
             )
@@ -879,7 +1001,7 @@ impl BvSearch {
             if probes[..i].contains(&(ox, oy)) || ax >= cols || ay >= rows {
                 continue;
             }
-            if !self.is_uniform((luma, stride), (ax, ay), is_small)
+            if !self.is_uniform_plane(plane, (ax, ay), is_small)
                 && Self::scan_chain_with(
                     prev,
                     cols,
@@ -903,7 +1025,7 @@ impl BvSearch {
     /// copy of `(x, y, w, h)` for § 7.13.3.26 `morph_pred`, scored by
     /// mean-removed squared error.
     #[cfg(test)]
-    pub(crate) fn search_morph<T: ReconSample>(
+    pub(crate) fn search_morph<T: IntrabcSample>(
         &self,
         luma: (&[T], usize),
         rect: (usize, usize, usize, usize),
@@ -1411,6 +1533,7 @@ struct MorphEvalCtx<'a> {
     drl_bits: u8,
 }
 
+#[inline(never)]
 fn eval_morph_candidates(
     syntax: &mut IntraTileSyntax,
     ctx: MorphEvalCtx<'_>,
@@ -1480,7 +1603,7 @@ fn eval_morph_candidates(
         let Some(seed) = seed_opt else {
             continue;
         };
-        let mut best_cand = syntax
+        let best_cand = syntax
             .samples
             .bv_morph_eval(rect, [seed.row, seed.col], avail)?;
         if let Some(ref c) = best_cand
@@ -1502,18 +1625,18 @@ fn eval_morph_candidates(
                     if mj < best_j {
                         best_j = mj;
                         best_bv = mbv;
-                        best_cand = Some(mc);
                     }
                 }
             }
             if subpel && !force_integer_mv && rect.2 * rect.3 <= 4096 {
+                let base_sse = syntax
+                    .samples
+                    .bv_sse(rect, [best_bv.row, best_bv.col])?
+                    .unwrap_or(u64::MAX);
                 let refined = syntax.samples.bv_refine_rd(
                     rect,
                     &morph_valid,
-                    (
-                        [best_bv.row, best_bv.col],
-                        best_cand.map_or(0, |x| x.morph_sse),
-                    ),
+                    ([best_bv.row, best_bv.col], base_sse),
                     Some((refs, lambda, Bits::whole(1))),
                     1,
                 )?;
@@ -1552,11 +1675,156 @@ fn eval_morph_candidates(
     Ok(())
 }
 
+#[inline(never)]
+fn intrabc_choices_natural(
+    syntax: &mut IntraTileSyntax,
+    search: &BvSearch,
+    leaf: &LeafBlock,
+    vectors: &IntrabcVectors,
+    (small, subpel, morph, drl_bits): (bool, bool, bool, u8),
+    lambda: Lambda,
+    out: &mut Vec<LeafChoice>,
+) -> Result<()> {
+    let rect = leaf_rect(leaf)?;
+    let (_, _, w, h) = rect;
+    if !small && (w < SIDE || h < SIDE) {
+        return Ok(());
+    }
+    let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
+    let refs = syntax.intrabc_stack(leaf)?;
+    let price = (drl_bits > 0).then_some((&refs[..], lambda));
+    let mut cands: Vec<(MotionVector, usize)> = Vec::with_capacity(5);
+    let push_bv = |syntax: &mut IntraTileSyntax,
+                   cands: &mut Vec<(MotionVector, usize)>,
+                   bv: MotionVector|
+     -> Result<()> {
+        if cands.iter().all(|&(seen, _)| seen != bv)
+            && let Some(drl) = resolve_drl(syntax, leaf, bv, &refs, drl_bits > 0)?
+        {
+            cands.push((bv, drl));
+        }
+        Ok(())
+    };
+    let mut hash_exact = false;
+    let mut hash_seed = None;
+    if let Some(mut best) = syntax
+        .samples
+        .bv_search(search, rect, &valid, small, price)?
+    {
+        hash_exact = best.1 == 0;
+        hash_seed = Some(best.0);
+        let whole = best.0;
+        if subpel && best.1 != 0 {
+            best = syntax.samples.bv_refine(rect, &valid, best)?;
+        }
+        let ([row, col], _) = best;
+        #[cfg(test)]
+        let [row, col] = quarter_moved([row, col], &valid);
+        push_bv(syntax, &mut cands, MotionVector { row, col })?;
+        if subpel && best.0 != whole {
+            push_bv(
+                syntax,
+                &mut cands,
+                MotionVector {
+                    row: whole[0],
+                    col: whole[1],
+                },
+            )?;
+        }
+    }
+    let mut best_ref: Option<(u128, MotionVector, usize)> = None;
+    if drl_bits > 0 {
+        for (idx, &bv) in refs.iter().enumerate() {
+            if !vectors.valid(bv)
+                || refs[..idx].contains(&bv)
+                || cands.first().is_some_and(|&(hash_bv, _)| hash_bv == bv)
+            {
+                continue;
+            }
+            let Some(sse) = syntax.samples.bv_sse(rect, [bv.row, bv.col])? else {
+                continue;
+            };
+            let Some(rate) = intrabc_bv_rate(syntax, leaf, bv, idx, &refs)? else {
+                continue;
+            };
+            let j = RdCost {
+                distortion: sse,
+                rate,
+            }
+            .cost(lambda);
+            if best_ref.is_none_or(|(best_j, ..)| j < best_j) {
+                best_ref = Some((j, bv, idx));
+            }
+        }
+    }
+    let area_sse_ok = best_ref.is_some_and(|(j, ..)| j == 0);
+    if drl_bits > 0
+        && !hash_exact
+        && !area_sse_ok
+        && (small || (w >= SIDE && h >= SIDE))
+        && let Some(mut best) =
+            syntax
+                .samples
+                .bv_step_search(search, rect, &valid, (&refs, lambda), hash_seed)?
+    {
+        let whole = best.0;
+        if subpel && best.1 != 0 {
+            best = syntax.samples.bv_refine(rect, &valid, best)?;
+        }
+        for [row, col] in [best.0, whole] {
+            let bv = MotionVector { row, col };
+            if best_ref.is_none_or(|(_, rbv, _)| rbv != bv) {
+                push_bv(syntax, &mut cands, bv)?;
+            }
+            if !subpel || best.0 == whole {
+                break;
+            }
+        }
+    }
+    for &(bv, drl) in &cands {
+        push_intrabc_mode(bv, drl, false, out);
+    }
+    if let Some((_, bv, drl)) = best_ref {
+        push_intrabc_mode(bv, drl, false, out);
+    }
+    if morph && syntax.intrabc_morph_coded() {
+        for &(bv, drl) in &cands {
+            if vectors.morph_valid(bv) {
+                push_intrabc_mode(bv, drl, true, out);
+            }
+        }
+        if let Some((_, bv, drl)) = best_ref
+            && vectors.morph_valid(bv)
+        {
+            push_intrabc_mode(bv, drl, true, out);
+        }
+        if !hash_exact
+            && let Some(([row, col], _)) = syntax.samples.bv_search_morph(
+                search,
+                rect,
+                &|[row, col]| {
+                    let bv = MotionVector { row, col };
+                    vectors.valid(bv) && vectors.morph_valid(bv)
+                },
+                small,
+                price,
+            )?
+        {
+            let bv = MotionVector { row, col };
+            if let Some(drl) = resolve_drl(syntax, leaf, bv, &refs, drl_bits > 0)? {
+                push_intrabc_mode(bv, drl, true, out);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Appends the IntraBC candidates of `leaf` in a frame whose block hashes
 /// `coder` holds into `out`: up to top-2 refined whole/subpel distinct-region
 /// multi-seed matches, zero-BVD DRL references when `drl_bits > 0`, whole-pel
 /// `step_search` when no near-exact match exists, and causal `CurrFrame`
 /// template-OLS `morph_pred = 1` candidates when gated cleanly.
+#[inline(never)]
 pub(crate) fn intrabc_choices(
     syntax: &mut IntraTileSyntax,
     coder: &SourceResidualCoder<'_>,
@@ -1571,6 +1839,19 @@ pub(crate) fn intrabc_choices(
     let Some(vectors) = syntax.intrabc_vectors(leaf) else {
         return Ok(());
     };
+    if (!subpel && !morph)
+        || (!coder.allow_screen_content_tools && coder.screen_class == FrameScreenClass::Natural)
+    {
+        return intrabc_choices_natural(
+            syntax,
+            search,
+            leaf,
+            &vectors,
+            (small, subpel, morph, drl_bits),
+            lambda,
+            out,
+        );
+    }
     let rect = leaf_rect(leaf)?;
     let (_, _, w, h) = rect;
     if !small && (w < SIDE || h < SIDE) {

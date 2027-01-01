@@ -411,43 +411,7 @@ impl TrialCoder<'_, '_> {
             };
             self.estimate = prev_estimate;
             if !pal_sizes.is_empty() {
-                let mut candidates = vec![choice];
-                let (cache, cache_len) = if self.preset.palette_rdo {
-                    self.syntax.palette_cache(leaf)
-                } else {
-                    ([0; crate::encoder_syntax::PALETTE_COLORS * 2], 0)
-                };
-                for &size in pal_sizes {
-                    if self.preset.palette_rdo {
-                        let pals = self.coder.palette.palette_with_cache(
-                            size,
-                            &cache[..cache_len],
-                            self.lambda,
-                            self.coder.bit_depth,
-                        );
-                        for pal in pals {
-                            let pal_choice = LeafChoice::largest(IntraModes {
-                                palette: Some(pal),
-                                ..IntraModes::DC
-                            });
-                            if !candidates.contains(&pal_choice) {
-                                self.coder
-                                    .palette
-                                    .map_rd(leaf, &pal, self.syntax, self.lambda)?;
-                                candidates.push(pal_choice);
-                            }
-                        }
-                    } else if let Some(pal) = self.coder.palette.palette(size) {
-                        let pal_choice = LeafChoice::largest(IntraModes {
-                            palette: Some(pal),
-                            ..IntraModes::DC
-                        });
-                        if !candidates.contains(&pal_choice) {
-                            candidates.push(pal_choice);
-                        }
-                    }
-                }
-                choice = self.best(leaf, candidates, LUMA, start)?;
+                choice = self.choose_palette(leaf, pal_sizes, choice, start)?;
             }
             if (self.preset.fsc || self.preset.idtx_intra) && self.syntax.fsc_allowed(leaf) {
                 let fsc = LeafChoice::largest(IntraModes {
@@ -719,6 +683,50 @@ impl TrialCoder<'_, '_> {
         }
         self.syntax.restore(start)?;
         Ok(best_choice)
+    }
+
+    #[inline(never)]
+    fn choose_palette(
+        &mut self,
+        leaf: &LeafBlock,
+        pal_sizes: &[usize],
+        choice: LeafChoice,
+        start: &SyntaxSnapshot,
+    ) -> Result<LeafChoice> {
+        let mut candidates = vec![choice];
+        let (cache, cache_len) = if self.preset.palette_rdo {
+            self.syntax.palette_cache(leaf)
+        } else {
+            ([0; crate::encoder_syntax::PALETTE_COLORS * 2], 0)
+        };
+        for &size in pal_sizes {
+            if self.preset.palette_rdo {
+                let pals = self.coder.palette.palette_with_cache(
+                    size,
+                    &cache[..cache_len],
+                    self.lambda,
+                    self.coder.bit_depth,
+                );
+                for pal in pals {
+                    let pal_choice = LeafChoice::largest(IntraModes {
+                        palette: Some(pal),
+                        ..IntraModes::DC
+                    });
+                    if !candidates.contains(&pal_choice) {
+                        candidates.push(pal_choice);
+                    }
+                }
+            } else if let Some(pal) = self.coder.palette.palette(size) {
+                let pal_choice = LeafChoice::largest(IntraModes {
+                    palette: Some(pal),
+                    ..IntraModes::DC
+                });
+                if !candidates.contains(&pal_choice) {
+                    candidates.push(pal_choice);
+                }
+            }
+        }
+        self.best(leaf, candidates, LUMA, start)
     }
 }
 

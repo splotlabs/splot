@@ -521,6 +521,8 @@ pub struct KeyFrameTxParams {
     /// `allow_bawp` (§ 5.18.2) of an inter frame whose sequence enables BAWP;
     /// a key frame ignores it.
     pub allow_bawp: bool,
+    /// `allow_screen_content_tools` (§ 5.18.3.3) when `seq_force_screen_content_tools == 2`.
+    pub allow_screen_content_tools: bool,
     /// `long_term_id_plus_1` of a key frame (§ 5.18.2), below
     /// `1 << long_term_frame_id_bits`; `0` gives it no long-term id.
     pub long_term_id_plus_1: u32,
@@ -565,6 +567,7 @@ impl Default for KeyFrameTxParams {
             disable_cross_frame_cdf_init: false,
             choose_primary_ref_frame: false,
             allow_bawp: true,
+            allow_screen_content_tools: true,
             long_term_id_plus_1: 0,
             qm_levels: None,
             segment_qm: None,
@@ -1430,9 +1433,9 @@ pub(super) fn write_intra_frame_tail(
     }
     let screen = &seq.screen_content;
     if screen.seq_force_screen_content_tools == 2 {
-        w.write_flag(true)?; // allow_screen_content_tools
-        if screen.seq_force_integer_mv == 2 {
-            w.write_flag(false)?; // force_integer_mv
+        w.write_flag(tx.allow_screen_content_tools)?;
+        if tx.allow_screen_content_tools && screen.seq_force_integer_mv == 2 {
+            w.write_flag(false)?;
         }
     }
     let inter = &seq.inter;

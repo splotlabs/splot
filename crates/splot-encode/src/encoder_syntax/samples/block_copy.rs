@@ -13,8 +13,8 @@ use super::source::{LumaRect, luma};
 use super::{NO_SOURCE, Result, Samples, Strided, TileSamples, dims, front, rule};
 use crate::encoder_syntax::MotionVector;
 use crate::frame::by_depth;
-use crate::intrabc::morph::{MorphCandidate, morph_template_fit};
-use crate::intrabc::{BvSearch, approx_bvd_bits, copy_cost, step_search};
+use crate::intrabc::morph::{MorphCandidate, MorphSample, morph_template_fit};
+use crate::intrabc::{BvSearch, IntrabcSample, approx_bvd_bits, copy_cost, step_search};
 use crate::kernels::kernels;
 use crate::rd::{Bits, Lambda, RdCost};
 
@@ -35,7 +35,7 @@ const NEIGHBOURS: [[i32; 2]; 8] = [
     [1, 1],
 ];
 
-impl<T: ReconSample> TileSamples<T> {
+impl<T: ReconSample + IntrabcSample + MorphSample> TileSamples<T> {
     /// [`BvSearch::search`] for the luma `rect`, by the squared error alone or
     /// with the rate against the reference vectors of `price`.
     pub(crate) fn bv_search(
@@ -139,56 +139,13 @@ impl<T: ReconSample> TileSamples<T> {
         &mut self,
         rect: LumaRect,
         valid: &dyn Fn([i32; 2]) -> bool,
-        mut best: BlockCopy,
+        best: BlockCopy,
         price: Option<(&[MotionVector], Lambda, Bits)>,
         max_step_depth: u8,
     ) -> Result<BlockCopy> {
-        let score = |mv: [i32; 2], sse: u64| match price {
-            Some((refs, lambda, precision_overhead)) => {
-                let bvd = refs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &r)| {
-                        approx_bvd_bits(
-                            MotionVector {
-                                row: mv[0],
-                                col: mv[1],
-                            },
-                            r,
-                        ) + (i as u32) * 2
-                    })
-                    .min()
-                    .unwrap_or(8);
-                let frac = if (mv[0] | mv[1]) & 7 != 0 {
-                    precision_overhead
-                } else {
-                    Bits::default()
-                };
-                RdCost {
-                    distortion: sse,
-                    rate: Bits::whole(bvd) + frac,
-                }
-                .cost(lambda)
-            }
-            None => u128::from(sse),
-        };
-        let mut best_j = score(best.0, best.1);
-        let depth = usize::from(max_step_depth).min(SUBPEL_STEPS.len());
-        for &step in &SUBPEL_STEPS[..depth] {
-            let center = best.0;
-            for [dy, dx] in NEIGHBOURS {
-                let mv = [center[0] + dy * step, center[1] + dx * step];
-                if valid(mv) {
-                    let sse = self.subpel_sse(rect, mv)?;
-                    let j = score(mv, sse);
-                    if j < best_j {
-                        best_j = j;
-                        best = (mv, sse);
-                    }
-                }
-            }
-        }
-        Ok(best)
+        refine_rd_loop(valid, best, price, max_step_depth, &mut |mv| {
+            self.subpel_sse(rect, mv)
+        })
     }
 
     /// `best` or the vector with the lowest squared error of a half-sample and
@@ -286,6 +243,61 @@ impl<T: ReconSample> TileSamples<T> {
         let (luma, stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
         Ok((luma, stride))
     }
+}
+
+fn refine_rd_loop(
+    valid: &dyn Fn([i32; 2]) -> bool,
+    mut best: BlockCopy,
+    price: Option<(&[MotionVector], Lambda, Bits)>,
+    max_step_depth: u8,
+    sse_at: &mut dyn FnMut([i32; 2]) -> Result<u64>,
+) -> Result<BlockCopy> {
+    let score = |mv: [i32; 2], sse: u64| match price {
+        Some((refs, lambda, precision_overhead)) => {
+            let bvd = refs
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| {
+                    approx_bvd_bits(
+                        MotionVector {
+                            row: mv[0],
+                            col: mv[1],
+                        },
+                        r,
+                    ) + (i as u32) * 2
+                })
+                .min()
+                .unwrap_or(8);
+            let frac = if (mv[0] | mv[1]) & 7 != 0 {
+                precision_overhead
+            } else {
+                Bits::default()
+            };
+            RdCost {
+                distortion: sse,
+                rate: Bits::whole(bvd) + frac,
+            }
+            .cost(lambda)
+        }
+        None => u128::from(sse),
+    };
+    let mut best_j = score(best.0, best.1);
+    let depth = usize::from(max_step_depth).min(SUBPEL_STEPS.len());
+    for &step in &SUBPEL_STEPS[..depth] {
+        let center = best.0;
+        for [dy, dx] in NEIGHBOURS {
+            let mv = [center[0] + dy * step, center[1] + dx * step];
+            if valid(mv) {
+                let sse = sse_at(mv)?;
+                let j = score(mv, sse);
+                if j < best_j {
+                    best_j = j;
+                    best = (mv, sse);
+                }
+            }
+        }
+    }
+    Ok(best)
 }
 
 fn subpel_predict<'a, T: ReconSample>(

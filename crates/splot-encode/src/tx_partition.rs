@@ -461,11 +461,11 @@ impl ResidualCoder for SubBlockCutoff<'_, '_> {
 
     fn palette_map(
         &mut self,
-        samples: &crate::encoder_syntax::Samples,
+        syntax: &mut IntraTileSyntax,
         leaf: &LeafBlock,
         palette: &crate::encoder_syntax::Palette,
     ) -> Result<&[u8]> {
-        self.inner.palette_map(samples, leaf, palette)
+        self.inner.palette_map(syntax, leaf, palette)
     }
 }
 

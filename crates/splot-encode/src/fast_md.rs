@@ -394,7 +394,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
     } = tile;
     coder
         .fast_zero_cache
-        .set_screen(inputs.preset.palette || inputs.preset.fsc);
+        .set_screen(coder.allow_screen_content_tools);
     let mut decisions = if may_replay {
         FrameDecisions::default()
     } else {

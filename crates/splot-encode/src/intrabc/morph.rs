@@ -142,16 +142,67 @@ fn fit_ols_from_pairs(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MorphSamples<'a> {
+    Eight(&'a [u8]),
+    Ten(&'a [u16]),
+}
+
+impl MorphSamples<'_> {
+    #[inline]
+    fn get_u16(self, idx: usize) -> Option<u16> {
+        match self {
+            Self::Eight(s) => s.get(idx).copied().map(u16::from),
+            Self::Ten(s) => s.get(idx).copied(),
+        }
+    }
+}
+
+pub(crate) trait MorphSample: ReconSample {
+    fn morph_samples(s: &[Self]) -> MorphSamples<'_>;
+}
+
+impl MorphSample for u8 {
+    fn morph_samples(s: &[Self]) -> MorphSamples<'_> {
+        MorphSamples::Eight(s)
+    }
+}
+
+impl MorphSample for u16 {
+    fn morph_samples(s: &[Self]) -> MorphSamples<'_> {
+        MorphSamples::Ten(s)
+    }
+}
+
 /// Evaluates AV2 § 7.13.3.25 causal template OLS `(alpha, beta)` using
 /// reconstructed `CurrFrame` templates for both target and reference, plus
 /// interior morphed vs plain distortion against `src`.
-pub(crate) fn morph_template_fit<T: ReconSample>(
+pub(crate) fn morph_template_fit<T: MorphSample>(
     (recon, recon_stride, plane_w, plane_h): (&[T], usize, usize, usize),
     (src, src_stride): (&[T], usize),
+    rect: (usize, usize, usize, usize),
+    mv: [i32; 2],
+    avail: (bool, bool, BitDepth),
+    pred_override: Option<&[T]>,
+) -> Option<MorphCandidate> {
+    morph_template_fit_slices(
+        (T::morph_samples(recon), recon_stride, plane_w, plane_h),
+        (T::morph_samples(src), src_stride),
+        rect,
+        mv,
+        avail,
+        pred_override.map(T::morph_samples),
+    )
+}
+
+#[inline(never)]
+fn morph_template_fit_slices(
+    (recon, recon_stride, plane_w, plane_h): (MorphSamples<'_>, usize, usize, usize),
+    (src, src_stride): (MorphSamples<'_>, usize),
     (rect_x, rect_y, width, height): (usize, usize, usize, usize),
     mv: [i32; 2],
     (avail_up, avail_left, bit_depth): (bool, bool, BitDepth),
-    pred_override: Option<&[T]>,
+    pred_override: Option<MorphSamples<'_>>,
 ) -> Option<MorphCandidate> {
     let bw = plane_w.checked_sub(rect_x)?.min(width);
     let bh = plane_h.checked_sub(rect_y)?.min(height);
@@ -168,15 +219,15 @@ pub(crate) fn morph_template_fit<T: ReconSample>(
     let mut len = 0usize;
     if num_up > 0 {
         let step = tw.checked_shr(num_up.trailing_zeros()).filter(|&s| s > 0)?;
-        let ref_above = recon.get((ry - 1) * recon_stride + rx..)?;
-        let cur_above = recon.get((rect_y - 1) * recon_stride + rect_x..)?;
+        let ref_base = (ry - 1) * recon_stride + rx;
+        let cur_base = (rect_y - 1) * recon_stride + rect_x;
         let ref_last = (bw - 1).min(tw - 1);
         let cur_last = (bw - 1).min(tw - 1);
         for k in 0..num_up {
             let col = (step >> 1) + k * step;
             pairs[len] = [
-                ref_above.get(col.min(ref_last))?.to_u16(),
-                cur_above.get(col.min(cur_last))?.to_u16(),
+                recon.get_u16(ref_base + col.min(ref_last))?,
+                recon.get_u16(cur_base + col.min(cur_last))?,
             ];
             len += 1;
         }
@@ -189,12 +240,8 @@ pub(crate) fn morph_template_fit<T: ReconSample>(
         let cur_last = (bh - 1).min(th - 1);
         for k in 0..num_left {
             let row = (step >> 1) + k * step;
-            let r_val = recon
-                .get((ry + row.min(ref_last)) * recon_stride + rx - 1)?
-                .to_u16();
-            let c_val = recon
-                .get((rect_y + row.min(cur_last)) * recon_stride + rect_x - 1)?
-                .to_u16();
+            let r_val = recon.get_u16((ry + row.min(ref_last)) * recon_stride + rx - 1)?;
+            let c_val = recon.get_u16((rect_y + row.min(cur_last)) * recon_stride + rect_x - 1)?;
             pairs[len] = [r_val, c_val];
             len += 1;
         }
@@ -202,21 +249,17 @@ pub(crate) fn morph_template_fit<T: ReconSample>(
     let max_sample = i32::from(bit_depth.max_sample());
     let sample_at = |row: usize, col: usize| -> Option<i32> {
         if let Some(pred) = pred_override {
-            pred.get(row * width + col)
-                .map(|val| i32::from(val.to_u16()))
+            pred.get_u16(row * width + col).map(i32::from)
         } else {
             recon
-                .get((ry + row) * recon_stride + rx + col)
-                .map(|val| i32::from(val.to_u16()))
+                .get_u16((ry + row) * recon_stride + rx + col)
+                .map(i32::from)
         }
     };
     let mut plain_sse = 0u64;
     for row in 0..bh {
         for col in 0..bw {
-            let src_val = i32::from(
-                src.get((rect_y + row) * src_stride + rect_x + col)?
-                    .to_u16(),
-            );
+            let src_val = i32::from(src.get_u16((rect_y + row) * src_stride + rect_x + col)?);
             let pred_val = sample_at(row, col)?;
             plain_sse += u64::from((src_val - pred_val).unsigned_abs()).pow(2);
         }
@@ -230,10 +273,10 @@ pub(crate) fn morph_template_fit<T: ReconSample>(
             for row in 0..bh {
                 for col in 0..bw {
                     if let (Some(src_s), Some(pred_val)) = (
-                        src.get((rect_y + row) * src_stride + rect_x + col),
+                        src.get_u16((rect_y + row) * src_stride + rect_x + col),
                         sample_at(row, col),
                     ) {
-                        let src_val = i32::from(src_s.to_u16());
+                        let src_val = i32::from(src_s);
                         let morphed = ((pred_val * i32::from(alpha) + beta) >> MORPH_SHIFT)
                             .clamp(0, max_sample);
                         morph_sse += u64::from((src_val - morphed).unsigned_abs()).pow(2);

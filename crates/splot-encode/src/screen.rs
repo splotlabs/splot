@@ -8,12 +8,12 @@
 use std::sync::Arc;
 
 use splot_core::simd::SimdBackend;
-use splot_recon::{PlaneSize, PlaneSlice, ReconSample};
+use splot_recon::{BitDepth, PlaneSize, PlaneSlice, ReconSample};
 
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::hme::Plane;
 use crate::kernels::hash::{
-    UNIFORM_8X8, hash_col_4, hash_col_8, hash_row_4, hash_row_8, uniform_factor_4x4,
+    UNIFORM_8X8, copy_hashes, hash_col_4, hash_col_8, hash_row_4, hash_row_8, uniform_factor_4x4,
 };
 use crate::kernels::{BlockDims, sad_with};
 use crate::preset::PresetParams;
@@ -94,6 +94,53 @@ struct BlockHashTable {
     entries: Vec<HashEntry>,
 }
 
+/// Frame-level screen classification from the single-pass `8x8` analyzer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FrameScreenClass {
+    #[default]
+    Natural,
+    ScreenPure,
+    MixedOverlay,
+}
+
+/// Per-frame screen classification, `64x64` superblock screen mask, and
+/// dominant fractional-motion hint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScreenMap {
+    pub(crate) class: FrameScreenClass,
+    pub(crate) sb_mask: Vec<u64>,
+    sb_cols: usize,
+    pub(crate) frac_motion_dominant: bool,
+}
+
+impl ScreenMap {
+    pub(crate) fn block_is_screen(&self, x: usize, y: usize, w: usize, h: usize) -> bool {
+        match self.class {
+            FrameScreenClass::Natural => false,
+            FrameScreenClass::ScreenPure => true,
+            FrameScreenClass::MixedOverlay => {
+                if self.sb_cols == 0 {
+                    return false;
+                }
+                let c0 = x >> 6;
+                let c1 = (x + w.saturating_sub(1)) >> 6;
+                let r0 = y >> 6;
+                let r1 = (y + h.saturating_sub(1)) >> 6;
+                for r in r0..=r1 {
+                    for c in c0..=c1 {
+                        let idx = r * self.sb_cols + c;
+                        if (self.sb_mask.get(idx >> 6).copied().unwrap_or(0) >> (idx & 63)) & 1 != 0
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
 /// The block hash tables of the source that a reference frame was coded from,
 /// which for a key frame is the temporally filtered one: the filter keeps the
 /// samples that its neighbour repeats, which are the ones a copy needs. The
@@ -101,6 +148,7 @@ struct BlockHashTable {
 /// at every quantizer of the reference.
 pub(crate) struct SourceHashTables {
     hash8: BlockHashTable,
+    hash8_grad: BlockHashTable,
     /// The [`DenseHashes::samples`] of the 8x8 blocks: a full bucket of `hash8`
     /// has only some of its blocks.
     samples8: Vec<Vec<Option<u32>>>,
@@ -117,6 +165,7 @@ struct RefHashTables {
 pub(crate) struct InterHashIndex {
     backend: Option<SimdBackend>,
     source8: DenseHashes,
+    source8_grad: Option<DenseHashes>,
     source4: Option<DenseHashes>,
     refs: Vec<Option<RefHashTables>>,
 }
@@ -213,6 +262,66 @@ fn hashes_4x4<T: ReconSample>(
     ))
 }
 
+fn nonuniform_from_hashes(
+    hashes: Vec<u32>,
+    cols: usize,
+    rows: usize,
+    nonuniform_src: Option<&[u16]>,
+) -> DenseHashes {
+    let words = cols.div_ceil(16);
+    let nonuniform = match nonuniform_src {
+        Some(src) if src.len() == words * rows => src.to_vec(),
+        _ => {
+            let mut mask = vec![0u16; words * rows];
+            for (row, dst) in hashes.chunks(cols).zip(mask.chunks_mut(words)) {
+                for (w_idx, chunk) in row.chunks(16).enumerate() {
+                    let mut bits = 0u16;
+                    for (bit, &h) in chunk.iter().enumerate() {
+                        bits |= u16::from(h != 0) << bit;
+                    }
+                    dst[w_idx] = bits;
+                }
+            }
+            mask
+        }
+    };
+    DenseHashes {
+        hashes,
+        nonuniform,
+        cols,
+        rows,
+    }
+}
+
+fn hashes_8x8_grad<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    plane: PlaneSlice<'_, T>,
+    bit_depth: BitDepth,
+    nonuniform_src: Option<&[u16]>,
+) -> DenseHashes {
+    let (cols, rows) = (
+        plane.width().saturating_sub(7),
+        plane.height().saturating_sub(7),
+    );
+    if cols == 0 || rows == 0 {
+        return DenseHashes {
+            hashes: Vec::new(),
+            nonuniform: Vec::new(),
+            cols: 0,
+            rows: 0,
+        };
+    }
+    let scale = (bit_depth.bits() as u32).saturating_sub(8);
+    let hashes = copy_hashes::<T, 8, true>(
+        backend,
+        plane.samples(),
+        plane.stride_samples(),
+        (plane.width(), plane.height()),
+        scale + 2,
+    );
+    nonuniform_from_hashes(hashes, cols, rows, nonuniform_src)
+}
+
 /// Whether the positions of `plane` fit in a [`HashEntry`].
 fn hashable<T: ReconSample>(plane: PlaneSlice<'_, T>) -> bool {
     let sides = 8..usize::from(u16::MAX);
@@ -231,18 +340,25 @@ impl SourceHashTables {
         let build_4x4 = preset.fast_me.values().iter().any(|&level| level <= 1)
             && preset.min_block_log2.values().iter().any(|&log2| log2 <= 2);
         match frame.planes() {
-            SourcePlanes::Eight(planes) => {
-                Self::of_luma(Some(backend), frame.views(planes)[0]?, build_4x4)
-            }
-            SourcePlanes::Ten(planes) => {
-                Self::of_luma(Some(backend), frame.views(planes)[0]?, build_4x4)
-            }
+            SourcePlanes::Eight(planes) => Self::of_luma(
+                Some(backend),
+                frame.views(planes)[0]?,
+                BitDepth::Eight,
+                build_4x4,
+            ),
+            SourcePlanes::Ten(planes) => Self::of_luma(
+                Some(backend),
+                frame.views(planes)[0]?,
+                BitDepth::Ten,
+                build_4x4,
+            ),
         }
     }
 
     pub(crate) fn of_luma<T: ReconSample>(
         backend: Option<SimdBackend>,
         plane: PlaneSlice<'_, T>,
+        bit_depth: BitDepth,
         build_4x4: bool,
     ) -> Option<Self> {
         hashable(plane).then(|| {
@@ -250,8 +366,10 @@ impl SourceHashTables {
             let mut table =
                 |hashes: &DenseHashes, side| BlockHashTable::build(hashes, side, &mut buckets);
             let dense8 = hashes_8x8(backend, plane, 1);
+            let dense8_grad = hashes_8x8_grad(backend, plane, bit_depth, Some(&dense8.nonuniform));
             Self {
                 hash8: table(&dense8, 8),
+                hash8_grad: table(&dense8_grad, 8),
                 samples8: dense8.samples().map(Iterator::collect).collect(),
                 hash4: build_4x4.then(|| table(&hashes_4x4(backend, plane), 4)),
             }
@@ -390,12 +508,25 @@ impl InterHashIndex {
     /// The index of `source` over the `tables` of its list references, `None`
     /// for a reference without them. With `fast`, only the first reference and
     /// the even rows of the source are hashed.
+    #[cfg(test)]
     pub(crate) fn build<T: ReconSample>(
         backend: Option<SimdBackend>,
         source: &Plane<T>,
         tables: impl IntoIterator<Item = Option<Arc<SourceHashTables>>>,
         search_4x4: bool,
         fast: bool,
+    ) -> Option<Self> {
+        Self::build_with(backend, source, tables, search_4x4, fast, None)
+    }
+
+    /// Builds [`Self`] with optional gradient-hash fallback for lossy quantizers.
+    pub(crate) fn build_with<T: ReconSample>(
+        backend: Option<SimdBackend>,
+        source: &Plane<T>,
+        tables: impl IntoIterator<Item = Option<Arc<SourceHashTables>>>,
+        search_4x4: bool,
+        fast: bool,
+        grad_bit_depth: Option<BitDepth>,
     ) -> Option<Self> {
         let source = source.visible()?;
         if !hashable(source) {
@@ -413,6 +544,7 @@ impl InterHashIndex {
             .collect();
         Some(Self {
             backend,
+            source8_grad: grad_bit_depth.map(|bd| hashes_8x8_grad(backend, source, bd, None)),
             source8,
             source4: search_4x4.then(|| hashes_4x4(backend, source)),
             refs,
@@ -465,6 +597,11 @@ impl InterHashIndex {
         }
         if width >= 8 && height >= 8 {
             lookup_table(&rt.tables.hash8, &self.source8, block, &score, &mut best);
+            if best.is_none_or(|(_, _, sad)| sad > area)
+                && let Some(s8_grad) = &self.source8_grad
+            {
+                lookup_table(&rt.tables.hash8_grad, s8_grad, block, &score, &mut best);
+            }
         } else if let (Some(h4), Some(s4)) = (&rt.tables.hash4, &self.source4) {
             lookup_table(h4, s4, block, &score, &mut best);
         }
@@ -560,6 +697,8 @@ const BLOCK: usize = 8;
 const DRAWN_COLOURS: usize = 8;
 /// The least luma range (in 8-bit steps) of a drawn block.
 const DRAWN_RANGE_8BIT: u16 = 48;
+/// Lower luma range (in 8-bit steps) of low-contrast screen UI/text blocks.
+const SCREEN_RANGE_8BIT: u16 = 32;
 /// A luma range at most this (in 8-bit steps) is flat.
 const FLAT_RANGE_8BIT: u16 = 8;
 /// The share of drawn blocks among the blocks that are not flat, in 1/64, from
@@ -573,45 +712,134 @@ const DRAWN_AREA: usize = 32;
 /// Natural content has at least one block of this many that is not flat.
 const TEXTURED_AREA: usize = 8;
 
+/// Returns `(flat_pairs, sharp_edges, low_contrast_step)` across the `56`
+/// horizontal adjacent pairs in an `8x8` block.
+#[inline(never)]
+fn block_texture_stats<T: ReconSample>(
+    samples: &[T],
+    stride: usize,
+    scale: u32,
+) -> (usize, usize, bool) {
+    let flat_thresh = 1u16 << scale;
+    let sharp_thresh = 16u16 << scale;
+    let step_thresh = 12u16 << scale;
+    let mut flat_pairs = 0usize;
+    let mut sharp_edges = 0usize;
+    let mut has_step = false;
+    for r in 0..BLOCK {
+        let row = &samples[r * stride..r * stride + BLOCK];
+        for pair in row.windows(2) {
+            let diff = pair[0].to_u16().abs_diff(pair[1].to_u16());
+            flat_pairs += usize::from(diff <= flat_thresh);
+            sharp_edges += usize::from(diff >= sharp_thresh);
+            has_step |= diff >= step_thresh;
+        }
+    }
+    (flat_pairs, sharp_edges, has_step)
+}
+
 /// Whether `frame` looks like screen content by the luma of its whole 8x8
 /// blocks; `None` when it shows too little of either kind.
+#[cfg(test)]
 pub(crate) fn is_screen_content(backend: Option<SimdBackend>, frame: &SourceFrame) -> Option<bool> {
-    let luma = frame.plane_sizes().first()?;
+    classify_frame(backend, frame).0
+}
+
+/// Single-pass `8x8` screen analyzer returning `(is_screen_decision, ScreenMap)`.
+pub(crate) fn classify_frame(
+    backend: Option<SimdBackend>,
+    frame: &SourceFrame,
+) -> (Option<bool>, ScreenMap) {
+    let Some(luma) = frame.plane_sizes().first() else {
+        return (None, ScreenMap::default());
+    };
     let scale = frame.bit_depth().max_sample().count_ones() - 8;
     match frame.planes() {
-        SourcePlanes::Eight([(samples, _), ..]) => looks_drawn(backend, samples, *luma, scale),
-        SourcePlanes::Ten([(samples, _), ..]) => looks_drawn(backend, samples, *luma, scale),
+        SourcePlanes::Eight([(samples, _), ..]) => analyze_luma(backend, samples, *luma, scale),
+        SourcePlanes::Ten([(samples, _), ..]) => analyze_luma(backend, samples, *luma, scale),
     }
 }
 
-/// [`is_screen_content`] of luma `samples` of `8 + scale` bits.
-fn looks_drawn<T: ReconSample>(
+/// Single-pass luma block classifier in `8 + scale` bits.
+fn analyze_luma<T: ReconSample>(
     backend: Option<SimdBackend>,
     samples: &[T],
     size: PlaneSize,
     scale: u32,
-) -> Option<bool> {
+) -> (Option<bool>, ScreenMap) {
     let (width, height) = (size.width(), size.height());
-    let (textured, drawn) = crate::kernels::encode_simd!(backend, simd => {
-        let (mut textured, mut drawn) = (0usize, 0usize);
+    let sb_cols = width.div_ceil(64);
+    let sb_rows = height.div_ceil(64);
+    let total_sbs = sb_cols * sb_rows;
+    let mut sb_screen = vec![0u16; total_sbs];
+    let (textured, drawn, natural_textured) = crate::kernels::encode_simd!(backend, simd => {
+        let (mut textured, mut drawn, mut natural_textured) = (0usize, 0usize, 0usize);
         for y in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
+            let sb_r = y >> 6;
             for x in (0..width / BLOCK * BLOCK).step_by(BLOCK) {
+                let ptr = &samples[y * width + x..];
                 let (colours, range) = crate::kernels::screen_block(
-                    simd, &samples[y * width + x..], width, DRAWN_COLOURS, DRAWN_RANGE_8BIT << scale,
+                    simd, ptr, width, DRAWN_COLOURS, SCREEN_RANGE_8BIT << scale,
                 );
-                textured += usize::from(range > FLAT_RANGE_8BIT << scale);
-                drawn += usize::from(colours <= DRAWN_COLOURS);
+                let is_textured = range > FLAT_RANGE_8BIT << scale;
+                textured += usize::from(is_textured);
+                if !is_textured {
+                    continue;
+                }
+                let (flat_pairs, sharp_edges, has_step) = block_texture_stats(ptr, width, scale);
+                let strict_drawn = colours <= DRAWN_COLOURS && range >= (DRAWN_RANGE_8BIT << scale);
+                drawn += usize::from(strict_drawn);
+                let screen_like = strict_drawn
+                    || (colours <= DRAWN_COLOURS
+                        && range > (SCREEN_RANGE_8BIT << scale)
+                        && has_step)
+                    || (range > (SCREEN_RANGE_8BIT << scale)
+                        && sharp_edges * 100 >= 56 * 35
+                        && flat_pairs * 100 >= 56 * 40);
+                if screen_like {
+                    sb_screen[sb_r * sb_cols + (x >> 6)] += 1;
+                } else if flat_pairs * 100 < 56 * 25 {
+                    natural_textured += 1;
+                }
             }
         }
-        (textured, drawn)
+        (textured, drawn, natural_textured)
     });
     let blocks = (width / BLOCK) * (height / BLOCK);
     let (screen, natural) = SCREEN_SHARES_64;
-    if drawn > 0 && drawn * DRAWN_AREA >= blocks && drawn * 64 >= textured * screen {
+    let decision = if drawn > 0 && drawn * DRAWN_AREA >= blocks && drawn * 64 >= textured * screen {
         Some(true)
     } else {
         (textured * TEXTURED_AREA >= blocks && drawn * 64 < textured * natural).then_some(false)
+    };
+    let mut sb_mask = vec![0u64; total_sbs.div_ceil(64)];
+    let mut screen_sbs = 0usize;
+    for (idx, &cnt) in sb_screen.iter().enumerate() {
+        let is_sb_screen = cnt >= 2 || (cnt == 1 && blocks <= 32 && natural_textured == 0);
+        if is_sb_screen {
+            sb_mask[idx >> 6] |= 1u64 << (idx & 63);
+            screen_sbs += 1;
+        }
     }
+    let class = if screen_sbs == 0 {
+        FrameScreenClass::Natural
+    } else if total_sbs > 0
+        && screen_sbs * 100 >= total_sbs * 35
+        && natural_textured * 100 < blocks.max(1) * 45
+    {
+        FrameScreenClass::ScreenPure
+    } else {
+        FrameScreenClass::MixedOverlay
+    };
+    (
+        decision,
+        ScreenMap {
+            class,
+            sb_mask,
+            sb_cols,
+            frac_motion_dominant: false,
+        },
+    )
 }
 
 /// The complexity and the least complexity
@@ -723,7 +951,12 @@ mod tests {
         };
         let backend = crate::simd_backend();
         let reference = plane(&before, (640, 360));
-        let tables = SourceHashTables::of_luma(backend, reference.visible().unwrap(), false);
+        let tables = SourceHashTables::of_luma(
+            backend,
+            reference.visible().unwrap(),
+            BitDepth::Eight,
+            false,
+        );
         let source = plane(&now, (704, 424));
         let index = InterHashIndex::build(backend, &source, [tables.map(Arc::new)], false, false);
         index.unwrap().dominant(0).to_vec()
@@ -933,5 +1166,499 @@ mod tests {
         let noise = frame(BitDepth::Eight, noise);
         let seq = encoded_sequence_at(noise, 0, lossy, &[]);
         assert!(!seq.partition.enable_ext_partitions);
+    }
+
+    #[test]
+    fn screen_map_distinguishes_natural_mixed_overlay_and_screen_pure() {
+        for (bd, scale) in [(BitDepth::Eight, 1u16), (BitDepth::Ten, 4u16)] {
+            let mut cfg = Config::new(128, 128);
+            cfg.bit_depth = bd;
+            let chroma = || vec![128 * scale; 64 * 64];
+            let mk =
+                |luma: Vec<u16>| SourceFrame::new(&cfg, 0, [luma, chroma(), chroma()]).unwrap();
+            let pure = mk((0..128 * 128)
+                .map(|i| text(i % 128, i / 128) * scale)
+                .collect());
+            let nat = mk((0..128 * 128)
+                .map(|i| noise(i % 128, i / 128) * scale)
+                .collect());
+            let mixed = mk((0..128 * 128)
+                .map(|i| {
+                    let (x, y) = (i % 128, i / 128);
+                    if x < 64 && y < 64 {
+                        text(x, y) * scale
+                    } else {
+                        noise(x, y) * scale
+                    }
+                })
+                .collect());
+            let (_, m_pure) = classify_frame(crate::simd_backend(), &pure);
+            let (_, m_nat) = classify_frame(crate::simd_backend(), &nat);
+            let (_, m_mix) = classify_frame(crate::simd_backend(), &mixed);
+            assert_eq!(m_pure.class, FrameScreenClass::ScreenPure, "{bd:?}");
+            assert_eq!(m_nat.class, FrameScreenClass::Natural, "{bd:?}");
+            assert_eq!(m_mix.class, FrameScreenClass::MixedOverlay, "{bd:?}");
+            assert!(m_mix.block_is_screen(0, 0, 16, 16));
+            assert!(!m_mix.block_is_screen(64, 64, 16, 16));
+        }
+    }
+
+    #[test]
+    fn inter_hash_index_grad_fallback_matches_dimmed_shifted_block() {
+        let backend = crate::simd_backend();
+        let draw = |x: usize, y: usize| -> u8 {
+            let edge = ((x % 4) + (y % 4) * 2).is_multiple_of(3);
+            if edge { 30 } else { 210 }
+        };
+        let ref8 = Plane::<u8>::build(128, 128, 0, |y, row| {
+            for (x, out) in row.iter_mut().enumerate() {
+                *out = if (16..32).contains(&x) && (16..32).contains(&y) {
+                    draw(x - 16, y - 16)
+                } else {
+                    200
+                };
+            }
+        });
+        let src8 = Plane::<u8>::build(128, 128, 0, |y, row| {
+            for (x, out) in row.iter_mut().enumerate() {
+                *out = if (80..96).contains(&x) && (64..80).contains(&y) {
+                    draw(x - 80, y - 64).saturating_add(12)
+                } else {
+                    212
+                };
+            }
+        });
+        let tables8 =
+            SourceHashTables::of_luma(backend, ref8.visible().unwrap(), BitDepth::Eight, false)
+                .map(Arc::new);
+        let idx8 = InterHashIndex::build_with(
+            backend,
+            &src8,
+            [tables8],
+            false,
+            false,
+            Some(BitDepth::Eight),
+        )
+        .unwrap();
+        let hit8 = idx8.search(&src8, &ref8, 0, (80, 64, 16, 16), &|_, _| 0);
+        assert_eq!(hit8.map(|(mv, ..)| mv), Some((-64, -48)));
+
+        let ref10 = Plane::<u16>::build(128, 128, 0, |y, row| {
+            for (x, out) in row.iter_mut().enumerate() {
+                *out = if (16..32).contains(&x) && (16..32).contains(&y) {
+                    u16::from(draw(x - 16, y - 16)) << 2
+                } else {
+                    800
+                };
+            }
+        });
+        let src10 = Plane::<u16>::build(128, 128, 0, |y, row| {
+            for (x, out) in row.iter_mut().enumerate() {
+                *out = if (80..96).contains(&x) && (64..80).contains(&y) {
+                    (u16::from(draw(x - 80, y - 64)) << 2) + 48
+                } else {
+                    848
+                };
+            }
+        });
+        let tables10 =
+            SourceHashTables::of_luma(backend, ref10.visible().unwrap(), BitDepth::Ten, false)
+                .map(Arc::new);
+        let idx10 = InterHashIndex::build_with(
+            backend,
+            &src10,
+            [tables10],
+            false,
+            false,
+            Some(BitDepth::Ten),
+        )
+        .unwrap();
+        let hit10 = idx10.search(&src10, &ref10, 0, (80, 64, 16, 16), &|_, _| 0);
+        assert_eq!(hit10.map(|(mv, ..)| mv), Some((-64, -48)));
+    }
+
+    fn header_scc_flags(packet: &[u8]) -> (bool, bool, bool) {
+        use splot_core::headers::frame::{
+            init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
+        };
+        let parsed = parse_annex_b_obus_partial(packet);
+        let seq_obu = parsed
+            .obus
+            .iter()
+            .find(|obu| obu.header.obu_type == ObuType::SequenceHeader)
+            .unwrap();
+        let seq = parse_sequence_header(&mut BitReader::new(seq_obu.payload, ByteOffset::new(0)))
+            .unwrap();
+        let tile = parsed
+            .obus
+            .iter()
+            .find(|obu| obu.header.obu_type == ObuType::ClosedLoopKey)
+            .unwrap();
+        let mut r = BitReader::new(tile.payload, ByteOffset::new(0));
+        assert!(r.read_flag().unwrap());
+        let prefix = parse_frame_header_prefix(&mut r, tile.header.obu_type, Some(true)).unwrap();
+        let mut core = init_core_from_prefix(&prefix, tile.header.obu_type, true);
+        parse_core_body(&mut r, &mut core, &seq, None, None).unwrap();
+        (
+            seq.general.single_picture_header_flag,
+            core.allow_screen_content_tools.unwrap(),
+            core.allow_intrabc.unwrap(),
+        )
+    }
+
+    #[test]
+    fn single_picture_and_dynamic_screen_headers_conform() {
+        let mut sp_nat = Config::new(128, 128);
+        sp_nat.preset = Preset::new(6).unwrap();
+        sp_nat.single_picture = true;
+        sp_nat.rate_control = RateControlMode::ConstantQp { qp: 120 };
+        let nat = (0..128 * 128)
+            .map(|i| noise(i % 128, i / 128))
+            .collect::<Vec<_>>();
+        let sp_frame =
+            SourceFrame::new(&sp_nat, 0, [nat, vec![128; 64 * 64], vec![128; 64 * 64]]).unwrap();
+        let mut enc = Encoder::new(sp_nat).unwrap();
+        enc.send_frame(sp_frame).unwrap();
+        enc.flush().unwrap();
+        let pkt = enc.receive_packet().unwrap().unwrap();
+        assert_eq!(header_scc_flags(&pkt.data), (true, false, false));
+
+        let mut sp_scr = Config::new(128, 128);
+        sp_scr.preset = Preset::new(6).unwrap();
+        sp_scr.single_picture = true;
+        sp_scr.rate_control = RateControlMode::ConstantQp { qp: 120 };
+        let scr = (0..128 * 128)
+            .map(|i| text(i % 128, i / 128))
+            .collect::<Vec<_>>();
+        let sp_scr_frame =
+            SourceFrame::new(&sp_scr, 0, [scr, vec![128; 64 * 64], vec![128; 64 * 64]]).unwrap();
+        let mut enc = Encoder::new(sp_scr).unwrap();
+        enc.send_frame(sp_scr_frame).unwrap();
+        enc.flush().unwrap();
+        let pkt = enc.receive_packet().unwrap().unwrap();
+        assert_eq!(header_scc_flags(&pkt.data), (true, true, true));
+
+        let mut auto_cfg = Config::new(128, 128);
+        auto_cfg.preset = Preset::new(6).unwrap();
+        auto_cfg.keyint = core::num::NonZeroU32::new(64).unwrap();
+        auto_cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+        auto_cfg.preset_overrides = vec![("mini_gop_size".into(), "4".into())];
+        let seen_buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_tap = Arc::clone(&seen_buf);
+        let mut enc = Encoder::new(auto_cfg.clone()).unwrap().with_tap(Box::new(
+            move |coder, _, plan, _, coded| {
+                let core = coded.header();
+                if let Ok(mut guard) = seen_tap.lock() {
+                    guard.push((
+                        coder.sequence.general.seq_header_id.get(),
+                        plan.display_index,
+                        core.allow_screen_content_tools
+                            .or_else(|| core.inter.as_ref()?.allow_screen_content_tools),
+                        core.force_integer_mv
+                            .or_else(|| core.inter.as_ref()?.force_integer_mv),
+                    ));
+                }
+            },
+        ));
+        for pts in 0..8u64 {
+            let luma: Vec<u16> = (0..128 * 128)
+                .map(|i| {
+                    let (x, y) = (i % 128, i / 128);
+                    match pts {
+                        3 | 4 => noise(x + pts as usize * 3, y),
+                        5 | 6 if x >= 64 || y >= 64 => noise(x + pts as usize, y),
+                        _ => text(x + pts as usize * 2, y),
+                    }
+                })
+                .collect();
+            let sf = SourceFrame::new(
+                &auto_cfg,
+                pts,
+                [luma, vec![128; 64 * 64], vec![128; 64 * 64]],
+            )
+            .unwrap();
+            enc.send_frame(sf).unwrap();
+        }
+        enc.flush().unwrap();
+        let mut packets = Vec::new();
+        while let Some(pkt) = enc.receive_packet().unwrap() {
+            packets.extend(pkt.data);
+        }
+        let seen = core::mem::take(&mut *seen_buf.lock().unwrap());
+        let seq_ids: Vec<u8> = seen.iter().map(|r| r.0).collect();
+        assert!(
+            seq_ids.iter().all(|&id| id == 0),
+            "transient frames should not reset CVS: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|r| r.1 == 3 && r.2 == Some(false)),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|r| r.1 == 5 && r.2 == Some(true) && r.3 == Some(false)),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|r| r.1 == 1 && r.2 == Some(true) && r.3 == Some(true)),
+            "{seen:?}"
+        );
+        assert!(!crate::test_support::decode(&packets).is_empty());
+    }
+
+    fn dynamic_scroll_stream(half_pel: bool, threads: usize) -> (Vec<Vec<u8>>, Vec<(u64, bool)>) {
+        let mut cfg = Config::new(128, 128);
+        cfg.preset = Preset::new(6).unwrap();
+        cfg.content_class = crate::ContentClass::Screen;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 110 };
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        cfg.preset_overrides = vec![("mini_gop_size".into(), "4".into())];
+        let flags_buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flags_tap = Arc::clone(&flags_buf);
+        let mut enc =
+            Encoder::new(cfg.clone())
+                .unwrap()
+                .with_tap(Box::new(move |_, _, plan, _, coded| {
+                    let core = coded.header();
+                    let imv = core
+                        .force_integer_mv
+                        .or_else(|| core.inter.as_ref()?.force_integer_mv)
+                        .unwrap_or(false);
+                    if let Ok(mut guard) = flags_tap.lock() {
+                        guard.push((plan.display_index, imv));
+                    }
+                }));
+        let sample = |x: f64| {
+            let phase = x.rem_euclid(16.0);
+            if phase < 2.0 {
+                220.0
+            } else if phase < 3.0 {
+                220.0 - 200.0 * (phase - 2.0)
+            } else if phase < 15.0 {
+                20.0
+            } else {
+                20.0 + 200.0 * (phase - 15.0)
+            }
+        };
+        for pts in 0..6u64 {
+            let shift = if half_pel {
+                pts as f64 * 1.5
+            } else {
+                (pts * 2) as f64
+            };
+            let luma = (0..128 * 128)
+                .map(|i| {
+                    let (x, y) = (i % 128, i / 128);
+                    let row_band = ((y / 12) & 1) == 0;
+                    if row_band {
+                        sample(x as f64 - shift).round() as u16
+                    } else {
+                        20
+                    }
+                })
+                .collect();
+            let sf = SourceFrame::new(&cfg, pts, [luma, vec![128; 64 * 64], vec![128; 64 * 64]])
+                .unwrap();
+            enc.send_frame(sf).unwrap();
+        }
+        enc.flush().unwrap();
+        let mut units = Vec::new();
+        while let Some(pkt) = enc.receive_packet().unwrap() {
+            units.push(pkt.data);
+        }
+        let flags: Vec<(u64, bool)> = core::mem::take(&mut *flags_buf.lock().unwrap());
+        (units, flags)
+    }
+
+    #[test]
+    fn fractional_scroll_drops_force_integer_mv_deterministically() {
+        let (whole_units, whole_flags) = dynamic_scroll_stream(false, 1);
+        let (half_units, half_flags) = dynamic_scroll_stream(true, 1);
+        let (half_units_2t, _) = dynamic_scroll_stream(true, 2);
+        assert_eq!(half_units, half_units_2t, "2T == 1T");
+        assert!(whole_flags.iter().any(|&(idx, imv)| idx > 0 && imv));
+        assert!(half_flags.iter().any(|&(idx, imv)| idx > 0 && !imv));
+        assert!(!crate::test_support::decode(&whole_units.concat()).is_empty());
+        assert!(!crate::test_support::decode(&half_units.concat()).is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+    fn avm_decodes_dynamic_screen_mixed_and_scroll_like_splot() {
+        let avmdec = crate::test_support::required_avm_decoder();
+        for (preset, depth, chroma, qp) in [
+            (3, BitDepth::Eight, PixelFormat::Yuv420, 120),
+            (6, BitDepth::Ten, PixelFormat::Yuv444, 120),
+            (8, BitDepth::Eight, PixelFormat::Yuv422, 130),
+            (10, BitDepth::Ten, PixelFormat::Monochrome, 0),
+        ] {
+            let scale = if depth == BitDepth::Ten { 4u16 } else { 1u16 };
+            let mut cfg = Config::new(128, 128);
+            cfg.preset = Preset::new(preset).unwrap();
+            cfg.bit_depth = depth;
+            cfg.chroma = chroma;
+            cfg.rate_control = RateControlMode::ConstantQp { qp };
+            cfg.preset_overrides = vec![("mini_gop_size".into(), "4".into())];
+            let mut enc = Encoder::new(cfg.clone()).unwrap();
+            let sizes = cfg.plane_sizes().unwrap();
+            for pts in 0..6u64 {
+                let luma = (0..128 * 128)
+                    .map(|i| {
+                        let (x, y) = (i % 128, i / 128);
+                        let mixed = pts >= 3 && x >= 64 && y >= 64;
+                        if mixed {
+                            noise(x + pts as usize * 3, y) * scale
+                        } else {
+                            text(x + pts as usize * 2, y) * scale
+                        }
+                    })
+                    .collect();
+                let u = sizes
+                    .get(1)
+                    .map_or_else(Vec::new, |s| vec![128 * scale; s.width() * s.height()]);
+                let v = sizes
+                    .get(2)
+                    .map_or_else(Vec::new, |s| vec![128 * scale; s.width() * s.height()]);
+                enc.send_frame(SourceFrame::new(&cfg, pts, [luma, u, v]).unwrap())
+                    .unwrap();
+            }
+            enc.flush().unwrap();
+            let mut units = Vec::new();
+            while let Some(pkt) = enc.receive_packet().unwrap() {
+                units.push(pkt.data);
+            }
+            let layouts = vec![
+                crate::test_support::FrameLayout {
+                    width: 128,
+                    height: 128,
+                    chroma,
+                    bit_depth: depth,
+                };
+                units.len()
+            ];
+            let avm = crate::test_support::avm_decode_segments(
+                &avmdec,
+                &units,
+                &layouts,
+                &format!("screen-p{preset}-{depth:?}-{chroma:?}-qp{qp}"),
+            )
+            .concat();
+            crate::test_support::assert_same_samples(
+                &avm,
+                &crate::test_support::decode(&units.concat()),
+                "dynamic screen AVM parity",
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_screen_content_keeps_intrabc_on_multi_color_gradients() {
+        let (w, h) = (256usize, 128usize);
+        let mut cfg = Config::new(w as u32, h as u32);
+        cfg.content_class = crate::ContentClass::Screen;
+        cfg.chroma = PixelFormat::Yuv420;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 80 };
+        let make_frame = |c: &Config| {
+            let mut luma = vec![0u16; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let lx = if x >= 128 { x - 128 } else { x };
+                    let v = 30 + ((lx * 3 + y * 5 + ((lx ^ y) & 15) * 4) % 190);
+                    luma[y * w + x] = v as u16;
+                }
+            }
+            let uv = vec![128u16; (w / 2) * (h / 2)];
+            SourceFrame::new(c, 0, [luma, uv.clone(), uv]).unwrap()
+        };
+        let (_, map) = classify_frame(crate::simd_backend(), &make_frame(&cfg));
+        assert_eq!(map.class, FrameScreenClass::Natural);
+
+        for p in [0u8, 6] {
+            let mut c_on = cfg.clone();
+            c_on.preset = Preset::new(p).unwrap();
+            let mut enc = Encoder::new(c_on.clone()).unwrap();
+            enc.send_frame(make_frame(&c_on)).unwrap();
+            enc.flush().unwrap();
+            let pkt_on = enc.receive_packet().unwrap().unwrap();
+            let (_, core) = crate::test_support::coded_frame_headers(&pkt_on.data)
+                .into_iter()
+                .next()
+                .unwrap();
+            assert_eq!(core.allow_screen_content_tools, Some(true), "p{p}");
+            assert_eq!(
+                core.intrabc.and_then(|i| i.allow_local_intrabc),
+                Some(true),
+                "p{p}"
+            );
+
+            let mut c_off = cfg.clone();
+            c_off.preset = Preset::new(p).unwrap();
+            c_off.preset_overrides = vec![("intrabc".into(), "0".into())];
+            let mut enc_off = Encoder::new(c_off.clone()).unwrap();
+            enc_off.send_frame(make_frame(&c_off)).unwrap();
+            enc_off.flush().unwrap();
+            let pkt_off = enc_off.receive_packet().unwrap().unwrap();
+            assert!(
+                pkt_on.data.len() * 2 < pkt_off.data.len(),
+                "p{p}: on={} off={}",
+                pkt_on.data.len(),
+                pkt_off.data.len()
+            );
+        }
+    }
+
+    #[test]
+    fn scheduled_resize_recomputes_screen_map_in_coded_coordinates() {
+        let (w, h) = (256usize, 192usize);
+        let mut base = Config::new(w as u32, h as u32);
+        base.bit_depth = BitDepth::Eight;
+        base.preset = Preset::new(8).unwrap();
+        base.content_class = crate::ContentClass::Auto;
+        base.chroma = PixelFormat::Yuv420;
+        base.rate_control = RateControlMode::ConstantQp { qp: 100 };
+        base.resize_schedule = vec![16];
+
+        let run = |threads: usize| {
+            let mut cfg = base.clone();
+            cfg.threads = threads.into();
+            let mut enc = Encoder::new(cfg.clone()).unwrap();
+            for frame_idx in 0..2 {
+                let mut luma = vec![0u16; w * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        let shift = frame_idx * 4;
+                        luma[y * w + x] = if (x + shift) % 16 < 2 || y % 16 < 2 {
+                            220
+                        } else {
+                            40
+                        };
+                    }
+                }
+                let uv = vec![128u16; (w / 2) * (h / 2)];
+                enc.send_frame(
+                    SourceFrame::new(&cfg, frame_idx as u64, [luma, uv.clone(), uv]).unwrap(),
+                )
+                .unwrap();
+            }
+            enc.flush().unwrap();
+            let mut packets = Vec::new();
+            while let Some(pkt) = enc.receive_packet().unwrap() {
+                packets.push(pkt.data);
+            }
+            packets
+        };
+
+        let pkts_1t = run(1);
+        let pkts_2t = run(2);
+        assert!(!pkts_1t.is_empty());
+        assert_eq!(pkts_1t, pkts_2t);
+        let parsed = parse_annex_b_obus_partial(&pkts_1t[0]);
+        assert!(
+            parsed
+                .obus
+                .iter()
+                .any(|o| o.header.obu_type == ObuType::ClosedLoopKey)
+        );
     }
 }

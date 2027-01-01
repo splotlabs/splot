@@ -14,8 +14,6 @@ use crate::tile_writer::Result;
 use splot_decode::codec_shared::residual::pipeline::palette_color_index_context;
 use splot_recon::BitDepth;
 
-const RD_CACHE_CAP: usize = 64;
-
 /// Buffers reused across palette leaves.
 #[derive(Default)]
 pub(crate) struct PaletteSearch {
@@ -25,8 +23,6 @@ pub(crate) struct PaletteSearch {
     runs: Vec<(u32, u16)>,
     map: Vec<u8>,
     ranked: bool,
-    rd_maps: Vec<(LumaRect, Palette, Vec<u8>)>,
-    rd_next: usize,
 }
 
 impl PaletteSearch {
@@ -179,6 +175,7 @@ impl PaletteSearch {
     /// Generates pure-MSE and greedy `PaletteCache`-snapped palette candidates
     /// using bit-depth-scaled deterministic k-means++ seeding and weighted
     /// cache reuse (`Delta_D < lambda * Delta_R_cache`).
+    #[inline(never)]
     pub(crate) fn palette_with_cache(
         &mut self,
         size: usize,
@@ -265,31 +262,10 @@ impl PaletteSearch {
         bases
     }
 
-    fn cache_rd_map(&mut self, rect: LumaRect, palette: Palette, map: &[u8]) {
-        if let Some((_, _, slot)) = self
-            .rd_maps
-            .iter_mut()
-            .find(|(r, p, _)| *r == rect && *p == palette)
-        {
-            slot.clear();
-            slot.extend_from_slice(map);
-            return;
-        }
-        if self.rd_maps.len() < RD_CACHE_CAP {
-            self.rd_maps.push((rect, palette, map.to_vec()));
-        } else {
-            let idx = self.rd_next % RD_CACHE_CAP;
-            self.rd_next += 1;
-            self.rd_maps[idx].0 = rect;
-            self.rd_maps[idx].1 = palette;
-            self.rd_maps[idx].2.clear();
-            self.rd_maps[idx].2.extend_from_slice(map);
-        }
-    }
-
     /// 2-pass RD index-map optimization over allowed `palette_direction` scans
     /// (sample-level context snap then `identity_row_y in {1, 2}` line snap),
-    /// clamping outside `onscreen` (§ 5.20.8.4) and caching the winning map.
+    /// clamping outside `onscreen` (§ 5.20.8.4) into `self.map`.
+    #[cfg(test)]
     pub(crate) fn map_rd(
         &mut self,
         leaf: &LeafBlock,
@@ -297,6 +273,19 @@ impl PaletteSearch {
         syntax: &mut IntraTileSyntax,
         lambda: Lambda,
     ) -> Result<(Vec<u8>, Bits)> {
+        let (map, rate) = self.map_rd_into(leaf, palette, syntax, lambda)?;
+        Ok((map.to_vec(), rate))
+    }
+
+    /// 2-pass RD index-map optimization stored into `self.map`.
+    #[inline(never)]
+    pub(crate) fn map_rd_into(
+        &mut self,
+        leaf: &LeafBlock,
+        palette: &Palette,
+        syntax: &mut IntraTileSyntax,
+        lambda: Lambda,
+    ) -> Result<(&[u8], Bits)> {
         let rect = leaf_rect(leaf)?;
         let (_, _, w, h) = rect;
         let (cols, rows) = syntax.palette_onscreen(leaf)?;
@@ -312,7 +301,40 @@ impl PaletteSearch {
         } else {
             &[false]
         };
-        let mut best: Option<(u128, Vec<u8>, Bits)> = None;
+        let mut score_map = |work: &mut [u8]| -> Result<(u128, Bits)> {
+            for row in work.chunks_exact_mut(w).take(rows) {
+                let last = row[cols - 1];
+                row[cols..].fill(last);
+            }
+            let (coded, past) = work.split_at_mut(rows * w);
+            for row in past.chunks_exact_mut(w) {
+                row.copy_from_slice(&coded[(rows - 1) * w..]);
+            }
+            let mut dist = 0u64;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let s = self.block[r * w + c];
+                    let rec = colors[usize::from(work[r * w + c])];
+                    dist += u64::from(s.abs_diff(rec)).pow(2);
+                }
+            }
+            let rate = syntax.palette_rate_cached(
+                (leaf.row4(), leaf.col4()),
+                palette,
+                work,
+                (w, h),
+                (cols, rows),
+            )?;
+            let cost = RdCost {
+                distortion: dist,
+                rate,
+            }
+            .cost(lambda);
+            Ok((cost, rate))
+        };
+        let mut base_work = self.map[..w * h].to_vec();
+        let (base_cost, base_rate) = score_map(&mut base_work)?;
+        let mut best = (base_cost, base_work, base_rate);
         for &transposed in orientations {
             let mut work = vec![0u8; w * h];
             work.copy_from_slice(&self.map);
@@ -459,66 +481,26 @@ impl PaletteSearch {
                 prev_flag = cur_flag;
             }
 
-            for row in work.chunks_exact_mut(w).take(rows) {
-                let last = row[cols - 1];
-                row[cols..].fill(last);
-            }
-            let (coded, past) = work.split_at_mut(rows * w);
-            for row in past.chunks_exact_mut(w) {
-                row.copy_from_slice(&coded[(rows - 1) * w..]);
-            }
-            let mut dist = 0u64;
-            for r in 0..rows {
-                for c in 0..cols {
-                    let s = self.block[r * w + c];
-                    let rec = colors[usize::from(work[r * w + c])];
-                    dist += u64::from(s.abs_diff(rec)).pow(2);
-                }
-            }
-            let rate = syntax.palette_rate_cached(
-                (leaf.row4(), leaf.col4()),
-                palette,
-                &work,
-                (w, h),
-                (cols, rows),
-            )?;
-            let cost = RdCost {
-                distortion: dist,
-                rate,
-            }
-            .cost(lambda);
-            if best.as_ref().is_none_or(|(bc, ..)| cost < *bc) {
-                best = Some((cost, work, rate));
+            let (cost, rate) = score_map(&mut work)?;
+            if cost < best.0 {
+                best = (cost, work, rate);
             }
         }
-        let Some((_, win_map, win_rate)) = best else {
-            return Ok((core::mem::take(&mut self.map), Bits::default()));
-        };
-        self.cache_rd_map(rect, *palette, &win_map);
+        let (_, win_map, win_rate) = best;
         self.map.clear();
         self.map.extend_from_slice(&win_map);
-        Ok((win_map, win_rate))
+        Ok((&self.map, win_rate))
     }
 
-    /// The color map of `palette` over the luma source of `leaf`: returns the
-    /// cached [`Self::map_rd`] map if present, else the nearest color of each sample.
+    /// The color map of `palette` over the luma source of `leaf`: the
+    /// nearest color of each sample.
     pub(crate) fn map(
         &mut self,
         samples: &Samples,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> Result<&[u8]> {
-        let rect = leaf_rect(leaf)?;
-        if let Some((_, _, cached)) = self
-            .rd_maps
-            .iter()
-            .find(|(r, p, _)| *r == rect && *p == *palette)
-        {
-            self.map.clear();
-            self.map.extend_from_slice(cached);
-            return Ok(&self.map);
-        }
-        samples.luma_values(rect, &mut self.block)?;
+        samples.luma_values(leaf_rect(leaf)?, &mut self.block)?;
         Ok(self.map_counted(samples.backend(), palette))
     }
 
@@ -781,8 +763,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn map_rd_reduces_rate_or_rd_cost_over_nearest_map() {
+    fn syntax_64x64(luma: Vec<u16>, qindex: u32) -> crate::encoder_syntax::IntraTileSyntax {
         use crate::encoder_syntax::IntraTileSyntax;
         use crate::headers::{
             EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
@@ -806,7 +787,7 @@ mod tests {
         let refs = refs_for(&seq);
         let frame = build_key_frame_header(
             &seq,
-            140,
+            qindex,
             0,
             &FrameFilterParams::default(),
             KeyFrameTxParams {
@@ -817,16 +798,22 @@ mod tests {
         )
         .unwrap();
         let mut syntax = IntraTileSyntax::new(&seq, &frame, &refs, 0).unwrap();
-        let mut luma = vec![200u16; 64 * 64];
-        for r in 0..64 {
-            luma[r * 64 + 7] = 196;
-        }
         let mut cfg = Config::new(64, 64);
         cfg.chroma = PixelFormat::Yuv420;
         let src =
             SourceFrame::new(&cfg, 0, [luma, vec![128; 32 * 32], vec![128; 32 * 32]]).unwrap();
         let padded = Source::new(&src, PixelFormat::Yuv420, 64, 64);
         syntax.samples.set_source(&padded).unwrap();
+        syntax
+    }
+
+    #[test]
+    fn map_rd_reduces_rate_or_rd_cost_over_nearest_map() {
+        let mut luma = vec![200u16; 64 * 64];
+        for r in 0..64 {
+            luma[r * 64 + 7] = 196;
+        }
+        let mut syntax = syntax_64x64(luma, 140);
         let root = syntax.superblock_root(0, 0);
         let leaf = syntax.leaf(root).unwrap();
         let pal = palette([190, 200, 0, 0, 0, 0, 0, 0], 2);
@@ -882,6 +869,25 @@ mod tests {
         assert_eq!(pkt, palette_rdo_400_packet(1), "4:0:0 determinism");
         let dec = crate::test_support::decode(&pkt);
         assert_eq!(dec.len(), 76 * 70);
+    }
+
+    #[test]
+    fn map_rd_preserves_unsmoothed_baseline_on_alternating_stripes() {
+        let pal = palette([100, 101, 0, 0, 0, 0, 0, 0], 2);
+        let mut luma = vec![100u16; 64 * 64];
+        for r in 0..64 {
+            for c in 0..64 {
+                luma[r * 64 + c] = if ((r ^ c) & 1) == 0 { 100 } else { 101 };
+            }
+        }
+        let mut syntax = syntax_64x64(luma, 1);
+        let root = syntax.superblock_root(0, 0);
+        let leaf = syntax.leaf(root).unwrap();
+        let mut search = PaletteSearch::default();
+        let lambda = Lambda::from_qindex(1, BitDepth::Eight).unwrap();
+        let expected = search.map(&syntax.samples, &leaf, &pal).unwrap().to_vec();
+        let (map, _) = search.map_rd(&leaf, &pal, &mut syntax, lambda).unwrap();
+        assert_eq!(map, expected.as_slice());
     }
 
     #[test]

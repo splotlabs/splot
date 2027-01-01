@@ -1015,6 +1015,7 @@ pub struct IntraTileSyntax {
     /// The memory for samples that a state copy moves.
     copied: Option<samples::Saved>,
     sdp: SdpPartitionState,
+    allow_extra_ibc_range: bool,
     tile: (Range<usize>, Range<usize>),
     delta_q: delta_q::DeltaQ,
     segments: Option<segment::Segments>,
@@ -1170,6 +1171,7 @@ impl IntraTileSyntax {
             spare: rollback::Spare::default(),
             copied: None,
             sdp: SdpPartitionState::default(),
+            allow_extra_ibc_range: false,
             tile: (rows, cols),
             delta_q,
             segments,
@@ -1228,6 +1230,7 @@ impl IntraTileSyntax {
             inter.refresh_mv_rate(&mut self.cdfs);
         }
         self.stamps.begin((root.0.r(), root.0.c()));
+        self.allow_extra_ibc_range = false;
         self.begin_delta_q();
     }
 
@@ -1280,6 +1283,7 @@ impl IntraTileSyntax {
         }
         self.journal.clear();
         self.sdp = SdpPartitionState::default();
+        self.allow_extra_ibc_range = false;
         self.delta_q.reset();
         if let Some(segments) = &mut self.segments {
             segments.reset((rows, cols), base_q_idx as u32)?;
@@ -1376,6 +1380,12 @@ impl IntraTileSyntax {
         let coded = read_partition_decision(input, &mut self.cdfs, &mut writer)?;
         if coded == partition {
             self.sdp.record_partition(&self.frame, node.0, partition);
+            if node.0.b_size == self.frame.sb_size()
+                && node.0.tree_type() != PartitionTreeType::ChromaPart
+            {
+                self.allow_extra_ibc_range =
+                    self.sb_size4 == 32 && matches!(partition, Partition::Horz | Partition::Split);
+            }
             Ok(())
         } else {
             Err(EncoderSyntaxError::Unsupported(

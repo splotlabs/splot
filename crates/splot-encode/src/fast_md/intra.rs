@@ -451,8 +451,7 @@ fn push_screen_intra(
     leaf: &LeafBlock,
     cands: &mut Vec<LeafChoice>,
 ) -> crate::tile_writer::Result<()> {
-    let fsc = inputs.preset.fsc && syntax.fsc_allowed(leaf);
-    if fsc {
+    if inputs.preset.fsc && syntax.fsc_allowed(leaf) {
         let mut sad_mode = IntraMode::Dc;
         if let Some(block) = syntax.fast_intra_block(leaf)? {
             let modes = FastModes::new(syntax, Some(&block))?;
@@ -485,12 +484,10 @@ fn push_screen_intra(
             if let Some(pal) = coder.palette.palette(size) {
                 let cand = LeafChoice::largest(IntraModes {
                     palette: Some(pal),
+                    fsc: !coder.lossless && inputs.preset.fsc && syntax.fsc_allowed(leaf),
                     ..IntraModes::DC
                 });
                 if !cands.contains(&cand) {
-                    if inputs.preset.palette_rdo {
-                        coder.palette.map_rd(leaf, &pal, syntax, coder.lambda)?;
-                    }
                     cands.push(cand);
                 }
             }
@@ -604,25 +601,17 @@ pub(super) fn try_intrabc_leaf(
             if let Some(cand) = samples.bv_morph_eval(rect, mv, avail)?
                 && cand.passes_gate(bd, lambda)
             {
-                let mj = RdCost {
-                    distortion: cand.morph_sse,
-                    rate: Bits::whole(2),
-                }
-                .cost(lambda)
-                    + crate::intrabc::approx_bv_rd(cand.bv, 0, &refs, lambda);
-                let beats = chosen.is_none_or(|(cmv, csse, cmorph)| {
-                    let cj = crate::intrabc::approx_bv_rd(cmv, csse, &refs, lambda)
-                        + if cmorph {
-                            RdCost {
-                                distortion: 0,
-                                rate: Bits::whole(2),
-                            }
-                            .cost(lambda)
-                        } else {
-                            0
-                        };
-                    mj < cj
-                });
+                let morph_cost = |mv: [i32; 2], sse: u64, is_morph: bool| {
+                    RdCost {
+                        distortion: sse,
+                        rate: Bits::whole(if is_morph { 2 } else { 0 }),
+                    }
+                    .cost(lambda)
+                        + crate::intrabc::approx_bv_rd(mv, 0, &refs, lambda)
+                };
+                let mj = morph_cost(cand.bv, cand.morph_sse, true);
+                let beats =
+                    chosen.is_none_or(|(cmv, csse, cmorph)| mj < morph_cost(cmv, csse, cmorph));
                 if beats {
                     chosen = Some((cand.bv, cand.morph_sse, true));
                 }
@@ -653,12 +642,19 @@ pub(super) fn try_intrabc_leaf(
         .cost(lambda)
     } else {
         RdCost {
-            distortion: lambda.residual_estimate(best_satd, (w as u32, h as u32)),
+            distortion: lambda.residual_estimate(best_satd, (w.ilog2(), h.ilog2())),
             rate: Bits::whole(4),
         }
         .cost(lambda)
     };
-    if !(eff_sse == 0 || ibc_cost.cost(lambda) < j_intra_est) {
+    let satd_gate = eff_sse <= (area << bd_shift) * 8
+        && eff_sse.saturating_mul(32) < best_satd.saturating_mul(best_satd);
+    let ibc_ok = if inputs.level >= 2 {
+        eff_sse == 0 || satd_gate
+    } else {
+        eff_sse == 0 || ibc_cost.cost(lambda) < j_intra_est
+    };
+    if !ibc_ok {
         return Ok(None);
     }
     let ibc = LeafChoice::intrabc(IntrabcModes { bv, drl, morph });
@@ -698,9 +694,6 @@ pub(super) fn maybe_pick_screen_intra(
                 palette: Some(pal),
                 ..IntraModes::DC
             };
-            if inputs.preset.palette_rdo {
-                coder.palette.map_rd(leaf, &pal, syntax, lambda)?;
-            }
             if let Some(trace) = &mut coder.trace {
                 let palette = choice.with_modes(modes);
                 let pair = (
@@ -718,7 +711,7 @@ pub(super) fn maybe_pick_screen_intra(
             *choice = choice.with_modes(modes);
             picked_satd = Some(((distinct as u64) * 4) << scale_shift);
         } else if (inputs.level < 2 || (!syntax.inter_frame() && w.max(h) <= 32))
-            && distinct <= 64
+            && distinct <= if inputs.level >= 2 { 32 } else { 64 }
             && best_satd > (area * 3) << scale_shift
             && choice.intra_modes().angle_delta == 0
             && let Some(block) = syntax.fast_intra_block(leaf)?
@@ -726,12 +719,14 @@ pub(super) fn maybe_pick_screen_intra(
             let mode = choice.intra_modes().y_mode;
             let costs = syntax.samples.fast_intra_costs(&block, &[mode], true)?;
             let intra_sad = costs[mode as usize];
-            let (_, satd_per_bit_q8) = intra_scale(lambda, (w, h));
-            let sad_per_bit_q8 = (satd_per_bit_q8 >> 1).max(1);
-            let bd_bits = u32::from(coder.bit_depth.bits());
             let mut best_pal: Option<(u64, crate::encoder_syntax::Palette, u64)> = None;
+            let sizes: &[usize] = if inputs.level >= 2 {
+                &[PALETTE_COLORS]
+            } else {
+                PaletteSearch::trial_sizes(distinct)
+            };
             let mut prev_size = 0usize;
-            for &raw_size in PaletteSearch::trial_sizes(distinct) {
+            for &raw_size in sizes {
                 let size = raw_size.min(distinct);
                 if size == prev_size || size < 2 {
                     continue;
@@ -741,34 +736,29 @@ pub(super) fn maybe_pick_screen_intra(
                     continue;
                 };
                 let pal_sad = coder.palette.sad(&pal);
-                let k = pal.colors().len() as u32;
-                let color_bits = k * bd_bits + 4;
-                let idx_bits = if distinct <= k as usize {
-                    (area as u32 * (k - 1).max(1).ilog2().max(1)) / 3
-                } else {
-                    (area as u32 * k.ilog2().max(1)) / 2
-                };
-                let pal_rate = satd_rate(Bits::whole(color_bits + idx_bits), sad_per_bit_q8);
-                let pal_cost = pal_sad.saturating_add(pal_rate);
+                let k = pal.colors().len() as u64;
+                let pal_cost = pal_sad.saturating_add((k * 24) << scale_shift);
                 if best_pal.is_none_or(|(bc, ..)| pal_cost < bc) {
                     best_pal = Some((pal_cost, pal, pal_sad));
                 }
             }
-            if let Some((pal_cost, pal, pal_sad)) = best_pal {
+            if let Some((_, pal, pal_sad)) = best_pal {
+                let k = pal.colors().len() as u64;
+                let pal_gate = pal_sad.saturating_add((k * 24) << scale_shift);
                 let modes = IntraModes {
                     palette: Some(pal),
                     ..IntraModes::DC
                 };
                 if let Some(trace) = &mut coder.trace {
                     let palette = choice.with_modes(modes);
-                    let winner = if pal_cost < intra_sad {
+                    let winner = if pal_gate < intra_sad {
                         palette
                     } else {
                         *choice
                     };
                     let pair = (
                         ScoredIntra::total(*choice, intra_sad),
-                        ScoredIntra::total(palette, pal_cost),
+                        ScoredIntra::total(palette, pal_gate),
                     );
                     trace_satd_pair(
                         trace,
@@ -778,14 +768,9 @@ pub(super) fn maybe_pick_screen_intra(
                         winner,
                     );
                 }
-                if pal_cost < intra_sad {
-                    if inputs.preset.palette_rdo {
-                        coder.palette.map_rd(leaf, &pal, syntax, lambda)?;
-                    }
+                if pal_gate < intra_sad {
                     *choice = choice.with_modes(modes);
-                    picked_satd = Some(
-                        pal_sad.saturating_add(((pal.colors().len() as u64) * 16) << scale_shift),
-                    );
+                    picked_satd = Some(pal_sad.saturating_add((k * 16) << scale_shift));
                 }
             }
         }
@@ -1467,5 +1452,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn push_screen_intra_guards_palette_fsc_by_lossless() {
+        let mut luma = vec![20u16; 64 * 64];
+        for r in 0..16 {
+            for c in 0..16 {
+                luma[r * 64 + c] = [20, 80, 160, 230][(r + c) & 3];
+            }
+        }
+        let source = Samples::with_luma(&luma, 64, BitDepth::Eight).source();
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: 64,
+            height: 64,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags {
+                fsc: true,
+                screen_content: true,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let core = build_key_frame_header(
+            &seq,
+            100,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams {
+                tx_mode: TxMode::Select,
+                allow_screen_content_tools: true,
+                ..KeyFrameTxParams::default()
+            },
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let refs = EncoderReferences::new(&seq).unwrap();
+        let mut syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
+        syntax.samples.set_source(&source).unwrap();
+        syntax.begin_superblock(syntax.superblock_root(0, 0));
+        let leaf = leaf_of_size(&syntax, 16, 16);
+
+        let mut preset = crate::preset::SCREEN_PRESETS[8];
+        (preset.fsc, preset.palette) = (true, true);
+        let lambda = Lambda::from_qindex(100, BitDepth::Eight).unwrap();
+        let mut coder = SourceResidualCoder::new((1, 1), 100, BitDepth::Eight, &preset, lambda);
+        let inputs = FastMdInputs {
+            level: 3,
+            context: crate::preset::PresetContext::default(),
+            preset: &preset,
+            motion: None,
+            open_loop: &[],
+            reference_intra: None,
+            far_references: false,
+        };
+        let mut cands = vec![LeafChoice::largest(IntraModes::DC)];
+        push_screen_intra(&mut syntax, &mut coder, &inputs, &leaf, &mut cands).unwrap();
+        let lossy_palettes: Vec<_> = cands
+            .iter()
+            .filter(|c| c.intra_modes().palette.is_some())
+            .collect();
+        assert!(!lossy_palettes.is_empty());
+        assert!(lossy_palettes.iter().all(|c| c.intra_modes().fsc));
+        assert!(
+            cands
+                .iter()
+                .any(|c| c.intra_modes().palette.is_none() && c.intra_modes().fsc)
+        );
+
+        coder.lossless = true;
+        let mut lossless_cands = vec![LeafChoice::largest(IntraModes::DC)];
+        push_screen_intra(&mut syntax, &mut coder, &inputs, &leaf, &mut lossless_cands).unwrap();
+        let lossless_palettes: Vec<_> = lossless_cands
+            .iter()
+            .filter(|c| c.intra_modes().palette.is_some())
+            .collect();
+        assert!(!lossless_palettes.is_empty());
+        assert!(lossless_palettes.iter().all(|c| !c.intra_modes().fsc));
     }
 }

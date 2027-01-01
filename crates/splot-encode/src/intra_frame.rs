@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use crate::encoder_syntax::{
     BruMode, EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
-    PartitionNode, Samples, SharedRecon, TransformBlock, TxType, recon_params_for_segment,
-    tile_count, tx_log2,
+    PartitionNode, SharedRecon, TransformBlock, TxType, recon_params_for_segment, tile_count,
+    tx_log2,
 };
 use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, SeqTiles,
@@ -57,7 +57,7 @@ use crate::preset::{
 use crate::rate_control::FrameType;
 use crate::rd::Lambda;
 use crate::rd::coeff_rate::{CdfCoeffRates, RowCaches};
-use crate::screen::SourceHashTables;
+use crate::screen::{FrameScreenClass, ScreenMap, SourceHashTables};
 use crate::tile_writer::{
     KeyFrameTileWriter, ResidualCoder, SuperblockDecision, TileWriterError, TransformDecision,
 };
@@ -82,6 +82,7 @@ pub(crate) struct PlannedWindow {
     importance: Arc<tpl::BlockImportance>,
     /// `(complexity, intra_complexity)` hints for shown inter leaf frames.
     tip_hints: Arc<BTreeMap<u64, (u64, u64)>>,
+    screen_maps: Arc<BTreeMap<u64, ScreenMap>>,
 }
 
 /// Codes key frames and inter frames.
@@ -90,6 +91,7 @@ pub(crate) struct IntraFrameCoder {
     pub(crate) sequence: SequenceHeader,
     pub(crate) bit_depth: BitDepth,
     pub(crate) chroma: PixelFormat,
+    content_class: crate::ContentClass,
     preset: PresetParams,
     /// Whether the stream uses low-delay (`mini_gop_size == 1`) hierarchy.
     low_delay: bool,
@@ -375,6 +377,7 @@ impl IntraFrameCoder {
             sequence,
             bit_depth: config.bit_depth,
             chroma: config.chroma,
+            content_class: config.content_class,
             preset: *preset,
             low_delay: crate::encoder::base_mini_gop_size(config, preset) == 1
                 && !config.bru
@@ -443,6 +446,10 @@ impl IntraFrameCoder {
     /// Receives `(complexity, intra_complexity)` hints for shown inter leaves.
     pub(crate) fn set_tip_hints(&mut self, hints: BTreeMap<u64, (u64, u64)>) {
         self.window.tip_hints = Arc::new(hints);
+    }
+
+    pub(crate) fn set_screen_maps(&mut self, maps: BTreeMap<u64, ScreenMap>) {
+        self.window.screen_maps = Arc::new(maps);
     }
 
     /// The worker pool the coder runs on, which the lookahead shares.
@@ -829,12 +836,64 @@ impl IntraFrameCoder {
             (tools.2.1, tools.2.3, tools.2.9) = (false, None, None);
         }
         let single = self.params.tools.single_picture;
+        let explicit_screen = self.content_class == crate::ContentClass::Screen;
+        let max_size = (self.params.width, self.params.height);
+        let raw_map = self.window.screen_maps.get(&plan.display_index);
+        let frac_motion_dominant = raw_map.is_some_and(|m| m.frac_motion_dominant);
+        let resized_map;
+        let raw_map = if crate::resize::frame_size_override(source, max_size).is_some()
+            && raw_map.is_some()
+        {
+            let (_, mut map) =
+                crate::screen::classify_frame(Some(state.references.backend), source);
+            map.frac_motion_dominant = frac_motion_dominant;
+            resized_map = map;
+            Some(&resized_map)
+        } else {
+            raw_map
+        };
+        let screen_map = (!explicit_screen)
+            .then_some(raw_map)
+            .flatten()
+            .cloned()
+            .map(Arc::new);
+        let has_scc_preset = self.preset.palette || self.preset.integer_mv;
+        let screen_class = if explicit_screen {
+            FrameScreenClass::ScreenPure
+        } else if has_scc_preset {
+            screen_map
+                .as_ref()
+                .map_or(FrameScreenClass::ScreenPure, |m| m.class)
+        } else {
+            FrameScreenClass::Natural
+        };
+        let choose_scc = self.sequence.screen_content.seq_force_screen_content_tools == 2;
+        let allow_screen_content_tools =
+            match self.sequence.screen_content.seq_force_screen_content_tools {
+                1 => true,
+                2 => explicit_screen || screen_class != FrameScreenClass::Natural,
+                _ => false,
+            };
+        tools.0.allow_screen_content_tools = allow_screen_content_tools;
+        if choose_scc && self.sequence.screen_content.seq_force_integer_mv == 2 && !tools.2.0 {
+            tools.2.4 = allow_screen_content_tools
+                && (explicit_screen || screen_class == FrameScreenClass::ScreenPure)
+                && !frac_motion_dominant
+                && self.preset.integer_mv;
+        }
         tools.0.allow_tcq = self.preset.tcq.at(context) && !single;
         let post_restricted_switch = state.restricted_switch_open
             && (self.params.tools.opfl_refine || self.params.tools.refinemv);
         if !plan.is_intra() {
             tools.0.allow_intrabc = self.preset.intrabc_inter
-                && !(post_restricted_switch && self.params.tools.refmvbank);
+                && !(post_restricted_switch && self.params.tools.refmvbank)
+                && (!choose_scc || explicit_screen || allow_screen_content_tools);
+        } else if choose_scc
+            && !explicit_screen
+            && !allow_screen_content_tools
+            && self.preset.palette
+        {
+            tools.0.allow_intrabc = false;
         }
         let ids = (1u32 << self.preset.long_term_id_bits) - 1;
         if plan.frame_type == FrameType::Key && ids > 0 && !single {
@@ -1133,13 +1192,15 @@ impl IntraFrameCoder {
                     0,
                 )
                 .map_err(coding("tile setup"))?;
-                motion = MotionSearch::new_cached(
+                motion = MotionSearch::new_for_frame(
                     probe_writer.syntax(),
                     &padded,
                     (&self.preset, context),
                     lambda,
                     core::mem::take(&mut open_loop),
                     Some(&state.references),
+                    screen_map.as_deref().cloned(),
+                    qindex_8bit,
                 )
                 .map_err(coding("motion search"))?;
                 tools.2.5 = crate::mode_decision::choose_opfl_refine_type(
@@ -1237,13 +1298,15 @@ impl IntraFrameCoder {
         })?;
         let (mi_rows, mi_cols) = first.syntax().mi_dimensions();
         if motion.is_none() {
-            motion = MotionSearch::new_cached(
+            motion = MotionSearch::new_for_frame(
                 first.syntax(),
                 &padded,
                 (&self.preset, context),
                 lambda,
                 open_loop,
                 Some(&state.references),
+                screen_map.as_deref().cloned(),
+                qindex_8bit,
             )
             .map_err(coding("motion search"))?;
         }
@@ -1405,10 +1468,14 @@ impl IntraFrameCoder {
                 coder.context = context;
                 coder.opfl_refine_type = tools.2.5;
                 coder.cancel = Some(&self.cancel);
+                coder.screen_class = screen_class;
+                coder.screen_map = screen_map.as_ref().map(Arc::clone);
+                coder.allow_screen_content_tools = allow_screen_content_tools;
                 coder.fast_zero_cache.configure(
                     fast_md_level >= 2,
                     context.frame == crate::preset::FrameKind::Leaf,
                 );
+                coder.fast_zero_cache.set_screen(allow_screen_content_tools);
                 coder
             };
             let mut writer = with_source(writer)?;
@@ -1533,7 +1600,9 @@ impl IntraFrameCoder {
             (&self.pre_seq_obus, &key_obus, self.xlayer),
             bru_params.zip(bru_tile_active.as_deref()),
         )?;
-        let source_hashes = (self.hashes_sources && plan.refresh_frame_flags != 0)
+        let source_hashes = (self.hashes_sources
+            && plan.refresh_frame_flags != 0
+            && (explicit_screen || screen_class != FrameScreenClass::Natural))
             .then(|| SourceHashTables::new(state.references.backend, source, preset))
             .flatten()
             .map(Arc::new);
@@ -1671,6 +1740,9 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// Price TCQ blocks as plain levels ([`IntraTileSyntax::set_scalar_trial`]).
     pub(crate) scalar: bool,
     pub(crate) fast_zero_cache: crate::fast_md::FastZeroCache,
+    pub(crate) screen_class: FrameScreenClass,
+    pub(crate) screen_map: Option<Arc<ScreenMap>>,
+    pub(crate) allow_screen_content_tools: bool,
     pub(crate) tip_satds: crate::fast_md::TipSatds,
     /// Residual, coefficient, and dequantized buffers reused across blocks.
     pub(crate) scratch: [Vec<i32>; 3],
@@ -1751,6 +1823,13 @@ impl<'a> SourceResidualCoder<'a> {
             scalar: false,
             tip_satds: crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS),
             fast_zero_cache,
+            screen_class: if preset.palette || preset.integer_mv {
+                FrameScreenClass::ScreenPure
+            } else {
+                FrameScreenClass::Natural
+            },
+            screen_map: None,
+            allow_screen_content_tools: preset.palette || preset.integer_mv,
             scratch: [vec![0; 2048], vec![0; 2048], vec![0; 2048]],
             block: None,
             levels_buf: vec![0; 2048],
@@ -1777,10 +1856,22 @@ impl<'a> SourceResidualCoder<'a> {
         }
     }
 
+    /// Whether the block `(x, y, side)` lies in a screen-content region.
+    pub(crate) fn sb_is_screen(&self, x: usize, y: usize, side: usize) -> bool {
+        self.screen_map
+            .as_ref()
+            .map_or(self.screen_class == FrameScreenClass::ScreenPure, |map| {
+                map.block_is_screen(x, y, side, side)
+            })
+    }
+
     /// Takes the state of `from`, a coder of the same tile, that a leaf trial reads.
     pub(crate) fn follow(&mut self, from: &Self) {
         (self.qindex, self.lambda) = (from.qindex, from.lambda);
         self.fast_zero_cache.clone_from(&from.fast_zero_cache);
+        self.screen_class = from.screen_class;
+        self.screen_map = from.screen_map.as_ref().map(Arc::clone);
+        self.allow_screen_content_tools = from.allow_screen_content_tools;
         self.importance = from.importance;
         self.scalar = from.scalar;
         self.ist_mode_trial = from.ist_mode_trial;
@@ -1836,13 +1927,20 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         self.inter_leaf_skip_rd(syntax, leaf, tx_partition, blocks, levels, eobs)
     }
 
+    #[inline(never)]
     fn palette_map(
         &mut self,
-        samples: &Samples,
+        syntax: &mut IntraTileSyntax,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
-        self.palette.map(samples, leaf, palette)
+        if self.preset.palette_rdo && !self.lossless {
+            return self
+                .palette
+                .map_rd_into(leaf, palette, syntax, self.lambda)
+                .map(|(map, _)| map);
+        }
+        self.palette.map(&syntax.samples, leaf, palette)
     }
 
     fn code_luma_into(

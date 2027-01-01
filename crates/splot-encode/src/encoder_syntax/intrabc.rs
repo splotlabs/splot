@@ -12,8 +12,8 @@ use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::Intr
 
 use super::encoder_leaf::{EncoderInterTile, MvdCoding};
 use super::{
-    EncoderSyntaxError, IntraTileSyntax, LeafBlock, MotionVector, Partition, PartitionOptions,
-    Result, TransformBlock, TxPartition, rule,
+    EncoderSyntaxError, IntraTileSyntax, LeafBlock, MotionVector, Partition, Result,
+    TransformBlock, TxPartition, rule,
 };
 use splot_decode::codec_shared::prediction::inter::read_mv::{
     MV_PRECISION_ONE_PEL, MV_PRECISION_QUARTER_PEL, MvReadConfig,
@@ -193,18 +193,6 @@ impl IntraTileSyntax {
             .is_some_and(|inter| inter.tile.force_integer_mv())
     }
 
-    fn sb128_root_options(
-        &self,
-        (row, col): (usize, usize),
-    ) -> Result<(usize, usize, PartitionOptions)> {
-        let (top, left) = (
-            (row / self.sb_size4) * self.sb_size4,
-            (col / self.sb_size4) * self.sb_size4,
-        );
-        let options = self.partition_options(self.superblock_root(top, left))?;
-        Ok((top, left, options))
-    }
-
     /// Whether an out-of-frame or right-of-tile region overwrote an older
     /// buffer before `row`, `col`: on `128x128` superblocks, a right-of-tile
     /// `64x64` region unless `Partition::Vert` is implied; on `256x256`
@@ -232,17 +220,15 @@ impl IntraTileSyntax {
         Ok(options.unread() != Some(Partition::Vert))
     }
 
-    fn allow_extra_ibc_range(&self, (row, col): (usize, usize)) -> Result<bool> {
-        if self.sb_size4 != 32 {
-            return Ok(false);
+    fn allow_extra_ibc_range(&self, (row, col): (usize, usize)) -> bool {
+        if !self.allow_extra_ibc_range || self.sb_size4 != 32 {
+            return false;
         }
-        let (top, left, options) = self.sb128_root_options((row, col))?;
-        if row - top < CHUNK4 || col - left >= CHUNK4 {
-            return Ok(false);
-        }
-        Ok(options
-            .unread()
-            .is_some_and(|p| matches!(p, Partition::Horz | Partition::Split)))
+        let (top, left) = (
+            (row / self.sb_size4) * self.sb_size4,
+            (col / self.sb_size4) * self.sb_size4,
+        );
+        row - top >= CHUNK4 && col - left < CHUNK4
     }
 
     fn bv_context(
@@ -267,7 +253,7 @@ impl IntraTileSyntax {
         let mi = (leaf.row4(), leaf.col4());
         let (global, local) = tile.intrabc_areas();
         let outside_first = local && self.outside_region_first(mi).ok()?;
-        let allow_extra_ibc_range = global && self.allow_extra_ibc_range(mi).ok()?;
+        let allow_extra_ibc_range = global && self.allow_extra_ibc_range(mi);
         let frame = BvFrame {
             mi,
             size,
@@ -1178,5 +1164,92 @@ mod tests {
         assert!(global_bv_valid(&leaf, extra_bv));
         leaf.mi = (48, 48);
         assert!(!global_bv_valid(&leaf, [-80 * 8, 192 * 8]));
+    }
+
+    #[test]
+    fn allow_extra_ibc_range_follows_written_root_partition() {
+        use crate::encoder_syntax::EncoderReferences;
+        use crate::headers::{
+            EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+            build_encoder_sequence_header, build_key_frame_header,
+        };
+        use crate::rd::coeff_rate::RateSink;
+        use splot_core::headers::frame::TxMode;
+        use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: 1024,
+            height: 256,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block128x128,
+            tools: EncoderToolFlags {
+                screen_content: true,
+                ext_partitions: true,
+                uneven_4way_partitions: true,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let tx = KeyFrameTxParams {
+            tx_mode: TxMode::Select,
+            allow_intrabc: true,
+            allow_local_intrabc: false,
+            allow_screen_content_tools: true,
+            ..KeyFrameTxParams::default()
+        };
+        let core = build_key_frame_header(
+            &seq,
+            90,
+            0,
+            &FrameFilterParams::default(),
+            tx,
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let refs = EncoderReferences::new(&seq).unwrap();
+        let mut syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
+        let root = syntax.superblock_root(32, 32);
+        syntax.begin_superblock(root);
+        let start = syntax.snapshot(root).unwrap();
+        let extra = MotionVector {
+            row: -80 * 8,
+            col: 128 * 8,
+        };
+
+        for (part, want_extra) in [
+            (Partition::Vert, false),
+            (Partition::Horz, true),
+            (Partition::Split, true),
+        ] {
+            syntax.restore(&start).unwrap();
+            let mut sink = RateSink::frozen();
+            syntax.write_partition(root, part, &mut sink).unwrap();
+            let children = syntax.children(root, part).unwrap();
+            let bottom_left = match part {
+                Partition::Horz => syntax.children(children[1], Partition::Vert).unwrap()[0],
+                Partition::Split => children[2],
+                Partition::Vert => syntax.children(children[0], Partition::Horz).unwrap()[1],
+                _ => unreachable!(),
+            };
+            let r32 = syntax.children(bottom_left, Partition::Horz).unwrap()[0];
+            let s32 = syntax.children(r32, Partition::Vert).unwrap()[0];
+            let r16 = syntax.children(s32, Partition::Horz).unwrap()[0];
+            let leaf_node = syntax.children(r16, Partition::Vert).unwrap()[0];
+            let leaf = syntax.leaf(leaf_node).unwrap();
+            let vecs = syntax.intrabc_vectors(&leaf).unwrap();
+            assert_eq!(vecs.valid(extra), want_extra, "{part:?}");
+            if want_extra {
+                let after = syntax.snapshot_after_partition(&start).unwrap();
+                syntax.restore(&start).unwrap();
+                let mut sink2 = RateSink::frozen();
+                syntax
+                    .write_partition(root, Partition::Vert, &mut sink2)
+                    .unwrap();
+                assert!(!syntax.intrabc_vectors(&leaf).unwrap().valid(extra));
+                syntax.restore(&after).unwrap();
+                assert!(syntax.intrabc_vectors(&leaf).unwrap().valid(extra));
+            }
+        }
     }
 }
