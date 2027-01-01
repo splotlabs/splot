@@ -557,3 +557,56 @@ fn padded_chroma_range_respects_column_and_first_error() {
         ));
     }
 }
+
+#[test]
+fn wiener_ns_chroma_luma_window_rejects_out_of_range_intervals() {
+    let row: [u16; 32] = core::array::from_fn(|i| 27 * i as u16);
+    let rows = [row.as_slice(); 32];
+    let coeffs = [1i16; WIENER_NS_CHROMA_COEFFS];
+    let far_end = isize::MAX as usize;
+    let mut out = [0u16; 16];
+    let cases = [
+        (0, 1, far_end - 1, far_end),
+        (2, 1, far_end - 1, far_end),
+        (0, 0, far_end - 1, far_end),
+        (4, 1, 0, 2),
+        (0, 1, 12, 13),
+    ];
+    for backend in crate::wide_kernels::test_support::host_backends() {
+        for (x, subsampling_x, luma_start_x, luma_end_x) in cases {
+            let window = WienerNsChromaLumaWindow {
+                x,
+                y: 0,
+                width: 4,
+                height: 4,
+                bit_depth: BitDepth::Ten,
+                subsampling_x,
+                subsampling_y: 1,
+                luma_start_x,
+                luma_end_x,
+                mi_rows: 4,
+                cfl_ds_filter_index: 0,
+            };
+            let mut scratch = WienerNsChromaScratch::default();
+            assert!(
+                wiener_ns_chroma_luma_window_with(backend, &window, &rows, &mut scratch).is_err()
+            );
+            assert!(scratch.luma_window.is_none());
+            let params = WienerNsChromaFilter {
+                window,
+                output_stride: 4,
+                coeffs: &coeffs,
+            };
+            assert!(
+                wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
+                    backend,
+                    &mut out,
+                    &params,
+                    (&rows, 0),
+                    &scratch,
+                )
+                .is_err()
+            );
+        }
+    }
+}
