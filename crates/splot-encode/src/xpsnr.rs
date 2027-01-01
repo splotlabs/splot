@@ -156,21 +156,36 @@ impl Activity {
         weights
     }
 
+    fn weighted_activities(&self, reciprocal: bool) -> Vec<u64> {
+        let least = 256 << (self.bit_depth.bits() - 6);
+        let mut weights = self.block_weights(|[spatial, temporal], samples, filtered| {
+            let spatial = spatial * 256 / u64::from(filtered.max(1));
+            let temporal = 2 * temporal * 256 / u64::from(samples.max(1));
+            let activity = (spatial + temporal).max(least);
+            if reciprocal {
+                (1 << 32) / activity
+            } else {
+                activity
+            }
+        });
+        for (weight, sums) in weights.iter_mut().zip(&self.sums) {
+            *weight *= u64::from(*sums != [0; 2]);
+        }
+        weights
+    }
+
     /// How visible an error is in each block of a `(columns, rows)` grid of `side`
     /// luma samples: the mean weight of its samples, as the integer `2^32` over the
     /// activity in Q8. A block without activity, as in black bars or a screen
     /// background, has no error to weigh and the visibility 0.
     pub(crate) fn visibility(&self, grid: (usize, usize, usize)) -> Vec<u32> {
-        let least = 256 << (self.bit_depth.bits() - 6);
-        let mut weights = self.block_weights(|[spatial, temporal], samples, filtered| {
-            let spatial = spatial * 256 / u64::from(filtered.max(1));
-            let temporal = 2 * temporal * 256 / u64::from(samples.max(1));
-            (1 << 32) / (spatial + temporal).max(least)
-        });
-        for (weight, sums) in weights.iter_mut().zip(&self.sums) {
-            *weight *= u64::from(*sums != [0; 2]);
-        }
-        self.grid_means(&weights, grid)
+        self.grid_means(&self.weighted_activities(true), grid)
+    }
+
+    /// Spatio-temporal visual activity per block over `grid` in Q8 (0 where
+    /// `sums == [0; 2]`), for perceptual ROI weighting.
+    pub(crate) fn spatial_activity(&self, grid: (usize, usize, usize)) -> Vec<u32> {
+        self.grid_means(&self.weighted_activities(false), grid)
     }
 
     /// Spatial high-pass energy per block over `grid` for PSNR-tuned AQ.

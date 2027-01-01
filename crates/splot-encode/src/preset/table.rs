@@ -435,7 +435,7 @@ preset_table! {
         "Allow block adaptive weighted prediction."
         bawp:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Search extra block adaptive weights. Requires bawp." [0, 2]
-        bawp_search:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        bawp_search:           [    2,     2,     1,     1,     1,     0,     0,     0,     0,     0,     0],
         "Test NEWMV for temporal interpolated prediction."
         tip_newmv:             [ true,  true,  true, false, false, false, false, false, false, false, false],
     }

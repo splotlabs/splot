@@ -877,32 +877,7 @@ impl TrialCoder<'_, '_> {
             }
         }
         if let (Some(motion), true) = (self.motion, self.preset.bawp) {
-            let mut bases: Vec<InterModes> = interintra_base.map(|(.., m)| m).into_iter().collect();
-            if self.preset.bawp_search >= 2 {
-                let references = self.syntax.reference_count();
-                bases.extend(
-                    choices
-                        .iter()
-                        .filter_map(|choice| match choice.inter_pred() {
-                            Some(InterPrediction::Single(modes))
-                                if modes.mode == InterMode::Near
-                                    && modes.ref_frame < references =>
-                            {
-                                Some(modes)
-                            }
-                            _ => None,
-                        }),
-                );
-            }
-            for base in bases {
-                let found = self.bawp_choice(leaf, motion, base)?;
-                choices.extend(
-                    found
-                        .into_iter()
-                        .flatten()
-                        .map(|modes| LeafChoice::inter(InterPrediction::Single(modes))),
-                );
-            }
+            self.collect_bawp_candidates(leaf, motion, &bases, &mut choices)?;
         }
         bases.truncate(match self.preset.warp {
             0 => 0,
@@ -1106,9 +1081,11 @@ impl TrialCoder<'_, '_> {
             return Ok(candidates);
         };
         let mut scored = Vec::with_capacity(candidates.len());
+        let mut is_bawp = Vec::with_capacity(candidates.len());
         for choice in &candidates {
             let Some(prediction) = choice.inter_pred() else {
                 scored.push(None);
+                is_bawp.push(false);
                 continue;
             };
             let cost = self.prediction_cost_with_prec(
@@ -1118,8 +1095,12 @@ impl TrialCoder<'_, '_> {
                 choice.compound_precision,
             )?;
             scored.push(cost.map(|cost| (candidate_class(prediction), cost)));
+            is_bawp.push(matches!(
+                prediction,
+                InterPrediction::Single(modes) if modes.bawp.is_some()
+            ));
         }
-        let keep = limits.survivors(&scored);
+        let keep = limits.survivors(&scored, &is_bawp);
         #[cfg(test)]
         if !staged_open {
             MDS0_PRUNED.set(MDS0_PRUNED.get() + keep.iter().filter(|&&keep| !keep).count());

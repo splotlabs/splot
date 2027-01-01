@@ -254,6 +254,7 @@ struct ParsedBruFrame {
     use_bru: Option<bool>,
     bru_ref: Option<u32>,
     bru_inactive: Option<bool>,
+    allow_intrabc: Option<bool>,
     tile_actives: Vec<bool>,
 }
 
@@ -293,6 +294,7 @@ fn inspect_bru_stream(units: &[Vec<u8>]) -> (bool, Vec<ParsedBruFrame>) {
                 let use_bru = inter.and_then(|i| i.use_bru);
                 let bru_ref = inter.and_then(|i| i.bru_ref);
                 let bru_inactive = inter.and_then(|i| i.bru_inactive);
+                let allow_intrabc = inter.and_then(|i| i.allow_intrabc);
                 if use_bru == Some(true)
                     && bru_inactive == Some(false)
                     && let Some(ti) = core.tile_info.as_ref()
@@ -310,6 +312,7 @@ fn inspect_bru_stream(units: &[Vec<u8>]) -> (bool, Vec<ParsedBruFrame>) {
                     use_bru,
                     bru_ref,
                     bru_inactive,
+                    allow_intrabc,
                     tile_actives,
                 });
                 let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
@@ -659,4 +662,240 @@ fn avm_oracle_bru_10bit_and_444_with_loop_filters() {
         "bru-444-filters",
     );
     assert_same_samples(&splot444, &avm444, "bru-444-filters");
+
+    for (depth, chroma) in [
+        (BitDepth::Ten, PixelFormat::Yuv422),
+        (BitDepth::Ten, PixelFormat::Monochrome),
+        (BitDepth::Eight, PixelFormat::Monochrome),
+    ] {
+        let mut cfg = low_delay_bru_config(256, 192, 6);
+        cfg.bit_depth = depth;
+        cfg.chroma = chroma;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+        cfg.preset_overrides
+            .push(("max_block_log2".into(), "6".into()));
+        let f0 = make_frame(&cfg, 0, 13);
+        let f1 = patch_luma_rect(&cfg, &f0, 1, (0, 0, 32, 32), 2);
+        let f2 = patch_luma_rect(&cfg, &f0, 2, (0, 0, 48, 48), 85);
+        let units = encode_units(&cfg, [f0, f1, f2]);
+        let splot = decode(&units.concat());
+        let avm = avm_decode(&avmdec, &units, (256, 192), depth, "bru-roi-matrix");
+        assert_same_samples(&splot, &avm, &format!("bru-roi {depth:?} {chroma:?}"));
+    }
+}
+
+#[test]
+fn bru_roi_weights_handle_empty_and_prune_sub_noise_only() {
+    let mut cfg = low_delay_bru_config(192, 128, 6);
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+    cfg.preset_overrides
+        .push(("max_block_log2".into(), "6".into()));
+
+    assert_eq!(activity_roi_weights(None, (3, 2, 64)), vec![256; 6]);
+    let flat_planes = [
+        vec![128u16; 192 * 128],
+        vec![128u16; 96 * 64],
+        vec![128u16; 96 * 64],
+    ];
+    let flat = SourceFrame::new(&cfg, 0, flat_planes).unwrap();
+    let flat_act =
+        crate::xpsnr::Activity::new(None, &flat, [Some(&flat), Some(&flat)], (30, 1)).unwrap();
+    assert_eq!(flat_act.spatial_activity((3, 2, 64)), vec![0; 6]);
+    assert_eq!(
+        activity_roi_weights(Some(&flat_act), (3, 2, 64)),
+        vec![256; 6]
+    );
+
+    let f0 = make_frame(&cfg, 0, 11);
+    let mut textured = f0.samples();
+    for y in 0..64 {
+        for x in 0..64 {
+            textured[0][y * 192 + x] = (((x * 37 + y * 53) % 180) + 30) as u16;
+        }
+    }
+    let f_tex = SourceFrame::new(&cfg, 1, textured).unwrap();
+    let tex_act = crate::xpsnr::Activity::new(None, &f_tex, [Some(&f0), None], (30, 1)).unwrap();
+    let w = activity_roi_weights(Some(&tex_act), (3, 2, 64));
+    assert_eq!(w.len(), 6);
+    assert!(w.iter().all(|&v| (256..=384).contains(&v)));
+
+    let f1_noise = patch_luma_rect(&cfg, &f0, 1, (0, 0, 32, 32), 2);
+    let units_noise = encode_units(&cfg, [f0.clone(), f1_noise]);
+    let (_, parsed_noise) = inspect_bru_stream(&units_noise);
+    assert_eq!(parsed_noise[1].bru_inactive, Some(true));
+
+    let f1_real = patch_luma_rect(&cfg, &f0, 1, (0, 0, 48, 48), 90);
+    let units_real = encode_units(&cfg, [f0.clone(), f1_real]);
+    let (_, parsed_real) = inspect_bru_stream(&units_real);
+    assert_eq!(parsed_real[1].bru_inactive, Some(false));
+
+    let mut cfg_ll = low_delay_bru_config(192, 128, 6);
+    cfg_ll.rate_control = RateControlMode::ConstantQp { qp: 0 };
+    cfg_ll
+        .preset_overrides
+        .push(("max_block_log2".into(), "6".into()));
+    let f1_ll = patch_luma_rect(&cfg_ll, &f0, 1, (0, 0, 16, 16), 1);
+    let units_ll = encode_units(&cfg_ll, [f0, f1_ll]);
+    let (_, parsed_ll) = inspect_bru_stream(&units_ll);
+    assert_eq!(parsed_ll[1].bru_inactive, Some(false));
+}
+
+fn bru_intrabc_frames(cfg: &Config, sb_size: usize) -> Vec<SourceFrame> {
+    let w = cfg.width as usize;
+    let h = cfg.height as usize;
+    let mut f0 = make_frame(cfg, 0, 17).samples();
+    let x_support = 3 * sb_size;
+    let x_active = 4 * sb_size;
+    let x_reset_src = sb_size;
+    for y in 0..32.min(h) {
+        for x in 0..32.min(w.saturating_sub(x_support)) {
+            let pat = ((x * 29 + y * 43) % 160 + 40) as u16;
+            f0[0][y * w + x_support + x] = pat;
+            if x_reset_src + x < w {
+                f0[0][y * w + x_reset_src + x] = pat;
+            }
+        }
+    }
+    let f0 = SourceFrame::new(cfg, 0, f0).unwrap();
+    let mut p1 = f0.samples();
+    for y in 0..32.min(h) {
+        for x in 0..32.min(w) {
+            p1[0][y * w + x] = (p1[0][y * w + x] + 95) % 240;
+        }
+        for x in 0..32.min(w.saturating_sub(x_active)) {
+            let pat = ((x * 29 + y * 43) % 160 + 40) as u16;
+            p1[0][y * w + x_active + x] = pat;
+        }
+    }
+    let f1 = SourceFrame::new(cfg, 1, p1).unwrap();
+    let mut p2 = f1.samples();
+    for y in 0..32.min(h) {
+        for x in 0..32.min(w) {
+            p2[0][y * w + x] = (p2[0][y * w + x] + 50) % 240;
+        }
+    }
+    let f2 = SourceFrame::new(cfg, 2, p2).unwrap();
+    vec![f0, f1, f2]
+}
+
+fn bru_intrabc_config(
+    w: u32,
+    h: u32,
+    max_log2: &str,
+    depth: BitDepth,
+    chroma: PixelFormat,
+    threads: usize,
+) -> Config {
+    let mut cfg = low_delay_bru_config(w, h, 4);
+    cfg.bit_depth = depth;
+    cfg.chroma = chroma;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 90 };
+    cfg.threads = ThreadCount::from(threads);
+    cfg.preset_overrides.extend([
+        ("max_block_log2".into(), max_log2.into()),
+        ("intrabc".into(), "true".into()),
+        ("intrabc_local".into(), "true".into()),
+        ("intrabc_inter".into(), "true".into()),
+    ]);
+    cfg
+}
+
+#[test]
+fn bru_with_intrabc_sb64_and_sb128_roundtrip_and_thread_deterministic() {
+    for (sb_size, max_log2, w, h) in [(64usize, "6", 320u32, 128u32), (128, "7", 640, 256)] {
+        let cfg1 = bru_intrabc_config(w, h, max_log2, BitDepth::Eight, PixelFormat::Yuv420, 1);
+        let frames = bru_intrabc_frames(&cfg1, sb_size);
+        let units1 = encode_units(&cfg1, frames.clone());
+        let ibc_blocks =
+            crate::test_support::count_committed_blocks(&cfg1, frames.clone(), 1..2, |pred| {
+                matches!(pred, crate::trace::LeafPrediction::IntraBlockCopy(_))
+            });
+        assert!(ibc_blocks > 0, "sb{sb_size}: expected coded IntraBC blocks");
+        let (_, parsed) = inspect_bru_stream(&units1);
+        assert_eq!(parsed[1].use_bru, Some(true), "sb{sb_size}");
+        assert_eq!(parsed[1].bru_inactive, Some(false), "sb{sb_size}");
+        assert_eq!(parsed[1].allow_intrabc, Some(true), "sb{sb_size}");
+        let decoded = decode(&units1.concat());
+        assert_eq!(decoded.len(), 3 * (w as usize * h as usize * 3 / 2));
+        for threads in [2usize, 8] {
+            let units_t = encode_units(
+                &bru_intrabc_config(
+                    w,
+                    h,
+                    max_log2,
+                    BitDepth::Eight,
+                    PixelFormat::Yuv420,
+                    threads,
+                ),
+                frames.clone(),
+            );
+            assert!(units_t == units1, "sb{sb_size} 1T != {threads}T");
+        }
+    }
+}
+
+#[test]
+fn bru_sb256_max_block_log2_8_lossy_metrics_and_roundtrip() {
+    let mut cfg = low_delay_bru_config(512, 256, 8);
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+    cfg.preset_overrides
+        .push(("max_block_log2".into(), "8".into()));
+    let f0 = make_frame(&cfg, 0, 7);
+    let f1 = patch_luma_rect(&cfg, &f0, 1, (0, 0, 64, 64), 85);
+    let units = encode_units(&cfg, [f0, f1]);
+    let (_, parsed) = inspect_bru_stream(&units);
+    assert_eq!(parsed[1].use_bru, Some(true));
+    assert_eq!(parsed[1].bru_inactive, Some(false));
+    let decoded = decode(&units.concat());
+    assert_eq!(decoded.len(), 2 * (512 * 256 * 3 / 2));
+}
+
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_oracle_bru_with_intrabc() {
+    let avmdec = required_avm_decoder();
+    for ((sb_size, max_log2, w, h), depth, chroma) in [
+        (
+            (64usize, "6", 320u32, 128u32),
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+        ),
+        (
+            (64usize, "6", 320u32, 128u32),
+            BitDepth::Ten,
+            PixelFormat::Yuv420,
+        ),
+        (
+            (64usize, "6", 320u32, 128u32),
+            BitDepth::Eight,
+            PixelFormat::Yuv444,
+        ),
+        (
+            (64usize, "6", 320u32, 128u32),
+            BitDepth::Ten,
+            PixelFormat::Yuv444,
+        ),
+        (
+            (128usize, "7", 640u32, 256u32),
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+        ),
+    ] {
+        let cfg = bru_intrabc_config(w, h, max_log2, depth, chroma, 1);
+        let frames = bru_intrabc_frames(&cfg, sb_size);
+        let units = encode_units(&cfg, frames);
+        let splot = decode(&units.concat());
+        let avm = avm_decode(
+            &avmdec,
+            &units,
+            (w, h),
+            depth,
+            &format!("bru-ibc-sb{sb_size}-{depth:?}"),
+        );
+        assert_same_samples(
+            &splot,
+            &avm,
+            &format!("bru-ibc-sb{sb_size} {depth:?} {chroma:?}"),
+        );
+    }
 }

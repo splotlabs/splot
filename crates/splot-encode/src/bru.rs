@@ -189,10 +189,10 @@ pub(crate) fn plan_bru_frame(
     let grid = (sb_cols, sb_rows, sb_size);
     let (sub, limits) = ((sub_x, sub_y), (avg_thresh, max_thresh));
     let pair = source.depth_views().zip(ref_frame.as_ref());
-    let active = by_depth!(pair.map_err(coding("BRU reference"))?, (source, ref_frame) => {
-        active_superblocks(refs.backend, source, prev_src, ref_frame, grid, sub, limits)
+    let active_stats = by_depth!(pair.map_err(coding("BRU reference"))?, (source, ref_frame) => {
+        active_superblocks(refs.backend, source, prev_src, ref_frame, grid, sub, limits, shift, lossless)
     });
-    let Some(active) = active else {
+    let Some((mut active, metrics)) = active_stats else {
         return Ok(BruFramePlan::Off);
     };
     if !active.contains(&true) {
@@ -201,12 +201,122 @@ pub(crate) fn plan_bru_frame(
     if !active.contains(&false) {
         return Ok(BruFramePlan::Off);
     }
-    let sb_modes = build_bru_mode_grid(sb_rows, sb_cols, &active);
+    let mut sb_modes = build_bru_mode_grid(sb_rows, sb_cols, &active);
+    let d_q = u64::from(crate::tpl::quantization_noise(
+        qindex.min(u32::from(u16::MAX)) as u16,
+        bit_depth,
+    ));
+    let step_q6 = crate::encoder_syntax::dct_recon_params(qindex, PlaneId::Y, 3, 3, bit_depth)
+        .ok()
+        .map_or(0, |(params, _)| u64::from(params.ac_quant) >> shift);
+    if !lossless && qindex_8bit >= 64 && d_q > 0 && step_q6 > 0 {
+        let roi_weights = activity_roi_weights(source.activity.as_deref(), grid);
+        let base_sse_limit = (d_q / 4).min(64);
+        let floor_sse_limit = (d_q / 4).min(32);
+        let sub_limit = (step_q6 / 2).min(4 << 6);
+        let mut pruned = false;
+        for (i, (mode, m)) in sb_modes.iter().zip(&metrics).enumerate() {
+            if *mode != BruMode::Active || m.area == 0 {
+                continue;
+            }
+            let n_new_support =
+                isolated_support_count(&active, (sb_rows, sb_cols), i / sb_cols, i % sb_cols);
+            let sse_limit =
+                (base_sse_limit * (1 + n_new_support) / 4).clamp(floor_sse_limit, base_sse_limit);
+            let weighted_sse_q4 = ((m.sse_8 << 4).saturating_mul(u64::from(roi_weights[i]))) >> 8;
+            if weighted_sse_q4 < sse_limit * m.area && m.peak_sub_q6 < sub_limit {
+                active[i] = false;
+                pruned = true;
+            }
+        }
+        if pruned {
+            if !active.contains(&true) {
+                return Ok(BruFramePlan::Inactive);
+            }
+            sb_modes = build_bru_mode_grid(sb_rows, sb_cols, &active);
+        }
+    }
     Ok(BruFramePlan::Active { sb_modes, sb_cols })
 }
 
-/// [`sb_is_active`] of each superblock of the grid `(columns, rows, side)`;
-/// `None` when `reference` lacks a plane of `source` or has another size.
+/// Counts how many 8-neighbors of `(r, c)` would become `BruMode::Inactive`
+/// (currently `Support` solely due to `(r, c)`) if `(r, c)` is pruned.
+fn isolated_support_count(
+    active: &[bool],
+    (sb_rows, sb_cols): (usize, usize),
+    r: usize,
+    c: usize,
+) -> u64 {
+    let mut extra = 0u64;
+    let r0 = r.saturating_sub(1);
+    let r1 = (r + 1).min(sb_rows.saturating_sub(1));
+    let c0 = c.saturating_sub(1);
+    let c1 = (c + 1).min(sb_cols.saturating_sub(1));
+    for nr in r0..=r1 {
+        for nc in c0..=c1 {
+            if (nr, nc) == (r, c) || active[nr * sb_cols + nc] {
+                continue;
+            }
+            let nr0 = nr.saturating_sub(1);
+            let nr1 = (nr + 1).min(sb_rows.saturating_sub(1));
+            let nc0 = nc.saturating_sub(1);
+            let nc1 = (nc + 1).min(sb_cols.saturating_sub(1));
+            let has_other = (nr0..=nr1)
+                .any(|ar| (nc0..=nc1).any(|ac| (ar, ac) != (r, c) && active[ar * sb_cols + ac]));
+            if !has_other {
+                extra += 1;
+            }
+        }
+    }
+    extra
+}
+
+/// Per-superblock perceptual ROI weights in Q8 (`[256, 384]`, neutral `256`
+/// when `activity` is absent or all blocks have zero activity sums); higher
+/// weights protect structured edges, text, and high-visibility smooth areas.
+fn activity_roi_weights(
+    activity: Option<&crate::xpsnr::Activity>,
+    (sb_cols, sb_rows, sb_size): (usize, usize, usize),
+) -> Vec<u16> {
+    let len = sb_cols * sb_rows;
+    let Some(activity) = activity else {
+        return vec![256; len];
+    };
+    let acts = activity.spatial_activity((sb_cols, sb_rows, sb_size));
+    let (mut sum, mut count) = (0u64, 0u64);
+    for &act in &acts {
+        if act > 0 {
+            sum += u64::from(act);
+            count += 1;
+        }
+    }
+    let Some(mean) = sum.checked_div(count) else {
+        return vec![256; len];
+    };
+    acts.into_iter()
+        .map(|act| {
+            if act == 0 {
+                256
+            } else {
+                ((u64::from(act) * 256 / mean).clamp(256, 384)) as u16
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Default)]
+struct SbMetrics {
+    sse_8: u64,
+    area: u64,
+    peak_sub_q6: u64,
+}
+
+/// [`sb_is_active`] and per-SB 8-bit SSE/peak-subblock metrics; `None` when
+/// `reference` lacks a plane of `source` or has another size.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "BRU grid and quantizer thresholds"
+)]
 fn active_superblocks<T: ReconSample + PartialEq>(
     backend: splot_core::simd::SimdBackend,
     source: [Option<PlaneSlice<'_, T>>; 3],
@@ -215,7 +325,9 @@ fn active_superblocks<T: ReconSample + PartialEq>(
     (sb_cols, sb_rows, sb_size): (usize, usize, usize),
     sub: (usize, usize),
     limits: (u64, u16),
-) -> Option<Vec<bool>> {
+    shift: u8,
+    lossless: bool,
+) -> Option<(Vec<bool>, Vec<SbMetrics>)> {
     let prev = prev_src.and_then(|prev| Some(prev.views(prev.planes_of()?)));
     let reference = reference.as_frame_ref();
     let planes = [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().zip(source);
@@ -226,15 +338,79 @@ fn active_superblocks<T: ReconSample + PartialEq>(
             Some((source, reference.filter(same_size)?))
         })
         .collect::<Option<_>>()?;
+    let len = sb_rows * sb_cols;
+    let mut active = Vec::with_capacity(len);
+    let mut metrics = Vec::with_capacity(len);
     crate::kernels::encode_simd!(Some(backend), simd => {
-        let active = (0..sb_rows * sb_cols).map(#[inline(always)] |index| {
+        for index in 0..len {
             let (x0, y0) = (index % sb_cols * sb_size, index / sb_cols * sb_size);
             let rect = (x0, y0, x0 + sb_size, y0 + sb_size);
             let unchanged = prev.is_some_and(|prev| sb_matches_source(source, prev, rect, sub));
-            !unchanged && sb_is_active(simd, &planes, rect, sub, limits)
-        });
-        Some(active.collect())
-    })
+            let is_active = !unchanged && sb_is_active(simd, &planes, rect, sub, limits);
+            active.push(is_active);
+            metrics.push(if is_active && !lossless {
+                sb_lossy_metrics(&planes, rect, sub, shift)
+            } else {
+                SbMetrics::default()
+            });
+        }
+    });
+    Some((active, metrics))
+}
+
+fn sb_lossy_metrics<T: ReconSample>(
+    planes: &[(PlaneSlice<'_, T>, PlaneRef<'_, T>)],
+    (x0, y0, x1, y1): (usize, usize, usize, usize),
+    (sub_x, sub_y): (usize, usize),
+    shift: u8,
+) -> SbMetrics {
+    let (mut sse_8, mut area, mut peak_sub_q6) = (0u64, 0u64, 0u64);
+    for (plane, (src, ref_plane)) in planes.iter().enumerate() {
+        let (sx, sy) = if plane == 0 { (0, 0) } else { (sub_x, sub_y) };
+        let (px0, py0) = (x0 >> sx, y0 >> sy);
+        let (px1, py1) = ((x1 >> sx).min(src.width()), (y1 >> sy).min(src.height()));
+        if px0 >= px1 || py0 >= py1 {
+            continue;
+        }
+        let rect = ref_plane.visible_rect();
+        let ref_samples = ref_plane.samples();
+        let ref_stride = ref_plane.stride_samples();
+        let w = px1 - px0;
+        let cols8 = w.div_ceil(8).min(32);
+        let mut sub_sads = [0u32; 32];
+        let mut sub_sse = 0u64;
+        for y in py0..py1 {
+            let s_row = &src.row(y)[px0..px1];
+            let r_base = (rect.y() + y) * ref_stride + rect.x();
+            let r_row = &ref_samples[r_base + px0..r_base + px1];
+            for (c, (sc, rc)) in s_row.chunks(8).zip(r_row.chunks(8)).take(cols8).enumerate() {
+                let mut csad = 0u32;
+                for (&a, &b) in sc.iter().zip(rc) {
+                    let d = u32::from(a.to_u16().abs_diff(b.to_u16()));
+                    csad += d;
+                    sub_sse += u64::from(d) * u64::from(d);
+                }
+                sub_sads[c] += csad;
+            }
+            let rows_in_blk = (y - py0) % 8 + 1;
+            if rows_in_blk == 8 || y + 1 == py1 {
+                for (c, sad) in sub_sads[..cols8].iter_mut().enumerate() {
+                    let cw = (w - c * 8).min(8);
+                    let sub_area = (cw * rows_in_blk).max(1) as u64;
+                    let sub_q6 = ((u64::from(*sad) << 6) >> shift) / sub_area;
+                    peak_sub_q6 = peak_sub_q6.max(sub_q6);
+                    *sad = 0;
+                }
+            }
+        }
+        sse_8 += sub_sse >> (2 * shift);
+        area += (w * (py1 - py0)) as u64;
+    }
+    SbMetrics {
+        sse_8,
+        area,
+        peak_sub_q6,
+    }
 }
 
 /// Returns whether the superblock covering luma `[y0..y1) x [x0..x1)` needs
@@ -484,9 +660,8 @@ pub(crate) fn tile_actives(
 }
 
 /// Resolves the § 5.18.2 `bru_ref` index pointing to slot `0` in `plan`'s
-/// reference list, widening `tools.2.9` (`explicit_refs`) if needed so slot `0`
-/// remains in the reference list, and disables IntraBC for `use_bru == 1`
-/// frames (local IBC buffers clear across `BRU_INACTIVE` SB64s).
+/// reference list and widens `tools.2.9` (`explicit_refs`) if needed so
+/// slot `0` remains in the reference list.
 #[cold]
 #[inline(never)]
 pub(crate) fn resolve_bru_active(
@@ -529,6 +704,10 @@ pub(crate) fn resolve_bru_active(
         num_total_refs.min(usize::from(limit))
     });
     if effective_refs <= 1 && sb_cols > 0 {
+        let active_count = sb_modes.iter().filter(|&&m| m == BruMode::Active).count();
+        if active_count * 4 > sb_modes.len() {
+            return Ok(None);
+        }
         let bad_col = matches!(chroma, PixelFormat::Yuv420 | PixelFormat::Yuv422)
             && !luma_size.width().is_multiple_of(8);
         let bad_row = chroma == PixelFormat::Yuv420 && !luma_size.height().is_multiple_of(8);
@@ -545,7 +724,6 @@ pub(crate) fn resolve_bru_active(
         tools.1 = false;
     }
     tools.2.3 = None;
-    tools.0.allow_intrabc = false;
     Ok(Some(BruFrameParams {
         bru_ref,
         inactive: false,

@@ -1089,6 +1089,20 @@ impl IntraTileSyntax {
         self.luma_prediction_satd_with_prec(leaf, prediction, None)
     }
 
+    /// Luma and chroma prediction SATDs of `prediction` at `leaf`.
+    #[inline(never)]
+    pub(crate) fn inter_prediction_satd_planes(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+    ) -> Result<(u64, u64)> {
+        let mut blocks = Vec::with_capacity(12);
+        let planned = self.plan_inter_leaf_into(leaf, prediction, TxPartition::None, &mut blocks);
+        self.inter_state()?.recycle_planned();
+        planned?;
+        self.samples.blocks_satd_by_plane(&blocks)
+    }
+
     /// Whether a single-reference leaf `leaf` reads `inter_intra`, and
     /// whether it reads `wedge_interintra` (§ 5.20.7.14, § 5.20.7.15).
     ///
