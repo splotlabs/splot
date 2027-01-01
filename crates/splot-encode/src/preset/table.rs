@@ -395,17 +395,17 @@ preset_table! {
         "Quantization matrix mode: 0 off, 1..=3 built-in level bands, 4 user-defined matrices in OBU_QUANTIZATION_MATRIX. Lossless mode requires zero." [0, 4]
         quant_matrices:        [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Temporal interpolated prediction level. Zero disables TIP." [0, 2]
-        tip:                   [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     0],
+        tip:                   [    2,     2,     2,     1,     1,     1,     1,     1,     1,     1,     0],
         "Threshold for outputting a TIP prediction, as a percentage. Zero disables TIP output." [0, 200]
-        tip_output:            [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
+        tip_output:            [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,     0],
         "Extra search for TIP output parameters." [0, 2]
-        tip_output_search:     [    2,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        tip_output_search:     [    2,     2,     1,     1,     1,     1,     0,     0,     0,     0,     0],
         "Allow explicit TIP quantizers. Requires tip_output and df_sub_pu."
         tip_explicit_qp:       [false, false, false, false, false, false, false, false, false, false, false],
         "Allow TIP to fill gaps in projected motion. Requires tip."
         tip_hole_fill:         [false, false, false, false, false, false, false, false, false, false, false],
         "Choose TIP hole fill per frame by luma SSE (ref) or RD cost (output). Requires tip."
-        tip_hole_fill_choose:  [false, false, false, false, false, false, false, false, false, false, false],
+        tip_hole_fill_choose:  [ true,  true, false, false, false, false, false, false, false, false, false],
         "Enable optical flow refinement of compound predictions."
         opfl:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Refine all eligible compound predictions. Requires opfl."
@@ -437,7 +437,7 @@ preset_table! {
         "Search extra block adaptive weights. Requires bawp." [0, 2]
         bawp_search:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test NEWMV for temporal interpolated prediction."
-        tip_newmv:             [ true, false, false, false, false, false, false, false, false, false, false],
+        tip_newmv:             [ true,  true,  true, false, false, false, false, false, false, false, false],
     }
     Filters {
         "Search depth for deblocking and CDEF parameters." [0, 3]

@@ -111,7 +111,16 @@ impl PlannedFrame {
     fn code(&self, coder: &IntraFrameCoder, qp: u16) -> Result<Coded> {
         let coded = coder.code_planned(self.input(), &self.plan, qp)?;
         let backend = Some(coder.state.references.backend);
-        let stats = frame_stats(backend, &self.source, &self.plan, qp, &coded)?;
+        let stats_qp = if coder.sequence.inter.enable_tip_explicit_qp {
+            coded
+                .tip_output
+                .as_deref()
+                .and_then(|c| c.quantization_params.as_ref())
+                .map_or(qp, |q| q.base_q_idx as u16)
+        } else {
+            qp
+        };
+        let stats = frame_stats(backend, &self.source, &self.plan, stats_qp, &coded)?;
         Ok(Box::new((coded, stats)))
     }
 }
@@ -863,11 +872,12 @@ impl Encoder {
                     offset: self.tu_data.len(),
                     tip_output: coded.tip_output.is_some(),
                 });
+                let is_tip_output = coded.tip_output.is_some();
                 self.coder.commit(&mut coded)?;
                 if plan.mlayer == EmbeddedLayerId::BASE {
                     self.last_qindex = Some(stats.qp);
                 }
-                self.record(&plan, &stats)?;
+                self.record(&plan, &stats, is_tip_output)?;
                 if next.later.is_some() {
                     self.trace_frame(&plan, &stats, (room, outcome), coded.trace.take());
                 }
@@ -931,6 +941,7 @@ impl Encoder {
         bridges: &[u8],
     ) -> Result<Coded> {
         let mut tries = Vec::new();
+        let mut requested_qp = frame.get().qp;
         loop {
             let planned = frame.get();
             let (result, stats) = &mut *coded;
@@ -941,7 +952,7 @@ impl Encoder {
                 let coder = &frame.mini_gop.coder;
                 tap(coder, planned.input(), &planned.plan, stats.qp, result);
             }
-            tries.push((stats.qp, stats.bits));
+            tries.push((requested_qp, stats.bits));
             let depth = self.config.bit_depth;
             let has_buffer = self.reservoir.is_some();
             let sizes = |room| if has_buffer { room / 2 } else { 0 }..=room;
@@ -966,6 +977,7 @@ impl Encoder {
             self.trace_frame(&planned.plan, stats, (room, FrameOutcome::Recoded), None);
             self.progress.rewind_frame(self.frames_coded);
             let urgent = planned.plan.refresh_frame_flags != 0;
+            requested_qp = qp;
             let code = || WorkerPool::urgent(urgent, || planned.code(&self.coder, qp));
             coded = match self.coder.pool() {
                 Some(pool) => pool.install(code),

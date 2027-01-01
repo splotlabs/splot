@@ -1255,6 +1255,20 @@ impl Encoder {
                 frames: self.block_importance.clone(),
             });
         }
+        let tip_hints: BTreeMap<u64, (u64, u64)> = plan
+            .iter()
+            .zip(&window)
+            .filter(|(frame, _)| {
+                !frame.is_intra() && frame.refresh_frame_flags == 0 && frame.show_frame
+            })
+            .map(|(frame, info)| {
+                (
+                    frame.display_index,
+                    (info.complexity, info.intra_complexity),
+                )
+            })
+            .collect();
+        self.coder.set_tip_hints(tip_hints);
         let has_cycle = low_delay && self.rc_request.has_target_bitrate();
         if has_cycle && window.len() < LOW_DELAY_CYCLE {
             self.plan_cycle(planner, &window, !ended && !flushed)?;
@@ -1564,7 +1578,7 @@ impl Encoder {
 
     /// Counts a coded frame and reports its statistics to the rate controller
     /// and the stats sink.
-    fn record(&mut self, plan: &GopFrame, stats: &FrameStats) -> Result<()> {
+    fn record(&mut self, plan: &GopFrame, stats: &FrameStats, is_tip_output: bool) -> Result<()> {
         self.frames_coded += 1;
         let is_base = plan.mlayer == EmbeddedLayerId::BASE;
         if self.rc_request.is_unconstrained_quality() {
@@ -1583,10 +1597,12 @@ impl Encoder {
                 what: "coded bits diverged from ledger commits",
             });
         }
-        if is_base {
-            self.rate_control.update(stats);
-        } else {
+        if !is_base {
             self.rate_control.update_show_existing(stats.bits);
+        } else if is_tip_output {
+            self.rate_control.update_tip_output(stats);
+        } else {
+            self.rate_control.update(stats);
         }
         if let Some(sink) = &mut self.stats_sink {
             sink(stats);

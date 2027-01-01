@@ -63,7 +63,7 @@ pub(crate) fn stripes(mode: IntraMode, angle_delta: i8) -> Vec<u16> {
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
-const TOOL_ROWS: [(&str, [&str; 5]); 85] = [
+const TOOL_ROWS: [(&str, [&str; 5]); 86] = [
     (
         "min_block_log2",
         ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
@@ -104,6 +104,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 85] = [
     ("compound_candidates", ["3", "2", "1", "1", "1"]),
     ("drl_bits", ["3", "1", "1", "1", "1"]),
     ("tip", ["1"; 5]),
+    ("tip_output", ["100"; 5]),
     ("opfl", ["true"; 5]),
     ("tip_refinemv", ["true"; 5]),
     ("compound_types", ["1", "1", "1", "0", "0"]),
@@ -198,7 +199,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 85] = [
 
 /// [`TOOL_ROWS`] overrides for preset 5 so Pass-1 p5 golden tests stay decoupled
 /// from production `PRESETS[5]` ladder tuning.
-const P5_TOOL_OVERRIDES: [(&str, &str); 51] = [
+const P5_TOOL_OVERRIDES: [(&str, &str); 52] = [
     ("min_block_log2", "2"),
     ("fast_partition", "0"),
     ("intra_gate", "255"),
@@ -244,6 +245,7 @@ const P5_TOOL_OVERRIDES: [(&str, &str); 51] = [
     ("interp_filter_search", "0"),
     ("opfl_refine_choose", "false"),
     ("optflow_typed_rank", "false"),
+    ("tip_output_search", "0"),
     ("refinemv", "false"),
     ("global_motion", "0"),
     ("warp", "0"),

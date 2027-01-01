@@ -1381,7 +1381,7 @@ fn choose_inter_leaf_inner(
         return Ok(choice);
     }
     let alone = motion.skips_compound(rect);
-    if inputs.preset.tip > 0 && !alone && syntax.tip_allowed(leaf)? {
+    if inputs.preset.tip > 0 && syntax.tip_allowed(leaf)? {
         let near = syntax.single_mvs(leaf, ref_count)?.near;
         for (drl, &mv) in near.iter().take(syntax.drl_count().min(2)).enumerate() {
             let modes =
