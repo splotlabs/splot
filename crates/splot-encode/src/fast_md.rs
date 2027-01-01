@@ -10,6 +10,7 @@ mod block_costs;
 mod compound;
 mod first_pass;
 mod intra;
+mod intra_chroma;
 mod partition;
 pub(crate) mod refine;
 mod residual_model;
@@ -21,10 +22,12 @@ mod zero;
 use block_costs::BlockCosts;
 pub(crate) use compound::{analytic_jmvd_seed, refine_compound_mvs};
 pub(crate) use first_pass::FirstPass;
+pub(crate) use intra::push_dpcm_candidates;
 use intra::{
-    IntraRates, PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
-    score_intra_modes, try_intrabc_leaf, widen_intra_modes,
+    IntraRates, PLAIN_INTRA_MODES, choose_intra_leaf, maybe_pick_screen_intra, score_intra_modes,
+    try_intrabc_leaf, widen_intra_modes,
 };
+use intra_chroma::best_chroma_mode;
 use partition::{FastLevels, NodeKey, guide_levels, node_key, select_fast_levels};
 pub(crate) use partition::{
     FastSplitMask, ShapeCosts, allows_none_breakout, region_rescue_candidate,
@@ -1572,15 +1575,16 @@ fn choose_inter_leaf_inner(
         || best.is_none_or(|(_, satd, ..)| satd > rate_scale * motion.bits_cost(Bits::whole(5)));
     if can_intra && need_intra {
         let intra_modes = &PLAIN_INTRA_MODES[..if is_base { 4 } else { 3 }];
-        let rates = IntraRates::new(syntax, lambda, leaf)?;
+        let ibp = inputs.level < 3 && inputs.preset.intra_rate_rank;
+        let rates = IntraRates::new_for(syntax, lambda, leaf, (false, false, inputs.preset.fsc))?;
         let trace = coder.trace.as_mut();
-        let scores = score_intra_modes(syntax, trace, &rates, leaf, intra_modes, 1)?;
+        let scores = score_intra_modes(syntax, trace, &rates, leaf, intra_modes, (1, ibp))?;
         let intra = widen_intra_modes(
             syntax,
             coder.trace.as_mut(),
             &rates,
             leaf,
-            (intra_modes.len(), best.map(|(_, satd, ..)| satd)),
+            (intra_modes.len(), best.map(|(_, satd, ..)| satd), ibp),
             &scores,
         )?;
         let (mut intra_choice, mut intra_satd) = (intra.choice, intra.satd);
@@ -1598,7 +1602,14 @@ fn choose_inter_leaf_inner(
             intra_satd = screen_satd;
         }
         let palette = intra_choice.intra_modes().palette.is_some();
-        let intra_rate_sad = rate_scale * motion.bits_cost(Bits::whole(6));
+        let intra_bits = if palette || !inputs.preset.intra_rate_rank {
+            Bits::whole(6)
+        } else {
+            rates
+                .bits(intra_choice.intra_modes())
+                .unwrap_or(Bits::whole(6))
+        };
+        let intra_rate_sad = rate_scale * motion.bits_cost(intra_bits);
         let intra_total = intra_satd.saturating_add(intra_rate_sad);
         let inter_beats = best.is_some_and(|(b_cost, ..)| b_cost <= intra_total);
         let trials = trials.filter(|_| {

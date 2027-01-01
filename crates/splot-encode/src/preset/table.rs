@@ -210,21 +210,21 @@ preset_table! {
         "Number of multiple reference line candidates to test."
         mrl_trials:            [    2,     2,     2,     2,     2,     2,     2,     0,     0,     0,     0],
         "Number of shortlisted directional modes whose MRL lines are ranked. Values above 2 add mode-rate ranking." [1, 56]
-        mrl_modes:             [    2,     2,     2,     2,     2,     2,     2,     2,     2,     2,     2],
+        mrl_modes:             [    4,     4,     4,     4,     2,     2,     2,     2,     2,     2,     2],
         "Select the chroma-from-luma downsampling filter from the first frame."
         cfl_filter:            [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Allow zero alpha in one plane of the explicit chroma-from-luma candidate."
-        cfl_zero_alpha:        [ true,  true,  true, false, false, false, false, false, false, false, false],
+        cfl_zero_alpha:        [ true,  true,  true,  true,  true,  true, false, false, false, false, false],
         "Compete explicit chroma-from-luma zero-alpha variants in RD and rank chroma modes with syntax rate."
-        cfl_rdo:               [ true, false, false, false, false, false, false, false, false, false, false],
+        cfl_rdo:               [ true,  true,  true, false, false, false, false, false, false, false, false],
         "Test multi-hypothesis cross-component prediction on chroma-from-luma leaves."
-        mhccp:                 [ true, false, false, false, false, false, false, false, false, false, false],
+        mhccp:                 [ true,  true,  true, false, false, false, false, false, false, false, false],
         "Test the best derived intra prediction when its SATD is lower than the best angular prediction."
-        dip:                   [ true, false, false, false, false, false, false, false, false, false, false],
+        dip:                   [ true,  true,  true,  true,  true, false, false, false, false, false, false],
         "Number of derived intra prediction candidates to test."
-        dip_trials:            [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        dip_trials:            [    4,     2,     2,     1,     1,     1,     1,     1,     1,     1,     1],
         "Rank luma base, angle-delta, and DIP shortlist candidates by SATD plus mode syntax rate."
-        intra_rate_rank:       [ true, false, false, false, false, false, false, false, false, false, false],
+        intra_rate_rank:       [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
     }
     Transform {
         "Number of ranked candidates that receive full quantization and transform search. Use 255 for all candidates or 0 for only the final leaf trial."

@@ -55,7 +55,7 @@ pub(crate) mod bilinear;
 pub(crate) mod ccso;
 mod cctx;
 pub(crate) mod cdef;
-mod cfl;
+pub(crate) mod cfl;
 mod colours;
 pub(crate) mod compound;
 mod distortion;

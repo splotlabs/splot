@@ -7,9 +7,10 @@ use splot_recon::InterpolationFilter;
 
 use super::compound::{analytic_jmvd_seed, eval_fast_interintra, refine_compound_mvs};
 use super::intra::{
-    IntraRates, PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
-    score_intra_modes, try_intrabc_leaf, widen_intra_modes,
+    IntraRates, PLAIN_INTRA_MODES, choose_intra_leaf, maybe_pick_screen_intra, score_intra_modes,
+    try_intrabc_leaf, widen_intra_modes,
 };
+use super::intra_chroma::best_chroma_mode;
 use super::refine;
 use super::{BlockCosts, FastMdInputs, single_inter_modes, tip_satd, trace_estimated};
 use crate::encoder_syntax::{
@@ -170,6 +171,10 @@ impl Slots {
         } else {
             max_keep
         };
+        let admitted_intra = self.best_intra.filter(|intra| {
+            self.admits_intra(intra.cost, intra_margin_pct)
+                && best.is_some_and(|b| intra.cost <= b.cost.saturating_add(b.cost >> 3))
+        });
         let cost_cap = best.map_or(u64::MAX, |b| b.cost.saturating_mul(5) / 4);
         let mut out = [LeafChoice::DC; 4];
         let mut advanced = Vec::new();
@@ -212,6 +217,24 @@ impl Slots {
             }
             out[kept] = choice;
             kept += 1;
+        }
+        if let Some(intra) = admitted_intra
+            && limit >= 2
+            && !out[..kept].contains(&intra.choice)
+        {
+            if kept < limit {
+                out[kept] = intra.choice;
+                if trace.is_some() {
+                    advanced.push(LeafCandidate::from(intra.choice));
+                }
+                kept += 1;
+            } else if out[limit - 1].inter_pred().is_some() {
+                out[limit - 1] = intra.choice;
+                if trace.is_some() {
+                    let _ = advanced.pop();
+                    advanced.push(LeafCandidate::from(intra.choice));
+                }
+            }
         }
         if let Some((trace, traced)) = trace {
             trace.settle_unsettled(
@@ -269,6 +292,22 @@ pub(crate) fn choose_leaf_shortlist(
     }
 
     let choice = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, None)?;
+    if inputs.preset.lossless_dpcm && syntax.dpcm_allowed() {
+        let mut cands = Vec::with_capacity(4);
+        cands.push(choice);
+        if !leaf.is_chroma_part() {
+            super::intra::push_dpcm_candidates(syntax, leaf, choice, true, &mut cands)?;
+        }
+        if leaf.has_chroma() {
+            super::intra::push_dpcm_candidates(syntax, leaf, choice, false, &mut cands)?;
+        }
+        let mut list = [choice; 4];
+        let len = cands.len().min(4);
+        for (slot, cand) in list.iter_mut().zip(cands.iter().take(len)) {
+            *slot = *cand;
+        }
+        return Ok((list, len));
+    }
     Ok(single_list(choice))
 }
 
@@ -1256,17 +1295,36 @@ fn inter_shortlist(
         .is_some_and(|cells| !cells.near(rect, inputs.preset.ref_intra_margin));
     let can_intra = !skip_intra && syntax.intra_allowed(leaf);
     let intra_satd_floor = area.saturating_mul(if estimate_res { 3 } else { 2 });
-    if can_intra && slots.best_inter().is_none_or(|b| b.satd > intra_satd_floor) {
+    let diag_pass =
+        |syntax: &mut IntraTileSyntax, floor: u64| -> crate::tile_writer::Result<bool> {
+            if estimate_res {
+                return Ok(false);
+            }
+            let Some(block) = syntax.fast_intra_block(leaf)? else {
+                return Ok(false);
+            };
+            let Some(dirs) = syntax.samples.rank_directions(&block)? else {
+                return Ok(false);
+            };
+            let diag = dirs.plain[0];
+            let satd = syntax.samples.fast_intra_costs(&block, &[diag], false)?[diag as usize];
+            Ok(satd <= floor)
+        };
+    let need_intra = can_intra
+        && (slots.best_inter().is_none_or(|b| b.satd > intra_satd_floor)
+            || diag_pass(syntax, intra_satd_floor)?);
+    if need_intra {
         let first = &PLAIN_INTRA_MODES[..5];
-        let rates = IntraRates::new(syntax, lambda, leaf)?;
+        let ibp = inputs.level < 3 && inputs.preset.intra_rate_rank;
+        let rates = IntraRates::new_for(syntax, lambda, leaf, (false, false, inputs.preset.fsc))?;
         let trace = coder.trace.as_mut();
-        let scores = score_intra_modes(syntax, trace, &rates, leaf, first, 0)?;
+        let scores = score_intra_modes(syntax, trace, &rates, leaf, first, (0, ibp))?;
         let intra = widen_intra_modes(
             syntax,
             coder.trace.as_mut(),
             &rates,
             leaf,
-            (first.len(), slots.best_inter().map(|b| b.satd)),
+            (first.len(), slots.best_inter().map(|b| b.satd), ibp),
             &scores,
         )?;
         let (mut intra_choice, mut intra_satd) = (intra.choice, intra.satd);
@@ -1283,7 +1341,14 @@ fn inter_shortlist(
         {
             intra_satd = screen_satd;
         }
-        let intra_cost = intra_satd.saturating_add(rate_scale * motion.bits_cost(Bits::whole(6)));
+        let intra_bits = if inputs.preset.intra_rate_rank {
+            rates
+                .bits(intra_choice.intra_modes())
+                .unwrap_or(Bits::whole(6))
+        } else {
+            Bits::whole(6)
+        };
+        let intra_cost = intra_satd.saturating_add(rate_scale * motion.bits_cost(intra_bits));
         if leaf.has_chroma()
             && intra_choice.intra_modes().palette.is_none()
             && (coder.trace.is_some() || slots.admits_intra(intra_cost, intra_margin_pct))
@@ -1523,5 +1588,86 @@ mod tests {
         assert!(refined_satd < init_satd, "{refined_satd} < {init_satd}");
         assert_ne!(refined_mvs[0], init_mvs[0]);
         assert_ne!(refined_mvs[1], init_mvs[1]);
+    }
+
+    #[test]
+    fn build_shortlist_rescues_admitted_intra_when_two_inter_candidates_outrank_it() {
+        let mut config = crate::Config::new(64, 64);
+        config.rate_control = crate::RateControlMode::ConstantQp { qp: 60 };
+        let row = &PRESETS[6];
+        let mut coder = IntraFrameCoder::with_preset(&config, row).unwrap();
+        let sizes = config.plane_sizes().unwrap();
+        for pts in 0..2u64 {
+            let planes =
+                core::array::from_fn(|p| vec![128u16; sizes[p].width() * sizes[p].height()]);
+            let frame = crate::SourceFrame::new(&config, pts, planes).unwrap();
+            coder
+                .encode_frame(&frame, &plan(pts, config.keyint), 60)
+                .unwrap();
+        }
+        let references = &coder.state.references;
+        let tools = frame_tools((row, PresetContext::default()), &coder.tiles, 60);
+        let core = plan(2, config.keyint)
+            .header(
+                &coder.sequence,
+                references,
+                60,
+                &FrameFilterParams::default(),
+                tools,
+            )
+            .unwrap();
+        let mut syntax = IntraTileSyntax::new(&coder.sequence, &core, references, 0).unwrap();
+        let root = syntax.superblock_root(0, 0);
+        syntax.begin_superblock(root);
+        let leaf = syntax.leaf(root).unwrap();
+        let inter0 = LeafChoice::inter(InterPrediction::Single(single_inter_modes(
+            0,
+            InterMode::Near,
+            0,
+            MotionVector::default(),
+        )));
+        let inter1 = LeafChoice::inter(InterPrediction::Single(single_inter_modes(
+            0,
+            InterMode::New,
+            0,
+            MotionVector { row: 4, col: 0 },
+        )));
+        let intra = LeafChoice::DC;
+        let make_slots = |cost, satd| Slots {
+            best_mvp: Some(ScoredCandidate {
+                cost,
+                satd,
+                choice: inter0,
+            }),
+            best_new: Some(ScoredCandidate {
+                cost: 1040,
+                satd: 940,
+                choice: inter1,
+            }),
+            best_intra: Some(ScoredCandidate {
+                cost: 1080,
+                satd: 980,
+                choice: intra,
+            }),
+            ..Slots::default()
+        };
+        let (list, len) = make_slots(1000, 900)
+            .build_shortlist(&mut syntax, &leaf, 25, (1024, 2), None)
+            .unwrap();
+        assert_eq!(len, 2);
+        assert!(matches!(
+            list[0].inter_pred(),
+            Some(InterPrediction::Single(m)) if m.mode == InterMode::Near
+        ));
+        assert_eq!(list[1], intra);
+
+        let (one, one_len) = make_slots(300, 200)
+            .build_shortlist(&mut syntax, &leaf, 25, (1024, 2), None)
+            .unwrap();
+        assert_eq!(one_len, 1);
+        assert!(matches!(
+            one[0].inter_pred(),
+            Some(InterPrediction::Single(m)) if m.mode == InterMode::Near
+        ));
     }
 }

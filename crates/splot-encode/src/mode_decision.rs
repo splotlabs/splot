@@ -15,9 +15,9 @@ use core::ops::Range;
 use std::sync::Arc;
 
 use crate::encoder_syntax::{
-    ChromaMode, Dip, Dpcm, EncoderSyntaxError, IntraMode, IntraModes, IntraTileSyntax,
-    JMVD_AMVD_SCALE_MODES, LeafBlock, MAX_CFL_ALPHA, Mrl, PartitionNode, SingleMvs, SyntaxSnapshot,
-    TxPartition, WarpModel, tx_log2,
+    ChromaMode, Dip, EncoderSyntaxError, IntraMode, IntraModes, IntraTileSyntax,
+    JMVD_AMVD_SCALE_MODES, LeafBlock, Mrl, PartitionNode, SingleMvs, SyntaxSnapshot, TxPartition,
+    WarpModel, tx_log2,
 };
 use splot_recon::InterpolationFilter;
 
@@ -45,8 +45,6 @@ use crate::trace::{ModeOutcome, ModeStage, PartitionOutcome, SearchTrace};
 
 /// The largest `|AngleDeltaY|` (§ 5.20.5.5).
 pub(crate) const MAX_ANGLE_DELTA: i8 = 3;
-/// The best directional modes of the luma shortlist whose MRL lines are ranked.
-const MRL_MODES: usize = 2;
 /// Every MRL line past the adjacent one, without and with the secondary blend.
 const MRL_LINES: [Mrl; 6] = {
     let mut lines = [Mrl::OFF; 6];

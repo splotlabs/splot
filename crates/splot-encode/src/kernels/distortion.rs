@@ -1914,10 +1914,10 @@ pub(super) fn satd_scalar<T: ReconSample>(
             let rows = band.chunks_exact(dims.width());
             let mut d: Vec<i32> = rows.flat_map(|row| &row[x..x + tile]).copied().collect();
             for row in d.chunks_exact_mut(tile) {
-                hadamard_scalar(row, 1);
+                hadamard_1d(row, 1);
             }
             for column in 0..tile {
-                hadamard_scalar(&mut d[column..], tile);
+                hadamard_1d(&mut d[column..], tile);
             }
             total += d.iter().map(|c| u64::from(c.unsigned_abs())).sum::<u64>();
         }
@@ -1927,8 +1927,7 @@ pub(super) fn satd_scalar<T: ReconSample>(
 
 /// The in-place unnormalized Walsh-Hadamard butterfly over the samples of `v`
 /// at `0, step, 2 * step, ...` (`v.len() / step` of them, a power of two).
-#[cfg(test)]
-fn hadamard_scalar(v: &mut [i32], step: usize) {
+pub(super) fn hadamard_1d(v: &mut [i32], step: usize) {
     let n = v.len().div_ceil(step);
     let mut half = 1;
     while half < n {
