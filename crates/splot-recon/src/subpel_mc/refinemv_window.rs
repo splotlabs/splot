@@ -26,8 +26,8 @@ impl<'a, T: ReconSample> SearchPlane<'a, T> {
             view,
             last,
             end: [
-                (view.width() as i32).min(last[0] + 1),
-                (view.readable_rows() as i32).min(last[1] + 1),
+                (view.width() as i32).min(last[0].saturating_add(1)),
+                (view.readable_rows() as i32).min(last[1].saturating_add(1)),
             ],
         }
     }
@@ -36,17 +36,16 @@ impl<'a, T: ReconSample> SearchPlane<'a, T> {
     #[must_use]
     #[inline]
     pub fn area(&self, [x, y]: [i32; 2], [w, h]: [usize; 2]) -> Option<(&'a [T], usize)> {
-        let [columns, rows] = self.end;
-        if x < 0 || y < 0 || x + w as i32 > columns || y + h as i32 > rows {
+        let [x, y, cols, rows] = [x, y, self.end[0], self.end[1]].map(usize::try_from);
+        let (x, y, cols, rows) = (x.ok()?, y.ok()?, cols.ok()?, rows.ok()?);
+        let stride = self.view.stride_samples();
+        if w == 0 || h == 0 || cols.checked_sub(x)? < w || rows.checked_sub(y)? < h || stride < w {
             return None;
         }
-        let stride = self.view.stride_samples();
-        Some((
-            self.view
-                .samples()
-                .get(y as usize * stride + x as usize..)?,
-            stride,
-        ))
+        let start = y.checked_mul(stride)?.checked_add(x)?;
+        let span = (h - 1).checked_mul(stride)?.checked_add(w)?;
+        let tail = self.view.samples().get(start..)?;
+        (tail.len() >= span).then_some((tail, stride))
     }
 
     /// The parameters of the `size` window at `start`, unless the plane lacks its samples.

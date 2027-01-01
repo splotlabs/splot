@@ -277,12 +277,12 @@ pub fn refinemv_area_sad_with<T: ReconSample>(
     areas: [(&[T], usize); 2],
     size @ [w, h]: [usize; 2],
 ) -> Option<u32> {
-    if !matches!([w, h], [12 | 20, 12 | 20]) {
+    let strides = areas.map(|(_, stride)| stride);
+    if !matches!([w, h], [12 | 20, 12 | 20]) || strides.into_iter().any(|s| s < w) {
         return None;
     }
-    let strides = areas.map(|(_, stride)| stride);
     let [first, second] =
-        areas.map(|(samples, stride)| samples.get(..(h - 2) * stride + w.max(16)));
+        areas.map(|(s, st)| s.get(..(h - 2).checked_mul(st)?.checked_add(w.max(16))?));
     let (first, second) = (first?, second?);
     let (Some(first), Some(second)) = (T::u8_slice(first), T::u8_slice(second)) else {
         let planes = [T::u16_slice(first)?, T::u16_slice(second)?];
