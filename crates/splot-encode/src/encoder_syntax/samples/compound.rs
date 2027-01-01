@@ -449,11 +449,12 @@ impl<T: ReconSample> TileSamples<T> {
             let (w, h) = (rect.2, rect.3);
             let len = w * h;
             let [p0, p1] = [&predictions[0][..len], &predictions[1][..len]];
-            let sad: u64 = p0
-                .iter()
-                .zip(p1)
-                .map(|(&a, &b)| u64::from(a.to_u16().abs_diff(b.to_u16())))
-                .sum();
+            let sad = u64::from(crate::kernels::sad_with(
+                Some(self.backend),
+                (p0, w),
+                (p1, w),
+                dims((w, h))?,
+            ));
             let shift = u32::from(self.workspace.info().bit_depth().bits() - 8);
             let min_sad = if min_sad_quarter {
                 ((len as u64) << shift) / 4
