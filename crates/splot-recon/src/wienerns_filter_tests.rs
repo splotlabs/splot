@@ -156,82 +156,99 @@ fn time_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
 
 fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
-    let backend = crate::test_backend();
+    #[cfg(target_arch = "x86_64")]
+    let backends = [
+        Some(crate::test_backend()),
+        crate::wide_kernels::test_support::avx512_backend(),
+    ];
+    #[cfg(not(target_arch = "x86_64"))]
+    let backends = [Some(crate::test_backend())];
     let coeffs: [[i16; WIENER_NS_LUMA_COEFFS]; 3] = [
         [2, -4, 6, -3, 1, 5, -2, 3, -1, 4, -2, 1, 2, -1, 3, -2],
         [-3, 5, -2, 4, -1, 2, 3, -4, 2, -1, 3, -2, -1, 2, -2, 1],
         [0; WIENER_NS_LUMA_COEFFS],
     ];
     let mut scratch = WienerNsLumaScratch::default();
-    for (width, height) in [(1, 1), (4, 4), (7, 5), (16, 8), (32, 4), (33, 12)] {
-        let mut coeffs = coeffs;
-        if width == 32 {
-            coeffs[0][14..].fill(0);
-        }
-        let (pw, ph, stride) = (width + 2 * R, height + 2 * R, width + 3);
-        let cells: Vec<u8> = (0..width.div_ceil(4) * height.div_ceil(4))
-            .map(|idx| {
-                if width == 32 {
-                    [0, 2, 0, 2, 0, 2, 0, 1][idx]
-                } else {
-                    (idx % 3) as u8
-                }
-            })
-            .collect();
-        for kind in 0..4u8 {
-            let buf = pattern_plane::<T>(
-                pw,
-                ph,
-                depth,
-                kind,
-                0x9e37_79b9_7f4a_7c15 ^ ((pw as u64) << 12),
-            );
-            let rows: Vec<&[T]> = buf.chunks_exact(pw).collect();
-            let checked = CheckedRows::new_with(backend, &rows, depth).unwrap();
-            let params_u = WienerNsLumaFilter {
-                width,
-                height,
-                output_stride: stride,
-                bit_depth: depth,
-                coeffs_by_class: &coeffs[..1],
-            };
-            let (mut ref_out, mut got_out) = (
-                vec![T::default(); height * stride],
-                vec![T::default(); height * stride],
-            );
-            reference_luma(&mut ref_out, &params_u, None, &rows);
-            wiener_ns_filter_luma_block_padded_into_with(
-                backend,
-                &mut got_out,
-                &params_u,
-                (checked, 0),
-                &mut scratch,
-            )
-            .unwrap();
-            assert_eq!(
-                got_out, ref_out,
-                "uniform {width}x{height} {depth:?} kind={kind}"
-            );
-            let params_c = WienerNsLumaFilter {
-                coeffs_by_class: &coeffs,
-                ..params_u
-            };
-            ref_out.fill(T::default());
-            got_out.fill(T::default());
-            reference_luma(&mut ref_out, &params_c, Some(&cells), &rows);
-            wiener_ns_filter_luma_block_padded_cells_into_with(
-                backend,
-                &mut got_out,
-                &params_c,
-                (checked, 0),
-                &cells,
-                &mut scratch,
-            )
-            .unwrap();
-            assert_eq!(
-                got_out, ref_out,
-                "cells {width}x{height} {depth:?} kind={kind}"
-            );
+    for backend in backends.into_iter().flatten() {
+        for (width, height) in [
+            (1, 1),
+            (4, 4),
+            (7, 5),
+            (16, 8),
+            (32, 4),
+            (33, 12),
+            (48, 5),
+            (64, 8),
+        ] {
+            let mut coeffs = coeffs;
+            if width == 32 {
+                coeffs[0][14..].fill(0);
+            }
+            let (pw, ph, stride) = (width + 2 * R, height + 2 * R, width + 3);
+            let cells: Vec<u8> = (0..width.div_ceil(4) * height.div_ceil(4))
+                .map(|idx| {
+                    if width == 32 {
+                        [0, 2, 0, 2, 0, 2, 0, 1][idx]
+                    } else {
+                        (idx % 3) as u8
+                    }
+                })
+                .collect();
+            for kind in 0..4u8 {
+                let buf = pattern_plane::<T>(
+                    pw,
+                    ph,
+                    depth,
+                    kind,
+                    0x9e37_79b9_7f4a_7c15 ^ ((pw as u64) << 12),
+                );
+                let rows: Vec<&[T]> = buf.chunks_exact(pw).collect();
+                let checked = CheckedRows::new_with(backend, &rows, depth).unwrap();
+                let params_u = WienerNsLumaFilter {
+                    width,
+                    height,
+                    output_stride: stride,
+                    bit_depth: depth,
+                    coeffs_by_class: &coeffs[..1],
+                };
+                let (mut ref_out, mut got_out) = (
+                    vec![T::default(); height * stride],
+                    vec![T::default(); height * stride],
+                );
+                reference_luma(&mut ref_out, &params_u, None, &rows);
+                wiener_ns_filter_luma_block_padded_into_with(
+                    backend,
+                    &mut got_out,
+                    &params_u,
+                    (checked, 0),
+                    &mut scratch,
+                )
+                .unwrap();
+                assert_eq!(
+                    got_out, ref_out,
+                    "uniform {width}x{height} {depth:?} kind={kind}"
+                );
+                let params_c = WienerNsLumaFilter {
+                    coeffs_by_class: &coeffs,
+                    ..params_u
+                };
+                ref_out.fill(T::default());
+                got_out.fill(T::default());
+                reference_luma(&mut ref_out, &params_c, Some(&cells), &rows);
+                wiener_ns_filter_luma_block_padded_cells_into_with(
+                    backend,
+                    &mut got_out,
+                    &params_c,
+                    (checked, 0),
+                    &cells,
+                    &mut scratch,
+                )
+                .unwrap();
+                assert_eq!(
+                    got_out, ref_out,
+                    "cells {width}x{height} {depth:?} kind={kind}"
+                );
+            }
         }
     }
 }
@@ -241,6 +258,50 @@ fn wiener_ns_luma_matches_scalar_oracle_across_depths_shapes_and_patterns() {
     check_luma::<u8>(BitDepth::Eight);
     check_luma::<u16>(BitDepth::Eight);
     check_luma::<u16>(BitDepth::Ten);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx512) = crate::wide_kernels::test_support::avx512_backend()
+        && let Some(v4) = avx512.avx512_v4()
+    {
+        const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
+        let coeffs: [[i16; WIENER_NS_LUMA_COEFFS]; 2] = [
+            [2, -4, 6, -3, 1, 5, -2, 3, -1, 4, -2, 1, 2, -1, 3, -2],
+            [-3, 5, -2, 4, -1, 2, 3, -4, 2, -1, 3, -2, -1, 2, 0, 0],
+        ];
+        let (width, height, stride) = (48usize, 4usize, 51usize);
+        let (pw, ph) = (width + 2 * R, height + 2 * R);
+        let buf = pattern_plane::<u16>(pw, ph, BitDepth::Ten, 3, 0x9e37_79b9_7f4a_7c15);
+        let rows: Vec<&[u16]> = buf.chunks_exact(pw).collect();
+        let cells: Vec<u8> = (0..width / 4).map(|i| (i & 1) as u8).collect();
+        let params = WienerNsLumaFilter {
+            width,
+            height,
+            output_stride: stride,
+            bit_depth: BitDepth::Ten,
+            coeffs_by_class: &coeffs,
+        };
+        let mut scratch = WienerNsLumaScratch::default();
+        let layout = LumaSubclassLayout::Cells {
+            values: &cells,
+            cols: width / 4,
+        };
+        prepare_luma_classes(avx512, height * stride, &params, layout, &mut scratch).unwrap();
+        let (mut want, mut got) = (vec![0u16; height * stride], vec![0u16; height * stride]);
+        reference_luma(&mut want, &params, Some(&cells), &rows);
+        let ok = crate::avx512_v4::wiener_luma_u16_run(
+            v4,
+            &rows,
+            height,
+            (0, width),
+            lr_madd::Classes::Cells {
+                cells: &cells,
+                table: &scratch.prepared_classes,
+            },
+            (&mut got, stride),
+            BitDepth::Ten.max_sample(),
+        );
+        assert!(ok);
+        assert_eq!(got, want);
+    }
 }
 
 #[test]

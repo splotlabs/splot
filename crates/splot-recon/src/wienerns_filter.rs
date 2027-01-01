@@ -375,6 +375,8 @@ fn filter_luma_cell_groups<T: LumaSimdSource, O: LumaSimdOutput>(
             Some(values.get((first / 4) * cols..).unwrap_or_default())
         }
     };
+    #[cfg(target_arch = "x86_64")]
+    let v4 = backend.avx512_v4();
     while col + 16 <= width {
         if let Some(value) = flat.chunk_value(col / 32) {
             let value = O::from_u16(value.min(max_sample));
@@ -428,15 +430,36 @@ fn filter_luma_cell_groups<T: LumaSimdSource, O: LumaSimdOutput>(
         let out = output
             .get_mut((first - origin) * output_stride..)
             .ok_or_else(|| luma_segment_error(width))?;
-        if !lr_madd::filter_run::<LumaTaps, T, O, LUMA_WINDOW_ROWS, CELL_REACH>(
-            backend,
-            window,
-            end - first,
-            (col, run_end),
-            classes,
-            (out, output_stride),
-            max_sample,
-        ) {
+        #[cfg(target_arch = "x86_64")]
+        let handled = if let Some(v4) = v4
+            && run_end - col >= 32
+            && let (Some(win_u16), Some(out_u16)) = (T::u16_table(window), O::as_u16_slice_mut(out))
+        {
+            crate::avx512_v4::wiener_luma_u16_run(
+                v4,
+                win_u16,
+                end - first,
+                (col, run_end),
+                classes,
+                (out_u16, output_stride),
+                max_sample,
+            )
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let handled = false;
+        if !handled
+            && !lr_madd::filter_run::<LumaTaps, T, O, LUMA_WINDOW_ROWS, CELL_REACH>(
+                backend,
+                window,
+                end - first,
+                (col, run_end),
+                classes,
+                (out, output_stride),
+                max_sample,
+            )
+        {
             return Err(luma_segment_error(width));
         }
         col = run_end;
@@ -463,6 +486,11 @@ fn cell_window<'a, T>(
 
 pub(crate) trait LumaSimdOutput: Copy + eight_bit::ByteLaneOutput {
     fn from_u16(value: u16) -> Self;
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_u16_slice_mut(_: &mut [Self]) -> Option<&mut [u16]> {
+        None
+    }
     fn store16<S: Simd>(simd: S, values: [u16; 16], output: &mut [Self; 16]);
     #[cfg(target_arch = "aarch64")]
     fn lanes_mut(output: &mut [Self]) -> lr_madd::by_lane::Out<'_>;
@@ -472,6 +500,11 @@ impl LumaSimdOutput for u16 {
     #[inline]
     fn from_u16(value: u16) -> Self {
         value
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_u16_slice_mut(slice: &mut [Self]) -> Option<&mut [u16]> {
+        Some(slice)
     }
     #[inline]
     fn store16<S: Simd>(_simd: S, values: [u16; 16], output: &mut [Self; 16]) {
