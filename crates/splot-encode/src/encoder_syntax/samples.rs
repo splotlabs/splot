@@ -50,7 +50,6 @@ use splot_decode::codec_shared::tile::block_context::FrameTileCtx;
 use splot_decode::codec_shared::tile_payload::{
     CoeffBlock, GeneralIntraResidualError, TileBlockDecodedState,
 };
-#[cfg(test)]
 use splot_recon::PlaneId;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, FramePlaneSamples,
@@ -111,6 +110,21 @@ impl Samples {
         pub(crate) fn block_residual(&mut self, tx: &TransformBlock, out: &mut Vec<i32>)
             -> Result<()>;
         pub(crate) fn block_satd(&mut self, tx: &TransformBlock) -> Result<u64>;
+        pub(crate) fn first_sample(&self, tx: &TransformBlock) -> Result<i32>;
+        pub(crate) fn attenuated_cfl_satd(
+            &mut self,
+            tx: &TransformBlock,
+            dc: i32,
+            q8: u32
+        ) -> Result<u64>;
+        pub(crate) fn cfl_alpha_satds_for(
+            &mut self,
+            tx_u: &TransformBlock,
+            tx_v: &TransformBlock,
+            dc: (i32, i32),
+            filter_sb: (u8, usize),
+            has_edges: (bool, bool)
+        ) -> Result<([u64; 17], [u64; 17])>;
         pub(crate) fn hash_block(&self, tx: &TransformBlock, state: &mut impl Hasher)
             -> Result<()>;
         pub(crate) fn copy_source(&mut self, tx: &TransformBlock) -> Result<()>;
@@ -141,6 +155,7 @@ impl Samples {
             modes: &[IntraMode],
             sad: bool
         ) -> Result<[u64; 13]>;
+        pub(crate) fn fast_dip_scores(&mut self, block: &FastIntraBlock) -> Result<[(u8, bool, u64); 12]>;
 
         pub(crate) fn bv_search(
             &self,
@@ -418,6 +433,183 @@ impl<T: ReconSample> TileSamples<T> {
             (source, source_stride),
             (samples, stride),
             dims(size)?,
+        ))
+    }
+
+    /// The top-left reconstructed/predicted sample of `tx`.
+    pub(crate) fn first_sample(&self, tx: &TransformBlock) -> Result<i32> {
+        let plane = self
+            .workspace
+            .plane(plane_id(tx.plane)?)
+            .map_err(rule("first sample"))?;
+        let stride = plane.stride_samples();
+        let sample = plane
+            .samples()
+            .get(tx.y * stride + tx.x)
+            .ok_or(OUTSIDE)?
+            .to_u16();
+        Ok(i32::from(sample))
+    }
+
+    /// SATD of `tx`'s prediction attenuated around `dc` by `512 - q8.min(255)`
+    /// in a local scratch buffer without modifying frame workspace samples.
+    pub(crate) fn attenuated_cfl_satd(
+        &mut self,
+        tx: &TransformBlock,
+        dc: i32,
+        q8: u32,
+    ) -> Result<u64> {
+        let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
+        let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
+        let scale_q9 = 512i32 - i32::from(q8.min(255) as u8);
+        let max_sample = i32::from(self.workspace.info().bit_depth().max_sample());
+        let (w, h) = size;
+        let out = front(&mut self.trial, w * h);
+        for (y, row) in samples.chunks(stride).take(h).enumerate() {
+            for (x, &s) in row[..w].iter().enumerate() {
+                let pred = i32::from(s.to_u16());
+                let att = (dc + (((pred - dc) * scale_q9 + 256) >> 9)).clamp(0, max_sample) as u16;
+                out[y * w + x] = T::try_from_u16(att).unwrap_or_default();
+            }
+        }
+        Ok(satd_with(
+            Some(self.backend),
+            (source, source_stride),
+            (&self.trial[..w * h], w),
+            dims(size)?,
+        ))
+    }
+
+    /// Computes explicit CfL SATDs for `alpha in -8..=8` over `tx_u` and `tx_v`
+    /// in a single Hadamard pass over `luma_diff = L_q3 - average_q3`.
+    #[inline(never)]
+    pub(crate) fn cfl_alpha_satds_for(
+        &mut self,
+        tx_u: &TransformBlock,
+        tx_v: &TransformBlock,
+        (dc_u, dc_v): (i32, i32),
+        (cfl_ds_filter_index, sb_mib): (u8, usize),
+        (has_above, has_left): (bool, bool),
+    ) -> Result<([u64; 17], [u64; 17])> {
+        let info = self.workspace.info();
+        let (pf, bits) = (info.pixel_format(), info.bit_depth().bits());
+        let max_sample = i32::from(info.bit_depth().max_sample());
+        let (sub_x, sub_y) = (
+            usize::from(pf.subsampling_x()),
+            usize::from(pf.subsampling_y()),
+        );
+        let (w, h) = extent(tx_u)?;
+        let (x, y) = (tx_u.x, tx_u.y);
+        let filter = match cfl_ds_filter_index {
+            0 | 3 => 0usize,
+            1 => 1,
+            _ => 2,
+        };
+        let luma_plane = self
+            .workspace
+            .plane(PlaneId::Y)
+            .map_err(rule("CfL luma plane"))?;
+        let (lw, lh) = (
+            luma_plane.storage_size().width(),
+            luma_plane.storage_size().height(),
+        );
+        let (luma, luma_stride) = (luma_plane.samples(), luma_plane.stride_samples());
+        let sb_start = ((y << sub_y) / 4)
+            .checked_div(sb_mib)
+            .map_or(0, |r| r * sb_mib * 4);
+        let min_y = sb_start.saturating_sub(1) as isize;
+        let max_y = lh.saturating_sub(1);
+        let max_x = lw.saturating_sub(1);
+        let clamped_luma =
+            |coord: usize, sub: usize, max: usize| (coord.min(max >> sub) << sub) as isize;
+        let luma_q3 =
+            |cx: usize, cy: usize, clamp_x: bool, clamp_y: bool, min_ref_y: isize| -> i32 {
+                let lx = clamped_luma(cx, sub_x, max_x);
+                let ly = clamped_luma(cy, sub_y, max_y);
+                if sub_x == 0 && sub_y == 0 {
+                    let ry = ly.max(min_ref_y).clamp(0, max_y as isize) as usize;
+                    let rx = lx.clamp(0, max_x as isize) as usize;
+                    return i32::from(luma[ry * luma_stride + rx].to_u16()) << 3;
+                }
+                let eff_dx = |dx: isize| if clamp_x { dx.max(0) } else { dx };
+                let eff_dy = |dy: isize| if clamp_y { dy.max(0) } else { dy };
+                if sub_y == 0 {
+                    let ry = ly.max(min_ref_y).clamp(0, max_y as isize) as usize;
+                    let mut sum = 0i32;
+                    for (dx, w) in [-1isize, 0, 1]
+                        .into_iter()
+                        .zip(super::CFL_FILTERS_422[filter])
+                    {
+                        let rx = (lx + eff_dx(dx)).clamp(0, max_x as isize) as usize;
+                        sum += w * i32::from(luma[ry * luma_stride + rx].to_u16());
+                    }
+                    return sum;
+                }
+                let mut sum = 0i32;
+                for (dy, row_w) in [-1isize, 0, 1]
+                    .into_iter()
+                    .zip(super::CFL_FILTERS_420[filter])
+                {
+                    let ry = (ly + eff_dy(dy)).max(min_ref_y).clamp(0, max_y as isize) as usize;
+                    for (dx, w) in [-1isize, 0, 1].into_iter().zip(row_w) {
+                        let rx = (lx + eff_dx(dx)).clamp(0, max_x as isize) as usize;
+                        sum += w * i32::from(luma[ry * luma_stride + rx].to_u16());
+                    }
+                }
+                sum
+            };
+        let dc_step = |len: usize| if len > 32 { 2 } else { 1 };
+        let (mut sum, mut count) = (0u32, 0u32);
+        if has_above && y > 0 {
+            for c in (0..w).step_by(dc_step(w)) {
+                sum += luma_q3(x + c, y - 1, c == 0, false, min_y) as u32;
+                count += 1;
+            }
+        }
+        if has_left && x > 0 {
+            for r in (0..h).step_by(dc_step(h)) {
+                sum += luma_q3(x - 1, y + r, false, r == 0, 0) as u32;
+                count += 1;
+            }
+        }
+        let average_q3 = if count == 0 {
+            i32::from(8u16 << (bits - 1))
+        } else {
+            let avg = splot_recon::math::approx_divide(sum, count)
+                .map_err(rule("CfL average"))?
+                .min((8u16 << bits).saturating_sub(1));
+            i32::from(avg)
+        };
+        let mut luma_diff = [0i16; 64 * 64];
+        let diff = luma_diff
+            .get_mut(..w * h)
+            .ok_or(EncoderSyntaxError::Unsupported("CfL block size"))?;
+        for r in 0..h {
+            let cy = y + r;
+            let clamp_y = r == 0 || (clamped_luma(cy, sub_y, max_y) as usize).is_multiple_of(64);
+            for c in 0..w {
+                let cx = x + c;
+                let clamp_x =
+                    c == 0 || (clamped_luma(cx, sub_x, max_x) as usize).is_multiple_of(64);
+                diff[r * w + c] = (luma_q3(cx, cy, clamp_x, clamp_y, 0) - average_q3) as i16;
+            }
+        }
+        let ((u_src, u_stride), _, _) = shown(self.source.as_deref(), tx_u)?;
+        let ((v_src, v_stride), _, _) = shown(self.source.as_deref(), tx_v)?;
+        let (mut u_ac, mut v_ac) = ([0i16; 64 * 64], [0i16; 64 * 64]);
+        for r in 0..h {
+            for c in 0..w {
+                u_ac[r * w + c] = (i32::from(u_src[r * u_stride + c].to_u16()) - dc_u) as i16;
+                v_ac[r * w + c] = (i32::from(v_src[r * v_stride + c].to_u16()) - dc_v) as i16;
+            }
+        }
+        Ok(crate::kernels::cfl::alpha_satds(
+            Some(self.backend),
+            (&u_ac[..w * h], dc_u),
+            (&v_ac[..w * h], dc_v),
+            &luma_diff[..w * h],
+            (w, h),
+            max_sample,
         ))
     }
 

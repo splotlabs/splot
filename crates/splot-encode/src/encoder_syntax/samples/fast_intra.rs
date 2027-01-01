@@ -7,11 +7,12 @@
 use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::pipeline::general_intra::wide_angle_mapped_p_angle;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, IntraCardinalDirection, IntraDcEdges, IntraDirectionalAngle,
-    IntraDirectionalAngleEdges, IntraMiddleDirectionalAngle, IntraMiddleDirectionalAngleEdges,
-    IntraPaethEdges, IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode, PlaneId, ReconSample,
-    predict_intra_cardinal_directional_rect_into, predict_intra_dc_rect_value,
-    predict_intra_directional_angle_rect_into_with,
+    BitDepth, CurrentFrameWorkspace, IntraCardinalDirection, IntraDcEdges, IntraDipEdges,
+    IntraDirectionalAngle, IntraDirectionalAngleEdges, IntraMiddleDirectionalAngle,
+    IntraMiddleDirectionalAngleEdges, IntraPaethEdges, IntraRectBlockSize, IntraSmoothEdges,
+    IntraSmoothMode, PlaneId, ReconSample, predict_intra_cardinal_directional_rect_into,
+    predict_intra_dc_rect_value, predict_intra_dip_rect_into_with,
+    predict_intra_directional_angle_rect_into_with, predict_intra_ibp_dc_rect_into_with,
     predict_intra_middle_directional_angle_rect_into_with, predict_intra_paeth_rect_into_with,
     predict_intra_smooth_rect_into_with,
 };
@@ -31,6 +32,8 @@ pub(crate) struct FastIntraBlock {
     pub(in crate::encoder_syntax) above_right: usize,
     /// The decoded samples below the column to the left that it may read.
     pub(in crate::encoder_syntax) below_left: usize,
+    /// Whether `enable_ibp` applies to `Dc` and angular modes.
+    pub(crate) enable_ibp: bool,
 }
 
 /// The border samples of a [`FastIntraBlock`].
@@ -38,6 +41,7 @@ struct Edges<T> {
     size: IntraRectBlockSize,
     bit_depth: BitDepth,
     backend: SimdBackend,
+    enable_ibp: bool,
     /// `above[0]` is `top_left`, `above[1..=w+h]` is above + extended above-right.
     above: [T; 129],
     /// `left[0]` is `top_left`, `left[1..=h+w]` is left + extended below-left.
@@ -74,6 +78,12 @@ impl Direction {
         (904, 481), (849, 573), (784, 658), (711, 737), (630, 807), (543, 868), (449, 920),
     ];
 
+    /// The `0..56` index of this direction.
+    #[inline]
+    pub(crate) const fn index(self) -> u8 {
+        self.0
+    }
+
     /// The direction of `mode` without an angle delta, `None` for a mode without
     /// a direction.
     pub(crate) fn of(mode: IntraMode) -> Option<Self> {
@@ -87,10 +97,23 @@ impl Direction {
         (Self::MODES[usize::from(self.0 / 7)], delta)
     }
 
-    /// The next direction on `side`, `-1` or `1`.
-    pub(crate) fn next(self, side: i8) -> Option<Self> {
+    /// The next direction on `side`, `-1` or `1`, wrapping `0 <-> 55` when `wrap`.
+    #[inline]
+    pub(crate) fn next_wrapped(self, side: i8, wrap: bool) -> Option<Self> {
+        if wrap {
+            let wrapped = (i16::from(self.0) + i16::from(side)).rem_euclid(56) as u8;
+            return Some(Self(wrapped));
+        }
         let index = self.0.checked_add_signed(side)?;
         (index < 56).then_some(Self(index))
+    }
+
+    /// The § 7.13.2.8 mapped `p_angle` for a block of width `w` and height `h`.
+    pub(crate) fn p_angle(self, w: usize, h: usize) -> i32 {
+        const NOMINAL: [i32; 8] = [45, 67, 90, 113, 135, 157, 180, 203];
+        let nominal = NOMINAL[usize::from(self.0 / 7)];
+        let (_, delta) = self.mode();
+        wide_angle_mapped_p_angle(w, h, nominal + 3 * i32::from(delta))
     }
 }
 
@@ -159,6 +182,20 @@ impl<T: ReconSample> TileSamples<T> {
                 sad,
             );
             costs[..direct].copy_from_slice(&found.map(u64::from));
+            if block.enable_ibp && (w != 4 || h != 4) {
+                let prediction = front(&mut self.trial, w * h);
+                edges.predict(IntraMode::Dc, prediction)?;
+                costs[0] = if sad {
+                    u64::from(sad_with(
+                        Some(self.backend),
+                        (source, stride),
+                        (prediction, w),
+                        size,
+                    ))
+                } else {
+                    satd_with(Some(self.backend), (source, stride), (prediction, w), size)
+                };
+            }
         }
         for &mode in modes.iter().filter(|&&mode| mode as usize >= direct) {
             let prediction = front(&mut self.trial, w * h);
@@ -175,6 +212,47 @@ impl<T: ReconSample> TileSamples<T> {
             };
         }
         Ok(costs)
+    }
+    /// Reads the border once and scores all 12 `(dip_mode, dip_transpose)` pairs
+    /// via `predict_intra_dip_rect_into_with` + SATD.
+    #[inline(never)]
+    pub(crate) fn fast_dip_scores(
+        &mut self,
+        block: &FastIntraBlock,
+    ) -> Result<[(u8, bool, u64); 12]> {
+        let edges = Edges::read(&self.workspace, self.backend, block)?;
+        let (w, h) = (block.size.width(), block.size.height());
+        let (source, stride) = luma(self.source.as_deref(), (block.x, block.y, w, h))?;
+        let size = dims((w, h))?;
+        let above_len = (w + block.above_right).min(w + (w >> 2));
+        let left_len = (h + block.below_left).min(h + (h >> 2));
+        let dip_edges = IntraDipEdges::new(
+            &edges.left[1..=left_len],
+            &edges.above[1..=above_len],
+            edges.above[0],
+        );
+        let mut out = [(0u8, false, u64::MAX); 12];
+        let mut idx = 0usize;
+        for mode in 0..6u8 {
+            for transpose in [false, true] {
+                let prediction = front(&mut self.trial, w * h);
+                predict_intra_dip_rect_into_with(
+                    self.backend,
+                    edges.bit_depth,
+                    block.size,
+                    usize::from(mode),
+                    transpose,
+                    dip_edges,
+                    prediction,
+                    w,
+                )
+                .map_err(rule("fast intra dip"))?;
+                let satd = satd_with(Some(self.backend), (source, stride), (prediction, w), size);
+                out[idx] = (mode, transpose, satd);
+                idx += 1;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -196,17 +274,24 @@ impl<T: ReconSample> Edges<T> {
         }
         let border = &plane.samples()[(block.y - 1) * stride + block.x - 1..];
         let (mut above, mut left) = ([T::default(); 129], [T::default(); 129]);
+        let above_end = (w + h).max(w + block.above_right).min(128);
         above[..top].copy_from_slice(&border[..top]);
-        above[top..=w + h].fill(border[top - 1]);
+        if top <= above_end {
+            above[top..=above_end].fill(border[top - 1]);
+        }
         let bottom = h + block.below_left;
         left[0] = above[0];
         crate::kernels::read_column(&border[stride..], stride, &mut left[1..=bottom]);
         let last = left[bottom];
-        left[bottom + 1..=w + h].fill(last);
+        let left_end = (w + h).max(h + block.below_left).min(128);
+        if bottom < left_end {
+            left[bottom + 1..=left_end].fill(last);
+        }
         Ok(Self {
             size: block.size,
             bit_depth: workspace.info().bit_depth(),
             backend,
+            enable_ibp: block.enable_ibp,
             above,
             left,
         })
@@ -236,7 +321,15 @@ impl<T: ReconSample> Edges<T> {
         let (above, left) = self.edges();
         let (w, h) = (above.len(), left.len());
         match y_mode {
-            Dc => out.fill(self.dc()?),
+            Dc => {
+                if self.enable_ibp && (w != 4 || h != 4) {
+                    let edges = IntraDcEdges::new(Some(left), Some(above));
+                    predict_intra_ibp_dc_rect_into_with(backend, depth, size, edges, out, w)
+                        .map_err(rule("fast intra ibp dc"))?;
+                } else {
+                    out.fill(self.dc()?);
+                }
+            }
             Vertical | Horizontal => {
                 use IntraCardinalDirection as Dir;
                 use IntraDirectionalAngleEdges as Edge;
@@ -331,31 +424,34 @@ mod tests {
         let (source, frame) = (noise(1), noise(3));
         let mut tile = Samples::with_luma(&source, 64, bit_depth);
         tile.write_plane(PlaneId::Y, &frame);
-        for (log2_w, log2_h, above_right, below_left) in
-            [(2, 2, 4, 0), (3, 4, 8, 8), (5, 3, 0, 32), (4, 5, 16, 0)]
-        {
-            let size = IntraRectBlockSize::new(log2_w, log2_h).unwrap();
-            let (x, y) = (8, 16);
-            let block = FastIntraBlock {
-                x,
-                y,
-                size,
-                above_right,
-                below_left,
-            };
-            for sad in [false, true] {
-                let list = tile.fast_intra_costs(&block, &INTRA_MODES, sad).unwrap();
-                for mode in INTRA_MODES {
-                    let single = tile.fast_intra_costs(&block, &[mode], sad).unwrap();
-                    assert_eq!(list[mode as usize], single[mode as usize], "{mode:?} {sad}");
+        for enable_ibp in [false, true] {
+            for (log2_w, log2_h, above_right, below_left) in
+                [(2, 2, 4, 0), (3, 4, 8, 8), (5, 3, 0, 32), (4, 5, 16, 0)]
+            {
+                let size = IntraRectBlockSize::new(log2_w, log2_h).unwrap();
+                let (x, y) = (8, 16);
+                let block = FastIntraBlock {
+                    x,
+                    y,
+                    size,
+                    above_right,
+                    below_left,
+                    enable_ibp,
+                };
+                for sad in [false, true] {
+                    let list = tile.fast_intra_costs(&block, &INTRA_MODES, sad).unwrap();
+                    for mode in INTRA_MODES {
+                        let single = tile.fast_intra_costs(&block, &[mode], sad).unwrap();
+                        assert_eq!(list[mode as usize], single[mode as usize], "{mode:?} {sad}");
+                    }
                 }
+                let vertical: u64 = (0..size.height())
+                    .flat_map(|dy| (0..size.width()).map(move |dx| (y + dy) * 64 + x + dx))
+                    .map(|at| u64::from(source[at].abs_diff(frame[(y - 1) * 64 + at % 64])))
+                    .sum();
+                let costs = tile.fast_intra_costs(&block, &[IntraMode::Vertical], true);
+                assert_eq!(costs.unwrap()[IntraMode::Vertical as usize], vertical);
             }
-            let vertical: u64 = (0..size.height())
-                .flat_map(|dy| (0..size.width()).map(move |dx| (y + dy) * 64 + x + dx))
-                .map(|at| u64::from(source[at].abs_diff(frame[(y - 1) * 64 + at % 64])))
-                .sum();
-            let costs = tile.fast_intra_costs(&block, &[IntraMode::Vertical], true);
-            assert_eq!(costs.unwrap()[IntraMode::Vertical as usize], vertical);
         }
     }
 
@@ -372,6 +468,7 @@ mod tests {
                 size,
                 above_right: size.height(),
                 below_left: size.width(),
+                enable_ibp: false,
             }
         };
         let flat = Samples::with_luma(&[77; 64 * 64], 64, BitDepth::Eight);
@@ -406,6 +503,70 @@ mod tests {
                         .min_by_key(|&&mode| costs[mode as usize]);
                     assert_eq!(ranked.plain[0], stripes, "{log2_w} {log2_h}");
                     assert_eq!(least, Some(&stripes), "{log2_w} {log2_h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_dip_scores_and_waip_wraparound() {
+        assert_eq!(Direction(0).next_wrapped(-1, false), None);
+        assert_eq!(Direction(55).next_wrapped(1, false), None);
+        assert_eq!(Direction(0).next_wrapped(-1, true), Some(Direction(55)));
+        assert_eq!(Direction(55).next_wrapped(1, true), Some(Direction(0)));
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            let max = usize::from(bit_depth.max_sample());
+            let noise = |k: usize| -> Vec<u16> {
+                (0..128 * 64)
+                    .map(|i| ((i * 73 + k * 19 + (i >> 6) * 37) % (max + 1)) as u16)
+                    .collect()
+            };
+            let (source, frame) = (noise(1), noise(5));
+            let mut tile = Samples::with_luma(&source, 128, bit_depth);
+            tile.write_plane(PlaneId::Y, &frame);
+            for (log2_w, log2_h, ar, bl) in [(3, 4, 4, 8), (4, 3, 8, 4), (6, 3, 16, 16)] {
+                let size = IntraRectBlockSize::new(log2_w, log2_h).unwrap();
+                let (w, h) = (size.width(), size.height());
+                let block = FastIntraBlock {
+                    x: 16,
+                    y: 16,
+                    size,
+                    above_right: ar,
+                    below_left: bl,
+                    enable_ibp: true,
+                };
+                let scores = tile.fast_dip_scores(&block).unwrap();
+                let mut pred = vec![0u16; w * h];
+                let above_len = (w + ar).min(w + (w >> 2));
+                let left_len = (h + bl).min(h + (h >> 2));
+                let above = &frame[15 * 128 + 16..15 * 128 + 16 + above_len];
+                let left: Vec<u16> = (0..left_len)
+                    .map(|dy| frame[(16 + dy) * 128 + 15])
+                    .collect();
+                let top_left = frame[15 * 128 + 15];
+                let edges = IntraDipEdges::new(&left, above, top_left);
+                for &(mode, transpose, satd) in &scores {
+                    predict_intra_dip_rect_into_with(
+                        tile.backend(),
+                        bit_depth,
+                        size,
+                        usize::from(mode),
+                        transpose,
+                        edges,
+                        &mut pred,
+                        w,
+                    )
+                    .unwrap();
+                    let expected = satd_with(
+                        Some(tile.backend()),
+                        (&source[16 * 128 + 16..], 128),
+                        (&pred, w),
+                        dims((w, h)).unwrap(),
+                    );
+                    assert_eq!(
+                        satd, expected,
+                        "{bit_depth:?} {w}x{h} dip({mode}, {transpose})"
+                    );
                 }
             }
         }
