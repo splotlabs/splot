@@ -263,6 +263,8 @@ fn register_prediction(
         ("sharp", [4, 8], EightTapSharp, [320, 640]),
         ("sharp", [8, 8], EightTapSharp, [320, 640]),
         ("sharp", [32, 32], EightTapSharp, [320, 640]),
+        ("horizontal-bilinear", [32, 16], Bilinear, [320, 0]),
+        ("vertical-bilinear", [32, 16], Bilinear, [0, 640]),
         ("bilinear", [32, 16], Bilinear, [384, 640]),
     ] {
         if shape[0] < min_width {

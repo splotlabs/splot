@@ -5,8 +5,8 @@
 
 use super::avx2::eighths;
 use crate::avx512_v4::{
-    load_i16x16, load_i32x16_at, load_u16x16, load_u16x32, store_i16x16, store_i32x16_at,
-    store_u16x16_at, store_u16x32,
+    load_i16x16, load_i32x16_at, load_u16x16, load_u16x32, store_i16x16, store_i16x32,
+    store_i32x16_at, store_u16x16_at, store_u16x32,
 };
 use crate::subpel_mc::block::{Block, Sink, Taps};
 use core::arch::x86_64::*;
@@ -87,15 +87,22 @@ fn row_sums16_v4<const P: usize>(
     Some(sum)
 }
 
+/// Narrow compound predictions keep four fractional bits and round the
+/// vertical interpolation once. Direct output drops those bits, so remove
+/// the first rounding bit before rounding to a sample.
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn bilinear32_v4<const H: bool, const V: usize>(
     block: &Block<'_, u16>,
     (across, down): ((i16, i16), (i16, i16)),
-    output: &mut [u16],
-    out_stride: usize,
-    max: u16,
+    sink: &mut Sink<'_>,
 ) -> bool {
+    let narrow = matches!(sink, Sink::PrepNarrow { .. });
+    let (out_len, out_stride) = match sink {
+        Sink::PutWide { output, stride, .. } => (output.len(), *stride),
+        Sink::PrepNarrow { output, stride } => (output.len(), *stride),
+        _ => return false,
+    };
     let (w, h, stride) = (block.w, block.h, block.stride);
     let reach = if H { 33 } else { 32 };
     let in_rows = h + V;
@@ -105,57 +112,39 @@ fn bilinear32_v4<const H: bool, const V: usize>(
     let Some(src) = block.source.get(block.origin..) else {
         return false;
     };
-    if src.len() < (in_rows - 1) * stride + (w - 32) + reach
-        || output.len() < (h - 1) * out_stride + w
-    {
+    if src.len() < (in_rows - 1) * stride + (w - 32) + reach || out_len < (h - 1) * out_stride + w {
         return false;
     }
-    let max_v = _mm512_set1_epi16(max as i16);
     let (h0, h1) = (_mm512_set1_epi16(across.0), _mm512_set1_epi16(across.1));
     let (v0, v1) = (_mm512_set1_epi16(down.0), _mm512_set1_epi16(down.1));
     let scaled = _mm512_set1_epi16(down.0 << 11);
     let eight = _mm512_set1_epi16(8);
     let one = _mm512_set1_epi16(1);
+    let load_row = |offset: usize| {
+        let row = src.get(offset..)?;
+        let first = load_u16x32(row.first_chunk()?);
+        if !H {
+            return Some(first);
+        }
+        let second = load_u16x32(row[1..].first_chunk()?);
+        Some(_mm512_add_epi16(
+            _mm512_mullo_epi16(first, h0),
+            _mm512_mullo_epi16(second, h1),
+        ))
+    };
     let mut col = 0;
     while col < w {
         let c = col.min(w - 32);
         let mut prev = _mm512_setzero_si512();
         if V > 0 {
-            let row = &src[c..];
-            let Some(c0) = row.first_chunk::<32>() else {
+            let Some(top) = load_row(c) else {
                 return false;
             };
-            let first = load_u16x32(c0);
-            prev = if H {
-                let Some(c1) = row[1..].first_chunk::<32>() else {
-                    return false;
-                };
-                let second = load_u16x32(c1);
-                _mm512_add_epi16(
-                    _mm512_mullo_epi16(first, h0),
-                    _mm512_mullo_epi16(second, h1),
-                )
-            } else {
-                first
-            };
+            prev = top;
         }
         for r in 0..h {
-            let row = &src[(r + V) * stride + c..];
-            let Some(c0) = row.first_chunk::<32>() else {
+            let Some(next) = load_row((r + V) * stride + c) else {
                 return false;
-            };
-            let first = load_u16x32(c0);
-            let next = if H {
-                let Some(c1) = row[1..].first_chunk::<32>() else {
-                    return false;
-                };
-                let second = load_u16x32(c1);
-                _mm512_add_epi16(
-                    _mm512_mullo_epi16(first, h0),
-                    _mm512_mullo_epi16(second, h1),
-                )
-            } else {
-                first
             };
             let y = if V == 0 {
                 next
@@ -164,17 +153,34 @@ fn bilinear32_v4<const H: bool, const V: usize>(
             } else {
                 let delta = _mm512_sub_epi16(prev, next);
                 let near = _mm512_add_epi16(next, _mm512_mulhrs_epi16(delta, scaled));
-                let low =
-                    _mm512_and_si512(_mm512_srli_epi16::<3>(_mm512_mullo_epi16(delta, v0)), one);
-                _mm512_sub_epi16(near, low)
+                if narrow {
+                    near
+                } else {
+                    let round_bit = _mm512_and_si512(
+                        _mm512_srli_epi16::<3>(_mm512_mullo_epi16(delta, v0)),
+                        one,
+                    );
+                    _mm512_sub_epi16(near, round_bit)
+                }
             };
             prev = next;
-            let put = _mm512_min_epu16(_mm512_srli_epi16::<4>(_mm512_add_epi16(y, eight)), max_v);
-            if let Some(slot) = output
-                .get_mut(r * out_stride + c..)
-                .and_then(<[u16]>::first_chunk_mut::<32>)
-            {
-                store_u16x32(slot, put);
+            let off = r * out_stride + c;
+            match sink {
+                Sink::PutWide { output, max, .. } => {
+                    let max_v = _mm512_set1_epi16(*max as i16);
+                    let put =
+                        _mm512_min_epu16(_mm512_srli_epi16::<4>(_mm512_add_epi16(y, eight)), max_v);
+                    if let Some(slot) = output[off..].first_chunk_mut::<32>() {
+                        store_u16x32(slot, put);
+                    }
+                }
+                Sink::PrepNarrow { output, .. } => {
+                    let bias = _mm512_set1_epi16(crate::subpel_mc::COMPOUND_BIAS_10BIT as i16);
+                    if let Some(slot) = output[off..].first_chunk_mut::<32>() {
+                        store_i16x32(slot, _mm512_sub_epi16(y, bias));
+                    }
+                }
+                _ => return false,
             }
         }
         col += 32;
@@ -353,28 +359,15 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub(crate) fn predict_v4(block: &Block<'_, u16>, sink: &mut Sink<'_>) -> bool {
-    if let Sink::PutWide {
-        output,
-        stride,
-        max,
-    } = sink
+    if matches!(sink, Sink::PutWide { .. } | Sink::PrepNarrow { .. })
         && block.w >= 32
         && block.stride > 32
     {
-        let (h, v) = (block.horizontal.map(eighths), block.vertical.map(eighths));
-        if h.is_none_or(|x| x.is_some()) && v.is_none_or(|x| x.is_some()) {
-            match (h.flatten(), v.flatten()) {
-                (Some(hv), Some(vv)) => {
-                    return bilinear32_v4::<true, 1>(block, (hv, vv), output, *stride, *max);
-                }
-                (Some(hv), None) => {
-                    return bilinear32_v4::<true, 0>(block, (hv, (0, 0)), output, *stride, *max);
-                }
-                (None, Some(vv)) => {
-                    return bilinear32_v4::<false, 1>(block, ((0, 0), vv), output, *stride, *max);
-                }
-                (None, None) => {}
-            }
+        match (block.horizontal.map(eighths), block.vertical.map(eighths)) {
+            (Some(Some(h)), Some(Some(v))) => return bilinear32_v4::<true, 1>(block, (h, v), sink),
+            (Some(Some(h)), None) => return bilinear32_v4::<true, 0>(block, (h, (0, 0)), sink),
+            (None, Some(Some(v))) => return bilinear32_v4::<false, 1>(block, ((0, 0), v), sink),
+            _ => {}
         }
     }
     let h = block.horizontal.map_or(0, |t| t.count);
