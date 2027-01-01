@@ -899,3 +899,65 @@ fn avm_oracle_bru_with_intrabc() {
         );
     }
 }
+
+fn check_lossy_metrics<T: ReconSample>(max: u16, shift: u8) {
+    let sample = |v| T::try_from_u16(v).unwrap();
+    let stride = 263;
+    let src: Vec<_> = (0..stride * 19)
+        .map(|i| sample(((i * 73 + 17) as u16) & max))
+        .collect();
+    let pred: Vec<_> = (0..stride * 19)
+        .map(|i| sample(if i % 7 < 3 { max } else { 0 }))
+        .collect();
+    let be = crate::test_simd_backend();
+    for (w, h) in [
+        (1, 1),
+        (2, 3),
+        (7, 8),
+        (8, 9),
+        (9, 2),
+        (15, 15),
+        (16, 16),
+        (23, 8),
+        (24, 17),
+        (25, 9),
+        (33, 16),
+        (255, 17),
+        (256, 16),
+    ] {
+        let view = |s| PlaneSlice::from_strided(s, stride, w + 3, h + 1).unwrap();
+        let planes = [(view(&src), view(&pred))];
+        let mut sse = 0u64;
+        let mut peak = 0u64;
+        for y in (0..h).step_by(8) {
+            for x in (0..w).step_by(8) {
+                let mut sum = 0u64;
+                let mut count = 0u64;
+                for row in y..h.min(y + 8) {
+                    for col in x..w.min(x + 8) {
+                        let i = (row + 1) * stride + col + 3;
+                        let d = u64::from(src[i].to_u16().abs_diff(pred[i].to_u16()));
+                        sse += d * d;
+                        sum += d;
+                        count += 1;
+                    }
+                }
+                peak = peak.max(sum * (64 >> shift) / count);
+            }
+        }
+        let m = crate::kernels::encode_simd!(Some(be), simd => {
+            sb_lossy_metrics(simd, &planes, (3, 1, 259, 257), (0, 0), shift)
+        });
+        assert_eq!(
+            (m.sse_8, m.area, m.peak_sub_q6),
+            (sse >> (2 * shift), (w * h) as u64, peak),
+            "{w}x{h}"
+        );
+    }
+}
+
+#[test]
+fn lossy_metrics_preserve_partial_eight_by_eight_sums() {
+    check_lossy_metrics::<u8>(255, 0);
+    check_lossy_metrics::<u16>(1023, 2);
+}
