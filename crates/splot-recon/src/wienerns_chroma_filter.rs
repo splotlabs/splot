@@ -377,14 +377,14 @@ fn downsample_luma_window(
     {
         None
     } else {
-        let start = usize::try_from((context.luma_start_x - luma_origin_x).max(0))
+        let start = usize::try_from(context.luma_start_x.saturating_sub(luma_origin_x).max(0))
             .unwrap_or(output_stride)
             .div_ceil(step)
             .min(output_stride);
         let raw_end = if context.luma_last_x < luma_origin_x {
             0
         } else {
-            usize::try_from(context.luma_last_x - luma_origin_x)
+            usize::try_from(context.luma_last_x.saturating_sub(luma_origin_x))
                 .map_or(output_stride, |last| (last / step + 1).min(output_stride))
         };
         Some(ClippedLumaBounds {
