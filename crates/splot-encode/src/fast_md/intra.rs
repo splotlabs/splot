@@ -482,14 +482,18 @@ fn push_screen_intra(
     };
     if !PaletteSearch::trial_sizes(distinct).is_empty() {
         for size in [PALETTE_COLORS, 4, 2] {
-            let cand = coder.palette.palette(size).map(|palette| {
-                LeafChoice::largest(IntraModes {
-                    palette: Some(palette),
-                    fsc,
+            if let Some(pal) = coder.palette.palette(size) {
+                let cand = LeafChoice::largest(IntraModes {
+                    palette: Some(pal),
                     ..IntraModes::DC
-                })
-            });
-            cands.extend(cand.filter(|cand| !cands.contains(cand)));
+                });
+                if !cands.contains(&cand) {
+                    if inputs.preset.palette_rdo {
+                        coder.palette.map_rd(leaf, &pal, syntax, coder.lambda)?;
+                    }
+                    cands.push(cand);
+                }
+            }
         }
     }
     Ok(())
@@ -673,29 +677,35 @@ pub(super) fn maybe_pick_screen_intra(
 ) -> crate::tile_writer::Result<Option<u64>> {
     let (w, h) = leaf.dimensions()?;
     let area = (w * h) as u64;
+    let scale_shift = u32::from(coder.bit_depth.bits()).saturating_sub(8);
     let mut picked_satd = None;
     let allow_pal_here = inputs.level < 2
         || (!syntax.inter_frame() && w.max(h) <= 64)
         || (w.max(h) <= 32 && best_satd > (area >> 1));
     let distinct = if inputs.preset.palette && allow_pal_here && syntax.palette_allowed(leaf) {
-        coder.palette.count(&syntax.samples, leaf)?
+        coder
+            .palette
+            .count_for_depth(&syntax.samples, leaf, coder.bit_depth)?
     } else {
         0
     };
     if distinct >= 2 {
         if distinct <= PALETTE_COLORS
-            && best_satd > (distinct as u64) * 8
+            && best_satd > ((distinct as u64) * 8) << scale_shift
             && let Some(pal) = coder.palette.palette(distinct)
         {
             let modes = IntraModes {
                 palette: Some(pal),
                 ..IntraModes::DC
             };
+            if inputs.preset.palette_rdo {
+                coder.palette.map_rd(leaf, &pal, syntax, lambda)?;
+            }
             if let Some(trace) = &mut coder.trace {
                 let palette = choice.with_modes(modes);
                 let pair = (
                     ScoredIntra::total(*choice, best_satd),
-                    ScoredIntra::total(palette, (distinct as u64) * 8),
+                    ScoredIntra::total(palette, ((distinct as u64) * 8) << scale_shift),
                 );
                 trace_satd_pair(
                     trace,
@@ -706,45 +716,77 @@ pub(super) fn maybe_pick_screen_intra(
                 );
             }
             *choice = choice.with_modes(modes);
-            picked_satd = Some((distinct as u64) * 4);
+            picked_satd = Some(((distinct as u64) * 4) << scale_shift);
         } else if (inputs.level < 2 || (!syntax.inter_frame() && w.max(h) <= 32))
-            && distinct <= 32
-            && best_satd > area * 3
+            && distinct <= 64
+            && best_satd > (area * 3) << scale_shift
             && choice.intra_modes().angle_delta == 0
             && let Some(block) = syntax.fast_intra_block(leaf)?
-            && let Some(pal) = coder.palette.palette(PALETTE_COLORS)
         {
             let mode = choice.intra_modes().y_mode;
             let costs = syntax.samples.fast_intra_costs(&block, &[mode], true)?;
             let intra_sad = costs[mode as usize];
-            let pal_sad = coder.palette.sad(&pal);
-            let pal_cost = pal_sad.saturating_add((PALETTE_COLORS as u64) * 24);
-            let modes = IntraModes {
-                palette: Some(pal),
-                ..IntraModes::DC
-            };
-            if let Some(trace) = &mut coder.trace {
-                let palette = choice.with_modes(modes);
-                let winner = if pal_cost < intra_sad {
-                    palette
-                } else {
-                    *choice
+            let (_, satd_per_bit_q8) = intra_scale(lambda, (w, h));
+            let sad_per_bit_q8 = (satd_per_bit_q8 >> 1).max(1);
+            let bd_bits = u32::from(coder.bit_depth.bits());
+            let mut best_pal: Option<(u64, crate::encoder_syntax::Palette, u64)> = None;
+            let mut prev_size = 0usize;
+            for &raw_size in PaletteSearch::trial_sizes(distinct) {
+                let size = raw_size.min(distinct);
+                if size == prev_size || size < 2 {
+                    continue;
+                }
+                prev_size = size;
+                let Some(pal) = coder.palette.palette(size) else {
+                    continue;
                 };
-                let pair = (
-                    ScoredIntra::total(*choice, intra_sad),
-                    ScoredIntra::total(palette, pal_cost),
-                );
-                trace_satd_pair(
-                    trace,
-                    leaf,
-                    intra_scale(lambda, leaf.dimensions()?),
-                    pair,
-                    winner,
-                );
+                let pal_sad = coder.palette.sad(&pal);
+                let k = pal.colors().len() as u32;
+                let color_bits = k * bd_bits + 4;
+                let idx_bits = if distinct <= k as usize {
+                    (area as u32 * (k - 1).max(1).ilog2().max(1)) / 3
+                } else {
+                    (area as u32 * k.ilog2().max(1)) / 2
+                };
+                let pal_rate = satd_rate(Bits::whole(color_bits + idx_bits), sad_per_bit_q8);
+                let pal_cost = pal_sad.saturating_add(pal_rate);
+                if best_pal.is_none_or(|(bc, ..)| pal_cost < bc) {
+                    best_pal = Some((pal_cost, pal, pal_sad));
+                }
             }
-            if pal_cost < intra_sad {
-                *choice = choice.with_modes(modes);
-                picked_satd = Some(pal_sad.saturating_add((PALETTE_COLORS as u64) * 16));
+            if let Some((pal_cost, pal, pal_sad)) = best_pal {
+                let modes = IntraModes {
+                    palette: Some(pal),
+                    ..IntraModes::DC
+                };
+                if let Some(trace) = &mut coder.trace {
+                    let palette = choice.with_modes(modes);
+                    let winner = if pal_cost < intra_sad {
+                        palette
+                    } else {
+                        *choice
+                    };
+                    let pair = (
+                        ScoredIntra::total(*choice, intra_sad),
+                        ScoredIntra::total(palette, pal_cost),
+                    );
+                    trace_satd_pair(
+                        trace,
+                        leaf,
+                        intra_scale(lambda, leaf.dimensions()?),
+                        pair,
+                        winner,
+                    );
+                }
+                if pal_cost < intra_sad {
+                    if inputs.preset.palette_rdo {
+                        coder.palette.map_rd(leaf, &pal, syntax, lambda)?;
+                    }
+                    *choice = choice.with_modes(modes);
+                    picked_satd = Some(
+                        pal_sad.saturating_add(((pal.colors().len() as u64) * 16) << scale_shift),
+                    );
+                }
             }
         }
     }

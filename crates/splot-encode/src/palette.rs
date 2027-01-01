@@ -4,11 +4,17 @@
 //! Luma palette search: the most frequent values of a leaf, refined by one
 //! k-means step, and the color map of a palette leaf.
 
-use crate::encoder_syntax::{LeafBlock, LumaRect, PALETTE_COLORS, Palette, Samples};
+use crate::encoder_syntax::{
+    IntraTileSyntax, LeafBlock, LumaRect, PALETTE_COLORS, Palette, Samples,
+};
 use crate::kernels::kernels;
 use crate::mode_decision::leaf_rect;
+use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::Result;
+use splot_decode::codec_shared::residual::pipeline::palette_color_index_context;
 use splot_recon::BitDepth;
+
+const RD_CACHE_CAP: usize = 64;
 
 /// Buffers reused across palette leaves.
 #[derive(Default)]
@@ -19,6 +25,8 @@ pub(crate) struct PaletteSearch {
     runs: Vec<(u32, u16)>,
     map: Vec<u8>,
     ranked: bool,
+    rd_maps: Vec<(LumaRect, Palette, Vec<u8>)>,
+    rd_next: usize,
 }
 
 impl PaletteSearch {
@@ -51,6 +59,7 @@ impl PaletteSearch {
     /// § 5.20.8.1 neighbor `PaletteCache` (`cache`), preserving strictly
     /// ascending distinct order; returns `None` when unchanged or fewer than 2
     /// distinct colors remain.
+    #[cfg(test)]
     pub(crate) fn cache_snapped(base: &Palette, cache: &[u16], tol: u16) -> Option<Palette> {
         if cache.is_empty() || tol == 0 {
             return None;
@@ -69,19 +78,7 @@ impl PaletteSearch {
             };
             len += 1;
         }
-        crate::sort_small(&mut colors[..len]);
-        let mut unique = [0u16; PALETTE_COLORS];
-        let mut ulen = 0usize;
-        for &c in &colors[..len] {
-            if ulen == 0 || c != unique[ulen - 1] {
-                unique[ulen] = c;
-                ulen += 1;
-            }
-        }
-        if ulen < 2 {
-            return None;
-        }
-        let snapped = palette(unique, ulen);
+        let snapped = unique_sorted_palette(colors, len)?;
         (snapped != *base).then_some(snapped)
     }
 
@@ -109,13 +106,7 @@ impl PaletteSearch {
         self.count_luma(samples, leaf_rect(leaf)?, coarse_limit)
     }
 
-    /// Reads the luma source of `leaf` and counts its values; returns the
-    /// number of distinct values.
-    pub(crate) fn count(&mut self, samples: &Samples, leaf: &LeafBlock) -> Result<usize> {
-        self.count_rect(samples, leaf_rect(leaf)?)
-    }
-
-    /// [`Self::count`] of the luma rectangle `rect`.
+    /// [`Self::count_for_depth`] of the luma rectangle `rect`.
     pub(crate) fn count_rect(&mut self, samples: &Samples, rect: LumaRect) -> Result<usize> {
         self.count_luma(samples, rect, None)
     }
@@ -182,53 +173,352 @@ impl PaletteSearch {
         if runs.len() == size {
             return Some(palette(colors, size));
         }
-        for _ in 0..4 {
-            let prev = colors;
-            let mut sums = [(0u64, 0u64, 0u64); PALETTE_COLORS];
-            for &(count, value) in runs {
-                let (index, distance) = nearest(&colors[..size], value);
-                let count = u64::from(count);
-                let sum = &mut sums[index];
-                *sum = (
-                    sum.0 + count * u64::from(value),
-                    sum.1 + count,
-                    sum.2 + if distance == 0 { count } else { 0 },
-                );
-            }
-            for (color, (sum, count, exact)) in colors.iter_mut().zip(sums) {
-                if count > 0 && exact * 2 < count {
-                    *color = ((sum + count / 2) / count) as u16;
-                }
-            }
-            crate::sort_small(&mut colors[..size]);
-            if colors[..size] == prev[..size] {
-                break;
-            }
-        }
-        let mut used = [false; PALETTE_COLORS];
-        for &(_, value) in runs {
-            used[nearest(&colors[..size], value).0] = true;
-        }
-        let mut kept = 0;
-        for index in 0..size {
-            if used[index] && (kept == 0 || colors[index] != colors[kept - 1]) {
-                colors[kept] = colors[index];
-                kept += 1;
-            }
-        }
-        colors[kept..].fill(0);
-        (kept >= 2).then(|| palette(colors, kept))
+        kmeans_refine(runs, colors, size)
     }
 
-    /// The color map of `palette` over the luma source of `leaf`: the
-    /// nearest color of each sample.
+    /// Generates pure-MSE and greedy `PaletteCache`-snapped palette candidates
+    /// using bit-depth-scaled deterministic k-means++ seeding and weighted
+    /// cache reuse (`Delta_D < lambda * Delta_R_cache`).
+    pub(crate) fn palette_with_cache(
+        &mut self,
+        size: usize,
+        cache: &[u16],
+        lambda: Lambda,
+        bd: BitDepth,
+    ) -> Vec<Palette> {
+        let peak = self.palette(size);
+        let size = size.min(PALETTE_COLORS).min(self.runs.len());
+        if size < 2 {
+            return peak.into_iter().collect();
+        }
+        let runs = self.values();
+        let mut bases = Vec::with_capacity(4);
+        if let Some(p) = peak {
+            bases.push(p);
+        }
+        if runs.len() > size {
+            let mut centers = [0u16; PALETTE_COLORS];
+            centers[0] = runs[0].1;
+            for k in 1..size {
+                let next = runs
+                    .iter()
+                    .max_by_key(|&&(count, val)| {
+                        let dist = u128::from(nearest(&centers[..k], val).1);
+                        u128::from(count) * dist * dist
+                    })
+                    .map_or(runs[0].1, |&(_, v)| v);
+                centers[k] = next;
+            }
+            crate::sort_small(&mut centers[..size]);
+            if let Some(kmpp) = kmeans_refine(runs, centers, size)
+                && !bases.contains(&kmpp)
+            {
+                bases.push(kmpp);
+            }
+        }
+        if !cache.is_empty() && !bases.is_empty() {
+            let saved_bits = u32::from(bd.bits()).saturating_sub(1);
+            let rate_q24 =
+                i128::from(lambda.sse_per_bit_q16()) * i128::from(Bits::whole(saved_bits).0);
+            let base_count = bases.len();
+            for b_idx in 0..base_count {
+                let base = bases[b_idx];
+                let colors = base.colors();
+                let mut snapped = base.colors;
+                let mut taken = [false; PALETTE_COLORS * 2];
+                for (k, &orig) in colors.iter().enumerate() {
+                    let mut best: Option<(i128, usize, u16)> = None;
+                    for (m, &cached) in cache.iter().take(taken.len()).enumerate() {
+                        if taken[m] {
+                            continue;
+                        }
+                        if cached == orig {
+                            best = Some((i128::MIN / 2, m, cached));
+                            break;
+                        }
+                        let mut delta_d = 0i128;
+                        for &(count, sample) in runs {
+                            if nearest(colors, sample).0 == k {
+                                let d_new = i128::from(sample) - i128::from(cached);
+                                let d_old = i128::from(sample) - i128::from(orig);
+                                delta_d += i128::from(count) * (d_new * d_new - d_old * d_old);
+                            }
+                        }
+                        if (delta_d << (16 + Bits::FRAC_BITS)) < rate_q24
+                            && best.is_none_or(|(bd, ..)| delta_d < bd)
+                        {
+                            best = Some((delta_d, m, cached));
+                        }
+                    }
+                    if let Some((_, m, cached)) = best {
+                        taken[m] = true;
+                        snapped[k] = cached;
+                    }
+                }
+                if let Some(unique) = unique_sorted_palette(snapped, colors.len())
+                    && !bases.contains(&unique)
+                {
+                    bases.push(unique);
+                }
+            }
+        }
+        bases
+    }
+
+    fn cache_rd_map(&mut self, rect: LumaRect, palette: Palette, map: &[u8]) {
+        if let Some((_, _, slot)) = self
+            .rd_maps
+            .iter_mut()
+            .find(|(r, p, _)| *r == rect && *p == palette)
+        {
+            slot.clear();
+            slot.extend_from_slice(map);
+            return;
+        }
+        if self.rd_maps.len() < RD_CACHE_CAP {
+            self.rd_maps.push((rect, palette, map.to_vec()));
+        } else {
+            let idx = self.rd_next % RD_CACHE_CAP;
+            self.rd_next += 1;
+            self.rd_maps[idx].0 = rect;
+            self.rd_maps[idx].1 = palette;
+            self.rd_maps[idx].2.clear();
+            self.rd_maps[idx].2.extend_from_slice(map);
+        }
+    }
+
+    /// 2-pass RD index-map optimization over allowed `palette_direction` scans
+    /// (sample-level context snap then `identity_row_y in {1, 2}` line snap),
+    /// clamping outside `onscreen` (§ 5.20.8.4) and caching the winning map.
+    pub(crate) fn map_rd(
+        &mut self,
+        leaf: &LeafBlock,
+        palette: &Palette,
+        syntax: &mut IntraTileSyntax,
+        lambda: Lambda,
+    ) -> Result<(Vec<u8>, Bits)> {
+        let rect = leaf_rect(leaf)?;
+        let (_, _, w, h) = rect;
+        let (cols, rows) = syntax.palette_onscreen(leaf)?;
+        syntax.samples.luma_values(rect, &mut self.block)?;
+        self.map_counted(syntax.samples.backend(), palette);
+        let size = palette.colors().len();
+        let colors = palette.colors();
+        let idx_costs = syntax.palette_index_costs(size)?;
+        let row_costs = syntax.palette_row_flag_costs()?;
+        let sse_q16 = i128::from(lambda.sse_per_bit_q16());
+        let orientations: &[bool] = if w < 64 && h < 64 {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        let mut best: Option<(u128, Vec<u8>, Bits)> = None;
+        for &transposed in orientations {
+            let mut work = vec![0u8; w * h];
+            work.copy_from_slice(&self.map);
+            let (outer, inner) = if transposed {
+                (cols, rows)
+            } else {
+                (rows, cols)
+            };
+            let coord =
+                |i: usize, j: usize| -> (usize, usize) { if transposed { (j, i) } else { (i, j) } };
+            for i in 0..outer {
+                for j in 0..inner {
+                    let (r, c) = coord(i, j);
+                    if r == 0 && c == 0 {
+                        continue;
+                    }
+                    let Ok((ctx, order)) = palette_color_index_context(&work, w, r, c) else {
+                        continue;
+                    };
+                    let idx0 = work[r * w + c];
+                    let Some(sym0) = order[..size].iter().position(|&v| v == idx0) else {
+                        continue;
+                    };
+                    let src = i128::from(self.block[r * w + c]);
+                    let d0 = {
+                        let diff = src - i128::from(colors[usize::from(idx0)]);
+                        diff * diff
+                    };
+                    let c0 = idx_costs[ctx][sym0];
+                    let mut alts = [order[0]; 3];
+                    let mut n_alt = 1usize;
+                    if r > 0 {
+                        alts[n_alt] = work[(r - 1) * w + c];
+                        n_alt += 1;
+                    }
+                    if c > 0 {
+                        alts[n_alt] = work[r * w + c - 1];
+                        n_alt += 1;
+                    }
+                    let mut best_alt: Option<(i128, u8)> = None;
+                    for &alt in &alts[..n_alt] {
+                        if alt == idx0 || usize::from(alt) >= size {
+                            continue;
+                        }
+                        let Some(sym1) = order[..size].iter().position(|&v| v == alt) else {
+                            continue;
+                        };
+                        let d1 = {
+                            let diff = src - i128::from(colors[usize::from(alt)]);
+                            diff * diff
+                        };
+                        let delta_r = i128::from(idx_costs[ctx][sym1].0) - i128::from(c0.0);
+                        let delta_j = ((d1 - d0) << (16 + Bits::FRAC_BITS)) + sse_q16 * delta_r;
+                        if delta_j < 0 && best_alt.is_none_or(|(bj, _)| delta_j < bj) {
+                            best_alt = Some((delta_j, alt));
+                        }
+                    }
+                    if let Some((_, alt)) = best_alt {
+                        work[r * w + c] = alt;
+                    }
+                }
+            }
+
+            let mut prev_flag = 3usize;
+            for i in 0..outer {
+                let mut cur_d = 0i128;
+                let mut cur_bits = 0i128;
+                for j in 0..inner {
+                    let (r, c) = coord(i, j);
+                    let src = i128::from(self.block[r * w + c]);
+                    let idx = usize::from(work[r * w + c]);
+                    let diff = src - i128::from(colors[idx]);
+                    cur_d += diff * diff;
+                    if r == 0 && c == 0 {
+                        cur_bits += i128::from(Bits::whole(size.ilog2().max(1)).0);
+                    } else if let Ok((ctx, order)) = palette_color_index_context(&work, w, r, c)
+                        && let Some(sym) = order[..size].iter().position(|&v| usize::from(v) == idx)
+                    {
+                        cur_bits += i128::from(idx_costs[ctx][sym].0);
+                    }
+                }
+                let mut cur_flag = 0usize;
+                let mut best_line_j = (cur_d << (16 + Bits::FRAC_BITS))
+                    + sse_q16 * (cur_bits + i128::from(row_costs[prev_flag][0].0));
+                if i > 0 {
+                    let mut copy_d = 0i128;
+                    for j in 0..inner {
+                        let (r, c) = coord(i, j);
+                        let (pr, pc) = coord(i - 1, j);
+                        let src = i128::from(self.block[r * w + c]);
+                        let diff = src - i128::from(colors[usize::from(work[pr * w + pc])]);
+                        copy_d += diff * diff;
+                    }
+                    let copy_j = (copy_d << (16 + Bits::FRAC_BITS))
+                        + sse_q16 * i128::from(row_costs[prev_flag][2].0);
+                    if copy_j < best_line_j {
+                        best_line_j = copy_j;
+                        cur_flag = 2;
+                    }
+                }
+                let mut best_fill = None;
+                if inner > 1 {
+                    let (r0, c0) = coord(i, 0);
+                    for m in 0..size {
+                        let mut fill_d = 0i128;
+                        for j in 0..inner {
+                            let (r, c) = coord(i, j);
+                            let src = i128::from(self.block[r * w + c]);
+                            let diff = src - i128::from(colors[m]);
+                            fill_d += diff * diff;
+                        }
+                        let sym_bits = if r0 == 0 && c0 == 0 {
+                            i128::from(Bits::whole(size.ilog2().max(1)).0)
+                        } else if let Ok((ctx, order)) =
+                            palette_color_index_context(&work, w, r0, c0)
+                            && let Some(sym) =
+                                order[..size].iter().position(|&v| usize::from(v) == m)
+                        {
+                            i128::from(idx_costs[ctx][sym].0)
+                        } else {
+                            continue;
+                        };
+                        let fill_j = (fill_d << (16 + Bits::FRAC_BITS))
+                            + sse_q16 * (sym_bits + i128::from(row_costs[prev_flag][1].0));
+                        if fill_j < best_line_j {
+                            best_line_j = fill_j;
+                            best_fill = Some(m as u8);
+                        }
+                    }
+                }
+                if let Some(fill_idx) = best_fill {
+                    cur_flag = 1;
+                    for j in 0..inner {
+                        let (r, c) = coord(i, j);
+                        work[r * w + c] = fill_idx;
+                    }
+                } else if cur_flag == 2 {
+                    for j in 0..inner {
+                        let (r, c) = coord(i, j);
+                        let (pr, pc) = coord(i - 1, j);
+                        work[r * w + c] = work[pr * w + pc];
+                    }
+                }
+                prev_flag = cur_flag;
+            }
+
+            for row in work.chunks_exact_mut(w).take(rows) {
+                let last = row[cols - 1];
+                row[cols..].fill(last);
+            }
+            let (coded, past) = work.split_at_mut(rows * w);
+            for row in past.chunks_exact_mut(w) {
+                row.copy_from_slice(&coded[(rows - 1) * w..]);
+            }
+            let mut dist = 0u64;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let s = self.block[r * w + c];
+                    let rec = colors[usize::from(work[r * w + c])];
+                    dist += u64::from(s.abs_diff(rec)).pow(2);
+                }
+            }
+            let rate = syntax.palette_rate_cached(
+                (leaf.row4(), leaf.col4()),
+                palette,
+                &work,
+                (w, h),
+                (cols, rows),
+            )?;
+            let cost = RdCost {
+                distortion: dist,
+                rate,
+            }
+            .cost(lambda);
+            if best.as_ref().is_none_or(|(bc, ..)| cost < *bc) {
+                best = Some((cost, work, rate));
+            }
+        }
+        let Some((_, win_map, win_rate)) = best else {
+            return Ok((core::mem::take(&mut self.map), Bits::default()));
+        };
+        self.cache_rd_map(rect, *palette, &win_map);
+        self.map.clear();
+        self.map.extend_from_slice(&win_map);
+        Ok((win_map, win_rate))
+    }
+
+    /// The color map of `palette` over the luma source of `leaf`: returns the
+    /// cached [`Self::map_rd`] map if present, else the nearest color of each sample.
     pub(crate) fn map(
         &mut self,
         samples: &Samples,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> Result<&[u8]> {
-        samples.luma_values(leaf_rect(leaf)?, &mut self.block)?;
+        let rect = leaf_rect(leaf)?;
+        if let Some((_, _, cached)) = self
+            .rd_maps
+            .iter()
+            .find(|(r, p, _)| *r == rect && *p == *palette)
+        {
+            self.map.clear();
+            self.map.extend_from_slice(cached);
+            return Ok(&self.map);
+        }
+        samples.luma_values(rect, &mut self.block)?;
         Ok(self.map_counted(samples.backend(), palette))
     }
 
@@ -279,6 +569,63 @@ pub(crate) fn nearest(colors: &[u16], value: u16) -> (usize, u16) {
         }
     }
     best
+}
+
+fn kmeans_refine(
+    runs: &[(u32, u16)],
+    mut colors: [u16; PALETTE_COLORS],
+    size: usize,
+) -> Option<Palette> {
+    for _ in 0..4 {
+        let prev = colors;
+        let mut sums = [(0u64, 0u64, 0u64); PALETTE_COLORS];
+        for &(count, value) in runs {
+            let (index, distance) = nearest(&colors[..size], value);
+            let count = u64::from(count);
+            let sum = &mut sums[index];
+            *sum = (
+                sum.0 + count * u64::from(value),
+                sum.1 + count,
+                sum.2 + if distance == 0 { count } else { 0 },
+            );
+        }
+        for (color, (sum, count, exact)) in colors.iter_mut().zip(sums) {
+            if count > 0 && exact * 2 < count {
+                *color = ((sum + count / 2) / count) as u16;
+            }
+        }
+        crate::sort_small(&mut colors[..size]);
+        if colors[..size] == prev[..size] {
+            break;
+        }
+    }
+    let mut used = [false; PALETTE_COLORS];
+    for &(_, value) in runs {
+        used[nearest(&colors[..size], value).0] = true;
+    }
+    let mut kept = 0;
+    for index in 0..size {
+        if used[index] && (kept == 0 || colors[index] != colors[kept - 1]) {
+            colors[kept] = colors[index];
+            kept += 1;
+        }
+    }
+    colors[kept..].fill(0);
+    (kept >= 2).then(|| palette(colors, kept))
+}
+
+fn unique_sorted_palette(mut colors: [u16; PALETTE_COLORS], len: usize) -> Option<Palette> {
+    let len = len.min(PALETTE_COLORS);
+    crate::sort_small(&mut colors[..len]);
+    let mut unique = [0u16; PALETTE_COLORS];
+    let mut ulen = 0usize;
+    for &c in &colors[..len] {
+        if ulen == 0 || c != unique[ulen - 1] {
+            unique[ulen] = c;
+            ulen += 1;
+        }
+    }
+    (ulen >= 2).then(|| palette(unique, ulen))
 }
 
 fn palette(colors: [u16; PALETTE_COLORS], size: usize) -> Palette {
@@ -421,5 +768,135 @@ mod tests {
                 crate::test_support::avm_decode(&avmdec, &[units], (128, 64), bd, "palette-rdo");
             crate::test_support::assert_same_samples(&avm, &splot, "palette-rdo");
         }
+    }
+
+    #[test]
+    fn palette_with_cache_snaps_within_rd_budget() {
+        let mut search = histogram(&[(200, 22), (200, 102), (200, 238)]);
+        let lambda = Lambda::from_qindex(180, BitDepth::Eight).unwrap();
+        let cands = search.palette_with_cache(3, &[20, 100, 240], lambda, BitDepth::Eight);
+        assert!(
+            cands.iter().any(|p| p.colors() == [20, 100, 240]),
+            "expected RD cache-snapped candidate in {cands:?}"
+        );
+    }
+
+    #[test]
+    fn map_rd_reduces_rate_or_rd_cost_over_nearest_map() {
+        use crate::encoder_syntax::IntraTileSyntax;
+        use crate::headers::{
+            EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+            build_encoder_sequence_header, build_key_frame_header,
+        };
+        use crate::padded_source::Source;
+        use crate::test_support::refs_for;
+        use crate::{Config, PixelFormat, SourceFrame};
+        use splot_core::headers::frame::TxMode;
+        use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: 64,
+            height: 64,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags::default(),
+        })
+        .unwrap();
+        let refs = refs_for(&seq);
+        let frame = build_key_frame_header(
+            &seq,
+            140,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams {
+                tx_mode: TxMode::Select,
+                ..KeyFrameTxParams::default()
+            },
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let mut syntax = IntraTileSyntax::new(&seq, &frame, &refs, 0).unwrap();
+        let mut luma = vec![200u16; 64 * 64];
+        for r in 0..64 {
+            luma[r * 64 + 7] = 196;
+        }
+        let mut cfg = Config::new(64, 64);
+        cfg.chroma = PixelFormat::Yuv420;
+        let src =
+            SourceFrame::new(&cfg, 0, [luma, vec![128; 32 * 32], vec![128; 32 * 32]]).unwrap();
+        let padded = Source::new(&src, PixelFormat::Yuv420, 64, 64);
+        syntax.samples.set_source(&padded).unwrap();
+        let root = syntax.superblock_root(0, 0);
+        let leaf = syntax.leaf(root).unwrap();
+        let pal = palette([190, 200, 0, 0, 0, 0, 0, 0], 2);
+        let mut search = PaletteSearch::default();
+        let lambda = Lambda::from_qindex(140, BitDepth::Eight).unwrap();
+        let naive = search.map(&syntax.samples, &leaf, &pal).unwrap().to_vec();
+        let naive_rate = syntax
+            .palette_rate_cached((0, 0), &pal, &naive, (64, 64), (64, 64))
+            .unwrap();
+        let (rd_map, rd_rate) = search.map_rd(&leaf, &pal, &mut syntax, lambda).unwrap();
+        assert!(rd_rate <= naive_rate, "{rd_rate:?} vs {naive_rate:?}");
+        assert!(
+            rd_map.iter().all(|&x| x == 1),
+            "constant line should collapse"
+        );
+    }
+
+    fn palette_rdo_400_packet(threads: usize) -> Vec<u8> {
+        use crate::{Config, Encoder, PixelFormat, Preset, RateControlMode, SourceFrame};
+        let (width, height) = (76usize, 70usize);
+        let mut luma = vec![240u16; width * height];
+        for row in 0..height {
+            for col in 0..width {
+                let jitter = u16::from(col >= 38);
+                luma[row * width + col] = if (row + col) % 5 == 0 {
+                    32 + jitter
+                } else {
+                    240 - jitter
+                };
+            }
+        }
+        let mut config = Config::new(width as u32, height as u32);
+        config.bit_depth = BitDepth::Eight;
+        config.chroma = PixelFormat::Monochrome;
+        config.preset = Preset::new(6).unwrap();
+        config.threads = threads.into();
+        config.rate_control = RateControlMode::ConstantQp { qp: 140 };
+        config.content_class = crate::ContentClass::Natural;
+        config.preset_overrides = [("palette", "1"), ("palette_rdo", "1")]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let frame = SourceFrame::new(&config, 0, [luma, Vec::new(), Vec::new()]).unwrap();
+        let mut enc = Encoder::new(config).unwrap();
+        enc.send_frame(frame).unwrap();
+        enc.flush().unwrap();
+        enc.receive_packet().unwrap().unwrap().data
+    }
+
+    #[test]
+    fn palette_rdo_400_and_edge_crop_round_trips() {
+        let pkt = palette_rdo_400_packet(2);
+        assert_eq!(pkt, palette_rdo_400_packet(1), "4:0:0 determinism");
+        let dec = crate::test_support::decode(&pkt);
+        assert_eq!(dec.len(), 76 * 70);
+    }
+
+    #[test]
+    #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+    fn avm_decodes_palette_rdo_400_and_edge_crop_like_splot() {
+        let avmdec = crate::test_support::required_avm_decoder();
+        let pkt = palette_rdo_400_packet(1);
+        let splot = crate::test_support::decode(&pkt);
+        let avm = crate::test_support::avm_decode(
+            &avmdec,
+            &[pkt],
+            (76, 70),
+            BitDepth::Eight,
+            "palette-400",
+        );
+        crate::test_support::assert_same_samples(&avm, &splot, "palette-400");
     }
 }

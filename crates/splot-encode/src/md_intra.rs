@@ -417,30 +417,33 @@ impl TrialCoder<'_, '_> {
                 } else {
                     ([0; crate::encoder_syntax::PALETTE_COLORS * 2], 0)
                 };
-                let snap_tol = 4u16 << u32::from(self.coder.bit_depth.bits()).saturating_sub(8);
                 for &size in pal_sizes {
-                    if let Some(pal) = self.coder.palette.palette(size) {
+                    if self.preset.palette_rdo {
+                        let pals = self.coder.palette.palette_with_cache(
+                            size,
+                            &cache[..cache_len],
+                            self.lambda,
+                            self.coder.bit_depth,
+                        );
+                        for pal in pals {
+                            let pal_choice = LeafChoice::largest(IntraModes {
+                                palette: Some(pal),
+                                ..IntraModes::DC
+                            });
+                            if !candidates.contains(&pal_choice) {
+                                self.coder
+                                    .palette
+                                    .map_rd(leaf, &pal, self.syntax, self.lambda)?;
+                                candidates.push(pal_choice);
+                            }
+                        }
+                    } else if let Some(pal) = self.coder.palette.palette(size) {
                         let pal_choice = LeafChoice::largest(IntraModes {
                             palette: Some(pal),
                             ..IntraModes::DC
                         });
                         if !candidates.contains(&pal_choice) {
                             candidates.push(pal_choice);
-                        }
-                        if self.preset.palette_rdo
-                            && let Some(snapped) = crate::palette::PaletteSearch::cache_snapped(
-                                &pal,
-                                &cache[..cache_len],
-                                snap_tol,
-                            )
-                        {
-                            let snap_choice = LeafChoice::largest(IntraModes {
-                                palette: Some(snapped),
-                                ..IntraModes::DC
-                            });
-                            if !candidates.contains(&snap_choice) {
-                                candidates.push(snap_choice);
-                            }
                         }
                     }
                 }

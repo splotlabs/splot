@@ -441,10 +441,17 @@ impl Search<'_> {
             };
             if loss + rate < best {
                 let map = search.map_counted(backend, &palette);
-                let bits = self
-                    .pass
-                    .syntax
-                    .palette_rate(&palette, map, (rect.2, rect.3))?;
+                let onscreen = (
+                    rect.2.min(self.pass.frame.0.saturating_sub(rect.0)),
+                    rect.3.min(self.pass.frame.1.saturating_sub(rect.1)),
+                );
+                let bits = self.pass.syntax.palette_rate_cached(
+                    (rect.1 / 4, rect.0 / 4),
+                    &palette,
+                    map,
+                    (rect.2, rect.3),
+                    onscreen,
+                )?;
                 rate = bits.0 as f32;
                 best = best.min(loss + rate);
             }
