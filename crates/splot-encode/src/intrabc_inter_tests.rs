@@ -135,12 +135,30 @@ fn intra_only_intrabc_preset(n: &str) -> &'static PresetParams {
     ])
 }
 
-/// [`tiled_text`] with noise on the key frame, so that the block hashes find
-/// no copy there.
+/// Uncorrelated noise on the key frame so even coarse-hash and step IntraBC
+/// find no copy there, and [`tiled_text`] on following frames.
 fn noisy_key_text(config: &Config, index: u32) -> SourceFrame {
     let text = tiled_text(config, index);
     match index {
-        0 => super::grain_streams::with_noise(config, &text, 1),
+        0 => {
+            let max = usize::from(config.bit_depth.max_sample());
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            let sizes = config.plane_sizes().unwrap();
+            let planes = core::array::from_fn(|p| {
+                let Some(size) = sizes.get(p) else {
+                    return Vec::new();
+                };
+                (0..size.width() * size.height())
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        (state as usize % (max + 1)) as u16
+                    })
+                    .collect()
+            });
+            SourceFrame::new(config, 0, planes).unwrap()
+        }
         _ => text,
     }
 }

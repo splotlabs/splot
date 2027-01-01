@@ -5,19 +5,21 @@
 //! 1/8 samples; a copy is a vector and its squared error.
 
 use splot_recon::{
-    InterpolationFilter, PlaneSlice, ReconSample, SubpelPredictParams,
+    BitDepth, InterpolationFilter, PlaneId, PlaneSlice, ReconSample, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
 };
 
 use super::source::{LumaRect, luma};
-use super::{NO_SOURCE, Result, Strided, TileSamples, dims, front, rule};
+use super::{NO_SOURCE, Result, Samples, Strided, TileSamples, dims, front, rule};
 use crate::encoder_syntax::MotionVector;
-use crate::intrabc::{BvSearch, copy_cost, step_search};
+use crate::frame::by_depth;
+use crate::intrabc::morph::{MorphCandidate, MorphSample, morph_template_fit};
+use crate::intrabc::{BvSearch, IntrabcSample, approx_bvd_bits, copy_cost, step_search};
 use crate::kernels::kernels;
-use crate::rd::Lambda;
+use crate::rd::{Bits, Lambda, RdCost};
 
 /// A vector and the squared error of its copy.
-pub(super) type BlockCopy = ([i32; 2], u64);
+pub(crate) type BlockCopy = ([i32; 2], u64);
 
 /// The half-sample and quarter-sample steps of [`TileSamples::bv_refine`].
 const SUBPEL_STEPS: [i32; 2] = [4, 2];
@@ -33,7 +35,7 @@ const NEIGHBOURS: [[i32; 2]; 8] = [
     [1, 1],
 ];
 
-impl<T: ReconSample> TileSamples<T> {
+impl<T: ReconSample + IntrabcSample + MorphSample> TileSamples<T> {
     /// [`BvSearch::search`] for the luma `rect`, by the squared error alone or
     /// with the rate against the reference vectors of `price`.
     pub(crate) fn bv_search(
@@ -59,8 +61,20 @@ impl<T: ReconSample> TileSamples<T> {
         small: bool,
         price: Option<(&[MotionVector], Lambda)>,
     ) -> Result<Option<BlockCopy>> {
+        self.bv_search_morph_candidates(search, rect, valid, small, price)
+            .map(|cands| cands.into_iter().next())
+    }
+
+    pub(crate) fn bv_search_morph_candidates(
+        &self,
+        search: &BvSearch,
+        rect: LumaRect,
+        valid: &dyn Fn([i32; 2]) -> bool,
+        small: bool,
+        price: Option<(&[MotionVector], Lambda)>,
+    ) -> Result<Vec<BlockCopy>> {
         let shift = u32::from(self.workspace.info().bit_depth().bits()).saturating_sub(4);
-        Ok(search.search_morph(self.luma_plane()?, rect, valid, small, shift, price))
+        Ok(search.search_morph_candidates(self.luma_plane()?, rect, valid, small, shift, price))
     }
 
     /// [`step_search`] for the luma `rect`; `None` when `search` knows that
@@ -97,6 +111,43 @@ impl<T: ReconSample> TileSamples<T> {
         Ok(search.has_exact_copy(self.luma_plane()?, rect, valid))
     }
 
+    /// Multi-seed whole-pel IntraBC candidate search over exact, shifted-coarse,
+    /// gradient, and spatial BVP seeds.
+    pub(crate) fn bv_candidates(
+        &self,
+        search: &BvSearch,
+        rect: LumaRect,
+        valid: &dyn Fn([i32; 2]) -> bool,
+        opts: (bool, usize, bool),
+        (refs, lambda): (&[MotionVector], Lambda),
+        tol_bd: u64,
+    ) -> Result<Vec<BlockCopy>> {
+        let shift = u32::from(self.workspace.info().bit_depth().bits()).saturating_sub(4);
+        Ok(search.search_candidates(
+            self.luma_plane()?,
+            rect,
+            valid,
+            opts,
+            (refs, lambda, shift),
+            tol_bd,
+        ))
+    }
+
+    /// `best` or the vector with the lowest RD cost (or raw SSE when `price` is
+    /// `None`) across up to `max_step_depth` subpel refinement stages.
+    pub(crate) fn bv_refine_rd(
+        &mut self,
+        rect: LumaRect,
+        valid: &dyn Fn([i32; 2]) -> bool,
+        best: BlockCopy,
+        price: Option<(&[MotionVector], Lambda, Bits)>,
+        max_step_depth: u8,
+    ) -> Result<BlockCopy> {
+        refine_rd_loop(valid, best, price, max_step_depth, &mut |mv| {
+            self.subpel_sse(rect, mv)
+        })
+    }
+
     /// `best` or the vector with the lowest squared error of a half-sample and
     /// then a quarter-sample step to the 8 neighbours of the best that `valid`
     /// accepts.
@@ -104,21 +155,50 @@ impl<T: ReconSample> TileSamples<T> {
         &mut self,
         rect: LumaRect,
         valid: &dyn Fn([i32; 2]) -> bool,
-        mut best: BlockCopy,
+        best: BlockCopy,
     ) -> Result<BlockCopy> {
-        for step in SUBPEL_STEPS {
-            let center = best.0;
-            for [dy, dx] in NEIGHBOURS {
-                let mv = [center[0] + dy * step, center[1] + dx * step];
-                if valid(mv) {
-                    let sse = self.subpel_sse(rect, mv)?;
-                    if sse < best.1 {
-                        best = (mv, sse);
-                    }
-                }
-            }
-        }
-        Ok(best)
+        self.bv_refine_rd(rect, valid, best, None, 2)
+    }
+
+    /// Evaluates AV2 § 7.13.3.25 causal `CurrFrame` template OLS `(alpha, beta)`
+    /// and morphed interior SSE for `mv` on `rect`.
+    pub(crate) fn bv_morph_eval(
+        &mut self,
+        rect: LumaRect,
+        mv: [i32; 2],
+        avail: (bool, bool),
+    ) -> Result<Option<MorphCandidate>> {
+        let info = self.workspace.info();
+        let bit_depth = info.bit_depth();
+        let (src, src_stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
+        let plane = self
+            .workspace
+            .plane(PlaneId::Y)
+            .map_err(rule("morph workspace"))?;
+        let recon = plane.samples();
+        let recon_stride = plane.stride_samples();
+        let storage = plane.storage_size();
+        let (pw, ph) = (storage.width(), storage.height());
+        let pred = if (mv[0] | mv[1]) & 7 != 0 {
+            Some(subpel_predict(
+                self.backend,
+                bit_depth,
+                &mut self.trial,
+                (recon, recon_stride, pw, ph),
+                rect,
+                mv,
+            )?)
+        } else {
+            None
+        };
+        Ok(morph_template_fit(
+            (recon, recon_stride, pw, ph),
+            (src, src_stride),
+            rect,
+            mv,
+            (avail.0, avail.1, bit_depth),
+            pred,
+        ))
     }
 
     /// The squared error of the copy of the luma `rect` at `mv`; `None` when a
@@ -142,30 +222,19 @@ impl<T: ReconSample> TileSamples<T> {
     /// prediction from the source at `mv`, the filter that § 5.20.5.4 gives
     /// every IntraBC leaf.
     fn subpel_sse(&mut self, rect: LumaRect, mv: [i32; 2]) -> Result<u64> {
-        let (x, y, w, h) = rect;
+        let (_, _, w, h) = rect;
         let (block, _) = luma(self.source.as_deref(), rect)?;
         let (plane, stride, width, height) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
-        let view = PlaneSlice::from_strided(plane, stride, width, height)
-            .map_err(rule("block copy source"))?;
+        let bit_depth = self.workspace.info().bit_depth();
         let size = dims((w, h))?;
-        let whole = |at: usize| i32::try_from(at).map_err(rule("block copy position"));
-        let params = SubpelPredictParams {
-            interp: InterpolationFilter::Bilinear,
-            w,
-            h,
-            start_x: (whole(x)? * 8 + mv[1]) << 7,
-            start_y: (whole(y)? * 8 + mv[0]) << 7,
-            step_x: 1 << 10,
-            step_y: 1 << 10,
-            first_x: 0,
-            first_y: 0,
-            last_x: whole(width)? - 1,
-            last_y: whole(height)? - 1,
-            bit_depth: self.workspace.info().bit_depth(),
-        };
-        let copy = front(&mut self.trial, w * h);
-        subpel_predict_block_strided_into_with(self.backend, &view, &params, copy, w)
-            .map_err(rule("block copy"))?;
+        let copy = subpel_predict(
+            self.backend,
+            bit_depth,
+            &mut self.trial,
+            (plane, stride, width, height),
+            rect,
+            mv,
+        )?;
         Ok(kernels().sse(Some(self.backend), (block, stride), (copy, w), size))
     }
 
@@ -176,8 +245,144 @@ impl<T: ReconSample> TileSamples<T> {
     }
 }
 
+fn refine_rd_loop(
+    valid: &dyn Fn([i32; 2]) -> bool,
+    mut best: BlockCopy,
+    price: Option<(&[MotionVector], Lambda, Bits)>,
+    max_step_depth: u8,
+    sse_at: &mut dyn FnMut([i32; 2]) -> Result<u64>,
+) -> Result<BlockCopy> {
+    let score = |mv: [i32; 2], sse: u64| match price {
+        Some((refs, lambda, precision_overhead)) => {
+            let bvd = refs
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| {
+                    approx_bvd_bits(
+                        MotionVector {
+                            row: mv[0],
+                            col: mv[1],
+                        },
+                        r,
+                    ) + (i as u32) * 2
+                })
+                .min()
+                .unwrap_or(8);
+            let frac = if (mv[0] | mv[1]) & 7 != 0 {
+                precision_overhead
+            } else {
+                Bits::default()
+            };
+            RdCost {
+                distortion: sse,
+                rate: Bits::whole(bvd) + frac,
+            }
+            .cost(lambda)
+        }
+        None => u128::from(sse),
+    };
+    let mut best_j = score(best.0, best.1);
+    let depth = usize::from(max_step_depth).min(SUBPEL_STEPS.len());
+    for &step in &SUBPEL_STEPS[..depth] {
+        let center = best.0;
+        for [dy, dx] in NEIGHBOURS {
+            let mv = [center[0] + dy * step, center[1] + dx * step];
+            if valid(mv) {
+                let sse = sse_at(mv)?;
+                let j = score(mv, sse);
+                if j < best_j {
+                    best_j = j;
+                    best = (mv, sse);
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
+fn subpel_predict<'a, T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
+    bit_depth: BitDepth,
+    trial: &'a mut Vec<T>,
+    (plane, stride, width, height): (&[T], usize, usize, usize),
+    (x, y, w, h): LumaRect,
+    mv: [i32; 2],
+) -> Result<&'a [T]> {
+    let view = PlaneSlice::from_strided(plane, stride, width, height)
+        .map_err(rule("block copy source"))?;
+    let whole = |at: usize| i32::try_from(at).map_err(rule("block copy position"));
+    let params = SubpelPredictParams {
+        interp: InterpolationFilter::Bilinear,
+        w,
+        h,
+        start_x: (whole(x)? * 8 + mv[1]) << 7,
+        start_y: (whole(y)? * 8 + mv[0]) << 7,
+        step_x: 1 << 10,
+        step_y: 1 << 10,
+        first_x: 0,
+        first_y: 0,
+        last_x: whole(width)? - 1,
+        last_y: whole(height)? - 1,
+        bit_depth,
+    };
+    let copy = front(trial, w * h);
+    subpel_predict_block_strided_into_with(backend, &view, &params, copy, w)
+        .map_err(rule("block copy"))?;
+    Ok(copy)
+}
+
+impl Samples {
+    /// Multi-seed whole-pel IntraBC search on [`TileSamples::bv_candidates`].
+    pub(crate) fn bv_candidates(
+        &self,
+        search: &BvSearch,
+        rect: LumaRect,
+        valid: &dyn Fn([i32; 2]) -> bool,
+        opts: (bool, usize, bool),
+        price: (&[MotionVector], Lambda),
+        tol_bd: u64,
+    ) -> Result<Vec<BlockCopy>> {
+        by_depth!(self, tile => tile.bv_candidates(search, rect, valid, opts, price, tol_bd))
+    }
+
+    /// Multi-candidate DC-invariant gradient search on [`TileSamples::bv_search_morph_candidates`].
+    pub(crate) fn bv_search_morph_candidates(
+        &self,
+        search: &BvSearch,
+        rect: LumaRect,
+        valid: &dyn Fn([i32; 2]) -> bool,
+        small: bool,
+        price: Option<(&[MotionVector], Lambda)>,
+    ) -> Result<Vec<BlockCopy>> {
+        by_depth!(self, tile => tile.bv_search_morph_candidates(search, rect, valid, small, price))
+    }
+
+    /// RD-priced subpel refinement on [`TileSamples::bv_refine_rd`].
+    pub(crate) fn bv_refine_rd(
+        &mut self,
+        rect: LumaRect,
+        valid: &dyn Fn([i32; 2]) -> bool,
+        best: BlockCopy,
+        price: Option<(&[MotionVector], Lambda, Bits)>,
+        max_step_depth: u8,
+    ) -> Result<BlockCopy> {
+        by_depth!(self, tile => tile.bv_refine_rd(rect, valid, best, price, max_step_depth))
+    }
+
+    /// Causal `CurrFrame` template OLS evaluation on [`TileSamples::bv_morph_eval`].
+    pub(crate) fn bv_morph_eval(
+        &mut self,
+        rect: LumaRect,
+        mv: [i32; 2],
+        avail: (bool, bool),
+    ) -> Result<Option<MorphCandidate>> {
+        by_depth!(self, tile => tile.bv_morph_eval(rect, mv, avail))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{Bits, Lambda, MotionVector};
     use crate::encoder_syntax::Samples;
     use splot_recon::BitDepth;
 
@@ -207,5 +412,26 @@ mod tests {
         let start = (whole, sse);
         assert_eq!(tile.bv_refine(rect, &|_| true, start).unwrap(), (half, 0));
         assert_eq!(tile.bv_refine(rect, &|_| false, start).unwrap(), start);
+
+        let refs = [MotionVector {
+            row: whole[0],
+            col: whole[1],
+        }];
+        let mut flat = vec![100u16; 64 * 32];
+        flat[20 * 64 + 40] = 101;
+        let mut flat_tile = Samples::with_luma(&flat, 64, bit_depth);
+        let flat_sse = flat_tile.bv_sse(rect, whole).unwrap().unwrap();
+        let flat_start = (whole, flat_sse);
+        let high_lambda = Lambda::from_qindex(160, bit_depth).unwrap();
+        let kept_whole = flat_tile
+            .bv_refine_rd(
+                rect,
+                &|_| true,
+                flat_start,
+                Some((&refs, high_lambda, Bits::whole(16))),
+                2,
+            )
+            .unwrap();
+        assert_eq!(kept_whole, flat_start);
     }
 }

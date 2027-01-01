@@ -1829,11 +1829,11 @@ struct ToolCount<'a, 'b>(&'a mut SourceResidualCoder<'b>, [usize; 2]);
 impl ResidualCoder for ToolCount<'_, '_> {
     fn palette_map(
         &mut self,
-        samples: &crate::encoder_syntax::Samples,
+        syntax: &mut crate::encoder_syntax::IntraTileSyntax,
         leaf: &crate::encoder_syntax::LeafBlock,
         palette: &crate::encoder_syntax::Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
-        self.0.palette_map(samples, leaf, palette)
+        self.0.palette_map(syntax, leaf, palette)
     }
 
     fn code(

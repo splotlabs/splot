@@ -617,10 +617,12 @@ fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
         assert!(fast.lossless_dpcm <= slow.lossless_dpcm);
         assert!(fast.lossless_inter_tx <= slow.lossless_inter_tx);
     }
-    for params in SCREEN_PRESETS {
+    for (i, params) in SCREEN_PRESETS.iter().enumerate() {
         assert!(params.intrabc_local && params.intrabc_inter && params.intrabc_small);
         assert_eq!(params.intrabc_drl, 2);
-        assert!(!params.intrabc_subpel && !params.intrabc_morph);
+        assert_eq!(params.intrabc_subpel, i <= 6);
+        assert_eq!(params.intrabc_morph, i <= 4);
+        assert_eq!(params.palette_rdo, i <= 7);
         assert!(params.lossless_dpcm && params.lossless_palette && params.lossless_intrabc);
         assert_eq!((params.lossless_inter_tx, params.lossless_fsc), (2, 2));
         assert_eq!(params.tf_frames.values(), &[0; 36], "text is not filtered");
@@ -633,6 +635,9 @@ fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
         assert!(fast.intrabc_inter <= slow.intrabc_inter);
         assert!(fast.intrabc_drl <= slow.intrabc_drl);
         assert!(fast.intrabc_small <= slow.intrabc_small);
+        assert!(fast.intrabc_subpel <= slow.intrabc_subpel);
+        assert!(fast.intrabc_morph <= slow.intrabc_morph);
+        assert!(fast.palette_rdo <= slow.palette_rdo);
         assert!(fast.lossless_dpcm <= slow.lossless_dpcm);
         assert!(fast.lossless_inter_tx <= slow.lossless_inter_tx);
         assert!(fast.lossless_fsc <= slow.lossless_fsc);

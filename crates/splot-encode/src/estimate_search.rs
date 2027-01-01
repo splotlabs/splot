@@ -4,7 +4,7 @@
 //! The search shortcuts of the fast presets: trials that estimate the
 //! residual, the intra gate of inter leaves and the short chroma list.
 
-use crate::encoder_syntax::{LeafBlock, Palette, Samples, TransformBlock};
+use crate::encoder_syntax::{LeafBlock, Palette, TransformBlock};
 use crate::tile_writer::{ResidualCoder, TileWriterError, TransformDecision};
 
 use super::*;
@@ -74,11 +74,11 @@ impl ResidualCoder for EstimateResidualCoder<'_, '_> {
 
     fn palette_map(
         &mut self,
-        samples: &Samples,
+        syntax: &mut IntraTileSyntax,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
-        self.coder.palette_map(samples, leaf, palette)
+        self.coder.palette_map(syntax, leaf, palette)
     }
 }
 

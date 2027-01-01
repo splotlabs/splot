@@ -755,14 +755,16 @@ fn inter_frame_header_bits(
         }
         write_tip_weight(&mut w, weight, weight_coded)?;
     }
-    let coded_integer_mv = seq.screen_content.seq_force_screen_content_tools == 2
-        && seq.screen_content.seq_force_integer_mv == 2;
+    let allow_screen = seq.screen_content.seq_force_screen_content_tools == 1
+        || (seq.screen_content.seq_force_screen_content_tools == 2
+            && params.tx.allow_screen_content_tools);
+    let coded_integer_mv = allow_screen && seq.screen_content.seq_force_integer_mv == 2;
     if params.force_integer_mv && (!coded_integer_mv || params.high_precision_mv) {
         return Err(unsupported("force_integer_mv the sequence does not select"));
     }
     if seq.screen_content.seq_force_screen_content_tools == 2 {
-        w.write_flag(true)?; // allow_screen_content_tools
-        if seq.screen_content.seq_force_integer_mv == 2 {
+        w.write_flag(params.tx.allow_screen_content_tools)?;
+        if params.tx.allow_screen_content_tools && seq.screen_content.seq_force_integer_mv == 2 {
             w.write_flag(params.force_integer_mv)?;
         }
     }

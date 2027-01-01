@@ -98,6 +98,7 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                         disable_cross_frame_cdf_init: false,
                         choose_primary_ref_frame: false,
                         allow_bawp: true,
+                        allow_screen_content_tools: true,
                         qm_levels: [
                             None,
                             Some(QmSetLevels {

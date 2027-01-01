@@ -168,6 +168,7 @@ impl ScreenTree {
         let (sb_side, sb_h) = root.dimensions()?;
         if coder.lossless
             || !(preset.palette || preset.fsc)
+            || !coder.sb_is_screen(origin.0, origin.1, sb_side)
             || preset.pd_window.at(context) > 0
             || syntax.inter_frame() != motion.is_some()
             || sb_side != sb_h

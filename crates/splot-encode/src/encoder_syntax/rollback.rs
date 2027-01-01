@@ -422,6 +422,7 @@ pub struct SyntaxSnapshot {
     generation: u64,
     mark: usize,
     sdp: super::SdpPartitionState,
+    allow_extra_ibc_range: bool,
     stamps: Stamped,
     region: Arc<Region>,
     #[cfg(debug_assertions)]
@@ -526,6 +527,7 @@ impl IntraTileSyntax {
             generation: start.generation,
             mark: self.journal.mark(),
             sdp: self.sdp,
+            allow_extra_ibc_range: self.allow_extra_ibc_range,
             stamps: start.stamps,
             region: Arc::clone(&start.region),
             #[cfg(debug_assertions)]
@@ -542,6 +544,7 @@ impl IntraTileSyntax {
         let kept = matches!(snapshot.stamps, Stamped::At(mark) if self.stamps.holds(mark));
         self.journal.rollback(&mut self.cdfs, snapshot.mark)?;
         self.sdp = snapshot.sdp;
+        self.allow_extra_ibc_range = snapshot.allow_extra_ibc_range;
         self.recon.set_leaf(None);
         if !kept {
             self.restore_region(snapshot)?;
@@ -593,6 +596,7 @@ impl IntraTileSyntax {
     /// state is that of `start`.
     pub(super) fn adopt(&mut self, start: &SyntaxSnapshot) -> SyntaxSnapshot {
         self.sdp = start.sdp;
+        self.allow_extra_ibc_range = start.allow_extra_ibc_range;
         SyntaxSnapshot {
             stamps: Stamped::At(self.stamps.mark()),
             ..self.adopt_end(start)
@@ -606,6 +610,7 @@ impl IntraTileSyntax {
             generation: self.journal.generation,
             mark: self.journal.mark(),
             sdp: end.sdp,
+            allow_extra_ibc_range: end.allow_extra_ibc_range,
             stamps: end.stamps,
             region: Arc::clone(&end.region),
             #[cfg(debug_assertions)]
@@ -670,6 +675,7 @@ impl IntraTileSyntax {
             generation: self.journal.generation,
             mark,
             sdp: self.sdp,
+            allow_extra_ibc_range: self.allow_extra_ibc_range,
             stamps: match since {
                 Some(_) => Stamped::Since(self.stamps.version),
                 None => Stamped::At(self.stamps.mark()),

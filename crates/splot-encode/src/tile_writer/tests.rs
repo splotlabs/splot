@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use crate::encoder_syntax::{
     ChromaMode, Dip, EncoderSyntaxError, IST_SETS, IntraMode, IntraModes, IntraTileSyntax, Ist,
-    LeafBlock, MAX_CFL_ALPHA, Mrl, PALETTE_COLORS, Palette, PartitionNode, ReconFrame, Samples,
+    LeafBlock, MAX_CFL_ALPHA, Mrl, PALETTE_COLORS, Palette, PartitionNode, ReconFrame,
     TX_PARTITIONS, TransformBlock, coefficient_scan,
 };
 use splot_core::headers::frame::TxMode;
@@ -141,6 +141,7 @@ impl Case {
                 disable_cross_frame_cdf_init: false,
                 choose_primary_ref_frame: false,
                 allow_bawp: true,
+                allow_screen_content_tools: true,
                 qm_levels: None,
                 segment_qm: None,
                 plane_delta_q: [0; 3],
@@ -326,7 +327,12 @@ impl RandomLevels {
 impl ResidualCoder for RandomLevels {
     /// Random lines of indices, some uniform or copies of the line before,
     /// along rows or, for a third of the leaves, along columns.
-    fn palette_map(&mut self, _: &Samples, leaf: &LeafBlock, palette: &Palette) -> Result<&[u8]> {
+    fn palette_map(
+        &mut self,
+        _: &mut IntraTileSyntax,
+        leaf: &LeafBlock,
+        palette: &Palette,
+    ) -> Result<&[u8]> {
         let (w, h) = leaf.dimensions()?;
         let size = u64::from(palette.size);
         let columns = self.rng.below(3) == 0;

@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{
-    InterpolationFilter, PlaneSlice, ReconError, ReconSample, SubpelPredictParams,
+    BitDepth, InterpolationFilter, PlaneSlice, ReconError, ReconSample, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
 };
 
@@ -394,12 +394,20 @@ impl<T: ReconSample> SearchPlanes<T> {
         caches: &[Option<Arc<MotionRefSlotCache>>],
         search_4x4: bool,
         fast: bool,
+        grad_bit_depth: Option<BitDepth>,
     ) -> Option<InterHashIndex> {
         let tables = self.references.iter().zip(caches).map(|(r, cache)| {
             let cache = cache.as_ref().filter(|_| !r.scaled)?;
             cache.source_hashes.get().cloned()
         });
-        InterHashIndex::build(self.backend, &*self.source.full, tables, search_4x4, fast)
+        InterHashIndex::build_with(
+            self.backend,
+            &*self.source.full,
+            tables,
+            search_4x4,
+            fast,
+            grad_bit_depth,
+        )
     }
 
     /// [`InterHashIndex::search`] of `block` in list reference `ref_frame`.

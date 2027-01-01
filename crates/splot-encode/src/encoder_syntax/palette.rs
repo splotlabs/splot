@@ -4,8 +4,8 @@
 //! Luma palette syntax and color maps of the encoder facade: § 5.20.8.1
 //! `palette_mode_info` and § 5.20.8.4 `palette_tokens`.
 
-use crate::rd::Bits;
 use crate::rd::coeff_rate::RateSink;
+use crate::rd::{Bits, symbol_cost};
 use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::ceil_log2;
 use splot_core::symbol::Symbol;
@@ -85,6 +85,16 @@ impl IntraTileSyntax {
         self.palette_map.extend_from_slice(map);
     }
 
+    pub(crate) fn palette_onscreen(&self, leaf: &LeafBlock) -> Result<(usize, usize)> {
+        let (w, h) = leaf.dimensions()?;
+        let (x, y) = (leaf.col4() * 4, leaf.row4() * 4);
+        let (mi_rows, mi_cols) = self.mi_dimensions();
+        Ok((
+            w.min((mi_cols * 4).saturating_sub(x)),
+            h.min((mi_rows * 4).saturating_sub(y)),
+        ))
+    }
+
     /// Plans the palette of `modes` for `leaf`: checks the map and copies its
     /// samples past the frame as the decoder does.
     pub(super) fn plan_palette(
@@ -101,11 +111,7 @@ impl IntraTileSyntax {
         let palette = palette.luma(u32::from(self.tools.bit_depth.bits()))?;
         let (w, h) = leaf.dimensions()?;
         let (x, y) = (leaf.col4() * 4, leaf.row4() * 4);
-        let (mi_rows, mi_cols) = self.mi_dimensions();
-        let onscreen = (
-            w.min((mi_cols * 4).saturating_sub(x)),
-            h.min((mi_rows * 4).saturating_sub(y)),
-        );
+        let onscreen = self.palette_onscreen(leaf)?;
         let map = &mut self.palette_map;
         if onscreen.0 == 0
             || onscreen.1 == 0
@@ -155,29 +161,7 @@ impl IntraTileSyntax {
         let colors = palette.colors();
         self.put(symbols, TileCdfSelector::PaletteYSize, colors.len() - 2)?;
         let (cache, cache_len) = self.mi_sizes.palette_cache(leaf.row4(), leaf.col4());
-        let mut taken = [false; PALETTE_COLORS];
-        let mut count = 0;
-        for &cached in &cache[..cache_len] {
-            if count == colors.len() {
-                break;
-            }
-            let hit = colors
-                .iter()
-                .zip(&mut taken)
-                .find(|(color, taken)| **color == cached && !**taken);
-            literal(symbols, u32::from(hit.is_some()), 1)?;
-            if let Some((_, taken)) = hit {
-                *taken = true;
-                count += 1;
-            }
-        }
-        let mut rest = [0u32; PALETTE_COLORS];
-        let mut len = 0;
-        for (&color, _) in colors.iter().zip(taken).filter(|&(_, taken)| !taken) {
-            rest[len] = color.into();
-            len += 1;
-        }
-        write_new_colors(symbols, &rest[..len], bits)
+        write_palette_colors_with_cache(symbols, &cache[..cache_len], colors, bits)
     }
 
     /// Writes § 5.20.8.4 `palette_tokens` of the planned leaf: nothing for a
@@ -205,6 +189,21 @@ impl IntraTileSyntax {
         self.mi_sizes.palette_cache(leaf.row4(), leaf.col4())
     }
 
+    /// The rate of `palette` with the `w x h` color `map`, clamping coded
+    /// indices to `onscreen` (§ 5.20.8.4) and accounting for the neighbor
+    /// palette cache at `pos4 = (row4, col4)`.
+    pub(crate) fn palette_rate_cached(
+        &mut self,
+        pos4: (usize, usize),
+        palette: &Palette,
+        map: &[u8],
+        (w, h): (usize, usize),
+        onscreen: (usize, usize),
+    ) -> Result<Bits> {
+        let (cache, cache_len) = self.mi_sizes.palette_cache(pos4.0, pos4.1);
+        self.palette_rate_with_cache(palette, map, (w, h), onscreen, &cache[..cache_len])
+    }
+
     /// The rate of `palette` with the `w x h` color `map`, with the rows of the
     /// tile as they stand and no color in the palette cache.
     pub(crate) fn palette_rate(
@@ -213,16 +212,70 @@ impl IntraTileSyntax {
         map: &[u8],
         (w, h): (usize, usize),
     ) -> Result<Bits> {
+        self.palette_rate_with_cache(palette, map, (w, h), (w, h), &[])
+    }
+
+    fn palette_rate_with_cache(
+        &mut self,
+        palette: &Palette,
+        map: &[u8],
+        (w, h): (usize, usize),
+        onscreen: (usize, usize),
+        cache: &[u16],
+    ) -> Result<Bits> {
+        let bits = u32::from(self.tools.bit_depth.bits());
+        palette.luma(bits)?;
+        let colors = palette.colors();
+        let cols = onscreen.0.min(w);
+        let rows = onscreen.1.min(h);
+        if cols == 0
+            || rows == 0
+            || map.len() < w * h
+            || map
+                .iter()
+                .take(w * h)
+                .any(|&idx| usize::from(idx) >= colors.len())
+        {
+            return Err(EncoderSyntaxError::Unsupported("palette color map"));
+        }
         let sink = &mut RateSink::frozen();
-        let size = palette.colors().len();
         self.without_cdf_journal(|syntax| {
             syntax.put(sink, TileCdfSelector::PaletteYMode, 1)?;
-            syntax.put(sink, TileCdfSelector::PaletteYSize, size - 2)?;
-            let bits = u32::from(syntax.tools.bit_depth.bits());
-            write_new_colors(sink, &palette.colors.map(u32::from)[..size], bits)?;
-            syntax.write_color_map(sink, map, (w, h), (w, h), size)
+            syntax.put(sink, TileCdfSelector::PaletteYSize, colors.len() - 2)?;
+            write_palette_colors_with_cache(sink, cache, colors, bits)?;
+            syntax.write_color_map(sink, map, (w, h), (cols, rows), colors.len())
         })?;
         Ok(sink.bits)
+    }
+
+    /// Per-context bit costs `[ctx 0..5][sym 0..size]` of `PaletteYColorIndex`.
+    pub(crate) fn palette_index_costs(
+        &mut self,
+        size: usize,
+    ) -> Result<[[Bits; PALETTE_COLORS]; 5]> {
+        let mut costs = [[Bits::IMPOSSIBLE; PALETTE_COLORS]; 5];
+        for (ctx, row_costs) in costs.iter_mut().enumerate() {
+            let cdf = self.tile_row(TileCdfSelector::PaletteYColorIndex {
+                palette_size: size,
+                ctx,
+            })?;
+            for (sym, cell) in row_costs[..size].iter_mut().enumerate() {
+                *cell = symbol_cost(cdf, sym);
+            }
+        }
+        Ok(costs)
+    }
+
+    /// Per-context bit costs `[prev 0..4][flag 0..3]` of `IdentityRowY`.
+    pub(crate) fn palette_row_flag_costs(&mut self) -> Result<[[Bits; 3]; 4]> {
+        let mut costs = [[Bits::IMPOSSIBLE; 3]; 4];
+        for (ctx, row_costs) in costs.iter_mut().enumerate() {
+            let cdf = self.tile_row(TileCdfSelector::IdentityRowY { ctx })?;
+            for (sym, cell) in row_costs.iter_mut().enumerate() {
+                *cell = symbol_cost(cdf, sym);
+            }
+        }
+        Ok(costs)
     }
 
     /// Writes the `w x h` color `map` of a palette of `size` colors, of which
@@ -303,6 +356,38 @@ impl IntraTileSyntax {
         }
         Ok(())
     }
+}
+
+/// Writes the greedy `palette_cache` match flags and new ascending colors (§ 5.20.8.1).
+fn write_palette_colors_with_cache(
+    symbols: &mut dyn SymbolSink,
+    cache: &[u16],
+    colors: &[u16],
+    bits: u32,
+) -> Result<()> {
+    let mut taken = [false; PALETTE_COLORS];
+    let mut count = 0;
+    for &cached in cache {
+        if count == colors.len() {
+            break;
+        }
+        let hit = colors
+            .iter()
+            .zip(&mut taken)
+            .find(|(color, taken)| **color == cached && !**taken);
+        literal(symbols, u32::from(hit.is_some()), 1)?;
+        if let Some((_, taken)) = hit {
+            *taken = true;
+            count += 1;
+        }
+    }
+    let mut rest = [0u32; PALETTE_COLORS];
+    let mut len = 0;
+    for (&color, _) in colors.iter().zip(taken).filter(|&(_, taken)| !taken) {
+        rest[len] = color.into();
+        len += 1;
+    }
+    write_new_colors(symbols, &rest[..len], bits)
 }
 
 /// Writes the ascending colors `rest` that are not in the palette cache
@@ -387,5 +472,56 @@ mod tests {
         assert!(palette(3, [40, 3, 99, 0, 0, 0, 0, 0]).luma(8).is_err());
         assert!(palette(2, [3, 256, 0, 0, 0, 0, 0, 0]).luma(8).is_err());
         assert!(palette(2, [3, 1023, 0, 0, 0, 0, 0, 0]).luma(10).is_ok());
+    }
+
+    #[test]
+    fn palette_rate_cached_clamps_onscreen_and_accounts_for_cache() {
+        use crate::headers::{
+            EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+            build_encoder_sequence_header, build_key_frame_header,
+        };
+        use crate::test_support::refs_for;
+        use splot_core::headers::frame::TxMode;
+        use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+        for chroma in [ChromaFormatIdc::Yuv420, ChromaFormatIdc::Monochrome] {
+            let seq = build_encoder_sequence_header(&EncoderStreamParams {
+                width: 36,
+                height: 36,
+                bit_depth: BitDepthIdc::Eight,
+                chroma,
+                sb_size: SuperblockSize::Block64x64,
+                tools: EncoderToolFlags::default(),
+            })
+            .unwrap();
+            let refs = refs_for(&seq);
+            let frame = build_key_frame_header(
+                &seq,
+                100,
+                0,
+                &FrameFilterParams::default(),
+                KeyFrameTxParams {
+                    tx_mode: TxMode::Select,
+                    ..KeyFrameTxParams::default()
+                },
+                &FrameTiles::default(),
+            )
+            .unwrap();
+            let mut syntax = IntraTileSyntax::new(&seq, &frame, &refs, 0).unwrap();
+            let pal = Palette {
+                size: 2,
+                colors: [20, 220, 0, 0, 0, 0, 0, 0],
+            };
+            let map = vec![0u8; 16 * 16];
+            let full = syntax.palette_rate(&pal, &map, (16, 16)).unwrap();
+            let clipped = syntax
+                .palette_rate_cached((0, 0), &pal, &map, (16, 16), (12, 10))
+                .unwrap();
+            assert!(clipped < full, "{chroma:?}: clipped should save bits");
+            let cached = syntax
+                .palette_rate_with_cache(&pal, &map, (16, 16), (16, 16), &[20, 220])
+                .unwrap();
+            assert!(cached < full, "{chroma:?}: cache should save bits");
+        }
     }
 }

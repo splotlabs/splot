@@ -23,7 +23,7 @@ mod subpel;
 
 use std::sync::Arc;
 
-use splot_recon::InterpolationFilter;
+use splot_recon::{BitDepth, InterpolationFilter};
 
 use crate::encoder_syntax::{IntraTileSyntax, MotionVector, ReferenceLuma};
 use crate::frame::{ByDepth, by_depth};
@@ -125,6 +125,7 @@ pub(crate) struct MotionSearch {
     fast_me: u8,
     fast_md: u8,
     hash_index: Option<InterHashIndex>,
+    screen_map: Option<crate::screen::ScreenMap>,
     /// Warp search threshold in SAD bit costs per sample, independent of the
     /// tile scale used to rank the models.
     pub(crate) warp_bits: u64,
@@ -155,6 +156,7 @@ impl MotionSearch {
     /// The pyramids of every reference of the frame `syntax` codes and of
     /// `source`; `None` in an intra frame. `ref_caches` holds the padded luma
     /// and the source hashes of the references.
+    #[cfg_attr(not(test), expect(dead_code, reason = "test helper wrapper"))]
     pub(crate) fn new_cached(
         syntax: &IntraTileSyntax,
         source: &Source,
@@ -162,6 +164,29 @@ impl MotionSearch {
         lambda: Lambda,
         open_loop: Vec<Option<Arc<FrameMotion>>>,
         ref_caches: Option<&crate::encoder_syntax::EncoderReferences>,
+    ) -> Result<Option<Self>> {
+        Self::new_for_frame(
+            syntax,
+            source,
+            (preset, context),
+            lambda,
+            open_loop,
+            ref_caches,
+            None,
+            0,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "frame motion search context")]
+    pub(crate) fn new_for_frame(
+        syntax: &IntraTileSyntax,
+        source: &Source,
+        (preset, context): (&PresetParams, PresetContext),
+        lambda: Lambda,
+        open_loop: Vec<Option<Arc<FrameMotion>>>,
+        ref_caches: Option<&crate::encoder_syntax::EncoderReferences>,
+        screen_map: Option<crate::screen::ScreenMap>,
+        qindex_8bit: u32,
     ) -> Result<Option<Self>> {
         if syntax.reference_count() == 0 {
             return Ok(None);
@@ -201,13 +226,25 @@ impl MotionSearch {
                 ByDepth::Ten(planes?)
             }
         };
+        let bit_depth = match planes {
+            ByDepth::Eight(_) => BitDepth::Eight,
+            ByDepth::Ten(_) => BitDepth::Ten,
+        };
         let mv_step = syntax.mv_step().unsigned_abs();
-        let hash_index = (preset.palette && preset.fsc)
+        let wants_hash = (preset.palette && preset.fsc)
+            && screen_map
+                .as_ref()
+                .is_none_or(|m| m.class != crate::screen::FrameScreenClass::Natural);
+        let hash_index = wants_hash
             .then(|| {
                 let search_4x4 = fast_me <= 1 && preset.min_block_log2.at(context) <= 2;
                 let fast = fast_md >= 2
                     && (context.frame == crate::preset::FrameKind::Leaf || fast_me >= 3);
-                by_depth!(&planes, planes => planes.hash_index(&caches, search_4x4, fast))
+                let grad_fallback = qindex_8bit >= 20;
+                by_depth!(
+                    &planes,
+                    planes => planes.hash_index(&caches, search_4x4, fast, grad_fallback.then_some(bit_depth))
+                )
             })
             .flatten();
         Ok(Some(Self {
@@ -222,6 +259,7 @@ impl MotionSearch {
             fast_me,
             fast_md,
             hash_index,
+            screen_map,
             warp_bits: 0,
         }))
     }
@@ -720,7 +758,12 @@ impl MotionSearch {
             .as_ref()
             .is_some_and(|matched| by_depth!(matched, m => m.size == (width, height)));
         let mut exact = full_coverage && best.0 <= best_rate;
+        let sb_is_screen = self
+            .screen_map
+            .as_ref()
+            .is_none_or(|m| m.block_is_screen(block.0, block.1, block.2, block.3));
         if !exact
+            && sb_is_screen
             && let Some((hpos, hcost, hsad)) =
                 self.hash_search_cost_with(mv_rate, ref_frame, block, pred_mv)
             && hcost <= best.0
@@ -850,8 +893,18 @@ impl MotionSearch {
                 return (best.1, (false, true), best.0, true);
             }
         }
-        if (self.fast_me < 2 || (u64::from(best_sad) << decimate) > (width * height) as u64 >> 2)
-            && (self.fast_me < 2 || ref_frame == 0 || width.max(height) <= 32)
+        let sb_is_screen = self
+            .screen_map
+            .as_ref()
+            .is_none_or(|m| m.block_is_screen(block.0, block.1, block.2, block.3));
+        if sb_is_screen
+            && (self.fast_me < 2
+                || self.screen_map.is_some()
+                || (u64::from(best_sad) << decimate) > (width * height) as u64 >> 2)
+            && (self.fast_me < 2
+                || self.screen_map.is_some()
+                || ref_frame == 0
+                || width.max(height) <= 32)
             && let Some((hpos, hcost, hsad)) =
                 self.hash_search_cost_with(mv_rate, ref_frame, block, pred)
         {
@@ -1642,6 +1695,7 @@ mod tests {
             fast_me,
             fast_md: 0,
             hash_index: None,
+            screen_map: None,
             warp_bits: 0,
         }
     }
@@ -1921,7 +1975,7 @@ mod tests {
         }
     }
 
-    fn check_hash_search<T: splot_recon::ReconSample>() {
+    fn check_hash_search<T: splot_recon::ReconSample>(bd: BitDepth) {
         let make_plane = |pad: usize, ox: usize, oy: usize, delta: u16| {
             Plane::<T>::build(256, 192, pad, |y, row| {
                 let sample = |value| T::try_from_u16(value).unwrap();
@@ -1942,9 +1996,13 @@ mod tests {
         };
         let reference = make_plane(EDGE, 16, 16, 0);
         let source = make_plane(0, 160, 112, 0);
-        let tables =
-            SourceHashTables::of_luma(crate::simd_backend(), reference.visible().unwrap(), true)
-                .map(Arc::new);
+        let tables = SourceHashTables::of_luma(
+            crate::simd_backend(),
+            reference.visible().unwrap(),
+            bd,
+            true,
+        )
+        .map(Arc::new);
         let idx =
             InterHashIndex::build(crate::simd_backend(), &source, [tables], true, false).unwrap();
         let hit = idx.search(&source, &reference, 0, (160, 112, 16, 16), &|_, _| 0);
@@ -1957,8 +2015,8 @@ mod tests {
 
     #[test]
     fn inter_hash_index_recovers_large_shift_and_quantized_recon() {
-        check_hash_search::<u8>();
-        check_hash_search::<u16>();
+        check_hash_search::<u8>(BitDepth::Eight);
+        check_hash_search::<u16>(BitDepth::Ten);
     }
 
     /// The answers of `search` on blocks at every edge of a frame of `size`,

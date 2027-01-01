@@ -19,8 +19,8 @@
 
 use crate::encoder_syntax::{
     CdefLayout, EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax,
-    LeafBlock, Palette, ReconFrame, Samples, TileEnd, TileRecon, TransformBlock, cdef_unit_grid,
-    recycle, tile_count, tile_ranges,
+    LeafBlock, Palette, ReconFrame, TileEnd, TileRecon, TransformBlock, cdef_unit_grid, recycle,
+    tile_count, tile_ranges,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -355,11 +355,11 @@ impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
 
     fn palette_map(
         &mut self,
-        samples: &Samples,
+        syntax: &mut IntraTileSyntax,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
-        let map = self.coder.palette_map(samples, leaf, palette)?.to_vec();
+        let map = self.coder.palette_map(syntax, leaf, palette)?.to_vec();
         self.palette_maps.push(map);
         Ok(self.palette_maps.last().map_or(&[], Vec::as_slice))
     }
@@ -521,7 +521,7 @@ impl ResidualCoder for Replay<'_> {
 
     fn palette_map(
         &mut self,
-        _samples: &Samples,
+        _syntax: &mut IntraTileSyntax,
         _leaf: &LeafBlock,
         _palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
