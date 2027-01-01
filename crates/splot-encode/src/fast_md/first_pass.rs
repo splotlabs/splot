@@ -166,10 +166,29 @@ impl<'a> Pass<'a> {
             u64::MAX
         };
         let flat = leaf <= SPLIT_FLOOR * self.leaf_cost;
-        if flat {
+        let large = s > MAX_SIDE;
+        let homogeneous = if large {
+            self.motion
+                .and_then(|motion| {
+                    motion
+                        .open_loop()
+                        .iter()
+                        .flatten()
+                        .filter_map(|field| field.region_stats((x, y, s)))
+                        .min_by_key(|region| region.sum_sad)
+                })
+                .is_some_and(|region| {
+                    region.max_mv_l1_spread <= 4
+                        && u64::from(region.max_child_sad)
+                            <= 2 * u64::from(region.min_child_sad) + ((s * s) as u64 / 64)
+                })
+        } else {
+            true
+        };
+        if flat && (!large || homogeneous) {
             self.mask.set_flat((x, y, s));
         }
-        if s <= self.min_side || flat {
+        if s <= self.min_side || (flat && (!large || homogeneous)) {
             return Ok((leaf, vector));
         }
         let (mut costs, mut vectors) = ([0; 4], [vector; 5]);
@@ -178,11 +197,33 @@ impl<'a> Pass<'a> {
             .into_iter()
             .enumerate()
         {
-            if split >= leaf {
+            if split >= leaf && !large {
                 return Ok((leaf, vector));
             }
             (costs[i], vectors[i]) = self.square((x + dx, y + dy, half))?;
             split = split.saturating_add(costs[i]);
+        }
+        let (all_quads_flat, quads_uniform) = if large {
+            let mut all_flat = true;
+            let (mut min_q, mut max_q) = (u64::MAX, 0u64);
+            for (i, (dx, dy)) in [(0, 0), (half, 0), (0, half), (half, half)]
+                .into_iter()
+                .enumerate()
+            {
+                if x + dx < self.frame.0 && y + dy < self.frame.1 {
+                    all_flat &= self.mask.is_flat((x + dx, y + dy, half));
+                    min_q = min_q.min(costs[i]);
+                    max_q = max_q.max(costs[i]);
+                }
+            }
+            let uniform = min_q != u64::MAX
+                && max_q <= 2u64.saturating_mul(min_q).saturating_add(self.leaf_cost);
+            (all_flat, uniform)
+        } else {
+            (true, true)
+        };
+        if flat && large && (homogeneous || all_quads_flat || quads_uniform) {
+            self.mask.set_flat((x, y, s));
         }
         if split < leaf {
             self.mask.set_split((x, y, s));
@@ -209,7 +250,10 @@ impl<'a> Pass<'a> {
 
     /// The parts of at most [`MAX_SIDE`] of a larger `rect` that start inside the
     /// frame.
-    fn parts(&self, (left, top, w, h): LumaRect) -> impl Iterator<Item = LumaRect> + use<> {
+    pub(super) fn parts(
+        &self,
+        (left, top, w, h): LumaRect,
+    ) -> impl Iterator<Item = LumaRect> + use<> {
         let (right, bottom) = ((left + w).min(self.frame.0), (top + h).min(self.frame.1));
         let (w, h) = (w.min(MAX_SIDE), h.min(MAX_SIDE));
         (top..bottom)

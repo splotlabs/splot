@@ -917,16 +917,21 @@ mod tests {
         assert!(seq.transform_quant_entropy.enable_fsc);
     }
 
-    /// At p0, auto-detected screen content clears `enable_extended_sdp` in the
-    /// sequence header while natural content keeps it enabled.
+    /// At p0, auto-detected screen content selects `SCREEN_PRESETS[0]`'s
+    /// partition policy (`enable_ext_partitions = true`, `64x64`
+    /// superblocks) while natural content leaves extended partitions off.
     #[test]
-    fn p0_screen_detection_clears_extended_sdp() {
+    fn p0_screen_detection_sets_screen_partition_limits() {
         let lossy = RateControlMode::ConstantQp { qp: 120 };
         let text = frame(BitDepth::Eight, text);
         let seq = encoded_sequence_at(text, 0, lossy, &[]);
-        assert!(!seq.partition.enable_extended_sdp);
+        assert!(seq.partition.enable_ext_partitions);
+        assert_eq!(
+            seq.partition.seq_sb_size(),
+            splot_core::headers::sequence::SuperblockSize::Block64x64
+        );
         let noise = frame(BitDepth::Eight, noise);
         let seq = encoded_sequence_at(noise, 0, lossy, &[]);
-        assert!(seq.partition.enable_extended_sdp);
+        assert!(!seq.partition.enable_ext_partitions);
     }
 }

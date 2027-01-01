@@ -217,3 +217,23 @@ fn restored_trials_of_ext_partition_leaves_keep_their_chroma_samples() {
         });
     assert!(wide > 0, "no chroma block left the 8x8 origin of its leaf");
 }
+
+/// Non-open projection-guided margins still discover both 3-way and uneven
+/// 4-way shapes on true banded structure.
+#[test]
+fn projection_guided_margins_keep_true_banded_shapes() {
+    let guided: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        ext_three_way_margin: 32,
+        ext_four_way_margin: 24,
+        ..*EXT
+    }));
+    let found = banded_kinds(guided);
+    assert!(
+        found.iter().any(|k| EXTENDED[..2].contains(k)),
+        "expected 3-way split under guided margin: {found:?}"
+    );
+    assert!(
+        found.iter().any(|k| EXTENDED[2..].contains(k)),
+        "expected 4-way split under guided margin: {found:?}"
+    );
+}

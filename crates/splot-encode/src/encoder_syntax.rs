@@ -222,6 +222,12 @@ impl PartitionNode {
         self.0.tree_type() == PartitionTreeType::ChromaPart
     }
 
+    /// Whether the node is in a § 5.20.3.1 `LUMA_PART` tree.
+    #[must_use]
+    pub fn is_luma_part(self) -> bool {
+        self.0.tree_type() == PartitionTreeType::LumaPart
+    }
+
     /// The identity that block evidence gives the node in tile `tile`, in
     /// raster order; `None` for an invalid block size.
     #[must_use]

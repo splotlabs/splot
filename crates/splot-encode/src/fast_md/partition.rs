@@ -7,15 +7,16 @@ use std::sync::Arc;
 
 use super::FirstPass;
 use super::screen_tree::ScreenTree;
-use crate::encoder_syntax::{IntraTileSyntax, Samples};
+use crate::encoder_syntax::{IntraTileSyntax, PartitionNode, Samples};
+use crate::fast_hash::FastMap;
 use crate::hme::FrameMotion;
 use crate::intra_frame::SourceResidualCoder;
 use crate::intrabc::BvSearch;
 use crate::motion_search::MotionSearch;
 use crate::preset::{PresetContext, PresetParams};
-use crate::rd::Lambda;
 use crate::rd::partition::{Levels, effective_pd_window, select_first_pass_levels};
-use crate::tile_writer::{Partition, TileWriterError};
+use crate::rd::{Lambda, RdCost};
+use crate::tile_writer::{Partition, PartitionTree, TileWriterError};
 
 pub(super) enum FastLevels {
     None,
@@ -238,10 +239,11 @@ pub(super) fn select_fast_levels(
     if fast_md_level >= 2
         && let Some(fields) = open_loop
         && let Some((left, top, side)) = rect
-        && side <= 128
+        && side <= 256
         && !fields.iter().all(Option::is_none)
         && let Some(mask) = fast_first_pass_levels(
             fields,
+            source.0,
             (left, top, side),
             (lambda, depth),
             (preset, context),
@@ -254,60 +256,74 @@ pub(super) fn select_fast_levels(
     Ok(levels.map_or(FastLevels::None, |l| FastLevels::Full(Box::new(l))))
 }
 
-/// The mask from the open-loop SADs of a superblock of at most 128x128 samples:
-/// they end at 64x64, so a larger square splits when one of those does.
+/// The mask from the open-loop SADs of a superblock up to 256x256 samples.
 fn fast_first_pass_levels(
     fields: &[Option<Arc<FrameMotion>>],
+    samples: &Samples,
     (left, top, side): (usize, usize, usize),
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
 ) -> Option<FastSplitMask> {
     let min_side = (1usize << u32::from(preset.min_block_log2.at(context))).clamp(8, 64);
+    let max_side = 1usize << preset.max_block_log2;
     let leaf_cost = lambda.qp_scaled(u64::from(preset.pd0_leaf_bits)) >> (8 + depth);
     let floor_level = preset.hme_depth_floor.at(context);
     let floor_scale = (floor_level > 0).then(|| lambda.qp_scaled(u64::from(floor_level)));
     let mut mask = FastSplitMask::new(left, top);
-    let quarter = side.min(64);
-    let mut any_split = false;
-    for y in (top..top + side).step_by(quarter) {
-        for x in (left..left + side).step_by(quarter) {
-            let (_, _, uniform) = fast_first_pass_square(
-                fields,
-                (x, y, quarter),
-                (min_side, leaf_cost),
-                (floor_level, floor_scale, depth),
-                &mut mask,
-            )?;
-            any_split |= !uniform || quarter <= min_side;
-        }
-    }
-    if quarter < side && any_split {
-        mask.set_split((left, top, side));
-    }
+    let in_frame = |x: usize, y: usize| samples.stores_luma((x, y, 1, 1)).unwrap_or(false);
+    fast_first_pass_square(
+        fields,
+        &in_frame,
+        (left, top, side),
+        (min_side, max_side, leaf_cost),
+        (floor_level, floor_scale, depth),
+        &mut mask,
+    )?;
     Some(mask)
 }
 
 fn fast_first_pass_square(
     fields: &[Option<Arc<FrameMotion>>],
+    in_frame: &dyn Fn(usize, usize) -> bool,
     (x, y, s): (usize, usize, usize),
-    (min_side, leaf_cost): (usize, u64),
+    (min_side, max_side, leaf_cost): (usize, usize, u64),
     floor: (u8, Option<u64>, u32),
     mask: &mut FastSplitMask,
 ) -> Option<(u64, u64, bool)> {
-    let size = s.ilog2() as usize - 3;
-    let mut sad = u64::MAX;
-    for field in fields.iter().flatten() {
-        let (stride, blocks) = field.blocks(size);
-        let found = blocks
-            .get((y / s) * stride + x / s)
-            .filter(|_| x / s < stride)?;
-        if found.sad != u32::MAX {
-            sad = sad.min(u64::from(found.sad));
-        }
+    if s > 64 && !in_frame(x, y) {
+        return Some((0, 0, true));
     }
-    let leaf = sad.checked_add(leaf_cost)?;
+    let half = s / 2;
+    let whole = s <= 64 || in_frame(x + half, y + half);
+    let can_leaf = s <= max_side && whole;
+    let (sad, spread_ok, leaf) = if !can_leaf {
+        (0, false, u64::MAX)
+    } else if s > 64 {
+        let region = fields
+            .iter()
+            .flatten()
+            .filter_map(|field| field.region_stats((x, y, s)))
+            .min_by_key(|region| region.sum_sad)?;
+        (
+            region.sum_sad,
+            region.max_mv_l1_spread <= 4,
+            region.sum_sad.saturating_add(leaf_cost),
+        )
+    } else {
+        let size = s.ilog2() as usize - 3;
+        let mut sad = u64::MAX;
+        for field in fields.iter().flatten() {
+            let (stride, blocks) = field.blocks(size);
+            let found = blocks
+                .get((y / s) * stride + x / s)
+                .filter(|_| x / s < stride)?;
+            if found.sad != u32::MAX {
+                sad = sad.min(u64::from(found.sad));
+            }
+        }
+        (sad, true, sad.checked_add(leaf_cost)?)
+    };
     if s > min_side && s > 8 {
-        let half = s / 2;
         let mut split = 0u64;
         let mut min_child_sad = u64::MAX;
         let mut max_child_sad = 0u64;
@@ -315,8 +331,9 @@ fn fast_first_pass_square(
         for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
             let (child_cost, child_sad, child_uniform) = fast_first_pass_square(
                 fields,
+                in_frame,
                 (x + dx, y + dy, half),
-                (min_side, leaf_cost),
+                (min_side, max_side, leaf_cost),
                 floor,
                 mask,
             )?;
@@ -326,7 +343,9 @@ fn fast_first_pass_square(
             all_uniform &= child_uniform;
         }
         let (floor_level, floor_scale, depth) = floor;
-        let floored = all_uniform
+        let floored = can_leaf
+            && spread_ok
+            && all_uniform
             && floor_scale.is_some_and(|scale| {
                 let samples = u128::from((s * s) as u64);
                 let thresh = (u128::from(scale) * samples) >> (12 + depth);
@@ -335,13 +354,277 @@ fn fast_first_pass_square(
                     && u128::from(max_child_sad) * 4 <= thresh
                     && spread * 16 <= u128::from(min_child_sad) * u128::from(floor_level) + thresh
             });
-        if !floored && split < leaf {
+        let split_wins = if s > max_side {
+            !all_uniform
+        } else {
+            split < leaf
+        };
+        if !floored && split_wins {
             mask.set_split((x, y, s));
             return Some((split, sad, false));
         }
-        return Some((leaf, sad, floored));
+        return Some((
+            if s > max_side { split } else { leaf },
+            sad,
+            floored || s > max_side,
+        ));
     }
     Some((leaf, sad, s <= min_side || s == 8))
+}
+
+/// Guards `none_breakout` on `128x128` / `256x256` blocks against breaking out
+/// early when open-loop superblock motion has `max_mv_l1_spread > 4`.
+pub(crate) fn allows_none_breakout(
+    open_loop: &[Option<Arc<FrameMotion>>],
+    node: PartitionNode,
+) -> bool {
+    let Ok((w, h)) = node.dimensions() else {
+        return true;
+    };
+    if w != h || w < 128 {
+        return true;
+    }
+    let rect = (node.col4() * 4, node.row4() * 4, w);
+    open_loop
+        .iter()
+        .flatten()
+        .filter_map(|field| field.region_stats(rect))
+        .min_by_key(|region| region.sum_sad)
+        .is_none_or(|region| region.max_mv_l1_spread <= 4)
+}
+
+fn has_forced_inter_sub8x8(
+    syntax: &IntraTileSyntax,
+    node: PartitionNode,
+    tree: &PartitionTree,
+) -> bool {
+    match tree {
+        PartitionTree::Leaf(choice) => {
+            choice.inter_pred().is_some() && node.dimensions().is_ok_and(|(w, h)| w.min(h) < 8)
+        }
+        PartitionTree::Split { kind, children } => {
+            syntax.children(node, *kind).is_ok_and(|nodes| {
+                nodes
+                    .into_iter()
+                    .zip(children)
+                    .any(|(child, sub)| has_forced_inter_sub8x8(syntax, child, sub))
+            })
+        }
+        PartitionTree::Sdp { .. } | PartitionTree::Region { .. } => false,
+    }
+}
+
+/// Extra rescue check for `extended_sdp == 1`: rescues 4:2:0 sub-`8x8` shared
+/// leaves (`8x4`/`4x8`) forced inter when distortion exceeds the QP floor.
+pub(crate) fn region_rescue_candidate(
+    syntax: &IntraTileSyntax,
+    subsampling: (u8, u8),
+    node: PartitionNode,
+    split: Option<(&PartitionTree, RdCost)>,
+    lambda: Lambda,
+) -> bool {
+    if subsampling != (1, 1) {
+        return false;
+    }
+    let Some((tree, cost)) = split else {
+        return false;
+    };
+    if !has_forced_inter_sub8x8(syntax, node, tree) {
+        return false;
+    }
+    let Ok((nw, nh)) = node.dimensions() else {
+        return false;
+    };
+    let scale = u128::from(lambda.qp_scaled(16));
+    (u128::from(cost.distortion) << 20) > scale * scale * u128::from(nw as u64 * nh as u64)
+}
+
+/// Fast-MD `INTRA_REGION` heuristic comparing open-loop inter block SAD
+/// against source intra residual SAD for `extended_sdp > 0`.
+pub(crate) fn should_use_intra_region(
+    syntax: &mut IntraTileSyntax,
+    coder: &mut SourceResidualCoder<'_>,
+    node: PartitionNode,
+    partition: Partition,
+    (motion, open_loop): (Option<&MotionSearch>, &[Option<Arc<FrameMotion>>]),
+    lambda: Lambda,
+    preset: &PresetParams,
+) -> bool {
+    let Ok((nw, nh)) = node.dimensions() else {
+        return false;
+    };
+    if nw.max(nh) > 64 {
+        return false;
+    }
+    let (x, y) = (node.col4() * 4, node.row4() * 4);
+    if motion.is_some_and(|m| m.zero_sad((x, y, nw, nh)) == Some(0)) {
+        return false;
+    }
+    let Ok((luma_calls, _)) = syntax.region_children(node, partition) else {
+        return false;
+    };
+    let sub_8x8_420 = coder.subsampling == (1, 1)
+        && luma_calls
+            .iter()
+            .filter(|&&c| syntax.in_frame(c))
+            .any(|c| c.dimensions().is_ok_and(|(cw, ch)| cw.min(ch) < 8));
+
+    let area = (nw * nh) as u64;
+    let mut inter_sad = 0u64;
+    let mut covered = 0u64;
+    'open: for by in (y / 8)..(y + nh).div_ceil(8) {
+        for bx in (x / 8)..(x + nw).div_ceil(8) {
+            let mut best = u32::MAX;
+            for field in open_loop.iter().flatten() {
+                let (stride, blocks) = field.blocks(0);
+                if let Some(m) = blocks.get(by * stride + bx).filter(|_| bx < stride)
+                    && m.sad != u32::MAX
+                {
+                    best = best.min(m.sad);
+                }
+            }
+            if best == u32::MAX {
+                covered = 0;
+                break 'open;
+            }
+            inter_sad = inter_sad.saturating_add(u64::from(best));
+            covered += 64;
+        }
+    }
+    let inter_sad = if let Some(scaled) = inter_sad.saturating_mul(area).checked_div(covered) {
+        scaled
+    } else if let Some(motion) = motion {
+        let mut seeds = [crate::tile_writer::MotionVector::default(); 4];
+        let mut len = 1usize;
+        if let Ok(leaf) = syntax.leaf(node)
+            && syntax.reference_count() > 0
+            && let Ok(mvs) = syntax.single_mvs(&leaf, 0)
+        {
+            seeds[0] = mvs.global;
+            for &mv in mvs.near.iter().take(3) {
+                if !seeds[..len].contains(&mv) {
+                    seeds[len] = mv;
+                    len += 1;
+                }
+            }
+        }
+        let Ok((_, sad)) = motion.search_fast_sad_cost(
+            syntax,
+            0,
+            (x, y, nw, nh),
+            &seeds[..len],
+            seeds[0],
+            u64::MAX,
+        ) else {
+            return false;
+        };
+        if sad == u64::MAX {
+            return false;
+        }
+        sad
+    } else {
+        return false;
+    };
+
+    let scratch = &mut coder.scratch[0];
+    let mut intra_sad = 0u64;
+    for &child in &luma_calls {
+        if !syntax.in_frame(child) {
+            continue;
+        }
+        let Ok((cw, ch)) = child.dimensions() else {
+            return false;
+        };
+        let (cx, cy) = (child.col4() * 4, child.row4() * 4);
+        scratch.resize(cw * ch, 0);
+        if syntax
+            .samples
+            .open_loop_residual((cx, cy, cw, ch), None, scratch)
+            .unwrap_or(false)
+        {
+            intra_sad = intra_sad
+                .saturating_add(scratch.iter().map(|&e| u64::from(e.unsigned_abs())).sum());
+        }
+    }
+    let sad_per_bit = (lambda.sse_per_bit_q16().isqrt() >> 8).max(1);
+    let overhead = sad_per_bit.saturating_mul(if sub_8x8_420 { 4 } else { 12 });
+    if preset.extended_sdp == 1 {
+        if sub_8x8_420 {
+            intra_sad.saturating_add(overhead) < inter_sad
+        } else {
+            intra_sad.saturating_mul(4) < inter_sad.saturating_mul(3)
+        }
+    } else {
+        intra_sad.saturating_add(overhead) < inter_sad
+    }
+}
+
+/// The row and column of a node in 4x4 units, its width and its height.
+pub(crate) type NodeKey = (usize, usize, usize, usize);
+
+pub(crate) fn node_key(node: PartitionNode) -> crate::tile_writer::Result<NodeKey> {
+    let (w, h) = node.dimensions()?;
+    Ok((node.row4(), node.col4(), w, h))
+}
+
+/// The least cost that a first search completed at each node, by [`node_key`]
+/// and whether the node belongs to `LUMA_PART`, and for each shape there; a
+/// chroma tree has none.
+#[derive(Default, Clone)]
+pub(crate) struct ShapeCosts {
+    costs: FastMap<((NodeKey, u8), Option<Partition>), u128>,
+    /// How much more than the best shape of its node a shape may cost, in
+    /// percent.
+    pub(crate) margin: u8,
+}
+
+impl ShapeCosts {
+    pub(crate) fn new(margin: u8) -> Self {
+        Self {
+            costs: FastMap::default(),
+            margin,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.costs.clear();
+    }
+
+    /// Adds the costs of `other`.
+    pub(crate) fn extend(&mut self, other: &Self) {
+        for (&at, &cost) in &other.costs {
+            self.lower(at, cost);
+        }
+    }
+
+    fn lower(&mut self, at: ((NodeKey, u8), Option<Partition>), cost: u128) {
+        let least = self.costs.entry(at).or_insert(cost);
+        *least = cost.min(*least);
+    }
+
+    /// The most that a shape may cost beside one of cost `best`.
+    pub(crate) fn most(&self, best: u128) -> u128 {
+        best * (100 + u128::from(self.margin)) / 100
+    }
+
+    pub(crate) fn record(&mut self, node: PartitionNode, shape: Partition, cost: u128) {
+        if let (false, Ok(key)) = (node.is_chroma_part(), node_key(node)) {
+            let tree = u8::from(node.is_luma_part());
+            self.lower(((key, tree), None), cost);
+            self.lower(((key, tree), Some(shape)), cost);
+        }
+    }
+
+    /// Whether the margin admits `shape` at `node`; a node that the first
+    /// search has no cost for admits every shape.
+    pub(crate) fn admits(&self, node: PartitionNode, shape: Partition) -> bool {
+        let key = node_key(node)
+            .ok()
+            .filter(|_| !node.is_chroma_part())
+            .map(|key| (key, u8::from(node.is_luma_part())));
+        let cost = |shape| self.costs.get(&(key?, shape)).copied();
+        cost(None).is_none_or(|best| cost(Some(shape)).is_some_and(|cost| cost <= self.most(best)))
+    }
 }
 
 #[cfg(test)]

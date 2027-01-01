@@ -492,11 +492,12 @@ pub struct PresetParams {
     /// coarser block precisions, and coarse differences derive one sign.
     pub mvd_tools: [bool; 3],
     /// Extended partitions: `0` off, `1` adds `HORZ_3` and `VERT_3`, `2` also
-    /// the uneven 4-way shapes. `0` in every row.
+    /// the uneven 4-way shapes. `0` in `PRESETS`; `1` at `SCREEN_PRESETS[0..=3]`.
     pub ext_partitions: u8,
-    /// A three-way shape is tried only when the `NONE` cost is within this
-    /// margin, in 1/256, of the best cost so far; `255` always tries it. `8`
-    /// at p0; `0` in p1..p10.
+    /// A three-way shape is tried only when the matching 2-way shape (`HORZ` or
+    /// `VERT`, or `best_split` fallback) is within this margin, in 1/256, of
+    /// the best cost so far and its 1D projection beats 2-way; `255` always
+    /// tries it. `8` at p0, `0` in p1..p10; `4` at `SCREEN_PRESETS[0..=3]`.
     pub ext_three_way_margin: u8,
     /// An uneven four-way shape is tried only when the three-way shape of its
     /// axis costs within this margin, in 1/256, of the best; `255` always. `4`
@@ -582,14 +583,16 @@ pub struct PresetParams {
     /// intra frame searches its luma tree on luma alone, then a chroma tree
     /// of `sdp_chroma_search`. On in every row.
     pub sdp: bool,
-    /// The SDP chroma tree search, `0..=1`: `0` searches only the merges of
-    /// the luma tree, `1` every partition the chroma node allows (§ 5.20.3.2).
+    /// The SDP chroma tree search, `0..=2`: `0` searches only the merges of
+    /// the luma tree, `1` adds a fast variance-gated binary partition check,
+    /// `2` every partition the chroma node allows (§ 5.20.3.2).
     pub sdp_chroma_search: u8,
     /// Extended SDP (`enable_extended_sdp`, § 5.20.3.1) with `sdp`, `0..=2`:
     /// an inter-frame node may code an `INTRA_REGION`, an intra luma tree and
     /// one chroma block. `1` tries the region where the shared tree of the
-    /// same partition chose intra leaves only, `2` at every eligible node. `1`
-    /// at p0; `0` in p1..p10 and `SCREEN_PRESETS`.
+    /// same partition chose intra leaves only or boundary 8x4/4x8 rescue,
+    /// `2` at every eligible nonzero-distortion/non-skip node. `1` at
+    /// `PRESETS[0..=2]` and `SCREEN_PRESETS[0..=3]`.
     pub extended_sdp: u8,
     /// CCSO `(ccso_ext_filter, ccso_scale_idx, ccso_quant_idx)` triples the
     /// filter search tries per plane, `0..=112`: the first 8 of a fixed

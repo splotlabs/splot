@@ -46,13 +46,21 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             lossless_fsc: 2,
             lossless_palette: true,
             lossless_intrabc: true,
-            sdp_chroma_search: if i < 2 { 1 } else { 0 },
-            extended_sdp: 0,
+            sdp_chroma_search: if i < 3 {
+                2
+            } else if i <= 7 {
+                1
+            } else {
+                0
+            },
+            extended_sdp: if i <= 3 { 1 } else { 0 },
             min_block_log2: Levels::by_frame(match i {
                 9 => [2, 3, 3, 3],
                 _ => [2; 4],
             }),
             max_block_log2: 6,
+            sb256_min_height: 720,
+            partition_early_exit: Levels::all(i > 0),
             none_breakout: Levels::all(0),
             breakout_area: Levels::all(255),
             leaf_reuse: Levels::by_frame(match i {
@@ -85,6 +93,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             ref_intra_margin: 255,
             ext_partitions: if i < 4 { 1 } else { 0 },
             ext_three_way_margin: if i < 4 { 4 } else { 0 },
+            ext_four_way_margin: 0,
             intra_modes: match i {
                 0 => Levels::all(12),
                 1..=3 => Levels::all(10),

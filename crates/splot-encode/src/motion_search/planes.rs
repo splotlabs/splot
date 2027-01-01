@@ -526,25 +526,30 @@ impl<T: ReconSample> SearchPlanes<T> {
         let (source, stride) = self.source_at(block)?;
         if let Some(((pred, pred_stride), phase)) =
             self.bilinear_samples(ref_frame, block, mv, View::Search)
-            && (phase == (0, 0) || width <= 64)
         {
             let decimate = step == 2 && height >= 16 && height.is_multiple_of(2);
             let step = if decimate { 2 } else { 1 };
-            let dims = BlockDims::new(width, height / step).map_err(TileWriterError::Kernel)?;
-            let sad = if phase == (0, 0) {
-                let rows = (pred, pred_stride * step);
-                u64::from(block_sad(self.backend, (source, stride * step), rows, dims))
-                    * step as u64
-            } else {
-                fast_bilinear_sad(
-                    self.backend,
-                    (source, stride),
-                    (pred, pred_stride),
-                    dims,
-                    phase,
-                    step,
-                )
-            };
+            let mut sad = 0u64;
+            for col in (0..width).step_by(64) {
+                let strip_w = (width - col).min(64);
+                let dims =
+                    BlockDims::new(strip_w, height / step).map_err(TileWriterError::Kernel)?;
+                let (s_col, p_col) = (&source[col..], &pred[col..]);
+                sad += if phase == (0, 0) {
+                    let rows = (p_col, pred_stride * step);
+                    u64::from(block_sad(self.backend, (s_col, stride * step), rows, dims))
+                        * step as u64
+                } else {
+                    fast_bilinear_sad(
+                        self.backend,
+                        (s_col, stride),
+                        (p_col, pred_stride),
+                        dims,
+                        phase,
+                        step,
+                    )
+                };
+            }
             if decimate && sad == 0 {
                 return self.vector_sad(decoded, ref_frame, block, mv, 1);
             }
@@ -571,8 +576,8 @@ impl<T: ReconSample> SearchPlanes<T> {
     }
 
     /// [`Self::vector_sad`] half a sample before and after the whole-sample
-    /// vector `mv`, above and below it if `vertical`. `None` past the padding,
-    /// for a block wider than 64, and for a sum of 0 that needs all rows.
+    /// vector `mv`, above and below it if `vertical`. `None` past the padding
+    /// and for a sum of 0 that needs all rows.
     pub(super) fn half_sads(
         &self,
         ref_frame: usize,
@@ -582,9 +587,6 @@ impl<T: ReconSample> SearchPlanes<T> {
         step: usize,
     ) -> Option<[u64; 2]> {
         let (left, top, width, height) = block;
-        if width > 64 {
-            return None;
-        }
         let (source, stride) = self.source_at(block).ok()?;
         let (across, down) = (usize::from(!vertical), usize::from(vertical));
         let first = (mv.col / FULL - across as i32, mv.row / FULL - down as i32);
@@ -592,16 +594,22 @@ impl<T: ReconSample> SearchPlanes<T> {
         let (pred, pred_stride) = self.samples_at(ref_frame, first, window, View::Search)?;
         let decimate = step == 2 && height >= 16 && height.is_multiple_of(2);
         let step = if decimate { 2 } else { 1 };
-        let dims = BlockDims::new(width, height / step).ok()?;
         let beside = if vertical { pred_stride } else { 1 };
-        let sads = half_sample_sads(
-            self.backend,
-            (source, stride),
-            (pred, pred_stride),
-            dims,
-            beside,
-            step,
-        );
+        let mut sads = [0u64; 2];
+        for col in (0..width).step_by(64) {
+            let strip_w = (width - col).min(64);
+            let dims = BlockDims::new(strip_w, height / step).ok()?;
+            let part = half_sample_sads(
+                self.backend,
+                (&source[col..], stride),
+                (&pred[col..], pred_stride),
+                dims,
+                beside,
+                step,
+            );
+            sads[0] += part[0];
+            sads[1] += part[1];
+        }
         (!(decimate && sads.contains(&0))).then_some(sads)
     }
 

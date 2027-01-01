@@ -82,7 +82,10 @@ fn request(frames: usize, kind: BlockEvidenceKind) -> BlockEvidenceRequest {
 pub(super) fn block_sizes(units: &[Vec<u8>]) -> Vec<(usize, usize)> {
     evidence(units, request(units.len(), BlockEvidenceKind::Blocks))
         .iter()
-        .filter(|record| matches!(record.data, BlockEvidenceData::Block(_)))
+        .filter(|record| {
+            record.id.tree != splot_decode::encoder_syntax::BlockEvidenceTree::Chroma
+                && matches!(record.data, BlockEvidenceData::Block(_))
+        })
         .map(|record| (record.id.coded.width(), record.id.coded.height()))
         .collect()
 }

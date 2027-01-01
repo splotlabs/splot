@@ -25,8 +25,10 @@ use intra::{
     IntraRates, PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
     score_intra_modes, try_intrabc_leaf, widen_intra_modes,
 };
-pub(crate) use partition::FastSplitMask;
-use partition::{FastLevels, guide_levels, select_fast_levels};
+use partition::{FastLevels, NodeKey, guide_levels, node_key, select_fast_levels};
+pub(crate) use partition::{
+    FastSplitMask, ShapeCosts, allows_none_breakout, region_rescue_candidate,
+};
 pub(crate) use residual_model::kernel_gain_bounds;
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
@@ -216,62 +218,6 @@ pub(crate) fn clamp_aq_lambda(
     let pre = clamp_at(pre_qindex, lambda_log2 - seg_lambda_log2);
     let post = clamp_at(block_qindex, lambda_log2);
     (post, post - pre)
-}
-
-/// The row and column of a node in 4x4 units, its width and its height.
-type NodeKey = (usize, usize, usize, usize);
-
-/// The least cost that a first search completed at each node, by [`node_key`],
-/// and for each shape there; a chroma tree has none.
-#[derive(Default, Clone)]
-pub(crate) struct ShapeCosts {
-    costs: FastMap<(NodeKey, Option<Partition>), u128>,
-    /// How much more than the best shape of its node a shape may cost, in
-    /// percent.
-    margin: u8,
-}
-
-impl ShapeCosts {
-    pub(crate) fn new(margin: u8) -> Self {
-        let costs = FastMap::default();
-        Self { costs, margin }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.costs.clear();
-    }
-
-    /// Adds the costs of `other`.
-    pub(crate) fn extend(&mut self, other: &Self) {
-        for (&at, &cost) in &other.costs {
-            self.lower(at, cost);
-        }
-    }
-
-    fn lower(&mut self, at: (NodeKey, Option<Partition>), cost: u128) {
-        let least = self.costs.entry(at).or_insert(cost);
-        *least = cost.min(*least);
-    }
-
-    /// The most that a shape may cost beside one of cost `best`.
-    fn most(&self, best: u128) -> u128 {
-        best * (100 + u128::from(self.margin)) / 100
-    }
-
-    pub(crate) fn record(&mut self, node: PartitionNode, shape: Partition, cost: u128) {
-        if let (false, Ok(key)) = (node.is_chroma_part(), node_key(node)) {
-            self.lower((key, None), cost);
-            self.lower((key, Some(shape)), cost);
-        }
-    }
-
-    /// Whether the margin admits `shape` at `node`; a node that the first
-    /// search has no cost for admits every shape.
-    pub(crate) fn admits(&self, node: PartitionNode, shape: Partition) -> bool {
-        let key = node_key(node).ok().filter(|_| !node.is_chroma_part());
-        let cost = |shape| self.costs.get(&(key?, shape)).copied();
-        cost(None).is_none_or(|best| cost(Some(shape)).is_some_and(|cost| cost <= self.most(best)))
-    }
 }
 
 /// The coder of the search of preset `guide` in the superblock of `coder`.
@@ -692,46 +638,41 @@ fn write_fast_node(
     }
     walk.write_partition_with_options(node, options, partition)?;
     if partition != Partition::None && walk.syntax.codes_region_type(node, partition)? {
+        let intra_region = state.inputs.preset.extended_sdp > 0
+            && state.inputs.level < 3
+            && partition::should_use_intra_region(
+                walk.syntax,
+                state.coder,
+                node,
+                partition,
+                (state.inputs.motion, state.inputs.open_loop),
+                state.lambda,
+                state.inputs.preset,
+            );
         walk.syntax
-            .write_region_type(node, partition, false, walk.sink.as_dyn())?;
+            .write_region_type(node, partition, intra_region, walk.sink.as_dyn())?;
+        if intra_region {
+            let (luma_calls, chroma_node) = walk.syntax.region_children(node, partition)?;
+            let mut luma = Vec::with_capacity(usize::from(state.record) * luma_calls.len());
+            for call in luma_calls {
+                if let Some(child) = write_fast_node(walk, state, call, false)? {
+                    luma.push(child);
+                }
+            }
+            let chroma = write_fast_leaf(walk, state, chroma_node, true)?;
+            return Ok(match (state.record, chroma) {
+                (true, Some(choice)) => Some(PartitionTree::Region {
+                    kind: partition,
+                    luma,
+                    chroma: Box::new(choice),
+                }),
+                _ => None,
+            });
+        }
     }
 
     if partition == Partition::None {
-        let leaf = walk.syntax.leaf(node)?;
-        let is_screen =
-            state.inputs.preset.palette || state.inputs.preset.fsc || state.coder.intrabc.is_some();
-        let tries = is_screen || state.inputs.level == 2 && walk.syntax.inter_frame();
-        let mut trials = Vec::new();
-        let mut choice = choose_leaf_candidates(
-            walk.syntax,
-            state.coder,
-            state.lambda,
-            state.inputs,
-            &leaf,
-            (tries && !is_chroma_sdp).then_some(&mut trials),
-        )?;
-        if trials.len() >= 2 {
-            choice = pick_tried_leaf(walk.syntax, state, node, &leaf, &trials, choice)?;
-        }
-        let (lw, lh) = leaf.dimensions()?;
-        if !is_chroma_sdp
-            && choice.inter_pred().is_none()
-            && let Some(out) = state.intra_leaves.as_deref_mut()
-        {
-            out.push((leaf.col4() * 4, leaf.row4() * 4, lw, lh));
-        }
-        crate::tile_writer::ResidualCoder::start_leaf(state.coder, &leaf)?;
-        let tree = if state.record {
-            let mut recording = state.decisions.recorder(state.coder);
-            walk.write_leaf(&leaf, choice, &mut recording, 0..3)?;
-            Some(PartitionTree::Leaf(choice))
-        } else {
-            state.decisions.record_leaf(&choice);
-            walk.write_leaf_into(&leaf, choice, state.coder, 0..3, state.blocks)?;
-            None
-        };
-        state.coder.set_quantizer(state.coder.qindex, state.lambda);
-        return Ok(tree);
+        return Ok(write_fast_leaf(walk, state, node, is_chroma_sdp)?.map(PartitionTree::Leaf));
     }
 
     let calls = walk.syntax.children(node, partition)?;
@@ -753,9 +694,47 @@ fn write_fast_node(
     Ok(None)
 }
 
-fn node_key(node: PartitionNode) -> crate::tile_writer::Result<NodeKey> {
-    let (w, h) = node.dimensions()?;
-    Ok((node.row4(), node.col4(), w, h))
+fn write_fast_leaf(
+    walk: &mut Walk<'_>,
+    state: &mut SinglePassWalk<'_, '_>,
+    node: PartitionNode,
+    is_chroma_sdp: bool,
+) -> crate::tile_writer::Result<Option<LeafChoice>> {
+    let leaf = walk.syntax.leaf(node)?;
+    let is_screen =
+        state.inputs.preset.palette || state.inputs.preset.fsc || state.coder.intrabc.is_some();
+    let tries = is_screen || state.inputs.level == 2 && walk.syntax.inter_frame();
+    let mut trials = Vec::new();
+    let mut choice = choose_leaf_candidates(
+        walk.syntax,
+        state.coder,
+        state.lambda,
+        state.inputs,
+        &leaf,
+        (tries && !is_chroma_sdp).then_some(&mut trials),
+    )?;
+    if trials.len() >= 2 {
+        choice = pick_tried_leaf(walk.syntax, state, node, &leaf, &trials, choice)?;
+    }
+    let (lw, lh) = leaf.dimensions()?;
+    if !is_chroma_sdp
+        && choice.inter_pred().is_none()
+        && let Some(out) = state.intra_leaves.as_deref_mut()
+    {
+        out.push((leaf.col4() * 4, leaf.row4() * 4, lw, lh));
+    }
+    crate::tile_writer::ResidualCoder::start_leaf(state.coder, &leaf)?;
+    let out = if state.record {
+        let mut recording = state.decisions.recorder(state.coder);
+        walk.write_leaf(&leaf, choice, &mut recording, 0..3)?;
+        Some(choice)
+    } else {
+        state.decisions.record_leaf(&choice);
+        walk.write_leaf_into(&leaf, choice, state.coder, 0..3, state.blocks)?;
+        None
+    };
+    state.coder.set_quantizer(state.coder.qindex, state.lambda);
+    Ok(out)
 }
 
 /// The part of the lambda that prices the screen candidates of an intra frame
@@ -2392,5 +2371,27 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
 
     fn traces(&self) -> bool {
         self.coder.trace.is_some()
+    }
+
+    fn is_chroma_node(&self, node: Self::Node) -> bool {
+        node.is_chroma_part()
+    }
+
+    fn samples(&self) -> Option<&crate::encoder_syntax::Samples> {
+        Some(&self.syntax.samples)
+    }
+
+    fn region_rescue_candidate(
+        &self,
+        node: Self::Node,
+        _partition: Partition,
+        split: Option<(&PartitionTree, RdCost)>,
+        lambda: Lambda,
+    ) -> bool {
+        partition::region_rescue_candidate(self.syntax, self.coder.subsampling, node, split, lambda)
+    }
+
+    fn allows_none_breakout(&self, node: Self::Node) -> bool {
+        partition::allows_none_breakout(self.inputs.open_loop, node)
     }
 }

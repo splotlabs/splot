@@ -303,6 +303,16 @@ impl Ranges {
     }
 }
 
+/// Aggregated open-loop SAD and motion-spread statistics for a `64x64`,
+/// `128x128`, or `256x256` region from [`FrameMotion::blocks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegionMotion {
+    pub(crate) sum_sad: u64,
+    pub(crate) max_child_sad: u32,
+    pub(crate) min_child_sad: u32,
+    pub(crate) max_mv_l1_spread: u32,
+}
+
 /// The best vector and SAD of every 8x8, 16x16, 32x32 and 64x64 block of a
 /// frame against one reference.
 pub(crate) struct FrameMotion {
@@ -366,6 +376,63 @@ impl FrameMotion {
             }
         });
         [best, median, top_left]
+    }
+
+    /// Aggregates SAD and `L1` vector spread across the `64x64` superblocks
+    /// inside `(x, y, side)` for `side` in `[64, 128, 256]`. Returns `None` if
+    /// `(x, y)` is outside the frame grid, unaligned to `64`, or any covered
+    /// cell has `sad == u32::MAX`.
+    pub(crate) fn region_stats(&self, (x, y, side): (usize, usize, usize)) -> Option<RegionMotion> {
+        if self.sb_cols == 0
+            || !matches!(side, 64 | 128 | 256)
+            || !x.is_multiple_of(SB)
+            || !y.is_multiple_of(SB)
+        {
+            return None;
+        }
+        let (cols, sbs) = self.blocks(3);
+        let rows = sbs.len() / cols;
+        let (c0, r0) = (x / SB, y / SB);
+        if c0 >= cols || r0 >= rows {
+            return None;
+        }
+        let span = side / SB;
+        let (c1, r1) = ((c0 + span).min(cols), (r0 + span).min(rows));
+        let mut mvs = [[0i16; 2]; 16];
+        let mut count = 0usize;
+        let mut sum_sad = 0u64;
+        let mut max_child_sad = 0u32;
+        let mut min_child_sad = u32::MAX;
+        for r in r0..r1 {
+            for c in c0..c1 {
+                let m = sbs[r * cols + c];
+                if m.sad == u32::MAX {
+                    return None;
+                }
+                sum_sad += u64::from(m.sad);
+                max_child_sad = max_child_sad.max(m.sad);
+                min_child_sad = min_child_sad.min(m.sad);
+                mvs[count] = m.mv;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let mut max_mv_l1_spread = 0u32;
+        for i in 0..count {
+            for j in i + 1..count {
+                let dx = i32::from(mvs[i][0]).abs_diff(i32::from(mvs[j][0]));
+                let dy = i32::from(mvs[i][1]).abs_diff(i32::from(mvs[j][1]));
+                max_mv_l1_spread = max_mv_l1_spread.max(dx + dy);
+            }
+        }
+        Some(RegionMotion {
+            sum_sad,
+            max_child_sad,
+            min_child_sad,
+            max_mv_l1_spread,
+        })
     }
 }
 
@@ -1098,5 +1165,32 @@ pub(crate) mod tests {
         assert_eq!(top_left.unwrap().mv, [0, 0]);
         assert_eq!(best.unwrap().mv, [0, 0]);
         assert_eq!(median.unwrap().mv, [8, 4]);
+    }
+
+    #[test]
+    fn region_stats_reports_spread_extremes_and_consensus() {
+        let field = FrameMotion::from_fn((4, 4), |size, col, row| {
+            if size < 3 {
+                return Motion::NONE;
+            }
+            let outlier = col == 3 && row == 3;
+            Motion {
+                sad: if outlier {
+                    900
+                } else {
+                    100 + (col + row) as u32
+                },
+                mv: if outlier { [40, -24] } else { [4, 2] },
+            }
+        });
+        assert!(field.region_stats((256, 0, 64)).is_none());
+        assert!(field.region_stats((0, 0, 32)).is_none());
+        let top_left = field.region_stats((0, 0, 128)).unwrap();
+        assert_eq!(top_left.max_mv_l1_spread, 0);
+        assert_eq!(top_left.sum_sad, 404);
+        let full = field.region_stats((0, 0, 256)).unwrap();
+        assert_eq!(full.min_child_sad, 100);
+        assert_eq!(full.max_child_sad, 900);
+        assert_eq!(full.max_mv_l1_spread, 62);
     }
 }

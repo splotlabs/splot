@@ -63,12 +63,13 @@ pub(crate) fn stripes(mode: IntraMode, angle_delta: i8) -> Vec<u16> {
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
-const TOOL_ROWS: [(&str, [&str; 5]); 86] = [
+const TOOL_ROWS: [(&str, [&str; 5]); 87] = [
     (
         "min_block_log2",
         ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
     ),
     ("max_block_log2", ["7", "6", "6", "6", "6"]),
+    ("sdp_chroma_search", ["0"; 5]),
     (
         "pd_window",
         ["3,2,1,2", "2,2,1,2", "2,2,1,2", "2,2,1,2", "1"],
@@ -199,7 +200,8 @@ const TOOL_ROWS: [(&str, [&str; 5]); 86] = [
 
 /// [`TOOL_ROWS`] overrides for preset 5 so Pass-1 p5 golden tests stay decoupled
 /// from production `PRESETS[5]` ladder tuning.
-const P5_TOOL_OVERRIDES: [(&str, &str); 52] = [
+const P5_TOOL_OVERRIDES: [(&str, &str); 53] = [
+    ("sdp_chroma_search", "0"),
     ("min_block_log2", "2"),
     ("fast_partition", "0"),
     ("intra_gate", "255"),

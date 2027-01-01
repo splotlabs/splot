@@ -75,29 +75,67 @@ struct Palettes {
 struct Node {
     cost: f32,
     partition: Partition,
-    /// The reference whose samples give the block its cost as one leaf.
-    reference: Option<usize>,
+    /// The reference whose samples give the block its cost as one leaf, or `-1`.
+    reference: i8,
 }
 
-/// The cheapest luma tree of halves of a 64x64 superblock.
+/// The cheapest luma tree of a `64x64`, `128x128`, or `256x256` superblock.
 pub(crate) struct ScreenTree {
     origin: (usize, usize),
-    /// One slot for each block that halves reach.
+    sb_side: usize,
+    /// 1024-slot storage per `64x64` quadrant followed by 25 slots for `> 64` nodes.
     nodes: Vec<Option<Node>>,
 }
 
 impl ScreenTree {
-    /// The slot of a block: the places of its columns and of its rows in the
-    /// binary trees over 64 samples.
-    fn slot(&self, (x, y, w, h): LumaRect) -> usize {
-        (MAX_SIDE + y - self.origin.1) / h * 32 + (MAX_SIDE + x - self.origin.0) / w
+    fn top_slot(&self, (x, y, width, height): LumaRect) -> Option<usize> {
+        let (dx, dy) = (x.checked_sub(self.origin.0)?, y.checked_sub(self.origin.1)?);
+        if dx >= self.sb_side || dy >= self.sb_side || width.max(height) <= MAX_SIDE {
+            return None;
+        }
+        let quads = self.sb_side / MAX_SIDE;
+        let base = quads * quads * 1024;
+        let idx = match (width, height) {
+            (256, 256) if dx == 0 && dy == 0 => 0,
+            (256, 128) => 1 + (dy >> 7),
+            (128, 256) => 3 + (dx >> 7),
+            (128, 128) => 5 + ((dy >> 7) << 1) + (dx >> 7),
+            (128, 64) => 9 + ((dy >> 6) << 1) + (dx >> 7),
+            (64, 128) => 17 + ((dy >> 7) << 2) + (dx >> 6),
+            _ => return None,
+        };
+        Some(base + idx)
+    }
+
+    fn slot(&self, rect: LumaRect) -> Option<usize> {
+        let (x, y, width, height) = rect;
+        if width.max(height) > MAX_SIDE {
+            return self.top_slot(rect);
+        }
+        let (dx, dy) = (x.checked_sub(self.origin.0)?, y.checked_sub(self.origin.1)?);
+        if dx >= self.sb_side || dy >= self.sb_side {
+            return None;
+        }
+        let quadrant = (dy >> 6) * (self.sb_side >> 6) + (dx >> 6);
+        let local = (MAX_SIDE + (dy & 63)) / height * 32 + (MAX_SIDE + (dx & 63)) / width;
+        Some(quadrant * 1024 + local)
+    }
+
+    fn node(&self, rect: LumaRect) -> Option<Node> {
+        self.slot(rect)
+            .and_then(|s| self.nodes.get(s).copied().flatten())
+    }
+
+    fn set_node(&mut self, rect: LumaRect, node: Node) {
+        if let Some(slot) = self.slot(rect).and_then(|s| self.nodes.get_mut(s)) {
+            *slot = Some(node);
+        }
     }
 
     /// The partition of the luma tree at `node`.
     pub(crate) fn partition(&self, node: PartitionNode) -> Partition {
-        let (w, h) = node.dimensions().unwrap_or((MAX_SIDE, MAX_SIDE));
-        let slot = self.slot((node.col4() * 4, node.row4() * 4, w, h));
-        let found = self.nodes.get(slot).copied().flatten();
+        let (w, h) = node.dimensions().unwrap_or((self.sb_side, self.sb_side));
+        let found = self.node((node.col4() * 4, node.row4() * 4, w, h));
         found.map_or(Partition::None, |found| found.partition)
     }
 
@@ -105,9 +143,9 @@ impl ScreenTree {
     /// The leaf has to search it: another reference can have a lower SAD where
     /// only a line of text is wrong, or at a vector that is no candidate.
     pub(crate) fn reference(&self, rect: LumaRect) -> u16 {
-        let node = self.nodes.get(self.slot(rect)).copied().flatten();
-        node.filter(|node| node.partition == Partition::None)
-            .and_then(|node| 1u16.checked_shl(node.reference? as u32))
+        self.node(rect)
+            .filter(|node| node.partition == Partition::None && node.reference >= 0)
+            .and_then(|node| 1u16.checked_shl(node.reference as u32))
             .unwrap_or(0)
     }
 
@@ -127,11 +165,14 @@ impl ScreenTree {
             let corner = (origin.0, origin.1, 8, 8);
             syntax.inter_frame() && motion.readable(STILL, corner).is_some()
         });
+        let (sb_side, sb_h) = root.dimensions()?;
         if coder.lossless
             || !(preset.palette || preset.fsc)
             || preset.pd_window.at(context) > 0
             || syntax.inter_frame() != motion.is_some()
-            || root.dimensions()? != (MAX_SIDE, MAX_SIDE)
+            || sb_side != sb_h
+            || sb_side > (1usize << preset.max_block_log2)
+            || !matches!(sb_side, 64 | 128 | 256)
         {
             return Ok(None);
         }
@@ -148,6 +189,8 @@ impl ScreenTree {
             None => 100,
         };
         let lambda = coder.lambda.with_scale_pct(lambda_pct);
+        let quads = sb_side / MAX_SIDE;
+        let top_len = usize::from(sb_side > MAX_SIDE) * 25;
         let mut search = Search {
             pass: Pass::new(buffers, syntax, lambda, (preset, context)),
             motion,
@@ -156,10 +199,11 @@ impl ScreenTree {
             palettes: preset.palette.then_some(palettes),
             tree: ScreenTree {
                 origin,
-                nodes: vec![None; 1024],
+                sb_side,
+                nodes: vec![None; quads * quads * 1024 + top_len],
             },
         };
-        search.luma((origin.0, origin.1, MAX_SIDE, MAX_SIDE))?;
+        search.luma((origin.0, origin.1, sb_side, sb_side))?;
         Ok(Some(search.tree))
     }
 }
@@ -184,8 +228,7 @@ impl Search<'_> {
         if self.outside(rect) {
             return Ok(0.0);
         }
-        let slot = self.tree.slot(rect);
-        if let Some(node) = self.tree.nodes[slot] {
+        if let Some(node) = self.tree.node(rect) {
             return Ok(node.cost);
         }
         let (x, y, w, h) = rect;
@@ -193,10 +236,11 @@ impl Search<'_> {
         let mut best = Node {
             cost: f32::MAX,
             partition: Partition::None,
-            reference: None,
+            reference: -1,
         };
         let mut exact = false;
-        if fits && w.max(h) <= self.pass.max_side {
+        let small = w.max(h) <= MAX_SIDE;
+        if fits && w.max(h) <= self.pass.max_side && (small || (w == h && self.motion.is_some())) {
             if let Some(motion) = self.motion {
                 (best, exact) = self.inter_leaf(rect, motion)?;
             } else {
@@ -205,7 +249,18 @@ impl Search<'_> {
             best.cost += PARTITION_COST;
         }
         let divisible = !exact && best.cost > WHOLE_COST;
-        if divisible && self.motion.is_some() {
+        if divisible && w != h && !small {
+            let partition = if w > h {
+                Partition::Vert
+            } else {
+                Partition::Horz
+            };
+            let [first, second] = halves(rect, partition);
+            let cost = PARTITION_COST + self.luma(first)? + self.luma(second)?;
+            if cost < best.cost {
+                (best.cost, best.partition) = (cost, partition);
+            }
+        } else if divisible && (self.motion.is_some() || (!small && w == h)) {
             self.quadrants(rect, &mut best)?;
         } else if divisible {
             for partition in [Partition::Horz, Partition::Vert] {
@@ -223,13 +278,14 @@ impl Search<'_> {
                 }
             }
         }
-        self.tree.nodes[slot] = Some(best);
+        self.tree.set_node(rect, best);
         Ok(best.cost)
     }
 
     /// Makes the quadrants of the square `rect` its partition when they cost less
-    /// than `best`: halves of halves, and first the cut that a right frame edge
-    /// implies. Rectangles gave up to 2.3 times the work of the squares.
+    /// than `best`: halves of halves (`<= 64`) or `Split` (`> 64`), and first the
+    /// cut that a right frame edge implies. Rectangles gave up to 2.3 times the
+    /// work of the squares.
     fn quadrants(&mut self, rect: LumaRect, best: &mut Node) -> Costed<()> {
         let (x, y, w, h) = rect;
         let half = w / 2;
@@ -243,22 +299,46 @@ impl Search<'_> {
             }
         }
         if cost < best.cost {
-            let (first, second) = if self.outside((x + half, y, half, h)) {
-                (Partition::Vert, Partition::Horz)
+            if w > MAX_SIDE {
+                (best.cost, best.partition) = (cost, Partition::Split);
             } else {
-                (Partition::Horz, Partition::Vert)
-            };
-            (best.cost, best.partition) = (cost, first);
-            for part in halves(rect, first) {
-                let slot = self.tree.slot(part);
-                self.tree.nodes[slot] = Some(Node {
-                    cost: cost / 2.0,
-                    partition: second,
-                    reference: None,
-                });
+                let (first, second) = if self.outside((x + half, y, half, h)) {
+                    (Partition::Vert, Partition::Horz)
+                } else {
+                    (Partition::Horz, Partition::Vert)
+                };
+                (best.cost, best.partition) = (cost, first);
+                for part in halves(rect, first) {
+                    self.tree.set_node(
+                        part,
+                        Node {
+                            cost: cost / 2.0,
+                            partition: second,
+                            reference: -1,
+                        },
+                    );
+                }
             }
         }
         Ok(())
+    }
+
+    /// Summed inter residual cost across `rect` (by `64x64` parts above `64`).
+    fn whole_residual(
+        &mut self,
+        rect: LumaRect,
+        vector: (&MotionSearch, WholeVector),
+    ) -> Costed<(f32, bool)> {
+        if rect.2.max(rect.3) <= MAX_SIDE {
+            return self.residual(rect, Some(vector));
+        }
+        let (mut total, mut exact) = (0.0f32, true);
+        for part in self.pass.parts(rect) {
+            let (cost, part_exact) = self.residual(part, Some(vector))?;
+            total += cost;
+            exact &= part_exact;
+        }
+        Ok((total, exact))
     }
 
     /// `rect` as one leaf of an inter frame, and whether a vector predicts it so
@@ -268,36 +348,39 @@ impl Search<'_> {
         let mut best = Node {
             cost: f32::MAX,
             partition: Partition::None,
-            reference: None,
+            reference: -1,
         };
         if let Some(zero) = motion.readable(STILL, rect) {
-            let (cost, exact) = self.residual(rect, Some((motion, zero)))?;
-            (best.cost, best.reference) = (cost + ZERO_COST, Some(0));
+            let (cost, exact) = self.whole_residual(rect, (motion, zero))?;
+            (best.cost, best.reference) = (cost + ZERO_COST, 0);
             if exact {
                 return Ok((best, true));
             }
         }
         if let Some((moved, _)) = motion.open_loop_vectors(rect, 0) {
-            let cost = MOVED_COST + self.residual(rect, Some((motion, moved)))?.0;
+            let cost = MOVED_COST + self.whole_residual(rect, (motion, moved))?.0;
             if cost < best.cost {
-                (best.cost, best.reference) = (cost, Some(moved.0));
+                (best.cost, best.reference) = (cost, moved.0 as i8);
             }
         }
-        if best.cost > MOVED_COST + PARTITION_COST
-            && let Some((vector, ..)) = motion.hash_search_cost(0, rect, MotionVector::default())
-            && let Some(moved) = motion.readable((0, vector), rect)
-        {
-            let (cost, exact) = self.residual(rect, Some((motion, moved)))?;
-            if MOVED_COST + cost < best.cost {
-                (best.cost, best.reference) = (MOVED_COST + cost, Some(0));
+        if rect.2.max(rect.3) <= MAX_SIDE {
+            if best.cost > MOVED_COST + PARTITION_COST
+                && let Some((vector, ..)) =
+                    motion.hash_search_cost(0, rect, MotionVector::default())
+                && let Some(moved) = motion.readable((0, vector), rect)
+            {
+                let (cost, exact) = self.residual(rect, Some((motion, moved)))?;
+                if MOVED_COST + cost < best.cost {
+                    (best.cost, best.reference) = (MOVED_COST + cost, 0);
+                }
+                if exact {
+                    return Ok((best, true));
+                }
             }
-            if exact {
-                return Ok((best, true));
+            let intra = INTER_FRAME_COST + self.leaf(rect)?;
+            if intra < best.cost {
+                (best.cost, best.reference) = (intra, -1);
             }
-        }
-        let intra = INTER_FRAME_COST + self.leaf(rect)?;
-        if intra < best.cost {
-            (best.cost, best.reference) = (intra, None);
         }
         Ok((best, false))
     }
@@ -746,5 +829,74 @@ mod tests {
             coded.unwrap().temporal_unit.len()
         });
         assert!(4 * single_pass <= 5 * searched, "{single_pass} {searched}");
+    }
+
+    #[test]
+    fn screen_tree_slots_and_large_intra_split_follow_av2() {
+        let mut tree = ScreenTree {
+            origin: (256, 0),
+            sb_side: 256,
+            nodes: vec![None; 16 * 1024 + 25],
+        };
+        let top_rects = [
+            (256, 0, 256, 256),
+            (256, 0, 256, 128),
+            (256, 128, 256, 128),
+            (256, 0, 128, 256),
+            (384, 0, 128, 256),
+            (256, 0, 128, 128),
+            (384, 0, 128, 128),
+            (256, 128, 128, 128),
+            (384, 128, 128, 128),
+            (256, 0, 128, 64),
+            (384, 0, 128, 64),
+            (256, 64, 128, 64),
+            (384, 64, 128, 64),
+            (256, 128, 128, 64),
+            (384, 128, 128, 64),
+            (256, 192, 128, 64),
+            (384, 192, 128, 64),
+            (256, 0, 64, 128),
+            (320, 0, 64, 128),
+            (384, 0, 64, 128),
+            (448, 0, 64, 128),
+            (256, 128, 64, 128),
+            (320, 128, 64, 128),
+            (384, 128, 64, 128),
+            (448, 128, 64, 128),
+        ];
+        let mut slots: Vec<usize> = top_rects
+            .iter()
+            .map(|&rect| tree.slot(rect).unwrap())
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), 25);
+        tree.set_node(
+            (384, 64, 64, 64),
+            Node {
+                cost: 12.0,
+                partition: Partition::Horz,
+                reference: 1,
+            },
+        );
+        assert_eq!(tree.reference((384, 64, 64, 64)), 0);
+
+        let mut cfg = Config::new(128, 128);
+        cfg.content_class = crate::config::ContentClass::Screen;
+        let preset = PresetParams {
+            max_block_log2: 8,
+            sb256_min_height: 64,
+            ..SCREEN_PRESETS[8]
+        };
+        let luma = (0..128 * 128).map(|i| text(i % 128, i / 128)).collect();
+        let chroma = vec![128; 64 * 64];
+        let source = SourceFrame::new(&cfg, 0, [luma, chroma.clone(), chroma]).unwrap();
+        let mut coder = IntraFrameCoder::with_preset(&cfg, &preset).unwrap();
+        let coded = coder
+            .encode_frame(&source, &plan(0, cfg.keyint), 100)
+            .unwrap();
+        let decoded = crate::test_support::decode(&coded.temporal_unit);
+        assert_eq!(decoded.len(), 128 * 128 * 3 / 2);
     }
 }

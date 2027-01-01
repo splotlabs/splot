@@ -310,6 +310,7 @@ fn cdef_codes_the_searched_index_of_large_leaves() {
             ("cdef_pairs", "16"),
             ("fast_filter_search", "0"),
             ("cdef_on_skip_mode", on_skip),
+            ("sdp_chroma_search", "0"),
         ];
         let (_, counts) = encode_stream_with_counts(case, 5, 1, &overrides);
         assert_eq!(counts.cdef_changed, 0, "mode {on_skip}: {counts:?}");
