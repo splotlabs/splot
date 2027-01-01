@@ -251,37 +251,52 @@ fn narrow_row_and_kernel_vectors_match_scalar_oracle() {
         if !prepared {
             continue;
         }
-        let mut output = vec![0u8; width * height];
-        for first in (0..height).step_by(4) {
-            let end = (first + 4).min(height);
-            let done = luma.filter_cell_rows(
-                test_backend(),
-                &mut output[first * width..],
-                width,
-                (first, end, first),
-                width,
-                layout,
-                &FlatChunks::new(),
-            );
-            assert!(case != 1 || done == width);
-            let filter = super::super::WienerNsLumaFilter {
-                width: done,
-                height: end - first,
-                output_stride: width,
-                bit_depth: crate::BitDepth::Eight,
-                coeffs_by_class: &coeffs,
-            };
-            let win_rows: Vec<&[u16]> =
-                rows[first..end + 2 * r].iter().map(Vec::as_slice).collect();
-            let mut want = vec![0u16; (end - first) * width];
-            let cell_slice = match layout {
-                LumaSubclassLayout::Cells { values, cols } => Some(&values[(first / 4) * cols..]),
-                LumaSubclassLayout::Uniform => None,
-            };
-            super::super::tests::reference_luma(&mut want, &filter, cell_slice, &win_rows);
-            assert!((0..end - first).all(|row| (0..done).all(|col| u16::from(
-                output[(first + row) * width + col]
-            ) == want[row * width + col])));
+        let mut backends = vec![test_backend()];
+        #[cfg(target_arch = "x86_64")]
+        if let Some(avx512) = crate::wide_kernels::test_support::avx512_backend() {
+            backends.push(avx512);
+        }
+        for backend in backends {
+            let mut output = vec![0u8; width * height];
+            let (mut flat, empty_flat) = (FlatChunks::new(), FlatChunks::new());
+            for first in (0..height).step_by(4) {
+                let end = (first + 4).min(height);
+                let win_rows: Vec<&[u16]> =
+                    rows[first..end + 2 * r].iter().map(Vec::as_slice).collect();
+                if case >= 16 {
+                    flat.update(backend, &win_rows, first, width);
+                }
+                let done = luma.filter_cell_rows(
+                    backend,
+                    &mut output[first * width..],
+                    width,
+                    (first, end, first),
+                    width,
+                    layout,
+                    if case >= 16 { &flat } else { &empty_flat },
+                );
+                assert!(case != 1 || done == width);
+                let filter = super::super::WienerNsLumaFilter {
+                    width: done,
+                    height: end - first,
+                    output_stride: width,
+                    bit_depth: crate::BitDepth::Eight,
+                    coeffs_by_class: &coeffs,
+                };
+                let mut want = vec![0u16; (end - first) * width];
+                let cell_slice = match layout {
+                    LumaSubclassLayout::Cells { values, cols } => {
+                        Some(&values[(first / 4) * cols..])
+                    }
+                    LumaSubclassLayout::Uniform => None,
+                };
+                super::super::tests::reference_luma(&mut want, &filter, cell_slice, &win_rows);
+                assert!((0..end - first).all(|row| {
+                    (0..done).all(|col| {
+                        u16::from(output[(first + row) * width + col]) == want[row * width + col]
+                    })
+                }));
+            }
         }
     }
 }
