@@ -369,6 +369,7 @@ pub(super) fn halves((x, y, w, h): LumaRect, partition: Partition) -> [LumaRect;
 /// The cost of the DCT or ADST coefficients of a `2^log2_w x 2^log2_h` block in
 /// 1/256 bit, when each costs its energy or [`LEVEL_COST`], whichever is lower,
 /// and the cost of all their energy.
+#[inline]
 pub(super) fn coefficient_cost(
     backend: SimdBackend,
     coeffs: &[i32],
