@@ -238,10 +238,11 @@ pub(super) fn select_fast_levels(
     if fast_md_level >= 2
         && let Some(fields) = open_loop
         && let Some((left, top, side)) = rect
-        && side <= 128
+        && side <= 256
         && !fields.iter().all(Option::is_none)
         && let Some(mask) = fast_first_pass_levels(
             fields,
+            source.0,
             (left, top, side),
             (lambda, depth),
             (preset, context),
@@ -254,10 +255,10 @@ pub(super) fn select_fast_levels(
     Ok(levels.map_or(FastLevels::None, |l| FastLevels::Full(Box::new(l))))
 }
 
-/// The mask from the open-loop SADs of a superblock of at most 128x128 samples:
-/// they end at 64x64, so a larger square splits when one of those does.
+/// The mask from the open-loop SADs of a superblock up to 256x256 samples.
 fn fast_first_pass_levels(
     fields: &[Option<Arc<FrameMotion>>],
+    samples: &Samples,
     (left, top, side): (usize, usize, usize),
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
@@ -267,47 +268,59 @@ fn fast_first_pass_levels(
     let floor_level = preset.hme_depth_floor.at(context);
     let floor_scale = (floor_level > 0).then(|| lambda.qp_scaled(u64::from(floor_level)));
     let mut mask = FastSplitMask::new(left, top);
-    let quarter = side.min(64);
-    let mut any_split = false;
-    for y in (top..top + side).step_by(quarter) {
-        for x in (left..left + side).step_by(quarter) {
-            let (_, _, uniform) = fast_first_pass_square(
-                fields,
-                (x, y, quarter),
-                (min_side, leaf_cost),
-                (floor_level, floor_scale, depth),
-                &mut mask,
-            )?;
-            any_split |= !uniform || quarter <= min_side;
-        }
-    }
-    if quarter < side && any_split {
-        mask.set_split((left, top, side));
-    }
+    let in_frame = |x: usize, y: usize| samples.stores_luma((x, y, 1, 1)).unwrap_or(false);
+    fast_first_pass_square(
+        fields,
+        &in_frame,
+        (left, top, side),
+        (min_side, leaf_cost),
+        (floor_level, floor_scale, depth),
+        &mut mask,
+    )?;
     Some(mask)
 }
 
 fn fast_first_pass_square(
     fields: &[Option<Arc<FrameMotion>>],
+    in_frame: &dyn Fn(usize, usize) -> bool,
     (x, y, s): (usize, usize, usize),
     (min_side, leaf_cost): (usize, u64),
     floor: (u8, Option<u64>, u32),
     mask: &mut FastSplitMask,
 ) -> Option<(u64, u64, bool)> {
-    let size = s.ilog2() as usize - 3;
-    let mut sad = u64::MAX;
-    for field in fields.iter().flatten() {
-        let (stride, blocks) = field.blocks(size);
-        let found = blocks
-            .get((y / s) * stride + x / s)
-            .filter(|_| x / s < stride)?;
-        if found.sad != u32::MAX {
-            sad = sad.min(u64::from(found.sad));
-        }
+    if !in_frame(x, y) {
+        return Some((0, 0, true));
     }
-    let leaf = sad.checked_add(leaf_cost)?;
+    let half = s / 2;
+    let whole = s <= 64 || in_frame(x + half, y + half);
+    let (sad, spread_ok, leaf) = if !whole {
+        (0, false, u64::MAX)
+    } else if s > 64 {
+        let region = fields
+            .iter()
+            .flatten()
+            .filter_map(|field| field.region_stats((x, y, s)))
+            .min_by_key(|region| region.sum_sad)?;
+        (
+            region.sum_sad,
+            region.max_mv_l1_spread <= 4,
+            region.sum_sad.saturating_add(leaf_cost),
+        )
+    } else {
+        let size = s.ilog2() as usize - 3;
+        let mut sad = u64::MAX;
+        for field in fields.iter().flatten() {
+            let (stride, blocks) = field.blocks(size);
+            let found = blocks
+                .get((y / s) * stride + x / s)
+                .filter(|_| x / s < stride)?;
+            if found.sad != u32::MAX {
+                sad = sad.min(u64::from(found.sad));
+            }
+        }
+        (sad, true, sad.checked_add(leaf_cost)?)
+    };
     if s > min_side && s > 8 {
-        let half = s / 2;
         let mut split = 0u64;
         let mut min_child_sad = u64::MAX;
         let mut max_child_sad = 0u64;
@@ -315,6 +328,7 @@ fn fast_first_pass_square(
         for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
             let (child_cost, child_sad, child_uniform) = fast_first_pass_square(
                 fields,
+                in_frame,
                 (x + dx, y + dy, half),
                 (min_side, leaf_cost),
                 floor,
@@ -326,7 +340,9 @@ fn fast_first_pass_square(
             all_uniform &= child_uniform;
         }
         let (floor_level, floor_scale, depth) = floor;
-        let floored = all_uniform
+        let floored = whole
+            && spread_ok
+            && all_uniform
             && floor_scale.is_some_and(|scale| {
                 let samples = u128::from((s * s) as u64);
                 let thresh = (u128::from(scale) * samples) >> (12 + depth);

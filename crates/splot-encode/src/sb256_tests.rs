@@ -201,3 +201,82 @@ fn avm_decodes_forced_256_edge_leaves_like_splot() {
     let avm = avm_decode(&avmdec, &units, (264, 136), BitDepth::Eight, "sb256-edge");
     assert!(avm == recon, "AVM output differs");
 }
+
+fn sb256_moving_object_and_screen_stream(
+    (w, h): (u32, u32),
+    screen: bool,
+    threads: usize,
+) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut cfg = config(w, h, BitDepth::Eight, 8, 120);
+    cfg.threads = splot_parallel::ThreadCount::from(threads);
+    cfg.keyint = core::num::NonZeroU32::new(4).unwrap();
+    cfg.preset_overrides.extend([
+        ("max_block_log2".into(), "8".into()),
+        ("sb256_min_height".into(), "64".into()),
+        ("fast_md".into(), "2".into()),
+        ("pd_window".into(), "0".into()),
+        ("hme_depth_floor".into(), "1".into()),
+    ]);
+    if screen {
+        cfg.content_class = crate::config::ContentClass::Screen;
+        cfg.preset_overrides.push(("intrabc".into(), "true".into()));
+    }
+    let frames = (0usize..4).map(|index| {
+        let mut src = ramp(&cfg);
+        if index > 0 {
+            let sizes = cfg.plane_sizes().unwrap();
+            let mut planes = core::array::from_fn(|p| src.samples()[p].clone());
+            let stride = sizes[0].width();
+            for y in 20..52 {
+                for x in 20..52 {
+                    let shift = (x + index * 9) ^ (y * 5);
+                    planes[0][y * stride + x] = if screen && shift.is_multiple_of(3) {
+                        220
+                    } else {
+                        40 + (shift % 140) as u16
+                    };
+                }
+            }
+            src = SourceFrame::new(&cfg, index as u64, planes).unwrap();
+        }
+        src
+    });
+    let (units, base) = crate::test_support::encode_base_layer(&cfg, frames);
+    (units, base.concat())
+}
+
+/// Fast `fast_md = 2` camera streams and `ScreenTree` / `local_regions(256)` screen
+/// streams on `256x256` and boundary `264x136` frames decode bit-exactly across 1 and 2 threads.
+#[test]
+fn sb256_fast_md_screen_and_moving_object_decode_cleanly() {
+    for (dims, screen) in [
+        ((320, 200), false),
+        ((264, 136), false),
+        ((264, 136), true),
+        ((320, 200), true),
+    ] {
+        let (one, expected) = sb256_moving_object_and_screen_stream(dims, screen, 1);
+        assert_same_samples(
+            &decode(&one.concat()),
+            &expected,
+            &format!("{dims:?} {screen}"),
+        );
+        assert!(
+            sb256_moving_object_and_screen_stream(dims, screen, 2).0 == one,
+            "{dims:?} {screen}: 2T mismatch"
+        );
+    }
+}
+
+/// AVM decodes `sb256` `fast_md = 2` camera and `ScreenTree`/`local_regions(256)`
+/// edge streams bit-for-bit.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_sb256_screen_and_fast_md_streams_like_splot() {
+    let avmdec = required_avm_decoder();
+    for (dims, screen) in [((264, 136), false), ((264, 136), true), ((320, 200), true)] {
+        let (units, expected) = sb256_moving_object_and_screen_stream(dims, screen, 2);
+        let avm = avm_decode(&avmdec, &units, dims, BitDepth::Eight, "sb256-m1");
+        assert!(avm == expected, "{dims:?} {screen}: AVM output differs");
+    }
+}

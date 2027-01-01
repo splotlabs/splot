@@ -177,6 +177,9 @@ impl IntraTileSyntax {
     /// vertical split codes both left regions first; a chroma format without a
     /// 64x128 chroma block does not allow it (§ 5.20.3.2).
     fn outside_region_first(&self, (row, col): (usize, usize)) -> Result<bool> {
+        if self.sb_size4 != 32 {
+            return Ok(false);
+        }
         let (top, left) = (row / self.sb_size4, col / self.sb_size4);
         let (top, left) = (top * self.sb_size4, left * self.sb_size4);
         if row - top < CHUNK4 || left + CHUNK4 < self.tile.1.end {
@@ -603,6 +606,26 @@ fn local_regions(
                 }
             }
         }
+        256 => {
+            let (top, col0) = (cur.0 & !3, cur.1 & !3);
+            let z_at = |z: usize| {
+                let dy = ((z >> 3) << 1) | ((z >> 1) & 1);
+                let dx = (((z >> 2) & 1) << 1) | (z & 1);
+                (top + dy, col0 + dx)
+            };
+            if let Some(cur_z) = (0..16).find(|&z| z_at(z) == cur) {
+                for z in (0..cur_z).rev() {
+                    let at = z_at(z);
+                    let idx = index(at);
+                    let conflict = (z + 1..=cur_z).any(|m| index(z_at(m)) == idx)
+                        || (cur_z + 1..16).any(|l| index(z_at(l)) == idx && !untouched(z_at(l)));
+                    if !conflict && entered(at) && len < regions.len() {
+                        regions[len] = at;
+                        len += 1;
+                    }
+                }
+            }
+        }
         _ => {}
     }
     (regions, len)
@@ -1000,6 +1023,18 @@ mod tests {
         let wide = |row: usize, col: usize| before(row, col) || row < 48;
         let (_, chunks) = regions((48, 64), 128, wide, Some((2, 4)));
         assert_eq!(chunks, [(3, 4), (2, 4)]);
+    }
+
+    #[test]
+    fn local_regions_of_256_superblocks_guard_z_order_and_out_of_frame_aliases() {
+        let coded = |row: usize, col: usize| (row < 32 && col < 48).then_some(col / 16 * 16);
+        let (at, len) = local_regions((16, 32), 256, false, coded);
+        assert_eq!(at[..len], [(1, 2), (0, 2), (1, 1)]);
+        let (at_split_miss, len_split_miss) = local_regions((32, 0), 256, false, coded);
+        assert_eq!(at_split_miss[..len_split_miss], [(2, 0), (1, 2)]);
+        let full = |row: usize, col: usize| (row < 32 && col < 64).then_some(col / 16 * 16);
+        let (all, all_len) = local_regions((32, 0), 256, false, full);
+        assert_eq!(all[..all_len], [(2, 0), (1, 3), (1, 2), (0, 3)]);
     }
 
     /// `morph_pred = 1` needs the vector one sample up and left to be valid
