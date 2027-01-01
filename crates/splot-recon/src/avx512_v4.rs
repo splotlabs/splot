@@ -21,6 +21,8 @@ use crate::BitDepth;
 use crate::IntraRectBlockSize;
 use crate::PlaneSlice;
 use crate::ccso_filter::CcsoRowConfig;
+use crate::cdef_filter::segment::{CdefFilterPlan, LUMA_PADDED_BYTES};
+use crate::cdef_filter::{CDEF_PAIR_OUTPUT, CDEF_PAIR_SEGMENT_BLOCK_AREA, CDEF_SEGMENT_BLOCK_AREA};
 use crate::dequant_process::DequantBlockParams;
 use crate::film_grain::ScaleLut;
 use crate::film_grain::avx512::StripeV4Params;
@@ -201,6 +203,9 @@ v4_entries! {
     fn wiener_luma_u8_rows(luma: &EightBitLuma, output: &mut [u8], output_stride: usize, rows: (usize, usize, usize), width: usize, layout: LumaSubclassLayout<'_>, flat: &FlatChunks<WIENER_NS_LUMA_TAP_RADIUS>) -> usize => crate::wienerns_filter::avx512::filter_cell_rows_u8_v4;
     fn wienerns_downsample_u8(mode: u8, output: &mut [u16], output_stride: usize, source: &[&[u8]], scale_y: usize) -> bool => crate::wienerns_chroma_filter::avx512::downsample_window_u8_v4;
     fn ccso_unit_u16(dst: &mut [u16], dst_geom: (usize, usize, usize), luma: &[u16], luma_geom: (usize, usize, usize, usize), y_range: (usize, usize), col_span: (usize, usize), luma_y_clamp: (usize, usize), sub_y: usize, bo_only: bool, config: &CcsoRowConfig) -> bool => crate::ccso_filter::avx512::ccso_unit_u16_v4;
+    fn cdef_luma_u8(bytes: &[u8; LUMA_PADDED_BYTES], range: i32, plan: &CdefFilterPlan, out: (&mut [u8], usize)) -> bool => crate::cdef_filter::segment::avx512::filter_luma_u8_v4;
+    fn cdef_luma_u16(pad: &[u16; CDEF_SEGMENT_BLOCK_AREA], bounds: [u16; 2], plan: &CdefFilterPlan, out: (&mut [u16], usize)) -> bool => crate::cdef_filter::segment::avx512::filter_luma_u16_v4;
+    fn cdef_pair_u16(pad: &[u16; CDEF_PAIR_SEGMENT_BLOCK_AREA], range: u16, plan: &CdefFilterPlan, out: &mut [u16; CDEF_PAIR_OUTPUT]) -> bool => crate::cdef_filter::segment::avx512::filter_pair_u16_v4;
     fn sample_peak_u16(samples: &[u16], max: u16) -> bool => crate::sample_range::u16_peak_exceeds_v4;
     fn warp_section_u8(window: &WarpWindow<'_>, shear: [i32; 4], phases: [i32; 2], round1: u32) -> [[i32; 8]; 8] => crate::warp_prediction::avx512::section_u8_v4;
     fn warp_clipped_u8(reference: &PlaneSlice<'_, u8>, params: &WarpPredictBlockParams, projected: &ProjectedCenter, shear: [i32; 4], phases: [i32; 2], round1: u32) -> Option<[[i32; 8]; 8]> => crate::warp_prediction::avx512::clipped_u8_v4;

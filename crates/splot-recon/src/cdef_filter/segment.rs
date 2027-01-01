@@ -3,6 +3,8 @@
 
 //! Row segments of `CDEF_SEGMENT_BLOCKS` interior CDEF blocks, gathered once per plane, and the § 7.18.3 filters that read them.
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx512;
 mod byte_filter;
 mod luma_bytes;
 mod pair_bytes;
@@ -17,6 +19,7 @@ use byte_filter::{
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::Avx2;
 use fearless_simd::{i8x16, i8x32, u8x32, u16x32, u64x4};
+pub(crate) use luma_bytes::LUMA_PADDED_BYTES;
 use luma_bytes::*;
 use pair_bytes::*;
 
@@ -505,6 +508,11 @@ trait QuadLanes<S: SimdToken>: Copy {
         cdef_direction_rows(simd, rows)
     }
     fn clamp(self, simd: S, diff: i8x32<S>, magnitude: u8x32<S>, clip: u8x32<S>) -> i8x32<S>;
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn avx512_v4(self) -> Option<splot_core::simd::Avx512V4> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -539,7 +547,7 @@ impl<S: SimdToken> QuadLanes<S> for Ordered {
 
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
-struct InLane;
+struct InLane(Option<splot_core::simd::Avx512V4>);
 
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
@@ -639,6 +647,11 @@ impl QuadLanes<Avx2> for InLane {
         clip: u8x32<Avx2>,
     ) -> i8x32<Avx2> {
         signed_min(simd, diff, magnitude, clip)
+    }
+
+    #[inline]
+    fn avx512_v4(self) -> Option<splot_core::simd::Avx512V4> {
+        self.0
     }
 }
 
@@ -812,7 +825,7 @@ impl CdefStrengths {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct CdefFilterPlan {
+pub(crate) struct CdefFilterPlan {
     filter: CdefBlockFilter,
     linear_max: i16,
     clamped_max: i16,
@@ -940,7 +953,15 @@ pub fn cdef_filter_segment_with<T: crate::ReconSample>(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if let Some(avx2) = backend.avx2_token() {
-        return segment_scope(avx2, InLane, segment, unit, blocks, fill_flat, output);
+        return segment_scope(
+            avx2,
+            InLane(backend.avx512_v4()),
+            segment,
+            unit,
+            blocks,
+            fill_flat,
+            output,
+        );
     }
     splot_core::with_simd!(backend, simd => segment_scope(
         simd, Ordered, segment, unit, blocks, fill_flat, output,
@@ -1039,11 +1060,38 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
                     return false;
                 };
                 let range = i32::from(greatest) - i32::from(least);
+                #[cfg(target_arch = "x86_64")]
+                if let Some(v4) = quads.avx512_v4() {
+                    crate::avx512_v4::cdef_luma_u8(v4, bytes, range, &y_plan, (out, luma_stride))
+                } else {
+                    luma_wide8_with(simd, quads, bytes, range, &y_plan, (out, luma_stride))
+                }
+                #[cfg(not(target_arch = "x86_64"))]
                 luma_wide8_with(simd, quads, bytes, range, &y_plan, (out, luma_stride))
             } else {
                 let (Some(luma), Some(out)) = (segment.block(block), T::u16_slice_mut(out)) else {
                     return false;
                 };
+                #[cfg(target_arch = "x86_64")]
+                if let Some(v4) = quads.avx512_v4() {
+                    crate::avx512_v4::cdef_luma_u16(
+                        v4,
+                        luma,
+                        [least, greatest],
+                        &y_plan,
+                        (out, luma_stride),
+                    )
+                } else {
+                    luma_segment_with(
+                        simd,
+                        quads,
+                        luma,
+                        [least, greatest],
+                        &y_plan,
+                        (out, luma_stride),
+                    )
+                }
+                #[cfg(not(target_arch = "x86_64"))]
                 luma_segment_with(
                     simd,
                     quads,
@@ -1096,8 +1144,15 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
                     && (!fill_flat[2] || fill_rows(v, *v_stride, 4, pad[1]).is_some())
             } else {
                 let mut output = [0u16; CDEF_PAIR_OUTPUT];
-                pair_segment_with(simd, quads, pad, range, &uv_plan, &mut output)
-                    && publish_pair(simd, &output, [(u, *u_stride), (v, *v_stride)]).is_some()
+                #[cfg(target_arch = "x86_64")]
+                let filtered = if let Some(v4) = quads.avx512_v4() {
+                    crate::avx512_v4::cdef_pair_u16(v4, pad, range, &uv_plan, &mut output)
+                } else {
+                    pair_segment_with(simd, quads, pad, range, &uv_plan, &mut output)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let filtered = pair_segment_with(simd, quads, pad, range, &uv_plan, &mut output);
+                filtered && publish_pair(simd, &output, [(u, *u_stride), (v, *v_stride)]).is_some()
             }
         };
         if !written {
