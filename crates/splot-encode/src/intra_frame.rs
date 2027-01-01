@@ -5,6 +5,7 @@
 //! intra and single-reference inter leaves, residual coding, and the temporal
 //! unit of a key or inter frame.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::encoder_syntax::{
@@ -18,6 +19,7 @@ use crate::headers::{
 };
 #[cfg(test)]
 use splot_core::headers::frame::FrameHeaderCore;
+use splot_core::headers::frame::inter::tip_weight_coded;
 use splot_core::headers::frame::{FrameSize, RESTRICTED_ORDER_HINT};
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
@@ -78,6 +80,8 @@ pub(crate) struct PlannedWindow {
     /// The frames that code `allow_bawp = 0`.
     steady_frames: Arc<Vec<u64>>,
     importance: Arc<tpl::BlockImportance>,
+    /// `(complexity, intra_complexity)` hints for shown inter leaf frames.
+    tip_hints: Arc<BTreeMap<u64, (u64, u64)>>,
 }
 
 /// Codes key frames and inter frames.
@@ -188,7 +192,20 @@ impl IntraFrameCoder {
                     && preset.mv_prediction
                     && preset.tip_output > 0
                     && preset.df_sub_pu
-                    && preset.tip_explicit_qp,
+                    && preset.tip_explicit_qp
+                    && config.keyint.get() > 1
+                    && !config.single_picture
+                    && !matches!(
+                        config.rate_control,
+                        crate::config::RateControlMode::ConstantQp { qp }
+                            if crate::rd::qindex_8bit(u32::from(qp), config.bit_depth) < 96
+                    )
+                    && !matches!(
+                        config.rate_control,
+                        crate::config::RateControlMode::Crf { crf }
+                            | crate::config::RateControlMode::CappedCrf { crf, .. }
+                            if crf < 22
+                    ),
                 tip_hole_fill: preset.tip > 0
                     && preset.mv_prediction
                     && (preset.tip_hole_fill || preset.tip_hole_fill_choose),
@@ -419,6 +436,11 @@ impl IntraFrameCoder {
     /// BAWP, which replace the previous ones.
     pub(crate) fn set_steady_frames(&mut self, frames: Vec<u64>) {
         self.window.steady_frames = Arc::new(frames);
+    }
+
+    /// Receives `(complexity, intra_complexity)` hints for shown inter leaves.
+    pub(crate) fn set_tip_hints(&mut self, hints: BTreeMap<u64, (u64, u64)>) {
+        self.window.tip_hints = Arc::new(hints);
     }
 
     /// The worker pool the coder runs on, which the lookahead shares.
@@ -997,13 +1019,6 @@ impl IntraFrameCoder {
                 }
             } else if crate::resize::any_ref_scaled(&probe, state.references.header_view()) {
                 tools.2.3 = None;
-            } else if let Some(mut tip) = tools.2.3
-                && self.preset.tip >= 2
-                && (!self.params.tools.tip_refinemv
-                    || (!self.params.tools.opfl_refine && !self.params.tools.refinemv))
-            {
-                tip.weight = crate::tip_frame::tip_weight(self, source, &probe)?;
-                tools.2.3 = Some(tip);
             }
         }
         let (bru_params, bru_modes) = if self.params.tools.bru {
@@ -1033,19 +1048,35 @@ impl IntraFrameCoder {
             bru_params,
         )?;
         let tip_output = match tools.2.3 {
-            Some(tip)
+            Some(mut out_tip)
                 if self.params.tools.tip_output
                     && plan.refresh_frame_flags == 0
-                    && plan.show_frame =>
+                    && plan.show_frame
+                    && self.allow_tip_output(plan, &core, nominal) =>
             {
+                if self.preset.tip >= 2
+                    && let Some(inter) = core.inter.as_ref()
+                    && let Some(oh) = core.order_hint
+                    && tip_weight_coded(
+                        &self.sequence,
+                        Some(state.references.header_view()),
+                        (&inter.ref_frame_idx, oh),
+                        true,
+                        0,
+                    ) == Some(true)
+                {
+                    out_tip.weight =
+                        crate::tip_frame::tip_weight_with(self, source, &core, Some(&padded))?;
+                }
                 let tip = self.tip_output(
                     &padded,
                     plan,
-                    (tip, film_grain, tools.0.frame_size),
+                    (out_tip, film_grain, tools.0.frame_size),
                     &[&removal, grain_obu, &self.frame_obus(plan)?].concat(),
                     (&core, nominal, lambda),
                 )?;
-                if self.preset.tip_output >= 100 && tip.keeps_quality(state, &core) {
+                let luma_area = luma_size.width() as u64 * luma_size.height() as u64;
+                if tip.should_skip_normal(state, &core, self.preset.tip_output, luma_area, lambda) {
                     let (columns, rows, _) = self.superblock_grid(plan, source);
                     self.progress.superblocks(columns * rows);
                     return Ok(tip.frame);
@@ -1111,9 +1142,19 @@ impl IntraFrameCoder {
         }
         if let Some(mut tip) = tools.2.3 {
             let need_weight = self.preset.tip >= 2
-                && self.params.tools.tip_refinemv
-                && !self.params.tools.refinemv
-                && tools.2.5 == gop::REFINE_NONE;
+                && core
+                    .inter
+                    .as_ref()
+                    .zip(core.order_hint)
+                    .is_some_and(|(inter, oh)| {
+                        tip_weight_coded(
+                            &self.sequence,
+                            Some(state.references.header_view()),
+                            (&inter.ref_frame_idx, oh),
+                            false,
+                            u32::from(tools.2.5),
+                        ) == Some(true)
+                    });
             if need_weight || self.preset.tip_hole_fill_choose {
                 let tip_probe = plan.header_with_bru(
                     &self.sequence,
@@ -1124,11 +1165,16 @@ impl IntraFrameCoder {
                     bru_params,
                 )?;
                 if need_weight {
-                    tip.weight = crate::tip_frame::tip_weight(self, source, &tip_probe)?;
+                    tip.weight =
+                        crate::tip_frame::tip_weight_with(self, source, &tip_probe, Some(&padded))?;
                 }
                 if self.preset.tip_hole_fill_choose {
-                    tip.hole_fill = crate::tip_frame::choose_tip_hole_fill(
-                        self, source, plan, qindex, &tools, &tip_probe, tip.weight,
+                    tip.hole_fill = crate::tip_frame::choose_tip_hole_fill_with(
+                        self,
+                        source,
+                        (plan, qindex, &tools, &tip_probe),
+                        tip.weight,
+                        Some(&padded),
                     )?;
                 }
                 tools.2.3 = Some(tip);

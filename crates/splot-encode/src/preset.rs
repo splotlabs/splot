@@ -172,8 +172,7 @@ pub struct PresetParams {
     pub me_seeds: u8,
     /// Compound skip by open-loop SAD: a leaf skips the compound search
     /// when one reference with lookahead motion predicts its square with a
-    /// mean open-loop SAD per sample of at most this value / 16. In the
-    /// single pass such a leaf skips the TIP candidates too. `0` is off.
+    /// mean open-loop SAD per sample of at most this value / 16. `0` is off.
     /// Off at p0, 16 at p1 and p2, 24 at p3-p10; with screen tools 16 up to p4.
     pub compound_skip_sad: u8,
     /// Reference pruning margin, in 1/16: references whose least SAD at their
@@ -819,16 +818,18 @@ pub struct PresetParams {
     /// shown non-reference frame with a TIP reference pair codes an
     /// `OBU_REGULAR_TIP` `TIP_FRAME_AS_OUTPUT` frame when the RD cost of
     /// the TIP output times 100 is at most this value times the RD cost of
-    /// the frame coded normally; `0` is off. From `100` a TIP output with the
-    /// quality of its two references skips the normal frame. `100` in every
-    /// row.
+    /// the frame coded normally; `0` is off. From `100` a TIP output that
+    /// beats the estimated normal-frame cost and stays within `1.08x` its
+    /// references' mean error skips the normal frame. `100` at p0-p9 and
+    /// `SCREEN_PRESETS[0..=9]`, `0` at p10 and `SCREEN_PRESETS[10]`.
     pub tip_output: u8,
     /// TIP output frame search, `0..=2`: `0` codes zero global MV, the sharp
-    /// filter and no TIP deblocking; `1` also tries the regular and smooth
-    /// TIP filters; `2` then tries the global MV rows and columns `-2..=2`
-    /// (each axis alone, then the best row with the best column) and TIP
-    /// deblocking when the sequence enables `df_sub_pu`. Each candidate is a
-    /// whole TIP reconstruction scored by the TIP output RD cost.
+    /// filter and no TIP deblocking; `1` also tries the smooth and regular
+    /// TIP filters; `2` also tries an open-loop-seeded luma-RD diamond over
+    /// global MV rows and columns in `-15..=15` with full-YUV confirmation,
+    /// plus TIP deblocking when the sequence enables `df_sub_pu` (and explicit
+    /// TIP QP offsets when `tip_explicit_qp` is active). `2` at p0-p1, `1` at
+    /// p2-p5, `0` at p6-p10 and `SCREEN_PRESETS`.
     pub tip_output_search: u8,
     /// With `tip_output` and `df_sub_pu`, `enable_tip_explicit_qp`: TIP
     /// output frames code `quantization_params()` at the frame qindex.
@@ -921,8 +922,9 @@ pub struct PresetParams {
     /// reference `NEARMV` candidate (§ 5.20.7.6). `0` in every row.
     pub bawp_search: u8,
     /// TIP blocks also try `NEWMV` (`tip_pred_mode = 1`, § 5.20.7.6): a
-    /// pattern search scored by the decoder's TIP prediction. On at p0; off in
-    /// p1..p10.
+    /// shared `TipNewmvSearch` scored by `TipSatds` and `price_inter_modes`
+    /// across `TrialCoder` and `staged` `fast_md`. On at p0-p2; off in
+    /// p3..p10 and `SCREEN_PRESETS`.
     pub tip_newmv: bool,
     /// Staged mode decision: the inter candidates of a leaf that each class
     /// (`[MVP, NEWMV, compound]`) keeps for the all-plane trials, lowest

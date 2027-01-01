@@ -565,7 +565,7 @@ fn inter_shortlist(
 
     if inputs.preset.tip > 0 && syntax.tip_allowed(leaf)? {
         let tip = syntax.single_mvs(leaf, ref_count)?;
-        for drl in 0..tip.near.len().min(drl_cap).min(2) {
+        for drl in 0..tip.near.len().min(drl_cap).min(3) {
             let modes =
                 single_inter_modes(ref_count, InterMode::Near, drl, MotionVector::default());
             let pred = InterPrediction::Single(modes);
@@ -580,6 +580,25 @@ fn inter_shortlist(
                     4 + drl as u32,
                 )?;
             }
+        }
+        if inputs.preset.tip_newmv
+            && let Some((cost, satd, modes)) = crate::mode_decision::tip_newmv_search(
+                syntax,
+                coder,
+                motion,
+                leaf,
+                (&tip, inputs.preset, drl_cap, true),
+                (
+                    slots.best_inter().map(|b| b.satd),
+                    searched_mvs[0].map(|(mv, _)| mv),
+                ),
+            )?
+        {
+            push_new(
+                &mut slots,
+                coder.trace.as_mut(),
+                (cost, satd, InterPrediction::Single(modes)),
+            );
         }
     }
 

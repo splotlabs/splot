@@ -1938,6 +1938,7 @@ pub(crate) use leaf_refine::refine_tree;
 mod tip_search;
 #[cfg(test)]
 pub(crate) use tip_search::TIP_NEWMV_ON_NEAR;
+pub(crate) use tip_search::tip_newmv_search;
 #[path = "md_cache.rs"]
 pub(crate) mod md_cache;
 #[path = "md_intra.rs"]
