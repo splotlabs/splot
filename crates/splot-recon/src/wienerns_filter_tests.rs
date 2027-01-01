@@ -50,8 +50,7 @@ fn kernel_timing_wiener_luma() {
 fn time_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
-    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.without_avx512();
+    let (policy, backend) = crate::kernel_backend::policy_and_backend();
     for width in [16usize, 32] {
         let (padded, stride, cols) = (width + 2 * R, width + 3, width / 4);
         let input = pattern_plane::<T>(padded, padded, depth, 3, 0x9e37_79b9_7f4a_7c15);
@@ -137,7 +136,7 @@ fn time_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                     descriptor: &descriptor,
                     input_fingerprint: hash,
                     requested_policy: policy.as_str(),
-                    resolved_backend: resolved.name(),
+                    resolved_backend: backend.name(),
                     implementation: "wiener.ns.luma.dispatch",
                     source: KernelSource::Composite,
                     production_dispatch: true,
