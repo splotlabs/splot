@@ -390,6 +390,20 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
         assert_eq!(row.sdp_chroma_search, u8::from(i < 2));
         assert!(!row.cdef_damping_search && !row.cdef_on_skip && !row.wiener_ns_all_refs);
+        assert_eq!(row.tip_output_search, 0);
+        assert!(
+            !row.tip_explicit_qp
+                && !row.tip_hole_fill
+                && !row.tip_hole_fill_choose
+                && !row.tip_newmv
+        );
+    }
+    for (i, row) in PRESETS.iter().enumerate() {
+        assert_eq!(row.tip, u8::from(i <= 2) + u8::from(i < 10));
+        assert_eq!(row.tip_output_search, u8::from(i <= 1) + u8::from(i <= 5));
+        assert!(!row.tip_explicit_qp);
+        assert_eq!(row.tip_hole_fill_choose, i <= 1);
+        assert_eq!(row.tip_newmv, i <= 2);
     }
     assert_eq!(SCREEN_PRESETS[0].extended_sdp, 0);
 }

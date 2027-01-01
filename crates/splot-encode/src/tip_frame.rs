@@ -19,11 +19,33 @@ use crate::tile_writer::{KeyFrameTileWriter, TileWriterError};
 const PROBE4: usize = 16;
 
 /// Chooses `allow_tip_hole_fill` for `plan` at `weight` when
+/// `tip_hole_fill_choose` is enabled, reusing `padded` when supplied.
+#[cold]
+#[inline(never)]
+pub(crate) fn choose_tip_hole_fill_with(
+    coder: &IntraFrameCoder,
+    source: &SourceFrame,
+    (plan, qindex, tools, probe_no_fill): (&GopFrame, u32, &FrameTools, &FrameHeaderCore),
+    weight: u8,
+    padded: Option<&Source>,
+) -> Result<bool> {
+    let (sse_off, sse_on) = tip_hole_fill_sse_with(
+        coder,
+        source,
+        (plan, qindex, tools, probe_no_fill),
+        weight,
+        padded,
+    )?;
+    Ok(sse_on < sse_off)
+}
+
+/// Chooses `allow_tip_hole_fill` for `plan` at `weight` when
 /// `tip_hole_fill_choose` is enabled.
 ///
 /// Compares TIP luma prediction SSE across all legal in-frame blocks with
 /// `allow_tip_hole_fill` disabled versus enabled and returns `true` only when
 /// hole fill strictly lowers SSE (ties keep `false`).
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(crate) fn choose_tip_hole_fill(
@@ -35,13 +57,18 @@ pub(crate) fn choose_tip_hole_fill(
     probe_no_fill: &FrameHeaderCore,
     weight: u8,
 ) -> Result<bool> {
-    let (sse_off, sse_on) =
-        tip_hole_fill_sse(coder, source, plan, qindex, tools, probe_no_fill, weight)?;
-    Ok(sse_on < sse_off)
+    choose_tip_hole_fill_with(
+        coder,
+        source,
+        (plan, qindex, tools, probe_no_fill),
+        weight,
+        None,
+    )
 }
 
 /// Computes `(sse_off, sse_on)` of TIP luma prediction at `weight` for `plan`
 /// with `allow_tip_hole_fill` disabled versus enabled.
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(crate) fn tip_hole_fill_sse(
@@ -53,16 +80,35 @@ pub(crate) fn tip_hole_fill_sse(
     probe_no_fill: &FrameHeaderCore,
     weight: u8,
 ) -> Result<(u64, u64)> {
+    tip_hole_fill_sse_with(
+        coder,
+        source,
+        (plan, qindex, tools, probe_no_fill),
+        weight,
+        None,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn tip_hole_fill_sse_with(
+    coder: &IntraFrameCoder,
+    source: &SourceFrame,
+    (plan, qindex, tools, probe_no_fill): (&GopFrame, u32, &FrameTools, &FrameHeaderCore),
+    weight: u8,
+    external_padded: Option<&Source>,
+) -> Result<(u64, u64)> {
     let weight = weight.min(7);
-    let weights = weight..weight + 1;
-    let mut padded = None;
-    let off = probe_tip_sse(
+    let weights = [weight];
+    let mut owned = None;
+    let mut off = [u64::MAX; 8];
+    probe_tip_sse(
         coder,
         source,
         probe_no_fill,
-        weights.clone(),
-        false,
-        &mut padded,
+        (&weights, false),
+        (external_padded, &mut owned),
+        &mut off,
     )?;
     let mut fill_tools = *tools;
     if let Some(tip) = fill_tools.2.3.as_mut() {
@@ -76,13 +122,22 @@ pub(crate) fn tip_hole_fill_sse(
         &FrameFilterParams::default(),
         fill_tools,
     )?;
-    let on = probe_tip_sse(coder, source, &probe_fill, weights, false, &mut padded)?;
+    let mut on = [u64::MAX; 8];
+    probe_tip_sse(
+        coder,
+        source,
+        &probe_fill,
+        (&weights, false),
+        (external_padded, &mut owned),
+        &mut on,
+    )?;
     Ok((off[usize::from(weight)], on[usize::from(weight)]))
 }
 
 /// The `tip_global_wtd_index` whose TIP prediction of `source` has the least
 /// luma SSE over every other in-frame 64x64 block (a checkerboard) of the
 /// frame `core`, a `TIP_FRAME_AS_REF` frame; ties keep the lower index.
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(crate) fn tip_weight(
@@ -90,8 +145,48 @@ pub(crate) fn tip_weight(
     source: &SourceFrame,
     core: &FrameHeaderCore,
 ) -> Result<u8> {
-    let mut padded = None;
-    let totals = probe_tip_sse(coder, source, core, 0..8, true, &mut padded)?;
+    tip_weight_with(coder, source, core, None)
+}
+
+/// [`tip_weight`] reusing `external_padded` when provided.
+#[cold]
+#[inline(never)]
+pub(crate) fn tip_weight_with(
+    coder: &IntraFrameCoder,
+    source: &SourceFrame,
+    core: &FrameHeaderCore,
+    external_padded: Option<&Source>,
+) -> Result<u8> {
+    let mut owned = None;
+    let mut totals = [u64::MAX; 8];
+    probe_tip_sse(
+        coder,
+        source,
+        core,
+        (&[0, 1, 6], true),
+        (external_padded, &mut owned),
+        &mut totals,
+    )?;
+    if totals[1] < totals[0] {
+        probe_tip_sse(
+            coder,
+            source,
+            core,
+            (&[2, 3, 4], true),
+            (external_padded, &mut owned),
+            &mut totals,
+        )?;
+    }
+    if totals[6] < totals[0] {
+        probe_tip_sse(
+            coder,
+            source,
+            core,
+            (&[5, 7], true),
+            (external_padded, &mut owned),
+            &mut totals,
+        )?;
+    }
     Ok(min_weight_index(&totals))
 }
 
@@ -102,16 +197,20 @@ fn probe_tip_sse(
     coder: &IntraFrameCoder,
     source: &SourceFrame,
     core: &FrameHeaderCore,
-    weights: core::ops::Range<u8>,
-    checkerboard: bool,
-    padded: &mut Option<Source>,
-) -> Result<[u64; 8]> {
+    (weights, checkerboard): (&[u8], bool),
+    (external_padded, owned_padded): (Option<&Source>, &mut Option<Source>),
+    totals: &mut [u64; 8],
+) -> Result<()> {
+    for &w in weights {
+        if let Some(slot) = totals.get_mut(usize::from(w)) {
+            *slot = 0;
+        }
+    }
     let initial = coder
         .state
         .references
         .frame_start(core)
         .map_err(coding("initial CDFs"))?;
-    let mut totals = [0u64; 8];
     let mut nodes = Vec::new();
     for tile in 0..tile_count(core) {
         let mut writer = KeyFrameTileWriter::with_start(
@@ -123,20 +222,17 @@ fn probe_tip_sse(
         )
         .map_err(coding("tile setup"))?;
         let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-        let sb4 = writer.syntax().superblock_size4();
-        let padded =
-            padded.get_or_insert_with(|| Source::for_tile(source, coder.chroma, writer.syntax()));
+        let padded = external_padded.unwrap_or_else(|| {
+            owned_padded
+                .get_or_insert_with(|| Source::for_tile(source, coder.chroma, writer.syntax()))
+        });
         let samples = &mut writer.syntax_mut().samples;
         samples.set_source(padded).map_err(coding("tile source"))?;
         writer
             .probe_superblocks(|syntax, root| {
                 nodes.clear();
                 if checkerboard {
-                    if sb4 > PROBE4 {
-                        nodes.extend(syntax.children(root, Partition::Split)?);
-                    } else {
-                        nodes.push(root);
-                    }
+                    collect_checkerboard_blocks(syntax, root, &mut nodes)?;
                 } else {
                     collect_tip_blocks(syntax, root, &mut nodes)?;
                 }
@@ -152,7 +248,7 @@ fn probe_tip_sse(
                     if !syntax.tip_allowed(&leaf)? {
                         continue;
                     }
-                    for weight in weights.clone() {
+                    for &weight in weights {
                         if let Some(total) = totals.get_mut(usize::from(weight)) {
                             let blocks = syntax.tip_prediction(&leaf, weight)?;
                             *total += syntax.samples.blocks_sse(&blocks)?;
@@ -163,7 +259,27 @@ fn probe_tip_sse(
             })
             .map_err(coding("TIP probe"))?;
     }
-    Ok(totals)
+    Ok(())
+}
+
+/// Splits `node` along `Partition::Split` down to `PROBE4` (64x64) blocks.
+fn collect_checkerboard_blocks(
+    syntax: &IntraTileSyntax,
+    node: PartitionNode,
+    out: &mut Vec<PartitionNode>,
+) -> core::result::Result<(), TileWriterError> {
+    if !syntax.in_frame(node) {
+        return Ok(());
+    }
+    let (w, h) = node.dimensions()?;
+    if w.max(h) > 64 {
+        for child in syntax.children(node, Partition::Split)? {
+            collect_checkerboard_blocks(syntax, child, out)?;
+        }
+        return Ok(());
+    }
+    out.push(node);
+    Ok(())
 }
 
 /// Splits `node` along legal AV2 partitions down to in-frame leaf blocks of

@@ -1419,3 +1419,865 @@ fn avm_decodes_tip_hole_fill_choose_streams_like_splot() {
         assert!(avm == expected, "{label}: AVM output differs");
     }
 }
+
+/// On 256x256 superblocks, `tip_weight` descends recursively to 64x64
+/// checkerboard blocks and chooses the weight leaning toward the nearer ref.
+#[test]
+fn tip_weight_probes_256x256_superblocks_via_64x64_checkerboard() {
+    let config = config(256, 256, BitDepth::Eight, 6, 110);
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        max_block_log2: 8,
+        sb256_min_height: 64,
+        ..*with_tip(2)
+    }));
+    let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    let mut planner = crate::gop::GopPlanner::new(config.keyint, 4);
+    let mut steps = planner.plan(1).unwrap();
+    steps.extend(planner.plan(4).unwrap());
+    let mut plans = steps.into_iter().filter_map(|step| match step {
+        crate::gop::GopStep::Code(plan) => Some(plan),
+        crate::gop::GopStep::ShowExisting { .. } => None,
+    });
+    let (past, future) = (panning_frame(&config, 0), panning_frame(&config, 12));
+    let mut units = Vec::new();
+    let mut expected = Vec::new();
+    for (plan, source) in plans.by_ref().zip([&past, &future]) {
+        let coded = coder.encode_frame(source, &plan, 110).unwrap();
+        if plan.show_frame {
+            expected.extend(recon_bytes(&coded, config.bit_depth));
+        }
+        units.push(coded.temporal_unit);
+    }
+    let middle = plans.next().unwrap();
+    let tools = crate::gop::frame_tools(
+        (&coder.preset, coder.preset_context(&middle, 110)),
+        &coder.tiles,
+        110,
+    );
+    let core = middle
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            110,
+            &FrameFilterParams::default(),
+            tools,
+        )
+        .unwrap();
+    assert!(coder.state.references.tip_pair_available(&core));
+    let (to_past, to_future) = (
+        coder.tip_weight(&past, &core).unwrap(),
+        coder.tip_weight(&future, &core).unwrap(),
+    );
+    let factor = |index: u8| [8, 12, 16, 18, 20, 4, 6, -4][usize::from(index)] - 8;
+    assert!(
+        factor(to_past) > 0 && factor(to_future) < 0,
+        "256x256 checkerboard weight mismatch: to_past={to_past} to_future={to_future}"
+    );
+    let mut coded = coder.code_frame(&past, &middle, 110, &[]).unwrap();
+    let hdr = coded.reference.as_ref().unwrap().0.clone();
+    assert_eq!(hdr.inter.unwrap().tip_global_wtd_index, Some(to_past));
+    coder.commit(&mut coded).unwrap();
+    if middle.show_frame {
+        expected.extend(recon_bytes(&coded, config.bit_depth));
+    }
+    units.push(coded.temporal_unit);
+    assert_same_samples(&decode(&units.concat()), &expected, "256x256 tip_weight");
+}
+
+/// With `opfl_refine_choose`, when a frame picks `REFINE_NONE` (`tip_weight_coded`
+/// is true even though `enable_tip_refinemv = 1`), `tip = 2` searches and codes a
+/// non-zero `tip_global_wtd_index`.
+#[test]
+fn tip_weight_follows_opfl_refine_choose_decision() {
+    let config = config(128, 128, BitDepth::Eight, 6, 110);
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        tip: 2,
+        tip_output: 0,
+        tip_refinemv: true,
+        refinemv: false,
+        opfl: true,
+        opfl_refine_choose: true,
+        ..fast_p6()
+    }));
+    let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    let mut planner = crate::gop::GopPlanner::new(config.keyint, 4);
+    let mut steps = planner.plan(1).unwrap();
+    steps.extend(planner.plan(4).unwrap());
+    let mut plans = steps.into_iter().filter_map(|step| match step {
+        crate::gop::GopStep::Code(plan) => Some(plan),
+        crate::gop::GopStep::ShowExisting { .. } => None,
+    });
+    let flat = |pts: u64, luma: u16| {
+        SourceFrame::new(
+            &config,
+            pts,
+            [
+                vec![luma; 128 * 128],
+                vec![128u16; 64 * 64],
+                vec![128u16; 64 * 64],
+            ],
+        )
+        .unwrap()
+    };
+    let (past, future) = (flat(0, 140), flat(1, 60));
+    let mut units = Vec::new();
+    let mut expected = Vec::new();
+    for (plan, source) in plans.by_ref().zip([&past, &future]) {
+        let coded = coder.encode_frame(source, &plan, 110).unwrap();
+        if plan.show_frame {
+            expected.extend(recon_bytes(&coded, config.bit_depth));
+        }
+        units.push(coded.temporal_unit);
+    }
+    let middle = plans.next().unwrap();
+    let mut coded = coder.code_frame(&past, &middle, 110, &[]).unwrap();
+    let inter = coded.reference.as_ref().unwrap().0.inter.as_ref().unwrap();
+    assert_eq!(
+        inter.opfl_refine_type,
+        Some(u32::from(crate::gop::REFINE_NONE)),
+    );
+    assert!(
+        inter.tip_global_wtd_index.is_some_and(|w| w != 0),
+        "expected non-zero tip weight when OPFL is off: {inter:?}"
+    );
+    coder.commit(&mut coded).unwrap();
+    if middle.show_frame {
+        expected.extend(recon_bytes(&coded, config.bit_depth));
+    }
+    units.push(coded.temporal_unit);
+    assert_same_samples(
+        &decode(&units.concat()),
+        &expected,
+        "opfl_refine_choose weight",
+    );
+}
+
+/// `stream_params` gates `enable_tip_explicit_qp` off on low QPs, keyint 1,
+/// and still pictures, while `tip_output` clamps searched QP offsets to
+/// `1..=max_qindex` cleanly across 8-bit and 10-bit streams.
+#[test]
+fn tip_explicit_qp_gates_sequences_and_clamps_offset_search() {
+    let explicit_preset = with_tip_output_options(2);
+    for (mut cfg, want) in [
+        (config(136, 72, BitDepth::Eight, 6, 80), false),
+        (
+            Config {
+                rate_control: crate::config::RateControlMode::Crf { crf: 20 },
+                ..config(136, 72, BitDepth::Eight, 6, 150)
+            },
+            false,
+        ),
+        (
+            Config {
+                keyint: core::num::NonZeroU32::new(1).unwrap(),
+                ..config(136, 72, BitDepth::Eight, 6, 200)
+            },
+            false,
+        ),
+        (
+            Config {
+                single_picture: true,
+                ..config(136, 72, BitDepth::Eight, 6, 200)
+            },
+            false,
+        ),
+        (config(136, 72, BitDepth::Eight, 6, 250), true),
+        (config(136, 72, BitDepth::Ten, 6, 296), true),
+    ] {
+        cfg.preset_overrides.clear();
+        let coder = IntraFrameCoder::with_preset(&cfg, explicit_preset).unwrap();
+        assert_eq!(
+            coder.sequence.inter.enable_tip_explicit_qp, want,
+            "unexpected enable_tip_explicit_qp for {:?}",
+            cfg.rate_control
+        );
+    }
+
+    for (depth, qp, max_q) in [
+        (BitDepth::Eight, 250u16, 255u32),
+        (BitDepth::Ten, 296u16, 303u32),
+    ] {
+        let mut cfg = config(136, 72, depth, 6, qp);
+        cfg.threads = splot_parallel::ThreadCount::from(1);
+        let coder = IntraFrameCoder::with_preset(&cfg, explicit_preset).unwrap();
+        let (one, expected, cores, _) =
+            super::carry::planned_stream_of(&cfg, coder, panning_frame, qp);
+        let tips: Vec<_> = cores
+            .iter()
+            .filter(|c| c.obu_type == splot_core::types::ObuType::RegularTip)
+            .collect();
+        assert!(!tips.is_empty(), "{depth:?} qp={qp} produced no RegularTip");
+        for core in tips {
+            let base_q = core.quantization_params.unwrap().base_q_idx;
+            assert!((1..=max_q).contains(&base_q), "{depth:?} base_q={base_q}");
+        }
+        assert_same_samples(&decode(&one), &expected, &format!("{depth:?} explicit qp"));
+        cfg.threads = splot_parallel::ThreadCount::from(2);
+        let two_coder = IntraFrameCoder::with_preset(&cfg, explicit_preset).unwrap();
+        let (two, ..) = super::carry::planned_stream_of(&cfg, two_coder, panning_frame, qp);
+        assert!(one == two, "{depth:?} 1T vs 2T mismatch");
+    }
+}
+
+/// `TIP_FRAME_AS_OUTPUT` frames under `Vbr` and `Cbr` credit bits without
+/// poisoning Kalman models, and custom `RateController` impls still receive
+/// every frame callback via default `update_tip_output`.
+#[test]
+fn tip_output_vbr_and_cbr_preserve_rate_control_and_callbacks() {
+    use crate::rate_control::{FramePlanInfo, RateController};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRc(Arc<AtomicUsize>);
+    impl RateController for CountingRc {
+        fn frame_qp(&mut self, _info: &FramePlanInfo) -> u16 {
+            210
+        }
+        fn update(&mut self, _stats: &crate::FrameStats) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let make_cfg = |rc| {
+        let mut cfg = Config::new(136, 72);
+        cfg.preset = crate::Preset::new(6).unwrap();
+        cfg.keyint = core::num::NonZeroU32::new(49).unwrap();
+        cfg.rate_control = rc;
+        cfg.preset_overrides = vec![
+            ("tip_output".into(), "200".into()),
+            ("mini_gop_size".into(), "4".into()),
+        ];
+        cfg
+    };
+
+    for (label, rc) in [
+        (
+            "vbr",
+            crate::config::RateControlMode::Vbr { bitrate_kbps: 24 },
+        ),
+        (
+            "cbr",
+            crate::config::RateControlMode::Cbr {
+                bitrate_kbps: 24,
+                buffer_ms: 1000,
+                initial_ms: 500,
+            },
+        ),
+    ] {
+        let cfg = make_cfg(rc);
+        let mut encoder = crate::Encoder::new(cfg.clone()).unwrap();
+        for i in 0..49u32 {
+            encoder.send_frame(panning_frame(&cfg, i)).unwrap();
+        }
+        encoder.flush().unwrap();
+        let mut stream = Vec::new();
+        while let Some(pkt) = encoder.receive_packet().unwrap() {
+            stream.extend_from_slice(&pkt.data);
+        }
+        let parsed = splot_core::annexb::parse_annex_b_obus_partial(&stream);
+        assert!(parsed.error.is_none(), "{label}: {:?}", parsed.error);
+        let tip_outputs = parsed
+            .obus
+            .iter()
+            .filter(|obu| obu.header.obu_type == splot_core::types::ObuType::RegularTip)
+            .count();
+        assert!(
+            tip_outputs >= 10,
+            "{label}: expected >= 20% (10/49) RegularTip, got {tip_outputs}"
+        );
+        let bits = (stream.len() as f64) * 8.0;
+        let duration_s = 49.0 * f64::from(cfg.frame_rate.1) / f64::from(cfg.frame_rate.0);
+        let kbps = bits / (duration_s * 1000.0);
+        assert!(
+            (kbps - 24.0).abs() / 24.0 <= 0.10,
+            "{label}: achieved {kbps:.1} kbps out of 24 kbps"
+        );
+        assert!(!decode(&stream).is_empty(), "{label}: decode failed");
+    }
+
+    let updates = Arc::new(AtomicUsize::new(0));
+    let cb_cfg = make_cfg(crate::config::RateControlMode::ConstantQp { qp: 210 });
+    let mut encoder = crate::Encoder::with_rate_controller(
+        cb_cfg.clone(),
+        Box::new(CountingRc(Arc::clone(&updates))),
+    )
+    .unwrap();
+    for i in 0..11u32 {
+        encoder.send_frame(panning_frame(&cb_cfg, i)).unwrap();
+    }
+    encoder.flush().unwrap();
+    let mut stream = Vec::new();
+    while let Some(pkt) = encoder.receive_packet().unwrap() {
+        stream.extend_from_slice(&pkt.data);
+    }
+    assert_eq!(updates.load(Ordering::Relaxed), 11);
+    let parsed = splot_core::annexb::parse_annex_b_obus_partial(&stream);
+    assert!(parsed.error.is_none(), "{:?}", parsed.error);
+    assert!(
+        parsed
+            .obus
+            .iter()
+            .any(|obu| obu.header.obu_type == splot_core::types::ObuType::RegularTip)
+    );
+}
+
+/// AVM decodes clamped `tip_explicit_qp` streams across 8-bit 4:2:0, 10-bit
+/// 4:4:4, and 8-bit 4:0:0 Monochrome with `tip_output_search = 2`.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_tip_explicit_qp_clamped_and_monochrome_like_splot() {
+    let avmdec = required_avm_decoder();
+    let preset = with_tip_output_options(2);
+    for (chroma, bit_depth, qp, label) in [
+        (
+            PixelFormat::Yuv420,
+            BitDepth::Eight,
+            250u16,
+            "explicit-qp-420-8bit",
+        ),
+        (
+            PixelFormat::Yuv444,
+            BitDepth::Ten,
+            296u16,
+            "explicit-qp-444-10bit",
+        ),
+        (
+            PixelFormat::Monochrome,
+            BitDepth::Eight,
+            250u16,
+            "explicit-qp-400-8bit",
+        ),
+    ] {
+        let mut cfg = config(136, 72, bit_depth, 6, qp);
+        cfg.chroma = chroma;
+        cfg.tiles = TileLayout::Uniform {
+            cols_log2: 1,
+            rows_log2: 0,
+        };
+        let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        let (units, expected, cores, _) =
+            super::carry::planned_stream_of(&cfg, coder, panning_frame, qp);
+        assert!(
+            cores
+                .iter()
+                .any(|c| c.obu_type == splot_core::types::ObuType::RegularTip),
+            "{label}: no RegularTip"
+        );
+        let decoded = decode(&units);
+        assert_same_samples(&decoded, &expected, label);
+        let avm = avm_decode(&avmdec, &[units], (136, 72), bit_depth, label);
+        assert!(avm == expected, "{label}: AVM output differs");
+    }
+}
+
+/// Helper running `fast_md = 1` (`staged.rs`) with `tip_newmv`, `tip_amvd`, and
+/// optional `integer_mv` across thread counts.
+fn staged_tip_newmv_stream(
+    threads: usize,
+    mvd_tools: [bool; 3],
+    integer_mv: bool,
+) -> (Vec<u8>, Vec<u8>, [usize; 5], usize) {
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        fast_md: crate::preset::Levels::all(1),
+        tip_newmv: true,
+        tip_amvd: true,
+        mvd_tools,
+        integer_mv,
+        ..*with_tip(1)
+    }));
+    let mut cfg = config(136, 72, BitDepth::Ten, 6, 180);
+    cfg.tiles = TileLayout::Uniform {
+        cols_log2: 1,
+        rows_log2: 0,
+    };
+    cfg.threads = splot_parallel::ThreadCount::from(threads);
+    let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+    crate::tile_writer::CODED_SINGLE.set([0; 5]);
+    crate::mode_decision::TIP_NEWMV_ON_NEAR.set(0);
+    let noisy = |c: &Config, index: u32| {
+        super::grain_streams::with_noise(c, &zooming_frame(c, index), 5 + index)
+    };
+    let (units, expected, ..) = super::carry::planned_stream_of(&cfg, coder, noisy, 180);
+    (
+        units,
+        expected,
+        crate::tile_writer::CODED_SINGLE.get(),
+        crate::mode_decision::TIP_NEWMV_ON_NEAR.get(),
+    )
+}
+
+/// `fast_md/staged.rs` invokes shared `tip_newmv_search` for TIP `NEWMV` and
+/// `AMVD` (plus `integer_mv` sub-pel skip), records `TIP_NEWMV_ON_NEAR`,
+/// decodes to encoder recon, and stays byte-identical across thread counts.
+#[test]
+fn staged_tip_newmv_and_amvd_decode_on_any_thread_count() {
+    let (one, expected, coded, on_near) = staged_tip_newmv_stream(1, [false; 3], false);
+    assert!(coded[0] > 0, "staged tip_newmv coded 0: {coded:?}");
+    assert!(on_near > 0, "expected TIP_NEWMV_ON_NEAR > 0");
+    assert_same_samples(&decode(&one), &expected, "staged tip_newmv");
+    assert!(staged_tip_newmv_stream(2, [false; 3], false).0 == one);
+
+    let (amvd_one, amvd_expected, amvd_coded, _) = staged_tip_newmv_stream(1, [true; 3], false);
+    assert!(amvd_coded[3] > 0, "staged tip_amvd coded 0: {amvd_coded:?}");
+    assert_same_samples(&decode(&amvd_one), &amvd_expected, "staged tip_amvd");
+    assert!(staged_tip_newmv_stream(2, [true; 3], false).0 == amvd_one);
+
+    let (int_units, int_expected, ..) = staged_tip_newmv_stream(1, [false; 3], true);
+    assert_same_samples(&decode(&int_units), &int_expected, "staged tip integer_mv");
+
+    let mut int_cfg = config(136, 72, BitDepth::Ten, 6, 180);
+    int_cfg.rate_control = crate::RateControlMode::ConstantQp { qp: 180 };
+    int_cfg.preset_overrides = crate::test_support::tool_overrides(6);
+    int_cfg.preset_overrides.extend([
+        ("mini_gop_size".into(), "4".into()),
+        ("explicit_refs".into(), "0".into()),
+        ("fast_md".into(), "1".into()),
+        ("tip".into(), "1".into()),
+        ("tip_output".into(), "0".into()),
+        ("tip_refinemv".into(), "false".into()),
+        ("tip_newmv".into(), "true".into()),
+        ("integer_mv".into(), "true".into()),
+    ]);
+    let mut enc = crate::Encoder::new(int_cfg.clone()).unwrap();
+    enc.start_decision_trace(
+        crate::trace::DecisionTraceRequest::new(0..5, 100_000, 16 << 20)
+            .with_kind(crate::trace::DecisionKind::ModeTrials)
+            .with_kind(crate::trace::DecisionKind::CommittedBlocks),
+    );
+    for idx in 0..5u32 {
+        let f = super::grain_streams::with_noise(&int_cfg, &zooming_frame(&int_cfg, idx), 5 + idx);
+        enc.send_frame(f).unwrap();
+    }
+    enc.flush().unwrap();
+    while enc.receive_packet().unwrap().is_some() {}
+    let int_trace = enc.take_decision_trace().unwrap();
+    let mut int_tip_trials = 0usize;
+    for ev in &int_trace.events {
+        let cand = match ev {
+            crate::trace::DecisionEvent::Mode(t) => Some(&t.candidate),
+            crate::trace::DecisionEvent::Committed(crate::trace::CommittedNode {
+                data: crate::trace::CommittedData::Block(c),
+                ..
+            }) => Some(c),
+            _ => None,
+        };
+        if let Some(crate::trace::LeafCandidate {
+            prediction: crate::trace::LeafPrediction::Inter(InterPrediction::Single(m)),
+            ..
+        }) = cand
+        {
+            assert!(
+                m.mv.row % 8 == 0 && m.mv.col % 8 == 0,
+                "integer_mv run produced sub-pel MV: {:?}",
+                m.mv
+            );
+            if m.ref_frame >= 2 && m.mode == InterMode::New {
+                int_tip_trials += 1;
+            }
+        }
+    }
+    assert!(int_tip_trials > 0, "expected integer_mv TIP NEWMV trials");
+}
+
+/// `fast_md >= 2` (`fast_md.rs`) evaluates TIP `NEARMV` even when
+/// `skips_compound` (`alone == true`) fires on low-SAD blocks.
+#[test]
+fn fast_md_two_low_sad_tip_codes_when_compound_skipped() {
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        fast_md: crate::preset::Levels::all(2),
+        compound_skip_sad: 255,
+        tip_output: 0,
+        ..*with_tip(1)
+    }));
+    let run = |threads| {
+        let mut cfg = config(136, 72, BitDepth::Eight, 6, 130);
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        crate::tile_writer::CODED_SINGLE.set([0; 5]);
+        let (units, expected, ..) =
+            super::carry::planned_stream_of(&cfg, coder, zooming_frame, 130);
+        (units, expected, crate::tile_writer::CODED_SINGLE.get())
+    };
+    let (one, expected, coded) = run(1);
+    assert!(coded[4] > 0, "expected fast_md=2 TIP NEARMV: {coded:?}");
+    assert_same_samples(&decode(&one), &expected, "fast_md=2 low-SAD TIP");
+    assert!(run(2).0 == one);
+
+    let mut cfg = config(136, 72, BitDepth::Eight, 6, 130);
+    cfg.rate_control = crate::RateControlMode::ConstantQp { qp: 130 };
+    cfg.preset_overrides = crate::test_support::tool_overrides(6);
+    cfg.preset_overrides.extend([
+        ("mini_gop_size".into(), "4".into()),
+        ("explicit_refs".into(), "0".into()),
+        ("fast_md".into(), "2".into()),
+        ("compound_skip_sad".into(), "255".into()),
+        ("tip".into(), "1".into()),
+        ("tip_output".into(), "0".into()),
+        ("tip_refinemv".into(), "false".into()),
+    ]);
+    let mut enc = crate::Encoder::new(cfg.clone()).unwrap();
+    enc.start_decision_trace(
+        crate::trace::DecisionTraceRequest::new(0..5, 100_000, 16 << 20)
+            .with_kind(crate::trace::DecisionKind::ModeTrials)
+            .with_kind(crate::trace::DecisionKind::CommittedBlocks),
+    );
+    for idx in 0..5u32 {
+        enc.send_frame(zooming_frame(&cfg, idx)).unwrap();
+    }
+    enc.flush().unwrap();
+    while enc.receive_packet().unwrap().is_some() {}
+    let trace = enc.take_decision_trace().unwrap();
+    let mut frame_display = 0u64;
+    let rect_key = |f: u64, r: splot_recon::PlaneRect| (f, r.x(), r.y(), r.width(), r.height());
+    let mut has_compound = std::collections::BTreeSet::new();
+    let mut tip_near_blocks = std::collections::BTreeSet::new();
+    for ev in &trace.events {
+        match ev {
+            crate::trace::DecisionEvent::Frame(f) => frame_display = f.plan.display_index,
+            crate::trace::DecisionEvent::Mode(t) => match t.candidate.prediction {
+                crate::trace::LeafPrediction::Inter(InterPrediction::Compound(_)) => {
+                    has_compound.insert(rect_key(frame_display, t.block.coded));
+                }
+                crate::trace::LeafPrediction::Inter(InterPrediction::Single(m))
+                    if m.ref_frame == 2 && m.mode == InterMode::Near =>
+                {
+                    tip_near_blocks.insert(rect_key(frame_display, t.block.coded));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    let skipped_compound_tip_near = tip_near_blocks
+        .iter()
+        .filter(|k| !has_compound.contains(*k))
+        .count();
+    assert!(
+        skipped_compound_tip_near > 0,
+        "expected TIP NEARMV evaluation on a leaf whose compound search was skipped"
+    );
+}
+
+/// AVM decodes `staged.rs` TIP `NEWMV`/`AMVD` (10-bit) and `fast_md = 2`
+/// low-SAD TIP (8-bit) like splot.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_staged_tip_newmv_and_fast_md_low_sad_like_splot() {
+    let avmdec = required_avm_decoder();
+    let (staged_units, ..) = staged_tip_newmv_stream(2, [true; 3], false);
+    let avm_staged = avm_decode(
+        &avmdec,
+        std::slice::from_ref(&staged_units),
+        (136, 72),
+        BitDepth::Ten,
+        "staged-tip-amvd",
+    );
+    assert!(avm_staged == decode(&staged_units));
+
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        fast_md: crate::preset::Levels::all(2),
+        compound_skip_sad: 255,
+        tip_output: 0,
+        ..*with_tip(1)
+    }));
+    let cfg = config(136, 72, BitDepth::Eight, 6, 130);
+    let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+    let (fast_units, ..) = super::carry::planned_stream_of(&cfg, coder, zooming_frame, 130);
+    let avm_fast = avm_decode(
+        &avmdec,
+        std::slice::from_ref(&fast_units),
+        (136, 72),
+        BitDepth::Eight,
+        "fast-md-2-tip",
+    );
+    assert!(avm_fast == decode(&fast_units));
+}
+
+/// `FrameStats::qp` reflects the resolved explicit TIP `base_q_idx` and
+/// `should_skip_normal` preserves the `1.08x` reference-error cap even at
+/// `tip_output = 200`.
+#[test]
+fn tip_explicit_qp_updates_frame_stats_qp_and_caps_error_margin() {
+    let mut cfg = config(136, 72, BitDepth::Eight, 6, 150);
+    cfg.keyint = core::num::NonZeroU32::new(17).unwrap();
+    cfg.rate_control = crate::RateControlMode::ConstantQp { qp: 150 };
+    cfg.preset_overrides = crate::test_support::tool_overrides(6);
+    cfg.preset_overrides.extend([
+        ("mini_gop_size".into(), "4".into()),
+        ("tip".into(), "1".into()),
+        ("tip_refinemv".into(), "false".into()),
+        ("tip_output".into(), "200".into()),
+        ("tip_output_search".into(), "2".into()),
+        ("tip_explicit_qp".into(), "true".into()),
+        ("df_sub_pu".into(), "true".into()),
+    ]);
+    let mut enc = crate::Encoder::new(cfg.clone()).unwrap();
+    let sizes = cfg.plane_sizes().unwrap();
+    for idx in 0..17u32 {
+        let block_bias = idx % 4 == 0;
+        let planes = core::array::from_fn(|plane| {
+            let Some(&size) = sizes.get(plane) else {
+                return Vec::new();
+            };
+            (0..size.height())
+                .flat_map(|row| (0..size.width()).map(move |col| (row, col)))
+                .map(|(row, col)| {
+                    if plane == 0 {
+                        let base = (90 + col / 2 + row / 2) as i32;
+                        let bias = if block_bias {
+                            if ((col / 16) + (row / 16)) % 2 == 0 {
+                                8
+                            } else {
+                                -8
+                            }
+                        } else {
+                            0
+                        };
+                        (base + bias).clamp(16, 235) as u16
+                    } else {
+                        128u16
+                    }
+                })
+                .collect()
+        });
+        enc.send_frame(SourceFrame::new(&cfg, u64::from(idx), planes).unwrap())
+            .unwrap();
+    }
+    enc.flush().unwrap();
+    let mut stream = Vec::new();
+    let mut coded_stats = Vec::new();
+    while let Some(pkt) = enc.receive_packet().unwrap() {
+        stream.extend_from_slice(&pkt.data);
+        coded_stats.extend_from_slice(&pkt.stats);
+    }
+    let parsed = splot_core::annexb::parse_annex_b_obus_partial(&stream);
+    assert!(parsed.error.is_none(), "parse error: {:?}", parsed.error);
+    let mut seq = None;
+    let mut refs = splot_core::headers::frame::ReferenceHeaderState::empty(8);
+    let mut headers = Vec::new();
+    for obu in parsed.obus {
+        let obu_type = obu.header.obu_type;
+        if obu_type == splot_core::types::ObuType::SequenceHeader {
+            let mut r = splot_core::bitio::BitReader::new(obu.payload, obu.payload_offset());
+            seq = Some(splot_core::headers::sequence::parse_sequence_header(&mut r).unwrap());
+            continue;
+        }
+        let is_tip = obu_type == splot_core::types::ObuType::RegularTip;
+        let is_bridge = obu_type == splot_core::types::ObuType::BridgeFrame;
+        if !obu_type.is_tile_group() && !is_bridge && !is_tip {
+            continue;
+        }
+        let active_sequence = seq.as_ref().unwrap();
+        let mut r = splot_core::bitio::BitReader::new(obu.payload, obu.payload_offset());
+        if !is_bridge && !is_tip {
+            assert!(r.read_flag().unwrap());
+        }
+        let is_clk = obu_type == splot_core::types::ObuType::ClosedLoopKey;
+        let core = splot_core::headers::frame::parse_frame_header_core(
+            &mut r,
+            &splot_core::headers::frame::FrameHeaderParseInput {
+                obu_type,
+                obu_mlayer_id: obu.header.embedded_layer_id,
+                obu_tlayer_id: obu.header.temporal_layer_id,
+                first_picture_in_tu: obu.header.embedded_layer_id.get() == 0,
+                active_sequence: Some(active_sequence),
+                mfh_record: None,
+                reference_state: Some(&refs),
+            },
+        )
+        .unwrap();
+        if is_clk {
+            refs.clk_reset(8);
+        }
+        let facts = splot_core::headers::frame::RefSlotFacts::from_header(
+            &core,
+            active_sequence,
+            obu.header.embedded_layer_id,
+            obu.header.temporal_layer_id,
+            Some(&refs),
+        )
+        .unwrap();
+        if let Some(flags) = core.refresh_frame_flags {
+            refs.apply_refresh(flags, is_clk, facts);
+        }
+        if core.show_existing_frame != Some(true) {
+            headers.push((obu_type, core));
+        }
+    }
+    assert_eq!(headers.len(), coded_stats.len());
+    let mut tip_count = 0usize;
+    let mut non_nominal_tip = 0usize;
+    for ((obu_type, core), stats) in headers.iter().zip(&coded_stats) {
+        let base_q = u16::try_from(core.quantization_params.unwrap().base_q_idx).unwrap();
+        if *obu_type == splot_core::types::ObuType::RegularTip {
+            tip_count += 1;
+            if base_q != 150 {
+                non_nominal_tip += 1;
+            }
+            assert_eq!(stats.qp, base_q, "FrameStats.qp diverged on RegularTip");
+        }
+    }
+    assert!(
+        tip_count > 0 && non_nominal_tip > 0,
+        "tips={tip_count} non_nom={non_nominal_tip}"
+    );
+
+    let probe_cfg = config(136, 72, BitDepth::Eight, 6, 250);
+    let coder = IntraFrameCoder::with_preset(&probe_cfg, with_tip_output_options(2)).unwrap();
+    let (_, _, cores, coder) =
+        super::carry::planned_stream_of(&probe_cfg, coder, panning_frame, 250);
+    let tip_core = cores
+        .iter()
+        .find(|c| c.obu_type == splot_core::types::ObuType::RegularTip)
+        .unwrap();
+    let pair = coder
+        .state
+        .references
+        .header_view()
+        .tip_reference_pair(
+            tip_core.order_hint.unwrap(),
+            &tip_core.inter.as_ref().unwrap().ref_frame_idx,
+        )
+        .unwrap();
+    let sum: u64 = pair
+        .into_iter()
+        .map(|(slot, _)| {
+            coder
+                .state
+                .references
+                .ref_slot_cache(slot)
+                .unwrap()
+                .source_error
+                .get()
+                .copied()
+                .unwrap()
+        })
+        .sum();
+    assert!(
+        sum >= 100,
+        "expected non-trivial source error sum, got {sum}"
+    );
+    let luma_area = (136 * 72) as u64;
+    let lambda = Lambda::from_qindex(250, BitDepth::Eight).unwrap();
+    let dummy_plan = crate::gop::plan(0, probe_cfg.keyint);
+    let within_cap = super::tip_output::TipOutput {
+        frame: coder
+            .code_frame(&panning_frame(&probe_cfg, 0), &dummy_plan, 250, &[])
+            .unwrap(),
+        error: (sum * 54) / 100,
+        cost: 1,
+    };
+    let over_cap = super::tip_output::TipOutput {
+        frame: coder
+            .code_frame(&panning_frame(&probe_cfg, 0), &dummy_plan, 250, &[])
+            .unwrap(),
+        error: (sum * 54) / 100 + 1,
+        cost: 1,
+    };
+    assert!(within_cap.should_skip_normal(&coder.state, tip_core, 200, luma_area, lambda));
+    assert!(!over_cap.should_skip_normal(&coder.state, tip_core, 200, luma_area, lambda));
+}
+
+/// `!tip_refinemv` TIP `NEWMV` diamond refinement probes flanking diagonals
+/// around `best_dir`, reaches off-axis MVs, and stays thread-deterministic.
+#[test]
+fn tip_newmv_diagonal_refinement_without_tip_refinemv() {
+    let mut cfg = config(136, 72, BitDepth::Ten, 6, 170);
+    cfg.rate_control = crate::RateControlMode::ConstantQp { qp: 170 };
+    cfg.preset_overrides = crate::test_support::tool_overrides(6);
+    cfg.preset_overrides.extend([
+        ("mini_gop_size".into(), "4".into()),
+        ("explicit_refs".into(), "0".into()),
+        ("fast_md".into(), "0".into()),
+        ("tip".into(), "1".into()),
+        ("tip_output".into(), "0".into()),
+        ("tip_refinemv".into(), "false".into()),
+        ("tip_newmv".into(), "true".into()),
+    ]);
+    let mut enc = crate::Encoder::new(cfg.clone()).unwrap();
+    enc.start_decision_trace(
+        crate::trace::DecisionTraceRequest::new(0..5, 100_000, 16 << 20)
+            .with_kind(crate::trace::DecisionKind::ModeTrials)
+            .with_kind(crate::trace::DecisionKind::CommittedBlocks),
+    );
+    let diag_frame = |c: &Config, idx: u32| {
+        let max = u32::from(c.bit_depth.max_sample());
+        let sizes = c.plane_sizes().unwrap();
+        let shift = (idx as i64) * 2;
+        let planes = core::array::from_fn(|plane| {
+            let Some(&size) = sizes.get(plane) else {
+                return Vec::new();
+            };
+            let (sx, sy) = match plane {
+                0 => (0, 0),
+                _ => (c.chroma.subsampling_x(), c.chroma.subsampling_y()),
+            };
+            (0..size.height() as i64)
+                .flat_map(|y| (0..size.width() as i64).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let in_box =
+                        (x << sx) >= 32 && (x << sx) < 96 && (y << sy) >= 16 && (y << sy) < 64;
+                    if in_box {
+                        texture(x + (shift >> sx), y + (shift >> sy), plane, max)
+                    } else {
+                        texture(x, y, plane, max)
+                    }
+                })
+                .collect()
+        });
+        super::grain_streams::with_noise(
+            c,
+            &SourceFrame::new(c, u64::from(idx), planes).unwrap(),
+            9 + idx,
+        )
+    };
+    for idx in 0..5u32 {
+        enc.send_frame(diag_frame(&cfg, idx)).unwrap();
+    }
+    enc.flush().unwrap();
+    while enc.receive_packet().unwrap().is_some() {}
+    let trace = enc.take_decision_trace().unwrap();
+    let diag_newmv = trace
+        .events
+        .iter()
+        .filter_map(|ev| match ev {
+            crate::trace::DecisionEvent::Mode(t) => Some(&t.candidate),
+            crate::trace::DecisionEvent::Committed(crate::trace::CommittedNode {
+                data: crate::trace::CommittedData::Block(c),
+                ..
+            }) => Some(c),
+            _ => None,
+        })
+        .any(|c| {
+            matches!(
+                c.prediction,
+                crate::trace::LeafPrediction::Inter(InterPrediction::Single(m))
+                    if m.ref_frame >= 2
+                        && m.mode == InterMode::New
+                        && m.mv.row != 0
+                        && m.mv.col != 0
+            )
+        });
+    assert!(
+        diag_newmv,
+        "expected diagonal TIP NEWMV candidate when !tip_refinemv"
+    );
+
+    let run = |threads| {
+        let mut tc = cfg.clone();
+        tc.threads = splot_parallel::ThreadCount::from(threads);
+        let coder = IntraFrameCoder::with_preset(
+            &tc,
+            Box::leak(Box::new(PresetParams {
+                fast_md: crate::preset::Levels::all(0),
+                tip_newmv: true,
+                ..*with_tip(1)
+            })),
+        )
+        .unwrap();
+        let (units, expected, ..) = super::carry::planned_stream_of(&tc, coder, diag_frame, 170);
+        (units, expected)
+    };
+    let (one, expected) = run(1);
+    assert_same_samples(&decode(&one), &expected, "diag tip_newmv");
+    assert!(run(2).0 == one);
+}

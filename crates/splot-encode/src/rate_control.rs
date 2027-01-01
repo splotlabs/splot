@@ -97,9 +97,10 @@ pub struct FramePlanInfo {
 /// scene alone, or a mini-GOP. Before each step it calls [`Self::plan_window`] once. Then it
 /// codes the frames of that step in waves of frames that read the same
 /// references: [`Self::frame_qp`] for each frame of the wave in coding order,
-/// then [`Self::update`] for each frame and [`Self::update_show_existing`] for
-/// each show-existing frame, in coding order. Then the next step starts with
-/// the next `plan_window` call.
+/// then [`Self::update`] for each normally coded frame, [`Self::update_tip_output`]
+/// for each `TIP_FRAME_AS_OUTPUT` frame (by default forwarding to [`Self::update`]),
+/// and [`Self::update_show_existing`] for each show-existing frame, in coding order.
+/// Then the next step starts with the next `plan_window` call.
 pub trait RateController {
     /// Receives the planned frames of the lookahead window in coding order:
     /// the frames of the next step first, then the frames planned after them,
@@ -132,6 +133,12 @@ pub trait RateController {
     }
     /// Records the statistics of the frame just coded.
     fn update(&mut self, stats: &FrameStats);
+    /// Records the statistics of a `TIP_FRAME_AS_OUTPUT` frame, which codes
+    /// no blocks and carries no residual. The default forwards to
+    /// [`Self::update`] so custom controllers still see every coded frame.
+    fn update_tip_output(&mut self, stats: &FrameStats) {
+        self.update(stats);
+    }
     /// Records the size in bits of a show-existing temporal unit, which codes
     /// no frame. The default ignores it.
     fn update_show_existing(&mut self, _bits: u64) {}
@@ -755,9 +762,9 @@ impl Vbr {
         })
     }
 
-    /// Adds the frame to the drift, updates its rate model and returns its
-    /// plan, if it had one.
-    fn learn(&mut self, stats: &FrameStats) -> Option<FramePlanInfo> {
+    /// Removes `stats.frame_index` from the active plan, charges `stats.bits`
+    /// against its planned budget, and returns its plan when found.
+    fn take_planned_and_spend(&mut self, stats: &FrameStats) -> Option<FramePlanInfo> {
         let planned = self
             .planned
             .iter()
@@ -770,6 +777,13 @@ impl Vbr {
         self.spend(stats.bits, budget);
         self.open.budget = self.open.budget.saturating_sub(stats.bits);
         self.screen_inter_cap = self.screen_inter_cap.saturating_sub(stats.bits);
+        Some(frame)
+    }
+
+    /// Adds the frame to the drift, updates its rate model and returns its
+    /// plan, if it had one.
+    fn learn(&mut self, stats: &FrameStats) -> Option<FramePlanInfo> {
+        let frame = self.take_planned_and_spend(stats)?;
         if frame.frame_index == 0 && frame.frame_type == FrameType::Key && !frame.is_screen {
             self.opening_complexity = frame.complexity;
         }
@@ -969,6 +983,23 @@ impl Vbr {
         self.planned
             .push_back((*info, self.budget(info.display_index)));
         with_offset(self.base, info.qindex_offset, info.bit_depth)
+    }
+
+    /// Accounts for a `TIP_FRAME_AS_OUTPUT` frame without corrupting cold-start
+    /// priors or `shared_inter_offset_q8`, applying a damped Kalman decay when
+    /// an existing natural bucket model is present.
+    fn learn_tip_output(&mut self, stats: &FrameStats) -> Option<FramePlanInfo> {
+        let frame = self.take_planned_and_spend(stats)?;
+        let screen = self.screen_model(&frame);
+        let cls = class(&frame);
+        let flat = is_flat(&frame);
+        if !screen && let Some(k_old) = self.model_q8[0][cls][usize::from(flat)] {
+            let pred_bits = self.predict_from(self.base_reference, &frame, stats.qp);
+            let var = &mut self.kalman_var_q16[0][cls][usize::from(flat)];
+            self.model_q8[0][cls][usize::from(flat)] =
+                Some(kalman_log_update(k_old, var, stats.bits, pred_bits));
+        }
+        Some(frame)
     }
 
     /// The predicted sizes of the next frames in a plan with this base.
@@ -1535,6 +1566,10 @@ impl RateController for Vbr {
         self.base += stats.qp.saturating_sub(planned);
     }
 
+    fn update_tip_output(&mut self, stats: &FrameStats) {
+        let _ = self.learn_tip_output(stats);
+    }
+
     fn update_show_existing(&mut self, bits: u64) {
         self.spend(bits, 0);
         self.screen_inter_cap = self.screen_inter_cap.saturating_sub(bits);
@@ -1877,6 +1912,13 @@ impl RateController for Cbr {
         if frame.is_screen {
             let planned = with_offset(self.vbr.base, frame.qindex_offset, frame.bit_depth);
             self.vbr.base += stats.qp.saturating_sub(planned);
+        }
+    }
+
+    fn update_tip_output(&mut self, stats: &FrameStats) {
+        self.pending = 0;
+        if self.vbr.learn_tip_output(stats).is_some() {
+            self.coded.push(stats.bits);
         }
     }
 
