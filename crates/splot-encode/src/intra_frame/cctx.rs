@@ -365,7 +365,9 @@ impl SourceResidualCoder<'_> {
             )?;
             let u_coded = self.coded;
             let u_eob = eob(backend, &coded, &u_levels)?;
-            if (self.preset.rdoq && u_eob < 2) || !syntax.cctx_coded(&coded, u_eob) {
+            if (self.preset.rdoq && !self.fast_zero_cache.is_screen() && u_eob < 2)
+                || !syntax.cctx_coded(&coded, u_eob)
+            {
                 continue;
             }
             let mut v_levels = Vec::new();

@@ -28,7 +28,7 @@ pub(super) use reconstruct::LeafContext;
 pub(super) use references::Lists;
 pub(crate) use references::ReferenceLuma;
 pub(crate) use saved::Saved;
-pub(crate) use source::LumaRect;
+pub(crate) use source::{ChromaMoments, LumaRect};
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -121,12 +121,17 @@ impl Samples {
         pub(crate) fn quadrant_sse(&mut self, tx: &TransformBlock) -> Result<[u64; 4]>;
         pub(crate) fn unit_satds(&mut self, tx: &TransformBlock, each: impl FnMut(Size, u64))
             -> Result<()>;
+        pub(crate) fn bit_depth(&self) -> BitDepth;
         pub(crate) fn stores_luma(&self, rect: LumaRect) -> Result<bool>;
         pub(crate) fn luma_satd(&self, rect: LumaRect) -> Result<u64>;
 
         pub(crate) fn luma_moments(&self, square: (usize, usize, usize))
             -> Result<[(u64, u64); 64]>;
+        pub(crate) fn chroma_moments(&self, square: (usize, usize, usize))
+            -> Result<Option<ChromaMoments>>;
         pub(crate) fn luma_line_variances(&self, rect: LumaRect) -> Result<[u64; 2]>;
+        pub(crate) fn luma_projection_scores(&self, rect: LumaRect)
+            -> Option<crate::kernels::PartitionProjection>;
         pub(crate) fn luma_values(&self, rect: LumaRect, out: &mut Vec<u16>) -> Result<()>;
 
         pub(crate) fn rank_directions(&self, block: &FastIntraBlock) -> Result<Option<SourceDirections>>;
@@ -397,6 +402,11 @@ impl<T: ReconSample> TileSamples<T> {
             out,
         );
         Ok(())
+    }
+
+    /// Bit depth of this frame.
+    pub(crate) fn bit_depth(&self) -> BitDepth {
+        self.workspace.info().bit_depth()
     }
 
     /// The SATD of `tx`; samples past the frame storage repeat its edge.

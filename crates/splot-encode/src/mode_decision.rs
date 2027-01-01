@@ -23,7 +23,7 @@ use splot_recon::InterpolationFilter;
 
 use crate::coded_state::IntraCells;
 use crate::fast_hash::FastMap;
-use crate::fast_md::{FastMdInputs, ScreenTree};
+use crate::fast_md::{FastMdInputs, ScreenTree, allows_none_breakout, region_rescue_candidate};
 use crate::hme::FrameMotion;
 use crate::intra_frame::SourceResidualCoder;
 use crate::intra_frame::codable_children;
@@ -169,6 +169,8 @@ pub(crate) struct TrialCoder<'a, 'b> {
     tree: Option<ScreenTree>,
     /// What a first search found, which limits the shapes of this one.
     guide: Arc<Guide>,
+    /// Open-loop frame motion fields for superblock homogeneity breakout checks.
+    open_loop: &'a [Option<Arc<FrameMotion>>],
     /// This search among those of its superblock, when other threads take part.
     shape_search: Option<ShapeSearch>,
 }
@@ -216,6 +218,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             modes: scratch.modes,
             tree: None,
             guide: Arc::default(),
+            open_loop: &[],
             shape_search: None,
         }
     }
@@ -1291,11 +1294,11 @@ pub(crate) fn two_pass_partition(
     )?;
     #[cfg(test)]
     PD0_PASSES.set(PD0_PASSES.get() + usize::from(levels.is_some()));
-    guided_partition(
+    guided_partition_with_open_loop(
         syntax,
         coder,
         (preset, lambda),
-        motion,
+        (motion, open_loop),
         (root, reference_intra),
         (levels.as_ref(), tree, None),
     )
@@ -1316,6 +1319,29 @@ pub(crate) fn guided_partition(
         Option<&FastMdInputs<'_>>,
     ),
 ) -> Result<PartitionTree> {
+    let open_loop = guided.map_or(&[][..], |inputs| inputs.open_loop);
+    guided_partition_with_open_loop(
+        syntax,
+        coder,
+        (preset, lambda),
+        (motion, open_loop),
+        (root, reference_intra),
+        (levels, tree, guided),
+    )
+}
+
+fn guided_partition_with_open_loop(
+    syntax: &mut IntraTileSyntax,
+    coder: &mut SourceResidualCoder<'_>,
+    (preset, lambda): (&PresetParams, Lambda),
+    (motion, open_loop): (Option<&MotionSearch>, &[Option<Arc<FrameMotion>>]),
+    (root, reference_intra): (PartitionNode, Option<&IntraCells>),
+    (levels, tree, guided): (
+        Option<&Levels>,
+        Option<ScreenTree>,
+        Option<&FastMdInputs<'_>>,
+    ),
+) -> Result<PartitionTree> {
     let mut scratch = core::mem::take(&mut coder.trial_scratch);
     scratch.luma.clear();
     scratch.scored.clear();
@@ -1328,6 +1354,7 @@ pub(crate) fn guided_partition(
     let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
     trial.reference_intra = reference_intra;
     trial.tree = tree;
+    trial.open_loop = open_loop;
     trial.estimate = estimate_search::uses_estimate(preset, trial.syntax, trial.coder);
     let context = trial.coder.context;
     let alone_only =
@@ -1591,6 +1618,28 @@ impl PartitionSearch for TrialCoder<'_, '_> {
 
     fn traces(&self) -> bool {
         self.coder.trace.is_some()
+    }
+
+    fn is_chroma_node(&self, node: PartitionNode) -> bool {
+        node.is_chroma_part()
+    }
+
+    fn samples(&self) -> Option<&crate::encoder_syntax::Samples> {
+        Some(&self.syntax.samples)
+    }
+
+    fn region_rescue_candidate(
+        &self,
+        node: PartitionNode,
+        _partition: Partition,
+        split: Option<(&PartitionTree, RdCost)>,
+        lambda: Lambda,
+    ) -> bool {
+        region_rescue_candidate(self.syntax, self.coder.subsampling, node, split, lambda)
+    }
+
+    fn allows_none_breakout(&self, node: PartitionNode) -> bool {
+        allows_none_breakout(self.open_loop, node)
     }
 }
 

@@ -529,6 +529,71 @@ pub(crate) fn moments8x8<S: Simd, T: ReconSample>(
     (sum.reduce_sum() as u64, squares.reduce_sum() as u64)
 }
 
+/// 1D strip-projection between-strip variance gains for binary, 3-way
+/// (`1:2:1`), and uneven 4-way (`4A`/`4B`) splits on each axis (`0` rows/Horz,
+/// `1` columns/Vert).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PartitionProjection {
+    pub(crate) two_way: [u64; 2],
+    pub(crate) three_way: [u64; 2],
+    pub(crate) four_a: [u64; 2],
+    pub(crate) four_b: [u64; 2],
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn line_sums<S: Simd, T: ReconSample>(
+    simd: S,
+    block: &[T],
+    stride: usize,
+    (w, h, row_step): (usize, usize, usize),
+    row_sums: &mut [u64; 64],
+    col_sums: &mut [u64; 64],
+) -> (u64, usize, usize) {
+    let zero = u16x16::splat(simd, 0);
+    let mut cols = [zero; 8];
+    let mut total = 0u64;
+    let rows = h / row_step;
+    for (r, row) in block.chunks(stride * row_step).take(rows).enumerate() {
+        let (full, tail) = row[..w].as_chunks::<16>();
+        let mut sum = zero;
+        for (col, group) in cols.iter_mut().zip(full) {
+            let v = T::lanes(simd, group);
+            *col += v;
+            sum += v;
+        }
+        if !tail.is_empty() {
+            let v = load_last16(simd, tail);
+            cols[full.len()] += v;
+            sum += v;
+        }
+        let s: u64 = sum.as_array().iter().map(|&v| u64::from(v)).sum();
+        row_sums[r] = s;
+        total += s;
+    }
+    let cols_out = if w > 64 {
+        for k in 0..64 {
+            let a = cols[(2 * k) / 16].as_array()[(2 * k) % 16];
+            let b = cols[(2 * k + 1) / 16].as_array()[(2 * k + 1) % 16];
+            col_sums[k] = u64::from(a) + u64::from(b);
+        }
+        64
+    } else {
+        let full_cols = (w / 16) * 16;
+        let tail_start = 16 - (w - full_cols);
+        for (k, out) in col_sums[..w].iter_mut().enumerate() {
+            let (grp, lane) = if k < full_cols {
+                (k / 16, k % 16)
+            } else {
+                (w / 16, tail_start + (k - full_cols))
+            };
+            *out = u64::from(cols[grp].as_array()[lane]);
+        }
+        w
+    };
+    (total, rows, cols_out)
+}
+
 /// Variances of the row and column sums, scaled by the squared line counts.
 /// Each sum of up to 64 ten-bit samples fits in a word and its square in a double word.
 pub(crate) fn line_variances<T: ReconSample>(
@@ -537,46 +602,71 @@ pub(crate) fn line_variances<T: ReconSample>(
     stride: usize,
     (w, h): (usize, usize),
 ) -> [u64; 2] {
-    super::encode_simd!(Some(backend), simd => {
-        let lines = {
-            #[inline(always)]
-            |w: usize| {
-                let zero = u16x16::splat(simd, 0);
-                let mut cols = [zero; 4];
-                let (mut total, mut rows) = (0u64, 0u64);
-                for row in block.chunks(stride).take(h) {
-                    let (full, tail) = row[..w].as_chunks::<16>();
-                    let mut sum = zero;
-                    for (col, group) in cols.iter_mut().zip(full) {
-                        let v = T::lanes(simd, group);
-                        *col += v;
-                        sum += v;
-                    }
-                    if !tail.is_empty() {
-                        let v = load_last16(simd, tail);
-                        cols[full.len()] += v;
-                        sum += v;
-                    }
-                    let s = u64::from(sum.reduce_sum());
-                    total += s;
-                    rows += s * s;
-                }
-                let mut squares = 0;
-                for &col in &cols[..w.div_ceil(16)] {
-                    let (lo, hi) = col.widening_mul(col);
-                    squares += sum_pairs(lo) + sum_pairs(hi);
-                }
-                let square = total * total;
-                [h as u64 * rows - square, w as u64 * squares - square]
-            }
-        };
+    let mut row_sums = [0u64; 64];
+    let mut col_sums = [0u64; 64];
+    let (total, rows, cols) = super::encode_simd!(Some(backend), simd => {
         match w {
-            8 => lines(8),
-            16 => lines(16),
-            32 => lines(32),
-            64 => lines(64),
-            _ => lines(w),
+            8 => line_sums(simd, block, stride, (8, h, 1), &mut row_sums, &mut col_sums),
+            16 => line_sums(simd, block, stride, (16, h, 1), &mut row_sums, &mut col_sums),
+            32 => line_sums(simd, block, stride, (32, h, 1), &mut row_sums, &mut col_sums),
+            64 => line_sums(simd, block, stride, (64, h, 1), &mut row_sums, &mut col_sums),
+            _ => line_sums(simd, block, stride, (w, h, 1), &mut row_sums, &mut col_sums),
         }
+    });
+    let row_sq: u64 = row_sums[..rows].iter().map(|&s| s * s).sum();
+    let col_sq: u64 = col_sums[..cols].iter().map(|&s| s * s).sum();
+    let square = total * total;
+    [h as u64 * row_sq - square, w as u64 * col_sq - square]
+}
+
+fn axis_projection(sums: &[u64]) -> (u64, u64, u64, u64) {
+    let step = sums.len() / 8;
+    let e: [u128; 8] = core::array::from_fn(|i| {
+        sums[i * step..(i + 1) * step]
+            .iter()
+            .map(|&v| u128::from(v))
+            .sum()
+    });
+    let total = e.iter().sum::<u128>();
+    let sq = total * total;
+    let half0 = e[0] + e[1] + e[2] + e[3];
+    let half1 = total - half0;
+    let two = (2 * (half0 * half0 + half1 * half1)).saturating_sub(sq) as u64;
+    let (a, b, c) = (e[0] + e[1], e[2] + e[3] + e[4] + e[5], e[6] + e[7]);
+    let three = (4 * a * a + 2 * b * b + 4 * c * c).saturating_sub(sq) as u64;
+    let (a1, a2) = (e[1] + e[2], e[3] + e[4] + e[5] + e[6]);
+    let four_a =
+        (8 * e[0] * e[0] + 4 * a1 * a1 + 2 * a2 * a2 + 8 * e[7] * e[7]).saturating_sub(sq) as u64;
+    let (b1, b2) = (e[1] + e[2] + e[3] + e[4], e[5] + e[6]);
+    let four_b =
+        (8 * e[0] * e[0] + 2 * b1 * b1 + 4 * b2 * b2 + 8 * e[7] * e[7]).saturating_sub(sq) as u64;
+    (two, three, four_a, four_b)
+}
+
+/// Evaluates between-strip variance projection gains across rows (`[0]`) and
+/// columns (`[1]`) for blocks with `8 <= w.min(h)` and `w.max(h) <= 128`.
+pub(crate) fn luma_projection_scores<T: ReconSample>(
+    backend: SimdBackend,
+    block: &[T],
+    stride: usize,
+    (w, h): (usize, usize),
+) -> Option<PartitionProjection> {
+    if w.min(h) < 8 || w.max(h) > 128 || !w.is_power_of_two() || !h.is_power_of_two() {
+        return None;
+    }
+    let row_step = if h > 64 { 2 } else { 1 };
+    let mut row_sums = [0u64; 64];
+    let mut col_sums = [0u64; 64];
+    let (_, rows, cols) = super::encode_simd!(Some(backend), simd => {
+        line_sums(simd, block, stride, (w, h, row_step), &mut row_sums, &mut col_sums)
+    });
+    let h_scores = axis_projection(&row_sums[..rows]);
+    let v_scores = axis_projection(&col_sums[..cols]);
+    Some(PartitionProjection {
+        two_way: [h_scores.0, v_scores.0],
+        three_way: [h_scores.1, v_scores.1],
+        four_a: [h_scores.2, v_scores.2],
+        four_b: [h_scores.3, v_scores.3],
     })
 }
 

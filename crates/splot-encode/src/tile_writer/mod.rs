@@ -1070,8 +1070,8 @@ impl<'a> Walk<'a> {
             LOSSLESS_PALETTE_CODED.set(LOSSLESS_PALETTE_CODED.get() + 1);
         }
         if let Some(palette) = &modes.palette {
-            self.syntax
-                .set_palette_map(coder.palette_map(&self.syntax.samples, leaf, palette)?);
+            let map = coder.palette_map(self.syntax, leaf, palette)?;
+            self.syntax.set_palette_map(map);
         }
         if self.syntax.dpcm_allowed() {
             self.syntax.set_leaf_dpcm(dpcm);

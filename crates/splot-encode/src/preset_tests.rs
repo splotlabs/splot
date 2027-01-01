@@ -343,7 +343,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.sdp_chroma_search,
             p0.extended_sdp,
         ),
-        (0, 8, 4, 1, 1)
+        (0, 8, 4, 2, 1)
     );
     assert_eq!(
         (p0.cfl_zero_alpha, p0.mhccp, p0.dip, p0.dip_trials),
@@ -396,7 +396,19 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
         (2, 4, 4, true, 64, false, true)
     );
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
-        assert_eq!(row.sdp_chroma_search, u8::from(i < 2));
+        let expected_sdp_chroma = if i < 3 { 2 } else { u8::from(i <= 7) };
+        assert_eq!(row.sdp_chroma_search, expected_sdp_chroma);
+        assert_eq!(row.extended_sdp, u8::from(i <= 3));
+        assert_eq!(
+            (
+                row.max_block_log2,
+                row.sb256_min_height,
+                row.ext_partitions,
+                row.ext_three_way_margin,
+                row.ext_four_way_margin,
+            ),
+            (6, 720, u8::from(i < 4), if i < 4 { 4 } else { 0 }, 0)
+        );
         assert!(!row.cdef_damping_search && !row.cdef_on_skip && !row.wiener_ns_all_refs);
         assert_eq!(row.tip_output_search, 0);
         assert!(
@@ -413,7 +425,6 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
         assert_eq!(row.tip_hole_fill_choose, i <= 1);
         assert_eq!(row.tip_newmv, i <= 2);
     }
-    assert_eq!(SCREEN_PRESETS[0].extended_sdp, 0);
 }
 
 #[test]
@@ -606,10 +617,12 @@ fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
         assert!(fast.lossless_dpcm <= slow.lossless_dpcm);
         assert!(fast.lossless_inter_tx <= slow.lossless_inter_tx);
     }
-    for params in SCREEN_PRESETS {
+    for (i, params) in SCREEN_PRESETS.iter().enumerate() {
         assert!(params.intrabc_local && params.intrabc_inter && params.intrabc_small);
         assert_eq!(params.intrabc_drl, 2);
-        assert!(!params.intrabc_subpel && !params.intrabc_morph);
+        assert_eq!(params.intrabc_subpel, i <= 6);
+        assert_eq!(params.intrabc_morph, i <= 4);
+        assert_eq!(params.palette_rdo, i <= 7);
         assert!(params.lossless_dpcm && params.lossless_palette && params.lossless_intrabc);
         assert_eq!((params.lossless_inter_tx, params.lossless_fsc), (2, 2));
         assert_eq!(params.tf_frames.values(), &[0; 36], "text is not filtered");
@@ -622,6 +635,9 @@ fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
         assert!(fast.intrabc_inter <= slow.intrabc_inter);
         assert!(fast.intrabc_drl <= slow.intrabc_drl);
         assert!(fast.intrabc_small <= slow.intrabc_small);
+        assert!(fast.intrabc_subpel <= slow.intrabc_subpel);
+        assert!(fast.intrabc_morph <= slow.intrabc_morph);
+        assert!(fast.palette_rdo <= slow.palette_rdo);
         assert!(fast.lossless_dpcm <= slow.lossless_dpcm);
         assert!(fast.lossless_inter_tx <= slow.lossless_inter_tx);
         assert!(fast.lossless_fsc <= slow.lossless_fsc);
@@ -730,7 +746,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("jmvd_scales", "0")], "jmvd_scales"),
         (&[("jmvd_scales", "6")], "jmvd_scales"),
         (&[("interintra_search", "2")], "interintra_search"),
-        (&[("sdp_chroma_search", "2")], "sdp_chroma_search"),
+        (&[("sdp_chroma_search", "3")], "sdp_chroma_search"),
         (&[("extended_sdp", "3")], "extended_sdp"),
         (&[("warp_interintra", "4")], "warp_interintra"),
         (&[("bawp_search", "3")], "bawp_search"),

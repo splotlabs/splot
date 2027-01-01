@@ -94,6 +94,37 @@ pub(crate) trait PartitionSearch {
     fn admits(&self, _node: Self::Node, _partition: Partition) -> bool {
         true
     }
+    /// Whether `node` is a `CHROMA_PART` node under SDP.
+    fn is_chroma_node(&self, _node: Self::Node) -> bool {
+        false
+    }
+    /// Source samples for open-loop chroma variance and 1D projection pre-scoring.
+    fn samples(&self) -> Option<&Samples> {
+        None
+    }
+    /// Source-based pre-check before trying an extended 3-way or 4-way shape.
+    fn allows_ext_shape(
+        &self,
+        _node: Self::Node,
+        _partition: Partition,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+    /// Extra rescue check for `extended_sdp == 1` beyond `all_intra` (e.g.
+    /// mixed-chroma forced-inter leaves above an intra-rescue floor).
+    fn region_rescue_candidate(
+        &self,
+        _node: Self::Node,
+        _partition: Partition,
+        _split: Option<(&PartitionTree, RdCost)>,
+        _lambda: Lambda,
+    ) -> bool {
+        false
+    }
+    /// Whether `NONE` breakout (`breakout_area` / `cheap`) is permitted at `node`.
+    fn allows_none_breakout(&self, _node: Self::Node) -> bool {
+        true
+    }
     /// The cost that stops a shape after another one of cost `best`.
     fn slack(&self, best: u128) -> u128 {
         best
@@ -351,7 +382,7 @@ pub(crate) async fn search_guided_with_memo<S: ShapeHooks + ?Sized>(
         node,
         preset,
         lambda,
-        (&mut memo.0, levels),
+        (&mut memo.0, levels, None),
         (true, None, false),
         None,
     )
@@ -380,7 +411,7 @@ pub(crate) fn search_visits<S: ShapeHooks + ?Sized>(
             node,
             preset,
             lambda,
-            (&mut memo, None),
+            (&mut memo, None, None),
             (true, budget, true),
             None,
         ))?;
@@ -551,6 +582,21 @@ impl Levels {
         }
         true
     }
+
+    /// Whether a `128x128` / `256x256` node is homogeneous enough in `levels`
+    /// (`cell_bounds`) to permit early `NONE` breakout.
+    pub(crate) fn allows_breakout(&self, origin: (usize, usize), (w, h): (u32, u32)) -> bool {
+        if w.max(h) < 7 {
+            return true;
+        }
+        let min_level = if w == h {
+            (w + h) as u8
+        } else {
+            ((w + h) as u8).min(12)
+        };
+        self.cell_bounds(origin, (w, h))
+            .is_none_or(|(lo, _)| lo >= min_level)
+    }
 }
 
 #[cfg(test)]
@@ -577,6 +623,11 @@ pub(crate) enum Seen {
 /// What the last visit of each node found, by node and extended-shape mode. A chroma
 /// tree has its own: its luma tree limits it, so no other visit reuses it.
 pub(crate) type Memo<N> = FastMap<(N, bool), Arc<Seen>>;
+type Guide<'a, N> = (
+    &'a mut Memo<N>,
+    Option<&'a Levels>,
+    Option<(&'a PartitionTree, (usize, usize))>,
+);
 
 /// Reusable memo table for [`search_guided_with_memo`].
 pub(crate) struct PartitionMemo<N>(Memo<N>);
@@ -618,13 +669,152 @@ pub(crate) fn lower(a: Option<u128>, b: Option<u128>) -> Option<u128> {
     }
 }
 
+/// Looks up the luma partition chosen at `target` inside `tree` (rooted at `cur`).
+pub(super) fn luma_partition_at(
+    tree: &PartitionTree,
+    cur: (usize, usize, usize, usize),
+    target: (usize, usize, usize, usize),
+) -> Option<Partition> {
+    if cur == target {
+        return Some(tree.root_partition().unwrap_or(Partition::None));
+    }
+    let PartitionTree::Split { kind, children } = tree else {
+        return None;
+    };
+    let (x, y, w, h) = cur;
+    let contains = |(cx, cy, cw, ch): (usize, usize, usize, usize)| {
+        target.0 >= cx
+            && target.1 >= cy
+            && target.0 + target.2 <= cx + cw
+            && target.1 + target.3 <= cy + ch
+    };
+    let subs: &[(usize, usize, usize, usize)] = match kind {
+        Partition::Split => &[
+            (x, y, w / 2, h / 2),
+            (x + w / 2, y, w / 2, h / 2),
+            (x, y + h / 2, w / 2, h / 2),
+            (x + w / 2, y + h / 2, w / 2, h / 2),
+        ],
+        Partition::Horz => &[(x, y, w, h / 2), (x, y + h / 2, w, h / 2)],
+        Partition::Vert => &[(x, y, w / 2, h), (x + w / 2, y, w / 2, h)],
+        Partition::Horz3 => &[
+            (x, y, w, h / 4),
+            (x, y + h / 4, w / 2, h / 2),
+            (x + w / 2, y + h / 4, w / 2, h / 2),
+            (x, y + 3 * h / 4, w, h / 4),
+        ],
+        Partition::Vert3 => &[
+            (x, y, w / 4, h),
+            (x + w / 4, y, w / 2, h / 2),
+            (x + w / 4, y + h / 2, w / 2, h / 2),
+            (x + 3 * w / 4, y, w / 4, h),
+        ],
+        Partition::Horz4A => &[
+            (x, y, w, h / 8),
+            (x, y + h / 8, w, h / 4),
+            (x, y + 3 * h / 8, w, h / 2),
+            (x, y + 7 * h / 8, w, h / 8),
+        ],
+        Partition::Horz4B => &[
+            (x, y, w, h / 8),
+            (x, y + h / 8, w, h / 2),
+            (x, y + 5 * h / 8, w, h / 4),
+            (x, y + 7 * h / 8, w, h / 8),
+        ],
+        Partition::Vert4A => &[
+            (x, y, w / 8, h),
+            (x + w / 8, y, w / 4, h),
+            (x + 3 * w / 8, y, w / 2, h),
+            (x + 7 * w / 8, y, w / 8, h),
+        ],
+        Partition::Vert4B => &[
+            (x, y, w / 8, h),
+            (x + w / 8, y, w / 2, h),
+            (x + 5 * w / 8, y, w / 4, h),
+            (x + 7 * w / 8, y, w / 8, h),
+        ],
+        Partition::None => return None,
+    };
+    subs.iter()
+        .zip(children)
+        .find(|&(sub, _)| contains(*sub))
+        .and_then(|(sub, child)| luma_partition_at(child, *sub, target))
+}
+
+fn dominant_chroma_split(
+    levels: &Levels,
+    (x, y): (usize, usize),
+    (w, h): (u32, u32),
+) -> Option<Partition> {
+    if w < 4 || h < 4 {
+        return None;
+    }
+    let (half_w, half_h) = (1usize << (w - 1), 1usize << (h - 1));
+    let span = |ox: usize, oy: usize, sw: u32, sh: u32| -> u32 {
+        levels
+            .cell_bounds((ox, oy), (sw, sh))
+            .map_or(0, |(lo, hi)| u32::from(hi - lo) + 1)
+    };
+    let h_diff = span(x, y, w, h - 1).abs_diff(span(x, y + half_h, w, h - 1));
+    let v_diff = span(x, y, w - 1, h).abs_diff(span(x + half_w, y, w - 1, h));
+    match h_diff.cmp(&v_diff) {
+        core::cmp::Ordering::Greater => Some(Partition::Horz),
+        core::cmp::Ordering::Less => Some(Partition::Vert),
+        core::cmp::Ordering::Equal => levels
+            .cell_bounds((x, y), (w, h))
+            .is_some_and(|(lo, _)| lo < (w + h) as u8)
+            .then_some(if w > h {
+                Partition::Vert
+            } else {
+                Partition::Horz
+            }),
+    }
+}
+
+fn ext_shape_allowed<S: PartitionSearch + ?Sized>(
+    coder: &S,
+    node: S::Node,
+    partition: Partition,
+    margin: u8,
+) -> Result<bool, S::Error> {
+    if margin == u8::MAX || coder.is_chroma_node(node) {
+        return Ok(true);
+    }
+    if !coder.allows_ext_shape(node, partition)? {
+        return Ok(false);
+    }
+    let Some(samples) = coder.samples() else {
+        return Ok(true);
+    };
+    let (x, y) = coder.origin(node);
+    let (w_log2, h_log2) = coder.block_log2(node)?;
+    let Some(proj) = samples.luma_projection_scores((x, y, 1 << w_log2, 1 << h_log2)) else {
+        return Ok(true);
+    };
+    let Some((axis, uneven)) = extended_shape(partition) else {
+        return Ok(true);
+    };
+    let (two, three) = (proj.two_way[axis], proj.three_way[axis]);
+    Ok(if !uneven {
+        three > two
+    } else {
+        let (a, b) = (proj.four_a[axis], proj.four_b[axis]);
+        let selected = match partition {
+            Partition::Horz4A | Partition::Vert4A => a >= b,
+            Partition::Horz4B | Partition::Vert4B => b > a,
+            _ => false,
+        };
+        selected && a.max(b) > two && a.max(b) > three
+    })
+}
+
 /// Searches `node`; with `merge`, as one leaf that tries those choices.
 async fn search<S: ShapeHooks + ?Sized>(
     coder: &mut S,
     node: S::Node,
     preset: &PresetParams,
     lambda: Lambda,
-    (memo, levels): (&mut Memo<S::Node>, Option<&Levels>),
+    (memo, levels, luma_hint): Guide<'_, S::Node>,
     (extended, budget, remember_tree): (bool, Option<u128>, bool),
     merge: Option<&Merge>,
 ) -> Result<Found, S::Error> {
@@ -650,10 +840,10 @@ async fn search<S: ShapeHooks + ?Sized>(
             };
             let mut refused = false;
             let cost = recode(coder, node, &mut tree, &mut |coder, node, choice| {
-                coder.try_code_leaf(node, *choice)?.ok_or_else(|| {
+                Ok(coder.try_code_leaf(node, *choice)?.ok_or_else(|| {
                     refused = true;
-                    TileWriterError::Shape("a memoized choice that its node cannot code").into()
-                })
+                    TileWriterError::Shape("a memoized choice that its node cannot code")
+                })?)
             });
             match (cost, start) {
                 (Ok(cost), _) => {
@@ -684,7 +874,7 @@ async fn search<S: ShapeHooks + ?Sized>(
             (0, 0, 0),
             luma_root,
             (preset, lambda),
-            (memo, levels),
+            (memo, levels, None),
             (extended, budget),
             None,
         )
@@ -697,13 +887,38 @@ async fn search<S: ShapeHooks + ?Sized>(
             return Ok(None);
         }
         let rest = budget.map(|budget| budget - spent);
+        let chroma_levels = if preset.sdp_chroma_search > 0 {
+            coder.samples().and_then(|samples| {
+                first_pass_chroma_levels(
+                    samples,
+                    coder.origin(chroma_root),
+                    lambda,
+                    preset,
+                    coder.context(),
+                )
+                .ok()
+                .flatten()
+            })
+        } else {
+            None
+        };
+        let chroma_guide = if preset.sdp_chroma_search > 0 {
+            chroma_levels.as_ref().or(levels)
+        } else {
+            levels
+        };
+        let luma_origin = coder.origin(luma_root);
         coder.follow_luma(Some((luma_root, &luma)))?;
         let chroma = search_child(
             coder,
             (0, CHROMA_TREE, spent),
             chroma_root,
             (preset, lambda),
-            (&mut Memo::default(), levels),
+            (
+                &mut Memo::default(),
+                chroma_guide,
+                Some((&luma, luma_origin)),
+            ),
             (extended, rest),
             None,
         )
@@ -724,6 +939,30 @@ async fn search<S: ShapeHooks + ?Sized>(
         return Ok(Some((tree, luma_cost + chroma_cost)));
     }
     let mut candidates = candidates(coder, node, preset, extended)?;
+    if coder.is_chroma_node(node) && preset.sdp_chroma_search == 1 {
+        let (w_log2, h_log2) = coder.block_log2(node)?;
+        let origin = coder.origin(node);
+        let root_flat =
+            (w_log2 + h_log2 == 12) && levels.is_some_and(|l| l.cells.iter().all(|&c| c >= 12));
+        if root_flat && candidates.iter().any(|&(p, _)| p == Partition::None) {
+            candidates.retain(|&(p, _)| p == Partition::None);
+        } else {
+            let luma_p = luma_hint.and_then(|(luma_tree, (lx, ly))| {
+                luma_partition_at(
+                    luma_tree,
+                    (lx, ly, 64, 64),
+                    (origin.0, origin.1, 1 << w_log2, 1 << h_log2),
+                )
+            });
+            let dom = levels.and_then(|l| dominant_chroma_split(l, origin, (w_log2, h_log2)));
+            let keep = |&(p, _): &(Partition, _)| {
+                p == Partition::None || p == Partition::Split || Some(p) == luma_p || Some(p) == dom
+            };
+            if candidates.iter().any(keep) {
+                candidates.retain(keep);
+            }
+        }
+    }
     let begun = coder.begun();
     if !begun && candidates.iter().any(|&(p, _)| coder.admits(node, p)) {
         candidates.retain(|&(p, _)| coder.admits(node, p));
@@ -788,6 +1027,7 @@ async fn search<S: ShapeHooks + ?Sized>(
     let mut best_trial = None;
     let mut unsplit = None;
     let mut best_split = None;
+    let mut axis_2way = [None; 2];
     let mut three_way = [None; 2];
     let mut exited = false;
     let early_exit = preset.partition_early_exit.at(coder.context()) || fast_part >= 1;
@@ -800,11 +1040,23 @@ async fn search<S: ShapeHooks + ?Sized>(
         let best_j = best.as_ref().map(|(j, ..)| *j);
         let slack = best_j.map(|j| coder.slack(j));
         let gate = match extended_shape(*partition) {
-            Some((_, false)) => Some((unsplit, preset.ext_three_way_margin)),
-            Some((axis, true)) => Some((three_way[axis], preset.ext_four_way_margin)),
+            Some((axis, false)) => Some((
+                axis_2way[axis].or(best_split.filter(|_| !exited)),
+                preset.ext_three_way_margin,
+            )),
+            Some((axis, true)) => Some((
+                three_way[axis].or(axis_2way[axis]),
+                preset.ext_four_way_margin,
+            )),
             None => None,
         };
-        let gated = gate.map(|(j, margin)| within_margin(j, best_j, margin));
+        let gated = match gate {
+            Some((j, margin)) => Some(
+                within_margin(j, best_j, margin)
+                    && ext_shape_allowed(coder, node, *partition, margin)?,
+            ),
+            None => None,
+        };
         let merging = merges && index > 0 && candidates[index - 1].0 != Partition::None;
         let quadrants = best.as_ref().map(|(_, tree, ..)| tree).filter(|_| merging);
         if merging && quadrants.is_none() || gated.map_or(exited, |accepted| !accepted) {
@@ -821,9 +1073,11 @@ async fn search<S: ShapeHooks + ?Sized>(
             dirty_since_best = true;
             coder.restore(start)?;
         }
-        let three_way_shape = matches!(extended_shape(*partition), Some((_, false)));
+        let keep_three_way_exact = matches!(extended_shape(*partition), Some((_, false)))
+            && preset.ext_partitions >= 2
+            && preset.ext_four_way_margin > 0;
         let exits = early_exit && unsplit.is_some() && best_split.is_none();
-        let bound = match (three_way_shape, exits) {
+        let bound = match (keep_three_way_exact, exits) {
             (true, _) => None,
             (false, true) => slack,
             (false, false) => lower(slack, budget),
@@ -855,8 +1109,11 @@ async fn search<S: ShapeHooks + ?Sized>(
                 && !coder.leaf_coded()
                 && cost.distortion == 0
                 && choice.intra_modes().palette.is_none();
+            let breakout_safe = coder.allows_none_breakout(node)
+                && levels.is_none_or(|levels| levels.allows_breakout(coder.origin(node), (w, h)));
             ends = exact_zero_leaf
-                || (breakout > 0
+                || (breakout_safe
+                    && breakout > 0
                     && ((!coder.leaf_coded() && w + h <= u32::from(area))
                         || cheap(cost, (w, h), lambda, breakout)));
             if let Some(shape) = shape {
@@ -882,11 +1139,11 @@ async fn search<S: ShapeHooks + ?Sized>(
                 leaf_end = end;
                 found
             } else {
-                let found = search_split(
+                let found = search_split_guided(
                     coder,
                     (node, *partition, children),
                     (preset, lambda),
-                    (memo, levels),
+                    (memo, levels, luma_hint),
                     (nested, bound),
                     halves.as_ref(),
                     (start.as_ref(), index),
@@ -904,6 +1161,7 @@ async fn search<S: ShapeHooks + ?Sized>(
             None => (None, PartitionOutcome::OverBound),
         };
         let trial = coder.trace_partition(node, *partition, cost, outcome);
+        let has_found = found.is_some();
         let j = match found {
             Some((tree, cost)) => {
                 let j = cost.cost(lambda);
@@ -939,6 +1197,14 @@ async fn search<S: ShapeHooks + ?Sized>(
                 break;
             }
             continue;
+        }
+        if matches!(*partition, Partition::Horz | Partition::Vert) {
+            let axis = usize::from(*partition == Partition::Vert);
+            axis_2way[axis] = Some(if has_found {
+                j
+            } else {
+                bound.map_or(u128::MAX, |b| b.saturating_add(1))
+            });
         }
         if let Some((axis, false)) = extended_shape(*partition) {
             three_way[axis] = Some(j);
@@ -984,7 +1250,7 @@ async fn search_child<S: ShapeHooks + ?Sized>(
     at: (usize, usize, u128),
     node: S::Node,
     (preset, lambda): (&PresetParams, Lambda),
-    memo: (&mut Memo<S::Node>, Option<&Levels>),
+    memo: Guide<'_, S::Node>,
     (extended, budget): (bool, Option<u128>),
     merge: Option<&Merge>,
 ) -> Result<Found, S::Error> {
@@ -1012,6 +1278,27 @@ pub(crate) async fn search_split<S: ShapeHooks + ?Sized>(
     halves: Option<&[Merge; 2]>,
     (start, shape): (Option<&S::Saved>, usize),
 ) -> Result<Found, S::Error> {
+    search_split_guided(
+        coder,
+        (node, partition, children),
+        (preset, lambda),
+        (memo, levels, None),
+        (nested, bound),
+        halves,
+        (start, shape),
+    )
+    .await
+}
+
+async fn search_split_guided<S: ShapeHooks + ?Sized>(
+    coder: &mut S,
+    (node, partition, children): (S::Node, Partition, &[S::Node]),
+    (preset, lambda): (&PresetParams, Lambda),
+    (memo, levels, luma_hint): Guide<'_, S::Node>,
+    (nested, bound): (bool, Option<u128>),
+    halves: Option<&[Merge; 2]>,
+    (start, shape): (Option<&S::Saved>, usize),
+) -> Result<Found, S::Error> {
     let mut cost = RdCost {
         distortion: 0,
         rate: coder.partition_rate(node, partition)?,
@@ -1031,7 +1318,7 @@ pub(crate) async fn search_split<S: ShapeHooks + ?Sized>(
             (shape, i, spent),
             child,
             (preset, lambda),
-            (memo, levels),
+            (memo, levels, luma_hint),
             (nested, rest),
             halves.and_then(|halves| halves.get(i)),
         )
@@ -1052,9 +1339,31 @@ pub(crate) async fn search_split<S: ShapeHooks + ?Sized>(
     let all_intra = split
         .as_ref()
         .is_some_and(|(tree, _)| tree.count_leaves(&|choice| choice.inter_pred().is_some()) == 0);
+    let skip_or_zero = split.as_ref().is_some_and(|(tree, cost)| {
+        cost.distortion == 0
+            || tree.count_leaves(&|choice| {
+                !matches!(
+                    choice.inter_pred(),
+                    Some(crate::encoder_syntax::InterPrediction::SkipMode { .. })
+                )
+            }) == 0
+    });
     let level = preset.extended_sdp;
+    let try_region = match level {
+        1 => {
+            all_intra
+                || coder.region_rescue_candidate(
+                    node,
+                    partition,
+                    split.as_ref().map(|(tree, cost)| (tree, *cost)),
+                    lambda,
+                )
+        }
+        2.. => !skip_or_zero,
+        _ => false,
+    };
     match start {
-        Some(start) if level == 2 || level == 1 && all_intra => {
+        Some(start) if try_region => {
             better_region(
                 coder,
                 (node, partition),
@@ -1108,7 +1417,7 @@ async fn better_region<S: ShapeHooks + ?Sized>(
             (shape, REGION_CHILD + i, spent),
             child,
             (preset, lambda),
-            (memo, levels),
+            (memo, levels, None),
             (nested, rest),
             None,
         )
@@ -1447,8 +1756,10 @@ pub(crate) fn select_first_pass_levels(
     let Some(rect) = rect else {
         return Ok(None);
     };
-    let inter = open_loop
-        .and_then(|fields| first_pass_levels(fields, rect, (lambda, depth), (preset, context)));
+    let in_frame = |x: usize, y: usize| source.0.stores_luma((x, y, 1, 1)).unwrap_or(false);
+    let inter = open_loop.and_then(|fields| {
+        first_pass_levels_in_frame(fields, &in_frame, rect, (lambda, depth), (preset, context))
+    });
     if inter.is_some() || fast_part == 0 {
         return Ok(inter);
     }
@@ -1460,17 +1771,123 @@ pub(crate) fn select_first_pass_levels(
 /// absorbing most raw DC variance.
 const INTRA_PD0_RATE_SCALE: u128 = 4;
 
+fn intra_leaf_cost(lambda: Lambda, leaf_bits: u16) -> u64 {
+    u64::try_from(
+        (u128::from(lambda.sse_per_bit_q16()) * u128::from(leaf_bits) * INTRA_PD0_RATE_SCALE) >> 16,
+    )
+    .unwrap_or(u64::MAX)
+}
+
+struct ChromaGrid<'a> {
+    cb: &'a [(u64, u64); 64],
+    cr: &'a [(u64, u64); 64],
+    cw: usize,
+    sx: u8,
+    sy: u8,
+}
+
+fn chroma_region_energy(grid: &ChromaGrid<'_>, (dx, dy, s): (usize, usize, usize)) -> (u64, u128) {
+    let (mut cbs, mut cbsq, mut crs, mut crsq) = (0u64, 0u64, 0u64, 0u64);
+    let (c0, r0) = ((dx >> grid.sx) / 8, (dy >> grid.sy) / 8);
+    let (nc, nr) = ((s >> grid.sx) / 8, (s >> grid.sy) / 8);
+    for r in r0..r0 + nr {
+        for c in c0..c0 + nc {
+            let idx = r * grid.cw + c;
+            cbs += grid.cb[idx].0;
+            cbsq += grid.cb[idx].1;
+            crs += grid.cr[idx].0;
+            crsq += grid.cr[idx].1;
+        }
+    }
+    let n = u128::from(((s >> grid.sx) * (s >> grid.sy)) as u64).max(1);
+    let eb = cbsq.saturating_sub((u128::from(cbs) * u128::from(cbs) / n) as u64);
+    let er = crsq.saturating_sub((u128::from(crs) * u128::from(crs) / n) as u64);
+    (eb.saturating_add(er), n)
+}
+
+fn fold_chroma(
+    grid: &ChromaGrid<'_>,
+    (left, top): (usize, usize),
+    (dx, dy, s): (usize, usize, usize),
+    (min_side, leaf_cost, depth, floor): (usize, u64, u32, Option<DepthFloor>),
+    levels: &mut Levels,
+) -> (u64, u64, u64, bool) {
+    let (energy, n) = chroma_region_energy(grid, (dx, dy, s));
+    let sad_equiv = ((u128::from(energy) * n).isqrt() >> depth) as u64;
+    let leaf = leaf_cost.saturating_add(energy);
+    if s <= min_side {
+        levels.fill_square((left + dx, top + dy, s), 2 * s.ilog2() as u8, false);
+        return (energy, leaf, sad_equiv, true);
+    }
+    let half = s / 2;
+    let (mut split, mut min_sad, mut max_sad, mut all_uni) = (0u64, u64::MAX, 0u64, true);
+    for (qx, qy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+        let (_, ccost, csad, cuni) = fold_chroma(
+            grid,
+            (left, top),
+            (dx + qx, dy + qy, half),
+            (min_side, leaf_cost, depth, floor),
+            levels,
+        );
+        split = split.saturating_add(ccost);
+        min_sad = min_sad.min(csad);
+        max_sad = max_sad.max(csad);
+        all_uni &= cuni;
+    }
+    let floored = all_uni
+        && floor.is_some_and(|f| f.accepts(sad_equiv, min_sad, max_sad, (s >> grid.sx).max(8)));
+    if !floored && split < leaf {
+        return (energy, split, sad_equiv, false);
+    }
+    levels.fill_square((left + dx, top + dy, s), 2 * s.ilog2() as u8, floored);
+    (energy, leaf, sad_equiv, floored)
+}
+
+/// Chroma variance-guided PD0 [`Levels`] over the `64x64` luma `SDP` root at
+/// `(left, top)`, folding `Cb + Cr` `8x8` energy against `Lambda::for_chroma`.
+pub(crate) fn first_pass_chroma_levels(
+    samples: &Samples,
+    (left, top): (usize, usize),
+    lambda: Lambda,
+    preset: &PresetParams,
+    context: PresetContext,
+) -> crate::encoder_syntax::Result<Option<Levels>> {
+    let Some(([cb, cr], (sx, sy))) = samples.chroma_moments((left, top, 64))? else {
+        return Ok(None);
+    };
+    let chroma_lambda = lambda.for_chroma(preset.chroma_lambda_pct, sx, sy);
+    let depth = u32::from(samples.bit_depth().bits()).saturating_sub(8);
+    let leaf_cost = intra_leaf_cost(chroma_lambda, preset.pd0_leaf_bits.into());
+    let floor = DepthFloor::new(preset, context, chroma_lambda, depth);
+    let mut levels = Levels::new(
+        (left, top, 64),
+        effective_pd_window(preset, context),
+        floor.is_some(),
+    );
+    let cw = (64 >> sx) / 8;
+    let min_side = (8usize << sx.max(sy)).max(1 << preset.min_block_log2.at(context));
+    let grid = ChromaGrid {
+        cb: &cb,
+        cr: &cr,
+        cw,
+        sx,
+        sy,
+    };
+    fold_chroma(
+        &grid,
+        (left, top),
+        (0, 0, 64),
+        (min_side, leaf_cost, depth, floor),
+        &mut levels,
+    );
+    Ok(Some(levels))
+}
+
 /// Open-loop spatial-variance first-pass (PD0) partition levels of the square
 /// superblock `(left, top, side)` from the luma source of `samples`:
-/// precomputes 8x8 `(sum, sum_sq)` cells and folds squares of side 8 up to 64
-/// bottom-up in `O(1)` per square, splitting when the DC-residual energy drop
-/// exceeds the QP-scaled `pd0_leaf_bits` threshold and applying
-/// `hme_depth_floor` uniformity clamping to low-variance squares. An 8x8 cell
-/// with an earlier exact copy in `copies` costs no energy: its leaf codes a
-/// vector and no residual. No vector is checked here, so this can be too
-/// optimistic; the leaf search decides. Larger squares keep their energy: the
-/// same rule for them made streams at fine quantizers up to 6% larger. `None`
-/// for a `side` that 8x8 cells cannot halve down to.
+/// precomputes 8x8 `(sum, sum_sq)` cells and folds squares of side 8 up to
+/// `side` bottom-up in `O(1)` per square, enforcing partial-boundary `whole`
+/// rules above `64`.
 #[cold]
 #[inline(never)]
 pub(crate) fn first_pass_intra_levels(
@@ -1479,37 +1896,77 @@ pub(crate) fn first_pass_intra_levels(
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
 ) -> crate::encoder_syntax::Result<Option<Levels>> {
-    let quarter = side.min(64);
-    if side < 8 || !side.is_multiple_of(8) || !quarter.is_power_of_two() {
+    if side < 8 || !side.is_multiple_of(8) || !side.is_power_of_two() || side > 256 {
         return Ok(None);
     }
-    let leaf_cost = u64::try_from(
-        (u128::from(lambda.sse_per_bit_q16())
-            * u128::from(preset.pd0_leaf_bits)
-            * INTRA_PD0_RATE_SCALE)
-            >> 16,
-    )
-    .unwrap_or(u64::MAX);
+    let leaf_cost = intra_leaf_cost(lambda, preset.pd0_leaf_bits.into());
     let floor = DepthFloor::new(preset, context, lambda, depth);
     let mut levels = Levels::new(
         (left, top, side),
         effective_pd_window(preset, context),
         floor.is_some(),
     );
-    let q_cells = quarter / 8;
-    for y in (top..top + side).step_by(quarter) {
-        for x in (left..left + side).step_by(quarter) {
-            let sums = samples.luma_moments((x, y, quarter))?;
-            first_pass_intra_square(
-                (&sums, q_cells, copies),
-                (x, y),
-                (0, 0, quarter),
-                (leaf_cost, depth, floor),
-                &mut levels,
-            );
-        }
-    }
+    let in_frame = |x: usize, y: usize| samples.stores_luma((x, y, 1, 1)).unwrap_or(false);
+    first_pass_intra_root(
+        (samples, copies, &in_frame),
+        (left, top, side),
+        (leaf_cost, depth, floor),
+        &mut levels,
+    )?;
     Ok(Some(levels))
+}
+
+fn first_pass_intra_root(
+    (samples, copies, in_frame): (&Samples, Option<&BvSearch>, &dyn Fn(usize, usize) -> bool),
+    (x, y, s): (usize, usize, usize),
+    (leaf_cost, depth, floor): (u64, u32, Option<DepthFloor>),
+    levels: &mut Levels,
+) -> crate::encoder_syntax::Result<(u64, u64, u64, u64, bool)> {
+    if !in_frame(x, y) {
+        return Ok((0, 0, 0, 0, true));
+    }
+    if s <= 64 {
+        let sums = samples.luma_moments((x, y, s))?;
+        return Ok(first_pass_intra_square(
+            (&sums, s / 8, copies),
+            (x, y),
+            (0, 0, s),
+            (leaf_cost, depth, floor),
+            levels,
+        ));
+    }
+    let half = s / 2;
+    let (mut sum, mut sum_sq, mut split, mut min_sad, mut max_sad, mut all_uniform) =
+        (0u64, 0u64, 0u64, u64::MAX, 0u64, true);
+    for (qx, qy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+        let (csum, csq, ccost, csad, cuni) = first_pass_intra_root(
+            (samples, copies, in_frame),
+            (x + qx, y + qy, half),
+            (leaf_cost, depth, floor),
+            levels,
+        )?;
+        sum += csum;
+        sum_sq += csq;
+        split = split.saturating_add(ccost);
+        min_sad = min_sad.min(csad);
+        max_sad = max_sad.max(csad);
+        all_uniform &= cuni;
+    }
+    let whole = in_frame(x + half, y + half);
+    let shift = 2 * s.ilog2();
+    let energy = sum_sq.saturating_sub(((u128::from(sum) * u128::from(sum)) >> shift) as u64);
+    let sad_equiv = ((u128::from(energy) * u128::from((s * s) as u64)).isqrt() >> depth) as u64;
+    if !whole {
+        return Ok((sum, sum_sq, split, sad_equiv, false));
+    }
+    let leaf = leaf_cost.saturating_add(energy);
+    let floored =
+        all_uniform && floor.is_some_and(|floor| floor.accepts(sad_equiv, min_sad, max_sad, s));
+    if !floored && split < leaf {
+        return Ok((sum, sum_sq, split, sad_equiv, false));
+    }
+    levels.fill_square((x, y, s), 2 * s.ilog2() as u8, floored);
+    Ok((sum, sum_sq, leaf, sad_equiv, floored))
 }
 
 /// Bottom-up spatial-variance PD0 cost, `(sum, sum_sq)`, 8-bit SAD-equivalent
@@ -1579,8 +2036,19 @@ fn first_pass_intra_square(
 /// `preset.hme_depth_floor` is nonzero, uniform low-SAD squares of side at
 /// least 16 clamp their cell floor so [`Levels::allows`] forbids deeper
 /// splits. `None` when a reference lacks motion for a square.
+#[cfg(test)]
 pub(crate) fn first_pass_levels(
     fields: &[Option<Arc<FrameMotion>>],
+    rect: (usize, usize, usize),
+    lambda_depth: (Lambda, u32),
+    presets: (&PresetParams, PresetContext),
+) -> Option<Levels> {
+    first_pass_levels_in_frame(fields, &|_, _| true, rect, lambda_depth, presets)
+}
+
+fn first_pass_levels_in_frame(
+    fields: &[Option<Arc<FrameMotion>>],
+    in_frame: &dyn Fn(usize, usize) -> bool,
     (left, top, side): (usize, usize, usize),
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
@@ -1595,12 +2063,14 @@ pub(crate) fn first_pass_levels(
         effective_pd_window(preset, context),
         floor.is_some(),
     );
-    let quarter = side.min(64);
-    for y in (top..top + side).step_by(quarter) {
-        for x in (left..left + side).step_by(quarter) {
-            first_pass_square(fields, (x, y, quarter), leaf_cost, floor, &mut levels)?;
-        }
-    }
+    first_pass_square(
+        fields,
+        in_frame,
+        (left, top, side),
+        (leaf_cost, 1usize << preset.max_block_log2),
+        floor,
+        &mut levels,
+    )?;
     Some(levels)
 }
 
@@ -1609,39 +2079,66 @@ pub(crate) fn first_pass_levels(
 /// floor) into `levels`; `None` when a reference lacks motion for a square.
 fn first_pass_square(
     fields: &[Option<Arc<FrameMotion>>],
+    in_frame: &dyn Fn(usize, usize) -> bool,
     (x, y, s): (usize, usize, usize),
-    leaf_cost: u64,
+    (leaf_cost, max_side): (u64, usize),
     floor: Option<DepthFloor>,
     levels: &mut Levels,
 ) -> Option<(u64, u64, bool)> {
-    let size = s.ilog2() as usize - 3;
-    let mut sad = u64::MAX;
-    for field in fields.iter().flatten() {
-        let (stride, blocks) = field.blocks(size);
-        let found = blocks
-            .get((y / s) * stride + x / s)
-            .filter(|_| x / s < stride)?;
-        if found.sad != u32::MAX {
-            sad = sad.min(u64::from(found.sad));
-        }
+    if s > 64 && !in_frame(x, y) {
+        return Some((0, 0, true));
     }
-    let leaf = sad.checked_add(leaf_cost);
+    let half = s / 2;
+    let can_leaf = s <= max_side && (s <= 64 || in_frame(x + half, y + half));
+    let (sad, spread_ok, leaf) = if !can_leaf {
+        (0, false, None)
+    } else if s > 64 {
+        let region = fields
+            .iter()
+            .flatten()
+            .filter_map(|field| field.region_stats((x, y, s)))
+            .min_by_key(|region| region.sum_sad)?;
+        (
+            region.sum_sad,
+            region.max_mv_l1_spread <= 4,
+            Some(region.sum_sad.saturating_add(leaf_cost)),
+        )
+    } else {
+        let size = s.ilog2() as usize - 3;
+        let mut sad = u64::MAX;
+        for field in fields.iter().flatten() {
+            let (stride, blocks) = field.blocks(size);
+            let found = blocks
+                .get((y / s) * stride + x / s)
+                .filter(|_| x / s < stride)?;
+            if found.sad != u32::MAX {
+                sad = sad.min(u64::from(found.sad));
+            }
+        }
+        (sad, true, sad.checked_add(leaf_cost))
+    };
     let mut floored = false;
     if s > 8 {
-        let half = s / 2;
         let mut split = 0u64;
         let mut min_child_sad = u64::MAX;
         let mut max_child_sad = 0u64;
         let mut all_uniform = true;
         for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
-            let (child_cost, child_sad, child_uniform) =
-                first_pass_square(fields, (x + dx, y + dy, half), leaf_cost, floor, levels)?;
+            let (child_cost, child_sad, child_uniform) = first_pass_square(
+                fields,
+                in_frame,
+                (x + dx, y + dy, half),
+                (leaf_cost, max_side),
+                floor,
+                levels,
+            )?;
             split = split.saturating_add(child_cost);
             min_child_sad = min_child_sad.min(child_sad);
             max_child_sad = max_child_sad.max(child_sad);
             all_uniform &= child_uniform;
         }
-        floored = leaf.is_some()
+        floored = spread_ok
+            && leaf.is_some()
             && all_uniform
             && floor.is_some_and(|floor| floor.accepts(sad, min_child_sad, max_child_sad, s));
         if !floored && leaf.is_none_or(|leaf| split < leaf) {

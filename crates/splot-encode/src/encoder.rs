@@ -241,6 +241,7 @@ pub struct Encoder {
     window: Vec<FramePlanInfo>,
     /// The [`tpl::BlockImportance::frames`] of the planned frames.
     block_importance: BTreeMap<u64, Vec<tpl::BlockLog>>,
+    screen_maps: BTreeMap<u64, crate::screen::ScreenMap>,
     visibility_level: tpl::VisibilityLevel,
     /// The last planned inter frame of each layer of a low-delay cycle.
     cycle: [Option<FramePlanInfo>; 3],
@@ -392,6 +393,7 @@ impl Encoder {
             other,
             window: Vec::new(),
             block_importance: BTreeMap::new(),
+            screen_maps: BTreeMap::new(),
             visibility_level: tpl::VisibilityLevel::default(),
             cycle: [None; 3],
             global_models: BTreeMap::new(),
@@ -585,34 +587,39 @@ impl Encoder {
             } else {
                 (frame, None)
             };
-        if self.planner.next_display() + self.pending.len() as u64 == self.seq_display_base
-            && self.shows_other_content(core::iter::once(&frame))
+        let cached_screen = if self.other.is_some()
+            && self.planner.next_display() + self.pending.len() as u64 == self.seq_display_base
         {
-            self.swap_rows();
-        }
+            let classified = crate::screen::classify_frame(self.lookahead.backend, &frame);
+            if classified.0 == Some(!self.lookahead.is_screen) {
+                self.swap_rows();
+            }
+            Some(classified)
+        } else {
+            None
+        };
         let history = self.recent.each_ref().map(Option::as_deref);
         let activity = Activity::new(backend, &frame, history, self.config.frame_rate)?;
         frame.activity = Some(Arc::new(activity));
         let frame = Arc::new(frame);
         self.recent.rotate_right(1);
         self.recent[0] = Some(Arc::clone(&frame));
-        self.queue(frame, original)
-    }
-
-    /// Whether the first of `frames` that shows its content shows the one of the
-    /// other preset row.
-    fn shows_other_content<'a>(&self, mut frames: impl Iterator<Item = &'a SourceFrame>) -> bool {
-        self.other.is_some()
-            && frames
-                .find_map(|frame| crate::screen::is_screen_content(self.lookahead.backend, frame))
-                == Some(!self.lookahead.is_screen)
+        self.queue(frame, original, cached_screen)
     }
 
     /// Analyses `frame`, the next input frame, and queues it with its pre-denoise
     /// `original`.
-    fn queue(&mut self, frame: Arc<SourceFrame>, original: Option<SourceFrame>) -> Result<()> {
+    fn queue(
+        &mut self,
+        frame: Arc<SourceFrame>,
+        original: Option<SourceFrame>,
+        cached_screen: Option<(Option<bool>, crate::screen::ScreenMap)>,
+    ) -> Result<()> {
         let display_index = self.planner.next_display() + self.pending.len() as u64;
-        if let Some(change) = self.lookahead.push(&frame, display_index) {
+        if let Some(change) = self
+            .lookahead
+            .push_with_screen(&frame, display_index, cached_screen)
+        {
             self.planner.add_scene_change(change);
         }
         if frame.wants_key_frame() {
@@ -790,6 +797,7 @@ impl Encoder {
         self.last_coded_original = None;
         self.window.clear();
         self.block_importance.clear();
+        self.screen_maps.clear();
         self.visibility_level = tpl::VisibilityLevel::default();
         self.cycle = [None; 3];
         self.global_models.clear();
@@ -801,8 +809,51 @@ impl Encoder {
     /// Whether the next frame, the first one of a scene, and the frames after it
     /// up to the next key frame need the other preset row.
     fn needs_other_row(&self) -> bool {
-        let frames = self.planner.key_distance().min(self.row.lookahead_frames);
-        self.shows_other_content(self.pending.iter().take(frames).map(Arc::as_ref))
+        if self.other.is_none() {
+            return false;
+        }
+        let frames = self
+            .planner
+            .key_distance()
+            .min(self.row.lookahead_frames)
+            .min(self.pending.len());
+        let first = self.planner.next_display();
+        if self.lookahead.is_screen {
+            let mut decided = (0..frames).filter_map(|i| {
+                let d = first + i as u64;
+                Some((d, self.lookahead.screen_decision(d)?))
+            });
+            let Some((_, to_screen)) = decided.next() else {
+                return false;
+            };
+            !to_screen && !decided.any(|(_, s)| s)
+        } else {
+            let mut decided =
+                self.pending
+                    .iter()
+                    .take(frames)
+                    .enumerate()
+                    .filter_map(|(i, frame)| {
+                        let d = first + i as u64;
+                        if let Some(decision) = self.lookahead.screen_decision(d) {
+                            let class = self
+                                .lookahead
+                                .screen_map(d)
+                                .map_or(crate::screen::FrameScreenClass::Natural, |m| m.class);
+                            return Some((decision, class));
+                        }
+                        let (decision, map) =
+                            crate::screen::classify_frame(self.lookahead.backend, frame);
+                        decision.map(|is_screen| (is_screen, map.class))
+                    });
+            let Some((to_screen, class)) = decided.next() else {
+                return false;
+            };
+            to_screen
+                && (class == crate::screen::FrameScreenClass::ScreenPure
+                    || frames <= 1
+                    || decided.any(|(s, _)| s))
+        }
     }
 
     /// Codes the next frame, the first one of a scene, and the frames after it
@@ -829,7 +880,7 @@ impl Encoder {
             self.swap_rows();
         }
         for frame in queued {
-            self.queue(frame, originals.next())?;
+            self.queue(frame, originals.next(), None)?;
         }
         Ok(())
     }
@@ -1275,6 +1326,16 @@ impl Encoder {
             })
             .collect();
         self.coder.set_tip_hints(tip_hints);
+        self.screen_maps
+            .retain(|&idx, _| (first..next).contains(&idx));
+        if self.lookahead.is_screen {
+            for frame in &plan {
+                if let Some(map) = self.lookahead.screen_map(frame.display_index) {
+                    self.screen_maps.insert(frame.display_index, map.clone());
+                }
+            }
+        }
+        self.coder.set_screen_maps(self.screen_maps.clone());
         let has_cycle = low_delay && self.rc_request.has_target_bitrate();
         if has_cycle && window.len() < LOW_DELAY_CYCLE {
             self.plan_cycle(planner, &window, !ended && !flushed)?;

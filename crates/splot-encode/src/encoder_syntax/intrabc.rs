@@ -27,6 +27,22 @@ struct LocalRegions<'a> {
     tile: &'a EncoderInterTile,
 }
 
+fn mv_precision_valid(mv: [i32; 2], quarter: bool) -> bool {
+    (mv[0] | mv[1]).trailing_zeros() >= 3 || (quarter && (mv[0] | mv[1]) & 1 == 0)
+}
+
+fn check_bv_valid(
+    frame: &BvFrame,
+    mv: [i32; 2],
+    quarter: bool,
+    global: bool,
+    local_ok: impl FnOnce(usize, usize, usize, usize) -> bool,
+) -> bool {
+    mv_precision_valid(mv, quarter)
+        && (local_bv_bounds(frame, mv).is_some_and(|(r0, r1, c0, c1)| local_ok(r0, r1, c0, c1))
+            || global && global_bv_valid(frame, mv))
+}
+
 /// On-demand block-vector validity checker without precomputing all 1,024 cells of [`LocalArea`].
 pub(crate) struct IntrabcChecker<'a> {
     frame: BvFrame,
@@ -37,26 +53,22 @@ pub(crate) struct IntrabcChecker<'a> {
 
 impl IntrabcChecker<'_> {
     pub(crate) fn valid(&self, bv: MotionVector) -> bool {
-        let mv = [bv.row, bv.col];
-        if (bv.row | bv.col) & 7 != 0 && (!self.quarter || (bv.row | bv.col) & 1 != 0) {
-            return false;
-        }
-        if let Some(local) = &self.local
-            && let Some((row0, row1, col0, col1)) = local_bv_bounds(&self.frame, mv)
-        {
-            let chunks_ok = (row0 / CHUNK4..=row1 / CHUNK4).all(|br| {
-                (col0 / CHUNK4..=col1 / CHUNK4)
-                    .all(|bc| local.regions[..local.len].contains(&(br, bc)))
-            });
-            if chunks_ok
-                && (row0..=row1).all(|r| {
-                    (col0..=col1).all(|c| local.tile.intrabc_coded_base_col(r, c).is_some())
+        check_bv_valid(
+            &self.frame,
+            [bv.row, bv.col],
+            self.quarter,
+            self.global,
+            |r0, r1, c0, c1| {
+                self.local.as_ref().is_some_and(|local| {
+                    (r0 / CHUNK4..=r1 / CHUNK4).all(|br| {
+                        (c0 / CHUNK4..=c1 / CHUNK4)
+                            .all(|bc| local.regions[..local.len].contains(&(br, bc)))
+                    }) && (r0..=r1).all(|r| {
+                        (c0..=c1).all(|c| local.tile.intrabc_coded_base_col(r, c).is_some())
+                    })
                 })
-            {
-                return true;
-            }
-        }
-        self.global && global_bv_valid(&self.frame, mv)
+            },
+        )
     }
 }
 
@@ -69,14 +81,17 @@ impl IntrabcVectors {
     /// Whether the leaf may code the block vector `bv`.
     #[must_use]
     pub fn valid(&self, bv: MotionVector) -> bool {
-        let mv = [bv.row, bv.col];
-        if (bv.row | bv.col) & 7 != 0 && (!self.2 || (bv.row | bv.col) & 1 != 0) {
-            return false;
-        }
-        self.1
-            .as_ref()
-            .is_some_and(|area| local_bv_valid(&self.0, area, mv))
-            || self.3 && global_bv_valid(&self.0, mv)
+        check_bv_valid(
+            &self.0,
+            [bv.row, bv.col],
+            self.2,
+            self.3,
+            |r0, r1, c0, c1| {
+                self.1
+                    .as_ref()
+                    .is_some_and(|area| area.all_coded(r0, r1, c0, c1))
+            },
+        )
     }
 
     /// Whether `bv` may code `morph_pred = 1`: § 6.19.5.4 requires
@@ -172,21 +187,54 @@ impl IntraTileSyntax {
         })
     }
 
-    /// Whether a 64x64 region right of the tile took its IntraBC buffer before
-    /// the leaf at `row`, `col` in the lower half of a superblock. The implied
-    /// vertical split codes both left regions first; a chroma format without a
-    /// 64x128 chroma block does not allow it (§ 5.20.3.2).
+    pub(crate) fn intrabc_force_integer_mv(&self) -> bool {
+        self.inter
+            .as_ref()
+            .is_some_and(|inter| inter.tile.force_integer_mv())
+    }
+
+    /// Whether an out-of-frame or right-of-tile region overwrote an older
+    /// buffer before `row`, `col`: on `128x128` superblocks, a right-of-tile
+    /// `64x64` region unless `Partition::Vert` is implied; on `256x256`
+    /// superblocks in the top-right `128x128` quadrant when the bottom rows leave
+    /// the tile and `Partition::Vert` is allowed, an out-of-frame bottom-left
+    /// `64x64` chunk may overwrite its buffer index before `4..8`.
     fn outside_region_first(&self, (row, col): (usize, usize)) -> Result<bool> {
         let (top, left) = (row / self.sb_size4, col / self.sb_size4);
         let (top, left) = (top * self.sb_size4, left * self.sb_size4);
-        if row - top < CHUNK4 || left + CHUNK4 < self.tile.1.end {
+        if self.sb_size4 == 64 {
+            let (dy, dx) = ((row - top) / CHUNK4, (col - left) / CHUNK4);
+            if dx < 2 || (dy < 2 && top + self.sb_size4 <= self.tile.0.end) {
+                return Ok(false);
+            }
+            let options = self.partition_options(self.superblock_root(top, left))?;
+            return Ok(options.allows(Partition::Vert));
+        }
+        if self.sb_size4 != 32 {
             return Ok(false);
         }
         let options = self.partition_options(self.superblock_root(top, left))?;
+        if row - top < CHUNK4 || left + CHUNK4 < self.tile.1.end {
+            return Ok(false);
+        }
         Ok(options.unread() != Some(Partition::Vert))
     }
 
-    pub(crate) fn intrabc_checker(&self, leaf: &LeafBlock) -> Option<IntrabcChecker<'_>> {
+    fn allow_extra_ibc_range(&self, (row, col): (usize, usize)) -> bool {
+        if !self.allow_extra_ibc_range || self.sb_size4 != 32 {
+            return false;
+        }
+        let (top, left) = (
+            (row / self.sb_size4) * self.sb_size4,
+            (col / self.sb_size4) * self.sb_size4,
+        );
+        row - top >= CHUNK4 && col - left < CHUNK4
+    }
+
+    fn bv_context(
+        &self,
+        leaf: &LeafBlock,
+    ) -> Option<(BvFrame, &EncoderInterTile, bool, bool, bool)> {
         let size = leaf.dimensions().ok()?;
         if !self.intrabc_allowed(leaf) {
             return None;
@@ -202,15 +250,23 @@ impl IntraTileSyntax {
                 local: !(sdp && tile.is_intra_frame()),
             }
         });
+        let mi = (leaf.row4(), leaf.col4());
+        let (global, local) = tile.intrabc_areas();
+        let outside_first = local && self.outside_region_first(mi).ok()?;
+        let allow_extra_ibc_range = global && self.allow_extra_ibc_range(mi);
         let frame = BvFrame {
-            mi: (leaf.row4(), leaf.col4()),
+            mi,
             size,
             tile: self.tile.clone(),
             sb_size: self.sb_size4 * 4,
             chroma,
+            allow_extra_ibc_range,
         };
-        let (global, local) = tile.intrabc_areas();
-        let outside_first = local && self.outside_region_first(frame.mi).ok()?;
+        Some((frame, tile, outside_first, global, local))
+    }
+
+    pub(crate) fn intrabc_checker(&self, leaf: &LeafBlock) -> Option<IntrabcChecker<'_>> {
+        let (frame, tile, outside_first, global, local) = self.bv_context(leaf)?;
         let local = local.then(|| {
             let coded = |row, col| tile.intrabc_coded_base_col(row, col);
             let (regions, len) =
@@ -225,6 +281,29 @@ impl IntraTileSyntax {
             quarter: !tile.force_integer_mv(),
             global,
         })
+    }
+
+    pub(crate) fn intrabc_samples_and_checker(
+        &mut self,
+        leaf: &LeafBlock,
+    ) -> Option<(&mut super::Samples, IntrabcChecker<'_>)> {
+        let (frame, _, outside_first, global, local) = self.bv_context(leaf)?;
+        let tile = &self.inter.as_ref()?.tile;
+        let local = local.then(|| {
+            let coded = |row, col| tile.intrabc_coded_base_col(row, col);
+            let (regions, len) =
+                local_regions(frame.mi, frame.sb_size, outside_first, coded, |r, c| {
+                    tile.is_bru_inactive(r, c)
+                });
+            LocalRegions { regions, len, tile }
+        });
+        let checker = IntrabcChecker {
+            frame,
+            local,
+            quarter: !tile.force_integer_mv(),
+            global,
+        };
+        Some((&mut self.samples, checker))
     }
 
     /// Whether the luma block `(x, y, w, h)` of an intra frame can use the block
@@ -242,6 +321,7 @@ impl IntraTileSyntax {
             tile: self.tile.clone(),
             sb_size: self.sb_size4 * 4,
             chroma: None,
+            allow_extra_ibc_range: false,
         };
         let (Some(inter), Some(edges)) = (&self.inter, source_edges(&frame, mv)) else {
             return false;
@@ -269,30 +349,7 @@ impl IntraTileSyntax {
     /// subset of § 6.19.7.12 `check_valid_local_ibc`.
     #[must_use]
     pub fn intrabc_vectors(&self, leaf: &LeafBlock) -> Option<IntrabcVectors> {
-        let size = leaf.dimensions().ok()?;
-        if !self.intrabc_allowed(leaf) {
-            return None;
-        }
-        let tile = &self.inter.as_ref()?.tile;
-        let geometry = leaf.frontier.chroma_ref_geometry();
-        let chroma = leaf.frontier.has_chroma.then(|| {
-            let chroma_size = geometry.size();
-            let sdp = tile.sequence_header().partition.enable_sdp;
-            ChromaRef {
-                mi: (geometry.row(), geometry.col()),
-                size: (chroma_size.width_samples(), chroma_size.height_samples()),
-                local: !(sdp && tile.is_intra_frame()),
-            }
-        });
-        let frame = BvFrame {
-            mi: (leaf.row4(), leaf.col4()),
-            size,
-            tile: self.tile.clone(),
-            sb_size: self.sb_size4 * 4,
-            chroma,
-        };
-        let (global, local) = tile.intrabc_areas();
-        let outside_first = local && self.outside_region_first(frame.mi).ok()?;
+        let (frame, tile, outside_first, global, local) = self.bv_context(leaf)?;
         let area = local.then(|| {
             let coded = |row, col| tile.intrabc_coded_base_col(row, col);
             LocalArea::new(frame.mi, frame.sb_size, outside_first, coded, |r, c| {
@@ -533,6 +590,8 @@ pub(super) struct BvFrame {
     pub(super) sb_size: usize,
     /// The chroma reference block of a leaf with `HasChroma`.
     pub(super) chroma: Option<ChromaRef>,
+    /// § 5.20.3.2 `AllowExtraIBCRange`: `128x128` `PARTITION_HORZ | PARTITION_SPLIT`.
+    pub(super) allow_extra_ibc_range: bool,
 }
 
 /// The block whose chroma a leaf with `HasChroma` codes.
@@ -600,6 +659,37 @@ fn local_regions(
                 if ok && index(at) != index(cur) && entered(at) && len < regions.len() {
                     regions[len] = at;
                     len += 1;
+                }
+            }
+        }
+        256 => {
+            const VERT_ORDER: [usize; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15];
+            let (top, col0) = (cur.0 & !3, cur.1 & !3);
+            let z_at = |z: usize| {
+                let dy = ((z >> 3) << 1) | ((z >> 1) & 1);
+                let dx = (((z >> 2) & 1) << 1) | (z & 1);
+                (top + dy, col0 + dx)
+            };
+            if let Some(cur_z) = (0..16).find(|&z| z_at(z) == cur) {
+                let pos_cur = VERT_ORDER.iter().position(|&v| v == cur_z).unwrap_or(cur_z);
+                for z in (0..cur_z).rev() {
+                    let at = z_at(z);
+                    let idx = index(at);
+                    let pos_z = VERT_ORDER.iter().position(|&v| v == z).unwrap_or(z);
+                    let vert_conflict = outside_first
+                        && pos_z < pos_cur
+                        && VERT_ORDER[pos_z + 1..=pos_cur]
+                            .iter()
+                            .any(|&m| index(z_at(m)) == idx);
+                    let conflict = (z + 1..=cur_z).any(|m| index(z_at(m)) == idx)
+                        || (z < 4
+                            && (4..8).contains(&cur_z)
+                            && (8..12).any(|l| index(z_at(l)) == idx && !untouched(z_at(l))))
+                        || vert_conflict;
+                    if !conflict && entered(at) && len < regions.len() {
+                        regions[len] = at;
+                        len += 1;
+                    }
                 }
             }
         }
@@ -706,6 +796,7 @@ fn local_bv_bounds(frame: &BvFrame, mv: [i32; 2]) -> Option<(usize, usize, usize
     ))
 }
 
+#[cfg(test)]
 pub(super) fn local_bv_valid(frame: &BvFrame, area: &LocalArea, mv: [i32; 2]) -> bool {
     let Some((r0, r1, c0, c1)) = local_bv_bounds(frame, mv) else {
         return false;
@@ -749,8 +840,7 @@ fn source_edges(frame: &BvFrame, mv: [i32; 2]) -> Option<[i64; 4]> {
 
 /// Whether the block vector `mv` (`[row, col]` in 1/8 samples)
 /// passes § 6.19.7.12 `is_mv_valid` for the global area (`allow_global_intrabc
-/// = 1`), taking `sb64Residual = 0` (a subset of the vectors
-/// `AllowExtraIBCRange` allows).
+/// = 1`), applying `sb64Residual = -1` when `AllowExtraIBCRange && isBottomLeft`.
 pub(super) fn global_bv_valid(frame: &BvFrame, mv: [i32; 2]) -> bool {
     let Some([_, _, src_bottom, src_right]) = source_edges(frame, mv) else {
         return false;
@@ -760,17 +850,21 @@ pub(super) fn global_bv_valid(frame: &BvFrame, mv: [i32; 2]) -> bool {
     let sb_h = frame.sb_size as i64;
     let active_sb_row = mi_row * MI_SIZE / sb_h;
     let active_sb64_col = (mi_col * MI_SIZE) >> 6;
+    let active_sb64_row = (mi_row * MI_SIZE) >> 6;
+    let is_bottom_left = (active_sb64_col & 1) == 0 && (active_sb64_row & 1) == 1;
+    let sb64_residual = i64::from(frame.allow_extra_ibc_range && is_bottom_left).wrapping_neg();
     let src_sb_row = (src_bottom - 1) / sb_h;
     let src_sb64_col = (src_right - 1) >> 6;
     let total_sb64_per_row = ((cols.len() as i64 - 1) >> 4) + 1;
     let active_sb64 = active_sb_row * total_sb64_per_row + active_sb64_col;
     let src_sb64 = src_sb_row * total_sb64_per_row + src_sb64_col;
-    if src_sb64 >= active_sb64 - INTRABC_DELAY_SB64 {
+    if src_sb64 >= active_sb64 - INTRABC_DELAY_SB64 - sb64_residual {
         return false;
     }
     let gradient = INTRABC_DELAY_SB64 + sb_h / 64;
     let wf_offset = gradient * (active_sb_row - src_sb_row);
-    src_sb_row <= active_sb_row && src_sb64_col < active_sb64_col - INTRABC_DELAY_SB64 + wf_offset
+    src_sb_row <= active_sb_row
+        && src_sb64_col < active_sb64_col - INTRABC_DELAY_SB64 + wf_offset - sb64_residual
 }
 
 /// How many superblock columns to its right a superblock of `sb_size` samples
@@ -796,6 +890,7 @@ mod tests {
                 size,
                 local: true,
             }),
+            allow_extra_ibc_range: false,
         }
     }
 
@@ -1002,6 +1097,21 @@ mod tests {
         assert_eq!(chunks, [(3, 4), (2, 4)]);
     }
 
+    #[test]
+    fn local_regions_of_256_superblocks_guard_z_order_and_out_of_frame_aliases() {
+        let coded = |row: usize, col: usize| (row < 32 && col < 48).then_some(col / 16 * 16);
+        let (at, len) = local_regions((16, 32), 256, false, coded, |_, _| false);
+        assert_eq!(at[..len], [(1, 2), (0, 2), (1, 1)]);
+        let (vert_at, vert_len) = local_regions((16, 32), 256, true, coded, |_, _| false);
+        assert_eq!(vert_at[..vert_len], [(1, 2), (0, 2)]);
+        let (at_split_miss, len_split_miss) =
+            local_regions((32, 0), 256, false, coded, |_, _| false);
+        assert_eq!(at_split_miss[..len_split_miss], [(2, 0), (1, 2)]);
+        let full = |row: usize, col: usize| (row < 32 && col < 64).then_some(col / 16 * 16);
+        let (all, all_len) = local_regions((32, 0), 256, false, full, |_, _| false);
+        assert_eq!(all[..all_len], [(2, 0), (1, 3), (1, 2), (0, 3)]);
+    }
+
     /// `morph_pred = 1` needs the vector one sample up and left to be valid
     /// too: a copy from the frame's top row cannot code it.
     #[test]
@@ -1038,5 +1148,108 @@ mod tests {
 
         let (all_open, len_open) = local_regions((0, 64), 64, false, col_map, |_, _| false);
         assert_eq!(all_open[..len_open], [(0, 4), (0, 3), (0, 2), (0, 1)]);
+    }
+
+    #[test]
+    fn allow_extra_ibc_range_grants_one_sb64_in_bottom_left_of_128_sb() {
+        let mut leaf = BvFrame {
+            sb_size: 128,
+            tile: (0..64, 0..256),
+            allow_extra_ibc_range: false,
+            ..frame((48, 32), (16, 16))
+        };
+        let extra_bv = [-80 * 8, 128 * 8];
+        assert!(!global_bv_valid(&leaf, extra_bv));
+        leaf.allow_extra_ibc_range = true;
+        assert!(global_bv_valid(&leaf, extra_bv));
+        leaf.mi = (48, 48);
+        assert!(!global_bv_valid(&leaf, [-80 * 8, 192 * 8]));
+    }
+
+    #[test]
+    fn allow_extra_ibc_range_follows_written_root_partition() {
+        use crate::encoder_syntax::EncoderReferences;
+        use crate::headers::{
+            EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+            build_encoder_sequence_header, build_key_frame_header,
+        };
+        use crate::rd::coeff_rate::RateSink;
+        use splot_core::headers::frame::TxMode;
+        use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: 1024,
+            height: 256,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Yuv420,
+            sb_size: SuperblockSize::Block128x128,
+            tools: EncoderToolFlags {
+                screen_content: true,
+                ext_partitions: true,
+                uneven_4way_partitions: true,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let tx = KeyFrameTxParams {
+            tx_mode: TxMode::Select,
+            allow_intrabc: true,
+            allow_local_intrabc: false,
+            allow_screen_content_tools: true,
+            ..KeyFrameTxParams::default()
+        };
+        let core = build_key_frame_header(
+            &seq,
+            90,
+            0,
+            &FrameFilterParams::default(),
+            tx,
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let refs = EncoderReferences::new(&seq).unwrap();
+        let mut syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
+        let root = syntax.superblock_root(32, 32);
+        syntax.begin_superblock(root);
+        let start = syntax.snapshot(root).unwrap();
+        let extra = MotionVector {
+            row: -80 * 8,
+            col: 128 * 8,
+        };
+
+        for (part, want_extra) in [
+            (Partition::Vert, false),
+            (Partition::Horz, true),
+            (Partition::Split, true),
+        ] {
+            syntax.restore(&start).unwrap();
+            let mut sink = RateSink::frozen();
+            syntax.write_partition(root, part, &mut sink).unwrap();
+            let children = syntax.children(root, part).unwrap();
+            let bottom_left = match part {
+                Partition::Horz => syntax.children(children[1], Partition::Vert).unwrap()[0],
+                Partition::Split => children[2],
+                Partition::Vert => syntax.children(children[0], Partition::Horz).unwrap()[1],
+                _ => unreachable!(),
+            };
+            let r32 = syntax.children(bottom_left, Partition::Horz).unwrap()[0];
+            let s32 = syntax.children(r32, Partition::Vert).unwrap()[0];
+            let r16 = syntax.children(s32, Partition::Horz).unwrap()[0];
+            let leaf_node = syntax.children(r16, Partition::Vert).unwrap()[0];
+            let leaf = syntax.leaf(leaf_node).unwrap();
+            let vecs = syntax.intrabc_vectors(&leaf).unwrap();
+            assert_eq!(vecs.valid(extra), want_extra, "{part:?}");
+            if want_extra {
+                let after = syntax.snapshot_after_partition(&start).unwrap();
+                syntax.restore(&start).unwrap();
+                let mut sink2 = RateSink::frozen();
+                syntax
+                    .write_partition(root, Partition::Vert, &mut sink2)
+                    .unwrap();
+                assert!(!syntax.intrabc_vectors(&leaf).unwrap().valid(extra));
+                syntax.restore(&after).unwrap();
+                assert!(syntax.intrabc_vectors(&leaf).unwrap().valid(extra));
+            }
+        }
     }
 }
