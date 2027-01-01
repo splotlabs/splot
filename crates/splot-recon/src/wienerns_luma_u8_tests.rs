@@ -251,12 +251,14 @@ fn narrow_row_and_kernel_vectors_match_scalar_oracle() {
         if !prepared {
             continue;
         }
-        let mut backends = vec![test_backend()];
         #[cfg(target_arch = "x86_64")]
-        if let Some(avx512) = crate::wide_kernels::test_support::avx512_backend() {
-            backends.push(avx512);
-        }
-        for backend in backends {
+        let backends = [
+            Some(test_backend()),
+            crate::wide_kernels::test_support::avx512_backend(),
+        ];
+        #[cfg(not(target_arch = "x86_64"))]
+        let backends = [Some(test_backend())];
+        for backend in backends.into_iter().flatten() {
             let mut output = vec![0u8; width * height];
             let (mut flat, empty_flat) = (FlatChunks::new(), FlatChunks::new());
             for first in (0..height).step_by(4) {
@@ -276,6 +278,10 @@ fn narrow_row_and_kernel_vectors_match_scalar_oracle() {
                     if case >= 16 { &flat } else { &empty_flat },
                 );
                 assert!(case != 1 || done == width);
+                #[cfg(target_arch = "x86_64")]
+                if backend.avx512_v4().is_some() && width >= 64 {
+                    assert_eq!(done, width & !63);
+                }
                 let filter = super::super::WienerNsLumaFilter {
                     width: done,
                     height: end - first,

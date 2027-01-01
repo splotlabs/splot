@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! 512-bit `x86-64-v4` AVX-512 64-pixel 8-bit `vpmaddubsw` kernel for § 7.20.3 luma Wiener-NS restoration.
+//! 512-bit `x86-64-v4` AVX-512 64-pixel 8-bit `vpmaddubsw` kernel for AV2 § 7.20.3 (`docs/spec/av2/v1.0.0/sections/07_decoding_process.md`) luma Wiener-NS restoration.
 
 use core::arch::x86_64::*;
 
