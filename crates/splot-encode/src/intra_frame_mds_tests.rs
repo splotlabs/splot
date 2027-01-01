@@ -89,7 +89,7 @@ fn pinned_stream(preset: &'static PresetParams, qp: u16, golden: (usize, u64)) -
 }
 
 /// Preset 5 at QP 200 with open MDS0 budgets.
-const P5_GOLDEN: (usize, u64) = (2210, 18_420_864_009_266_439_275);
+const P5_GOLDEN: (usize, u64) = (2203, 15_314_193_914_088_574_236);
 
 /// The p5 row, whose MDS0 budgets are open and whose inter-frame intra
 /// shortlist is `intra_modes`, codes the stream of the unstaged search
@@ -167,7 +167,7 @@ fn mds1_streams_decode_on_any_thread_count() {
 }
 
 /// Preset 6 at QP 200 with a full trial for every candidate.
-const FULL_GOLDEN: (usize, u64) = (2519, 16_319_828_153_984_490_792);
+const FULL_GOLDEN: (usize, u64) = (2517, 7_493_377_305_404_801_354);
 
 /// With `full_trials` 255 and the `NONE` breakout off, MDS1 drops nothing.
 #[test]
@@ -511,7 +511,7 @@ fn newmv_pruned(margin: u8) -> &'static PresetParams {
 }
 
 /// Preset 10 at QP 160 without reference pruning or the light leaf decision.
-const P10_GOLDEN: (usize, u64) = (13966, 5_158_701_607_767_180_677);
+const P10_GOLDEN: (usize, u64) = (14048, 16_969_395_455_131_396_776);
 
 /// `NEWMV` reference pruning skips searches in frames that later frames
 /// reference, under deblocking, CDEF, LR, CCSO and GDF; the stream decodes to
@@ -546,7 +546,7 @@ fn light_leaf(margin: u8) -> &'static PresetParams {
 }
 
 /// Preset 10 at QP 160 with `NEWMV` reference pruning and no light leaf decision.
-const P10_LEAF_GOLDEN: (usize, u64) = (14008, 7_851_934_161_266_808_779);
+const P10_LEAF_GOLDEN: (usize, u64) = (14045, 429_123_191_546_037_546);
 
 /// The light leaf decision drops more MDS0 candidates in frames that later
 /// frames reference, under deblocking, CDEF, LR, CCSO and GDF; the stream

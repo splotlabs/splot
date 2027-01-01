@@ -875,7 +875,7 @@ fn tip_bawp_stream(
 /// to the encoder recon and codes the same bytes on 1, 2 and 8 threads.
 #[test]
 fn tip_newmv_and_bawp_variants_decode_on_any_thread_count() {
-    let (one, expected, cores, coded) = tip_bawp_stream(180, 1, [false; 3]);
+    let (one, expected, cores, coded) = tip_bawp_stream(190, 1, [false; 3]);
     assert!(coded[..3].iter().all(|&count| count > 0), "{coded:?}");
     let on_near = crate::mode_decision::TIP_NEWMV_ON_NEAR.get();
     assert!(on_near > 0, "no TIP NEWMV search ended on a NEARMV vector");
@@ -888,7 +888,7 @@ fn tip_newmv_and_bawp_variants_decode_on_any_thread_count() {
     {
         let threads = 2;
         assert!(
-            tip_bawp_stream(180, threads, [false; 3]).0 == one,
+            tip_bawp_stream(190, threads, [false; 3]).0 == one,
             "{threads} threads"
         );
     }

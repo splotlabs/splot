@@ -11,13 +11,22 @@
 use std::sync::OnceLock;
 
 use splot_core::simd::SimdBackend;
-use splot_recon::{InterpolationFilter, ReconSample};
+use splot_recon::{
+    CurrentFrameIntraEdges, InterpolationFilter, IntraCardinalDirection, IntraDcEdges,
+    IntraDirectionalAngleEdges, IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode, PlaneId,
+    ReconSample, predict_intra_cardinal_directional_rect_into, predict_intra_dc_rect_value,
+    predict_intra_ibp_dc_rect_into_with, predict_intra_smooth_rect_into_with,
+};
 
 use super::super::compound::CompoundTypes;
+use super::super::encoder_leaf::InterIntraBlendBits;
 use super::super::inter::INTRA_FRAME;
-use super::super::{CompoundType, IntraTileSyntax, MotionVector};
-use super::{Lists, NO_SOURCE, ReferenceLuma, TileSamples, dims, kernels, visible_sse};
+use super::super::{CompoundBlendBits, CompoundType, IntraTileSyntax, MotionVector};
+use super::{
+    Lists, NO_SOURCE, ReferenceLuma, TileSamples, dims, front, kernels, rule, visible_sse,
+};
 use crate::kernels::compound::{CELLS, mask_cells};
+use crate::rd::Lambda;
 use crate::tile_writer::Result;
 
 /// `MAX_WEDGE_TYPES`: the `WedgeIndex` values of `Wedge_Angle_Dist_2_Index`
@@ -25,6 +34,67 @@ use crate::tile_writer::Result;
 const WEDGE_TYPES: usize = 68;
 /// Luma block sides with wedge masks: 8, 16, 32 and 64.
 const WEDGE_SIDES: usize = 4;
+
+/// AV2 § 7.13.3.29 `Ii_Weights_1d`.
+const II_WEIGHTS_1D: [u8; 128] = [
+    60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32, 31, 30, 29, 28, 27,
+    26, 25, 24, 23, 22, 22, 21, 20, 19, 19, 18, 18, 17, 16, 16, 15, 15, 14, 14, 13, 13, 12, 12, 12,
+    11, 11, 10, 10, 10, 9, 9, 9, 8, 8, 8, 8, 7, 7, 7, 7, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 4, 4, 4, 4,
+    4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+];
+
+/// Cached row-major § 7.13.3.29 smooth inter-intra masks (`Vertical`,
+/// `Horizontal`, `Smooth`) for one block size `(8..=64) x (8..=64)`.
+struct SmoothIiMasks {
+    len: usize,
+    masks: Box<[u8]>,
+}
+
+impl SmoothIiMasks {
+    fn mode(&self, mode: usize) -> &[u8] {
+        let idx = mode - 1;
+        &self.masks[idx * self.len..(idx + 1) * self.len]
+    }
+}
+
+static SMOOTH_II_MASKS: [OnceLock<Option<SmoothIiMasks>>; WEDGE_SIDES * WEDGE_SIDES] =
+    [const { OnceLock::new() }; WEDGE_SIDES * WEDGE_SIDES];
+
+fn wedge_side_slot((width, height): (usize, usize)) -> Option<usize> {
+    let side = |n: usize| {
+        (n.is_power_of_two() && (8..=64).contains(&n)).then(|| n.trailing_zeros() as usize - 3)
+    };
+    Some(side(width)? * WEDGE_SIDES + side(height)?)
+}
+
+fn smooth_ii_masks((width, height): (usize, usize)) -> Option<&'static SmoothIiMasks> {
+    let slot = wedge_side_slot((width, height))?;
+    SMOOTH_II_MASKS[slot]
+        .get_or_init(|| {
+            let max_log2 = width.ilog2().max(height.ilog2()) as usize;
+            let scale = 1usize << (7usize.saturating_sub(max_log2));
+            let len = width * height;
+            let mut masks = Vec::with_capacity(3 * len);
+            for mode in 1..=3usize {
+                for y in 0..height {
+                    for x in 0..width {
+                        let d = match mode {
+                            1 => y,
+                            2 => x,
+                            _ => x.min(y),
+                        };
+                        masks.push(II_WEIGHTS_1D[(d * scale).min(II_WEIGHTS_1D.len() - 1)]);
+                    }
+                }
+            }
+            Some(SmoothIiMasks {
+                len,
+                masks: masks.into_boxed_slice(),
+            })
+        })
+        .as_ref()
+}
 
 /// The § 7.13.3.27 wedge masks of one block size with `wedge_sign = 0`,
 /// `WEDGE_TYPES` row-major masks in each field.
@@ -43,10 +113,7 @@ fn wedge_masks(
     backend: SimdBackend,
     (width, height): (usize, usize),
 ) -> Option<&'static WedgeMasks> {
-    let side = |n: usize| {
-        (n.is_power_of_two() && (8..=64).contains(&n)).then(|| n.trailing_zeros() as usize - 3)
-    };
-    let slot = side(width)? * WEDGE_SIDES + side(height)?;
+    let slot = wedge_side_slot((width, height))?;
     WEDGE_MASKS[slot]
         .get_or_init(|| {
             crate::kernels::encode_simd!(Some(backend),simd => {
@@ -69,16 +136,96 @@ fn wedge_masks(
         .as_ref()
 }
 
+fn rd_ii_score(sse_q12: i64, lambda: Lambda, delta_bits: i32) -> i64 {
+    let total =
+        (i128::from(sse_q12) << 12) + i128::from(lambda.sse_per_bit_q16()) * i128::from(delta_bits);
+    total.min(i128::from(i64::MAX)) as i64
+}
+
+fn rd_optflow_score(sse_q12: i64, rate: Option<&(Lambda, CompoundBlendBits)>) -> i64 {
+    let Some((lambda, bits)) = rate else {
+        return sse_q12;
+    };
+    let total = (i128::from(sse_q12) << 12)
+        + i128::from(lambda.sse_per_bit_q16()) * i128::from(bits.optflow_delta);
+    total.min(i128::from(i64::MAX)) as i64
+}
+
+fn rd_blend_score(
+    sse_q12: i64,
+    rate: Option<&(Lambda, CompoundBlendBits)>,
+    blend: CompoundType,
+) -> i64 {
+    let Some((lambda, bits)) = rate else {
+        return sse_q12;
+    };
+    let total = (i128::from(sse_q12) << 12)
+        + i128::from(lambda.sse_per_bit_q16()) * i128::from(bits.cost(blend));
+    total.min(i128::from(i64::MAX)) as i64
+}
+
+fn is_compound_onscreen(
+    (left, top, w, h): (usize, usize, usize, usize),
+    lists: [(usize, MotionVector); 2],
+    (fw, fh): (usize, usize),
+) -> bool {
+    lists.into_iter().all(|(_, mv)| {
+        let x = ((left as i32) * 8 + mv.col) >> 3;
+        let y = ((top as i32) * 8 + mv.row) >> 3;
+        x >= 0 && y >= 0 && x + w as i32 <= fw as i32 && y + h as i32 <= fh as i32
+    })
+}
+
+fn fill_implicit_mask(
+    mask: &mut [u8],
+    (left, top, w, h): (usize, usize, usize, usize),
+    lists: [(usize, MotionVector); 2],
+    (fw, fh): (usize, usize),
+) {
+    let starts = lists.map(|(_, mv)| {
+        (
+            ((left as i32) * 8 + mv.col) >> 3,
+            ((top as i32) * 8 + mv.row) >> 3,
+        )
+    });
+    let inside = |row: usize| starts.map(|(_, y)| (0..fh as i32).contains(&(y + row as i32)));
+    let mut row = 0usize;
+    while row < h {
+        let band = inside(row);
+        let end = (row + 1..h).find(|&next| inside(next) != band).unwrap_or(h);
+        let [run0, run1] = [0, 1].map(|r| {
+            let x = starts[r].0;
+            (-x).clamp(0, w as i32) as usize
+                ..(fw as i32 - x).clamp(0, w as i32) as usize * usize::from(band[r])
+        });
+        let both = run0.start.max(run1.start)..run0.end.min(run1.end);
+        let weights = &mut mask[row * w..(row + 1) * w];
+        weights.fill(32);
+        for (run, weight) in [(run0, 64), (run1, 0), (both, 32)] {
+            if let Some(slice) = weights.get_mut(run) {
+                slice.fill(weight);
+            }
+        }
+        let mut filled = row + 1;
+        while filled < end {
+            let count = (filled - row).min(end - filled);
+            mask.copy_within(row * w..(row + count) * w, filled * w);
+            filled += count;
+        }
+        row = end;
+    }
+}
+
 /// The wedge with its sign that costs least by the cell sums of the compound
-/// terms `[Σd², Σde, Σee]` and `(de, ee)` of a block, and its exact
-/// [`blend_cost`]. In an 8x8 block a cell is a sample, so the choice is exact;
-/// in larger ones it keeps about 98% of the squared error that the best of all
-/// masks saves. `None` for a block size without wedges.
+/// terms `[Σd², Σde, Σee]` and `(de, ee)` of a block, evaluating exact
+/// `mask_moments` over the top-4 cell winners for blocks larger than `8x8`.
+/// `None` for a block size without wedges.
 fn best_wedge(
     backend: SimdBackend,
     size: (usize, usize),
     totals: [i64; 3],
     (de, ee): (&[i32], &[i32]),
+    rate: Option<&(Lambda, CompoundBlendBits)>,
 ) -> Option<(i64, CompoundType)> {
     let masks = wedge_masks(backend, size)?;
     let mut moments = [[0; 3]; WEDGE_TYPES];
@@ -89,20 +236,51 @@ fn best_wedge(
         (de, ee),
         &mut moments,
     );
-    let mut best = (i64::MAX, 0, false);
+    let top_k = if size == (8, 8) { 1 } else { 4 };
+    let mut top = [(i64::MAX, 0usize, false); 4];
     for (index, moments) in moments.into_iter().enumerate() {
-        for (cost, sign) in mask_costs(totals, moments).into_iter().zip([false, true]) {
-            if cost < best.0 {
-                best = (cost, index, sign);
+        for (sse_q12, sign) in mask_costs(totals, moments).into_iter().zip([false, true]) {
+            let score = rd_blend_score(
+                sse_q12,
+                rate,
+                CompoundType::Wedge {
+                    index: index as u8,
+                    sign,
+                },
+            );
+            if score < top[top_k - 1].0 {
+                top[top_k - 1] = (score, index, sign);
+                let mut i = top_k - 1;
+                while i > 0 && top[i].0 < top[i - 1].0 {
+                    top.swap(i, i - 1);
+                    i -= 1;
+                }
             }
         }
     }
-    let (_, index, sign) = best;
-    let mask = masks.samples.chunks_exact(size.0 * size.1).nth(index)?;
-    let exact =
-        mask_costs(totals, kernels().mask_moments(backend, mask, de, ee))[usize::from(sign)];
-    let index = index as u8;
-    Some((exact, CompoundType::Wedge { index, sign }))
+    let mut best = (i64::MAX, 0u8, false);
+    for &(approx, index, sign) in &top[..top_k] {
+        if approx == i64::MAX {
+            break;
+        }
+        let Some(mask) = masks.samples.chunks_exact(size.0 * size.1).nth(index) else {
+            continue;
+        };
+        let sse_q12 =
+            mask_costs(totals, kernels().mask_moments(backend, mask, de, ee))[usize::from(sign)];
+        let idx = index as u8;
+        let score = rd_blend_score(sse_q12, rate, CompoundType::Wedge { index: idx, sign });
+        if score < best.0 {
+            best = (score, idx, sign);
+        }
+    }
+    (best.0 < i64::MAX).then_some((
+        best.0,
+        CompoundType::Wedge {
+            index: best.1,
+            sign: best.2,
+        },
+    ))
 }
 
 /// `4096` times the squared error of the blend that gives `p0` the mask
@@ -156,9 +334,39 @@ pub(crate) struct CompoundQuery {
     /// The types to compare.
     pub(crate) types: CompoundTypes,
     pub(crate) bound: CompoundBound,
+    /// Optional `(lambda, blend_bits)` for rate-aware blend scoring (`Q24`).
+    pub(crate) rate: Option<(Lambda, CompoundBlendBits)>,
+    /// Whether `enable_imp_msk_bld` boundary weighting applies to `COMPOUND_AVERAGE`.
+    pub(crate) allow_imp_msk: bool,
+    /// Whether each reference list uses frame scaling (suppressing implicit mask).
+    pub(crate) scaled: [bool; 2],
 }
 
-/// `4096` times the squared luma errors of a [`CompoundQuery`].
+/// Parameters for closed-form `interintra` scoring in [`TileSamples`].
+#[derive(Clone, Copy)]
+pub(crate) struct InterIntraQuery {
+    pub(crate) rect: (usize, usize, usize, usize),
+    pub(crate) avail_up: bool,
+    pub(crate) avail_left: bool,
+    pub(crate) has_above_right: bool,
+    pub(crate) has_below_left: bool,
+    pub(crate) enable_ibp: bool,
+    pub(crate) search_wedge: bool,
+    pub(crate) reads_wedge: bool,
+    pub(crate) sign_penalty: u32,
+    pub(crate) lambda: Lambda,
+    pub(crate) bits: InterIntraBlendBits,
+}
+
+/// Closed-form `interintra` smooth and wedge winners strictly beating plain
+/// inter (or unconstrained when forced).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InterIntraCosts {
+    pub(crate) best_smooth: Option<(i64, u8)>,
+    pub(crate) best_wedge: Option<(i64, u8, u8)>,
+}
+
+/// The `4096`x luma errors of a [`CompoundQuery`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CompoundCosts {
     pub(crate) bound: i64,
@@ -184,12 +392,15 @@ impl<T: ReconSample> TileSamples<T> {
     /// the scratch.
     fn predict_compound(&mut self, lists: Lists<'_>, query: &CompoundQuery) -> Result<()> {
         let mut predictions = core::mem::take(&mut self.compound.predictions);
-        let luma = ReferenceLuma::new(self, lists);
-        for (&(ref_frame, mv), out) in query.lists.iter().zip(&mut predictions) {
-            luma.predict_into(ref_frame, query.rect, (mv, query.filter), out)?;
-        }
+        let res = (|| {
+            let luma = ReferenceLuma::new(self, lists);
+            for (&(ref_frame, mv), out) in query.lists.iter().zip(&mut predictions) {
+                luma.predict_into(ref_frame, query.rect, (mv, query.filter), out)?;
+            }
+            Ok(())
+        })();
         self.compound.predictions = predictions;
-        Ok(())
+        res
     }
 
     /// [`IntraTileSyntax::compound_costs`] of `query` from the references of
@@ -218,16 +429,43 @@ impl<T: ReconSample> TileSamples<T> {
         } = &mut self.compound;
         if de.len() < len {
             de.resize(len, 0);
+        }
+        if ee.len() < len {
             ee.resize(len, 0);
+        }
+        if mask.len() < len {
             mask.resize(len, 0);
+        }
+        if p0.len() < len {
+            p0.resize(len, T::default());
+        }
+        if p1.len() < len {
+            p1.resize(len, T::default());
         }
         let (p0, p1, mask) = (&p0[..len], &p1[..len], &mut mask[..len]);
         let (de, ee) = (&mut de[..len], &mut ee[..len]);
         let backend = self.backend;
+        let storage = self.workspace.info().storage_luma_size();
         let [dd, sde, see, floor] =
             kernels().compound_terms(backend, (source, stride), (p0, p1), size, de, ee);
-        let average = blend_cost(dd, 32 * sde, 1024 * see);
-        let refined = |sse: u64| -> Result<i64> {
+        let plain_avg = blend_cost(dd, 32 * sde, 1024 * see);
+        let imp_active = query.allow_imp_msk
+            && !query.scaled.iter().any(|&s| s)
+            && !is_compound_onscreen(query.rect, query.lists, (storage.width(), storage.height()));
+        let avg_sse_q12 = if imp_active && see != 0 {
+            fill_implicit_mask(
+                mask,
+                query.rect,
+                query.lists,
+                (storage.width(), storage.height()),
+            );
+            let [mde, _, mmee] = kernels().mask_moments(backend, mask, de, ee);
+            blend_cost(dd, mde, mmee)
+        } else {
+            plain_avg
+        };
+        let average = rd_blend_score(avg_sse_q12, query.rate.as_ref(), CompoundType::default());
+        let refined = |sse: u64, optflow: bool| -> Result<i64> {
             let (width, height) = frame.visible_luma()?;
             let shown = (
                 w.min(width.saturating_sub(left)),
@@ -237,14 +475,22 @@ impl<T: ReconSample> TileSamples<T> {
             if shown != (w, h) {
                 let sse = |a, b| visible_sse(backend, a, b, (w, h), shown).map(u64::cast_signed);
                 let (s, p0, p1) = ((source, stride), (p0, w), (p1, w));
-                cost += average - 1024 * (2 * (sse(s, p0)? + sse(s, p1)?) - sse(p0, p1)?);
+                cost += plain_avg - 1024 * (2 * (sse(s, p0)? + sse(s, p1)?) - sse(p0, p1)?);
             }
-            Ok(cost)
+            if optflow {
+                Ok(rd_optflow_score(cost, query.rate.as_ref()))
+            } else {
+                Ok(rd_blend_score(
+                    cost,
+                    query.rate.as_ref(),
+                    CompoundType::default(),
+                ))
+            }
         };
         let bound = match query.bound {
             CompoundBound::Average => average,
-            CompoundBound::Refined(sse) => refined(sse)?,
-            CompoundBound::Either(sse) => average.min(refined(sse)?),
+            CompoundBound::Refined(sse) => refined(sse, false)?,
+            CompoundBound::Either(sse) => average.min(refined(sse, true)?),
         };
         let mut types = [None; 3];
         if see == 0 {
@@ -258,12 +504,42 @@ impl<T: ReconSample> TileSamples<T> {
         };
         for (cwp, &sixteenths) in (0u8..).zip(query.types.cwp.iter().flatten()).skip(1) {
             let m = 4 * i64::from(sixteenths);
-            let cost = blend_cost(dd, m * sde, m * m * see);
-            keep(weight, cost, CompoundType::Average { cwp });
+            let sse_q12 = blend_cost(dd, m * sde, m * m * see);
+            let blend = CompoundType::Average { cwp };
+            keep(
+                weight,
+                rd_blend_score(sse_q12, query.rate.as_ref(), blend),
+                blend,
+            );
         }
-        if 4096 * floor < bound {
+        let floor_bound = match query.rate {
+            Some((lambda, bits)) => {
+                let min_bits = [
+                    query.types.masked.then_some(bits.diff),
+                    query
+                        .types
+                        .wedge
+                        .then(|| bits.wedge.iter().copied().min().unwrap_or(u32::MAX)),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(0);
+                let j = (i128::from(4096 * floor) << 12)
+                    + i128::from(lambda.sse_per_bit_q16()) * i128::from(min_bits);
+                j.min(i128::from(i64::MAX)) as i64
+            }
+            None => 4096 * floor,
+        };
+        if floor_bound < bound {
             if query.types.wedge
-                && let Some((cost, blend)) = best_wedge(backend, (w, h), [dd, sde, see], (de, ee))
+                && let Some((cost, blend)) = best_wedge(
+                    backend,
+                    (w, h),
+                    [dd, sde, see],
+                    (de, ee),
+                    query.rate.as_ref(),
+                )
             {
                 keep(wedge, cost, blend);
             }
@@ -274,12 +550,359 @@ impl<T: ReconSample> TileSamples<T> {
                     [dd, sde, see],
                     kernels().mask_moments(backend, mask, de, ee),
                 );
-                for (cost, inverse) in costs.into_iter().zip([false, true]) {
-                    keep(difference, cost, CompoundType::DiffWeighted { inverse });
+                for (sse_q12, inverse) in costs.into_iter().zip([false, true]) {
+                    let blend = CompoundType::DiffWeighted { inverse };
+                    keep(
+                        difference,
+                        rd_blend_score(sse_q12, query.rate.as_ref(), blend),
+                        blend,
+                    );
                 }
             }
         }
         Ok(CompoundCosts { bound, types })
+    }
+
+    /// Closed-form inter-intra smooth and wedge winners for a single-reference
+    /// block (`ref_frame`, `mv`, `filter`), predicting `P_inter` once.
+    pub(super) fn single_interintra_costs(
+        &mut self,
+        lists: Lists<'_>,
+        single: (usize, MotionVector, InterpolationFilter),
+        query: &InterIntraQuery,
+        forced: bool,
+    ) -> Result<InterIntraCosts> {
+        let mut predictions = core::mem::take(&mut self.compound.predictions);
+        let res = ReferenceLuma::new(self, lists).predict_into(
+            single.0,
+            query.rect,
+            (single.1, single.2),
+            &mut predictions[1],
+        );
+        self.compound.predictions = predictions;
+        res?;
+        self.interintra_costs_from_p1(query, forced)
+    }
+
+    /// Closed-form inter-intra smooth and wedge winners using `P_inter`
+    /// already rendered into the reconstruction workspace (for `WARPMV`).
+    pub(super) fn warp_interintra_from_workspace(
+        &mut self,
+        query: &InterIntraQuery,
+        forced: bool,
+    ) -> Result<InterIntraCosts> {
+        let (x, y, w, h) = query.rect;
+        let plane = self
+            .workspace
+            .plane(PlaneId::Y)
+            .map_err(rule("warp interintra plane"))?;
+        let (st, stride) = (plane.storage_size(), plane.stride_samples());
+        let shown_w = w.min(st.width().saturating_sub(x));
+        let shown_h = h.min(st.height().saturating_sub(y));
+        if shown_w == 0 || shown_h == 0 {
+            return Ok(InterIntraCosts {
+                best_smooth: None,
+                best_wedge: None,
+            });
+        }
+        let mut predictions = core::mem::take(&mut self.compound.predictions);
+        let p1 = front(&mut predictions[1], w * h);
+        for row in 0..h {
+            let src_y = y + row.min(shown_h - 1);
+            let src = &plane.samples()[src_y * stride + x..][..shown_w];
+            let dst = &mut p1[row * w..(row + 1) * w];
+            dst[..shown_w].copy_from_slice(src);
+            if shown_w < w {
+                dst[shown_w..].fill(src[shown_w - 1]);
+            }
+        }
+        self.compound.predictions = predictions;
+        self.interintra_costs_from_p1(query, forced)
+    }
+
+    fn interintra_costs_from_p1(
+        &mut self,
+        query: &InterIntraQuery,
+        forced: bool,
+    ) -> Result<InterIntraCosts> {
+        let (left, top, w, h) = query.rect;
+        let size = dims((w, h))?;
+        let rect_size = IntraRectBlockSize::new(w.ilog2() as u8, h.ilog2() as u8)
+            .map_err(rule("interintra block size"))?;
+        let Some(smooth_masks) = smooth_ii_masks((w, h)) else {
+            return Ok(InterIntraCosts {
+                best_smooth: None,
+                best_wedge: None,
+            });
+        };
+        let backend = self.backend;
+        let bit_depth = self.workspace.info().bit_depth();
+        let st_size = self
+            .workspace
+            .plane(PlaneId::Y)
+            .map_err(rule("interintra plane"))?
+            .storage_size();
+        let mut edges_buf = CurrentFrameIntraEdges::<T>::default();
+        self.workspace
+            .intra_dc_edges_for_rect_into(PlaneId::Y, left, top, rect_size, &mut edges_buf)
+            .map_err(rule("interintra dc edges"))?;
+        let left_edge = query.avail_left.then(|| edges_buf.left_samples()).flatten();
+        let above_edge = query.avail_up.then(|| edges_buf.above_samples()).flatten();
+        let dc_edges = IntraDcEdges::new(left_edge, above_edge);
+        let mid = 1u16 << (u32::from(bit_depth.bits()) - 1);
+        let fb_left = T::try_from_u16(mid + 1).unwrap_or_default();
+        let fb_above = T::try_from_u16(mid - 1).unwrap_or_default();
+        let ar_corner = if let (Some(ab), Some(sy)) =
+            (above_edge.filter(|s| s.len() >= w), top.checked_sub(1))
+            && query.has_above_right
+            && left + w < st_size.width()
+            && sy < st_size.height()
+        {
+            let _ = ab;
+            Some(
+                self.workspace
+                    .reconstructed_sample(PlaneId::Y, left + w, sy)
+                    .map_err(rule("interintra above right"))?,
+            )
+        } else {
+            None
+        };
+        let bl_corner = if let (Some(le), Some(sx)) =
+            (left_edge.filter(|s| s.len() >= h), left.checked_sub(1))
+            && query.has_below_left
+            && sx < st_size.width()
+            && top + h < st_size.height()
+        {
+            let _ = le;
+            Some(
+                self.workspace
+                    .reconstructed_sample(PlaneId::Y, sx, top + h)
+                    .map_err(rule("interintra below left"))?,
+            )
+        } else {
+            None
+        };
+        let mut smooth_left = [T::default(); 65];
+        if let Some(le) = left_edge.filter(|s| !s.is_empty()) {
+            let copy_len = le.len().min(h);
+            smooth_left[..copy_len].copy_from_slice(&le[..copy_len]);
+            let tail = le.last().copied().unwrap_or(fb_left);
+            smooth_left[copy_len..=h].fill(tail);
+            if let Some(c) = bl_corner {
+                smooth_left[h] = c;
+            }
+        } else {
+            let fill = above_edge
+                .and_then(|s| s.first().copied())
+                .unwrap_or(fb_left);
+            smooth_left[..=h].fill(fill);
+        }
+        let mut smooth_above = [T::default(); 65];
+        if let Some(ab) = above_edge.filter(|s| !s.is_empty()) {
+            let copy_len = ab.len().min(w);
+            smooth_above[..copy_len].copy_from_slice(&ab[..copy_len]);
+            let tail = ab.last().copied().unwrap_or(fb_above);
+            smooth_above[copy_len..=w].fill(tail);
+            if let Some(c) = ar_corner {
+                smooth_above[w] = c;
+            }
+        } else {
+            let fill = left_edge
+                .and_then(|s| s.first().copied())
+                .unwrap_or(fb_above);
+            smooth_above[..=w].fill(fill);
+        }
+        let mut vert_fb = [T::default(); 64];
+        let vert_edge = if let Some(ab) = above_edge {
+            ab
+        } else {
+            let fill = left_edge
+                .and_then(|e| e.first().copied())
+                .unwrap_or(fb_above);
+            vert_fb[..w].fill(fill);
+            &vert_fb[..w]
+        };
+        let mut horiz_fb = [T::default(); 64];
+        let horiz_edge = if let Some(le) = left_edge {
+            le
+        } else {
+            let fill = above_edge
+                .and_then(|e| e.first().copied())
+                .unwrap_or(fb_left);
+            horiz_fb[..h].fill(fill);
+            &horiz_fb[..h]
+        };
+
+        let len = w * h;
+        let frame = self.source.as_deref().ok_or(NO_SOURCE)?;
+        let (luma, stride, ..) = frame.luma();
+        let source = &luma[top * stride + left..];
+        let CompoundScratch {
+            predictions: [p0, p1],
+            de,
+            ee,
+            ..
+        } = &mut self.compound;
+        if p0.len() < len {
+            p0.resize(len, T::default());
+        }
+        if p1.len() < len {
+            p1.resize(len, T::default());
+        }
+        if de.len() < len {
+            de.resize(len, 0);
+        }
+        if ee.len() < len {
+            ee.resize(len, 0);
+        }
+        let (p0, p1) = (&mut p0[..len], &p1[..len]);
+        let (de, ee) = (&mut de[..len], &mut ee[..len]);
+        let w_masks = if query.reads_wedge && query.search_wedge {
+            wedge_masks(backend, (w, h))
+        } else {
+            None
+        };
+        let mut moments = [[0i64; 3]; WEDGE_TYPES];
+        let mut plain_limit = i64::MAX;
+        let mut best_smooth: Option<(i64, u8)> = None;
+        let mut best_wedge: Option<(i64, u8, u8)> = None;
+        for mode in 0..4usize {
+            match mode {
+                0 => {
+                    if query.enable_ibp && !(w == 4 && h == 4) {
+                        predict_intra_ibp_dc_rect_into_with(
+                            backend, bit_depth, rect_size, dc_edges, p0, w,
+                        )
+                        .map_err(rule("interintra ibp dc"))?;
+                    } else {
+                        let dc =
+                            predict_intra_dc_rect_value(backend, bit_depth, rect_size, dc_edges)
+                                .map_err(rule("interintra dc"))?;
+                        p0.fill(dc);
+                    }
+                }
+                1 => {
+                    predict_intra_cardinal_directional_rect_into(
+                        backend,
+                        bit_depth,
+                        rect_size,
+                        IntraCardinalDirection::Vertical,
+                        IntraDirectionalAngleEdges::above(vert_edge),
+                        p0,
+                        w,
+                    )
+                    .map_err(rule("interintra vertical"))?;
+                }
+                2 => {
+                    predict_intra_cardinal_directional_rect_into(
+                        backend,
+                        bit_depth,
+                        rect_size,
+                        IntraCardinalDirection::Horizontal,
+                        IntraDirectionalAngleEdges::left(horiz_edge),
+                        p0,
+                        w,
+                    )
+                    .map_err(rule("interintra horizontal"))?;
+                }
+                _ => {
+                    predict_intra_smooth_rect_into_with(
+                        backend,
+                        bit_depth,
+                        rect_size,
+                        IntraSmoothMode::Smooth,
+                        IntraSmoothEdges::new(&smooth_left[..=h], &smooth_above[..=w]),
+                        p0,
+                        w,
+                    )
+                    .map_err(rule("interintra smooth"))?;
+                }
+            }
+            let [dd, sde, see, floor] =
+                kernels().compound_terms(backend, (source, stride), (p0, p1), size, de, ee);
+            if mode == 0 && !forced {
+                plain_limit = (i128::from(4096 * dd) << 12).min(i128::from(i64::MAX)) as i64;
+            }
+            let smooth_sse_q12 = if mode == 0 {
+                blend_cost(dd, 32 * sde, 1024 * see)
+            } else {
+                let [mde, _, mmee] =
+                    kernels().mask_moments(backend, smooth_masks.mode(mode), de, ee);
+                blend_cost(dd, mde, mmee)
+            };
+            let smooth_score = rd_ii_score(
+                smooth_sse_q12,
+                query.lambda,
+                query.bits.smooth_delta(mode, query.sign_penalty),
+            );
+            let smooth_cap = best_smooth.map_or(plain_limit, |(b, _)| b);
+            if smooth_score < smooth_cap {
+                best_smooth = Some((smooth_score, mode as u8));
+            }
+            if let Some(masks) = w_masks
+                && see != 0
+            {
+                let wedge_cap = best_wedge.map_or(plain_limit, |(b, ..)| b);
+                let floor_score = rd_ii_score(
+                    4096 * floor,
+                    query.lambda,
+                    query.bits.min_wedge_delta(mode, query.sign_penalty),
+                );
+                if floor_score < wedge_cap {
+                    kernels().wedge_moments(
+                        backend,
+                        masks.cells.as_chunks().0,
+                        (w, h),
+                        (de, ee),
+                        &mut moments,
+                    );
+                    let top_k = if (w, h) == (8, 8) { 1 } else { 4 };
+                    let mut top = [(i64::MAX, 0usize); 4];
+                    for (index, mom) in moments.iter().enumerate() {
+                        let sse_q12 = blend_cost(dd, mom[0], mom[2]);
+                        let score = rd_ii_score(
+                            sse_q12,
+                            query.lambda,
+                            query
+                                .bits
+                                .wedge_delta(mode, index as u8, query.sign_penalty),
+                        );
+                        if score < top[top_k - 1].0 {
+                            top[top_k - 1] = (score, index);
+                            let mut i = top_k - 1;
+                            while i > 0 && top[i].0 < top[i - 1].0 {
+                                top.swap(i, i - 1);
+                                i -= 1;
+                            }
+                        }
+                    }
+                    for &(approx, index) in &top[..top_k] {
+                        if approx == i64::MAX {
+                            break;
+                        }
+                        let Some(mask) = masks.samples.chunks_exact(len).nth(index) else {
+                            continue;
+                        };
+                        let [mde, _, mmee] = kernels().mask_moments(backend, mask, de, ee);
+                        let sse_q12 = blend_cost(dd, mde, mmee);
+                        let idx = index as u8;
+                        let score = rd_ii_score(
+                            sse_q12,
+                            query.lambda,
+                            query.bits.wedge_delta(mode, idx, query.sign_penalty),
+                        );
+                        let cap = best_wedge.map_or(plain_limit, |(b, ..)| b);
+                        if score < cap {
+                            best_wedge = Some((score, mode as u8, idx));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(InterIntraCosts {
+            best_smooth,
+            best_wedge,
+        })
     }
 }
 
@@ -360,6 +983,9 @@ mod tests {
                     filter: InterpolationFilter::EightTap,
                     types,
                     bound,
+                    rate: None,
+                    allow_imp_msk: false,
+                    scaled: [false; 2],
                 };
                 by_depth!(&mut tile, tile => tile.scratch_costs(&query).unwrap())
             };
@@ -444,10 +1070,317 @@ mod tests {
                             mask_costs(totals, kernels().mask_moments(backend, mask, &de, &ee))
                         })
                         .min();
-                    let (cost, wedge) = best_wedge(backend, size, totals, (&de, &ee)).unwrap();
+                    let (cost, wedge) =
+                        best_wedge(backend, size, totals, (&de, &ee), None).unwrap();
                     assert_eq!(wedge, CompoundType::Wedge { index, sign }, "{size:?}");
                     assert_eq!(Some(cost), exact);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn rate_aware_compound_costs_prefers_lower_rd_blend() {
+        let mut config = Config::new(16, 16);
+        (config.chroma, config.bit_depth) = (PixelFormat::Monochrome, BitDepth::Eight);
+        let luma: Vec<u16> = vec![128; 256];
+        let frame = SourceFrame::new(&config, 0, [luma, Vec::new(), Vec::new()]).unwrap();
+        let mut tile =
+            super::super::tests::tile((16, 16), ChromaFormatIdc::Monochrome, BitDepth::Eight);
+        let padded = Source::new(&frame, config.chroma, 16, 16);
+        tile.set_source(&padded).unwrap();
+        let p0 = vec![127u16; 256];
+        let p1 = vec![129u16; 256];
+        by_depth!(&mut tile, tile => {
+            let typed = |&s: &u16| ReconSample::try_from_u16(s).unwrap();
+            tile.compound.predictions = [&p0, &p1].map(|v| v.iter().map(typed).collect());
+        });
+        let mut bits = CompoundBlendBits {
+            average: 256,
+            cwp: [256, 2560, 2560, 2560, 2560],
+            diff: 2560,
+            wedge: [2560; 68],
+            optflow_delta: 0,
+        };
+        let lambda = Lambda::from_qindex(180, BitDepth::Eight).unwrap();
+        let query = CompoundQuery {
+            rect: (0, 0, 16, 16),
+            lists: [(0, MotionVector::default()); 2],
+            filter: InterpolationFilter::EightTap,
+            types: CompoundTypes {
+                masked: true,
+                wedge: true,
+                cwp: Some([8, 12, 4, 20, -4]),
+            },
+            bound: CompoundBound::Average,
+            rate: Some((lambda, bits)),
+            allow_imp_msk: false,
+            scaled: [false; 2],
+        };
+        let high_rate = by_depth!(&mut tile, tile => tile.scratch_costs(&query).unwrap());
+        assert_eq!(high_rate.types[0].map(|x| x.1), None);
+        bits.cwp[1] = 0;
+        let zero_cwp_rate = CompoundQuery {
+            rate: Some((lambda, bits)),
+            ..query
+        };
+        let priced = by_depth!(&mut tile, tile => tile.scratch_costs(&zero_cwp_rate).unwrap());
+        assert!(priced.types[0].is_some());
+    }
+
+    #[test]
+    fn implicit_mask_border_bound_matches_decoded_mask() {
+        let mut config = Config::new(32, 32);
+        (config.chroma, config.bit_depth) = (PixelFormat::Monochrome, BitDepth::Eight);
+        let luma: Vec<u16> = (0..1024).map(|i| 40 + (i % 150) as u16).collect();
+        let frame = SourceFrame::new(&config, 0, [luma.clone(), Vec::new(), Vec::new()]).unwrap();
+        let mut tile =
+            super::super::tests::tile((32, 32), ChromaFormatIdc::Monochrome, BitDepth::Eight);
+        let padded = Source::new(&frame, config.chroma, 32, 32);
+        tile.set_source(&padded).unwrap();
+        let (p0, p1) = (vec![50u16; 64], vec![200u16; 64]);
+        by_depth!(&mut tile, tile => {
+            let typed = |&s: &u16| ReconSample::try_from_u16(s).unwrap();
+            tile.compound.predictions = [&p0, &p1].map(|v| v.iter().map(typed).collect());
+        });
+        let query = CompoundQuery {
+            rect: (0, 0, 8, 8),
+            lists: [
+                (0, MotionVector { row: 0, col: -32 }),
+                (1, MotionVector { row: 0, col: 0 }),
+            ],
+            filter: InterpolationFilter::EightTap,
+            types: CompoundTypes::default(),
+            bound: CompoundBound::Average,
+            rate: None,
+            allow_imp_msk: true,
+            scaled: [false; 2],
+        };
+        let costs = by_depth!(&mut tile, tile => tile.scratch_costs(&query).unwrap());
+        let expected: i64 = (0..64)
+            .map(|i| {
+                let (c, r) = (i % 8, i / 8);
+                let m = if c < 4 { 0 } else { 32 };
+                let s = i64::from(luma[r * 32 + c]);
+                (64 * s - (m * i64::from(p0[i]) + (64 - m) * i64::from(p1[i]))).pow(2)
+            })
+            .sum();
+        assert_eq!(costs.bound, expected);
+    }
+
+    #[test]
+    fn interintra_costs_match_decoder_blend_and_margins() {
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            check_interintra_parity(bit_depth);
+        }
+    }
+
+    fn check_interintra_parity(bit_depth: BitDepth) {
+        let (w_us, h_us) = (48usize, 32usize);
+        let shift = u32::from(bit_depth.bits()) - 8;
+        let mut rng = Rng::new(7);
+        let mut next = |from: u64, range: u64| ((from + rng.below(range)) << shift) as u16;
+        let luma: Vec<u16> = (0..w_us * h_us).map(|_| next(30, 180)).collect();
+        let mut tile = crate::encoder_syntax::Samples::with_luma(&luma, w_us, bit_depth);
+        let lambda = Lambda::from_qindex(140, bit_depth).unwrap();
+        let mut bits = InterIntraBlendBits {
+            flag_delta: 400,
+            modes: [128, 320, 480, 640],
+            wedge_off: 160,
+            wedge_on: 700,
+            wedge: [1536; 68],
+        };
+        bits.wedge[17] = 256;
+        let recon: Vec<u16> = (0..w_us * h_us)
+            .map(|i| (((i / w_us) * 13 + (i % w_us) * 7 + 40) % 190) as u16)
+            .map(|v| v << shift)
+            .collect();
+        tile.write_plane(PlaneId::Y, &recon);
+        for (rect, avail_up, avail_left, enable_ibp) in [
+            ((16usize, 8usize, 8usize, 8usize), true, true, false),
+            ((16, 8, 16, 8), true, false, true),
+            ((8, 8, 8, 16), false, true, true),
+            ((8, 8, 16, 16), true, true, true),
+        ] {
+            let (left, top, w, h) = rect;
+            let p1: Vec<u16> = (0..w * h).map(|_| next(40, 160)).collect();
+            let rect_size = IntraRectBlockSize::new(w.ilog2() as u8, h.ilog2() as u8).unwrap();
+            let ii_weights = |mode: usize, index: u8| -> Vec<i64> {
+                if let Some(masks) = wedge_masks(crate::test_simd_backend(), (w, h))
+                    && mode >= 4
+                {
+                    let len = w * h;
+                    return masks.samples[usize::from(index) * len..(usize::from(index) + 1) * len]
+                        .iter()
+                        .map(|&m| i64::from(m))
+                        .collect();
+                }
+                if mode == 0 {
+                    return vec![32; w * h];
+                }
+                let masks = smooth_ii_masks((w, h)).unwrap();
+                masks.mode(mode).iter().map(|&m| i64::from(m)).collect()
+            };
+            let mut intra_bufs = Vec::new();
+            by_depth!(&mut tile, tile => {
+                let typed = |&s: &u16| ReconSample::try_from_u16(s).unwrap();
+                tile.compound.predictions[1] = p1.iter().map(typed).collect();
+                let mut edges_buf = CurrentFrameIntraEdges::default();
+                tile.workspace
+                    .intra_dc_edges_for_rect_into(PlaneId::Y, left, top, rect_size, &mut edges_buf)
+                    .unwrap();
+                let le = avail_left.then(|| edges_buf.left_samples()).flatten();
+                let ab = avail_up.then(|| edges_buf.above_samples()).flatten();
+                let dc_edges = IntraDcEdges::new(le, ab);
+                for mode in 0..4usize {
+                    let mut p0 = vec![Default::default(); w * h];
+                    match mode {
+                        0 if enable_ibp => predict_intra_ibp_dc_rect_into_with(
+                            tile.backend,
+                            bit_depth,
+                            rect_size,
+                            dc_edges,
+                            &mut p0,
+                            w,
+                        )
+                        .unwrap(),
+                        0 => p0.fill(
+                            predict_intra_dc_rect_value(
+                                tile.backend,
+                                bit_depth,
+                                rect_size,
+                                dc_edges,
+                            )
+                            .unwrap(),
+                        ),
+                        1 => {
+                            let mut fb = [Default::default(); 64];
+                            let edge = ab.unwrap_or_else(|| {
+                                fb[..w].fill(le.and_then(|s| s.first().copied()).unwrap());
+                                &fb[..w]
+                            });
+                            predict_intra_cardinal_directional_rect_into(
+                                tile.backend,
+                                bit_depth,
+                                rect_size,
+                                IntraCardinalDirection::Vertical,
+                                IntraDirectionalAngleEdges::above(edge),
+                                &mut p0,
+                                w,
+                            )
+                            .unwrap();
+                        }
+                        2 => {
+                            let mut fb = [Default::default(); 64];
+                            let edge = le.unwrap_or_else(|| {
+                                fb[..h].fill(ab.and_then(|s| s.first().copied()).unwrap());
+                                &fb[..h]
+                            });
+                            predict_intra_cardinal_directional_rect_into(
+                                tile.backend,
+                                bit_depth,
+                                rect_size,
+                                IntraCardinalDirection::Horizontal,
+                                IntraDirectionalAngleEdges::left(edge),
+                                &mut p0,
+                                w,
+                            )
+                            .unwrap();
+                        }
+                        _ => {
+                            let mut sl = [Default::default(); 65];
+                            let mut sa = [Default::default(); 65];
+                            if let Some(s) = le {
+                                sl[..h].copy_from_slice(&s[..h]);
+                                sl[h] = s[h - 1];
+                            } else {
+                                sl[..=h].fill(ab.unwrap()[0]);
+                            }
+                            if let Some(s) = ab {
+                                sa[..w].copy_from_slice(&s[..w]);
+                                sa[w] = s[w - 1];
+                            } else {
+                                sa[..=w].fill(le.unwrap()[0]);
+                            }
+                            predict_intra_smooth_rect_into_with(
+                                tile.backend,
+                                bit_depth,
+                                rect_size,
+                                IntraSmoothMode::Smooth,
+                                IntraSmoothEdges::new(&sl[..=h], &sa[..=w]),
+                                &mut p0,
+                                w,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    intra_bufs.push(p0.iter().map(|s| s.to_u16()).collect::<Vec<_>>());
+                }
+            });
+            let query = InterIntraQuery {
+                rect,
+                avail_up,
+                avail_left,
+                has_above_right: false,
+                has_below_left: false,
+                enable_ibp,
+                search_wedge: true,
+                reads_wedge: true,
+                sign_penalty: 128,
+                lambda,
+                bits,
+            };
+            let forced_costs = by_depth!(&mut tile, tile => {
+                tile.interintra_costs_from_p1(&query, true).unwrap()
+            });
+            let exact_score = |mode: usize, index: Option<u8>| -> i64 {
+                let mask = ii_weights(mode + usize::from(index.is_some()) * 4, index.unwrap_or(0));
+                let sse_q12: i64 = (0..w * h)
+                    .map(|i| {
+                        let (row, col) = (top + i / w, left + i % w);
+                        let src = i64::from(luma[row * w_us + col]);
+                        let blend = mask[i] * i64::from(intra_bufs[mode][i])
+                            + (64 - mask[i]) * i64::from(p1[i]);
+                        (64 * src - blend).pow(2)
+                    })
+                    .sum();
+                let delta = match index {
+                    None => bits.smooth_delta(mode, 128),
+                    Some(idx) => bits.wedge_delta(mode, idx, 128),
+                };
+                rd_ii_score(sse_q12, lambda, delta)
+            };
+            let best_smooth = (0..4usize)
+                .map(|m| (exact_score(m, None), m as u8))
+                .min()
+                .unwrap();
+            assert_eq!(forced_costs.best_smooth, Some(best_smooth), "{rect:?}");
+            if (w, h) == (8, 8) {
+                let best_wedge = (0..4usize)
+                    .flat_map(|m| (0..68u8).map(move |i| (exact_score(m, Some(i)), m as u8, i)))
+                    .min()
+                    .unwrap();
+                assert_eq!(forced_costs.best_wedge, Some(best_wedge), "{rect:?}");
+            } else if let Some((sc, m, idx)) = forced_costs.best_wedge {
+                assert_eq!(sc, exact_score(usize::from(m), Some(idx)), "{rect:?}");
+            }
+            let unforced_costs = by_depth!(&mut tile, tile => {
+                tile.interintra_costs_from_p1(&query, false).unwrap()
+            });
+            let dd: i64 = (0..w * h)
+                .map(|i| {
+                    let (row, col) = (top + i / w, left + i % w);
+                    (i64::from(luma[row * w_us + col]) - i64::from(p1[i])).pow(2)
+                })
+                .sum();
+            let plain_limit = (i128::from(4096 * dd) << 12).min(i128::from(i64::MAX)) as i64;
+            assert_eq!(
+                unforced_costs.best_smooth,
+                (best_smooth.0 < plain_limit).then_some(best_smooth)
+            );
+            if let Some((sc, m, idx)) = unforced_costs.best_wedge {
+                assert!(sc < plain_limit, "{rect:?} {sc} >= {plain_limit}");
+                assert_eq!(sc, exact_score(usize::from(m), Some(idx)), "{rect:?}");
             }
         }
     }

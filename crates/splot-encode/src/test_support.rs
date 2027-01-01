@@ -63,7 +63,7 @@ pub(crate) fn stripes(mode: IntraMode, angle_delta: i8) -> Vec<u16> {
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
-const TOOL_ROWS: [(&str, [&str; 5]); 74] = [
+const TOOL_ROWS: [(&str, [&str; 5]); 81] = [
     (
         "min_block_log2",
         ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
@@ -168,6 +168,13 @@ const TOOL_ROWS: [(&str, [&str; 5]); 74] = [
     ("mvd_tools", ["0,0,0"; 5]),
     ("compound_amvd", ["false"; 5]),
     ("tip_amvd", ["false"; 5]),
+    ("implicit_mask", ["false"; 5]),
+    ("jmvd_scales", ["1"; 5]),
+    ("same_ref_modes", ["false"; 5]),
+    ("interintra", ["false"; 5]),
+    ("interintra_search", ["0"; 5]),
+    ("warp_interintra", ["0"; 5]),
+    ("compound_local_warp", ["false"; 5]),
     ("interp_filter_search", ["0"; 5]),
     ("refinemv", ["false"; 5]),
     ("global_motion", ["0"; 5]),
@@ -184,7 +191,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 74] = [
 
 /// [`TOOL_ROWS`] overrides for preset 5 so Pass-1 p5 golden tests stay decoupled
 /// from production `PRESETS[5]` ladder tuning.
-const P5_TOOL_OVERRIDES: [(&str, &str); 40] = [
+const P5_TOOL_OVERRIDES: [(&str, &str); 47] = [
     ("min_block_log2", "2"),
     ("fast_partition", "0"),
     ("intra_gate", "255"),
@@ -220,6 +227,13 @@ const P5_TOOL_OVERRIDES: [(&str, &str); 40] = [
     ("mvd_tools", "0,0,0"),
     ("compound_amvd", "false"),
     ("tip_amvd", "false"),
+    ("implicit_mask", "false"),
+    ("jmvd_scales", "1"),
+    ("same_ref_modes", "false"),
+    ("interintra", "false"),
+    ("interintra_search", "0"),
+    ("warp_interintra", "0"),
+    ("compound_local_warp", "false"),
     ("interp_filter_search", "0"),
     ("refinemv", "false"),
     ("global_motion", "0"),

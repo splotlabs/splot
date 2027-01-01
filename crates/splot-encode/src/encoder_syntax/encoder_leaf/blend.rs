@@ -6,16 +6,164 @@
 //! `cwp_idx` (§ 5.20.7.6), gated by the decoder's own reads.
 
 use super::*;
+use crate::rd::row_costs;
 use splot_decode::codec_shared::prediction::inter::block::compound_path::{
     CWP_WEIGHTING_FACTOR, CompoundBlendInput, CompoundBlendToolConfig, CompoundCwpInput,
     compound_cwp_same_side, compound_cwp_signal_allowed, compound_group_idx_context,
     compound_reads_group_idx, wedge_bits,
 };
 use splot_decode::codec_shared::prediction::inter::block::warp::WEDGE_ANGLE_DIST_TO_INDEX;
+use splot_decode::codec_shared::tile_payload::TileCdfSubset;
 use splot_recon::InterIntraMode;
 
 pub use splot_decode::encoder_syntax::CompoundType;
 pub(crate) use splot_decode::encoder_syntax::MAX_CWP_NUM;
+
+/// Cached Q8 symbol bit deltas and costs for all inter-intra candidates of one block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct InterIntraBlendBits {
+    /// Q8 cost delta `cost(inter_intra = 1) - cost(inter_intra = 0)`.
+    pub(crate) flag_delta: i32,
+    /// Q8 symbol costs for `interintra_mode` in `0..4`.
+    pub(crate) modes: [u32; 4],
+    /// Q8 symbol cost of `wedge_interintra = 0` (`0` where block omits it).
+    pub(crate) wedge_off: u32,
+    /// Q8 symbol cost of `wedge_interintra = 1` (`0` where block omits it).
+    pub(crate) wedge_on: u32,
+    /// Q8 symbol costs of each `WedgeIndex` in `0..68`.
+    pub(crate) wedge: [u32; 68],
+}
+
+impl Default for InterIntraBlendBits {
+    fn default() -> Self {
+        Self {
+            flag_delta: 0,
+            modes: [0; 4],
+            wedge_off: 0,
+            wedge_on: 0,
+            wedge: [0; 68],
+        }
+    }
+}
+
+impl InterIntraBlendBits {
+    /// Q8 bit delta relative to the plain single-reference / warp candidate.
+    pub(crate) const fn smooth_delta(self, mode: usize, sign_penalty: u32) -> i32 {
+        self.flag_delta + sign_penalty as i32 + self.modes[mode] as i32 + self.wedge_off as i32
+    }
+
+    /// Q8 bit delta for wedge `index` (`sign = 0`) under `mode`.
+    pub(crate) const fn wedge_delta(self, mode: usize, index: u8, sign_penalty: u32) -> i32 {
+        self.flag_delta
+            + sign_penalty as i32
+            + self.modes[mode] as i32
+            + self.wedge_on as i32
+            + self.wedge[index as usize] as i32
+    }
+
+    /// Minimum Q8 bit delta across all 68 wedges under `mode`.
+    pub(crate) fn min_wedge_delta(self, mode: usize, sign_penalty: u32) -> i32 {
+        let min_idx = self.wedge.iter().copied().min().unwrap_or(0);
+        self.flag_delta
+            + sign_penalty as i32
+            + self.modes[mode] as i32
+            + self.wedge_on as i32
+            + min_idx as i32
+    }
+}
+
+/// Cached Q8 symbol bit costs for all candidate blends of one compound block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CompoundBlendBits {
+    /// Q8 bits for `COMPOUND_AVERAGE` with `cwp = 0`.
+    pub(crate) average: u32,
+    /// Q8 bits for `COMPOUND_AVERAGE` with `cwp` in `0..MAX_CWP_NUM`.
+    pub(crate) cwp: [u32; MAX_CWP_NUM as usize],
+    /// Q8 bits for `COMPOUND_DIFFWTD`.
+    pub(crate) diff: u32,
+    /// Q8 bits for each `WedgeIndex` in `0..68`.
+    pub(crate) wedge: [u32; 68],
+    /// Q8 bit delta `cost(use_optflow = 1) - cost(use_optflow = 0)` (`0` where omitted).
+    pub(crate) optflow_delta: i32,
+}
+
+impl Default for CompoundBlendBits {
+    fn default() -> Self {
+        Self {
+            average: 0,
+            cwp: [0; MAX_CWP_NUM as usize],
+            diff: 0,
+            wedge: [0; 68],
+            optflow_delta: 0,
+        }
+    }
+}
+
+impl CompoundBlendBits {
+    /// Q8 symbol bit cost of `blend`.
+    pub(crate) const fn cost(self, blend: CompoundType) -> u32 {
+        match blend {
+            CompoundType::Average { cwp } => {
+                if (cwp as usize) < self.cwp.len() {
+                    self.cwp[cwp as usize]
+                } else {
+                    self.average
+                }
+            }
+            CompoundType::DiffWeighted { .. } => self.diff,
+            CompoundType::Wedge { index, .. } => {
+                if (index as usize) < self.wedge.len() {
+                    self.wedge[index as usize]
+                } else {
+                    u32::MAX
+                }
+            }
+        }
+    }
+}
+
+fn wedge_index_costs(cdfs: &mut TileCdfSubset, prefix: u32) -> Result<[u32; 68]> {
+    let quad_costs = cdf_row_costs::<4>(cdfs, TileCdfSelector::WedgeQuad)?;
+    let mut angle_costs = [[0u32; QUAD_WEDGE_ANGLES as usize]; 4];
+    for (quad, row) in angle_costs.iter_mut().enumerate() {
+        *row = cdf_row_costs::<{ QUAD_WEDGE_ANGLES as usize }>(
+            cdfs,
+            TileCdfSelector::WedgeAngle { quad },
+        )?;
+    }
+    let dist1_costs = cdf_row_costs::<4>(cdfs, TileCdfSelector::WedgeDist1)?;
+    let dist2_costs = cdf_row_costs::<3>(cdfs, TileCdfSelector::WedgeDist2)?;
+    let mut wedge = [0u32; 68];
+    for (angle, row) in (0u8..).zip(WEDGE_ANGLE_DIST_TO_INDEX) {
+        let quad = usize::from(angle / QUAD_WEDGE_ANGLES);
+        let base =
+            prefix + quad_costs[quad] + angle_costs[quad][usize::from(angle % QUAD_WEDGE_ANGLES)];
+        let dist2 = angle >= H_WEDGE_ANGLES || matches!(angle, WEDGE_90 | WEDGE_0);
+        for (dist, &entry) in row.iter().enumerate() {
+            if let Ok(index) = usize::try_from(entry) {
+                let dist_cost = if dist2 {
+                    dist2_costs[dist - 1]
+                } else {
+                    dist1_costs[dist]
+                };
+                wedge[index] = base + dist_cost;
+            }
+        }
+    }
+    Ok(wedge)
+}
+
+fn cdf_row_costs<const N: usize>(
+    cdfs: &mut TileCdfSubset,
+    selector: TileCdfSelector,
+) -> Result<[u32; N]> {
+    let row = cdfs.row_mut(selector).map_err(|_| invalid_type())?;
+    let mut out = [0u32; N];
+    for (dst, bits) in out.iter_mut().zip(row_costs(row)) {
+        *dst = bits.0.min(u64::from(u32::MAX)) as u32;
+    }
+    Ok(out)
+}
 
 /// The compound type syntax the decoder reads for one compound block.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -75,6 +223,11 @@ impl EncoderInterTile {
     /// Whether the sequence enables `cwp_idx` or masked compound.
     pub(super) const fn codes_compound_types(&self) -> bool {
         self.blend_tools.0
+    }
+
+    /// Whether the sequence enables `enable_imp_msk_bld`.
+    pub(crate) const fn implicit_mask(&self) -> bool {
+        self.blend_tools.1
     }
 
     /// The `COMPOUND_AVERAGE` blend of the sequence (§ 7.13.3.14).
@@ -212,6 +365,84 @@ impl EncoderInterTile {
         }
         Ok(out)
     }
+
+    /// Q8 symbol bit cost of `compound`'s blend under `reads` without mutating `cdfs`.
+    #[cfg(test)]
+    pub(crate) fn compound_type_bits(
+        &self,
+        cdfs: &mut TileCdfSubset,
+        compound: EncoderCompoundMotion,
+        reads: CompoundTypeReads,
+    ) -> Result<crate::rd::Bits> {
+        let mut bits = crate::rd::Bits::default();
+        for (selector, value) in self.compound_type_symbols(compound, reads)? {
+            bits = match selector {
+                Some(selector) => {
+                    let row = cdfs.row_mut(selector).map_err(|_| invalid_type())?;
+                    bits + crate::rd::symbol_cost(row, usize::from(value))
+                }
+                None => bits + crate::rd::Bits::whole(1),
+            };
+        }
+        Ok(bits)
+    }
+
+    /// Cached Q8 symbol bit costs of all blend candidates under `reads` without
+    /// heap allocation or mutating `cdfs`.
+    pub(crate) fn compound_blend_bits(
+        &self,
+        cdfs: &mut TileCdfSubset,
+        reads: CompoundTypeReads,
+        optflow_ctx: Option<usize>,
+    ) -> Result<CompoundBlendBits> {
+        let optflow_delta = match optflow_ctx {
+            Some(ctx) => {
+                let [off, on] = cdf_row_costs::<2>(cdfs, TileCdfSelector::UseOptflow { ctx })?;
+                on as i32 - off as i32
+            }
+            None => 0,
+        };
+        if !self.codes_compound_types() {
+            return Ok(CompoundBlendBits {
+                optflow_delta,
+                ..CompoundBlendBits::default()
+            });
+        }
+        let group = match reads.group_idx_ctx {
+            Some(ctx) => cdf_row_costs::<2>(cdfs, TileCdfSelector::CompGroupIdx { ctx })?,
+            None => [0, 0],
+        };
+        let mut cwp = [group[0]; MAX_CWP_NUM as usize];
+        if reads.cwp_same_side.is_some() {
+            let mut prefix = group[0];
+            for idx in 0..usize::from(MAX_CWP_NUM - 1) {
+                let [stop, cont] = cdf_row_costs::<2>(cdfs, TileCdfSelector::CwpIdx { idx })?;
+                cwp[idx] = prefix + stop;
+                prefix += cont;
+            }
+            cwp[usize::from(MAX_CWP_NUM) - 1] = prefix;
+        }
+        let mut diff = 0u32;
+        let mut wedge = [0u32; 68];
+        if reads.group_idx_ctx.is_some() {
+            let type_costs = if reads.wedge {
+                cdf_row_costs::<2>(cdfs, TileCdfSelector::CompoundType)?
+            } else {
+                [0, 0]
+            };
+            diff = group[1] + type_costs[1] + 256;
+            if reads.wedge {
+                wedge = wedge_index_costs(cdfs, group[1] + type_costs[0] + 256)?;
+            }
+        }
+        Ok(CompoundBlendBits {
+            average: cwp[0],
+            cwp,
+            diff,
+            wedge,
+            optflow_delta,
+        })
+    }
 }
 
 impl EncoderInterTile {
@@ -228,6 +459,65 @@ impl EncoderInterTile {
             .is_some_and(|modes| modes[splot_core::headers::frame::INTERINTRA]);
         let reads = enabled && b_size >= super::BLOCK_8X8 && n4w.max(n4h) <= super::CHUNK_64_N4;
         (reads, reads && super::WEDGE_USED_BY_BSIZE[b_size])
+    }
+
+    /// Whether a `WARPMV` candidate at `frontier` reads `warp_inter_intra`,
+    /// and whether it reads `wedge_interintra` (§ 5.20.7.15).
+    pub(crate) fn warp_interintra_reads(frontier: &DecodeBlockFrontier) -> (bool, bool) {
+        let (n4w, n4h) = block_size4(frontier);
+        let b_size = frontier.b_size.index();
+        let reads = n4w >= 2 && n4h >= 2 && n4w.max(n4h) <= super::CHUNK_64_N4;
+        (reads, reads && super::WEDGE_USED_BY_BSIZE[b_size])
+    }
+
+    /// Cached Q8 symbol bit costs of all inter-intra candidates at `frontier`
+    /// without heap allocation or mutating `cdfs`.
+    pub(crate) fn interintra_blend_bits(
+        &self,
+        cdfs: &mut TileCdfSubset,
+        frontier: &DecodeBlockFrontier,
+        is_warp: bool,
+        search_wedge: bool,
+    ) -> Result<Option<(InterIntraBlendBits, bool)>> {
+        let (reads, reads_wedge) = if is_warp {
+            Self::warp_interintra_reads(frontier)
+        } else {
+            self.interintra_reads(frontier)
+        };
+        if !reads {
+            return Ok(None);
+        }
+        let bsize_group = usize::from(super::SIZE_GROUP_LOOKUP[frontier.b_size.index()]);
+        let flag = cdf_row_costs::<2>(
+            cdfs,
+            if is_warp {
+                TileCdfSelector::WarpInterIntra { bsize_group }
+            } else {
+                TileCdfSelector::InterIntra { bsize_group }
+            },
+        )?;
+        let modes = cdf_row_costs::<4>(cdfs, TileCdfSelector::InterIntraMode { bsize_group })?;
+        let (wedge_off, wedge_on, wedge) = if reads_wedge {
+            let [off, on] = cdf_row_costs::<2>(cdfs, TileCdfSelector::WedgeInterIntra)?;
+            let wedge = if search_wedge {
+                wedge_index_costs(cdfs, 0)?
+            } else {
+                [0; 68]
+            };
+            (off, on, wedge)
+        } else {
+            (0, 0, [0; 68])
+        };
+        Ok(Some((
+            InterIntraBlendBits {
+                flag_delta: flag[1] as i32 - flag[0] as i32,
+                modes,
+                wedge_off,
+                wedge_on,
+                wedge,
+            },
+            reads_wedge,
+        )))
     }
 
     /// Pushes the `inter_intra`, `interintra_mode`, `wedge_interintra` and

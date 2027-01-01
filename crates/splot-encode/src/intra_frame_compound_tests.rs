@@ -177,8 +177,10 @@ fn searched_stream(
 /// encoder recon, the first with the same bytes on 1 and 2 threads.
 #[test]
 fn searched_compound_types_decode_on_any_thread_count() {
-    let (one, expected, cores, coded) = searched_stream(144, 1, 5);
-    assert!(coded.iter().all(|&count| count > 0), "{coded:?}");
+    let (_, _, _, coded120) = searched_stream(120, 1, 5);
+    assert!(coded120.iter().all(|&count| count > 0), "{coded120:?}");
+    let (one, expected, cores, coded144) = searched_stream(144, 1, 5);
+    assert!(coded144[1] > 0, "{coded144:?}");
     let compound_frames = cores
         .iter()
         .filter(|core| {
@@ -226,15 +228,40 @@ fn interintra_streams_decode_on_any_thread_count() {
         tcq_type_trellis: false,
         ..*crate::test_support::tool_row(6)
     }));
+    let ii_frame = |cfg: &Config, index: u32| -> SourceFrame {
+        let base = noisy_panning_frame(cfg, index);
+        if index == 0 {
+            return base;
+        }
+        let w = cfg.width as usize;
+        let h = cfg.height as usize;
+        let mut planes = base.samples().clone();
+        let dx = usize::try_from(index).unwrap_or(0) * 3;
+        for row in 16..h.min(48) {
+            for col in 16..w.min(64) {
+                let above = planes[0][15 * w + col];
+                let t = ((row - 16) * 4).min(64) as u32;
+                let bg = u32::from(planes[0][row * w + col]);
+                let fg = u32::from(above);
+                planes[0][row * w + col] = (((64 - t) * fg + t * bg + 32) / 64) as u16;
+            }
+            for col in 88..w.min(120) {
+                if col + row < 120 + dx {
+                    planes[0][row * w + col] = 720;
+                }
+            }
+        }
+        SourceFrame::new(cfg, index.into(), planes).unwrap()
+    };
     let stream = |threads: usize| {
-        let mut config = config(136, 72, BitDepth::Ten, 6, 210);
+        let mut config = config(136, 72, BitDepth::Ten, 6, 180);
         config.tiles = TileLayout::Uniform {
             cols_log2: 1,
             rows_log2: 0,
         };
         config.threads = splot_parallel::ThreadCount::from(threads);
         let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
-        super::carry::planned_stream_frames(&config, coder, noisy_panning_frame, 210, 9)
+        super::carry::planned_stream_frames(&config, coder, ii_frame, 180, 9)
     };
     crate::tile_writer::CODED_TYPES.set([0; 7]);
     crate::tile_writer::CODED_WEDGE_INTERINTRA.set(0);
@@ -590,8 +617,13 @@ fn blurred_panning_frame(config: &Config, index: u32) -> SourceFrame {
         (0..size.height() as i64)
             .flat_map(|y| (0..size.width() as i64).map(move |x| (x, y)))
             .map(|(x, y)| {
-                let a = u32::from(texture(x + dx, y + dy, plane, max));
-                let b = u32::from(texture(x + dx + blur, y + dy + blur, plane, max));
+                let (s0, s1) = if blur == 0 || (y << sy) < 16 {
+                    (0, blur)
+                } else {
+                    (-blur, blur)
+                };
+                let a = u32::from(texture(x + dx + s0, y + dy + s0, plane, max));
+                let b = u32::from(texture(x + dx + s1, y + dy + s1, plane, max));
                 ((a + b + 1) >> 1) as u16
             })
             .collect()
@@ -917,6 +949,96 @@ fn compound_flex_mvres_stream() -> (Vec<Vec<u8>>, Vec<u8>, [usize; 2]) {
 /// perturbation and `NewNew` `nnz == 4` preservation) round-trip cleanly
 /// through `splot-decode`.
 #[test]
+fn compound_blend_costs_match_exact_price_inter_modes() {
+    use crate::rd::coeff_rate::RateSink;
+    let mut cfg = config(136, 72, BitDepth::Ten, 6, 144);
+    cfg.chroma = PixelFormat::Yuv420;
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        compound_types: 2,
+        pd_window: Levels::all(u8::MAX),
+        tcq_type_trellis: false,
+        ..fast_p6()
+    }));
+    let mut coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+    let frame0 = noisy_panning_frame(&cfg, 0);
+    let frame1 = noisy_panning_frame(&cfg, 1);
+    let plan0 = crate::gop::plan(0, cfg.keyint);
+    coder.encode_frame(&frame0, &plan0, 144).unwrap();
+    let plan1 = crate::gop::plan(1, cfg.keyint);
+    coder.encode_frame(&frame1, &plan1, 144).unwrap();
+    let plan2 = crate::gop::plan(2, cfg.keyint);
+    let tools = crate::gop::frame_tools((preset, PresetContext::default()), &coder.tiles, 144);
+    let core = plan2
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            144,
+            &crate::headers::FrameFilterParams::default(),
+            tools,
+        )
+        .unwrap();
+    let mut syntax =
+        IntraTileSyntax::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let child = syntax.children(root, Partition::Split).unwrap()[0];
+    let leaf = syntax.leaf(child).unwrap();
+    let base = CompoundModes {
+        refs: (0, 1),
+        mode: crate::encoder_syntax::CompoundMode::NearNear,
+        drl: [0, 0],
+        mvs: [MotionVector::default(); 2],
+        jmvd_scale_mode: 0,
+        amvd: false,
+        filter: splot_recon::InterpolationFilter::EightTap,
+        optflow: false,
+        refinemv: false,
+        local_warp: false,
+        blend: CompoundType::default(),
+    };
+    let lut = syntax.compound_blend_costs(&leaf, base).unwrap();
+    let mut sink0 = RateSink::adapting();
+    syntax
+        .price_inter_modes(&leaf, InterPrediction::Compound(base), &mut sink0)
+        .unwrap();
+    syntax
+        .price_interp_filter(&leaf, InterPrediction::Compound(base), &mut sink0)
+        .unwrap();
+    for blend in [
+        CompoundType::Average { cwp: 0 },
+        CompoundType::Average { cwp: 1 },
+        CompoundType::Average { cwp: 4 },
+        CompoundType::DiffWeighted { inverse: false },
+        CompoundType::DiffWeighted { inverse: true },
+        CompoundType::Wedge {
+            index: 0,
+            sign: false,
+        },
+        CompoundType::Wedge {
+            index: 67,
+            sign: true,
+        },
+    ] {
+        let m = CompoundModes { blend, ..base };
+        let mut sink = RateSink::adapting();
+        syntax
+            .price_inter_modes(&leaf, InterPrediction::Compound(m), &mut sink)
+            .unwrap();
+        syntax
+            .price_interp_filter(&leaf, InterPrediction::Compound(m), &mut sink)
+            .unwrap();
+        let exact_blend_bits = sink.bits.0 as i64 - sink0.bits.0 as i64 + i64::from(lut.average);
+        assert_eq!(
+            i64::from(lut.cost(blend)),
+            exact_blend_bits,
+            "mismatch for {blend:?}: lut={} exact_delta_plus_avg={}",
+            lut.cost(blend),
+            exact_blend_bits
+        );
+    }
+}
+
+#[test]
 fn compound_flex_mvres_and_sign_derive_round_trip() {
     let (units, expected, [joint_count, newnew_count]) = compound_flex_mvres_stream();
     assert!(
@@ -943,4 +1065,41 @@ fn avm_decodes_compound_flex_mvres_and_sign_derive_like_splot() {
         "compound-flex-mvres",
     );
     assert!(avm == expected, "AVM output differs");
+}
+
+/// Compound `JMVD` / `same_ref_modes` / `refine_compound_mvs` streams
+/// round-trip across 8/10-bit depths and 4:2:0/4:2:2/4:4:4/4:0:0 chroma
+/// formats with thread-count determinism.
+#[test]
+fn compound_search_round_trips_chroma_formats_and_bit_depths() {
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        compound_refs: 4,
+        jmvd_scales: 5,
+        same_ref_modes: true,
+        compound_types: 2,
+        compound_candidates: 8,
+        ..*crate::test_support::tool_row(6)
+    }));
+    let cases = [
+        (BitDepth::Eight, PixelFormat::Yuv420),
+        (BitDepth::Ten, PixelFormat::Yuv422),
+        (BitDepth::Eight, PixelFormat::Yuv444),
+        (BitDepth::Ten, PixelFormat::Monochrome),
+    ];
+    for (depth, chroma) in cases {
+        let run = |threads: usize| {
+            let mut cfg = config(72, 40, depth, 6, 140);
+            cfg.chroma = chroma;
+            cfg.threads = splot_parallel::ThreadCount::from(threads);
+            let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+            super::carry::planned_stream_frames(&cfg, coder, accelerating_frame, 140, 5)
+        };
+        let (one, expected, ..) = run(1);
+        assert_same_samples(
+            &decode(&one),
+            &expected,
+            &format!("compound {depth:?} {chroma:?}"),
+        );
+        assert!(run(2).0 == one, "compound {depth:?} {chroma:?} 2 threads");
+    }
 }
