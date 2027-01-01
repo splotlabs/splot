@@ -509,51 +509,156 @@ pub(super) fn try_intrabc_leaf(
     let rect = leaf_rect(leaf)?;
     let (_, _, w, h) = rect;
     let area = (w * h) as u64;
-    if inputs.level >= 2
-        && if syntax.inter_frame() {
-            w.min(h) > 32 || best_satd == 0
-        } else {
-            best_satd == 0
-        }
-    {
+    if inputs.level >= 2 && best_satd == 0 {
         return Ok(None);
     }
-    let Some(checker) = syntax.intrabc_checker(leaf) else {
+    let small = inputs.preset.intrabc_small;
+    let force_integer_mv = syntax.intrabc_force_integer_mv();
+    let morph_coded = syntax.intrabc_morph_coded();
+    let avail = (
+        leaf.row4() > syntax.tile_ranges().0.start,
+        leaf.col4() > syntax.tile_ranges().1.start,
+    );
+    let bd = coder.bit_depth;
+    let bd_shift = 2 * u32::from(bd.bits() - 8);
+    let tol_bd = area << bd_shift;
+    let lambda = coder.lambda;
+    let refs = if syntax.intrabc_allowed(leaf) {
+        syntax.intrabc_stack(leaf)?
+    } else {
+        return Ok(None);
+    };
+
+    let Some((samples, checker)) = syntax.intrabc_samples_and_checker(leaf) else {
         return Ok(None);
     };
     let valid = |[row, col]: [i32; 2]| checker.valid(MotionVector { row, col });
-    let small = inputs.preset.intrabc_small;
-    let copy = syntax
-        .samples
-        .bv_search(search, rect, &valid, small, None)?;
-    let Some(([row, col], sse)) = copy else {
+
+    let mut best = if inputs.level >= 2 {
+        samples.bv_search(search, rect, &valid, small, None)?
+    } else {
+        let seeds = samples.bv_candidates(
+            search,
+            rect,
+            &valid,
+            (small, 4, force_integer_mv),
+            (&refs, lambda),
+            tol_bd,
+        )?;
+        let mut best = seeds.first().copied();
+        if best.is_none_or(|(_, s)| s > tol_bd)
+            && (small || (w >= 8 && h >= 8))
+            && let Some(step) =
+                samples.bv_step_search(search, rect, &valid, (&refs, lambda), best.map(|s| s.0))?
+        {
+            let step_better = best.is_none_or(|(bmv, bsse)| {
+                crate::intrabc::approx_bv_rd(step.0, step.1, &refs, lambda)
+                    < crate::intrabc::approx_bv_rd(bmv, bsse, &refs, lambda)
+            });
+            if step_better {
+                best = Some(step);
+            }
+        }
+        best
+    };
+    if inputs.preset.intrabc_subpel
+        && !force_integer_mv
+        && inputs.level <= 1
+        && area <= 4096
+        && let Some(b) = best
+        && b.1 > 0
+    {
+        best = Some(samples.bv_refine_rd(
+            rect,
+            &valid,
+            b,
+            Some((&refs, lambda, Bits::whole(1))),
+            1,
+        )?);
+    }
+
+    let mut chosen = best.map(|(mv, sse)| (mv, sse, false));
+    if inputs.preset.intrabc_morph && morph_coded && chosen.is_none_or(|(_, s, _)| s > 0) {
+        let morph_valid = |[row, col]: [i32; 2]| valid([row, col]) && valid([row - 8, col - 8]);
+        let mut morph_probes = [None; 2];
+        let mut np = 0usize;
+        if let Some((mv, _, _)) = chosen
+            && morph_valid(mv)
+        {
+            morph_probes[np] = Some(mv);
+            np += 1;
+        }
+        if chosen.is_none_or(|(_, s, _)| s > tol_bd)
+            && let Some((mv, _)) =
+                samples.bv_search_morph(search, rect, &morph_valid, small, Some((&refs, lambda)))?
+            && !morph_probes[..np].contains(&Some(mv))
+        {
+            morph_probes[np] = Some(mv);
+            np += 1;
+        }
+        for mv in morph_probes[..np].iter().flatten().copied() {
+            if let Some(cand) = samples.bv_morph_eval(rect, mv, avail)?
+                && cand.passes_gate(bd, lambda)
+            {
+                let mj = RdCost {
+                    distortion: cand.morph_sse,
+                    rate: Bits::whole(2),
+                }
+                .cost(lambda)
+                    + crate::intrabc::approx_bv_rd(cand.bv, 0, &refs, lambda);
+                let beats = chosen.is_none_or(|(cmv, csse, cmorph)| {
+                    let cj = crate::intrabc::approx_bv_rd(cmv, csse, &refs, lambda)
+                        + if cmorph {
+                            RdCost {
+                                distortion: 0,
+                                rate: Bits::whole(2),
+                            }
+                            .cost(lambda)
+                        } else {
+                            0
+                        };
+                    mj < cj
+                });
+                if beats {
+                    chosen = Some((cand.bv, cand.morph_sse, true));
+                }
+            }
+        }
+    }
+
+    let Some(([row, col], eff_sse, morph)) = chosen else {
         return Ok(None);
     };
-    if !(sse == 0
-        || (sse <= area * 8 && sse.saturating_mul(32) < best_satd.saturating_mul(best_satd)))
-    {
+    let bv = MotionVector { row, col };
+    let drl = crate::intrabc::nearest_drl(bv, &refs);
+    let bvd_bits = refs
+        .get(drl)
+        .map_or(8, |&r| crate::intrabc::approx_bvd_bits(bv, r));
+    let frac_bit = u32::from((bv.row | bv.col) & 7 != 0);
+    let morph_bits = if morph { 2 } else { 0 };
+    let ibc_rate = Bits::whole(bvd_bits + (drl as u32) * 2 + 2 + frac_bit + morph_bits);
+    let ibc_cost = RdCost {
+        distortion: eff_sse,
+        rate: ibc_rate,
+    };
+    let j_intra_est = if best_satd == u64::MAX {
+        RdCost {
+            distortion: area.saturating_mul(64 << bd_shift),
+            rate: Bits::whole(8),
+        }
+        .cost(lambda)
+    } else {
+        RdCost {
+            distortion: lambda.residual_estimate(best_satd, (w as u32, h as u32)),
+            rate: Bits::whole(4),
+        }
+        .cost(lambda)
+    };
+    if !(eff_sse == 0 || ibc_cost.cost(lambda) < j_intra_est) {
         return Ok(None);
     }
-    let bv = MotionVector { row, col };
-    let refs = syntax.intrabc_stack(leaf)?;
-    let distance =
-        |r: &MotionVector| (bv.row - r.row).unsigned_abs() + (bv.col - r.col).unsigned_abs();
-    let drl = (0..refs.len())
-        .min_by_key(|&i| distance(&refs[i]))
-        .unwrap_or(0);
-    let ibc = LeafChoice::intrabc(IntrabcModes {
-        bv,
-        drl,
-        morph: false,
-    });
-    Ok(Some((
-        ibc,
-        RdCost {
-            distortion: sse,
-            rate: Bits::whole(8),
-        },
-        sse,
-    )))
+    let ibc = LeafChoice::intrabc(IntrabcModes { bv, drl, morph });
+    Ok(Some((ibc, ibc_cost, eff_sse)))
 }
 
 #[inline(never)]

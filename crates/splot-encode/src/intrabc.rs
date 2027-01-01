@@ -5,6 +5,8 @@
 //! source finds earlier copies of a leaf, and a +-4 sample search refines
 //! the closest one.
 
+pub(crate) mod morph;
+
 use std::sync::OnceLock;
 
 use crate::encoder_syntax::{
@@ -23,7 +25,7 @@ use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::{LeafChoice, Result};
 use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::IntrabcRefMvs;
-use splot_recon::ReconSample;
+use splot_recon::{BitDepth, ReconSample};
 
 /// The side of the hashed blocks.
 const SIDE: usize = 8;
@@ -285,14 +287,14 @@ impl BvSearch {
         }
     }
 
-    fn scan_chain_rd(
+    fn scan_chain_with(
         prev: &[u32],
         cols: usize,
         (ax, ay): (usize, usize),
         (max_scan, max_cand, min_score): (usize, usize, u128),
-        cost: &impl Fn(i64, i64) -> Option<([i32; 2], u64)>,
-        score: &impl Fn([i32; 2], u64) -> u128,
-        best: &mut Option<([i32; 2], u64, u128)>,
+        cost: &dyn Fn(i64, i64) -> Option<([i32; 2], u64)>,
+        score: &dyn Fn([i32; 2], u64) -> u128,
+        on_hit: &mut dyn FnMut([i32; 2], u64, u128) -> bool,
     ) -> bool {
         let Some(&start) = prev.get(ay * cols + ax) else {
             return false;
@@ -309,11 +311,8 @@ impl BvSearch {
                 continue;
             };
             let rd = score(mv, sse);
-            if best.is_none_or(|(_, _, best_rd)| rd < best_rd) {
-                *best = Some((mv, sse, rd));
-                if rd <= min_score {
-                    return true;
-                }
+            if on_hit(mv, sse, rd) && rd <= min_score {
+                return true;
             }
             priced += 1;
             if priced == max_cand {
@@ -321,6 +320,33 @@ impl BvSearch {
             }
         }
         false
+    }
+
+    fn scan_chain_rd(
+        prev: &[u32],
+        cols: usize,
+        (ax, ay): (usize, usize),
+        limits: (usize, usize, u128),
+        cost: &dyn Fn(i64, i64) -> Option<([i32; 2], u64)>,
+        score: &dyn Fn([i32; 2], u64) -> u128,
+        best: &mut Option<([i32; 2], u64, u128)>,
+    ) -> bool {
+        Self::scan_chain_with(
+            prev,
+            cols,
+            (ax, ay),
+            limits,
+            cost,
+            score,
+            &mut |mv, sse, rd| {
+                if best.is_none_or(|(_, _, best_rd)| rd < best_rd) {
+                    *best = Some((mv, sse, rd));
+                    true
+                } else {
+                    false
+                }
+            },
+        )
     }
 
     /// Whether a hashed block of the luma rectangle has two sample values.
@@ -600,10 +626,215 @@ impl BvSearch {
         ))
     }
 
-    /// Searches the DC-invariant gradient hash chain for a brightness-shifted
-    /// copy of `(x, y, w, h)` for § 7.13.3.26 `morph_pred`, scored by
-    /// mean-removed squared error.
-    pub(crate) fn search_morph<T: ReconSample>(
+    /// Multi-seed whole-sample search collecting up to `max_seeds` distinct-region
+    /// candidates across spatial/BVP seeds, exact hashes, shifted/gradient fallbacks,
+    /// and a compact `+-2` diamond polish of the top seeds.
+    pub(crate) fn search_candidates<T: ReconSample>(
+        &self,
+        (luma, stride): (&[T], usize),
+        (x, y, w, h): (usize, usize, usize, usize),
+        valid: &dyn Fn([i32; 2]) -> bool,
+        (small, max_seeds, force_integer_mv): (bool, usize, bool),
+        (refs, lambda, shift): (&[MotionVector], Lambda, u32),
+        tol_bd: u64,
+    ) -> Vec<([i32; 2], u64)> {
+        if (w < SIDE || h < SIDE) && !small {
+            return Vec::new();
+        }
+        let min_score = RdCost {
+            distortion: 0,
+            rate: Bits::whole(4),
+        }
+        .cost(lambda);
+        let score = |mv, sse| approx_bv_rd(mv, sse, refs, lambda);
+        let cost = |dy: i64, dx: i64| {
+            copy_cost(self.backend, (luma, stride), (x, y, w, h), valid, (dy, dx))
+        };
+        let mut pool = SeedPool::new(max_seeds);
+        let _ = force_integer_mv;
+        let ref_sse_cap = ((w * h) as u64).saturating_mul(256 << (shift.saturating_sub(4) * 2));
+        for &r in refs.iter().take(8) {
+            let whole = lower_whole_pel(r);
+            if let Some((mv, sse)) = cost(i64::from(whole[0] / 8), i64::from(whole[1] / 8))
+                && sse <= ref_sse_cap
+            {
+                pool.push(mv, sse, score(mv, sse));
+            }
+        }
+        let max_coarse_sse = ((w * h) as u64).saturating_mul(256 << (shift.saturating_sub(4) * 2));
+        let collect_exact = |pool: &mut SeedPool,
+                             prev: &[u32],
+                             cols: usize,
+                             rows: usize,
+                             (ox, oy): (usize, usize),
+                             is_small: bool,
+                             limits: (usize, usize, u128),
+                             sse_cap: u64| {
+            let (ax, ay) = (x + ox, y + oy);
+            if ax >= cols || ay >= rows || self.is_uniform((luma, stride), (ax, ay), is_small) {
+                return false;
+            }
+            Self::scan_chain_with(
+                prev,
+                cols,
+                (ax, ay),
+                limits,
+                &cost,
+                &score,
+                &mut |mv, sse, rd| {
+                    if sse <= sse_cap {
+                        pool.push(mv, sse, rd);
+                    }
+                    pool.is_saturated_exact()
+                },
+            )
+        };
+        if w < SIDE || h < SIDE {
+            let prev4 = self.ensure_prev4(luma, stride);
+            if w >= SMALL_SIDE && h >= SMALL_SIDE {
+                for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
+                    for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
+                        if collect_exact(
+                            &mut pool,
+                            prev4,
+                            self.columns4,
+                            self.rows4,
+                            (ox, oy),
+                            true,
+                            (MAX_SCAN, MAX_CANDIDATES, min_score),
+                            u64::MAX,
+                        ) {
+                            return pool.into_vec();
+                        }
+                    }
+                }
+            }
+            let (ax, ay) = (x & !(SIDE - 1), y & !(SIDE - 1));
+            if ax < self.columns && ay < self.rows {
+                Self::scan_chain_with(
+                    &self.prev,
+                    self.columns,
+                    (ax, ay),
+                    (MAX_SCAN, MAX_CANDIDATES, min_score),
+                    &cost,
+                    &score,
+                    &mut |mv, sse, rd| {
+                        pool.push(mv, sse, rd);
+                        pool.is_saturated_exact()
+                    },
+                );
+            }
+            if pool.best_sse().is_none_or(|s| s > tol_bd) && w >= SMALL_SIDE && h >= SMALL_SIDE {
+                let prev4_q = self.ensure_shifted::<_, SMALL_SIDE, false>(luma, stride, shift);
+                for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
+                    for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
+                        if collect_exact(
+                            &mut pool,
+                            prev4_q,
+                            self.columns4,
+                            self.rows4,
+                            (ox, oy),
+                            true,
+                            (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
+                            max_coarse_sse,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                if pool.best_sse().is_none_or(|s| s > tol_bd) {
+                    let prev4_g = self.ensure_shifted::<_, SMALL_SIDE, true>(luma, stride, shift);
+                    for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
+                        for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
+                            if collect_exact(
+                                &mut pool,
+                                prev4_g,
+                                self.columns4,
+                                self.rows4,
+                                (ox, oy),
+                                true,
+                                (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
+                                max_coarse_sse,
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if x < self.columns && y < self.rows {
+            let exact_done = collect_exact(
+                &mut pool,
+                &self.prev,
+                self.columns,
+                self.rows,
+                (0, 0),
+                false,
+                (MAX_SCAN, MAX_CANDIDATES, min_score),
+                u64::MAX,
+            );
+            if !exact_done
+                && (w > SIDE || h > SIDE || self.is_uniform((luma, stride), (x, y), false))
+            {
+                let probes = hash_probes(w, h);
+                for &(ox, oy) in &probes {
+                    if ox + SIDE <= w
+                        && oy + SIDE <= h
+                        && collect_exact(
+                            &mut pool,
+                            &self.prev,
+                            self.columns,
+                            self.rows,
+                            (ox, oy),
+                            false,
+                            (SUB_MAX_SCAN, SUB_MAX_CANDIDATES, min_score),
+                            u64::MAX,
+                        )
+                    {
+                        break;
+                    }
+                }
+            }
+            if pool.best_sse().is_none_or(|s| s > tol_bd) {
+                let prev8_q = self.ensure_shifted::<_, SIDE, false>(luma, stride, shift);
+                collect_exact(
+                    &mut pool,
+                    prev8_q,
+                    self.columns,
+                    self.rows,
+                    (0, 0),
+                    false,
+                    (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
+                    max_coarse_sse,
+                );
+                if pool.best_sse().is_none_or(|s| s > tol_bd) {
+                    let prev8_g = self.ensure_shifted::<_, SIDE, true>(luma, stride, shift);
+                    collect_exact(
+                        &mut pool,
+                        prev8_g,
+                        self.columns,
+                        self.rows,
+                        (0, 0),
+                        false,
+                        (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
+                        max_coarse_sse,
+                    );
+                }
+            }
+        }
+        pool.polish_diamond(&cost, &score);
+        if let Some((best_mv, best_sse)) = pool.best()
+            && best_sse > 0
+        {
+            let refined = refine_rd((best_mv, best_sse), min_score, cost, score);
+            pool.push(refined.0, refined.1, score(refined.0, refined.1));
+        }
+        pool.into_vec()
+    }
+
+    /// Searches the DC-invariant gradient hash chain returning up to 2
+    /// distinct-region brightness-shifted copies for § 7.13.3.26 `morph_pred`.
+    pub(crate) fn search_morph_candidates<T: ReconSample>(
         &self,
         (luma, stride): (&[T], usize),
         (x, y, w, h): (usize, usize, usize, usize),
@@ -611,11 +842,11 @@ impl BvSearch {
         small: bool,
         shift: u32,
         price: Option<(&[MotionVector], Lambda)>,
-    ) -> Option<([i32; 2], u64)> {
+    ) -> Vec<([i32; 2], u64)> {
         let is_small = w < SIDE || h < SIDE;
         let side = if is_small { SMALL_SIDE } else { SIDE };
         if (is_small && !small) || w < side || h < side {
-            return None;
+            return Vec::new();
         }
         let min_score = price.map_or(0, |(_, l)| {
             RdCost {
@@ -641,7 +872,7 @@ impl BvSearch {
                 self.rows,
             )
         };
-        let mut best: Option<([i32; 2], u64, u128)> = None;
+        let mut pool = SeedPool::new(2);
         let probes = [(0, 0), (w - side, h - side), (w - side, 0), (0, h - side)];
         for (i, &(ox, oy)) in probes.iter().enumerate() {
             let (ax, ay) = (x + ox, y + oy);
@@ -649,20 +880,41 @@ impl BvSearch {
                 continue;
             }
             if !self.is_uniform((luma, stride), (ax, ay), is_small)
-                && Self::scan_chain_rd(
+                && Self::scan_chain_with(
                     prev,
                     cols,
                     (ax, ay),
                     (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
                     &cost,
                     &score,
-                    &mut best,
+                    &mut |mv, sse, rd| {
+                        pool.push(mv, sse, rd);
+                        false
+                    },
                 )
             {
                 break;
             }
         }
-        best.map(|(mv, sse, _)| (mv, sse))
+        pool.into_vec()
+    }
+
+    /// Searches the DC-invariant gradient hash chain for a brightness-shifted
+    /// copy of `(x, y, w, h)` for § 7.13.3.26 `morph_pred`, scored by
+    /// mean-removed squared error.
+    #[cfg(test)]
+    pub(crate) fn search_morph<T: ReconSample>(
+        &self,
+        luma: (&[T], usize),
+        rect: (usize, usize, usize, usize),
+        valid: &dyn Fn([i32; 2]) -> bool,
+        small: bool,
+        shift: u32,
+        price: Option<(&[MotionVector], Lambda)>,
+    ) -> Option<([i32; 2], u64)> {
+        self.search_morph_candidates(luma, rect, valid, small, shift, price)
+            .into_iter()
+            .next()
     }
 }
 
@@ -864,42 +1116,124 @@ pub(crate) fn best_drl_for_refs(
     Ok(best)
 }
 
-/// Appends the IntraBC candidate `(bv, drl)` (and its `morph_pred = 1` twin
-/// when `morph` is enabled and valid) to `out`.
-fn push_intrabc_candidate(
-    syntax: &IntraTileSyntax,
-    vectors: &IntrabcVectors,
-    (bv, drl): (MotionVector, usize),
-    morph: bool,
-    out: &mut Vec<LeafChoice>,
-) {
-    if morph && syntax.intrabc_morph_coded() && vectors.morph_valid(bv) {
-        #[cfg(test)]
-        if FORCE_MORPH.get() {
-            out.push(LeafChoice::intrabc(IntrabcModes {
-                bv,
-                drl,
-                morph: true,
-            }));
+/// Appends the IntraBC candidate `(bv, drl, morph)` to `out` without duplicates.
+fn push_intrabc_mode(bv: MotionVector, drl: usize, morph: bool, out: &mut Vec<LeafChoice>) {
+    let cand = LeafChoice::intrabc(IntrabcModes { bv, drl, morph });
+    if !out.contains(&cand) {
+        out.push(cand);
+    }
+}
+
+struct SeedPool {
+    items: [([i32; 2], u64, u128); 8],
+    len: usize,
+    cap: usize,
+}
+
+impl SeedPool {
+    fn new(max_seeds: usize) -> Self {
+        Self {
+            items: [([0, 0], u64::MAX, u128::MAX); 8],
+            len: 0,
+            cap: max_seeds.clamp(1, 8),
+        }
+    }
+
+    fn best(&self) -> Option<([i32; 2], u64)> {
+        (self.len > 0).then_some((self.items[0].0, self.items[0].1))
+    }
+
+    fn best_sse(&self) -> Option<u64> {
+        (self.len > 0).then_some(self.items[0].1)
+    }
+
+    fn is_saturated_exact(&self) -> bool {
+        self.len >= self.cap && self.items[self.cap - 1].1 == 0
+    }
+
+    fn push(&mut self, mv: [i32; 2], sse: u64, rd: u128) {
+        if let Some(slot) = self.items[..self.len]
+            .iter_mut()
+            .find(|e| (e.0[0] - mv[0]).abs() <= 16 && (e.0[1] - mv[1]).abs() <= 16)
+        {
+            if (rd, sse) < (slot.2, slot.1) {
+                *slot = (mv, sse, rd);
+                self.sort();
+            }
             return;
         }
-        out.push(LeafChoice::intrabc(IntrabcModes {
-            bv,
-            drl,
-            morph: false,
-        }));
-        out.push(LeafChoice::intrabc(IntrabcModes {
-            bv,
-            drl,
-            morph: true,
-        }));
-    } else {
-        out.push(LeafChoice::intrabc(IntrabcModes {
-            bv,
-            drl,
-            morph: false,
-        }));
+        if self.len < self.cap {
+            self.items[self.len] = (mv, sse, rd);
+            self.len += 1;
+            self.sort();
+        } else if (rd, sse) < (self.items[self.cap - 1].2, self.items[self.cap - 1].1) {
+            self.items[self.cap - 1] = (mv, sse, rd);
+            self.sort();
+        }
     }
+
+    fn sort(&mut self) {
+        self.items[..self.len].sort_unstable_by_key(|e| (e.2, e.1));
+    }
+
+    fn polish_diamond(
+        &mut self,
+        cost: &dyn Fn(i64, i64) -> Option<([i32; 2], u64)>,
+        score: &dyn Fn([i32; 2], u64) -> u128,
+    ) {
+        const DIAMOND: [(i64, i64); 8] = [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-2, 0),
+            (2, 0),
+            (0, -2),
+            (0, 2),
+        ];
+        let count = self.len.min(4);
+        let mut seeds = [([0i32; 2], 0u64); 4];
+        for i in 0..count {
+            seeds[i] = (self.items[i].0, self.items[i].1);
+        }
+        for &(seed_mv, sse) in &seeds[..count] {
+            if sse == 0 {
+                continue;
+            }
+            let (r, c) = (i64::from(seed_mv[0] / 8), i64::from(seed_mv[1] / 8));
+            for &(dy, dx) in &DIAMOND {
+                if let Some((mv, found_sse)) = cost(r + dy, c + dx) {
+                    self.push(mv, found_sse, score(mv, found_sse));
+                }
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<([i32; 2], u64)> {
+        self.items[..self.len]
+            .iter()
+            .map(|&(mv, sse, _)| (mv, sse))
+            .collect()
+    }
+}
+
+const fn hash_probes(w: usize, h: usize) -> [(usize, usize); 7] {
+    [
+        (SIDE, 0),
+        (SIDE * 2, 0),
+        (0, SIDE),
+        (w.saturating_sub(SIDE), h.saturating_sub(SIDE)),
+        (
+            (w.saturating_sub(SIDE) / 2) & !(SIDE - 1),
+            (h.saturating_sub(SIDE) / 2) & !(SIDE - 1),
+        ),
+        (w.saturating_sub(SIDE), 0),
+        (0, h.saturating_sub(SIDE)),
+    ]
+}
+
+const fn lower_whole_pel(mv: MotionVector) -> [i32; 2] {
+    [(mv.row / 8) * 8, (mv.col / 8) * 8]
 }
 
 /// Approximate bits of the difference of `bv` and `reference`, fitted to
@@ -919,7 +1253,7 @@ pub(crate) fn approx_bvd_bits(bv: MotionVector, reference: MotionVector) -> u32 
 }
 
 /// Estimates DRL and BVD costs during vector search, before exact pricing.
-fn approx_bv_rd(mv: [i32; 2], sse: u64, refs: &[MotionVector], lambda: Lambda) -> u128 {
+pub(crate) fn approx_bv_rd(mv: [i32; 2], sse: u64, refs: &[MotionVector], lambda: Lambda) -> u128 {
     let min_bvd = refs
         .iter()
         .enumerate()
@@ -1043,7 +1377,7 @@ pub(crate) fn step_search<T: ReconSample>(
     Some((best_mv, best_sse))
 }
 
-fn nearest_drl(bv: MotionVector, refs: &[MotionVector]) -> usize {
+pub(crate) fn nearest_drl(bv: MotionVector, refs: &[MotionVector]) -> usize {
     (0..refs.len())
         .min_by_key(|&i| {
             (bv.row - refs[i].row).unsigned_abs() + (bv.col - refs[i].col).unsigned_abs()
@@ -1051,183 +1385,178 @@ fn nearest_drl(bv: MotionVector, refs: &[MotionVector]) -> usize {
         .unwrap_or(0)
 }
 
-fn push_morph_grad_candidate(
+fn resolve_drl(
     syntax: &mut IntraTileSyntax,
-    (search, leaf, vectors, rect, small): (
-        &BvSearch,
-        &LeafBlock,
-        &IntrabcVectors,
-        (usize, usize, usize, usize),
-        bool,
-    ),
+    leaf: &LeafBlock,
+    bv: MotionVector,
     refs: &IntrabcRefMvs,
-    price: Option<(&[MotionVector], Lambda)>,
+    use_rate: bool,
+) -> Result<Option<usize>> {
+    if use_rate {
+        Ok(best_drl_for_refs(syntax, leaf, bv, refs)?.map(|(drl, _)| drl))
+    } else {
+        Ok(Some(nearest_drl(bv, refs)))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MorphEvalCtx<'a> {
+    search: &'a BvSearch,
+    leaf: &'a LeafBlock,
+    vectors: &'a IntrabcVectors,
+    rect: (usize, usize, usize, usize),
+    small: bool,
+    subpel: bool,
+    force_integer_mv: bool,
+    drl_bits: u8,
+}
+
+fn eval_morph_candidates(
+    syntax: &mut IntraTileSyntax,
+    ctx: MorphEvalCtx<'_>,
+    refs: &IntrabcRefMvs,
+    whole_winners: &[MotionVector],
+    (bd, lambda): (BitDepth, Lambda),
     out: &mut Vec<LeafChoice>,
 ) -> Result<()> {
+    let MorphEvalCtx {
+        search,
+        leaf,
+        vectors,
+        rect,
+        small,
+        subpel,
+        force_integer_mv,
+        drl_bits,
+    } = ctx;
     if !syntax.intrabc_morph_coded() {
         return Ok(());
+    }
+    let avail = (
+        leaf.row4() > syntax.tile_ranges().0.start,
+        leaf.col4() > syntax.tile_ranges().1.start,
+    );
+    let mut seeds: [Option<MotionVector>; 4] = [None; 4];
+    let mut nseeds = 0usize;
+    let mut add_seed = |bv: MotionVector| {
+        if nseeds < 4 && vectors.morph_valid(bv) && !seeds[..nseeds].contains(&Some(bv)) {
+            seeds[nseeds] = Some(bv);
+            nseeds += 1;
+        }
+    };
+    for &bv in whole_winners.iter().take(2) {
+        add_seed(bv);
     }
     let morph_valid = |[row, col]: [i32; 2]| {
         let bv = MotionVector { row, col };
         vectors.valid(bv) && vectors.morph_valid(bv)
     };
-    let Some(([row, col], _)) =
-        syntax
-            .samples
-            .bv_search_morph(search, rect, &morph_valid, small, price)?
-    else {
-        return Ok(());
-    };
-    let bv = MotionVector { row, col };
-    let drl = if price.is_some() {
-        let Some((drl, _)) = best_drl_for_refs(syntax, leaf, bv, refs)? else {
-            return Ok(());
-        };
-        drl
-    } else {
-        nearest_drl(bv, refs)
-    };
-    let cand = LeafChoice::intrabc(IntrabcModes {
-        bv,
-        drl,
-        morph: true,
-    });
-    if !out.contains(&cand) {
-        out.push(cand);
+    let grad_hits = syntax.samples.bv_search_morph_candidates(
+        search,
+        rect,
+        &morph_valid,
+        small,
+        (drl_bits > 0).then_some((&refs[..], lambda)),
+    )?;
+    for ([row, col], _) in grad_hits {
+        add_seed(MotionVector { row, col });
     }
-    Ok(())
-}
-
-/// Price the hash and step-search vectors with [`best_drl_for_refs`]. Also
-/// try every admissible reference as a zero-BVD candidate.
-#[inline(never)]
-fn intrabc_choices_drl(
-    syntax: &mut IntraTileSyntax,
-    coder: &SourceResidualCoder<'_>,
-    leaf: &LeafBlock,
-    vectors: &IntrabcVectors,
-    (small, subpel, morph): (bool, bool, bool),
-    lambda: Lambda,
-    out: &mut Vec<LeafChoice>,
-) -> Result<()> {
-    let Some(search) = coder.intrabc else {
-        return Ok(());
-    };
-    let rect = leaf_rect(leaf)?;
-    let (_, _, w, h) = rect;
-    if !small && (w < SIDE || h < SIDE) {
-        return Ok(());
-    }
-    let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
-    let refs = syntax.intrabc_stack(leaf)?;
-    let price = (&refs[..], lambda);
-    let mut cands: Vec<(MotionVector, usize)> = Vec::with_capacity(5);
-    let add_priced = |syntax: &mut IntraTileSyntax,
-                      cands: &mut Vec<(MotionVector, usize)>,
-                      bv: MotionVector|
-     -> Result<()> {
-        if cands.iter().all(|&(seen, _)| seen != bv)
-            && let Some((drl, _)) = best_drl_for_refs(syntax, leaf, bv, &refs)?
-        {
-            cands.push((bv, drl));
-        }
-        Ok(())
-    };
-    let mut hash_exact = false;
-    let mut hash_seed = None;
-    if let Some(mut best) = syntax
-        .samples
-        .bv_search(search, rect, &valid, small, Some(price))?
-    {
-        hash_exact = best.1 == 0;
-        hash_seed = Some(best.0);
-        let whole = best.0;
-        if subpel && best.1 != 0 {
-            best = syntax.samples.bv_refine(rect, &valid, best)?;
-        }
-        let ([row, col], _) = best;
-        #[cfg(test)]
-        let [row, col] = quarter_moved([row, col], &valid);
-        add_priced(syntax, &mut cands, MotionVector { row, col })?;
-        if subpel && best.0 != whole {
-            add_priced(
-                syntax,
-                &mut cands,
-                MotionVector {
-                    row: whole[0],
-                    col: whole[1],
-                },
-            )?;
-        }
-    }
-    let mut best_ref: Option<(u128, MotionVector, usize)> = None;
-    for (idx, &bv) in refs.iter().enumerate() {
-        if !vectors.valid(bv)
-            || refs[..idx].contains(&bv)
-            || cands.first().is_some_and(|&(hash_bv, _)| hash_bv == bv)
-        {
-            continue;
-        }
-        let Some(sse) = syntax.samples.bv_sse(rect, [bv.row, bv.col])? else {
-            continue;
-        };
-        let Some(rate) = intrabc_bv_rate(syntax, leaf, bv, idx, &refs)? else {
-            continue;
-        };
-        let j = RdCost {
+    let mut winning: [(u128, MotionVector); 2] = [(u128::MAX, MotionVector::ZERO); 2];
+    let mut nwin = 0usize;
+    let price_morph = |bv: MotionVector, sse: u64| {
+        let bvd = refs
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| approx_bvd_bits(bv, r) + (i as u32) * 2)
+            .min()
+            .unwrap_or(8);
+        RdCost {
             distortion: sse,
-            rate,
+            rate: Bits::whole(bvd + 2),
         }
-        .cost(lambda);
-        if best_ref.is_none_or(|(best_j, ..)| j < best_j) {
-            best_ref = Some((j, bv, idx));
-        }
-    }
-    let area_sse_ok = best_ref.is_some_and(|(j, ..)| j == 0);
-    if !hash_exact
-        && !area_sse_ok
-        && (small || (w >= SIDE && h >= SIDE))
-        && let Some(mut best) = syntax
+        .cost(lambda)
+    };
+    for &seed_opt in &seeds[..nseeds] {
+        let Some(seed) = seed_opt else {
+            continue;
+        };
+        let mut best_cand = syntax
             .samples
-            .bv_step_search(search, rect, &valid, price, hash_seed)?
-    {
-        let whole = best.0;
-        if subpel && best.1 != 0 {
-            best = syntax.samples.bv_refine(rect, &valid, best)?;
-        }
-        for [row, col] in [best.0, whole] {
-            let bv = MotionVector { row, col };
-            if best_ref.is_none_or(|(_, rbv, _)| rbv != bv) {
-                add_priced(syntax, &mut cands, bv)?;
+            .bv_morph_eval(rect, [seed.row, seed.col], avail)?;
+        if let Some(ref c) = best_cand
+            && c.passes_gate(bd, lambda)
+        {
+            let mut best_bv = seed;
+            let mut best_j = price_morph(best_bv, c.morph_sse);
+            for [dy, dx] in [[-8, 0], [8, 0], [0, -8], [0, 8]] {
+                let moved = [seed.row + dy, seed.col + dx];
+                if morph_valid(moved)
+                    && let Some(mc) = syntax.samples.bv_morph_eval(rect, moved, avail)?
+                    && mc.passes_gate(bd, lambda)
+                {
+                    let mbv = MotionVector {
+                        row: moved[0],
+                        col: moved[1],
+                    };
+                    let mj = price_morph(mbv, mc.morph_sse);
+                    if mj < best_j {
+                        best_j = mj;
+                        best_bv = mbv;
+                        best_cand = Some(mc);
+                    }
+                }
             }
-            if !subpel || best.0 == whole {
-                break;
+            if subpel && !force_integer_mv && rect.2 * rect.3 <= 4096 {
+                let refined = syntax.samples.bv_refine_rd(
+                    rect,
+                    &morph_valid,
+                    (
+                        [best_bv.row, best_bv.col],
+                        best_cand.map_or(0, |x| x.morph_sse),
+                    ),
+                    Some((refs, lambda, Bits::whole(1))),
+                    1,
+                )?;
+                if refined.0 != [best_bv.row, best_bv.col]
+                    && let Some(rc) = syntax.samples.bv_morph_eval(rect, refined.0, avail)?
+                    && rc.passes_gate(bd, lambda)
+                {
+                    let rbv = MotionVector {
+                        row: refined.0[0],
+                        col: refined.0[1],
+                    };
+                    let rj = price_morph(rbv, rc.morph_sse);
+                    if rj < best_j {
+                        best_j = rj;
+                        best_bv = rbv;
+                    }
+                }
+            }
+            if !winning[..nwin].iter().any(|&(_, bv)| bv == best_bv) {
+                if nwin < 2 {
+                    winning[nwin] = (best_j, best_bv);
+                    nwin += 1;
+                    winning[..nwin].sort_unstable_by_key(|x| x.0);
+                } else if best_j < winning[1].0 {
+                    winning[1] = (best_j, best_bv);
+                    winning.sort_unstable_by_key(|x| x.0);
+                }
             }
         }
     }
-    for cand in cands {
-        push_intrabc_candidate(syntax, vectors, cand, morph, out);
-    }
-    if let Some((_, bv, drl)) = best_ref {
-        push_intrabc_candidate(syntax, vectors, (bv, drl), morph, out);
-    }
-    if morph && !hash_exact {
-        let ctx = (search, leaf, vectors, rect, small);
-        push_morph_grad_candidate(syntax, ctx, &refs, Some(price), out)?;
+    for &(_, bv) in &winning[..nwin] {
+        if let Some(drl) = resolve_drl(syntax, leaf, bv, refs, drl_bits > 0)? {
+            push_intrabc_mode(bv, drl, true, out);
+        }
     }
     Ok(())
 }
 
 /// Appends the IntraBC candidates of `leaf` in a frame whose block hashes
-/// `coder` holds into `out`: the [`BvSearch::search`] copy of its luma source
-/// among the vectors the leaf may code (a leaf under 8 samples on a side only
-/// with `small`), refined to quarter samples with `subpel` while retaining the
-/// whole-sample vector for RD comparison, with the `RefMvIdx` whose reference
-/// vector it equals or is closest to (when `drl_bits == 0`) or minimizes the
-/// coded DRL plus BVD rate (when `drl_bits > 0`, also seeding valid reference
-/// vectors as zero-BVD candidates), and with `morph` where the frame codes
-/// `morph_pred` also its twin with `morph_pred = 1` plus a DC-invariant
-/// gradient-hash candidate; none without a copy.
+/// `coder` holds into `out`: up to top-2 refined whole/subpel distinct-region
+/// multi-seed matches, zero-BVD DRL references when `drl_bits > 0`, whole-pel
+/// `step_search` when no near-exact match exists, and causal `CurrFrame`
+/// template-OLS `morph_pred = 1` candidates when gated cleanly.
 pub(crate) fn intrabc_choices(
     syntax: &mut IntraTileSyntax,
     coder: &SourceResidualCoder<'_>,
@@ -1242,54 +1571,205 @@ pub(crate) fn intrabc_choices(
     let Some(vectors) = syntax.intrabc_vectors(leaf) else {
         return Ok(());
     };
-    if drl_bits > 0 {
-        return intrabc_choices_drl(
-            syntax,
-            coder,
-            leaf,
-            &vectors,
-            (small, subpel, morph),
-            lambda,
-            out,
-        );
+    let rect = leaf_rect(leaf)?;
+    let (_, _, w, h) = rect;
+    if !small && (w < SIDE || h < SIDE) {
+        return Ok(());
     }
     let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
-    let rect = leaf_rect(leaf)?;
     let refs = syntax.intrabc_stack(leaf)?;
-    let mut hash_exact = false;
-    if let Some(mut best) = syntax
-        .samples
-        .bv_search(search, rect, &valid, small, None)?
-    {
-        hash_exact = best.1 == 0;
-        let whole = best.0;
-        if subpel && best.1 != 0 {
-            best = syntax.samples.bv_refine(rect, &valid, best)?;
+    let force_integer_mv = syntax.intrabc_force_integer_mv();
+    let bd = coder.bit_depth;
+    let bd_shift = 2 * u32::from(bd.bits() - 8);
+    let area = (w * h) as u64;
+    let tol_bd = area << bd_shift;
+    let subpel_active = subpel && !force_integer_mv && area <= 4096;
+
+    let seeds = syntax.samples.bv_candidates(
+        search,
+        rect,
+        &valid,
+        (small, 4, force_integer_mv),
+        (&refs, lambda),
+        tol_bd,
+    )?;
+    let best_seed = seeds.first().copied();
+    let hash_exact = best_seed.is_some_and(|(_, sse)| sse == 0);
+    let mut cands: Vec<(MotionVector, usize)> = Vec::with_capacity(6);
+    let mut whole_winners = [MotionVector::ZERO; 2];
+    let mut n_whole = 0usize;
+    let push_bv = |syntax: &mut IntraTileSyntax,
+                   cands: &mut Vec<(MotionVector, usize)>,
+                   bv: MotionVector|
+     -> Result<()> {
+        if cands.iter().all(|&(seen, _)| seen != bv)
+            && let Some(drl) = resolve_drl(syntax, leaf, bv, &refs, drl_bits > 0)?
+        {
+            cands.push((bv, drl));
         }
-        let ([row, col], _) = best;
+        Ok(())
+    };
+
+    for seed in seeds.iter().copied().take(2) {
+        if n_whole < 2 {
+            whole_winners[n_whole] = MotionVector {
+                row: seed.0[0],
+                col: seed.0[1],
+            };
+            n_whole += 1;
+        }
+        let refined = if subpel_active && seed.1 > 0 {
+            if refs.is_empty() {
+                syntax.samples.bv_refine(rect, &valid, seed)?
+            } else {
+                syntax.samples.bv_refine_rd(
+                    rect,
+                    &valid,
+                    seed,
+                    Some((&refs, lambda, Bits::whole(1))),
+                    2,
+                )?
+            }
+        } else {
+            seed
+        };
+        let ([row, col], _) = refined;
         #[cfg(test)]
         let [row, col] = quarter_moved([row, col], &valid);
-        let bv = MotionVector { row, col };
-        push_intrabc_candidate(syntax, &vectors, (bv, nearest_drl(bv, &refs)), morph, out);
-        if subpel && best.0 != whole {
+        let refined_bv = MotionVector { row, col };
+        push_bv(syntax, &mut cands, refined_bv)?;
+        if subpel_active && refined.0 != seed.0 {
             let whole_bv = MotionVector {
-                row: whole[0],
-                col: whole[1],
+                row: seed.0[0],
+                col: seed.0[1],
             };
-            if whole_bv != bv {
-                push_intrabc_candidate(
-                    syntax,
-                    &vectors,
-                    (whole_bv, nearest_drl(whole_bv, &refs)),
-                    morph,
-                    out,
-                );
+            push_bv(syntax, &mut cands, whole_bv)?;
+        }
+    }
+
+    let mut best_ref: Option<(u128, MotionVector, usize)> = None;
+    if drl_bits > 0 {
+        for (idx, &bv) in refs.iter().enumerate() {
+            if !vectors.valid(bv)
+                || refs[..idx].contains(&bv)
+                || cands.first().is_some_and(|&(hash_bv, _)| hash_bv == bv)
+            {
+                continue;
+            }
+            let Some(sse) = syntax.samples.bv_sse(rect, [bv.row, bv.col])? else {
+                continue;
+            };
+            let Some(rate) = intrabc_bv_rate(syntax, leaf, bv, idx, &refs)? else {
+                continue;
+            };
+            let j = RdCost {
+                distortion: sse,
+                rate,
+            }
+            .cost(lambda);
+            if best_ref.is_none_or(|(best_j, ..)| j < best_j) {
+                best_ref = Some((j, bv, idx));
             }
         }
     }
+
+    let area_sse_ok = best_ref.is_some_and(|(j, ..)| j == 0);
+    let need_step = !hash_exact
+        && !area_sse_ok
+        && best_seed.is_none_or(|(_, s)| s > tol_bd)
+        && (small || (w >= SIDE && h >= SIDE));
+    if need_step
+        && let Some(step) = syntax.samples.bv_step_search(
+            search,
+            rect,
+            &valid,
+            (&refs, lambda),
+            best_seed.map(|s| s.0),
+        )?
+    {
+        let keep_step =
+            drl_bits > 0 || !seeds.is_empty() || step.1 <= area.saturating_mul(256 << bd_shift);
+        if keep_step {
+            let refined = if subpel_active && step.1 > 0 {
+                syntax.samples.bv_refine_rd(
+                    rect,
+                    &valid,
+                    step,
+                    Some((&refs, lambda, Bits::whole(1))),
+                    2,
+                )?
+            } else {
+                step
+            };
+            for [row, col] in [refined.0, step.0] {
+                let bv = MotionVector { row, col };
+                if best_ref.is_none_or(|(_, rbv, _)| rbv != bv) {
+                    push_bv(syntax, &mut cands, bv)?;
+                }
+                if !subpel_active || refined.0 == step.0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    if FORCE_MORPH.get() && morph && syntax.intrabc_morph_coded() {
+        for (bv, drl) in &cands {
+            if vectors.morph_valid(*bv) {
+                push_intrabc_mode(*bv, *drl, true, out);
+            }
+        }
+        if let Some((_, bv, drl)) = best_ref
+            && vectors.morph_valid(bv)
+        {
+            push_intrabc_mode(bv, drl, true, out);
+        }
+        if !hash_exact {
+            let hits = syntax.samples.bv_search_morph_candidates(
+                search,
+                rect,
+                &|[row, col]| {
+                    let bv = MotionVector { row, col };
+                    vectors.valid(bv) && vectors.morph_valid(bv)
+                },
+                small,
+                (drl_bits > 0).then_some((&refs[..], lambda)),
+            )?;
+            for ([row, col], _) in hits {
+                let bv = MotionVector { row, col };
+                if let Some(drl) = resolve_drl(syntax, leaf, bv, &refs, drl_bits > 0)? {
+                    push_intrabc_mode(bv, drl, true, out);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    for (bv, drl) in cands {
+        push_intrabc_mode(bv, drl, false, out);
+    }
+    if let Some((_, bv, drl)) = best_ref {
+        push_intrabc_mode(bv, drl, false, out);
+    }
     if morph && !hash_exact {
-        let ctx = (search, leaf, &vectors, rect, small);
-        push_morph_grad_candidate(syntax, ctx, &refs, None, out)?;
+        eval_morph_candidates(
+            syntax,
+            MorphEvalCtx {
+                search,
+                leaf,
+                vectors: &vectors,
+                rect,
+                small,
+                subpel,
+                force_integer_mv,
+                drl_bits,
+            },
+            &refs,
+            &whole_winners[..n_whole],
+            (bd, lambda),
+            out,
+        )?;
     }
     Ok(())
 }

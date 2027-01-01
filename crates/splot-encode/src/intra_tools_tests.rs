@@ -1562,8 +1562,14 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let (win_bv, l1_far) = hash_hit_case.expect(
         "expected a valid vector slightly closer to a far ref where drl=0 costs fewer bits",
     );
+    let mut rng = 0xD1B5_4A32_D192_ED03u64;
     let noise_luma: Vec<u16> = (0..256 * 128u32)
-        .map(|i| ((i.wrapping_mul(2_654_435_761) >> 24) & 0xff) as u16)
+        .map(|_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng & 0xff) as u16
+        })
         .collect();
     let mut hit_luma = noise_luma.clone();
     let sx = (lx as i32 + win_bv.col / 8) as usize;
