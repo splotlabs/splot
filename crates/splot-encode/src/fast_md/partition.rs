@@ -529,7 +529,7 @@ pub(crate) fn should_use_intra_region(
         if syntax
             .samples
             .open_loop_residual((cx, cy, cw, ch), None, scratch)
-            .unwrap_or(true)
+            .unwrap_or(false)
         {
             intra_sad = intra_sad
                 .saturating_add(scratch.iter().map(|&e| u64::from(e.unsigned_abs())).sum());

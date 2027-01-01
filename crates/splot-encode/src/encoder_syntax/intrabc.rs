@@ -172,16 +172,26 @@ impl IntraTileSyntax {
         })
     }
 
-    /// Whether a 64x64 region right of the tile took its IntraBC buffer before
-    /// the leaf at `row`, `col` in the lower half of a superblock. The implied
-    /// vertical split codes both left regions first; a chroma format without a
-    /// 64x128 chroma block does not allow it (§ 5.20.3.2).
+    /// Whether an out-of-frame or right-of-tile region overwrote an older
+    /// buffer before `row`, `col`: on `128x128` superblocks, a right-of-tile
+    /// `64x64` region unless `Partition::Vert` is implied; on `256x256`
+    /// superblocks in the top-right `128x128` quadrant when the bottom rows leave
+    /// the tile and `Partition::Vert` is allowed, an out-of-frame bottom-left
+    /// `64x64` chunk may overwrite its buffer index before `4..8`.
     fn outside_region_first(&self, (row, col): (usize, usize)) -> Result<bool> {
+        let (top, left) = (row / self.sb_size4, col / self.sb_size4);
+        let (top, left) = (top * self.sb_size4, left * self.sb_size4);
+        if self.sb_size4 == 64 {
+            let (dy, dx) = ((row - top) / CHUNK4, (col - left) / CHUNK4);
+            if dx < 2 || (dy < 2 && top + self.sb_size4 <= self.tile.0.end) {
+                return Ok(false);
+            }
+            let options = self.partition_options(self.superblock_root(top, left))?;
+            return Ok(options.allows(Partition::Vert));
+        }
         if self.sb_size4 != 32 {
             return Ok(false);
         }
-        let (top, left) = (row / self.sb_size4, col / self.sb_size4);
-        let (top, left) = (top * self.sb_size4, left * self.sb_size4);
         if row - top < CHUNK4 || left + CHUNK4 < self.tile.1.end {
             return Ok(false);
         }
@@ -607,6 +617,7 @@ fn local_regions(
             }
         }
         256 => {
+            const VERT_ORDER: [usize; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15];
             let (top, col0) = (cur.0 & !3, cur.1 & !3);
             let z_at = |z: usize| {
                 let dy = ((z >> 3) << 1) | ((z >> 1) & 1);
@@ -614,11 +625,21 @@ fn local_regions(
                 (top + dy, col0 + dx)
             };
             if let Some(cur_z) = (0..16).find(|&z| z_at(z) == cur) {
+                let pos_cur = VERT_ORDER.iter().position(|&v| v == cur_z).unwrap_or(cur_z);
                 for z in (0..cur_z).rev() {
                     let at = z_at(z);
                     let idx = index(at);
+                    let pos_z = VERT_ORDER.iter().position(|&v| v == z).unwrap_or(z);
+                    let vert_conflict = outside_first
+                        && pos_z < pos_cur
+                        && VERT_ORDER[pos_z + 1..=pos_cur]
+                            .iter()
+                            .any(|&m| index(z_at(m)) == idx);
                     let conflict = (z + 1..=cur_z).any(|m| index(z_at(m)) == idx)
-                        || (cur_z + 1..16).any(|l| index(z_at(l)) == idx && !untouched(z_at(l)));
+                        || (z < 4
+                            && (4..8).contains(&cur_z)
+                            && (8..12).any(|l| index(z_at(l)) == idx && !untouched(z_at(l))))
+                        || vert_conflict;
                     if !conflict && entered(at) && len < regions.len() {
                         regions[len] = at;
                         len += 1;
@@ -1030,6 +1051,8 @@ mod tests {
         let coded = |row: usize, col: usize| (row < 32 && col < 48).then_some(col / 16 * 16);
         let (at, len) = local_regions((16, 32), 256, false, coded, |_, _| false);
         assert_eq!(at[..len], [(1, 2), (0, 2), (1, 1)]);
+        let (vert_at, vert_len) = local_regions((16, 32), 256, true, coded, |_, _| false);
+        assert_eq!(vert_at[..vert_len], [(1, 2), (0, 2)]);
         let (at_split_miss, len_split_miss) =
             local_regions((32, 0), 256, false, coded, |_, _| false);
         assert_eq!(at_split_miss[..len_split_miss], [(2, 0), (1, 2)]);

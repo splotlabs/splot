@@ -1633,13 +1633,6 @@ impl PartitionSearch for TrialCoder<'_, '_> {
         Some(&self.syntax.samples)
     }
 
-    fn allows_ext_shape(&self, node: PartitionNode, _partition: Partition) -> Result<bool> {
-        if node.is_chroma_part() {
-            return Ok(true);
-        }
-        Ok(true)
-    }
-
     fn region_rescue_candidate(
         &self,
         node: PartitionNode,

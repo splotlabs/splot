@@ -2113,3 +2113,49 @@ fn extended_sdp_level_2_skips_zero_distortion() {
     let _ = search_partition(&mut nonzero, (0, 0, 5, 5), &preset, unit_lambda()).unwrap();
     assert!(nonzero.saves > saves_zero);
 }
+
+#[test]
+fn luma_partition_at_covers_fourth_child_of_horz3_and_vert3() {
+    use crate::rd::partition::luma_partition_at;
+    let leaf = || PartitionTree::Leaf(LeafChoice::DC);
+    let horz3 = PartitionTree::Split {
+        kind: Partition::Horz3,
+        children: vec![
+            leaf(),
+            leaf(),
+            leaf(),
+            PartitionTree::Split {
+                kind: Partition::Horz,
+                children: vec![leaf(), leaf()],
+            },
+        ],
+    };
+    assert_eq!(
+        luma_partition_at(&horz3, (0, 0, 64, 64), (0, 48, 64, 16)),
+        Some(Partition::Horz)
+    );
+    assert_eq!(
+        luma_partition_at(&horz3, (0, 0, 64, 64), (32, 16, 32, 32)),
+        Some(Partition::None)
+    );
+    let vert3 = PartitionTree::Split {
+        kind: Partition::Vert3,
+        children: vec![
+            leaf(),
+            leaf(),
+            leaf(),
+            PartitionTree::Split {
+                kind: Partition::Vert,
+                children: vec![leaf(), leaf()],
+            },
+        ],
+    };
+    assert_eq!(
+        luma_partition_at(&vert3, (0, 0, 64, 64), (48, 0, 16, 64)),
+        Some(Partition::Vert)
+    );
+    assert_eq!(
+        luma_partition_at(&vert3, (0, 0, 64, 64), (16, 32, 32, 32)),
+        Some(Partition::None)
+    );
+}

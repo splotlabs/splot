@@ -684,7 +684,7 @@ pub(crate) fn lower(a: Option<u128>, b: Option<u128>) -> Option<u128> {
 }
 
 /// Looks up the luma partition chosen at `target` inside `tree` (rooted at `cur`).
-fn luma_partition_at(
+pub(super) fn luma_partition_at(
     tree: &PartitionTree,
     cur: (usize, usize, usize, usize),
     target: (usize, usize, usize, usize),
@@ -713,12 +713,14 @@ fn luma_partition_at(
         Partition::Vert => &[(x, y, w / 2, h), (x + w / 2, y, w / 2, h)],
         Partition::Horz3 => &[
             (x, y, w, h / 4),
-            (x, y + h / 4, w, h / 2),
+            (x, y + h / 4, w / 2, h / 2),
+            (x + w / 2, y + h / 4, w / 2, h / 2),
             (x, y + 3 * h / 4, w, h / 4),
         ],
         Partition::Vert3 => &[
             (x, y, w / 4, h),
-            (x + w / 4, y, w / 2, h),
+            (x + w / 4, y, w / 2, h / 2),
+            (x + w / 4, y + h / 2, w / 2, h / 2),
             (x + 3 * w / 4, y, w / 4, h),
         ],
         Partition::Horz4A => &[
