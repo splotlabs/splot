@@ -269,7 +269,7 @@ fn measure_row<S: Simd, const RESET: bool>(
         let mut table = Vec::new();
         fill_error_table(simd, block, &mut table).unwrap();
         let table = table.first_chunk().unwrap();
-        let (name, kind) = pairs.registration(resolved.without_avx512().kind());
+        let (name, kind) = pairs.registration(resolved.kind());
         let imp = if RESET { "copy-only" } else { &name };
         let run = |win: &[u16; TILE_SPAN], out: &mut [u16; ROW_OUTPUT]| {
             out.copy_from_slice(black_box(&initial.0)); // splot-copy-ok: kernel timing fixture reset
@@ -403,18 +403,22 @@ fn tile_case<T: ReconSample>(depth: BitDepth, width: usize, cold: bool) {
         ..Default::default()
     };
     let (policy, resolved) = policy_and_backend();
-    let backend = resolved.without_avx512();
     let run = |src: &[u16], out: &mut [T], sc: &mut ClassScratch| {
         out.copy_from_slice(black_box(&initial.0)); // splot-copy-ok: kernel timing fixture reset
         if cold {
             sc.table_key = None;
         }
         let mut gdf_out = GdfOut::of(black_box(out))?;
-        filter_tile(backend, black_box(src), (&block, &params), &mut gdf_out, sc)
+        filter_tile(
+            resolved,
+            black_box(src),
+            (&block, &params),
+            &mut gdf_out,
+            sc,
+        )
     };
     run(&tile.0, &mut output.0, &mut scratch).unwrap();
-    let rows =
-        splot_core::with_simd!(backend, simd => target_name(simd, target_rows(backend), backend));
+    let rows = splot_core::with_simd!(resolved, simd => target_name(simd, target_rows(resolved), resolved));
     for reset_only in [false, true] {
         let lbl = if reset_only { &reset_label } else { &label };
         if (reset_only && cold) || !selected_case(lbl) {
@@ -595,4 +599,81 @@ fn kernel_timing_gdf_tile() {
         tile_case::<u8>(BitDepth::Eight, width, cold);
         tile_case::<u16>(BitDepth::Ten, width, cold);
     }
+}
+
+fn assert_registration(
+    (label, source): (String, KernelSource<'_>),
+    want_label: &str,
+    want_source: KernelSource<'_>,
+) {
+    assert_eq!(label, want_label);
+    assert!(matches!(
+        (source, want_source),
+        (KernelSource::NativeSimd(a), KernelSource::NativeSimd(b))
+            | (KernelSource::GenericSimd(a), KernelSource::GenericSimd(b))
+            if a == b
+    ));
+}
+
+fn check_registrations<S: Simd>(_: S) {
+    use crate::kernel_timing::KernelSource::{GenericSimd, NativeSimd};
+    use inlane::InLane;
+    use splot_core::simd::SelectedBackend::{Avx2, Avx512, Neon, Sse2};
+
+    let portable = [
+        (Sse2, "gdf.fearless.sse2", GenericSimd("sse2")),
+        (Avx2, "gdf.fearless.avx2", GenericSimd("avx2")),
+        (Avx512, "gdf.fearless.avx2", GenericSimd("avx2")),
+        (Neon, "gdf.fearless.neon", GenericSimd("neon")),
+    ];
+    let native = [
+        (Sse2, "gdf.fearless.sse2", GenericSimd("sse2")),
+        (Avx2, "gdf.inlane.avx2", NativeSimd("avx2")),
+        (Avx512, "gdf.inlane.avx2", NativeSimd("avx2")),
+        (Neon, "gdf.fearless.neon", GenericSimd("neon")),
+    ];
+    for (isa, label, source) in portable {
+        assert_registration(
+            <InLane<false> as RowPairs<S>>::registration(InLane::<false>, isa),
+            label,
+            source,
+        );
+    }
+    for (isa, label, source) in native {
+        assert_registration(
+            <InLane<true> as RowPairs<S>>::registration(InLane::<true>, isa),
+            label,
+            source,
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        for (isa, label, source) in [
+            (Sse2, "gdf.fearless.sse2", GenericSimd("sse2")),
+            (Avx2, "gdf.inlane.avx2", NativeSimd("avx2")),
+            (Avx512, "gdf.inlane.avx2", NativeSimd("avx2")),
+        ] {
+            assert_registration(
+                <inlane::TargetRows as RowPairs<S>>::registration(inlane::TargetRows(None), isa),
+                label,
+                source,
+            );
+        }
+        if let Some(v4) = crate::wide_kernels::test_support::avx512_backend() {
+            assert_registration(
+                <inlane::TargetRows as RowPairs<S>>::registration(
+                    inlane::TargetRows(v4.avx512_v4()),
+                    Avx512,
+                ),
+                "gdf.inlane.avx512",
+                NativeSimd("avx512"),
+            );
+        }
+    }
+}
+
+#[test]
+fn registration_labels_match_dispatched_isa() {
+    splot_core::with_simd!(crate::test_backend(), simd => check_registrations(simd));
 }
