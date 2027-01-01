@@ -448,10 +448,12 @@ fn quantize(depth: BitDepth, coefficients: &[i32]) {
 }
 
 fn ist(depth: BitDepth, coefficients: &[i32]) {
-    use crate::kernels::ist;
+    use crate::encoder_syntax::{TxType, type_scan};
+    use crate::kernels::{ist, rdoq::RdoqBlock};
     for (suffix, side, n, kernel, kind, transpose, scan) in [
         ("", 8, 20, 1, 2, false, TransformClass::TwoD),
         ("/4x4", 4, 8, 0, 1, false, TransformClass::TwoD),
+        ("/16x16", 16, 32, 0, 1, false, TransformClass::TwoD),
         ("/8x8/set0-type1", 8, 32, 0, 1, false, TransformClass::TwoD),
         ("/8x8/set0-type2", 8, 32, 0, 2, false, TransformClass::TwoD),
         ("/8x8/transposed", 8, 20, 1, 2, true, TransformClass::TwoD),
@@ -524,51 +526,122 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
                 .unwrap();
         });
 
-        let floor = 256_u64;
         let values = &values[..side * side];
         let corner = ist::Corner::new(backend, &layout, values).unwrap();
-        let rank = Workload::new(
-            depth,
-            &format!("ist_excess{suffix}"),
-            "ist-excess",
-            format_args!(
-                r#""coefficients":{},"sample_bytes":4,"floor":{floor},{geometry}"#,
+        let weighted = side == 16 || scan == TransformClass::Vertical;
+        let weights = std::array::from_fn::<_, 256, _>(|i| 32 + (i % 64) as u8);
+        let block = RdoqBlock {
+            dc_q2: 288,
+            ac_q2: 416,
+            dq_denom: 1,
+            bit_depth: depth,
+            log2_width: side.ilog2(),
+            log2_height: side.ilog2(),
+            plane: 0,
+            tx_type: TxType::DctDct,
+            qm: weighted.then_some(&weights[..values.len()]),
+        };
+        for (tcq_on, mode) in [(false, ""), (true, "/tcq")] {
+            let params = ist::IstScoreParams {
+                coeff_unit_q24: 3_456_789,
+                dq_no_tcq: 1,
+                tcq_on,
+                base_sign_lf_q8: 512,
+                base_sign_hf_q8: 640,
+            };
+            let fields = format!(
+                r#""coefficients":{},"sample_bytes":4,"seeds":[1,7],"qm":{weighted},"tcq":{tcq_on},"q2":[288,416],"unit_q24":3456789,"sign_q8":[512,640],{geometry}"#,
                 values.len()
-            ),
-            || fingerprint(values.iter().copied().flat_map(i32::to_le_bytes)),
-        );
-        rank.entry(
-            "encoder-ist-excess",
-            || (),
-            |()| {
-                let mut output = [0; 64];
-                ist::forward_scalar(
-                    backend,
-                    &layout,
-                    black_box(values),
-                    &mut output[..values.len()],
+            );
+            let digest = || {
+                fingerprint(
+                    values
+                        .iter()
+                        .copied()
+                        .flat_map(i32::to_le_bytes)
+                        .chain(block.qm.unwrap_or_default().iter().copied()),
                 )
-                .unwrap();
-                layout
-                    .inputs
-                    .iter()
-                    .take(16)
-                    .map(|&pos| {
-                        let v = i64::from(output[usize::from(pos)]);
-                        (v * v).unsigned_abs().saturating_sub(floor)
-                    })
-                    .sum::<u64>()
-            },
-            |()| {
-                ist::excess(
-                    backend,
-                    black_box(&layout),
-                    black_box(&corner),
-                    black_box(floor),
-                )
-            },
-        );
+            };
+            let rank = Workload::new(
+                depth,
+                &format!("ist_rd_score{suffix}{mode}"),
+                "ist-rd-score",
+                format_args!("{fields}"),
+                digest,
+            );
+            rank.entry(
+                "encoder-ist-rd-score",
+                || (),
+                |()| {
+                    let mut output = [0; 256];
+                    ist::forward_scalar(backend, &layout, values, &mut output[..values.len()])
+                        .unwrap();
+                    score_reference(&output, layout.inputs, &block, &params)
+                },
+                |()| {
+                    ist::rd_score(
+                        backend,
+                        black_box(&layout),
+                        black_box(&corner),
+                        black_box(&block),
+                        black_box(&params),
+                    )
+                },
+            );
+            if matches!(suffix, "" | "/4x4" | "/16x16") {
+                let positions = type_scan(side, side, block.tx_type).unwrap();
+                let plain = Workload::new(
+                    depth,
+                    &format!("ist_plain_score{suffix}{mode}"),
+                    "ist-plain-score",
+                    format_args!("{fields}"),
+                    digest,
+                );
+                plain.variant(
+                    "scalar",
+                    Implementation::new("encoder-ist-plain-score", KernelSource::Scalar)
+                        .production(),
+                    || (),
+                    |()| {
+                        ist::plain_rd_score(
+                            black_box(&block),
+                            black_box(values),
+                            black_box(positions),
+                            black_box(&params),
+                        )
+                    },
+                    |()| score_reference(values, &positions[..n], &block, &params),
+                );
+            }
+        }
     }
+}
+
+fn score_reference(
+    values: &[i32],
+    positions: &[u16],
+    block: &crate::kernels::rdoq::RdoqBlock<'_>,
+    params: &crate::kernels::ist::IstScoreParams,
+) -> i64 {
+    let unit = u128::from(params.coeff_unit_q24);
+    let denom = u128::from(params.dq_no_tcq) * if params.tcq_on { 16 } else { 8 };
+    let mut total = 0;
+    for (i, &pos) in positions.iter().enumerate() {
+        let index = usize::from(pos);
+        let step = ((u128::from(block.q2(index)) + denom / 2) / denom).max(1);
+        let magnitude = u128::from(values[index].unsigned_abs());
+        let level = (magnitude + step / 2) / step;
+        if level != 0 {
+            let sign = if i < 4 {
+                params.base_sign_lf_q8
+            } else {
+                params.base_sign_hf_q8
+            };
+            let cost = unit * step * step / (12 << 24) + u128::from(sign + 512 * level.ilog2());
+            total += ((unit * magnitude * magnitude) >> 24).saturating_sub(cost);
+        }
+    }
+    i64::try_from(total).unwrap()
 }
 
 fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
