@@ -36,7 +36,7 @@ fn load_luma_u8_block(bytes: &[u8; LUMA_PADDED_BYTES], off: usize, idx: __m512i)
     }
 }
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn sum_taps_i8(
     bytes: &[u8; LUMA_PADDED_BYTES],
@@ -106,7 +106,7 @@ pub(crate) fn filter_luma_u8_v4(
     };
 
     let heavy_first = (filter.pri_str >> filter.coeff_shift) & 1 == 0;
-    let pri_weight: i16 = if heavy_first { 2 } else { 3 };
+    let pri_weight = if heavy_first { 2 } else { 3 };
     let primary = if has_pri {
         let params = shift_params(filter.pri_str, plan.adj[0]);
         let p0 = sum_taps_i8(
@@ -162,28 +162,18 @@ pub(crate) fn filter_luma_u8_v4(
         _mm512_setzero_si512()
     };
 
-    let pw = _mm512_set1_epi16(pri_weight);
-    let eight = _mm512_set1_epi16(8);
-    let round_half = |p: __m256i, s: __m256i| -> __m256i {
-        let sum = _mm512_add_epi16(
-            _mm512_mullo_epi16(_mm512_cvtepi8_epi16(p), pw),
-            _mm512_cvtepi8_epi16(s),
-        );
-        let rounded = _mm512_srai_epi16::<4>(_mm512_add_epi16(
-            _mm512_add_epi16(sum, eight),
-            _mm512_srai_epi16::<15>(sum),
-        ));
-        _mm512_cvtepi16_epi8(rounded)
+    let weights = _mm512_set1_epi16(i16::from_le_bytes([pri_weight, 1]));
+    let round = |lanes: __m512i| -> __m512i {
+        let sum = _mm512_maddubs_epi16(weights, lanes);
+        _mm512_mulhrs_epi16(
+            _mm512_add_epi16(sum, _mm512_srai_epi16::<15>(sum)),
+            _mm512_set1_epi16(1 << 11),
+        )
     };
-    let lo = round_half(
-        _mm512_castsi512_si256(primary),
-        _mm512_castsi512_si256(secondary),
+    let mut offset = _mm512_packs_epi16(
+        round(_mm512_unpacklo_epi8(primary, secondary)),
+        round(_mm512_unpackhi_epi8(primary, secondary)),
     );
-    let hi = round_half(
-        _mm512_extracti64x4_epi64::<1>(primary),
-        _mm512_extracti64x4_epi64::<1>(secondary),
-    );
-    let mut offset = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
     if track {
         offset = _mm512_min_epi8(_mm512_max_epi8(offset, minmax[0]), minmax[1]);
     }
