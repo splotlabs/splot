@@ -1474,7 +1474,7 @@ impl<'b> Walk<'b> {
                 0
             }
         };
-        let template = &splot_core::tables::conversion::SIG_REF_DIFF_OFFSET[0];
+        let template = &SIG_REF_DIFF_OFFSET[self.levels.tx_class() as usize];
         let near = if self.block.plane == 0 { 5 } else { 3 };
         let base: u32 = template[..near].iter().map(|o| at(o, 3)).sum();
         let br: u32 = template[..3].iter().map(|o| at(o, 5)).sum();
