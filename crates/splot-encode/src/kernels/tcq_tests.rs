@@ -260,9 +260,17 @@ fn path_cost(
         .iter()
         .rposition(|&pos| levels[usize::from(pos)] != 0)
         .map_or(0, |last| last + 1);
+    let distortion = |pos: usize, dq: i32| {
+        let c = i128::from(coeffs[pos]);
+        let zero = c * c;
+        let delta = (c - i128::from(dq)).pow(2) - zero;
+        let weight = i128::from(b.weight_q10(pos));
+        let base = (zero * weight + 1023) / 1024;
+        u64::try_from(base + (delta * weight).div_euclid(1024)).unwrap() << 16
+    };
     let mut cost = 0u64;
     for &pos in &scan[eob..] {
-        cost += u64::from(coeffs[usize::from(pos)].unsigned_abs()).pow(2) << 16;
+        cost += distortion(usize::from(pos), 0);
     }
     let mut rate = u64::from(rates.eob(b, eob));
     let (mut state, mut hr) = (0, 0u32);
@@ -280,10 +288,7 @@ fn path_cost(
             b.dq_denom,
             b.bit_depth,
         );
-        cost += (i64::from(coeffs[pos]) - i64::from(dq))
-            .unsigned_abs()
-            .pow(2)
-            << 16;
+        cost += distortion(pos, dq);
         let (level, remainder) = grid.split(c, quant, is_lf, 0);
         let ctx = LevelContext {
             levels: &grid,
@@ -431,7 +436,16 @@ fn check_trellis(
     let found = path_cost(rates, b, coeffs, levels, lambda);
     let without_rate = path_cost(rates, b, coeffs, levels, 0);
     let energy: i64 = coeffs.iter().map(|&c| i64::from(c).pow(2)).sum();
-    let error = (without_rate >> 16) as i64 - energy;
+    let plain = RdoqBlock {
+        freq_weight_alpha: 0,
+        ..*b
+    };
+    let raw = if b.freq_weight_alpha == 0 {
+        without_rate
+    } else {
+        path_cost(rates, &plain, coeffs, levels, 0)
+    };
+    let error = (raw >> 16) as i64 - energy;
     assert_eq!(
         coded,
         (end > 0).then(|| (Bits((found - without_rate) / lambda), error))
@@ -465,13 +479,19 @@ pub(in crate::kernels) fn register_trellis(bit_depth: BitDepth, residual: &[i32]
         BitDepth::Ten => BitDepthIdc::Ten,
     };
     let backend = crate::test_simd_backend();
-    let matrix = std::array::from_fn::<_, 64, _>(|i| 32 + i as u8);
+    let matrix = std::array::from_fn::<_, 1024, _>(|i| 32 + (i % 192) as u8);
     for (size, name, span) in [
         (0, "zero", 0),
         (0, "dc", 1),
         (0, "short", 4),
         (0, "mixed", 8),
         (0, "matrix", 8),
+        (0, "weighted", 8),
+        (1, "blended", 8),
+        (2, "matrix", 8),
+        (2, "weighted", 8),
+        (3, "matrix", 8),
+        (3, "blended", 8),
         (1, "mixed", 8),
         (5, "mixed", 8),
         (6, "mixed", 8),
@@ -483,7 +503,17 @@ pub(in crate::kernels) fn register_trellis(bit_depth: BitDepth, residual: &[i32]
         let (log2_width, log2_height) = (TX_WIDTH_LOG2[size] as u32, TX_HEIGHT_LOG2[size] as u32);
         let (w, h) = (1 << log2_width, 1 << log2_height);
         let scan = type_scan(w, h, TxType::DctDct).unwrap();
-        let qm = (name == "matrix").then_some(&matrix[..w * h]);
+        let alpha = match name {
+            "weighted" => 100,
+            "blended" => 37,
+            _ => 0,
+        };
+        let qm = (name == "matrix" || alpha != 0).then_some(&matrix[..w * h]);
+        let weighting = if alpha == 0 {
+            String::new()
+        } else {
+            format!(r#","freq_weight_alpha":{alpha}"#)
+        };
         let b = RdoqBlock {
             dc_q2: 300,
             ac_q2: 320,
@@ -494,7 +524,7 @@ pub(in crate::kernels) fn register_trellis(bit_depth: BitDepth, residual: &[i32]
             plane: 0,
             tx_type: TxType::DctDct,
             qm,
-            freq_weight_alpha: 0,
+            freq_weight_alpha: alpha,
         };
         let mut coeffs = vec![0i32; w * h];
         for &idx in &scan[..span] {
@@ -510,7 +540,7 @@ pub(in crate::kernels) fn register_trellis(bit_depth: BitDepth, residual: &[i32]
             &format!("tcq/{w}x{h}/{name}"),
             "tcq",
             format_args!(
-                r#""shape":[{w},{h}],"scan_length":{span},"matrix":{},"dc_q2":300,"ac_q2":320,"dq_denom":2,"lambda":300,"blocks_per_call":1"#,
+                r#""shape":[{w},{h}],"scan_length":{span},"matrix":{}{weighting},"dc_q2":300,"ac_q2":320,"dq_denom":2,"lambda":300,"blocks_per_call":1"#,
                 qm.is_some()
             ),
             || {
@@ -519,7 +549,8 @@ pub(in crate::kernels) fn register_trellis(bit_depth: BitDepth, residual: &[i32]
                         .iter()
                         .copied()
                         .flat_map(i32::to_le_bytes)
-                        .chain(qm.unwrap_or_default().iter().copied()),
+                        .chain(qm.unwrap_or_default().iter().copied())
+                        .chain((alpha != 0).then_some(alpha)),
                 )
             },
         );
@@ -1511,8 +1542,12 @@ fn ac_step_qm_matches_scalar_and_weighted_tcq_preserves_coded_purity() {
     assert!(eob >= 1);
     let (_, dist) = coded.unwrap();
     let energy: i64 = coeffs.iter().map(|&c| i64::from(c).pow(2)).sum();
+    let unweighted = RdoqBlock {
+        freq_weight_alpha: 0,
+        ..b_weighted
+    };
     let expected_dist =
-        (path_cost(&mut rates, &b_weighted, &coeffs, &levels, 0) >> 16) as i64 - energy;
+        (path_cost(&mut rates, &unweighted, &coeffs, &levels, 0) >> 16) as i64 - energy;
     assert_eq!(dist, expected_dist);
 
     let w30 = [30u8; 16];
