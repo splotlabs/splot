@@ -57,3 +57,97 @@ fn kernel_timing_small_ist() {
         ));
     }
 }
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_ist_inputs() {
+    let (policy, backend) = crate::kernel_backend::policy_and_backend();
+    let isa = backend.without_avx512().kind().as_str();
+    let mut state = 0x531d_72c0_3093;
+    let input: [i32; 128] = core::array::from_fn(|i| match i % 13 {
+        0 => -711,
+        1 => i32::MIN,
+        2 => i32::MAX,
+        3 => 0,
+        _ => (crate::lcg_next(&mut state) as i32 - (1 << 30)) >> 13,
+    });
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let bits = bit_depth.bits();
+        for (w, h, n, prefix) in [
+            (4, 4, 8, 0),
+            (4, 4, 8, 1),
+            (4, 4, 8, 7),
+            (4, 4, 8, 8),
+            (8, 8, 9, 9),
+            (8, 8, 20, 13),
+            (8, 8, 20, 20),
+            (16, 8, 32, 31),
+            (16, 8, 32, 32),
+        ] {
+            let params = SecondaryInverseTransform {
+                w,
+                h,
+                n,
+                kernel: 0,
+                sec_tx_type: 1,
+                bit_depth,
+                primary_scan_class: TransformClass::TwoD,
+                transpose: false,
+            };
+            let scan = crate::coefficient_scan_slice(w, h, params.primary_scan_class).unwrap();
+            for ordered in [false, true] {
+                let (mode, coded) = if ordered {
+                    ("scan", prefix)
+                } else {
+                    ("raster", if prefix == n { w * h } else { prefix })
+                };
+                let label = format!("ist/{bits}/inputs/{mode}/{w}x{h}/n{n}/coded{coded}");
+                if !selected_case(&label) {
+                    continue;
+                }
+                let values = &input[..coded];
+                let quant = if ordered {
+                    SecondaryQuant::Scan(values)
+                } else {
+                    SecondaryQuant::Raster(values)
+                };
+                let descriptor = format!(
+                    r#"{{"version":1,"parity":true,"shape":[{w},{h}],"bit_depth":{bits},"coefficient_count":{n},"coded":{coded},"order":"{mode}","class":"TwoD","quantizers":[1633,2402,8],"blocks_per_call":1}}"#
+                );
+                let fixture = Fixture {
+                    workload_id: &label,
+                    descriptor: &descriptor,
+                    input_fingerprint: fingerprint(values.iter().flat_map(|x| x.to_le_bytes())),
+                    implementation: &format!("ist.inputs.{mode}.{isa}"),
+                    source: KernelSource::generic(isa),
+                    requested_policy: policy.as_str(),
+                    resolved_backend: backend.name(),
+                    production_dispatch: true,
+                };
+                let mut expected = [0; IST_8X8_HEIGHT];
+                for (i, &pos) in scan[..n].iter().enumerate() {
+                    let index = if ordered { i } else { usize::from(pos) };
+                    let x = values.get(index).copied().unwrap_or(0);
+                    let q = if i == 0 { 1633 } else { 2402 };
+                    expected[i] = crate::dequant_process::dequant_coefficient(x, q, 8, bit_depth);
+                }
+                checked_case(
+                    &label,
+                    &fixture,
+                    &mut (),
+                    |()| {
+                        dequantized_inputs_with(
+                            black_box(backend),
+                            black_box(quant),
+                            black_box((1633, 2402, 8)),
+                            black_box(&params),
+                            w * h,
+                        )
+                        .unwrap()
+                    },
+                    |(): &(), result| assert_eq!(result, expected, "{label}"),
+                );
+            }
+        }
+    }
+}
