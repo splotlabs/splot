@@ -94,7 +94,11 @@ fn kernel_timing_ist_inputs() {
                 primary_scan_class: TransformClass::TwoD,
                 transpose: false,
             };
-            let scan = crate::coefficient_scan_slice(w, h, params.primary_scan_class).unwrap();
+            let scan = (0..w + h - 1).flat_map(|diagonal: usize| {
+                (diagonal.saturating_sub(w - 1)..=diagonal.min(h - 1))
+                    .rev()
+                    .map(move |row| row * w + (diagonal - row))
+            });
             for ordered in [false, true] {
                 let (mode, coded) = if ordered {
                     ("scan", prefix)
@@ -125,8 +129,8 @@ fn kernel_timing_ist_inputs() {
                     production_dispatch: true,
                 };
                 let mut expected = [0; IST_8X8_HEIGHT];
-                for (i, &pos) in scan[..n].iter().enumerate() {
-                    let index = if ordered { i } else { usize::from(pos) };
+                for (i, pos) in scan.clone().take(n).enumerate() {
+                    let index = if ordered { i } else { pos };
                     let x = values.get(index).copied().unwrap_or(0);
                     let q = if i == 0 { 1633 } else { 2402 };
                     expected[i] = crate::dequant_process::dequant_coefficient(x, q, 8, bit_depth);
