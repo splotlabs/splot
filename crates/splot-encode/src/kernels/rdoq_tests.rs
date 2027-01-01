@@ -701,6 +701,9 @@ proptest! {
             .unwrap();
             prop_assert_eq!((delta, &levels, &dequant), (moved, &j_lvl, &j_dq));
 
+            let hidden = |l: &[i32]| {
+                scan[1..].iter().filter(|&&p| l[usize::from(p)] != 0).count() >= 4
+            };
             let mut grid = level_grid(&b).unwrap();
             let mut walk = super::Walk::new(&b, &mut grid);
             let (j_bits, j_err, j_total) = super::eval_block_rates(
@@ -708,7 +711,7 @@ proptest! {
                 (&coeffs, &levels),
                 &mut approx,
                 lambda,
-                (0, new_eob, rule_holds(scan, &levels) && new_eob > 1),
+                (0, new_eob, hidden(&levels)),
                 &mut walk,
             )
             .unwrap();
@@ -728,15 +731,12 @@ proptest! {
                     .iter()
                     .rposition(|&p| dc_lvl[usize::from(p)] != 0)
                     .map_or(0, |l| l + 1);
-                let dc_ac = scan.get(1..).map_or(0, |s| {
-                    s.iter().filter(|&&p| dc_lvl[usize::from(p)] != 0).count()
-                });
                 let (_, _, dc_total) = super::eval_block_rates(
                     &b,
                     (&coeffs, &dc_lvl),
                     &mut approx,
                     lambda,
-                    (0, dc_end, dc_ac >= 4),
+                    (0, dc_end, hidden(&dc_lvl)),
                     &mut walk2,
                 )
                 .unwrap();
@@ -794,6 +794,27 @@ fn small_block() -> RdoqBlock<'static> {
         plane: 0,
         tx_type: TxType::DctDct,
         qm: None,
+    }
+}
+
+#[test]
+fn approximate_rates_follow_the_transform_class() {
+    for (tx_type, expected) in [
+        (TxType::DctDct, (4, 1)),
+        (TxType::HAdst, (2, 2)),
+        (TxType::VFlipadst, (2, 3)),
+    ] {
+        let block = RdoqBlock {
+            tx_type,
+            ..small_block()
+        };
+        let mut grid = level_grid(&block).unwrap();
+        let mut walk = Walk::new(&block, &mut grid);
+        let (diagonal, two_right, two_down) = (walk.width + 1, 2, 2 * walk.width);
+        walk.chosen[diagonal] = 2;
+        walk.chosen[two_right] = 3;
+        walk.chosen[two_down] = 5;
+        assert_eq!(walk.classes(0, 0), expected);
     }
 }
 
