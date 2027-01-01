@@ -1128,6 +1128,7 @@ fn choose_inter_leaf_inner(
     let has_future = syntax.ref_backward_mask() != 0;
     let mut searched = [None; 2];
     let mut new_ref0 = None;
+    let mut new_ref1 = None;
     let mut best_sad = u64::MAX;
     if let Some(mvs) = ref0_mvs.as_ref() {
         let near_cap = 2;
@@ -1363,6 +1364,9 @@ fn choose_inter_leaf_inner(
                 searched[1] = Some((snapped, mvd_sad));
             }
             if mvs.near.first().is_none_or(|&n| snapped != n) {
+                if ref_frame == 1 {
+                    new_ref1 = Some((InterMode::New, drl, snapped, mvd_sad));
+                }
                 let new_modes = single_inter_modes(ref_frame, InterMode::New, drl, snapped);
                 let score = costs.satd(syntax, (ref_frame, snapped))?;
                 consider(
@@ -1442,31 +1446,65 @@ fn choose_inter_leaf_inner(
         }
     }
 
-    if motion.matched(0)
-        && inputs.context.frame != FrameKind::Leaf
-        && let Some(mvs) = &ref0_mvs
+    if w.min(h) >= 8
+        && best.is_some_and(|(_, satd, ..)| satd > area)
+        && (inputs.preset.fast_md.at(inputs.context) < 3
+            || inputs.preset.bawp_search > 0
+            || motion.matched(0))
+        && syntax.allow_bawp()
     {
-        let near = &mvs.near[..mvs.near.len().min(2)];
         let zero = MotionVector::default();
-        let nears = (0..near.len()).map(|drl| (InterMode::Near, drl, zero, 0));
-        let new = new_ref0.filter(|(_, _, mv, _)| !near.contains(mv));
-        for (mode, drl, mv, rate) in nears.chain(new) {
-            let modes = single_inter_modes(0, mode, drl, mv);
-            if let Some((pred, satd)) = staged::bawp_satd(syntax, leaf, modes, None)? {
-                let bits = if mode == InterMode::Near {
-                    4 + drl as u32
-                } else {
-                    5
+        let scales: &[Option<bool>] =
+            if inputs.preset.bawp_search > 0 || inputs.preset.fast_me.at(inputs.context) == 0 {
+                &[None, Some(true), Some(false)]
+            } else {
+                &[None]
+            };
+        for rf in 0..2 {
+            let owned_mvs;
+            let (mvs, new_cand) = if rf == 0 {
+                let Some(mvs) = ref0_mvs.as_ref() else {
+                    continue;
                 };
-                let choice = LeafChoice::inter(pred);
-                consider(
-                    (&mut best, &mut ranked),
-                    coder.trace.as_mut(),
-                    satd,
-                    bits,
-                    rate,
-                    choice,
-                );
+                (mvs, new_ref0)
+            } else {
+                if ref_count <= 1
+                    || bru_ref == Some(1)
+                    || (ref0_mvs.is_some() && best.is_some_and(|(_, satd, ..)| satd <= (area >> 2)))
+                {
+                    continue;
+                }
+                owned_mvs = syntax.single_mvs(leaf, 1)?;
+                (&owned_mvs, new_ref1)
+            };
+            let near = &mvs.near[..mvs.near.len().min(2)];
+            let nears = (0..near.len()).map(|drl| (InterMode::Near, drl, zero, 0));
+            let new = new_cand.filter(|(_, _, mv, _)| !near.contains(mv));
+            for (mode, drl, mv, rate) in nears.chain(new) {
+                let modes = single_inter_modes(rf, mode, drl, mv);
+                if let Some((pred, satd)) = staged::best_fast_bawp(
+                    syntax,
+                    motion,
+                    leaf,
+                    (w, h),
+                    inputs.preset.chroma_lambda_pct,
+                    modes,
+                    scales,
+                )? {
+                    let bits = if mode == InterMode::Near {
+                        4 + rf as u32 + drl as u32
+                    } else {
+                        5 + rf as u32
+                    };
+                    consider(
+                        (&mut best, &mut ranked),
+                        coder.trace.as_mut(),
+                        satd,
+                        bits,
+                        rate,
+                        LeafChoice::inter(pred),
+                    );
+                }
             }
         }
     }

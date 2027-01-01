@@ -47,6 +47,13 @@ impl IntraTileSyntax {
             .and_then(|ref_idx| usize::try_from(ref_idx).ok())
     }
 
+    /// Stores the frame's `(modes, sb_cols)` grid on an inter tile for local IntraBC buffer checks.
+    pub(crate) fn set_bru_modes(&mut self, modes: Option<(Arc<[BruMode]>, usize)>) {
+        if let Some(inter) = self.inter.as_mut() {
+            inter.tile.bru_modes = modes;
+        }
+    }
+
     /// Writes the § 5.20.2.1 `bru_mode` symbol for a superblock in an active
     /// BRU tile using `TileBruModeCdf`.
     ///

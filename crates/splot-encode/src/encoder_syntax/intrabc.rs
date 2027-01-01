@@ -213,7 +213,10 @@ impl IntraTileSyntax {
         let outside_first = local && self.outside_region_first(frame.mi).ok()?;
         let local = local.then(|| {
             let coded = |row, col| tile.intrabc_coded_base_col(row, col);
-            let (regions, len) = local_regions(frame.mi, frame.sb_size, outside_first, coded);
+            let (regions, len) =
+                local_regions(frame.mi, frame.sb_size, outside_first, coded, |r, c| {
+                    tile.is_bru_inactive(r, c)
+                });
             LocalRegions { regions, len, tile }
         });
         Some(IntrabcChecker {
@@ -250,9 +253,12 @@ impl IntraTileSyntax {
                 |z: usize, bit: usize| z | ((x >> bit & 1) | (y >> bit & 1) << 1) << (2 * bit);
             (x / 64, (2..6).fold(0, cell))
         };
+        let sb64_clear = frame.sb_size != 64
+            || ((left / 64)..(x / 64)).all(|col| !inter.tile.is_bru_inactive(y / 64, col));
         let near = [top / 64, (bottom - 1) / 64] == [y / 64; 2]
             && left / 64 + 3 >= x / 64
-            && order(right - 1, bottom - 1) < order(x, y);
+            && order(right - 1, bottom - 1) < order(x, y)
+            && sb64_clear;
         global && global_bv_valid(&frame, mv) || local && near
     }
 
@@ -289,7 +295,9 @@ impl IntraTileSyntax {
         let outside_first = local && self.outside_region_first(frame.mi).ok()?;
         let area = local.then(|| {
             let coded = |row, col| tile.intrabc_coded_base_col(row, col);
-            LocalArea::new(frame.mi, frame.sb_size, outside_first, coded)
+            LocalArea::new(frame.mi, frame.sb_size, outside_first, coded, |r, c| {
+                tile.is_bru_inactive(r, c)
+            })
         });
         Some(IntrabcVectors(
             frame,
@@ -555,6 +563,7 @@ fn local_regions(
     sb_size: usize,
     outside_first: bool,
     base_col: impl Fn(usize, usize) -> Option<usize>,
+    is_bru_inactive: impl Fn(usize, usize) -> bool,
 ) -> ([(usize, usize); 4], usize) {
     let cur = (mi.0 / CHUNK4, mi.1 / CHUNK4);
     let entered = |(r, c): (usize, usize)| base_col(r * CHUNK4, c * CHUNK4) == Some(c * CHUNK4);
@@ -569,10 +578,14 @@ fn local_regions(
     match sb_size {
         64 => {
             for k in 1..=3 {
-                if let Some(col) = cur.1.checked_sub(k) {
-                    regions[len] = (cur.0, col);
-                    len += 1;
+                let Some(col) = cur.1.checked_sub(k) else {
+                    break;
+                };
+                if is_bru_inactive(cur.0, col) {
+                    break;
                 }
+                regions[len] = (cur.0, col);
+                len += 1;
             }
         }
         128 => {
@@ -608,8 +621,9 @@ impl LocalArea {
         sb_size: usize,
         outside_first: bool,
         base_col: impl Fn(usize, usize) -> Option<usize>,
+        is_bru_inactive: impl Fn(usize, usize) -> bool,
     ) -> Self {
-        let (regions, len) = local_regions(mi, sb_size, outside_first, &base_col);
+        let (regions, len) = local_regions(mi, sb_size, outside_first, &base_col, is_bru_inactive);
         let mut chunks = [((0usize, 0usize), [0u16; 16]); 4];
         for (slot, &(r, c)) in chunks[..len].iter_mut().zip(&regions[..len]) {
             let rows = core::array::from_fn(|y| {
@@ -898,13 +912,19 @@ mod tests {
         coded: impl Fn(usize, usize) -> bool,
         wide: Option<(usize, usize)>,
     ) -> (LocalArea, Vec<(usize, usize)>) {
-        let area = LocalArea::new(mi, sb_size, false, |row, col| {
-            let base = match wide {
-                Some((r, c)) if row / 16 == r && col / 32 == c / 2 => c * 16,
-                _ => col / 16 * 16,
-            };
-            coded(row, col).then_some(base)
-        });
+        let area = LocalArea::new(
+            mi,
+            sb_size,
+            false,
+            |row, col| {
+                let base = match wide {
+                    Some((r, c)) if row / 16 == r && col / 32 == c / 2 => c * 16,
+                    _ => col / 16 * 16,
+                };
+                coded(row, col).then_some(base)
+            },
+            |_, _| false,
+        );
         let chunks = area.chunks[..area.len].iter().map(|&(at, _)| at).collect();
         (area, chunks)
     }
@@ -975,7 +995,7 @@ mod tests {
         let (_, chunks) = regions((48, 64), 128, vertical, None);
         assert_eq!(chunks, [(3, 4), (2, 4), (2, 3)]);
         let column = |row: usize, col: usize| vertical(row, col).then_some(col / 16 * 16);
-        let (at, len) = local_regions((48, 64), 128, true, column);
+        let (at, len) = local_regions((48, 64), 128, true, column, |_, _| false);
         assert_eq!(at[..len], [(3, 4), (2, 4)]);
         let wide = |row: usize, col: usize| before(row, col) || row < 48;
         let (_, chunks) = regions((48, 64), 128, wide, Some((2, 4)));
@@ -1004,5 +1024,19 @@ mod tests {
         tiled.tile.1 = 64..160;
         assert!(!global_bv_valid(&tiled, [0, -(96 - 60) * 4 * 8]));
         assert!(global_bv_valid(&tiled, [-64 * 8, -(96 - 64) * 4 * 8]));
+    }
+
+    #[test]
+    fn bru_inactive_resets_sb64_local_regions_while_preserving_support() {
+        let col_map = |_: usize, col: usize| Some(col / 16 * 16);
+        let (support_only, len_support) = local_regions((0, 64), 64, false, col_map, |_, c| c == 2);
+        assert_eq!(support_only[..len_support], [(0, 4), (0, 3)]);
+
+        let (immediate_inactive, len_imm) =
+            local_regions((0, 64), 64, false, col_map, |_, c| c == 3);
+        assert_eq!(immediate_inactive[..len_imm], [(0, 4)]);
+
+        let (all_open, len_open) = local_regions((0, 64), 64, false, col_map, |_, _| false);
+        assert_eq!(all_open[..len_open], [(0, 4), (0, 3), (0, 2), (0, 1)]);
     }
 }

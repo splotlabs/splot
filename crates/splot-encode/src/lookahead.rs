@@ -21,7 +21,7 @@ use splot_parallel::WorkerPool;
 use splot_recon::PlaneSize;
 
 use crate::config::Config;
-use crate::frame::SourceFrame;
+use crate::frame::{SourceFrame, SourcePlanes};
 use crate::gop::{ChangeKind, GopFrame, SceneChange};
 use crate::hme::{self, FrameMotion, Plane, Pyramid};
 use crate::kernels::motion::{Motion, block_sads, nine_sads};
@@ -79,14 +79,23 @@ pub(crate) struct BlockMotion {
     pub(crate) mv: (i32, i32),
 }
 
+/// Region luma, contrast (MAD) and chroma summary for one frame.
+#[derive(Clone)]
+struct RegionStats {
+    display_index: u64,
+    luma: Vec<u32>,
+    mad: Vec<u32>,
+    uv: Vec<(u16, u16)>,
+}
+
 /// One analysed frame.
 struct Analysis {
     display_index: u64,
     full: Plane,
     pyramid: Pyramid,
     intra: Vec<u32>,
-    /// The [`region_sums`] of a row with BAWP; empty without.
-    regions: Vec<u32>,
+    /// The [`RegionStats`] of a row with BAWP; empty vectors without.
+    regions: RegionStats,
     /// The [`Activity::visibility`] of the blocks of a row with `xpsnr_aq`; empty
     /// without.
     visibility: Vec<u32>,
@@ -118,6 +127,8 @@ pub(crate) struct Lookahead {
     pub(crate) is_screen: bool,
     /// The preset's `bawp`.
     bawp: bool,
+    /// Collect detailed MAD/UV region fade cues (skipped on unmatched fast_md >= 3).
+    detailed_bawp: bool,
     /// Whether the preset has an `xpsnr_aq`.
     xpsnr_aq: bool,
     /// Whether the preset has `psnr_aq` (when `xpsnr_aq` is 0).
@@ -135,6 +146,8 @@ pub(crate) struct Lookahead {
     ratios: VecDeque<u64>,
     /// The last scene cut in the frames that the lookahead still compares with.
     last_cut: Option<LastCut>,
+    /// Region summary of the most recently dropped coded frame when BAWP is enabled.
+    last_coded_ref_regions: Option<RegionStats>,
     /// Stops the motion searches of a cancelled encoder.
     pub(crate) cancel: crate::cancel::CancelToken,
 }
@@ -176,6 +189,8 @@ impl Lookahead {
             fast_analysis,
             is_screen: false,
             bawp: preset.bawp,
+            detailed_bawp: preset.bawp
+                && (preset.bawp_search > 0 || preset.fast_md.values().iter().any(|&v| v < 3)),
             xpsnr_aq: preset.xpsnr_aq > 0,
             psnr_aq: preset.psnr_aq > 0,
             frames: VecDeque::new(),
@@ -192,6 +207,7 @@ impl Lookahead {
             .then(OpenLoopMotion::new),
             ratios: VecDeque::new(),
             last_cut: None,
+            last_coded_ref_regions: None,
             cancel: crate::cancel::CancelToken::default(),
         }
     }
@@ -212,9 +228,32 @@ impl Lookahead {
         let (full, pyramid) = Pyramid::from_frame(self.backend, frame);
         let intra = self.intra_costs(pyramid.level(self.shift as usize));
         let regions = if self.bawp {
-            encode_simd!(self.backend, simd => region_sums(simd, pyramid.level(2), frame.plane_sizes()[0]))
+            let luma_size = frame.plane_sizes()[0];
+            let quarter = pyramid.level(2);
+            let luma = encode_simd!(self.backend, simd => region_sums(simd, quarter, luma_size));
+            let mad = if self.detailed_bawp {
+                region_mads(quarter, luma_size, &luma)
+            } else {
+                Vec::new()
+            };
+            let uv = if self.detailed_bawp {
+                region_uv_means(frame)
+            } else {
+                Vec::new()
+            };
+            RegionStats {
+                display_index,
+                luma,
+                mad,
+                uv,
+            }
         } else {
-            Vec::new()
+            RegionStats {
+                display_index,
+                luma: Vec::new(),
+                mad: Vec::new(),
+                uv: Vec::new(),
+            }
         };
         self.frames.push_back(Analysis {
             display_index,
@@ -420,6 +459,9 @@ impl Lookahead {
         while let Some(frame) = self.frames.pop_front_if(is_old) {
             let level = frame.pyramid.shared_level(self.shift as usize);
             self.past.push_back(Arc::clone(level));
+            if self.bawp {
+                self.last_coded_ref_regions = Some(frame.regions.clone());
+            }
             if let Some(cut) = &mut self.last_cut
                 && cut.display_index == frame.display_index + 1
             {
@@ -652,17 +694,95 @@ impl Lookahead {
         steady
     }
 
+    fn regions(&self, display_index: u64) -> Option<&RegionStats> {
+        if let Some(frame) = self.frame(display_index) {
+            return Some(&frame.regions);
+        }
+        self.last_coded_ref_regions
+            .as_ref()
+            .filter(|regions| regions.display_index == display_index)
+    }
+
     fn brightness_changes(&self, current: u64, reference: u64) -> bool {
-        let (Some(now), Some(then)) = (self.frame(current), self.frame(reference)) else {
+        let (Some(now), Some(then)) = (self.regions(current), self.regions(reference)) else {
             return true;
         };
-        let changed = |up: bool| {
-            let pairs = now.regions.iter().zip(&then.regions);
-            pairs
-                .filter(|&(&a, &b)| (a > b) == up && 200 * u64::from(a.abs_diff(b)) > u64::from(a))
-                .count()
+        if now.luma.is_empty() || now.luma.len() != then.luma.len() {
+            return true;
+        }
+        let luma_changed = monotonic_regions(
+            now.luma.len(),
+            7,
+            10,
+            now.luma.iter().zip(&then.luma).map(|(&a, &b)| {
+                let big = u64::from(a.abs_diff(b)) * 200 > u64::from(a.max(b));
+                (big, a > b)
+            }),
+        );
+        if luma_changed {
+            return true;
+        }
+        let contrast_changed = now.mad.len() == then.mad.len()
+            && !now.mad.is_empty()
+            && monotonic_regions(
+                now.mad.len(),
+                7,
+                10,
+                now.mad.iter().zip(&then.mad).map(|(&a, &b)| {
+                    let peak = a.max(b);
+                    let big = peak >= 64 && u64::from(a.abs_diff(b)) * 25 > u64::from(peak) * 3;
+                    (big, a > b)
+                }),
+            );
+        if contrast_changed {
+            return true;
+        }
+        let chroma_changed = now.uv.len() == then.uv.len()
+            && !now.uv.is_empty()
+            && [0, 1].into_iter().any(|ch| {
+                monotonic_regions(
+                    now.uv.len(),
+                    7,
+                    10,
+                    now.uv.iter().zip(&then.uv).map(|(&a, &b)| {
+                        let (ca, cb) = if ch == 0 { (a.0, b.0) } else { (a.1, b.1) };
+                        (ca.abs_diff(cb) >= 64, ca > cb)
+                    }),
+                )
+            });
+        chroma_changed || self.mv_brightness_changes(current, reference)
+    }
+
+    fn mv_brightness_changes(&self, current: u64, reference: u64) -> bool {
+        let Some(blocks) = self.motion.get(&(current, reference)) else {
+            return false;
         };
-        10 * changed(true).max(changed(false)) >= 7 * now.regions.len()
+        let (Some(cur_p), Some(ref_p)) = (self.level(current), self.level(reference)) else {
+            return false;
+        };
+        if blocks.len() != self.cols * self.rows || blocks.is_empty() {
+            return false;
+        }
+        monotonic_regions(
+            blocks.len(),
+            55,
+            100,
+            blocks.iter().enumerate().map(|(idx, bm)| {
+                let x = ((idx % self.cols) * BLOCK) as i32;
+                let y = ((idx / self.cols) * BLOCK) as i32;
+                let (Some(cur_blk), Some(ref_blk)) = (
+                    cur_p.block(x, y, BLOCK, BLOCK),
+                    ref_p.block(x + bm.mv.0, y + bm.mv.1, BLOCK, BLOCK),
+                ) else {
+                    return (false, false);
+                };
+                let cur_sum = block8_sum(cur_blk, cur_p.stride);
+                let ref_sum = block8_sum(ref_blk, ref_p.stride);
+                let diff = cur_sum.abs_diff(ref_sum);
+                let big = diff >= 128 && u64::from(diff) * 200 > u64::from(cur_sum.max(ref_sum));
+                (big, cur_sum > ref_sum)
+            }),
+        )
     }
 
     /// The level of the analysis blocks of frame `display_index`, also when it is
@@ -794,6 +914,120 @@ pub(crate) fn nearest(coded: &[u64], display: u64) -> impl Iterator<Item = u64> 
     past.into_iter().chain(future)
 }
 
+fn region_x_edge(i: usize, width: usize) -> usize {
+    i * width.max(REGIONS) / REGIONS
+}
+
+fn region_y_edge(i: usize, height: usize) -> usize {
+    (i * height.max(REGIONS)).div_ceil(REGIONS)
+}
+
+fn monotonic_regions(
+    len: usize,
+    min_num: usize,
+    min_den: usize,
+    items: impl Iterator<Item = (bool, bool)>,
+) -> bool {
+    let (mut up, mut down) = (0usize, 0usize);
+    for (changed, is_up) in items {
+        if changed {
+            if is_up {
+                up += 1;
+            } else {
+                down += 1;
+            }
+        }
+    }
+    len > 0 && up.max(down) * min_den >= min_num * len
+}
+
+fn block8_sum(plane: &[u8], stride: usize) -> u32 {
+    let mut sum = 0u32;
+    for y in 0..BLOCK {
+        let row = &plane[y * stride..y * stride + BLOCK];
+        for &s in row {
+            sum += u32::from(s);
+        }
+    }
+    sum
+}
+
+/// Per-region 1/16 8-bit mean absolute deviations of `plane` around `sums`.
+fn region_mads(plane: &Plane, size: PlaneSize, sums: &[u32]) -> Vec<u32> {
+    let (width, height) = (size.width().div_ceil(4), size.height().div_ceil(4));
+    let (cols, rows) = (width.min(REGIONS), height.min(REGIONS));
+    debug_assert_eq!(sums.len(), cols * rows);
+    let mut mads = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        let (y0, y1) = (region_y_edge(r, height), region_y_edge(r + 1, height));
+        for c in 0..cols {
+            let (x0, x1) = (region_x_edge(c, width), region_x_edge(c + 1, width));
+            let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
+            let mean = ((u64::from(sums[r * cols + c]) + area / 2) / area) as u8;
+            let mut sad = 0u64;
+            for y in y0..y1 {
+                for &s in &plane.row(y)[x0..x1] {
+                    sad += u64::from(s.abs_diff(mean));
+                }
+            }
+            mads.push((((sad << 4) + area / 2) / area) as u32);
+        }
+    }
+    mads
+}
+
+/// Per-region 1/16 8-bit `(U, V)` mean values; empty on monochrome frames.
+fn region_uv_means(frame: &SourceFrame) -> Vec<(u16, u16)> {
+    let sizes = frame.plane_sizes();
+    if sizes.len() < 3 {
+        return Vec::new();
+    }
+    let shift = frame.bit_depth().bits().saturating_sub(8);
+    let (w, h) = (
+        sizes[1].width().min(sizes[2].width()),
+        sizes[1].height().min(sizes[2].height()),
+    );
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    match frame.planes() {
+        SourcePlanes::Eight([_, u, v]) => uv_plane_means(u, v, (w, h), shift),
+        SourcePlanes::Ten([_, u, v]) => uv_plane_means(u, v, (w, h), shift),
+    }
+}
+
+fn uv_plane_means<T: Copy + Into<u64>>(
+    (u, us): (&[T], usize),
+    (v, vs): (&[T], usize),
+    (width, height): (usize, usize),
+    shift: u8,
+) -> Vec<(u16, u16)> {
+    if u.is_empty() || v.is_empty() {
+        return Vec::new();
+    }
+    let (cols, rows) = (width.min(REGIONS), height.min(REGIONS));
+    let mut out = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        let (y0, y1) = (region_y_edge(r, height), region_y_edge(r + 1, height));
+        for c in 0..cols {
+            let (x0, x1) = (region_x_edge(c, width), region_x_edge(c + 1, width));
+            let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
+            let (mut su, mut sv) = (0u64, 0u64);
+            for y in y0..y1 {
+                let (ur, vr) = (&u[y * us + x0..y * us + x1], &v[y * vs + x0..y * vs + x1]);
+                for (&ua, &va) in ur.iter().zip(vr) {
+                    su += ua.into();
+                    sv += va.into();
+                }
+            }
+            let norm =
+                |s: u64| ((((s << 4) >> shift) + area / 2) / area).min(u64::from(u16::MAX)) as u16;
+            out.push((norm(su), norm(sv)));
+        }
+    }
+    out
+}
+
 /// The luma sums of a grid of at most [`REGIONS`] regions per side of the
 /// quarter level `plane` of a `size` frame. The plane covers whole
 /// superblocks, but the sums leave out the copies of the frame edge.
@@ -808,8 +1042,8 @@ fn region_sums<S: fearless_simd::Simd>(simd: S, plane: &Plane, size: PlaneSize) 
     const { assert!(BATCH * u8::MAX as usize <= i16::MAX as usize) };
     let (width, height) = (size.width().div_ceil(4), size.height().div_ceil(4));
     let (cols, rows) = (width.min(REGIONS), height.min(REGIONS));
-    let x_edge = |i: usize| i * width.max(REGIONS) / REGIONS;
-    let y_edge = |i: usize| (i * height.max(REGIONS)).div_ceil(REGIONS);
+    let x_edge = |i: usize| region_x_edge(i, width);
+    let y_edge = |i: usize| region_y_edge(i, height);
     debug_assert!(plane.width >= width.next_multiple_of(16));
     if width <= REGIONS || width == 16 {
         let mut sums = Vec::with_capacity(rows * cols);
@@ -1317,5 +1551,96 @@ pub(crate) mod tests {
         assert!(!stream_1t.is_empty());
         assert_eq!(encode(2), stream_1t);
         assert_eq!(encode(8), stream_1t);
+    }
+
+    #[test]
+    fn contrast_chroma_mv_partial_fades_and_last_coded_ref_regions() {
+        let make_frame = |cfg: &Config, pts: u64, y_fn: &dyn Fn(usize, usize) -> u16, uv: u16| {
+            let sizes = cfg.plane_sizes().unwrap();
+            let y = (0..sizes[0].height())
+                .flat_map(|r| (0..sizes[0].width()).map(move |c| y_fn(c, r)))
+                .collect();
+            let planes = if sizes.len() == 3 {
+                [
+                    y,
+                    vec![uv; sizes[1].width() * sizes[1].height()],
+                    vec![uv; sizes[2].width() * sizes[2].height()],
+                ]
+            } else {
+                [y, Vec::new(), Vec::new()]
+            };
+            SourceFrame::new(cfg, pts, planes).unwrap()
+        };
+
+        let mut cfg = Config::new(136, 72);
+        let mut preset = *cfg.preset.params();
+        preset.bawp = true;
+
+        let mut contrast_la = Lookahead::new(&cfg, &preset, None);
+        contrast_la.push(
+            &make_frame(
+                &cfg,
+                0,
+                &|x, y| if (x + y).is_multiple_of(8) { 168 } else { 88 },
+                128,
+            ),
+            0,
+        );
+        contrast_la.push(
+            &make_frame(
+                &cfg,
+                1,
+                &|x, y| if (x + y).is_multiple_of(8) { 148 } else { 108 },
+                128,
+            ),
+            1,
+        );
+        assert!(contrast_la.brightness_changes(1, 0));
+
+        let mut chroma_la = Lookahead::new(&cfg, &preset, None);
+        chroma_la.push(&make_frame(&cfg, 0, &|_, _| 128, 128), 0);
+        chroma_la.push(&make_frame(&cfg, 1, &|_, _| 128, 134), 1);
+        assert!(chroma_la.brightness_changes(1, 0));
+
+        cfg.chroma = splot_recon::PixelFormat::Monochrome;
+        let mut mono_la = Lookahead::new(&cfg, &preset, None);
+        mono_la.push(&make_frame(&cfg, 0, &|_, _| 128, 128), 0);
+        mono_la.push(&make_frame(&cfg, 1, &|_, _| 128, 134), 1);
+        assert!(!mono_la.brightness_changes(1, 0));
+        cfg.chroma = splot_recon::PixelFormat::Yuv420;
+
+        let mut partial_la = Lookahead::new(&cfg, &preset, None);
+        let f0 = make_frame(&cfg, 0, &|x, y| ((x * 7 + y * 5) % 80 + 80) as u16, 128);
+        let f2 = make_frame(
+            &cfg,
+            2,
+            &|x, y| {
+                let s = (x * 7 + y * 5) % 80 + 80;
+                if y < 44 {
+                    (s * 9 / 10) as u16
+                } else {
+                    s as u16
+                }
+            },
+            128,
+        );
+        partial_la.push(&f0, 0);
+        partial_la.push(
+            &make_frame(&cfg, 1, &|x, y| ((x * 7 + y * 5) % 80 + 80) as u16, 128),
+            1,
+        );
+        partial_la.push(&f2, 2);
+        assert!(!partial_la.brightness_changes(2, 0));
+        assert!(partial_la.motion(2, 0).is_some());
+        assert!(partial_la.brightness_changes(2, 0));
+
+        let mut retained = Lookahead::new(&cfg, &preset, None);
+        retained.push(&make_frame(&cfg, 0, &|_, _| 160, 128), 0);
+        retained.push(&make_frame(&cfg, 1, &|_, _| 160, 128), 1);
+        retained.push(&make_frame(&cfg, 2, &|_, _| 120, 128), 2);
+        retained.retain_from(2, 2);
+        assert!(retained.frame(0).is_none());
+        assert!(retained.brightness_changes(2, 0));
+        assert!(!retained.brightness_changes(1, 0));
     }
 }

@@ -471,6 +471,8 @@ pub(crate) struct EncoderInterTile {
     last_refinement: Cell<Option<(RefinementKey, CompoundRefinement)>>,
     /// The symbols of the last motion, reused until the grid mutates.
     symbols: Cell<ModeSymbols>,
+    /// Per-superblock BRU modes `(modes, sb_cols)` when `use_bru == 1`.
+    pub(super) bru_modes: Option<(Arc<[crate::encoder_syntax::BruMode]>, usize)>,
     /// The luma SATD of the predictions at [`Self::score_key`].
     scores: Vec<Option<(ScoreKey, u64)>>,
 }
@@ -668,6 +670,7 @@ impl EncoderInterTile {
             last_mode_ctx: Cell::new(None),
             last_refinement: Cell::new(None),
             symbols: Cell::default(),
+            bru_modes: None,
             scores: Vec::new(),
         };
         tile.compound_pairs = tile.derive_compound_pairs();
@@ -696,6 +699,13 @@ impl EncoderInterTile {
     /// `NumTotalRefs`.
     pub(crate) fn num_total_refs(&self) -> usize {
         self.ref_frame_idx.len()
+    }
+
+    /// Whether SB64 `(r64, c64)` is `BruMode::Inactive` under active BRU.
+    pub(super) fn is_bru_inactive(&self, r64: usize, c64: usize) -> bool {
+        self.bru_modes.as_ref().is_some_and(|(modes, cols)| {
+            modes.get(r64 * *cols + c64) == Some(&crate::encoder_syntax::BruMode::Inactive)
+        })
     }
 
     /// Reference slot index for `ref_frame`.

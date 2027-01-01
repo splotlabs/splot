@@ -33,7 +33,7 @@ fn object_frame(config: &Config, index: u32) -> SourceFrame {
             _ => (config.chroma.subsampling_x(), config.chroma.subsampling_y()),
         };
         let width = (config.width as usize + (1 << sx) - 1) >> sx;
-        for y in (24 >> sy)..(56 >> sy) {
+        for y in (32 >> sy)..(64 >> sy) {
             for x in (32 >> sx)..(64 >> sx) {
                 let hash = (x * 0x9E37 + y * 0x85EB + index as usize * 0x2C1B) as u32;
                 samples[y * width + x] = (hash.wrapping_mul(0x2545_F491) >> 20) as u16 % (max + 1);

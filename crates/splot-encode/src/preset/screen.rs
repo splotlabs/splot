@@ -187,6 +187,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             global_motion: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion_predict: i < 5,
             bawp: !fast,
+            bawp_search: [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0][i],
             chroma_fast: Levels::all(false),
             leaf_refine: Levels::all(LeafRefine::Off),
             estimate_residual: Levels::all(false),

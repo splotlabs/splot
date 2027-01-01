@@ -375,9 +375,10 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.global_motion_predict,
             p0.interintra,
             p0.interintra_search,
+            p0.bawp_search,
             p0.tip_newmv,
         ),
-        (2, false, 2, true, true, 1, true)
+        (2, false, 2, true, true, 1, 2, true)
     );
     assert_eq!(
         (
@@ -612,6 +613,8 @@ fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
     }
     for pair in SCREEN_PRESETS.windows(2) {
         let (slow, fast) = (&pair[0], &pair[1]);
+        assert!(fast.bawp <= slow.bawp);
+        assert!(fast.bawp_search <= slow.bawp_search);
         assert!(fast.intrabc_local <= slow.intrabc_local);
         assert!(fast.intrabc_inter <= slow.intrabc_inter);
         assert!(fast.intrabc_drl <= slow.intrabc_drl);

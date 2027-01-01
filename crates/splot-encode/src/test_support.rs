@@ -1168,6 +1168,42 @@ pub(crate) fn coded_frame_headers(annexb: &[u8]) -> Vec<(ObuHeader, FrameHeaderC
     out
 }
 
+/// Encodes `frames` with `config` under a `CommittedBlocks` decision trace and
+/// counts committed blocks matching `predicate`.
+pub(crate) fn count_committed_blocks(
+    config: &Config,
+    frames: impl IntoIterator<Item = crate::SourceFrame>,
+    range: core::ops::Range<u64>,
+    mut predicate: impl FnMut(&crate::trace::LeafPrediction) -> bool,
+) -> usize {
+    let mut encoder = crate::Encoder::new(config.clone()).unwrap();
+    encoder.start_decision_trace(
+        crate::trace::DecisionTraceRequest::new(range, usize::MAX, usize::MAX)
+            .with_kind(crate::trace::DecisionKind::CommittedBlocks),
+    );
+    for frame in frames {
+        encoder.send_frame(frame).unwrap();
+    }
+    encoder.flush().unwrap();
+    while encoder.receive_packet().unwrap().is_some() {}
+    encoder
+        .take_decision_trace()
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                crate::trace::DecisionEvent::Committed(node)
+                    if matches!(
+                        node.data,
+                        crate::trace::CommittedData::Block(leaf) if predicate(&leaf.prediction)
+                    )
+            )
+        })
+        .count()
+}
+
 #[test]
 #[should_panic(expected = "SPLOT_AVM_DECODER is not set")]
 fn required_avm_decoder_panics_when_unset() {

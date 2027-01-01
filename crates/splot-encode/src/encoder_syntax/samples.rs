@@ -117,6 +117,7 @@ impl Samples {
 
         pub(crate) fn blocks_sse(&self, blocks: &[TransformBlock]) -> Result<u64>;
         pub(crate) fn blocks_satd(&mut self, blocks: &[TransformBlock]) -> Result<u64>;
+        pub(crate) fn blocks_satd_by_plane(&mut self, blocks: &[TransformBlock]) -> Result<(u64, u64)>;
         pub(crate) fn quadrant_sse(&mut self, tx: &TransformBlock) -> Result<[u64; 4]>;
         pub(crate) fn unit_satds(&mut self, tx: &TransformBlock, each: impl FnMut(Size, u64))
             -> Result<()>;
