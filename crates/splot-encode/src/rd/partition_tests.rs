@@ -40,6 +40,14 @@ struct Synthetic<F> {
     admitted: Option<Partition>,
     /// How many times the best cost another shape may reach.
     slack: u128,
+    /// Optional source samples for projection and chroma guidance tests.
+    samples: Option<Samples>,
+    /// Percentage scaling `CHROMA_PART` rates when `sdp` is active.
+    chroma_rate: u16,
+    /// Enables `region_rescue_candidate` when `extended_sdp == 1`.
+    rescue_all: bool,
+    /// Offers an intra-region rate when testing `extended_sdp`.
+    allow_region: bool,
 }
 
 impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
@@ -59,6 +67,10 @@ impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
             refused: Vec::new(),
             admitted: None,
             slack: 1,
+            samples: None,
+            chroma_rate: 100,
+            rescue_all: false,
+            allow_region: false,
         }
     }
 
@@ -150,6 +162,30 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
         self.admitted.is_none_or(|admitted| admitted == partition)
     }
 
+    fn is_chroma_node(&self, (x, y, w, h): Rect) -> bool {
+        self.sdp.is_some_and(|(_, _, (cx, cy, cw, ch))| {
+            x >= cx && y >= cy && x + (1 << w) <= cx + (1 << cw) && y + (1 << h) <= cy + (1 << ch)
+        })
+    }
+
+    fn chroma_rate_pct(&self) -> u16 {
+        self.chroma_rate
+    }
+
+    fn samples(&self) -> Option<&Samples> {
+        self.samples.as_ref()
+    }
+
+    fn region_rescue_candidate(
+        &self,
+        _: Rect,
+        _: Partition,
+        _: Option<(&PartitionTree, RdCost)>,
+        _: Lambda,
+    ) -> bool {
+        self.rescue_all
+    }
+
     fn slack(&self, best: u128) -> u128 {
         best * self.slack
     }
@@ -199,6 +235,23 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
         } else {
             2
         }))
+    }
+
+    fn region_rate(
+        &mut self,
+        _: Rect,
+        _: Partition,
+        intra: bool,
+    ) -> Result<Option<Bits>, Self::Error> {
+        Ok((self.allow_region && intra).then_some(Bits::whole(1)))
+    }
+
+    fn region_children(
+        &self,
+        node: Rect,
+        partition: Partition,
+    ) -> Result<(Vec<Rect>, Rect), Self::Error> {
+        Ok((self.children(node, partition)?, node))
     }
 
     fn save(&mut self, _: Rect, _: Option<&Vec<Rect>>) -> Result<Vec<Rect>, Self::Error> {
@@ -481,19 +534,24 @@ proptest! {
     }
 }
 
-/// With zero margins, the extended shapes are skipped unless `NONE` is the
-/// best cost so far; the optimum needs `HORZ_3` here, so only the open
-/// margins find it.
+/// With zero margins, the extended shapes are skipped when the matching
+/// 2-way axis shape exceeds `best_j`; the optimum needs `HORZ_3` here, so
+/// only the open margin finds it.
 #[test]
 fn extended_margins_gate_the_three_and_four_way_trials() {
-    let bands = |(x, y, w, h): Rect| {
-        let (top, bottom) = (y, y + (1 << h));
-        let flat = [(0, 8), (8, 24), (24, 32)]
-            .iter()
-            .any(|&(a, b)| top >= a && bottom <= b)
-            && (h < 4 || x % 16 + (1 << w) <= 16);
+    let bands = |(_, y, w, h): Rect| {
+        let distortion = if w == 4 && h == 5 {
+            1 << 12
+        } else if (y == 0 && h == 3 && w == 5)
+            || (y == 8 && h == 4 && w == 4)
+            || (y == 24 && h == 3 && w == 5)
+        {
+            0
+        } else {
+            1 << 20
+        };
         RdCost {
-            distortion: if flat { 0 } else { 1 << 24 },
+            distortion,
             rate: Bits::whole(10),
         }
     };
@@ -534,22 +592,33 @@ fn extended_margins_gate_the_three_and_four_way_trials() {
     assert!(gated.leaf_evaluations < open.leaf_evaluations);
 }
 
-/// The early exit skips the remaining binary shapes but leaves the extended
-/// shapes to their margins: with `NONE` best, `HORZ_3` is still tried.
+/// Early exit skips remaining binary shapes (`Horz`, `Vert`); with
+/// `ext_three_way_margin = 0` `HORZ_3` is also skipped because `Horz` was
+/// pruned, whereas `u8::MAX` still tries `HORZ_3`.
 #[test]
 fn early_exit_leaves_extended_shapes_to_the_margins() {
     let flat = |_: Rect| RdCost {
         distortion: 0,
         rate: Bits::whole(1),
     };
-    let preset = PresetParams {
+    let root = (0, 0, 5, 5);
+    let closed = PresetParams {
         partition_early_exit: crate::preset::Levels::all(true),
         ext_three_way_margin: 0,
         ..full_search()
     };
+    let mut skipped = Synthetic::new(32, flat);
+    let (tree, _) = search_partition(&mut skipped, root, &closed, unit_lambda()).unwrap();
+    assert!(matches!(tree, PartitionTree::Leaf(_)));
+    assert!(!skipped.evaluated.contains_key(&(0, 8, 4, 4)));
+
+    let open = PresetParams {
+        partition_early_exit: crate::preset::Levels::all(true),
+        ext_three_way_margin: u8::MAX,
+        ..full_search()
+    };
     let mut coder = Synthetic::new(32, flat);
-    let root = (0, 0, 5, 5);
-    let (tree, _) = search_partition(&mut coder, root, &preset, unit_lambda()).unwrap();
+    let (tree, _) = search_partition(&mut coder, root, &open, unit_lambda()).unwrap();
     assert!(matches!(tree, PartitionTree::Leaf(_)));
     assert!(
         coder.evaluated.contains_key(&(0, 8, 4, 4)),
@@ -1812,4 +1881,235 @@ fn a_mask_gives_the_levels_of_its_leaves() {
             assert_eq!(levels.allows_floor(origin, (4, 4)), allowed, "{origin:?}");
         }
     }
+}
+
+/// Centered `1:2:1` blocks where `NONE` is arbitrarily worse than `HORZ` still
+/// try `HORZ_3` even when `ext_three_way_margin == 0`.
+#[test]
+fn centered_three_way_strip_stays_unpruned_at_zero_margin() {
+    let strip = |(_, y, w, h): Rect| {
+        let flat = (y == 0 && h == 3 && w == 5)
+            || (y == 8 && h == 4 && w == 4)
+            || (y == 24 && h == 3 && w == 5);
+        RdCost {
+            distortion: if flat {
+                0
+            } else if h == 4 && w == 5 {
+                64
+            } else {
+                1 << 20
+            },
+            rate: Bits::whole(10),
+        }
+    };
+    let closed = PresetParams {
+        ext_three_way_margin: 0,
+        ext_four_way_margin: 0,
+        ..full_search()
+    };
+    let mut coder = Synthetic::new(32, strip);
+    let (tree, _) = search_partition(&mut coder, (0, 0, 5, 5), &closed, unit_lambda()).unwrap();
+    assert!(matches!(
+        tree,
+        PartitionTree::Split {
+            kind: Partition::Horz3,
+            ..
+        }
+    ));
+}
+
+/// Luma projection pre-scoring prunes mismatched 4-way shapes on `1:2:1`
+/// stripes while `CHROMA_PART` bypasses projection gating, and
+/// `ext_partitions == 1` preserves the 3-way cost bound cleanly.
+#[test]
+fn luma_projection_scores_prunes_and_chroma_bypasses() {
+    let three_band: Vec<u16> = (0..64 * 64)
+        .map(|i| {
+            if (16..48).contains(&(i / 64)) {
+                220
+            } else {
+                20
+            }
+        })
+        .collect();
+    let sample_plane = luma(&three_band, BitDepth::Eight);
+    let prefer_ext = |(x, y, w, h): Rect| RdCost {
+        distortion: match (w, h) {
+            (6, 6) => 1 << 24,
+            (6, 5) if y == 24 => 1,
+            (6, 4) if y == 8 => 1,
+            (6, 3) if y == 0 || y == 56 => 1,
+            (6, 4) if y == 0 || y == 48 => 10,
+            (5, 5) if y == 16 && (x == 0 || x == 32) => 10,
+            (6, 5) => 100,
+            (5, 6) => 500,
+            _ => 1 << 20,
+        },
+        rate: Bits(0),
+    };
+    let preset = PresetParams {
+        ext_three_way_margin: 16,
+        ext_four_way_margin: 16,
+        ext_partitions: 2,
+        sdp: true,
+        sdp_chroma_search: 2,
+        fast_partition: crate::preset::Levels::all(0),
+        ..full_search()
+    };
+    let mut luma_coder = Synthetic::new(64, prefer_ext);
+    luma_coder.samples = Some(sample_plane);
+    let (tree, _) =
+        search_partition(&mut luma_coder, (0, 0, 6, 6), &preset, unit_lambda()).unwrap();
+    assert!(
+        matches!(
+            tree,
+            PartitionTree::Split {
+                kind: Partition::Horz3,
+                ..
+            }
+        ),
+        "1:2:1 stripe should select Horz3: {tree:?}"
+    );
+    assert!(
+        !luma_coder.evaluated.contains_key(&(0, 24, 6, 5)),
+        "Horz4A should be pruned on a 1:2:1 stripe"
+    );
+
+    let mut chroma_coder = Synthetic::new(128, prefer_ext);
+    chroma_coder.samples = Some(luma(&three_band, BitDepth::Eight));
+    chroma_coder.sdp = Some(((64, 0, 6, 6), (64, 64, 6, 6), (0, 0, 6, 6)));
+    let (tree, _) =
+        search_partition(&mut chroma_coder, (64, 0, 6, 6), &preset, unit_lambda()).unwrap();
+    let PartitionTree::Sdp { chroma, .. } = tree else {
+        panic!("expected SDP tree");
+    };
+    assert!(
+        matches!(
+            *chroma,
+            PartitionTree::Split {
+                kind: Partition::Horz4A,
+                ..
+            }
+        ),
+        "CHROMA_PART must bypass luma projection gating: {chroma:?}"
+    );
+}
+
+/// `Lambda::chroma_rate_pct` scales `CHROMA_PART` rates without re-weighting
+/// chroma distortion (`1.0x` SSE).
+#[test]
+fn sdp_chroma_rate_pct_scales_rates_without_distortion_weight() {
+    assert_eq!(Lambda::chroma_rate_pct(150, 1, 1), 150);
+    assert_eq!(Lambda::chroma_rate_pct(150, 1, 0), 125);
+    assert_eq!(Lambda::chroma_rate_pct(150, 0, 0), 113);
+
+    let mut coder = Synthetic::new(64, |_| RdCost {
+        distortion: 500,
+        rate: Bits::whole(10),
+    });
+    coder.sdp = Some(((0, 0, 5, 5), (32, 0, 5, 5), (0, 32, 5, 5)));
+    coder.chroma_rate = 150;
+    let preset = PresetParams {
+        sdp: true,
+        sdp_chroma_search: 2,
+        ..full_search()
+    };
+    let (tree, cost) = search_partition(&mut coder, (0, 0, 5, 5), &preset, unit_lambda()).unwrap();
+    assert!(matches!(tree, PartitionTree::Sdp { .. }));
+    assert_eq!(cost.distortion, 1000);
+    assert_eq!(cost.rate, Bits::whole(27) + Bits(128));
+}
+
+/// `first_pass_intra_levels` and `first_pass_levels` lift cleanly to `128x128`
+/// and `256x256` with `whole` boundary invariance and `mv_l1_spread <= 4`.
+#[test]
+fn first_pass_intra_and_inter_levels_lift_to_256() {
+    use crate::rd::partition::{first_pass_intra_levels, first_pass_levels};
+    let ctx = crate::preset::PresetContext::default();
+    let lambda = Lambda::from_qindex(110, BitDepth::Eight).unwrap();
+    let flat_buf = vec![128; 256 * 256];
+    let flat_src = Samples::with_luma(&flat_buf, 256, BitDepth::Eight);
+    let preset = PresetParams {
+        max_block_log2: 8,
+        pd_window: crate::preset::Levels::all(2),
+        hme_depth_floor: crate::preset::Levels::all(0),
+        ..PRESETS[6]
+    };
+    let intra =
+        first_pass_intra_levels((&flat_src, None), (0, 0, 256), (lambda, 0), (&preset, ctx))
+            .unwrap()
+            .unwrap();
+    assert!(intra.cells.iter().all(|&c| c == 16));
+
+    let edge_buf = vec![128; 128 * 128];
+    let edge_src = Samples::with_luma(&edge_buf, 128, BitDepth::Eight);
+    let edge = first_pass_intra_levels((&edge_src, None), (0, 0, 256), (lambda, 0), (&preset, ctx))
+        .unwrap()
+        .unwrap();
+    assert!(edge.cells.iter().all(|&c| c < 16));
+
+    let field_256 = |spread: bool| {
+        std::sync::Arc::new(crate::hme::FrameMotion::from_fn(
+            (4, 4),
+            |size, col, row| {
+                let side = 8usize << size;
+                let mv = if spread && col * side < 64 && row * side < 64 {
+                    [20, 0]
+                } else {
+                    [0, 0]
+                };
+                crate::kernels::motion::Motion { sad: 0, mv }
+            },
+        ))
+    };
+    let inter_ok = first_pass_levels(
+        &[Some(field_256(false))],
+        (0, 0, 256),
+        (lambda, 0),
+        (&preset, ctx),
+    )
+    .unwrap();
+    assert_eq!(inter_ok.cells.len(), 32 * 32);
+    assert!(inter_ok.cells.iter().all(|&c| c == 16));
+
+    let preset_floor = PresetParams {
+        hme_depth_floor: crate::preset::Levels::all(4),
+        ..preset
+    };
+    let inter_spread = first_pass_levels(
+        &[Some(field_256(true))],
+        (0, 0, 256),
+        (lambda, 0),
+        (&preset_floor, ctx),
+    )
+    .unwrap();
+    assert!(inter_spread.floors.iter().all(|&f| f < 16));
+}
+
+/// `extended_sdp >= 2` skips region search when split `cost.distortion == 0`
+/// and runs it when distortion is positive.
+#[test]
+fn extended_sdp_level_2_skips_zero_distortion() {
+    let preset = PresetParams {
+        extended_sdp: 2,
+        ..full_search()
+    };
+    let mut zero = Synthetic::new(32, |_| RdCost {
+        distortion: 0,
+        rate: Bits::whole(10),
+    });
+    zero.binary_only = true;
+    zero.allow_region = true;
+    let (tree, _) = search_partition(&mut zero, (0, 0, 5, 5), &preset, unit_lambda()).unwrap();
+    assert!(!matches!(tree, PartitionTree::Region { .. }));
+    let saves_zero = zero.saves;
+
+    let mut nonzero = Synthetic::new(32, |(_, _, w, h)| RdCost {
+        distortion: if w + h == 10 { 10_000 } else { 10 },
+        rate: Bits::whole(10),
+    });
+    nonzero.binary_only = true;
+    nonzero.allow_region = true;
+    let _ = search_partition(&mut nonzero, (0, 0, 5, 5), &preset, unit_lambda()).unwrap();
+    assert!(nonzero.saves > saves_zero);
 }

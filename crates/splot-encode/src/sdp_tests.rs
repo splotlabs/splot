@@ -350,3 +350,58 @@ fn avm_decodes_sdp_screen_streams_like_splot() {
         assert!(avm == recon, "{chroma:?}: AVM output differs");
     }
 }
+
+/// `first_pass_chroma_levels` skips flat chroma and splits isoluminant
+/// `Cb/Cr` chroma edges even when luma is constant; `sdp_chroma_search == 2`
+/// decodes cleanly to the encoder recon.
+#[test]
+fn first_pass_chroma_levels_splits_isoluminant_chroma() {
+    use crate::padded_source::Source;
+    use crate::rd::partition::first_pass_chroma_levels;
+    use crate::{SourceFrame, encoder_syntax::Samples};
+
+    let build = |split: bool| {
+        let mut cfg = config(64, 64, BitDepth::Eight, 6, 80);
+        cfg.chroma = PixelFormat::Yuv420;
+        let sizes = cfg.plane_sizes().unwrap();
+        let planes: [Vec<u16>; 3] = core::array::from_fn(|p| match p {
+            0 => vec![128; sizes[0].width() * sizes[0].height()],
+            1 => (0..sizes[1].width() * sizes[1].height())
+                .map(|i| {
+                    if split && i / sizes[1].width() >= sizes[1].height() / 2 {
+                        210
+                    } else {
+                        50
+                    }
+                })
+                .collect(),
+            _ => vec![128; sizes[2].width() * sizes[2].height()],
+        });
+        let frame = SourceFrame::new(&cfg, 0, planes).unwrap();
+        let mut tile = Samples::with_luma(&vec![128; 64 * 64], 64, BitDepth::Eight);
+        tile.set_source(&Source::new(&frame, PixelFormat::Yuv420, 72, 72))
+            .unwrap();
+        tile
+    };
+    let preset = PresetParams {
+        pd_window: crate::preset::Levels::all(2),
+        pd0_leaf_bits: 4,
+        ..*crate::test_support::tool_row(6)
+    };
+    let lambda = Lambda::from_qindex(80, BitDepth::Eight).unwrap();
+    let ctx = crate::preset::PresetContext::default();
+
+    let flat = first_pass_chroma_levels(&build(false), (0, 0), lambda, &preset, ctx)
+        .unwrap()
+        .unwrap();
+    assert!(flat.cells.iter().all(|&c| c >= 12), "{:?}", flat.cells);
+
+    let edge = first_pass_chroma_levels(&build(true), (0, 0), lambda, &preset, ctx)
+        .unwrap()
+        .unwrap();
+    assert!(edge.cells.iter().any(|&c| c < 12), "{:?}", edge.cells);
+
+    let (units, expected, _, free) = sdp_stream(SDP_CASES[0], 2, 2);
+    assert!(free > 0);
+    assert_same_samples(&decode(&units.concat()), &expected, "sdp_chroma_search=2");
+}
