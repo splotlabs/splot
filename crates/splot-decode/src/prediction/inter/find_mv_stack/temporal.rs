@@ -40,10 +40,7 @@ const MV_LIMIT: i32 = (1 << 16) - 1;
 const INVALID_TEMPORAL_REF: u8 = u8::MAX;
 const MAX_SORTED_REFS: usize = TIP_REF_FRAME as usize + 1;
 const RESTRICTED_TEMPORAL_REF: u8 = MAX_SORTED_REFS as u8;
-const DIV_MULT: [i32; 32] = [
-    0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092,
-    1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
-];
+use super::super::block::compound_path::DIV_MULT;
 
 /// One 8x8 unit of a motion field: `ref0, row0, col0, ref1, row1, col1`.
 pub type StoredTemporalCell = [u8; 6];

@@ -8,9 +8,9 @@ use splot_recon::{
 };
 
 use super::{
-    CWP_EQUAL, CompoundBlend, CompoundMcBlock, McScratch, Pred0Scratch, ceil_shift,
+    CompoundBlend, CompoundMcBlock, McScratch, Pred0Scratch, ceil_shift,
     compound_average_weights_are_uniform, luma_view, mc_planes, predict_compound_average_into,
-    unscaled_put,
+    unscaled_put, unscaled_uniform_weights, uses_narrow_compound,
 };
 use crate::Result;
 
@@ -37,14 +37,10 @@ mc_fns! {
         let puts = |plane: PlaneId, sub: (u32, u32)| -> Option<[UnscaledPut; 2]> {
             Some([unscaled_put(block.rect, plane, sub, block.mvs[0], refs[0])?, unscaled_put(block.rect, plane, sub, block.mvs[1], refs[1])?])
         };
-        let uniform = |puts: &[UnscaledPut; 2], (sx, sy): (u32, u32)| {
-            if !implicit_mask || cwp_weight != CWP_EQUAL { return true; }
-            let (lx, ly) = (ceil_shift(frame.width(), sx) as i32 - 1, ceil_shift(frame.height(), sy) as i32 - 1);
-            puts.iter().all(|p| {
-                let ([x, y], (w, h)) = (p.start, (p.rect.width() as i32, p.rect.height() as i32));
-                x >> 10 >= 0 && y >> 10 >= 0 && (x + ((w - 1) << 10)) >> 10 <= lx && (y + ((h - 1) << 10)) >> 10 <= ly
-            })
-        };
+        let uniform = |puts: &[UnscaledPut; 2], (sx, sy): (u32, u32)| unscaled_uniform_weights(
+            implicit_mask, cwp_weight, (ceil_shift(frame.width(), sx), ceil_shift(frame.height(), sy)),
+            puts.map(|p| (p.start, [p.start[0] + ((p.rect.width() as i32 - 1) << 10), p.start[1] + ((p.rect.height() as i32 - 1) << 10)])),
+        );
         let [_, (_, sx, sy), _] = mc_planes(info.pixel_format());
         let (Some(luma), chroma) = (puts(PlaneId::Y, (0, 0)), block.has_chroma.then(|| puts(PlaneId::U, (sx, sy))).flatten()) else {
             return Ok(Some([false; 2]));
@@ -59,7 +55,7 @@ mc_fns! {
     #[inline(never)]
     fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), done: [bool; 2], offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
         let (storage, bit_depth) = (sink.info().storage_luma_size(), sink.info().bit_depth());
-        let (mut candidates, mut count, narrow) = ([None, None, None], 0, T::u16_slice(&[]).is_some() && bit_depth == splot_recon::BitDepth::Ten);
+        let (mut candidates, mut count, narrow) = ([None, None, None], 0, uses_narrow_compound::<T>(bit_depth));
         for (plane, sx, sy) in mc_planes(sink.info().pixel_format()) {
             if done[usize::from(plane != PlaneId::Y)] || (plane != PlaneId::Y && !block.has_chroma) { continue; }
             let (px, py, bw, bh) = block.rect.plane_rect(plane, sx, sy);

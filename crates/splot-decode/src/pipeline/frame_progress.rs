@@ -31,6 +31,18 @@ pub_structs! {
     #[derive(Clone, Copy, Default)]
     struct StripeProgress { end: usize, landed: bool, leased: bool, holds: u32 }
     struct ProgressLayout { stripes: Vec<StripeProgress>, direct_aligned: bool, freezing: bool, prefix: usize, direct_landed: usize }
+    pub(crate) struct FrameProgressCore {
+        buffers: Option<Arc<DecodeBuffers>>, layout: OnceLock<Mutex<ProgressLayout>>, border_publish: Mutex<usize>,
+        border_target: AtomicUsize, spare_stripes: Mutex<Vec<StripeProgress>>, published_luma_rows: WatermarkCell,
+        terminal_published: CompletionCell<()>, luma_height: usize, subsampling_y: usize, info: DecodedFrameInfo,
+        frontier: AtomicUsize,
+    }
+    pub(crate) struct FrontierState {
+        subsampling_y: usize, luma_height: usize, plane_heights: [Option<usize>; 3],
+        final_luma_rows: usize, released_luma_rows: usize, commit_start: [usize; 3], commit_starts: [usize; 3],
+        commit_lease: Option<usize>, commit_range: Option<(usize, usize)>,
+        precompute_leases: Vec<(usize, usize, usize)>, deblock_lease: Option<(usize, PlaneId, usize, usize)>,
+    }
 }
 
 gen_structs! {
@@ -57,22 +69,13 @@ gen_structs! {
     }
     /// One pending frame's filtered workspace and its published-row watermark.
     pub(crate) struct FrameProgress[T: ReconSample] {
-        buffers: Option<Arc<DecodeBuffers>>, workspace: Mutex<Option<CurrentFrameWorkspace<T>>>,
-        layout: OnceLock<Mutex<ProgressLayout>>, border_publish: Mutex<usize>, border_target: AtomicUsize, spare_stripes: Mutex<Vec<StripeProgress>>,
-        published_luma_rows: WatermarkCell, terminal_published: CompletionCell<()>,
-        luma_height: usize, subsampling_y: usize, info: DecodedFrameInfo,
-        planes: [Option<PlaneStorage<T>>; 3], frontier: AtomicUsize,
+        core: FrameProgressCore, workspace: Mutex<Option<CurrentFrameWorkspace<T>>>, planes: [Option<PlaneStorage<T>>; 3],
     }
     pub(crate) struct DeblockPlaneLease[T: ReconSample] {
         pub(crate) samples: splot_recon::LentRows<T>,
         pub(crate) stride: usize, pub(crate) width: usize, pub(crate) height: usize, pub(crate) y_origin: usize,
     }
-    pub(crate) struct FrontierRows[T: ReconSample] {
-        progress: Arc<FrameProgress<T>>, final_luma_rows: usize, released_luma_rows: usize,
-        commit_start: [usize; 3], commit_starts: [usize; 3], commit_lease: Option<usize>,
-        commit_range: Option<(usize, usize)>, precompute_leases: Vec<(usize, usize, usize)>,
-        deblock_lease: Option<(usize, PlaneId, usize, usize)>,
-    }
+    pub(crate) struct FrontierRows[T: ReconSample] { progress: Arc<FrameProgress<T>>, state: FrontierState }
     /// A shared borrow of one frame's published filtered prefix.
     #[derive(Clone, Copy)]
     pub struct PublishedFrame['a, T: ReconSample] {
@@ -84,26 +87,38 @@ unsafe impl<T: ReconSample> Send for PlaneStorage<T> {} // SAFETY: FrameProgress
 unsafe impl<T: ReconSample> Sync for PlaneStorage<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
 unsafe impl<T: Send> Send for DirectPlaneRegion<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
 
+impl<T: ReconSample> core::ops::Deref for FrameProgress<T> {
+    type Target = FrameProgressCore;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+impl<T: ReconSample> core::ops::Deref for FrontierRows<T> {
+    type Target = FrontierState;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+impl<T: ReconSample> core::ops::DerefMut for FrontierRows<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
+}
 impl<T: ReconSample> Drop for DirectPlaneTarget<T> {
     fn drop(&mut self) {
-        self.progress.release_direct_hold(self.stripe);
+        self.progress.core.release_direct_hold(self.stripe);
     }
 }
 impl<T: ReconSample> Drop for DirectStripeLease<T> {
     fn drop(&mut self) {
         if !self.submitted {
-            self.progress.release_direct_hold(self.stripe);
+            self.progress.core.release_direct_hold(self.stripe);
         }
     }
 }
 impl<T: ReconSample> Drop for FrontierRows<T> {
     fn drop(&mut self) {
-        if self.commit_lease.is_none()
-            && self.precompute_leases.is_empty()
-            && self.deblock_lease.is_none()
-        {
-            self.progress.frontier.store(RELEASED, Ordering::Release);
-        }
+        self.state.release_on_drop(&self.progress.core);
     }
 }
 impl<T: ReconSample> core::fmt::Debug for PublishedFrame<'_, T> {
@@ -143,22 +158,6 @@ impl<T: ReconSample> DirectPlaneTarget<T> {
     }
 }
 
-impl<T: ReconSample> DirectPlaneRegion<T> {
-    fn into_target(
-        self,
-        progress: Arc<FrameProgress<T>>,
-        stripe: usize,
-        deblocked: bool,
-    ) -> DirectPlaneTarget<T> {
-        DirectPlaneTarget {
-            region: self,
-            progress,
-            stripe,
-            deblocked,
-        }
-    }
-}
-
 impl<T: ReconSample> DirectStripeTarget<T> {
     def_fns! {
         pub(crate) fn get(&self, plane: PlaneId) -> Option<&DirectPlaneTarget<T>> => self.planes[plane.index()].as_ref();
@@ -177,16 +176,131 @@ impl<T: ReconSample> DirectStripeLease<T> {
             let mut band = self.progress.lend_band(target.planes.each_ref().map(|p| p.as_ref().map(|p| (p.origin_y(), p.end_y()))))?;
             write(&mut band)
         };
-        pub(crate) fn submit(mut self) -> bool => { drop(self.target.take()); self.submitted = self.progress.publish_direct(self.stripe); self.submitted };
+        pub(crate) fn submit(mut self) -> bool => { drop(self.target.take()); self.submitted = self.progress.core.publish_direct(self.stripe, &mut |p, n| self.progress.extend_prefix_borders(p, n)); self.submitted };
     }
 }
 
 impl ProgressLayout {
-    fn all_direct_extended(&self) -> bool {
-        self.direct_aligned
-            && !self.stripes.is_empty()
-            && self.direct_landed == self.stripes.len()
-            && self.prefix == self.stripes.len()
+    def_fns! { fn all_direct_extended(&self) -> bool => self.direct_aligned && !self.stripes.is_empty() && self.direct_landed == self.stripes.len() && self.prefix == self.stripes.len(); }
+}
+
+impl FrameProgressCore {
+    def_fns! {
+        fn new(info: DecodedFrameInfo, buffers: Option<&Arc<DecodeBuffers>>) -> Self => Self {
+            buffers: buffers.cloned(), layout: OnceLock::new(), border_publish: Mutex::new(0), border_target: AtomicUsize::new(0),
+            spare_stripes: Mutex::new(Vec::new()), published_luma_rows: WatermarkCell::new(), terminal_published: CompletionCell::new(),
+            luma_height: info.storage_luma_size().height(), subsampling_y: usize::from(info.pixel_format().subsampling_y()),
+            info, frontier: AtomicUsize::new(UNCLAIMED),
+        };
+        fn reset(&mut self, info: DecodedFrameInfo) => {
+            if let Some(layout) = self.layout.take() { *self.spare_stripes.get_mut() = layout.into_inner().stripes; }
+            self.spare_stripes.get_mut().clear();
+            (*self.border_publish.get_mut(), *self.border_target.get_mut(), *self.frontier.get_mut()) = (0, 0, UNCLAIMED);
+            (self.info, self.luma_height, self.subsampling_y) = (info, info.storage_luma_size().height(), usize::from(info.pixel_format().subsampling_y()));
+            self.published_luma_rows.reset(); self.terminal_published.reset();
+        };
+        pub(crate) fn buffers(&self) -> Option<&Arc<DecodeBuffers>> => self.buffers.as_ref();
+        pub(crate) const fn info(&self) -> DecodedFrameInfo => self.info;
+        pub(crate) fn publish_terminal(&self, filtered: bool) => { self.published_luma_rows.publish(if filtered { FROZEN } else { WatermarkCell::FAILED }); let _ = self.terminal_published.set(()); };
+        pub(crate) fn is_terminal(&self) -> bool => self.terminal_published.is_set();
+        pub(crate) fn wait_terminal(&self) => { let () = self.terminal_published.wait(); };
+        fn begin_checked(&self, has_ws: bool, ranges: &[(usize, usize)]) -> Result<()> => {
+            let inv = crate::filters::wienerns_lr::recon::lr_pipeline_state_error;
+            let mut next = 0usize;
+            for &(start, end) in ranges { if start != next || end <= start { return Err(inv()); } next = end; }
+            if !has_ws || self.layout.get().is_some() { return Err(inv()); }
+            let mut stripes = core::mem::take(&mut *self.spare_stripes.lock());
+            stripes.try_reserve_exact(ranges.len()).map_err(|_| splot_recon::ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context: "filter stripe layout" })?;
+            stripes.extend(ranges.iter().map(|&(_, end)| StripeProgress { end, ..StripeProgress::default() }));
+            let direct_aligned = ranges.iter().take(ranges.len().saturating_sub(1)).all(|&(_, end)| end.is_multiple_of(1 << self.subsampling_y));
+            self.layout.set(Mutex::new(ProgressLayout { stripes, direct_aligned, freezing: false, prefix: 0, direct_landed: 0 })).map_err(|_| inv())
+        };
+        fn try_lease_stripe(&self, stripe: usize, build: &mut dyn FnMut(usize, usize, usize, usize) -> Option<u32>) -> Option<bool> => {
+            let mut layout = self.layout.get()?.lock();
+            if layout.freezing || !layout.direct_aligned || layout.stripes.get(stripe)?.landed || layout.stripes.get(stripe)?.leased { return None; }
+            let (start, end, frontier) = (if stripe == 0 { 0 } else { layout.stripes.get(stripe - 1)?.end }, layout.stripes.get(stripe)?.end, self.frontier.load(Ordering::Acquire));
+            if end > frontier { return None; }
+            let holds = build(start, end, start >> self.subsampling_y, end.div_ceil(1 << self.subsampling_y))?;
+            let slot = layout.stripes.get_mut(stripe)?;
+            (slot.leased, slot.holds) = (true, holds);
+            Some(frontier != UNCLAIMED)
+        };
+        fn readable_rows(&self, plane: PlaneId, rows: usize) -> usize =>
+            if plane == PlaneId::Y { rows } else if rows == self.luma_height { rows.div_ceil(1 << self.subsampling_y) } else { rows >> self.subsampling_y };
+        fn release_direct_hold(&self, stripe: usize) => {
+            let Some(layout) = self.layout.get() else { return };
+            let mut layout = layout.lock();
+            if let Some(st) = layout.stripes.get_mut(stripe) { st.holds = st.holds.saturating_sub(1); if st.holds == 0 { st.leased = false; } }
+        };
+        fn publish_rows(&self, rows: usize, extend: &mut dyn FnMut(usize, usize)) => {
+            self.border_target.fetch_max(rows, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            loop {
+                let Some(mut ext) = self.border_publish.try_lock() else { return };
+                while self.border_target.load(Ordering::Acquire) > *ext {
+                    let target = self.border_target.load(Ordering::Acquire);
+                    extend(*ext, target);
+                    *ext = target; self.published_luma_rows.publish(target);
+                }
+                drop(ext);
+                fence(Ordering::SeqCst);
+                if self.border_target.load(Ordering::SeqCst) <= self.published_luma_rows.current() { return; }
+            }
+        };
+        fn publish_direct(&self, stripe: usize, extend: &mut dyn FnMut(usize, usize)) -> bool => {
+            let Some(layout) = self.layout.get() else { return false };
+            let (prev, rows) = {
+                let mut layout = layout.lock();
+                let Some(entry) = layout.stripes.get_mut(stripe) else { return false };
+                if entry.holds != 1 { return false; }
+                (entry.holds, entry.leased) = (0, false); layout.direct_landed += 1;
+                (prefix_rows(&layout), complete_stripe(&mut layout, stripe))
+            };
+            if rows > prev { self.publish_rows(rows, extend); }
+            true
+        };
+        pub(crate) fn published_luma_rows(&self) -> usize => {
+            let pub_rows = self.published_luma_rows.current();
+            if pub_rows == WatermarkCell::FAILED { 0 } else { pub_rows.min(self.luma_height) }
+        };
+        fn lock_unpublished(&self) -> Result<Option<parking_lot::MutexGuard<'_, ProgressLayout>>> => {
+            let (layout, rel) = (self.layout.get().map(Mutex::lock), self.frontier.compare_exchange(UNCLAIMED, RELEASED, Ordering::AcqRel, Ordering::Acquire));
+            if layout.as_ref().is_some_and(|l| prefix_rows(l) != 0 || l.stripes.iter().any(|s| s.leased))
+                || rel.is_err_and(|f| f != RELEASED) || self.published_luma_rows.current() != 0
+            { return Err(live_direct_lease()); }
+            Ok(layout)
+        };
+        fn prepare_freeze(&self, extend: &mut dyn FnMut(usize, usize)) -> Result<bool> => {
+            if !matches!(self.frontier.load(Ordering::Acquire), UNCLAIMED | RELEASED) { return Err(live_direct_lease()); }
+            let Some(layout) = self.layout.get() else { return Ok(false); };
+            let (all_direct, published) = {
+                let mut layout = layout.lock();
+                if layout.stripes.iter().any(|s| s.leased) { return Err(live_direct_lease()); }
+                layout.freezing = true;
+                (layout.all_direct_extended(), prefix_rows(&layout))
+            };
+            if all_direct || published > 0 {
+                let mut ext = self.border_publish.lock();
+                extend(*ext, self.luma_height); *ext = self.luma_height;
+                return Ok(true);
+            }
+            Ok(false)
+        };
+        fn claim_frontier(&self, plane_heights: [Option<usize>; 3]) -> Option<FrontierState> => {
+            self.frontier.compare_exchange(UNCLAIMED, 0, Ordering::AcqRel, Ordering::Acquire).ok()?;
+            Some(FrontierState {
+                subsampling_y: self.subsampling_y, luma_height: self.luma_height, plane_heights,
+                final_luma_rows: 0, released_luma_rows: 0, commit_start: [usize::MAX; 3], commit_starts: [usize::MAX; 3],
+                commit_lease: None, commit_range: None, precompute_leases: Vec::new(), deblock_lease: None,
+            })
+        };
+        fn published_prefix(&self) -> Option<(NonZeroUsize, usize)> => {
+            let rows = self.published_luma_rows.current();
+            if rows == FROZEN || rows == WatermarkCell::FAILED { return None; }
+            let luma_rows = NonZeroUsize::new(rows.min(self.luma_height))?;
+            self.layout.get()?;
+            Some((luma_rows, self.readable_rows(PlaneId::U, luma_rows.get())))
+        };
     }
 }
 
@@ -208,93 +322,39 @@ impl<T: ReconSample> FrameProgress<T> {
             return;
         };
         let rows = complete_stripe(&mut layout.lock(), stripe);
-        self.publish_rows(rows);
+        self.core
+            .publish_rows(rows, &mut |p, n| self.extend_prefix_borders(p, n));
     }
 
     def_fns! {
-        pub(crate) fn buffers(&self) -> Option<&Arc<DecodeBuffers>> => self.buffers.as_ref();
-        pub(crate) const fn info(&self) -> DecodedFrameInfo => self.info;
+        pub(crate) fn is_terminal(&self) -> bool => self.core.is_terminal();
         pub(crate) fn plane_storage_sizes(&self) -> [Option<PlaneSize>; 3] => self.planes.map(|p| p.map(|s| s.size));
         pub(crate) fn from_workspace(mut ws: CurrentFrameWorkspace<T>, buffers: Option<&Arc<DecodeBuffers>>) -> Result<Self> => {
-            let info = ws.info();
-            let planes = plane_table(&mut ws)?;
-            Ok(Self {
-                buffers: buffers.cloned(), info, planes, frontier: AtomicUsize::new(UNCLAIMED),
-                workspace: Mutex::new(Some(ws)), layout: OnceLock::new(), border_publish: Mutex::new(0), border_target: AtomicUsize::new(0),
-                spare_stripes: Mutex::new(Vec::new()), published_luma_rows: WatermarkCell::new(),
-                terminal_published: CompletionCell::new(), luma_height: info.storage_luma_size().height(),
-                subsampling_y: usize::from(info.pixel_format().subsampling_y()),
-            })
+            let (info, planes) = (ws.info(), plane_table(&mut ws)?);
+            Ok(Self { core: FrameProgressCore::new(info, buffers), workspace: Mutex::new(Some(ws)), planes })
         };
         pub(crate) fn reset(&mut self, mut ws: CurrentFrameWorkspace<T>) -> Result<()> => {
             let (info, planes) = (ws.info(), plane_table(&mut ws)?);
-            if let Some(layout) = self.layout.take() { *self.spare_stripes.get_mut() = layout.into_inner().stripes; }
-            self.spare_stripes.get_mut().clear();
-            *self.border_publish.get_mut() = 0; *self.border_target.get_mut() = 0;
-            self.info = info; self.planes = planes;
-            *self.frontier.get_mut() = UNCLAIMED; *self.workspace.get_mut() = Some(ws);
-            self.published_luma_rows.reset(); self.terminal_published.reset();
-            self.luma_height = info.storage_luma_size().height();
-            self.subsampling_y = usize::from(info.pixel_format().subsampling_y());
+            self.core.reset(info); self.planes = planes; *self.workspace.get_mut() = Some(ws);
             Ok(())
         };
-        pub(crate) fn publish_terminal(&self, filtered: bool) => {
-            self.published_luma_rows.publish(if filtered { FROZEN } else { WatermarkCell::FAILED });
-            let _ = self.terminal_published.set(());
-        };
-        pub(crate) fn is_terminal(&self) -> bool => self.terminal_published.is_set();
-        pub(crate) fn wait_terminal(&self) => { let () = self.terminal_published.wait(); };
-        pub(crate) fn begin(&self, ranges: &[(usize, usize)]) -> Result<()> => {
-            let inv = crate::filters::wienerns_lr::recon::lr_pipeline_state_error;
-            let mut next = 0usize;
-            for &(start, end) in ranges {
-                if start != next || end <= start { return Err(inv()); }
-                next = end;
-            }
-            let ws = self.workspace.lock();
-            if ws.is_none() || self.layout.get().is_some() { return Err(inv()); }
-            let mut stripes = core::mem::take(&mut *self.spare_stripes.lock());
-            stripes.try_reserve_exact(ranges.len()).map_err(|_| splot_recon::ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context: "filter stripe layout" })?;
-            stripes.extend(ranges.iter().map(|&(_, end)| StripeProgress { end, ..StripeProgress::default() }));
-            let layout = ProgressLayout {
-                stripes,
-                direct_aligned: ranges.iter().take(ranges.len().saturating_sub(1)).all(|&(_, end)| end.is_multiple_of(1 << self.subsampling_y)),
-                freezing: false, prefix: 0, direct_landed: 0,
-            };
-            self.layout.set(Mutex::new(layout)).map_err(|_| inv())
-        };
+        pub(crate) fn begin(&self, ranges: &[(usize, usize)]) -> Result<()> => { let ws = self.workspace.lock(); self.core.begin_checked(ws.is_some(), ranges) };
         pub(crate) fn direct_stripe(self: &Arc<Self>, stripe: usize) -> Option<DirectStripeLease<T>> => {
-            let mut layout = self.layout.get()?.lock();
-            if layout.freezing || !layout.direct_aligned || layout.stripes.get(stripe)?.landed || layout.stripes.get(stripe)?.leased { return None; }
-            let start = if stripe == 0 { 0 } else { layout.stripes.get(stripe - 1)?.end };
-            let end = layout.stripes.get(stripe)?.end;
-            let frontier = self.frontier.load(Ordering::Acquire);
-            if end > frontier { return None; }
-            let deblocked = frontier != UNCLAIMED;
-            let (cs, ce) = (start >> self.subsampling_y, end.div_ceil(1 << self.subsampling_y));
-            let y = self.direct_region(PlaneId::Y, start, end)?;
-            let (u, v) = (self.direct_region(PlaneId::U, cs, ce), self.direct_region(PlaneId::V, cs, ce));
-            if u.is_some() != v.is_some() { return None; }
-            layout.stripes[stripe].leased = true;
-            let holds = 2 + u32::from(u.is_some()) + u32::from(v.is_some());
-            if let Some(slot) = layout.stripes.get_mut(stripe) { slot.holds = holds; }
-            drop(layout);
-            Some(DirectStripeLease {
-                progress: Arc::clone(self), stripe, submitted: false,
-                target: Some(DirectStripeTarget {
-                    planes: [
-                        Some(y.into_target(Arc::clone(self), stripe, deblocked)),
-                        u.map(|r| r.into_target(Arc::clone(self), stripe, deblocked)),
-                        v.map(|r| r.into_target(Arc::clone(self), stripe, deblocked)),
-                    ],
-                }),
-            })
+            let mut regions = None;
+            let deblocked = self.core.try_lease_stripe(stripe, &mut |start, end, cs, ce| {
+                let (y, u, v) = (self.direct_region(PlaneId::Y, start, end)?, self.direct_region(PlaneId::U, cs, ce), self.direct_region(PlaneId::V, cs, ce));
+                if u.is_some() != v.is_some() { return None; }
+                let holds = 2 + u32::from(u.is_some()) + u32::from(v.is_some());
+                regions = Some([Some(y), u, v]);
+                Some(holds)
+            })?;
+            let planes = regions?.map(|r| r.map(|region| DirectPlaneTarget { region, progress: Arc::clone(self), stripe, deblocked }));
+            Some(DirectStripeLease { progress: Arc::clone(self), stripe, submitted: false, target: Some(DirectStripeTarget { planes }) })
         };
         fn direct_region(&self, plane: PlaneId, start: usize, end: usize) -> Option<DirectPlaneRegion<T>> => {
             let st = self.planes[plane.index()]?;
             if start >= end || end > st.height { return None; }
-            let start_sample = start.checked_mul(st.stride)?;
-            let len = (end - start).checked_mul(st.stride)?;
+            let (start_sample, len) = (start.checked_mul(st.stride)?, (end - start).checked_mul(st.stride)?);
             if start_sample.checked_add(len)? > st.len { return None; }
             let samples = NonNull::new(st.samples.as_ptr().wrapping_add(start_sample))?;
             Some(DirectPlaneRegion { samples, len, width: st.size.width(), stride: st.stride, frame_height: st.height, origin_y: start, end_y: end })
@@ -312,13 +372,11 @@ impl<T: ReconSample> FrameProgress<T> {
                 let (rows, stride) = self.lend_rows(plane, start, end).ok_or_else(live_direct_lease)?;
                 planes[plane.index()] = Some((rows, start, stride));
             }
-            Ok(CurrentFrameWorkspace::lend_band(self.info, planes)?)
+            Ok(CurrentFrameWorkspace::lend_band(self.core.info, planes)?)
         };
-        fn readable_rows(&self, plane: PlaneId, rows: usize) -> usize =>
-            if plane == PlaneId::Y { rows } else if rows == self.luma_height { rows.div_ceil(1 << self.subsampling_y) } else { rows >> self.subsampling_y };
         fn published_plane(&self, plane: PlaneId, rows: usize) -> Option<PublishedPlane<'_, T>> => {
             let st = self.planes[plane.index()]?;
-            let rows = rows.min(self.readable_rows(plane, self.published_luma_rows())).min(st.height);
+            let rows = rows.min(self.core.readable_rows(plane, self.core.published_luma_rows())).min(st.height);
             let ab = if st.coded_origin > 0 { splot_recon::PLANE_BORDER } else { 0 };
             let end_rows = if rows == 0 { 0 } else if rows == st.height { st.height + 2 * ab } else { ab + rows };
             let backing_len = end_rows.checked_mul(st.stride)?.min(st.backing_len);
@@ -330,133 +388,116 @@ impl<T: ReconSample> FrameProgress<T> {
             };
             Some(PublishedPlane { backing, coded_origin: st.coded_origin, #[cfg(test)] samples, stride: st.stride, size: st.size, rows, border: st.border })
         };
-        fn release_direct_hold(&self, stripe: usize) => {
-            let Some(layout) = self.layout.get() else { return };
-            let mut layout = layout.lock();
-            let Some(st) = layout.stripes.get_mut(stripe) else { return };
-            st.holds = st.holds.saturating_sub(1);
-            if st.holds == 0 { st.leased = false; }
-        };
-        fn publish_rows(&self, rows: usize) => {
-            self.border_target.fetch_max(rows, Ordering::SeqCst);
-            fence(Ordering::SeqCst);
-            loop {
-                let Some(mut ext) = self.border_publish.try_lock() else { return };
-                while self.border_target.load(Ordering::Acquire) > *ext {
-                    let target = self.border_target.load(Ordering::Acquire);
-                    self.extend_prefix_borders(*ext, target);
-                    *ext = target; self.published_luma_rows.publish(target);
-                }
-                drop(ext);
-                fence(Ordering::SeqCst);
-                if self.border_target.load(Ordering::SeqCst) <= self.published_luma_rows.current() { return; }
-            }
-        };
         fn extend_prefix_borders(&self, prev_luma: usize, new_luma: usize) => {
             if new_luma <= prev_luma { return; }
             for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
                 let Some(st) = self.planes[plane.index()] else { continue };
                 let border = usize::from(st.border);
                 if border == 0 { continue; }
-                let shift = usize::from(plane != PlaneId::Y) * self.subsampling_y;
-                let start = prev_luma >> shift;
-                let end = if new_luma == self.luma_height { st.height } else { (new_luma >> shift).min(st.height) };
+                let shift = usize::from(plane != PlaneId::Y) * self.core.subsampling_y;
+                let (start, end) = (prev_luma >> shift, if new_luma == self.core.luma_height { st.height } else { (new_luma >> shift).min(st.height) });
                 if start >= end { continue; }
-                let bstart = if start == 0 { 0 } else { border + start };
-                let bend = if end == st.height { st.height + 2 * border } else { border + end };
+                let (bstart, bend) = (if start == 0 { 0 } else { border + start }, if end == st.height { st.height + 2 * border } else { border + end });
                 let (off, len) = (bstart * st.stride, (bend - bstart) * st.stride);
                 if off + len > st.backing_len { continue; }
                 let slice = unsafe { slice::from_raw_parts_mut(st.backing.as_ptr().wrapping_add(off), len) }; // SAFETY: caller holds `border_publish`; rows past published watermark are landed, unleased and unread, and `with_unpublished_workspace` refuses once any stripe lands.
                 splot_recon::extend_plane_borders_slice(slice, bstart, st.stride, st.size.width(), st.height, start, end);
             }
         };
-        fn publish_direct(&self, stripe: usize) -> bool => {
-            let Some(layout) = self.layout.get() else { return false };
-            let (prev, rows) = {
-                let mut layout = layout.lock();
-                let Some(entry) = layout.stripes.get_mut(stripe) else { return false };
-                if entry.holds != 1 { return false; }
-                entry.holds = 0; entry.leased = false;
-                layout.direct_landed += 1;
-                (prefix_rows(&layout), complete_stripe(&mut layout, stripe))
-            };
-            if rows > prev { self.publish_rows(rows); }
-            true
-        };
-        pub(crate) fn published_luma_rows(&self) -> usize => {
-            let pub_rows = self.published_luma_rows.current();
-            if pub_rows == WatermarkCell::FAILED { 0 } else { pub_rows.min(self.luma_height) }
-        };
         pub(crate) fn with_unpublished_workspace[R](&self, f: impl FnOnce(&mut CurrentFrameWorkspace<T>) -> R) -> Result<R> => {
-            let layout = self.layout.get().map(Mutex::lock);
-            let rel = self.frontier.compare_exchange(UNCLAIMED, RELEASED, Ordering::AcqRel, Ordering::Acquire);
-            if layout.as_ref().is_some_and(|l| prefix_rows(l) != 0 || l.stripes.iter().any(|s| s.leased))
-                || rel.is_err_and(|f| f != RELEASED) || self.published_luma_rows.current() != 0
-            {
-                return Err(live_direct_lease());
-            }
+            let _layout = self.core.lock_unpublished()?;
             let mut ws = self.workspace.lock();
             Ok(f(ws.as_mut().ok_or_else(taken_workspace)?))
         };
         pub(crate) fn freeze_workspace(&self, writer: FrameSlotWriter<T>) -> Result<()> => {
-            if !core::ptr::eq(Arc::as_ptr(&writer.progress), self) {
-                return Err(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
-            }
-            if self.frontier_live() { return Err(live_direct_lease()); }
-            let mut borders_ready = false;
-            if let Some(layout) = self.layout.get() {
-                let (all_direct, published) = {
-                    let mut layout = layout.lock();
-                    if layout.stripes.iter().any(|s| s.leased) { return Err(live_direct_lease()); }
-                    layout.freezing = true;
-                    (layout.all_direct_extended(), prefix_rows(&layout))
-                };
-                if all_direct || published > 0 {
-                    let mut ext = self.border_publish.lock();
-                    self.extend_prefix_borders(*ext, self.luma_height);
-                    *ext = self.luma_height;
-                    borders_ready = true;
-                }
-            }
+            if !core::ptr::eq(Arc::as_ptr(&writer.progress), self) { return Err(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into()); }
+            let borders_ready = self.core.prepare_freeze(&mut |p, n| self.extend_prefix_borders(p, n))?;
             let mut ws = self.workspace.lock();
             let guard = AbortOnUnwind;
             let frame = finish_freeze_workspace(ws.as_mut().ok_or_else(taken_workspace)?, borders_ready)?;
-            *ws = None;
-            drop(ws);
-            writer.complete(frame);
-            drop(guard);
+            *ws = None; drop(ws); writer.complete(frame); drop(guard);
             Ok(())
         };
         pub(crate) fn freeze(&mut self) -> Result<splot_recon::DecodedFrame<T>> => {
-            let all_direct = self.layout.get_mut().is_some_and(|l| l.get_mut().all_direct_extended());
+            let all_direct = self.core.layout.get_mut().is_some_and(|l| l.get_mut().all_direct_extended());
             let mut ws = self.workspace.get_mut().take().ok_or_else(taken_workspace)?;
             finish_freeze_workspace(&mut ws, all_direct)
         };
-        pub(crate) fn frontier_rows(self: &Arc<Self>) -> Option<FrontierRows<T>> => {
-            self.frontier.compare_exchange(UNCLAIMED, 0, Ordering::AcqRel, Ordering::Acquire).ok()?;
-            Some(FrontierRows {
-                progress: Arc::clone(self), final_luma_rows: 0, released_luma_rows: 0,
-                commit_start: [usize::MAX; 3], commit_starts: [usize::MAX; 3], commit_lease: None,
-                commit_range: None, precompute_leases: Vec::new(), deblock_lease: None,
-            })
+        pub(crate) fn frontier_rows(self: &Arc<Self>) -> Option<FrontierRows<T>> =>
+            Some(FrontierRows { state: self.core.claim_frontier(self.planes.map(|p| p.map(|s| s.height)))?, progress: Arc::clone(self) });
+    }
+}
+
+type PlaneRanges = [Option<(usize, usize)>; 3];
+
+impl FrontierState {
+    def_fns! {
+        pub(crate) const fn final_luma_rows(&self) -> usize => self.final_luma_rows;
+        fn shift(&self, plane: PlaneId) -> usize => usize::from(plane != PlaneId::Y) * self.subsampling_y;
+        fn release_on_drop(&self, core: &FrameProgressCore) => {
+            if self.commit_lease.is_none() && self.precompute_leases.is_empty() && self.deblock_lease.is_none() { core.frontier.store(RELEASED, Ordering::Release); }
         };
-        fn frontier_live(&self) -> bool => !matches!(self.frontier.load(Ordering::Acquire), UNCLAIMED | RELEASED);
+        fn overlaps_deblock(&self, plane: PlaneId, start: usize, end: usize) -> bool =>
+            self.deblock_lease.is_some_and(|(_, dp, ds, de)| dp == plane && start < de && ds < end);
+        fn overlaps_precompute(&self, sh: usize, h: usize, start: usize, end: usize) -> bool =>
+            self.precompute_leases.iter().any(|&(_, pt, pb)| start < pb.div_ceil(1 << sh).min(h) && (pt >> sh) < end);
+        fn can_write(&self, plane: PlaneId, start: usize, end: usize) -> bool =>
+            (start << self.shift(plane)) >= self.final_luma_rows && end <= self.commit_start[plane.index()] && !self.overlaps_deblock(plane, start, end);
+        pub(crate) fn publish_final_rows(&mut self, rows: usize) -> bool => {
+            let rows = rows.min(self.luma_height);
+            if self.deblock_lease.is_some() || rows < self.final_luma_rows || [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().any(|p| rows.div_ceil(1 << self.shift(p)) > self.commit_start[p.index()]) { return false; }
+            self.final_luma_rows = rows; true
+        };
+        fn release_rows_on(&mut self, core: &FrameProgressCore, luma_end: usize) -> bool => {
+            if luma_end < self.released_luma_rows || luma_end > self.final_luma_rows { return false; }
+            self.released_luma_rows = luma_end; core.frontier.store(luma_end, Ordering::Release); true
+        };
+        fn update_commit_starts(&mut self) => {
+            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+                let sh = self.shift(plane);
+                self.commit_start[plane.index()] = self.commit_starts[plane.index()].min(self.precompute_leases.iter().map(|&(_, top, _)| top >> sh).min().unwrap_or(usize::MAX));
+            }
+        };
+        fn plan_commit(&self, top: usize, rows: usize) -> Result<Option<(usize, [usize; 3], PlaneRanges)>> => {
+            if self.commit_lease.is_some() { return Err(live_direct_lease()); }
+            let (bottom, mut starts, mut ranges) = (top.saturating_add(rows), [usize::MAX; 3], [None, None, None]);
+            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+                let Some(h) = self.plane_heights[plane.index()] else { continue };
+                let sh = self.shift(plane);
+                let (start, end) = ((top >> sh).saturating_sub(1), bottom.div_ceil(1 << sh).min(h));
+                if start < self.final_luma_rows.div_ceil(1 << sh) || self.overlaps_deblock(plane, start, end) { return Err(live_direct_lease()); }
+                if self.overlaps_precompute(sh, h, start, end) { return Ok(None); }
+                (starts[plane.index()], ranges[plane.index()]) = (start, Some((start, end)));
+            }
+            Ok(Some((bottom, starts, ranges)))
+        };
+        fn plan_precompute(&self, top: usize, rows: usize) -> Option<(usize, PlaneRanges)> => {
+            let bottom = top.saturating_add(rows).min(self.luma_height);
+            if top >= bottom { return None; }
+            let mut ranges = [None, None, None];
+            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+                let Some(h) = self.plane_heights[plane.index()] else { continue };
+                let sh = self.shift(plane);
+                let (start, end) = (top >> sh, bottom.div_ceil(1 << sh).min(h));
+                if start < self.final_luma_rows.div_ceil(1 << sh) || self.overlaps_precompute(sh, h, start, end) || self.overlaps_deblock(plane, start, end)
+                    || self.commit_range.filter(|_| self.commit_lease.is_some()).is_some_and(|(ct, cb)| start < cb.div_ceil(1 << sh).min(h) && (ct >> sh).saturating_sub(1) < end)
+                { return None; }
+                ranges[plane.index()] = Some((start, end));
+            }
+            Some((bottom, ranges))
+        };
+        pub(crate) fn unlent_luma_rows(&self) -> usize =>
+            [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().map(|p| self.commit_start[p.index()].saturating_mul(1 << self.shift(p))).min().unwrap_or(usize::MAX);
     }
 }
 
 impl<T: ReconSample> FrontierRows<T> {
     def_fns! {
-        pub(crate) fn info(&self) -> DecodedFrameInfo => self.progress.info;
+        pub(crate) fn info(&self) -> DecodedFrameInfo => self.progress.core.info;
         pub(crate) fn plane_size(&self, plane: PlaneId) -> Option<(usize, usize)> => { let st = self.progress.planes[plane.index()]?; Some((st.size.width(), st.height)) };
         pub(crate) fn plane_stride(&self, plane: PlaneId) -> Option<usize> => Some(self.progress.planes[plane.index()]?.stride);
-        pub(crate) const fn final_luma_rows(&self) -> usize => self.final_luma_rows;
-        fn shift(&self, plane: PlaneId) -> usize => usize::from(plane != PlaneId::Y) * self.progress.subsampling_y;
         pub(crate) fn with_plane_rows_mut[R](&mut self, plane: PlaneId, start: usize, end: usize, f: impl FnOnce(&mut [T], usize, usize, usize, usize) -> R) -> Option<R> => {
-            if (start << self.shift(plane)) < self.final_luma_rows || end > self.commit_start[plane.index()]
-                || self.deblock_lease.is_some_and(|(_, dp, ds, de)| dp == plane && start < de && ds < end)
-            {
-                return None;
-            }
+            if !self.state.can_write(plane, start, end) { return None; }
             let region = self.progress.direct_region(plane, start, end)?;
             // SAFETY: rows from `final_luma_rows` up to `commit_start` are owned exclusively by this frontier; freeze/reset refuse while it lives.
             let samples = unsafe { slice::from_raw_parts_mut(region.samples.as_ptr(), region.len) };
@@ -464,14 +505,12 @@ impl<T: ReconSample> FrontierRows<T> {
         };
         pub(crate) fn copy_rows_from(&mut self, src: &CurrentFrameWorkspace<T>, luma_rows: core::ops::Range<usize>) -> splot_recon::Result<()> => {
             let geom = || splot_recon::ReconError::ArithmeticOverflow { context: "deblocked source row geometry" };
-            if src.info() != self.progress.info || luma_rows.start > luma_rows.end { return Err(geom()); }
+            if src.info() != self.progress.core.info || luma_rows.start > luma_rows.end { return Err(geom()); }
             for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
                 if self.progress.planes[plane.index()].is_none() { continue; }
-                let sp = src.plane(plane)?;
-                let sh = self.shift(plane);
+                let (sp, sh) = (src.plane(plane)?, self.state.shift(plane));
                 let (start, end) = (luma_rows.start >> sh, luma_rows.end.div_ceil(1 << sh));
-                let stride = sp.stride_samples();
-                let rows = sp.rows(start, end)?;
+                let (stride, rows) = (sp.stride_samples(), sp.rows(start, end)?);
                 self.with_plane_rows_mut(plane, start, end, |dst, dst_st, wid, _, _| {
                     if dst_st == stride { dst.copy_from_slice(rows); }
                     else { for (dr, sr) in dst.chunks_exact_mut(dst_st).zip(rows.chunks_exact(stride)) { dr[..wid].copy_from_slice(&sr[..wid]); } }
@@ -480,121 +519,52 @@ impl<T: ReconSample> FrontierRows<T> {
             }
             Ok(())
         };
-        pub(crate) fn publish_final_rows(&mut self, rows: usize) -> bool => {
-            let rows = rows.min(self.progress.luma_height);
-            if self.deblock_lease.is_some() || rows < self.final_luma_rows || [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().any(|p| rows.div_ceil(1 << self.shift(p)) > self.commit_start[p.index()]) {
-                return false;
-            }
-            self.final_luma_rows = rows;
-            true
-        };
         pub(crate) fn append_rows(&self, plane: PlaneId, start: usize, end: usize, out: &mut splot_recon::PlaneBuf<T>) -> Option<()> => {
-            let scale = 1 << self.shift(plane);
-            if start < self.released_luma_rows.div_ceil(scale) || end > self.final_luma_rows.div_ceil(scale) { return None; }
+            let scale = 1 << self.state.shift(plane);
+            if start < self.state.released_luma_rows.div_ceil(scale) || end > self.state.final_luma_rows.div_ceil(scale) { return None; }
             let region = self.progress.direct_region(plane, start, end)?;
             // SAFETY: final rows at or past `released_luma_rows` are viewed by no stripe or reader, and no deblock pass writes below `final_luma_rows`.
-            let rows = unsafe { slice::from_raw_parts(region.samples.as_ptr(), region.len) };
-            out.append_samples(rows);
+            out.append_samples(unsafe { slice::from_raw_parts(region.samples.as_ptr(), region.len) });
             Some(())
         };
-        pub(crate) fn release_rows(&mut self, luma_end: usize) -> bool => {
-            if luma_end < self.released_luma_rows || luma_end > self.final_luma_rows { return false; }
-            self.released_luma_rows = luma_end;
-            self.progress.frontier.store(luma_end, Ordering::Release);
-            true
-        };
-        fn update_commit_starts(&mut self) => {
-            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-                let sh = self.shift(plane);
-                let pre = self.precompute_leases.iter().map(|&(_, top, _)| top >> sh).min().unwrap_or(usize::MAX);
-                self.commit_start[plane.index()] = self.commit_starts[plane.index()].min(pre);
-            }
-        };
+        pub(crate) fn release_rows(&mut self, luma_end: usize) -> bool => self.state.release_rows_on(&self.progress.core, luma_end);
         pub(crate) fn try_lend_commit_rows(&mut self, top: usize, rows: usize) -> Result<Option<CurrentFrameWorkspace<T>>> => {
-            if self.commit_lease.is_some() { return Err(live_direct_lease()); }
-            let (bottom, mut starts, mut ranges) = (top.saturating_add(rows), [usize::MAX; 3], [None, None, None]);
-            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-                let Some(st) = self.progress.planes[plane.index()] else { continue };
-                let sh = self.shift(plane);
-                let (start, end) = ((top >> sh).saturating_sub(1), bottom.div_ceil(1 << sh).min(st.height));
-                if start < self.final_luma_rows.div_ceil(1 << sh)
-                    || self.deblock_lease.is_some_and(|(_, dp, ds, de)| dp == plane && start < de && ds < end)
-                {
-                    return Err(live_direct_lease());
-                }
-                if self.precompute_leases.iter().any(|&(_, pt, pb)| start < pb.div_ceil(1 << sh).min(st.height) && (pt >> sh) < end) {
-                    return Ok(None);
-                }
-                starts[plane.index()] = start;
-                ranges[plane.index()] = Some((start, end));
-            }
+            let Some((bottom, starts, ranges)) = self.state.plan_commit(top, rows)? else { return Ok(None); };
             let band = self.progress.lend_band(ranges)?;
-            self.commit_starts = starts;
-            self.commit_range = Some((top, bottom));
-            self.commit_lease = band.lent_luma_addr();
-            self.update_commit_starts();
+            (self.state.commit_starts, self.state.commit_range, self.state.commit_lease) = (starts, Some((top, bottom)), band.lent_luma_addr());
+            self.state.update_commit_starts();
             Ok(Some(band))
         };
-        pub(crate) fn lend_commit_rows(&mut self, top: usize, rows: usize) -> Result<CurrentFrameWorkspace<T>> => {
-            self.try_lend_commit_rows(top, rows)?.ok_or_else(live_direct_lease)
-        };
+        pub(crate) fn lend_commit_rows(&mut self, top: usize, rows: usize) -> Result<CurrentFrameWorkspace<T>> =>
+            self.try_lend_commit_rows(top, rows)?.ok_or_else(live_direct_lease);
         pub(crate) fn try_lend_precompute_rows(&mut self, top: usize, rows: usize) -> Result<Option<CurrentFrameWorkspace<T>>> => {
-            let bottom = top.saturating_add(rows).min(self.progress.luma_height);
-            if top >= bottom { return Ok(None); }
-            let mut ranges = [None, None, None];
-            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-                let Some(st) = self.progress.planes[plane.index()] else { continue };
-                let sh = self.shift(plane);
-                let (start, end) = (top >> sh, bottom.div_ceil(1 << sh).min(st.height));
-                if start < self.final_luma_rows.div_ceil(1 << sh)
-                    || self.precompute_leases.iter().any(|&(_, pt, pb)| start < pb.div_ceil(1 << sh).min(st.height) && (pt >> sh) < end)
-                    || self.deblock_lease.is_some_and(|(_, dp, ds, de)| dp == plane && start < de && ds < end)
-                    || self.commit_range.filter(|_| self.commit_lease.is_some()).is_some_and(|(ct, cb)| {
-                        start < cb.div_ceil(1 << sh).min(st.height) && (ct >> sh).saturating_sub(1) < end
-                    })
-                {
-                    return Ok(None);
-                }
-                ranges[plane.index()] = Some((start, end));
-            }
+            let Some((bottom, ranges)) = self.state.plan_precompute(top, rows) else { return Ok(None); };
             let band = self.progress.lend_band(ranges)?;
-            let addr = band.lent_luma_addr().ok_or_else(live_direct_lease)?;
-            self.precompute_leases.push((addr, top, bottom));
-            self.update_commit_starts();
+            self.state.precompute_leases.push((band.lent_luma_addr().ok_or_else(live_direct_lease)?, top, bottom));
+            self.state.update_commit_starts();
             Ok(Some(band))
         };
-        pub(crate) fn unlent_luma_rows(&self) -> usize =>
-            [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().map(|p| self.commit_start[p.index()].saturating_mul(1 << self.shift(p))).min().unwrap_or(usize::MAX);
         pub(crate) fn return_commit_rows(&mut self, band: CurrentFrameWorkspace<T>) -> Result<()> => {
-            if self.commit_lease.is_none() || band.lent_luma_addr() != self.commit_lease { return Err(live_direct_lease()); }
+            if self.state.commit_lease.is_none() || band.lent_luma_addr() != self.state.commit_lease { return Err(live_direct_lease()); }
             drop(band);
-            self.commit_lease = None; self.commit_starts = [usize::MAX; 3]; self.commit_range = None;
-            self.update_commit_starts();
+            (self.state.commit_lease, self.state.commit_starts, self.state.commit_range) = (None, [usize::MAX; 3], None);
+            self.state.update_commit_starts();
             Ok(())
         };
         pub(crate) fn lend_deblock_rows(&mut self, plane: PlaneId, start: usize, end: usize) -> Option<DeblockPlaneLease<T>> => {
-            if self.deblock_lease.is_some() || (start << self.shift(plane)) < self.final_luma_rows || end > self.commit_start[plane.index()] {
-                return None;
-            }
-            let (wid, hgt) = self.plane_size(plane)?;
-            let (samples, stride) = self.progress.lend_rows(plane, start, end)?;
-            let addr = samples.as_ptr().addr();
-            self.deblock_lease = Some((addr, plane, start, end));
+            if self.state.deblock_lease.is_some() || !self.state.can_write(plane, start, end) { return None; }
+            let ((wid, hgt), (samples, stride)) = (self.plane_size(plane)?, self.progress.lend_rows(plane, start, end)?);
+            self.state.deblock_lease = Some((samples.as_ptr().addr(), plane, start, end));
             Some(DeblockPlaneLease { samples, stride, width: wid, height: hgt, y_origin: start })
         };
         pub(crate) fn return_deblock_rows(&mut self, lease: DeblockPlaneLease<T>) -> bool => {
-            let Some((addr, _, _, _)) = self.deblock_lease else { return false; };
+            let Some((addr, _, _, _)) = self.state.deblock_lease else { return false; };
             if lease.samples.as_ptr().addr() != addr { return false; }
-            drop(lease);
-            self.deblock_lease = None;
-            true
+            drop(lease); self.state.deblock_lease = None; true
         };
         pub(crate) fn return_precompute_rows(&mut self, band: CurrentFrameWorkspace<T>) -> Result<()> => {
-            let Some(addr) = band.lent_luma_addr() else { return Err(live_direct_lease()); };
-            let Some(pos) = self.precompute_leases.iter().position(|&(a, _, _)| a == addr) else { return Err(live_direct_lease()); };
-            drop(band);
-            self.precompute_leases.swap_remove(pos);
-            self.update_commit_starts();
+            let pos = band.lent_luma_addr().and_then(|a| self.state.precompute_leases.iter().position(|&(p, _, _)| p == a)).ok_or_else(live_direct_lease)?;
+            drop(band); self.state.precompute_leases.swap_remove(pos); self.state.update_commit_starts();
             Ok(())
         };
     }
@@ -604,13 +574,10 @@ impl<'a, T: ReconSample> PublishedFrame<'a, T> {
     def_fns! {
         pub(crate) fn of_slot(slot: &'a RefFrameSlot<T>) -> Option<Self> => Self::of_progress(slot.progress()?);
         fn of_progress(progress: &'a FrameProgress<T>) -> Option<Self> => {
-            let rows = progress.published_luma_rows.current();
-            if rows == FROZEN || rows == WatermarkCell::FAILED { return None; }
-            let luma_rows = NonZeroUsize::new(rows.min(progress.luma_height))?;
-            progress.layout.get()?;
-            Some(Self { progress, luma_rows, chroma_rows: progress.readable_rows(PlaneId::U, luma_rows.get()) })
+            let (luma_rows, chroma_rows) = progress.core.published_prefix()?;
+            Some(Self { progress, luma_rows, chroma_rows })
         };
-        pub(crate) const fn info(self) -> DecodedFrameInfo => self.progress.info;
+        pub(crate) const fn info(self) -> DecodedFrameInfo => self.progress.core.info;
         pub(crate) fn plane(self, plane: PlaneId) -> Option<PublishedPlane<'a, T>> =>
             self.progress.published_plane(plane, if plane == PlaneId::Y { self.luma_rows.get() } else { self.chroma_rows });
     }

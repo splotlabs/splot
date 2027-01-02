@@ -633,7 +633,7 @@ impl<T: SplitSample> TipFrame<T> {
         fn work(&self) -> Result<&TipWork<T>> => self.work.get().ok_or_else(inv_sched);
         fn band(&self, be: SimdBackend, idx: usize) -> Result<()> => {
             let w = self.work()?;
-            if let Some(field) = w.stages.band(be, idx, &w.sequence, &w.core, &w.reference)? && let Some(m) = self.motion.lock().take() {
+            if let Some(field) = w.stages.band(be, idx, &w.core, &w.reference)? && let Some(m) = self.motion.lock().take() {
                 m.publish(field);
             }
             Ok(())

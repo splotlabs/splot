@@ -165,6 +165,8 @@ helpers! {
         RECORDER.with_borrow_mut(|rec| if let Some(rec) = rec { rec.sb_h4 = sb_h4; rec.leaf(frontier, neighbours, grid, frame_is_intra); });
     }
 
+    pub(crate) fn is_recording() -> bool { RECORDER.with_borrow(Option::is_some) }
+
     pub(crate) fn observe_resolved_unit(grid: &NeighbourMvGrid) {
         RECORDER.with_borrow_mut(|rec| if let Some(rec) = rec { rec.resolved_unit(grid); });
     }

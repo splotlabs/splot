@@ -20,7 +20,7 @@ use crate::bitstream::tile_payload::{TileCdfSelector, TileCdfSubset, read_row, r
 const REFINE_SWITCHABLE: u32 = 1;
 const REFINE_ALL: u32 = 2;
 const FACT_REFS: usize = 8;
-const MV_PROJECTION_DIV_MULT: [i32; 32] = [
+pub(crate) const DIV_MULT: [i32; 32] = [
     0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092,
     1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
 ];
@@ -522,7 +522,7 @@ inter_fns! {
         CompoundJointMvProjection { base_list: base_list as u8, first_dist: first_dist.clamp(0, 127) as i8, second_dist: second_dist.clamp(-127, 127) as i8 }
     };
     pub(super) fn project_joint_mvd(diff: MotionVector, num: i32, den: i32) -> MotionVector => {
-        let frac = i64::from(num.clamp(-31, 31)) * i64::from(MV_PROJECTION_DIV_MULT[den.clamp(1, 31) as usize]);
+        let frac = i64::from(num.clamp(-31, 31)) * i64::from(DIV_MULT[den.clamp(1, 31) as usize]);
         MotionVector { row: project_joint_mvd_component(diff.row, frac), col: project_joint_mvd_component(diff.col, frac) }
     };
     fn project_joint_mvd_component(component: i32, frac: i64) -> i32 => {
@@ -586,10 +586,8 @@ inter_fns! {
     /// Whether `read_compound_type` (§ 5.20.7.16) reads `comp_group_idx`.
     pub const fn compound_reads_group_idx(tools: CompoundBlendToolConfig, input: CompoundBlendInput) -> bool =>
         !(input.use_optflow || input.joint_amvd || input.switchable_refinemv_on || !tools.masked_enabled || (input.n4w == 1 && input.n4h >= 4) || (input.n4h == 1 && input.n4w >= 4));
-    pub fn wedge_bits(block_size_index: usize) -> u8 => {
-        const WEDGE_BITS: [u8; 29] = [0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 0, 0, 4, 4];
-        WEDGE_BITS.get(block_size_index).copied().unwrap_or(0)
-    };
+    pub fn wedge_bits(block_size_index: usize) -> u8 =>
+        splot_core::tables::conversion::WEDGE_BITS.get(block_size_index).copied().unwrap_or(0) as u8;
     fn read_compound_cwp_syntax(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, context: CompoundCwpContext<'_>, input: CompoundCwpInput) -> Result<mc::CompoundBlend> => {
         if !compound_cwp_signal_allowed(context.sequence.inter.enable_cwp, input) { return Ok(input.blend); }
         let mut coding_idx = 0usize;

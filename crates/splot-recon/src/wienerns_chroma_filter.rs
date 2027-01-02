@@ -87,6 +87,35 @@ impl WienerNsChromaFilter<'_> {
             .iter()
             .any(|&c| c != 0)
     }
+
+    /// Applies chroma Wiener NS filtering to in-range `(chroma_rows, col)` using the luma window in `luma`.
+    /// # Errors
+    /// Returns an error on invalid parameters, geometry, or storage, or when `luma` does not hold this block's luma window.
+    #[inline]
+    pub fn filter_in_range_with<O: ReconSample, T: ReconSample>(
+        &self,
+        backend: SimdBackend,
+        output: &mut [O],
+        chroma: (&[&[T]], usize),
+        luma: &WienerNsChromaScratch,
+    ) -> Result<()> {
+        filter_chroma_into(backend, output, self, chroma, luma, false)
+    }
+}
+
+impl WienerNsChromaLumaWindow {
+    /// Computes § 7.20.3 `get_luma_sample` for in-range `luma_rows` into `scratch`.
+    /// # Errors
+    /// Returns an error on invalid parameters, geometry, or storage.
+    #[inline]
+    pub fn downsample_in_range_with<'s, T: ReconSample>(
+        &self,
+        backend: SimdBackend,
+        luma_rows: &[&[T]],
+        scratch: &'s mut WienerNsChromaScratch,
+    ) -> Result<&'s [u16]> {
+        chroma_luma_window(backend, self, luma_rows, scratch, false)
+    }
 }
 
 /// Reusable storage for contiguous padded chroma Wiener NS filtering.
@@ -128,11 +157,27 @@ pub fn wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with<
     chroma: (&[&[T]], usize),
     luma: &WienerNsChromaScratch,
 ) -> Result<()> {
+    filter_chroma_into(backend, output, params, chroma, luma, true)
+}
+
+fn filter_chroma_into<O: ReconSample, T: ReconSample>(
+    backend: SimdBackend,
+    output: &mut [O],
+    params: &WienerNsChromaFilter<'_>,
+    chroma: (&[&[T]], usize),
+    luma: &WienerNsChromaScratch,
+    check_samples: bool,
+) -> Result<()> {
     validate_sample_type::<O>(params.bit_depth)?;
     validate_sample_type::<T>(params.bit_depth)?;
     validate_chroma_params(output.len(), params)?;
-    let chroma_shape = padded_window_shape(params.width, params.height, 0, 0)?;
-    validate_padded_samples(backend, chroma, chroma_shape, params.bit_depth.max_sample())?;
+    let shape = padded_window_shape(params.width, params.height, 0, 0)?;
+    let max = if check_samples {
+        params.bit_depth.max_sample()
+    } else {
+        u16::MAX
+    };
+    validate_padded_samples(backend, chroma, shape, max)?;
     if params.reads_luma() && luma.luma_window != Some(params.window) {
         return Err(param_err(
             "Wiener NS chroma luma scratch holds another window",
@@ -206,10 +251,25 @@ pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
     luma_rows: &[&[T]],
     scratch: &'s mut WienerNsChromaScratch,
 ) -> Result<&'s [u16]> {
+    chroma_luma_window(backend, w, luma_rows, scratch, true)
+}
+
+fn chroma_luma_window<'s, T: ReconSample>(
+    backend: SimdBackend,
+    w: &WienerNsChromaLumaWindow,
+    luma_rows: &[&[T]],
+    scratch: &'s mut WienerNsChromaScratch,
+    check_samples: bool,
+) -> Result<&'s [u16]> {
     scratch.luma_window = None;
     validate_sample_type::<T>(w.bit_depth)?;
     let shape = padded_window_shape(w.width, w.height, w.subsampling_x, w.subsampling_y)?;
-    validate_padded_samples(backend, (luma_rows, 0), shape, w.bit_depth.max_sample())?;
+    let max = if check_samples {
+        w.bit_depth.max_sample()
+    } else {
+        u16::MAX
+    };
+    validate_padded_samples(backend, (luma_rows, 0), shape, max)?;
     let rows = crate::loop_restoration::SampleRows::of(luma_rows).ok_or(len_err(shape.0, 0))?;
     prepare_luma_ds(backend, w, (rows, shape.0), scratch)?;
     Ok(&scratch.luma_ds)
@@ -271,14 +331,6 @@ fn validate_padded_samples<T: ReconSample>(
     (width, height): (usize, usize),
     max_sample: u16,
 ) -> Result<()> {
-    if max_sample < T::MAX_VALUE
-        && width >= 4
-        && let Some(words) = T::rows_u16(rows).and_then(|rows| rows.get(..height))
-        && let Some(end) = col.checked_add(width)
-        && window_fits(backend, words, col, end, max_sample)
-    {
-        return Ok(());
-    }
     if !rows_cover(rows, col, height, width) {
         return Err(len_err(width, 0));
     }
@@ -290,42 +342,6 @@ fn validate_padded_samples<T: ReconSample>(
         check_samples_with(backend, values, max_sample, PlaneId::U, |i| row * width + i)?;
     }
     Ok(())
-}
-
-fn window_fits(backend: SimdBackend, rows: &[&[u16]], col: usize, end: usize, max: u16) -> bool {
-    splot_core::with_simd!(backend, simd => {
-        use fearless_simd::{u16x8, u16x32};
-        macro_rules! short {
-            ($n:literal, $words:ident) => {{
-                let mut peak = $words::splat(simd, 0);
-                for row in rows {
-                    let Some(samples) = row.get(col..end) else { return false; };
-                    let (Some(first), Some(last)) = (samples.first_chunk::<$n>(), samples.last_chunk::<$n>()) else {
-                        return false;
-                    };
-                    peak = peak.max($words::from_slice(simd, [*first, *last].as_flattened()));
-                }
-                return peak.simd_gt($words::splat(simd, max)).to_bitmask() == 0;
-            }};
-        }
-        match end - col {
-            0..8 => short!(4, u16x8),
-            8..16 => short!(8, u16x16),
-            16..32 => short!(16, u16x32),
-            _ => {}
-        }
-        let mut left = u16x32::splat(simd, 0);
-        let mut right = left;
-        for row in rows {
-            let Some(samples) = row.get(col..end) else { return false; };
-            let Some(tail) = samples.last_chunk::<32>() else { return false; };
-            for chunk in samples[..samples.len() - 1].as_chunks::<32>().0 {
-                left = left.max(u16x32::load_array_ref(simd, chunk));
-            }
-            right = right.max(u16x32::load_array_ref(simd, tail));
-        }
-        left.max(right).simd_gt(u16x32::splat(simd, max)).to_bitmask() == 0
-    })
 }
 
 fn downsample_luma_window(
@@ -477,10 +493,6 @@ struct ClippedLumaBounds {
     end: usize,
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "keep the luma downsample inside the selected SIMD scope"
-)]
 #[inline(always)]
 fn downsample_luma_mode<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
     simd: S,
@@ -581,10 +593,6 @@ fn extend_clipped<S: Simd, T: LumaSimdSource + crate::ReconSample>(
     Ok(())
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "keep the luma row downsample inside the selected SIMD scope"
-)]
 #[inline(always)]
 fn downsample_luma_row<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
     simd: S,
@@ -604,10 +612,6 @@ fn downsample_luma_row<S: Simd, T: LumaSimdSource + crate::ReconSample, const MO
     Ok(())
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "keep the 16-lane luma downsample inside the selected SIMD scope"
-)]
 #[inline(always)]
 fn downsample_luma_group<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
     simd: S,
@@ -646,10 +650,6 @@ fn downsample_luma_group<S: Simd, T: LumaSimdSource + crate::ReconSample, const 
     }
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "keep the short-row luma downsample inside the selected SIMD scope"
-)]
 #[inline(always)]
 fn downsample_luma_short<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
     simd: S,
@@ -722,10 +722,6 @@ fn downsample_luma_short<S: Simd, T: LumaSimdSource + crate::ReconSample, const 
     output.copy_from_slice(&lanes[..len]); // splot-copy-ok: publish a short downsampled luma span
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "keep the luma downsample loop inside the selected SIMD scope"
-)]
 #[inline(always)]
 fn downsample_luma_simd<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
     simd: S,

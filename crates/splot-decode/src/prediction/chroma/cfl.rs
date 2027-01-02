@@ -92,26 +92,26 @@ pred_fns! {
         let multi: Option<CflMultiDirection> = match cfl_params { CflParams::Multi { direction } => Some(direction), _ => None };
         let Some(filter) = cfl_filter_index(cfl_ds_filter_index) else { return Err(err(if multi.is_some() { "MHCCP filter" } else { "CfL filter" })); };
         let Some(&(_, _, neighbours)) = planes.first() else { return Err(err("CfL plane count")); };
+        macro_rules! with_luma {
+            (|$luma:ident| $body:expr) => {{
+                let (lp, pf) = (workspace.plane(PlaneId::Y)?, workspace.info().pixel_format());
+                if let Some(s) = T::u8_slice(lp.samples()) { let $luma = CflLuma::from_plane(pf, lp, s, filter)?; $body }
+                else if let Some(s) = T::u16_slice(lp.samples()) { let $luma = CflLuma::from_plane(pf, lp, s, filter)?; $body }
+                else { return Err(err("CfL sample storage")); }
+            }};
+        }
+        if let Some(direction) = multi {
+            let (geometry, layout) = with_luma!(|luma| {
+                let geometry = MhccpGeometry::new(workspace, planes[0].0, block, neighbours)?;
+                let layout = geometry.layout(block, direction.value());
+                gather_mhccp_luma_with(backend, &geometry, &luma, block, &layout, &mut scratch.cfl_luma_ac)?;
+                (geometry, layout)
+            });
+            return reconstruct_mhccp_planes(backend, scratch, workspace, planes, block, geometry, layout);
+        }
         let mut edges = CflLumaEdges::default();
-        let outcome = {
-            let (luma_plane, pf) = (workspace.plane(PlaneId::Y)?, workspace.info().pixel_format());
-            macro_rules! run_luma {
-                ($s:expr) => {{
-                    let luma = CflLuma::from_plane(pf, luma_plane, $s, filter)?;
-                    if let Some(direction) = multi {
-                        let geometry = MhccpGeometry::new(workspace, planes[0].0, block, neighbours)?;
-                        let layout = geometry.layout(block, direction.value());
-                        gather_mhccp_luma_with(backend, &geometry, &luma, block, &layout, &mut scratch.cfl_luma_ac)?;
-                        Err((geometry, layout))
-                    } else {
-                        let start = gather_cfl_luma_with(backend, &mut edges, &luma, planes, block, &mut scratch.cfl_luma_ac)?;
-                        Ok((edges.average_q3(backend, block, neighbours)?, start))
-                    }
-                }};
-            }
-            if let Some(s) = T::u8_slice(luma_plane.samples()) { run_luma!(s) } else if let Some(s) = T::u16_slice(luma_plane.samples()) { run_luma!(s) } else { return Err(err("CfL sample storage")); }
-        };
-        let (average_q3, start) = match outcome { Ok(v) => v, Err((g, l)) => return reconstruct_mhccp_planes(backend, scratch, workspace, planes, block, g, l) };
+        let start = with_luma!(|luma| gather_cfl_luma_with(backend, &mut edges, &luma, planes, block, &mut scratch.cfl_luma_ac)?);
+        let average_q3 = edges.average_q3(backend, block, neighbours)?;
         let GeneralIntraReconScratch { cfl_luma_ac, cfl_prediction, residual, .. } = scratch;
         let Some(luma) = cfl_luma_ac.get(start..start + block.width * block.height) else { return Err(err("CfL luma length")); };
         let linear = LinearCfl { edges: &edges, luma, average_q3, block, cfl_params };
@@ -706,7 +706,7 @@ impl<'a, P: CflLaneSample> CflLuma<'a, P> {
         #[inline(never)]
         fn q3_run[S: Simd](&self, simd: S, rows: &[&[P]; 3], x0: usize, clamp_first: bool, periodic: bool, out: &mut [i16]) => splot_core::in_scope!(simd, {
             macro_rules! go { ($f:literal) => { self.q3_run_const::<S, $f>(simd, rows, x0, clamp_first, periodic, out) }; }
-            match (self.pixel_format == PixelFormat::Yuv420, self.filter) { (true, 0) => go!(0), (true, 1) => go!(1), (true, 2) => go!(2), _ => go!(3) }
+            match (self.pixel_format == PixelFormat::Yuv420 && !(cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) && size_of::<P>() == 1), self.filter) { (true, 0) => go!(0), (true, 1) => go!(1), (true, 2) => go!(2), _ => go!(3) }
         });
 
         #[cold] #[inline(never)]

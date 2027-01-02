@@ -401,17 +401,26 @@ def_fns! {
     };
 
     pub(crate) fn reconstruct_paeth_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, av: IntraEdgeAvailability) -> Res => {
+        if av.above && av.left && ws.with_intra_block_frame(tg.plane_id, tg.x, tg.y, tg.size, |frame| {
+            let mut lb = [T::default(); 64];
+            let (Some(tl), Some(left)) = (frame.top_left(), lb.get_mut(..tg.size.height())) else { return Ok::<_, GeneralIntraResidualError>(false); };
+            if frame.left_column(left) != left.len() { return Ok(false); }
+            let (row, out, stride) = frame.above_row_and_target();
+            let Some(above) = row.get(..tg.size.width()) else { return Ok(false); };
+            sr::predict_intra_paeth_rect_into_with(be, tg.bit_depth, tg.size, IntraPaethEdges::new(left, above, tl), out, stride)?; Ok(true)
+        })? == Some(true) { return add_residual_if_nonzero(be, ws, &mut scratch.residual, block, tg); }
+        reconstruct_paeth_block_fallback(be, ws, scratch, block, tg, av)
+    };
+    #[cold] #[inline(never)]
+    fn reconstruct_paeth_block_fallback[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, av: IntraEdgeAvailability) -> Res => {
         let mut edges = sr::CurrentFrameIntraEdges::default();
         let (left_src, above_src) = load_edges(ws, tg, av, &mut edges)?;
         let (mut above_synth, mut left_synth) = ([T::default(); 128], [T::default(); 128]);
         let above = synth_edge(above_src, left_src, noneighbour_above(tg.bit_depth), tg.size.width(), &mut above_synth)?;
         let left = synth_edge(left_src, above_src, noneighbour_left(tg.bit_depth), tg.size.height(), &mut left_synth)?;
         let top_left = match (above_src, left_src) {
-            (Some(_), Some(_)) => {
-                let (Some(cx), Some(cy)) = (tg.x.checked_sub(1), tg.y.checked_sub(1)) else { return Err(invalid_directional_edge_state()); };
-                ws.reconstructed_sample(tg.plane_id, cx, cy)?
-            }
-            (Some(edge), None) | (None, Some(edge)) => edge.first().copied().unwrap_or_else(|| noneighbour_corner(tg.bit_depth)),
+            (Some(_), Some(_)) => ws.reconstructed_sample(tg.plane_id, tg.x.checked_sub(1).ok_or_else(invalid_directional_edge_state)?, tg.y.checked_sub(1).ok_or_else(invalid_directional_edge_state)?)?,
+            (Some(e), None) | (None, Some(e)) => e.first().copied().unwrap_or_else(|| noneighbour_corner(tg.bit_depth)),
             (None, None) => noneighbour_corner(tg.bit_depth),
         };
         predict_intra_block(be, ws, scratch, block, tg, |out, stride| sr::predict_intra_paeth_rect_into_with(be, tg.bit_depth, tg.size, IntraPaethEdges::new(left, above, top_left), out, stride).map_err(Into::into))

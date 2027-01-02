@@ -46,7 +46,7 @@ gen_structs! {
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct CdefFrameParams { pub(crate) y_pri: i32, pub(crate) y_sec: i32, pub(crate) uv_pri: i32, pub(crate) uv_sec: i32, pub(crate) damping: i32 }
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct CdefUnitGrid { rows: usize, cols: usize, values: Vec<u8> }
+    pub struct CdefUnitGrid { rows: usize, cols: usize, row_offset: usize, values: Vec<u8> }
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) struct CdefSkipGrid { rows: usize, cols: usize, row_offset: usize, skipped_8x8: Vec<u8> }
     pub(crate) struct CdefStripScratch { pad: [u16; CDEF_PADDED_AREA], luma: CdefLumaSegment, pair: CdefPairSegment }
@@ -96,19 +96,23 @@ impl CdefUnitGrid {
     def_fns! {
         pub fn new(rows: usize, cols: usize, values: Vec<u8>) -> Result<Self, CdefError> => {
             validate_grid_len(rows, cols, values.len())?;
-            Ok(Self { rows, cols, values })
+            Ok(Self { rows, cols, row_offset: 0, values })
+        };
+        pub(crate) fn window_slice(&self, mi_row_start: usize, mi_row_end: usize) -> Self => {
+            let e = mi_row_end.div_ceil(CDEF_UNIT_MI).min(self.rows);
+            let s = (mi_row_start / CDEF_UNIT_MI).min(e);
+            Self { rows: e - s, cols: self.cols, row_offset: s, values: self.values.get(s * self.cols..e * self.cols).unwrap_or(&[]).to_vec() }
         };
         pub fn into_values(self) -> Vec<u8> => self.values;
         pub(crate) fn write_tile_row(&mut self, row: usize, col_start: usize, src: &[u8]) => {
-            if let Some(dst) = self.values.get_mut(row * self.cols + col_start..row * self.cols + col_start + src.len()) {
-                dst.copy_from_slice(src);
-            }
+            if let Some(dst) = row.checked_sub(self.row_offset).and_then(|lr| self.values.get_mut(lr * self.cols + col_start..lr * self.cols + col_start + src.len())) { dst.copy_from_slice(src); }
         };
         #[inline]
         fn strength_for_mi(&self, mi_row: usize, mi_col: usize) -> Result<Option<usize>, CdefError> => {
             let (r, c) = (mi_row / CDEF_UNIT_MI, mi_col / CDEF_UNIT_MI);
-            if r >= self.rows || c >= self.cols { return Ok(None); }
-            let &v = self.values.get(r * self.cols + c).ok_or(CdefError::Geometry)?;
+            if c >= self.cols || r >= self.row_offset + self.rows { return Ok(None); }
+            let lr = r.checked_sub(self.row_offset).ok_or(CdefError::Geometry)?;
+            let &v = self.values.get(lr * self.cols + c).ok_or(CdefError::Geometry)?;
             Ok((v != CDEF_UNIT_UNSET).then_some(usize::from(v)))
         };
     }
@@ -187,11 +191,10 @@ def_fns! {
         let start = (local < rows).then(|| local.checked_mul(stride))??;
         Some(start..start.checked_add(width)?)
     };
+    pub(crate) fn tile_span_in(starts: &[u32], pos: usize, frame_end: usize) -> Option<(usize, usize)> =>
+        starts.windows(2).find_map(|w| (w[0] as usize <= pos && pos < w[1] as usize).then_some((w[0] as usize, (w[1] as usize).min(frame_end))));
     pub(crate) fn tile_span(starts: Option<&[u32]>, pos: usize, frame_end: usize) -> (usize, usize) =>
-        starts.and_then(|s| s.windows(2).find_map(|w| {
-            let (start, end) = (w[0] as usize, w[1] as usize);
-            (start <= pos && pos < end).then_some((start, end.min(frame_end)))
-        })).unwrap_or((0, frame_end));
+        starts.and_then(|s| tile_span_in(s, pos, frame_end)).unwrap_or((0, frame_end));
     pub(crate) fn cdef_frame_strengths(core: &FrameHeaderCore, strengths: &mut Vec<CdefFrameParams>) -> Option<()> => {
         strengths.clear();
         let cdef = core.cdef_params.as_ref().filter(|c| c.cdef_frame_enable)?;

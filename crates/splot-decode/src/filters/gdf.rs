@@ -23,7 +23,7 @@ gen_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct GdfReferenceContext { current_order_hint: u32, ref_order_hints: [Option<u32>; 2] }
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct GdfBlockGrid { block_size: usize, rows: usize, cols: usize, values: Vec<u8> }
+    pub struct GdfBlockGrid { block_size: usize, rows: usize, cols: usize, row_offset: usize, values: Vec<u8> }
     #[derive(Clone, Copy)]
     pub(crate) struct GdfConfig { per_block: bool, qp_idx: usize, ref_dst_idx: usize, pix_scale: i32, max_sample: i32 }
 }
@@ -45,18 +45,25 @@ impl GdfBlockGrid {
     def_fns! {
         pub(crate) fn into_values(self) -> Vec<u8> => self.values;
         pub(crate) fn write_tile_row(&mut self, row: usize, col_start: usize, src: &[u8]) => {
-            if let Some(dst) = self.values.get_mut(row * self.cols + col_start..row * self.cols + col_start + src.len()) {
+            if let Some(dst) = row.checked_sub(self.row_offset).and_then(|lr| self.values.get_mut(lr * self.cols + col_start..lr * self.cols + col_start + src.len())) {
                 for (d, &v) in dst.iter_mut().zip(src) { if v <= 1 { *d = v; } }
             }
         };
         pub fn new(block_size: usize, rows: usize, cols: usize, values: Vec<u8>) -> Option<Self> => {
             let expected = rows.checked_mul(cols)?;
             if block_size == 0 || !block_size.is_multiple_of(MI_SIZE) || rows == 0 || cols == 0 || values.len() != expected || values.iter().any(|&v| v > 1) { return None; }
-            Some(Self { block_size, rows, cols, values })
+            Some(Self { block_size, rows, cols, row_offset: 0, values })
+        };
+        pub(crate) fn window_slice(&self, mi_row_start: usize, mi_row_end: usize) -> Self => {
+            let block_mi = (self.block_size / MI_SIZE).max(1);
+            let e = mi_row_end.div_ceil(block_mi).min(self.rows);
+            let s = (mi_row_start / block_mi).min(e);
+            Self { block_size: self.block_size, rows: e - s, cols: self.cols, row_offset: s, values: self.values.get(s * self.cols..e * self.cols).unwrap_or(&[]).to_vec() }
         };
         fn enabled(&self, stripe_row: usize, x: usize) -> Option<bool> => {
             let (row, col) = (stripe_row.checked_mul(MI_SIZE)? / self.block_size, x / self.block_size);
-            (row < self.rows && col < self.cols).then(|| self.values.get(row.checked_mul(self.cols)?.checked_add(col)?)).flatten().map(|&v| v != 0)
+            let lr = row.checked_sub(self.row_offset)?;
+            (lr < self.rows && col < self.cols).then(|| self.values.get(lr.checked_mul(self.cols)?.checked_add(col)?)).flatten().map(|&v| v != 0)
         };
         fn enabled_run(&self, stripe_row: usize, x: usize, end: usize) -> Option<core::ops::Range<usize>> =>
             find_run(x, end, self.block_size, |col| self.enabled(stripe_row, col).ok_or(())).ok();
@@ -196,12 +203,9 @@ def_fns! {
     };
     #[inline]
     fn tile_axis_bounds(starts: &[u32], position: usize, frame_extent: usize) -> Result<(usize, usize)> => {
-        if position >= frame_extent { return Err(gdf_state_error()); }
-        let mi = position / MI_SIZE;
-        let w = starts.windows(2).find(|w| (w[0] as usize..w[1] as usize).contains(&mi)).ok_or_else(gdf_state_error)?;
-        let (start, width) = gdf_band_segment(w, frame_extent)?;
-        let end = start + width - 1;
-        (position >= start && position <= end).then_some((start, end)).ok_or_else(gdf_state_error)
+        let (s, e) = (position < frame_extent).then(|| super::cdef::tile_span_in(starts, position / MI_SIZE, usize::MAX)).flatten().ok_or_else(gdf_state_error)?;
+        let (start, end) = (s.checked_mul(MI_SIZE).map(|n| n.min(frame_extent)).ok_or_else(gdf_state_error)?, e.checked_mul(MI_SIZE).map(|n| n.min(frame_extent)).ok_or_else(gdf_state_error)?.checked_sub(1).ok_or_else(gdf_state_error)?);
+        (start <= position && position <= end).then_some((start, end)).ok_or_else(gdf_state_error)
     };
     fn source_bounds(core: &FrameHeaderCore, (x, y, frame_width): (usize, usize, usize), frame_height: usize, disable_loopfilters_across_tiles: bool) -> Result<LoopRestorationPlaneBounds> => {
         let err = gdf_state_error;

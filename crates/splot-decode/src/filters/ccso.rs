@@ -21,7 +21,7 @@ gen_structs! {
     #[derive(Clone, Debug, Default, Eq, PartialEq)]
     pub struct CcsoUnitGrid {
         active: bool, shift: u32, plane_enabled: [bool; CCSO_PLANES],
-        blocks: [Vec<u8>; CCSO_PLANES], grid_rows: usize, grid_cols: usize,
+        blocks: [Vec<u8>; CCSO_PLANES], grid_rows: usize, grid_cols: usize, row_offset: usize,
     }
     pub(crate) struct CcsoFrameConfig { planes: [Option<CcsoPlaneConfig>; CCSO_PLANES] }
     pub(crate) struct CcsoPlaneConfig {
@@ -44,7 +44,14 @@ impl CcsoUnitGrid {
                 let cells = grid_rows.checked_mul(grid_cols).ok_or(CcsoError::Geometry)?;
                 if blocks.iter().any(|plane| plane.len() != cells) { return Err(CcsoError::Geometry); }
             }
-            Ok(Self { active, shift, plane_enabled, blocks, grid_rows, grid_cols })
+            Ok(Self { active, shift, plane_enabled, blocks, grid_rows, grid_cols, row_offset: 0 })
+        };
+        pub(crate) fn window_slice(&self, mi_row_start: usize, mi_row_end: usize) -> Self => {
+            if !self.active || self.grid_rows == 0 || self.grid_cols == 0 { return self.clone(); }
+            let step = 1usize.checked_shl(self.shift).unwrap_or(usize::MAX);
+            let (e, s) = (mi_row_end.div_ceil(step).min(self.grid_rows), (mi_row_start / step).min(mi_row_end.div_ceil(step).min(self.grid_rows)));
+            let blocks = core::array::from_fn(|p| if self.plane_enabled[p] { self.blocks[p].get(s * self.grid_cols..e * self.grid_cols).unwrap_or(&[]).to_vec() } else { Vec::new() });
+            Self { active: self.active, shift: self.shift, plane_enabled: self.plane_enabled, blocks, grid_rows: e - s, grid_cols: self.grid_cols, row_offset: s }
         };
         const fn ccso_luma_size_log2(&self) -> u32 => self.shift + 2;
         pub(crate) const fn shift(&self) -> u32 => self.shift;
@@ -52,9 +59,7 @@ impl CcsoUnitGrid {
         pub(crate) const fn grid_cols(&self) -> usize => self.grid_cols;
         pub fn plane_blocks(&self, plane: usize) -> Option<&[u8]> => self.blocks.get(plane).map(Vec::as_slice);
         pub(crate) fn write_tile_row(&mut self, plane: usize, row: usize, col_start: usize, src: &[u8]) => {
-            if let Some(dst) = self.blocks.get_mut(plane).and_then(|b| b.get_mut(row * self.grid_cols + col_start..row * self.grid_cols + col_start + src.len())) {
-                dst.copy_from_slice(src);
-            }
+            if let Some(dst) = row.checked_sub(self.row_offset).and_then(|lr| self.blocks.get_mut(plane)?.get_mut(lr * self.grid_cols + col_start..lr * self.grid_cols + col_start + src.len())) { dst.copy_from_slice(src); }
         };
         pub(crate) fn load_plane_blocks(&mut self, plane: usize, src: &[u8]) -> Result<(), CcsoError> => {
             let dst = self.blocks.get_mut(plane).filter(|d| d.len() == src.len()).ok_or(CcsoError::Geometry)?;
@@ -62,8 +67,9 @@ impl CcsoUnitGrid {
             Ok(())
         };
         fn block_value(&self, plane: usize, unit_row: usize, unit_col: usize) -> u8 => {
-            if unit_row >= self.grid_rows || unit_col >= self.grid_cols { return 0; }
-            unit_row.checked_mul(self.grid_cols).and_then(|s| self.blocks.get(plane)?.get(s.checked_add(unit_col)?)).copied().unwrap_or(0)
+            let Some(lr) = unit_row.checked_sub(self.row_offset) else { return 0; };
+            if lr >= self.grid_rows || unit_col >= self.grid_cols { return 0; }
+            lr.checked_mul(self.grid_cols).and_then(|s| self.blocks.get(plane)?.get(s.checked_add(unit_col)?)).copied().unwrap_or(0)
         };
     }
 }

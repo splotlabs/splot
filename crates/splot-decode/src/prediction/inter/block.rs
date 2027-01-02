@@ -16,7 +16,7 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::{ChromaFormatIdc, DrlReorder, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
-use splot_core::tables::conversion::{MAX_TX_SIZE_RECT, TX_WIDTH};
+use splot_core::tables::conversion::{MAX_TX_SIZE_RECT, SIZE_GROUP, TX_WIDTH};
 use splot_core::tile::MI_SIZE_LOG2;
 use splot_recon::PlaneId as ReconPlaneId;
 use splot_recon::{
@@ -612,7 +612,7 @@ inter_fns! {
                 frontier, &params.intra_tools, neighbours,
                 #[cfg(feature = "block-evidence")] evidence.as_ref(),
             )?;
-            if !frontier.is_chroma_part() {
+            if !frontier.is_chroma_part() && tile::frame_uses_mv_grid(core, params) {
                 mv_grid.record_flags(mi_row, mi_col, n4w, n4h, non_inter_flag_syntax(None, params.frame_mv_precision()));
             }
             *leaf_mode = mode;
@@ -772,7 +772,7 @@ inter_fns! {
     ) -> Result<Option<InterIntraPrediction>> => {
         let b_size = b_size.index();
         if !frame_enables_interintra || b_size < BLOCK_8X8 || n4w.max(n4h) > CHUNK_64_N4 { return Ok(None); }
-        let bsize_group = usize::from(SIZE_GROUP_LOOKUP[b_size]);
+        let bsize_group = SIZE_GROUP[b_size] as usize;
         if read_row(symbols, row_at(cdfs.block_rows_mut().inter_intra(), bsize_group)) == 0 { return Ok(None); }
         warp::read_active_inter_intra_tail(cdfs, symbols, bsize_group, b_size, tile_offset)
     };

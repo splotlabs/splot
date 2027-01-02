@@ -189,21 +189,23 @@ impl StreamingFilterState {
                 let (row_start, row_end) = ((range.0 / MI_SIZE).saturating_sub(4), (range.1.div_ceil(MI_SIZE) + 2 + 2 * usize::from(tile_edges[1])).min(mi_rows));
                 let (even_start, b_cols) = (row_start & !1, mi_cols.div_ceil(2));
                 let skip_slice = if inner.need_cdef_skip { inner.cdef_skip_raw.get((even_start / 2) * b_cols..row_end.div_ceil(2) * b_cols).unwrap_or(&[]).to_vec() } else { Vec::new() };
+                let mut all_filters = Vec::new();
                 let per_plane_raw: [Vec<WienerNsLrSourceBlock>; 3] = core::array::from_fn(|p| {
                     let shift = usize::from(p != 0) * sub_y;
                     let (sy, ey) = (range.0 >> shift, range.1.div_ceil(1 << shift));
                     inner.lr_plane_blocks[p].iter().filter(|b| b.y < ey && b.y.saturating_add(b.height) > sy).map(|b| {
                         let y = b.y.max(sy);
-                        WienerNsLrSourceBlock { y, height: b.y.saturating_add(b.height).min(ey) - y, ..*b }
+                        let unit_filter_index = b.unit_filter_index.and_then(|i| inner.lr_unit_filters.get(i as usize).copied().and_then(|f| { let idx = u32::try_from(all_filters.len()).ok()?; all_filters.push(f); Some(idx) }));
+                        WienerNsLrSourceBlock { y, height: b.y.saturating_add(b.height).min(ey) - y, unit_filter_index, ..*b }
                     }).collect()
                 });
-                let need_filters = per_plane_raw.iter().any(|sb| sb.iter().any(|b| b.unit_filter_index.is_some()));
                 let tx_skip_base = (!per_plane_raw[0].is_empty()).then(|| inner.tx_skip_grid.as_ref().map(|g| g.window_slice(row_start, row_end))).flatten();
                 (
                     mi_rows, mi_cols, inner.subsampling, inner.bru_modes.clone(), inner.need_cdef_skip, inner.need_tx_skip,
-                    (even_start, row_end - even_start, skip_slice), per_plane_raw, inner.cdef_grid.clone(), inner.ccso_grid.clone(),
-                    inner.gdf_grid.clone(), tx_skip_base, inner.lossless_grid.as_ref().map(|g| g.window_slice(even_start, row_end)),
-                    if need_filters { inner.lr_unit_filters.clone() } else { Vec::new() },
+                    (even_start, row_end - even_start, skip_slice), per_plane_raw,
+                    inner.cdef_grid.as_ref().map(|g| g.window_slice(row_start, row_end)), inner.ccso_grid.as_ref().map(|g| g.window_slice(row_start, row_end)),
+                    inner.gdf_grid.as_ref().map(|g| g.window_slice(row_start, row_end)), tx_skip_base,
+                    inner.lossless_grid.as_ref().map(|g| g.window_slice(even_start, row_end)), all_filters,
                 )
             };
             let cdef_skip_grid = build_cdef_skip(need_cdef_skip, skip_slice.2, need_tx_skip, (mi_rows, mi_cols), skip_slice.0, Some(skip_slice.1))?;

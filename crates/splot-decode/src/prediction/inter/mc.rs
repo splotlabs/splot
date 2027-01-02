@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-#[cfg(test)]
-use splot_recon::BitDepth;
 use splot_recon::{
-    CellPlacement, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrameInfo, ExtWarpOutput,
-    InterpolationFilter, PixelFormat, PlaneId, PlaneRect, PlaneSlice, PreparedWarpPrediction,
-    ReconError, ReconSample, SubpelPredictParams, UnscaledPut, WARPED_BLOCK_SIZE,
-    WarpPredictBlockParams, WarpShear, ext_warp_predict_block_with, refinemv_window_centre_with,
+    BitDepth, CellPlacement, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrameInfo,
+    ExtWarpOutput, InterpolationFilter, PixelFormat, PlaneId, PlaneRect, PlaneSlice,
+    PreparedWarpPrediction, ReconError, ReconSample, SubpelPredictParams, UnscaledPut,
+    WARPED_BLOCK_SIZE, WarpPredictBlockParams, WarpShear, ext_warp_predict_block_with,
+    refinemv_window_centre_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
     subpel_predict_block_compound_average_strided_into_with,
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_strided_into_with,
@@ -258,12 +257,13 @@ mc_fns! {
     };
 
     #[inline]
+    pub(super) fn uses_narrow_compound[T: ReconSample](bit_depth: BitDepth) -> bool =>
+        (T::u8_slice(&[]).is_some() && bit_depth == BitDepth::Eight) || (T::u16_slice(&[]).is_some() && bit_depth == BitDepth::Ten);
+    #[inline]
     pub(super) fn write_plane_with_samples[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, plane: PlaneId, rect: PlaneRect, samples: &mut SampleBuffers, predict: impl FnOnce(&mut [T], usize) -> Result<()>) -> Result<()> => {
         if let Some((output, stride)) = sink.rect_mut(plane, rect) { return predict(output, stride); }
         let len = rect.width().checked_mul(rect.height()).ok_or(ReconError::ArithmeticOverflow { context: "staged plane prediction sample count" })?;
-        let staged = T::depth_vec(&mut samples.0, &mut samples.1);
-        staged.clear();
-        staged.resize(len, T::default());
+        let staged = grown(T::depth_vec(&mut samples.0, &mut samples.1), len);
         predict(staged, rect.width())?;
         Ok(sink.write_rect_with(backend, plane, rect, staged, rect.width())?)
     };
@@ -489,17 +489,20 @@ mc_fns! {
     };
 
     #[inline]
+    pub(super) fn unscaled_uniform_weights(implicit_mask: bool, cwp_weight: i16, (fw, fh): (usize, usize), spans: [([i32; 2], [i32; 2]); 2]) -> bool => {
+        if !implicit_mask || cwp_weight != CWP_EQUAL { return true; }
+        let (lx, ly) = (fw as i32 - 1, fh as i32 - 1);
+        spans.into_iter().all(|([sx, sy], [ex, ey])| sx >> 10 >= 0 && sy >> 10 >= 0 && ex >> 10 <= lx && ey >> 10 <= ly)
+    };
+
+    #[inline]
     fn compound_average_weights_are_uniform(
         implicit_mask: bool, cwp_weight: i16, w: usize, h: usize,
-        base_scalings: [PlaneScaling; 2], uniform_scalings: [PlaneScaling; 2], (fw, fh): (usize, usize),
-    ) -> bool => {
-        if !implicit_mask || cwp_weight != CWP_EQUAL || base_scalings.into_iter().any(PlaneScaling::is_scaled) { return true; }
-        let (lx, ly) = (fw as i32 - 1, fh as i32 - 1);
-        uniform_scalings.into_iter().all(|s| {
-            let (ex, ey) = (s.start_x + s.step_x * w.saturating_sub(1) as i32, s.start_y + s.step_y * h.saturating_sub(1) as i32);
-            s.start_x >> 10 >= 0 && s.start_y >> 10 >= 0 && ex >> 10 <= lx && ey >> 10 <= ly
-        })
-    };
+        base_scalings: [PlaneScaling; 2], uniform_scalings: [PlaneScaling; 2], frame: (usize, usize),
+    ) -> bool => base_scalings.into_iter().any(PlaneScaling::is_scaled) || unscaled_uniform_weights(
+        implicit_mask, cwp_weight, frame,
+        uniform_scalings.map(|s| ([s.start_x, s.start_y], [s.start_x + s.step_x * w.saturating_sub(1) as i32, s.start_y + s.step_y * h.saturating_sub(1) as i32])),
+    );
 
     fn ext_warp_bounds(params: &WarpPredictBlockParams, rect: McBlockRect, plane: PlaneId, [width, height]: [usize; 2], frame: splot_recon::PlaneSize, scaling: PlaneScaling) -> impl Fn(usize, usize) -> [i32; 4] => {
         const PREC: u32 = 16;

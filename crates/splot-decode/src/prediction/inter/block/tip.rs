@@ -67,7 +67,7 @@ inter_structs! {
     pub(crate) struct TipOutputStages[T: ReconSample] {
         temporal: TemporalMvContext, output: TipOutputScratch, info: splot_recon::DecodedFrameInfo,
         progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>, motion: TipMotion,
-        folded: AtomicUsize, geom: PlacedInterGeometry, mv: MotionVector, parts: usize, band_w: usize, offset: ByteOffset,
+        folded: AtomicUsize, frame: TipFramePlan, geom: PlacedInterGeometry, mv: MotionVector, parts: usize, band_w: usize, offset: ByteOffset,
     }
 }
 
@@ -186,6 +186,7 @@ impl<T: ReconSample> TipOutputStages<T> {
                 prepare_motion_field(backend, &mut temporal, core, sb_h4, tip_pair)?;
                 None
             };
+            let frame = TipFramePlan::new(info, &temporal, sequence, core, ref_frame_idx, reference)?;
             let global_mv = inter.tip_global_mv.ok_or(DecodeHeaderStateError::IncompleteTipOutput)?;
             let band_h = (if scheduled.is_some() { geometry.motion_layout().band_rows8() * 8 } else { TIP_OUTPUT_BAND_LUMA_ROWS }).min(height);
             let band_w = TIP_OUTPUT_BAND_LUMA_COLS.min(width);
@@ -205,12 +206,8 @@ impl<T: ReconSample> TipOutputStages<T> {
                 for strip_y in (band_y..band_end).step_by(strip_h) {
                     let strip_end = (strip_y + strip_h).min(band_end);
                     let rect = splot_recon::PlaneRect::new(0, strip_y, width, strip_end - strip_y)?;
-                    if let Some(slot) = output.bands.get_mut(output.rows.len()) {
-                        slot.rect = rect;
-                        slot.bounds.take();
-                    } else {
-                        output.bands.push(TipBandSlot { rect, bounds: std::sync::OnceLock::new(), work: parking_lot::Mutex::default() });
-                    }
+                    if let Some(slot) = output.bands.get_mut(output.rows.len()) { slot.rect = rect; slot.bounds.take(); }
+                    else { output.bands.push(TipBandSlot { rect, bounds: std::sync::OnceLock::new(), work: parking_lot::Mutex::default() }); }
                     output.rows.push((strip_y, strip_end));
                 }
             }
@@ -224,7 +221,7 @@ impl<T: ReconSample> TipOutputStages<T> {
                     .ok_or(ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "TIP-output motion field" })?;
                 TipMotion::Inline(Box::new(parking_lot::Mutex::new(Some(field))))
             };
-            Ok(Self { temporal, output, info, progress, motion, folded: AtomicUsize::new(0), geom, mv, parts, band_w, offset })
+            Ok(Self { temporal, output, info, progress, motion, folded: AtomicUsize::new(0), frame, geom, mv, parts, band_w, offset })
         };
         pub(crate) fn band_count(&self) -> usize => self.output.rows.len();
         pub(crate) fn projected_bands(&self) -> usize => match &self.motion { TipMotion::Inline(_) => 0, TipMotion::Scheduled(s) => s.plan.len() };
@@ -253,17 +250,17 @@ impl<T: ReconSample> TipOutputStages<T> {
             let last = self.folded.fetch_add(1, Ordering::AcqRel) + 1 == self.band_count();
             Ok(match &self.motion { TipMotion::Inline(field) if last => field.lock().take(), _ => None })
         };
-        pub(crate) fn band(&self, backend: splot_core::simd::SimdBackend, index: usize, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<T>) -> Result<Option<TemporalMotionField>> => {
+        pub(crate) fn band(&self, backend: splot_core::simd::SimdBackend, index: usize, core: &FrameHeaderCore, reference: &InterReferenceState<T>) -> Result<Option<TemporalMotionField>> => {
             let slot = self.output.bands.get(index).filter(|_| index < self.band_count()).ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
             let rect = slot.rect;
             let mut band = slot.work.lock();
             let lease = self.progress.direct_stripe(index).ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
-            lease.with_band(|rows| self.predict_band(backend, &mut band, rect, &mut CurrentFrameSurface::Frame(rows), sequence, core, reference))?;
+            lease.with_band(|rows| self.predict_band(backend, &mut band, rect, &mut CurrentFrameSurface::Frame(rows), core, reference))?;
             self.fold(index, &band.records)
         };
         fn predict_band(
             &self, backend: splot_core::simd::SimdBackend, band: &mut TipOutputBand, rect: splot_recon::PlaneRect,
-            sink: &mut CurrentFrameSurface<'_, T>, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<T>,
+            sink: &mut CurrentFrameSurface<'_, T>, core: &FrameHeaderCore, reference: &InterReferenceState<T>,
         ) -> Result<()> => {
             let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
             band.records.clear();
@@ -271,16 +268,15 @@ impl<T: ReconSample> TipOutputStages<T> {
             let mut geom = self.geom;
             geom.luma[1] = rect.y() as u32; geom.luma[3] = rect.height() as u32;
             geom.chroma_luma[1] = rect.y() as u32; geom.chroma_luma[3] = rect.height() as u32;
-            let frame = TipFramePlan::new(self.info, &self.temporal, sequence, core, &inter.ref_frame_idx, reference)?;
             let hold = |list| super::super::hold_reference_slot(reference, super::super::block_reference_slot(&inter.ref_frame_idx, list)?);
-            let held = [hold(frame.plan.lists[0])?, hold(frame.plan.lists[1])?];
+            let held = [hold(self.frame.plan.lists[0])?, hold(self.frame.plan.lists[1])?];
             let scalings = held.map(|h| PlaneScaling::of_reference_planes(h.info(), self.info.coded_luma_size()));
             let planes = [held[0].samples(&scalings[0]), held[1].samples(&scalings[1])];
             for band_x in (rect.x()..rect.x() + rect.width()).step_by(self.band_w) {
                 let cols = self.band_w.min(width - band_x);
                 geom.luma[0] = band_x as u32; geom.luma[2] = cols as u32;
                 geom.chroma_luma[0] = band_x as u32; geom.chroma_luma[2] = cols as u32;
-                predict_block(backend, &mut band.scratch, sink, Some(&mut band.records), true, (geom, self.mv), &frame, &self.temporal, planes.each_ref(), self.offset, &mut band.mc)?;
+                predict_block(backend, &mut band.scratch, sink, Some(&mut band.records), true, (geom, self.mv), &self.frame, &self.temporal, planes.each_ref(), self.offset, &mut band.mc)?;
             }
             Ok(())
         };
@@ -440,7 +436,7 @@ inter_fns! {
         let stages = TipOutputStages::init(backend, Some(spares), Arc::clone(&progress), sequence, core, reference, geometry, offset, None)?;
         let mut motion_field = None;
         for band in 0..stages.band_count() {
-            motion_field = stages.band(backend, band, sequence, core, reference)?.or(motion_field);
+            motion_field = stages.band(backend, band, core, reference)?.or(motion_field);
         }
         let motion_field = motion_field.ok_or(DecodeHeaderStateError::IncompleteTipOutput)?;
         let (output, temporal) = stages.finish()?;
@@ -527,7 +523,7 @@ mod tests {
             core.frame_size.as_mut().unwrap().width = 512;
             let inter = core.inter.get_or_insert_with(InterControl::default);
             inter.ref_frame_idx = [0, 1].into_iter().collect();
-            (inter.tip_frame_mode, inter.allow_tip_hole_fill, inter.tip_global_mv) = (Some(TipFrameMode::AsOutput), Some(false), Some(TipGlobalMv::default()));
+            (inter.tip_frame_mode, inter.allow_tip_hole_fill, inter.tip_global_mv, inter.tip_global_wtd_index, inter.opfl_refine_type, inter.tip_interpolation_filter) = (Some(TipFrameMode::AsOutput), Some(false), Some(TipGlobalMv::default()), Some(0), Some(0), Some(FrameInterpolationFilter::Eighttap));
             let geometry = FrameDecodeGeometry::new(&core, &sequence, BitDepth::Eight, false)?;
             let layout = geometry.motion_layout();
             let mut reference = ReferenceMetadata { header_state: ReferenceHeaderState::empty(2), ..Default::default() };
