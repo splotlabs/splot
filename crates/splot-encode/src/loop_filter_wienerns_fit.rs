@@ -18,11 +18,111 @@ use splot_core::headers::sequence::SequenceFilterConfig;
 use splot_core::tables::loop_restoration::PC_WIENER_FILTERS;
 
 use super::super::ccso::rd;
+#[cfg(test)]
+use super::super::weights::UNIT_WEIGHT_Q8;
+use super::super::weights::scale_i64_q8;
 use super::super::{Search, coding};
 use super::{CHROMA_COEFFS, CHROMA_SHORT, LUMA_COEFFS, PREC};
 use crate::error::{Error, Result};
 use crate::kernels::wiener::WienerStats;
 use crate::rd::{Bits, Lambda};
+
+/// Q8-weighted normal equations (`weight_q8 == 256` reproduces exact unweighted
+/// [`WienerStats`]). Stores `a` (`n * n`) followed by `b` (`n`) in one buffer.
+#[derive(Clone, Debug)]
+pub(super) struct WeightedStats {
+    n: usize,
+    ab: Vec<i64>,
+    pub(super) samples: u64,
+}
+
+impl WeightedStats {
+    pub(super) fn new(n: usize) -> Self {
+        Self {
+            n,
+            ab: vec![0; n * (n + 1)],
+            samples: 0,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.n
+    }
+
+    #[inline(never)]
+    pub(super) fn add_weighted(&mut self, other: &WienerStats, weight_q8: u32) {
+        let n = self.n.min(other.len());
+        let b_off = self.n * self.n;
+        for i in 0..n {
+            self.ab[b_off + i] += scale_i64_q8(other.b(i), weight_q8);
+            for j in i..n {
+                let v = scale_i64_q8(other.a(i, j), weight_q8);
+                self.ab[i * self.n + j] += v;
+                if i != j {
+                    self.ab[j * self.n + i] += v;
+                }
+            }
+        }
+        self.samples += other.samples;
+    }
+
+    #[inline(never)]
+    pub(super) fn add_self(&mut self, other: &Self) {
+        for (dst, &src) in self.ab.iter_mut().zip(&other.ab) {
+            *dst += src;
+        }
+        self.samples += other.samples;
+    }
+
+    #[cfg(test)]
+    fn from_unweighted(other: &WienerStats) -> Self {
+        let mut s = Self::new(other.len());
+        s.add_weighted(other, UNIT_WEIGHT_Q8);
+        s
+    }
+
+    fn a_f64(&self, i: usize, j: usize) -> f64 {
+        self.ab[i * self.n + j] as f64
+    }
+
+    fn b_f64(&self, i: usize) -> f64 {
+        self.ab[self.n * self.n + i] as f64
+    }
+
+    #[inline(never)]
+    pub(super) fn sse_delta(&self, taps: &[i16]) -> i128 {
+        const SHIFT: u32 = 2 * WienerStats::PREC_BITS;
+        const HALF: i128 = 1i128 << (SHIFT - 1);
+        let n = taps.len().min(self.n);
+        if taps[..n].iter().all(|&t| t == 0) {
+            return 0;
+        }
+        let b_off = self.n * self.n;
+        let (mut diag, mut cross, mut linear) = (0i128, 0i128, 0i128);
+        for (i, &ti_i16) in taps[..n].iter().enumerate() {
+            let ti = i128::from(ti_i16);
+            if ti == 0 {
+                continue;
+            }
+            linear += ti * i128::from(self.ab[b_off + i]);
+            diag += ti * ti * i128::from(self.ab[i * self.n + i]);
+            let mut row_cross = 0i128;
+            for (j, &tj_i16) in taps[i + 1..n].iter().enumerate() {
+                let tj = i128::from(tj_i16);
+                if tj != 0 {
+                    row_cross += tj * i128::from(self.ab[i * self.n + i + 1 + j]);
+                }
+            }
+            cross += ti * row_cross;
+        }
+        let num = diag + (cross << 1) - (linear << (WienerStats::PREC_BITS + 1));
+        if num >= 0 {
+            (num + HALF) >> SHIFT
+        } else {
+            -(((-num) + HALF) >> SHIFT)
+        }
+    }
+}
 
 const MAX_DICTIONARY_SLOTS: usize = 64;
 const WIENER_NS_TAPS_K: [[u8; CHROMA_COEFFS]; 2] = [
@@ -143,7 +243,7 @@ impl Search<'_> {
     /// lowers the cost.
     pub(super) fn fit(
         &self,
-        stats: &WienerStats,
+        stats: &WeightedStats,
         plane: usize,
     ) -> Result<Option<(i128, WienerNsFrameFilterBank)>> {
         self.fit_with_lambda(stats, plane, self.lambda)
@@ -153,7 +253,7 @@ impl Search<'_> {
     /// § 5.20.10.6 reference dictionary.
     pub(super) fn fit_with_lambda(
         &self,
-        stats: &WienerStats,
+        stats: &WeightedStats,
         plane: usize,
         lambda: Lambda,
     ) -> Result<Option<(i128, WienerNsFrameFilterBank)>> {
@@ -169,7 +269,7 @@ impl Search<'_> {
     /// class) plus the bank bits, and that cost.
     pub(super) fn fit_classes(
         &self,
-        stats: &[WienerStats],
+        stats: &[WeightedStats],
         counts: &[u8],
     ) -> Result<Option<(i128, WienerNsFrameFilterBank)>> {
         let view = &self.seq.filter;
@@ -200,7 +300,7 @@ impl Search<'_> {
     /// each candidate's merged stats and fitted classes for dictionary refinement.
     pub(super) fn fit_classes_fast(
         &self,
-        stats: &[WienerStats],
+        stats: &[WeightedStats],
         counts: &[u8],
     ) -> Result<Vec<FastClassFit>> {
         let view = &self.seq.filter;
@@ -236,28 +336,32 @@ impl Search<'_> {
     }
 }
 
-fn merge_subclass_stats(stats: &[WienerStats], count: u8, set: usize) -> Result<Vec<WienerStats>> {
+fn merge_subclass_stats(
+    stats: &[WeightedStats],
+    count: u8,
+    set: usize,
+) -> Result<Vec<WeightedStats>> {
     let table = pc_wiener_subclass_table(usize::from(count), set)
         .map_err(coding("PC-Wiener subclasses"))?;
-    let n_coeffs = stats.first().map_or(LUMA_COEFFS, WienerStats::len);
-    let mut merged = vec![WienerStats::new(n_coeffs); usize::from(count)];
+    let n_coeffs = stats.first().map_or(LUMA_COEFFS, WeightedStats::len);
+    let mut merged = vec![WeightedStats::new(n_coeffs); usize::from(count)];
     for (class, unit) in stats.iter().enumerate() {
         if let Some(target) = table
             .get(class)
             .and_then(|&t| merged.get_mut(usize::from(t)))
         {
-            target.add(unit);
+            target.add_self(unit);
         }
     }
     Ok(merged)
 }
 
 fn initial_shape_classes(
-    merged: &[WienerStats],
+    merged: &[WeightedStats],
     plane: usize,
     lambda: Lambda,
 ) -> Result<Vec<WienerNsFrameFilterClass>> {
-    let n_coeffs = merged.first().map_or(LUMA_COEFFS, WienerStats::len);
+    let n_coeffs = merged.first().map_or(LUMA_COEFFS, WeightedStats::len);
     let mut classes = Vec::with_capacity(merged.len());
     for stats in merged {
         let class = if stats.samples == 0 {
@@ -274,14 +378,14 @@ fn initial_shape_classes(
 pub(super) struct FastClassFit {
     pub(super) cost: i128,
     pub(super) count: u8,
-    pub(super) merged: Vec<WienerStats>,
+    pub(super) merged: Vec<WeightedStats>,
     pub(super) classes: Vec<WienerNsFrameFilterClass>,
 }
 
 const MAX_SHAPES: usize = 5;
 
 fn fit_one_class(
-    stats: &WienerStats,
+    stats: &WeightedStats,
     plane: usize,
     refs: (usize, &[Option<&[i16]>]),
     view: &SequenceFilterConfig,
@@ -389,7 +493,7 @@ fn fit_one_class(
 }
 
 pub(super) fn match_multi_class(
-    merged: &[WienerStats],
+    merged: &[WeightedStats],
     classes: &mut [WienerNsFrameFilterClass],
     plane: usize,
     refs: (usize, &[Option<&[i16]>]),
@@ -413,7 +517,7 @@ pub(super) fn match_multi_class(
 }
 
 pub(super) fn fit_multi_class(
-    merged: &[WienerStats],
+    merged: &[WeightedStats],
     plane: usize,
     refs: (usize, &[Option<&[i16]>]),
     view: &SequenceFilterConfig,
@@ -427,7 +531,7 @@ pub(super) fn fit_multi_class(
 /// Optimizes `match_index`, `merged`, and RD-refined coefficients for every
 /// class in `classes` across AV2 § 5.20.10.6 Groups 0, 1 and 2.
 pub(super) fn match_bank(
-    merged: &[WienerStats],
+    merged: &[WeightedStats],
     classes: &mut [WienerNsFrameFilterClass],
     plane: usize,
     refs: (usize, &[Option<&[i16]>]),
@@ -437,7 +541,7 @@ pub(super) fn match_bank(
 ) -> Result<()> {
     let num_classes = classes.len();
     let chroma = plane > 0;
-    let n_coeffs = merged.first().map_or(LUMA_COEFFS, WienerStats::len);
+    let n_coeffs = merged.first().map_or(LUMA_COEFFS, WeightedStats::len);
     let counts = wiener_group_counts(plane, num_classes, refs.0, view.lr_pc_wiener_disabled);
     let total_dict = counts[0] + counts[1] + counts[2];
     let mut dict: [Option<[i16; MAX_GROUPS]>; MAX_DICTIONARY_SLOTS] = [None; MAX_DICTIONARY_SLOTS];
@@ -658,7 +762,7 @@ fn shape_list(chroma: bool) -> &'static [(usize, bool)] {
 }
 
 fn fit_shape(
-    stats: &WienerStats,
+    stats: &WeightedStats,
     chroma: bool,
     subset: usize,
     sym: bool,
@@ -682,7 +786,7 @@ fn fit_shape(
 }
 
 fn best_shape_class(
-    stats: &WienerStats,
+    stats: &WeightedStats,
     plane: usize,
     lambda: Lambda,
 ) -> Result<Option<WienerNsFrameFilterClass>> {
@@ -748,20 +852,20 @@ fn tap_groups(n: usize, chroma: bool, subset: usize, sym: bool) -> Vec<TapGroup>
     groups
 }
 
-fn a_at(stats: &WienerStats, i: usize, j: usize) -> f64 {
-    stats.a(i, j) as f64
+fn a_at(stats: &WeightedStats, i: usize, j: usize) -> f64 {
+    stats.a_f64(i, j)
 }
 
 /// `A` and `b` of the group features: each group feature is the sum of the
 /// features of its coefficients.
-fn group_a(stats: &WienerStats, g: &[usize], h: &[usize]) -> f64 {
+fn group_a(stats: &WeightedStats, g: &[usize], h: &[usize]) -> f64 {
     g.iter()
         .flat_map(|&i| h.iter().map(move |&j| a_at(stats, i, j)))
         .sum()
 }
 
-fn group_b(stats: &WienerStats, g: &[usize]) -> f64 {
-    g.iter().map(|&i| stats.b(i) as f64).sum()
+fn group_b(stats: &WeightedStats, g: &[usize]) -> f64 {
+    g.iter().map(|&i| stats.b_f64(i)).sum()
 }
 
 const MAX_GROUPS: usize = super::CHROMA_COEFFS;
@@ -769,7 +873,7 @@ const MAX_GROUPS: usize = super::CHROMA_COEFFS;
 /// The least-squares weights of `groups`, by a Cholesky factorization with
 /// adaptive Tikhonov regularization scaled by sample count, or `None` for a
 /// singular system.
-fn solve(stats: &WienerStats, groups: &[TapGroup]) -> Option<[f64; MAX_GROUPS]> {
+fn solve(stats: &WeightedStats, groups: &[TapGroup]) -> Option<[f64; MAX_GROUPS]> {
     let n = groups.len();
     let trace: f64 = groups.iter().map(|g| group_a(stats, g, g)).sum();
     if n == 0 || n > MAX_GROUPS || trace <= 0.0 {
@@ -812,7 +916,7 @@ fn solve(stats: &WienerStats, groups: &[TapGroup]) -> Option<[f64; MAX_GROUPS]> 
 
 /// Moves the value of one group by one step while that lowers the predicted
 /// squared error, within the coded ranges.
-fn refine(stats: &WienerStats, chroma: bool, groups: &[TapGroup], coeffs: &mut [i16]) {
+fn refine(stats: &WeightedStats, chroma: bool, groups: &[TapGroup], coeffs: &mut [i16]) {
     let n = groups.len();
     if n == 0 || n > MAX_GROUPS {
         return;
@@ -912,7 +1016,7 @@ fn subexp_bits((low, high): (i32, i32), reference: i32, k: u32, value: i32) -> u
 /// Steps tap groups by `±1` using joint quadratic `sse_delta` and exact
 /// `FrameLrWienerNs` subexp bit deltas against `ref_coeffs` (`<= 2` passes).
 fn refine_rd(
-    stats: &WienerStats,
+    stats: &WeightedStats,
     chroma: bool,
     groups: &[TapGroup],
     coeffs: &mut [i16],
@@ -993,7 +1097,7 @@ fn refine_rd(
 /// The predicted squared-error change of filtering the samples of `stats`
 /// with `coeffs`: `c^T A c / 2^14 - 2 c.b / 2^7`, plus the `1/12` per sample
 /// that rounding the output to integers adds.
-pub(super) fn predicted_delta(stats: &WienerStats, coeffs: &[i16]) -> i64 {
+pub(super) fn predicted_delta(stats: &WeightedStats, coeffs: &[i16]) -> i64 {
     if coeffs.iter().all(|&c| c == 0) {
         return 0;
     }
@@ -1094,12 +1198,13 @@ mod tests {
         let rows: [&[i32]; LUMA_COEFFS] = core::array::from_fn(|k| features[k].as_slice());
         accumulate_scalar(&rows, &target, &mut stats);
         stats.samples = 0;
+        let wstats = WeightedStats::from_unweighted(&stats);
         let groups = tap_groups(LUMA_COEFFS, false, 3, false);
-        let weights = solve(&stats, &groups).unwrap();
+        let weights = solve(&wstats, &groups).unwrap();
         for (w, &c) in weights.iter().zip(&truth) {
             assert!((w * PREC - f64::from(c)).abs() < 0.3, "{} vs {c}", w * PREC);
         }
-        let predicted = predicted_delta(&stats, &truth) as f64;
+        let predicted = predicted_delta(&wstats, &truth) as f64;
         assert!((predicted - direct as f64 / 16384.0).abs() <= 1.0 + predicted.abs() * 1e-9);
     }
 
@@ -1154,10 +1259,20 @@ mod tests {
         };
         let lambda = Lambda::from_qindex(128, splot_recon::BitDepth::Eight).unwrap();
         let ref_slice: [Option<&[i16]>; 2] = [Some(&ref_luma), None];
-        let bank = fit_multi_class(&[s_ref, s_pcw], 0, (2, &ref_slice), &view, lambda, true)
-            .unwrap()
-            .unwrap()
-            .1;
+        let bank = fit_multi_class(
+            &[
+                WeightedStats::from_unweighted(&s_ref),
+                WeightedStats::from_unweighted(&s_pcw),
+            ],
+            0,
+            (2, &ref_slice),
+            &view,
+            lambda,
+            true,
+        )
+        .unwrap()
+        .unwrap()
+        .1;
         assert_eq!(bank.classes[0].match_index, 2);
         assert!(bank.classes[0].merged);
         assert_eq!(bank.classes[1].match_index, 4);
@@ -1179,10 +1294,16 @@ mod tests {
             accumulate_scalar(&rf, &tgt, &mut s_uv);
         }
         let uv_refs: [Option<&[i16]>; 2] = [Some(&ref_uv), None];
-        let uv_bank = fit_one_class(&s_uv, 1, (2, &uv_refs), &view, lambda)
-            .unwrap()
-            .unwrap()
-            .1;
+        let uv_bank = fit_one_class(
+            &WeightedStats::from_unweighted(&s_uv),
+            1,
+            (2, &uv_refs),
+            &view,
+            lambda,
+        )
+        .unwrap()
+        .unwrap()
+        .1;
         assert_eq!(uv_bank.classes[0].match_index, 1);
         assert!(uv_bank.classes[0].merged);
 

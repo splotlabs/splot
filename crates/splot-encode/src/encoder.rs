@@ -99,6 +99,7 @@ pub(crate) type CodedReference = (
     crate::coded_state::FrameLayers,
     Option<std::sync::Arc<crate::screen::SourceHashTables>>,
     Option<u64>,
+    Option<std::sync::Arc<crate::user_qm::UserQmConfig>>,
 );
 
 /// The output of an [`IntraFrameCoder`] for one frame.

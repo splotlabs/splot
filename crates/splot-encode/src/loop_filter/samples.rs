@@ -18,6 +18,7 @@ use splot_recon::{
 };
 
 use super::coding;
+use super::weights::{UNIT_WEIGHT_Q8, VisualWeights};
 use crate::encoder_syntax::{
     CcsoGrid, FilterRecorder, GdfFlags, GdfGrid, LrSampleMask, LrSourceBlock, LrUnit, LrUnitType,
     PcWienerClassMap, ReconFrame, RestorationSources, TileRecon, apply_loop_filters,
@@ -92,6 +93,8 @@ pub(super) struct Frames<'a, T: ReconSample> {
     kept: [Option<DecodedFrame<T>>; 3],
     /// Cached baseline visible SSE of [`Stage::Recon`] per plane.
     recon_sse: [std::sync::OnceLock<u64>; 3],
+    /// Optional XPSNR spatial visual-sensitivity weights (`None` under PSNR).
+    weights: Option<VisualWeights>,
 }
 
 /// The [`Frames`] of a frame in the sample type of the video.
@@ -152,6 +155,15 @@ impl<'a> FilterFrames<'a> {
         Ok(())
     }
 
+    /// Takes the kept frame of `stage`, leaving `None` in its slot.
+    pub(super) fn take(&mut self, stage: Stage) -> Option<ReconFrame> {
+        match by_depth!(map self, frames => frames.take(stage)) {
+            ByDepth::Eight(Some(frame)) => Some(ReconFrame::Eight(frame)),
+            ByDepth::Ten(Some(frame)) => Some(ReconFrame::Ten(frame)),
+            _ => None,
+        }
+    }
+
     /// Keeps the frame CDEF and CCSO left, with the samples of `parts` from their
     /// frames, as the one loop restoration left.
     ///
@@ -172,6 +184,7 @@ impl<'a> FilterFrames<'a> {
     /// Runs the filters of the frame `core` on the frame `from` left. Returns
     /// the squared error of the result as [`Frames::sse`], and the result if
     /// `keep`.
+    #[inline(never)]
     pub(super) fn trial(
         &self,
         from: Stage,
@@ -179,14 +192,15 @@ impl<'a> FilterFrames<'a> {
         choices: Choices<'_>,
         lr_on: &[(LrUnit, LrUnitType)],
         measure: (&[Region], bool),
+        weighted: bool,
     ) -> Result<(Vec<u64>, Option<ReconFrame>)> {
         Ok(match self {
             Self::Eight(frames) => {
-                let (sse, frame) = frames.trial(from, core, choices, lr_on, measure)?;
+                let (sse, frame) = frames.trial(from, core, choices, lr_on, measure, weighted)?;
                 (sse, frame.map(ReconFrame::Eight))
             }
             Self::Ten(frames) => {
-                let (sse, frame) = frames.trial(from, core, choices, lr_on, measure)?;
+                let (sse, frame) = frames.trial(from, core, choices, lr_on, measure, weighted)?;
                 (sse, frame.map(ReconFrame::Ten))
             }
         })
@@ -301,8 +315,12 @@ impl<'a> FilterFrames<'a> {
         pub(super) fn info(&self) -> DecodedFrameInfo;
         pub(super) fn has(&self, stage: Stage) -> bool;
         pub(super) fn drop_after(&mut self, stage: Stage);
+        pub(super) fn enable_xpsnr_weights(&mut self);
+        pub(super) fn has_weights(&self) -> bool;
+        pub(super) fn rect_weight_q8(&self, rect: (usize, usize, usize, usize)) -> u32;
         pub(super) fn sse(&self, stage: Stage, regions: &[Region]) -> Vec<u64>;
         pub(super) fn recon_sse(&self) -> [u64; 3];
+        pub(super) fn weighted_sse(&self, stage: Stage, regions: &[Region]) -> Vec<u64>;
         pub(super) fn advance(
             &mut self,
             steps: (Stage, Stage),
@@ -366,6 +384,7 @@ impl<'a, T: ReconSample> Frames<'a, T> {
             recon,
             kept: [None, None, None],
             recon_sse: [const { std::sync::OnceLock::new() }; 3],
+            weights: None,
         })
     }
 }
@@ -395,6 +414,39 @@ impl<T: CodecSample> Frames<'_, T> {
                 self.recon_sse = [const { std::sync::OnceLock::new() }; 3];
             }
             _ => self.kept[stage as usize - 1] = Some(frame),
+        }
+    }
+
+    fn take(&mut self, stage: Stage) -> Option<DecodedFrame<T>> {
+        match stage {
+            Stage::Recon => None,
+            _ => self.kept[stage as usize - 1].take(),
+        }
+    }
+
+    #[inline(never)]
+    fn enable_xpsnr_weights(&mut self) {
+        self.weights = self.source[0]
+            .and_then(|luma| VisualWeights::new(self.backend, luma, self.recon.info().bit_depth()));
+        self.recon_sse = [const { std::sync::OnceLock::new() }; 3];
+    }
+
+    fn has_weights(&self) -> bool {
+        self.weights.is_some()
+    }
+
+    fn rect_weight_q8(&self, rect: (usize, usize, usize, usize)) -> u32 {
+        self.weights
+            .as_ref()
+            .map_or(UNIT_WEIGHT_Q8, |w| w.rect_weight_q8(rect))
+    }
+
+    fn plane_sub(&self, plane: usize) -> (u8, u8) {
+        if plane == 0 {
+            (0, 0)
+        } else {
+            let fmt = self.recon.info().pixel_format();
+            (fmt.subsampling_x(), fmt.subsampling_y())
         }
     }
 
@@ -439,8 +491,19 @@ impl<T: CodecSample> Frames<'_, T> {
             ) else {
                 return 0;
             };
-            *self.recon_sse[plane]
-                .get_or_init(|| plane_sse(self.backend, source, recon_plane, WHOLE))
+            *self.recon_sse[plane].get_or_init(|| {
+                self.weights.as_ref().map_or_else(
+                    || plane_sse(self.backend, source, recon_plane, WHOLE),
+                    |w| {
+                        w.plane_sse(
+                            self.backend,
+                            source,
+                            recon_plane.as_plane_ref(),
+                            self.plane_sub(plane),
+                        )
+                    },
+                )
+            })
         })
     }
 
@@ -497,16 +560,26 @@ impl<T: CodecSample> Frames<'_, T> {
         source: PlaneSlice<'_, T>,
         plane_buf: &[T],
         stride: usize,
-    ) -> u64 {
+        plane: usize,
+    ) -> Result<u64> {
         let (vis_w, vis_h) = (source.width(), source.height());
-        sse_rows(
+        if let Some(weights) = &self.weights {
+            let coded =
+                PlaneSlice::from_strided(plane_buf, stride, vis_w, vis_h).map_err(|_| {
+                    Error::Unsupported {
+                        what: "deblock plane slice bounds",
+                    }
+                })?;
+            return Ok(weights.plane_sse(self.backend, source, coded, self.plane_sub(plane)));
+        }
+        Ok(sse_rows(
             self.backend,
             (0..vis_h).map(|y| {
                 let coded = &plane_buf[y * stride..y * stride + vis_w];
                 let original = source.row(y).get(..vis_w).unwrap_or(&[]);
                 (coded, original)
             }),
-        )
+        ))
     }
 
     fn deblock_single_pass_sse(
@@ -515,13 +588,27 @@ impl<T: CodecSample> Frames<'_, T> {
         (plane_buf, stride): (&[T], usize),
         (plane, pass): (usize, usize),
         live: &[bool],
-    ) -> u64 {
-        let base_sse = *self.recon_sse[plane]
-            .get_or_init(|| plane_sse(self.backend, source, recon_plane, WHOLE));
+    ) -> Result<u64> {
+        let base_sse = *self.recon_sse[plane].get_or_init(|| {
+            self.weights.as_ref().map_or_else(
+                || plane_sse(self.backend, source, recon_plane, WHOLE),
+                |w| {
+                    w.plane_sse(
+                        self.backend,
+                        source,
+                        recon_plane.as_plane_ref(),
+                        self.plane_sub(plane),
+                    )
+                },
+            )
+        });
         let (vis_w, vis_h) = (source.width(), source.height());
         match (live.iter().position(|&b| b), live.iter().rposition(|&b| b)) {
-            (None, _) | (_, None) => base_sse,
+            (None, _) | (_, None) => Ok(base_sse),
             (Some(first), Some(last)) => {
+                if self.weights.is_some() {
+                    return self.deblock_full_buf_sse(source, plane_buf, stride, plane);
+                }
                 let (x0, x1, y0, y1) = if pass == 0 {
                     (
                         (first * 4).saturating_sub(8).min(vis_w),
@@ -552,9 +639,9 @@ impl<T: CodecSample> Frames<'_, T> {
                         recon_plane,
                         (x0, y0, x1 - x0, y1 - y0),
                     );
-                    base_sse.saturating_sub(band_old) + band_new
+                    Ok(base_sse.saturating_sub(band_old) + band_new)
                 } else {
-                    self.deblock_full_buf_sse(source, plane_buf, stride)
+                    self.deblock_full_buf_sse(source, plane_buf, stride, plane)
                 }
             }
         }
@@ -618,7 +705,10 @@ impl<T: CodecSample> Frames<'_, T> {
                         (plane, 1, dh),
                         geom,
                     )?;
-                    Ok((0, self.deblock_full_buf_sse(source, plane_buf, stride)))
+                    Ok((
+                        0,
+                        self.deblock_full_buf_sse(source, plane_buf, stride, plane)?,
+                    ))
                 } else {
                     Self::stage_deblock_plane(recon_plane, None, geom, plane_buf)?;
                     self.run_deblock_pass(
@@ -635,7 +725,7 @@ impl<T: CodecSample> Frames<'_, T> {
                             (plane_buf, stride),
                             (plane, 0),
                             live,
-                        )
+                        )?
                     } else {
                         0
                     };
@@ -653,11 +743,11 @@ impl<T: CodecSample> Frames<'_, T> {
                             (plane_buf, stride),
                             (plane, 1),
                             live,
-                        )
+                        )?
                     } else if !pass1_live && need_v_sse {
                         v_sse
                     } else {
-                        self.deblock_full_buf_sse(source, plane_buf, stride)
+                        self.deblock_full_buf_sse(source, plane_buf, stride, plane)?
                     };
                     Ok((v_sse, vh_sse))
                 }
@@ -677,7 +767,7 @@ impl<T: CodecSample> Frames<'_, T> {
                     (plane_buf, stride),
                     (plane, pass),
                     live,
-                );
+                )?;
                 Ok((if pass == 0 { sse } else { 0 }, sse))
             }
             (None, None) => Ok((0, 0)),
@@ -714,7 +804,7 @@ impl<T: CodecSample> Frames<'_, T> {
                 (plane_buf, stride),
                 (plane, 0),
                 live,
-            )
+            )?
         } else {
             0
         };
@@ -724,7 +814,11 @@ impl<T: CodecSample> Frames<'_, T> {
     /// The squared error of the frame `stage` left over the visible part of
     /// each region; `0` in a plane the frame does not have.
     fn sse(&self, stage: Stage, regions: &[Region]) -> Vec<u64> {
-        self.measure(self.frame(stage), regions)
+        self.measure(self.frame(stage), regions, false)
+    }
+
+    fn weighted_sse(&self, stage: Stage, regions: &[Region]) -> Vec<u64> {
+        self.measure(self.frame(stage), regions, true)
     }
 
     /// Runs the filters of the frame `core` on the frame `from` left. Returns
@@ -737,9 +831,10 @@ impl<T: CodecSample> Frames<'_, T> {
         choices: Choices<'_>,
         lr_on: &[(LrUnit, LrUnitType)],
         (regions, keep): (&[Region], bool),
+        weighted: bool,
     ) -> Result<(Vec<u64>, Option<DecodedFrame<T>>)> {
         let frame = self.run(from, core, choices, lr_on)?;
-        let sse = self.measure(&frame, regions);
+        let sse = self.measure(&frame, regions, weighted);
         if keep {
             return Ok((sse, Some(frame)));
         }
@@ -816,15 +911,25 @@ impl<T: CodecSample> Frames<'_, T> {
             .map_err(coding("loop filters"))
     }
 
-    fn measure(&self, frame: &DecodedFrame<T>, regions: &[Region]) -> Vec<u64> {
-        let sse = |&(plane, rect): &Region| {
-            let coded = frame.plane(PLANE_IDS[plane]);
-            let pair = self.source[plane].zip(coded);
-            pair.map_or(0, |(source, coded)| {
-                plane_sse(self.backend, source, coded, rect)
+    #[inline(never)]
+    fn measure(&self, frame: &DecodedFrame<T>, regions: &[Region], weighted: bool) -> Vec<u64> {
+        let weights = weighted.then_some(self.weights.as_ref()).flatten();
+        regions
+            .iter()
+            .map(|&(plane, rect)| {
+                let coded = frame.plane(PLANE_IDS[plane]);
+                let pair = self.source[plane].zip(coded);
+                pair.map_or(0, |(source, coded)| match weights {
+                    Some(w) => {
+                        let sub = self.plane_sub(plane);
+                        w.region_sse((source.width(), source.height()), rect, sub, &|r| {
+                            plane_sse(self.backend, source, coded, r)
+                        })
+                    }
+                    None => plane_sse(self.backend, source, coded, rect),
+                })
             })
-        };
-        regions.iter().map(sse).collect()
+            .collect()
     }
 }
 

@@ -913,7 +913,18 @@ impl IntraFrameCoder {
             0
         };
         let qindex = nominal + u32::from(offset);
-        let user_qm = self.user_qm.as_deref();
+        let chroma = self.sequence.general.chroma_format_idc;
+        let adapted_qm = user_qm::UserQmConfig::adapt_for_frame(
+            self.user_qm.as_deref(),
+            source,
+            chroma,
+            self.preset.is_psnr_qm(),
+            &plan,
+        )?;
+        let user_qm = adapted_qm
+            .as_deref()
+            .or(state.user_qm.as_deref())
+            .or(self.user_qm.as_deref());
         let frame_qm = if self.preset.quant_matrices == 0 {
             None
         } else {
@@ -923,7 +934,7 @@ impl IntraFrameCoder {
                 qindex,
                 self.bit_depth,
                 context.frame,
-                self.sequence.general.chroma_format_idc,
+                chroma,
             )
         };
         tools.0.qm_levels = frame_qm;
@@ -1619,6 +1630,7 @@ impl IntraFrameCoder {
             layers,
             source_hashes,
             source_error,
+            adapted_qm,
         );
         let coded = CodedFrame {
             temporal_unit,

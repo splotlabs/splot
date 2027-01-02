@@ -733,7 +733,7 @@ pub(crate) fn finish_frame(
         decisions,
     } = MergedTiles::new(pass.tiles)?;
     recorder.pool = std::sync::Arc::clone(refs.pool(0));
-    let frames = FilterFrames::new(seq, &recorder, source, pool, (&pass.core, recons))?;
+    let mut frames = FilterFrames::new(seq, &recorder, source, pool, (&pass.core, recons))?;
     let qindex = pass
         .core
         .quantization_params
@@ -759,6 +759,9 @@ pub(crate) fn finish_frame(
     let qindex_8bit = crate::rd::qindex_8bit(qindex, info.bit_depth());
     let context = frame_preset_context(&pass.core, refs, luma, qindex_8bit);
     let fast_level = preset.fast_filter_search.at(context);
+    if preset.xpsnr_aq > 0 && fast_level == 0 && preset.deblock_rd {
+        frames.enable_xpsnr_weights();
+    }
     #[cfg(test)]
     let trial_counts = ACTIVE_TRIAL_COUNTS.with(|slot| slot.borrow().clone());
     #[cfg(test)]
@@ -958,6 +961,7 @@ impl Search<'_> {
             skipped_tools(self.fast_level, self.fast_md, self.kind);
         let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_offsets;
         let cdef = filter.enable_cdef && preset.cdef_strengths > 0 && self.fast_level < 4;
+        let cascade = preset.loop_filter_search >= 2 && self.fast_level == 0;
         let gdf_cap = match self.fast_level {
             0 | 1 => usize::from(preset.gdf_candidates),
             _ if skip_offsets => 0,
@@ -967,17 +971,12 @@ impl Search<'_> {
             self.deblock(&params)?;
         }
         if cdef {
-            let (_, cdef, indices, cdef_frame) = self.cdef(preset)?;
-            params.cdef_damping = cdef.cdef_damping;
-            params.cdef_strengths = cdef.cdef_strengths;
-            params.cdef_on_skip = cdef.cdef_on_skip;
-            syntax.cdef_indices = indices;
-            if let Some(frame) = cdef_frame {
-                self.frames.keep(Stage::Filtered, frame)?;
-            }
+            self.deblock_cdef_cascade(preset, cascade, &mut params, &mut syntax)?;
         }
+        let mut ccso_luma_cost = 0i128;
         if ccso {
-            (params.ccso, syntax.ccso_blocks) = self.ccso(&params, &syntax, preset)?;
+            (params.ccso, syntax.ccso_blocks, ccso_luma_cost) =
+                self.ccso(&params, &syntax, preset)?;
             if params.ccso.iter().any(|p| p.ccso_planes) {
                 self.frames.drop_after(Stage::Deblocked);
             }
@@ -1000,19 +999,27 @@ impl Search<'_> {
                 (true, false) => Some(wienerns::luma_probe()?),
                 _ => None,
             };
-            let candidate = |size| FrameFilterParams {
-                lr_luma_unit_size: Some(size),
-                lr_luma_wiener_ns: luma_probe.or(params.lr_luma_wiener_ns),
-                ..params
-            };
             let mut restored = Vec::new();
-            let best = if preset.wiener_ns > 0 {
-                self.restoration_luma_rd(&candidate(unit), preset, &mut restored)?
-            } else if filter.lr_pc_wiener_disabled {
-                wienerns::Choice::off(&params)
-            } else {
-                self.restoration_pc_wiener_rd(&candidate(unit), preset, &mut restored)?
-            };
+            let mut best = self.run_luma_restoration(
+                &params,
+                unit,
+                luma_probe.as_ref(),
+                preset,
+                &mut restored,
+            )?;
+            if cascade
+                && params.ccso[0].ccso_planes
+                && !best.lr_on.is_empty()
+                && ccso_luma_cost < 0
+                && ccso_luma_cost.saturating_mul(2) > best.cost
+            {
+                self.ccso_lr_cascade(
+                    (&mut params, &mut syntax),
+                    (unit, luma_probe.as_ref(), ccso_luma_cost),
+                    preset,
+                    (&mut best, &mut restored),
+                )?;
+            }
             let best = self.restoration_chroma_rd(best, preset, unit, &mut restored)?;
             let (chosen, lr_on) = (best.params, best.lr_on);
             if !lr_on.is_empty() {
@@ -1051,7 +1058,7 @@ impl Search<'_> {
             .collect();
         let trial = self
             .frames
-            .trial(Stage::Recon, core, choices, &lr_on, (&[], true))?;
+            .trial(Stage::Recon, core, choices, &lr_on, (&[], true), false)?;
         trial.1.ok_or(Error::Unsupported {
             what: "a filter trial without its frame",
         })
@@ -1118,7 +1125,7 @@ impl Search<'_> {
             }
             self.cancel.check()?;
             let choices = (cdef_indices, &[][..], None);
-            self.frames.trial(from, &core, choices, &[], measure)
+            self.frames.trial(from, &core, choices, &[], measure, false)
         })
     }
 
@@ -1340,29 +1347,214 @@ impl Search<'_> {
         Ok((sse, kept))
     }
 
+    #[inline(never)]
+    fn run_luma_restoration(
+        &self,
+        params: &FrameFilterParams,
+        unit: u32,
+        luma_probe: Option<&crate::headers::FrameWienerNs>,
+        preset: &PresetParams,
+        restored: &mut Vec<wienerns::Restored>,
+    ) -> Result<wienerns::Choice> {
+        let candidate = FrameFilterParams {
+            lr_luma_unit_size: Some(unit),
+            lr_luma_wiener_ns: luma_probe.copied().or(params.lr_luma_wiener_ns),
+            ..*params
+        };
+        if preset.wiener_ns > 0 {
+            self.restoration_luma_rd(&candidate, preset, restored)
+        } else if self.seq.filter.lr_pc_wiener_disabled {
+            Ok(wienerns::Choice::off(params))
+        } else {
+            self.restoration_pc_wiener_rd(&candidate, preset, restored)
+        }
+    }
+
+    #[inline(never)]
+    fn ccso_lr_cascade(
+        &mut self,
+        (params, syntax): (&mut FrameFilterParams, &mut FilterSyntax),
+        (unit, luma_probe, ccso_luma_cost): (u32, Option<&crate::headers::FrameWienerNs>, i128),
+        preset: &PresetParams,
+        (best, restored): (&mut wienerns::Choice, &mut Vec<wienerns::Restored>),
+    ) -> Result<()> {
+        let mut alt_params = *params;
+        alt_params.ccso[0] = splot_core::headers::frame::CcsoPlaneParams::default();
+        let mut alt_syntax = syntax.clone();
+        if let Some(first) = alt_syntax.ccso_blocks.first_mut() {
+            first.clear();
+        }
+        if alt_params.ccso.iter().all(|p| !p.ccso_planes) {
+            alt_syntax.ccso_blocks.clear();
+        }
+        let saved_filtered = self.frames.take(Stage::Filtered);
+        let alt_active =
+            !alt_params.cdef_strengths.is_empty() || alt_params.ccso.iter().any(|p| p.ccso_planes);
+        if alt_active {
+            self.filter(&alt_params, &alt_syntax)?;
+        }
+        let mut alt_restored = Vec::new();
+        let alt_best =
+            self.run_luma_restoration(&alt_params, unit, luma_probe, preset, &mut alt_restored)?;
+        if alt_best.cost < ccso_luma_cost.saturating_add(best.cost) {
+            if let Some(old_filtered) = saved_filtered {
+                self.recycle(old_filtered);
+            }
+            for (_, frame) in restored.drain(..) {
+                self.recycle(frame);
+            }
+            *params = alt_params;
+            *syntax = alt_syntax;
+            *best = alt_best;
+            *restored = alt_restored;
+        } else {
+            for (_, frame) in alt_restored {
+                self.recycle(frame);
+            }
+            self.frames.drop_after(Stage::Deblocked);
+            if let Some(old_filtered) = saved_filtered {
+                self.frames.keep(Stage::Filtered, old_filtered)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs CDEF on the deblocked frame and, when `cascade` is active (`p0..p2`),
+    /// checks lightweight shifted luma deblocking candidates jointly with CDEF.
+    #[inline(never)]
+    fn deblock_cdef_cascade(
+        &mut self,
+        preset: &PresetParams,
+        cascade: bool,
+        params: &mut FrameFilterParams,
+        syntax: &mut FilterSyntax,
+    ) -> Result<()> {
+        let (cdef_cost, mut best_cdef, mut best_indices, mut best_frame) =
+            self.cdef(preset, None, cascade)?;
+        if cascade {
+            let db_bits = u32::from(self.seq.filter.df_par_bits_minus_2) + 2;
+            let has_chroma = self.has_chroma();
+            let lambda = self.lambda;
+            let db_rate_cost = |p: &FrameFilterParams| {
+                RdCost {
+                    distortion: 0,
+                    rate: Bits::whole(deblock::params_header_bits(p, has_chroma, db_bits)),
+                }
+                .cost(lambda)
+            };
+            let alts = deblock::luma_cascade_candidates(params, db_bits);
+            if !alts.is_empty() {
+                let mut shortlist = Vec::with_capacity(12);
+                shortlist.push((0u8, 0u8));
+                for set in &best_cdef.cdef_strengths {
+                    let y = (set.y_pri_strength, set.y_sec_strength);
+                    if !shortlist.contains(&y) {
+                        shortlist.push(y);
+                    }
+                    if has_chroma {
+                        let uv = (set.uv_pri_strength, set.uv_sec_strength);
+                        if !shortlist.contains(&uv) {
+                            shortlist.push(uv);
+                        }
+                    }
+                }
+                for &pair in &CDEF_LADDER[..8] {
+                    if shortlist.len() >= 12 {
+                        break;
+                    }
+                    if !shortlist.contains(&pair) {
+                        shortlist.push(pair);
+                    }
+                }
+                let mut best_joint = cdef_cost.saturating_add(db_rate_cost(params));
+                let mut saved_deblocked = self.frames.take(Stage::Deblocked);
+                let mut changed = false;
+                for alt_db in alts {
+                    self.deblock(&alt_db)?;
+                    let (alt_cost, alt_cdef, alt_indices, alt_frame) =
+                        self.cdef(preset, Some(&shortlist), true)?;
+                    let alt_joint = alt_cost.saturating_add(db_rate_cost(&alt_db));
+                    if alt_joint < best_joint {
+                        if let Some(old_db) = saved_deblocked.take() {
+                            self.recycle(old_db);
+                        }
+                        if let Some(old_frame) = best_frame.take() {
+                            self.recycle(old_frame);
+                        }
+                        saved_deblocked = self.frames.take(Stage::Deblocked);
+                        *params = alt_db;
+                        best_joint = alt_joint;
+                        best_cdef = alt_cdef;
+                        best_indices = alt_indices;
+                        best_frame = alt_frame;
+                        changed = true;
+                    } else {
+                        if let Some(frame) = alt_frame {
+                            self.recycle(frame);
+                        }
+                        self.frames.drop_after(Stage::Recon);
+                    }
+                }
+                if let Some(db_frame) = saved_deblocked {
+                    self.frames.keep(Stage::Deblocked, db_frame)?;
+                }
+                let full_pairs = match preset.cdef_pairs {
+                    0 => [8, 12, 16][usize::from(preset.loop_filter_search).min(2)],
+                    pairs => usize::from(pairs),
+                };
+                if changed && full_pairs > shortlist.len() {
+                    if let Some(old_frame) = best_frame.take() {
+                        self.recycle(old_frame);
+                    }
+                    let (_, full_cdef, full_indices, full_frame) = self.cdef(preset, None, true)?;
+                    best_cdef = full_cdef;
+                    best_indices = full_indices;
+                    best_frame = full_frame;
+                }
+            }
+        }
+        params.cdef_damping = best_cdef.cdef_damping;
+        params.cdef_strengths = best_cdef.cdef_strengths;
+        params.cdef_on_skip = best_cdef.cdef_on_skip;
+        syntax.cdef_indices = best_indices;
+        if let Some(frame) = best_frame {
+            self.frames.keep(Stage::Filtered, frame)?;
+        }
+        Ok(())
+    }
+
     /// The CDEF damping, `on_skip` flag, strength sets, and per-unit indices
     /// that minimize RD cost on the deblocked frame. Evaluates all dampings
     /// and skip modes in a single pass when multi-candidate search is active.
     #[inline(never)]
-    fn cdef(&self, preset: &PresetParams) -> Result<CdefResult> {
+    fn cdef(
+        &self,
+        preset: &PresetParams,
+        override_pairs: Option<&[(u8, u8)]>,
+        force_every_unit: bool,
+    ) -> Result<CdefResult> {
         let count = match preset.cdef_pairs {
             0 => [8, 12, 16][usize::from(preset.loop_filter_search).min(2)],
             pairs => usize::from(pairs),
         };
         let has_chroma = self.has_chroma();
         let preset_max = MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths));
-        let (mut candidates, tie_chroma, max_sets) = match self.fast_level {
-            0 | 1 => (cdef_pairs(count), false, preset_max),
-            2 if count < CDEF_COARSE.len() => (cdef_pairs(count), true, preset_max.min(2)),
-            2 => (CDEF_COARSE.to_vec(), true, preset_max.min(2)),
-            _ => (
-                vec![
-                    (0, 0),
-                    cdef_strength_for_qindex(self.qindex, self.info.bit_depth()),
-                ],
-                true,
-                1,
-            ),
+        let (mut candidates, tie_chroma, max_sets) = if let Some(pairs) = override_pairs {
+            (pairs.to_vec(), false, preset_max)
+        } else {
+            match self.fast_level {
+                0 | 1 => (cdef_pairs(count), false, preset_max),
+                2 if count < CDEF_COARSE.len() => (cdef_pairs(count), true, preset_max.min(2)),
+                2 => (CDEF_COARSE.to_vec(), true, preset_max.min(2)),
+                _ => (
+                    vec![
+                        (0, 0),
+                        cdef_strength_for_qindex(self.qindex, self.info.bit_depth()),
+                    ],
+                    true,
+                    1,
+                ),
+            }
         };
         let derived = cdef_damping(self.qindex, self.info.bit_depth());
         let mut dampings = vec![i32::from(derived)];
@@ -1394,8 +1586,8 @@ impl Search<'_> {
             .iter()
             .map(|&on_skip| self.recorder.cdef_layout(on_skip))
             .collect();
-        let (regions, planes) =
-            self.cdef_regions(skip_trials.contains(&true) || preset.cdef_on_skip);
+        let (regions, planes) = self
+            .cdef_regions(force_every_unit || skip_trials.contains(&true) || preset.cdef_on_skip);
         if regions.is_empty() {
             return Ok((0, FrameFilterParams::default(), Vec::new(), None));
         }
@@ -1445,6 +1637,7 @@ impl Search<'_> {
                 let (cost, sets, indices) = self.select_cdef_sets(
                     raw_sse,
                     valid,
+                    &regions,
                     layouts[s_idx],
                     &coded_indices[s_idx],
                     &select_params,
@@ -1525,6 +1718,7 @@ impl Search<'_> {
         &self,
         mut sse: CdefGridSse,
         candidates: &[(u8, u8)],
+        regions: &[Region],
         layout: &CdefLayout,
         coded: &[Option<usize>],
         params: &CdefSelectParams<'_>,
@@ -1540,6 +1734,28 @@ impl Search<'_> {
         } = params;
         let measured = sse.first().map_or(0, Vec::len);
         let sampled = measured != coded.len();
+        if self.frames.has_weights() {
+            let cols = self.cdef_grid().1;
+            let unit_weights: Vec<u32> = if sampled {
+                regions
+                    .iter()
+                    .map(|r| self.frames.rect_weight_q8(r.1))
+                    .collect()
+            } else {
+                (0..measured)
+                    .map(|u| {
+                        self.frames
+                            .rect_weight_q8((u % cols * 64, u / cols * 64, 64, 64))
+                    })
+                    .collect()
+            };
+            for grid in &mut sse {
+                for (unit, &w) in grid.iter_mut().zip(&unit_weights) {
+                    unit.0 = weights::scale_u64_q8(unit.0, w);
+                    unit.1 = weights::scale_u64_q8(unit.1, w);
+                }
+            }
+        }
         let order = if sampled {
             let sample = |unit| CdefUnit {
                 unit,
@@ -2120,6 +2336,7 @@ mod deblock;
 #[path = "loop_filter_gdf.rs"]
 mod gdf;
 mod samples;
+mod weights;
 #[path = "loop_filter_wienerns.rs"]
 mod wienerns;
 

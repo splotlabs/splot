@@ -35,6 +35,7 @@ use splot_recon::{DecodedFrameInfo, PC_WIENER_LUT_CLASSES};
 
 use super::ccso::rd;
 use super::samples::{FilterFrames, Region, RestoredPart, Stage};
+use super::weights::{UNIT_WEIGHT_Q8, scale_i64_q8};
 use super::{Search, coding};
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
@@ -328,6 +329,38 @@ fn bank_taps_eq(a: &WienerNsFrameFilterBank, b: &WienerNsFrameFilterBank) -> boo
 }
 
 impl Search<'_> {
+    #[inline(never)]
+    fn plane_unit_weights(&self, units: &Units, plane: usize) -> Option<Vec<u32>> {
+        if !self.frames.has_weights() {
+            return None;
+        }
+        let fmt = self.info.pixel_format();
+        let (sx, sy) = if plane == 0 {
+            (0u8, 0u8)
+        } else {
+            (fmt.subsampling_x(), fmt.subsampling_y())
+        };
+        Some(
+            units
+                .of_plane(plane)
+                .into_iter()
+                .map(|index| {
+                    let (mut sum, mut area) = (0u64, 0u64);
+                    for block in &units.blocks[index] {
+                        let r = block.rect;
+                        let rect = (r.x() << sx, r.y() << sy, r.width() << sx, r.height() << sy);
+                        let px = (rect.2 * rect.3) as u64;
+                        sum += u64::from(self.frames.rect_weight_q8(rect)) * px;
+                        area += px;
+                    }
+                    (sum + (area >> 1))
+                        .checked_div(area)
+                        .map_or(UNIT_WEIGHT_Q8, |v| v as u32)
+                })
+                .collect(),
+        )
+    }
+
     fn chroma_lambda(&self, preset: &PresetParams) -> Lambda {
         let format = self.info.pixel_format();
         self.lambda.for_chroma(
@@ -434,7 +467,7 @@ impl Search<'_> {
         let input = (&self.frames, self.pool);
         let off_bits = self.header(&luma_off)?.consumed_bits;
         let off_sse = units.sse(None, |regions| {
-            Ok(self.frames.sse(Stage::Filtered, regions))
+            Ok(self.frames.weighted_sse(Stage::Filtered, regions))
         })?;
         let pc_delta = if pc_off {
             Vec::new()
@@ -506,14 +539,22 @@ impl Search<'_> {
                 } else {
                     None
                 };
+                let luma_weights = self.plane_unit_weights(&units, 0);
+                let luma_weights_ref = luma_weights.as_deref();
                 let (stats, mut classes, unit_classes) = match &map {
-                    Some(map) => luma_class_stats_cached(
-                        input,
-                        mask.as_ref(),
-                        &units,
-                        &|x, y| map.class(x, y),
-                        true,
-                    )?,
+                    Some(map) => {
+                        let (singles, _, unit_cls) = luma_class_stats_cached(
+                            input,
+                            mask.as_ref(),
+                            &units,
+                            &|x, y| map.class(x, y),
+                            true,
+                        )?;
+                        let all_on = vec![true; singles.len()];
+                        let weighted_cls =
+                            sum_unit_classes_weighted(&unit_cls, &all_on, luma_weights_ref);
+                        (singles, weighted_cls, unit_cls)
+                    }
                     None => (
                         luma_stats_masked(input, mask.as_ref(), &units)?,
                         Vec::new(),
@@ -524,6 +565,7 @@ impl Search<'_> {
                     &core,
                     (0, &temporal),
                     (&stats, &unit_classes),
+                    luma_weights_ref,
                     preset.wiener_ns_all_refs,
                     self.lambda,
                 )?;
@@ -539,11 +581,13 @@ impl Search<'_> {
                 let mut taken = vec![true; stats.len()];
                 for pass in 0..preset.wiener_ns {
                     if pass > 0 && !unit_classes.is_empty() {
-                        classes = sum_unit_classes(&unit_classes, &taken);
+                        classes =
+                            sum_unit_classes_weighted(&unit_classes, &taken, luma_weights_ref);
                     }
                     let shortlist = self.fit_luma_shortlist(
                         (&stats, &classes, &unit_classes),
                         &taken,
+                        luma_weights_ref,
                         &counts,
                         preset,
                     )?;
@@ -626,6 +670,8 @@ impl Search<'_> {
             };
             let w_core = self.header(&widened_pc)?;
             let w_units = Units::new(self.seq, &w_core, self.info)?;
+            let w_weights = self.plane_unit_weights(&w_units, 0);
+            let w_weights_ref = w_weights.as_deref();
             let (w_stats, w_classes, w_unit_classes) = if sb_unit_classes.is_empty() {
                 (
                     merge_unit_stats(&units.coded, sb_stats, &w_units.coded, ratio),
@@ -633,13 +679,16 @@ impl Search<'_> {
                     Vec::new(),
                 )
             } else {
-                merge_unit_class_stats(
+                let (singles, _, merged_cls) = merge_unit_class_stats(
                     &units.coded,
                     sb_stats,
                     sb_unit_classes,
                     &w_units.coded,
                     ratio,
-                )
+                );
+                let all_on = vec![true; singles.len()];
+                let weighted_cls = sum_unit_classes_weighted(&merged_cls, &all_on, w_weights_ref);
+                (singles, weighted_cls, merged_cls)
             };
             let counts: Vec<u8> = DECODE_NUM_FILTER_CLASSES
                 .iter()
@@ -650,6 +699,7 @@ impl Search<'_> {
             let shortlist = self.fit_luma_shortlist(
                 (&w_stats, &w_classes, &w_unit_classes),
                 &w_taken,
+                w_weights_ref,
                 &counts,
                 preset,
             )?;
@@ -778,6 +828,7 @@ impl Search<'_> {
         core: &FrameHeaderCore,
         (plane, temporal): (usize, &[u8]),
         (stats, unit_classes): (&[WienerStats], &[UnitClasses]),
+        unit_weights: Option<&[u32]>,
         all_refs: bool,
         lambda: Lambda,
     ) -> Result<InlineVec<u8, 8>> {
@@ -820,7 +871,7 @@ impl Search<'_> {
             if plane == 0 && count > 1 && !unit_classes.is_empty() {
                 let table =
                     pc_wiener_subclass_table(count, set).map_err(coding("PC-Wiener subclasses"))?;
-                for uc in unit_classes {
+                for (u, uc) in unit_classes.iter().enumerate() {
                     let du: i128 = uc
                         .iter()
                         .map(|&(raw, ref s)| {
@@ -830,16 +881,18 @@ impl Search<'_> {
                         })
                         .sum();
                     if du < 0 {
-                        delta_sum += du as i64;
+                        let w = unit_weights.map_or(UNIT_WEIGHT_Q8, |ws| ws[u]);
+                        delta_sum += scale_i64_q8(du as i64, w);
                         on_units += 1;
                     }
                 }
             } else {
                 let bank_taps = &taps[0][..n_coeffs];
-                for s in stats {
+                for (u, s) in stats.iter().enumerate() {
                     let du = s.sse_delta(bank_taps);
                     if du < 0 {
-                        delta_sum += du as i64;
+                        let w = unit_weights.map_or(UNIT_WEIGHT_Q8, |ws| ws[u]);
+                        delta_sum += scale_i64_q8(du as i64, w);
                         on_units += 1;
                     }
                 }
@@ -859,13 +912,14 @@ impl Search<'_> {
 
     fn fit_luma_shortlist(
         &self,
-        (stats, classes, unit_classes): (&[WienerStats], &[WienerStats], &UnitClassStats),
+        (stats, classes, unit_classes): (&[WienerStats], &[fit::WeightedStats], &UnitClassStats),
         taken: &[bool],
+        unit_weights: Option<&[u32]>,
         counts: &[u8],
         preset: &PresetParams,
     ) -> Result<Vec<(i128, WienerNsFrameFilterBank)>> {
         let mut candidates: Vec<(i128, WienerNsFrameFilterBank)> = Vec::new();
-        if let Some(single) = self.fit(&sum_taken(stats, taken), 0)? {
+        if let Some(single) = self.fit(&sum_taken_weighted(stats, taken, unit_weights), 0)? {
             candidates.push(single);
         }
         if classes.is_empty() || counts.is_empty() {
@@ -908,7 +962,7 @@ impl Search<'_> {
                         .map_err(coding("PC-Wiener subclasses"))?;
                     let mut next_taken = vec![false; unit_classes.len()];
                     let mut class_samples = vec![0u64; cur_count];
-                    let mut merged = vec![WienerStats::new(LUMA_COEFFS); cur_count];
+                    let mut merged = vec![fit::WeightedStats::new(LUMA_COEFFS); cur_count];
                     for (u, uc) in unit_classes.iter().enumerate() {
                         let du: i128 = uc
                             .iter()
@@ -920,10 +974,11 @@ impl Search<'_> {
                             .sum();
                         if du < 0 {
                             next_taken[u] = true;
+                            let w = unit_weights.map_or(UNIT_WEIGHT_Q8, |ws| ws[u]);
                             for &(raw, ref s) in uc {
                                 let sub =
                                     usize::from(table.get(usize::from(raw)).copied().unwrap_or(0));
-                                merged[sub].add(s);
+                                merged[sub].add_weighted(s, w);
                                 class_samples[sub] += s.samples;
                             }
                         }
@@ -942,10 +997,11 @@ impl Search<'_> {
                     let refit = if usize::from(target_count) == cur_count {
                         fit::fit_multi_class(&merged, 0, ref_slice, view, self.lambda, allow_lossy)?
                     } else if target_count > 1 {
-                        let em_classes = sum_unit_classes(unit_classes, &cur_taken);
+                        let em_classes =
+                            sum_unit_classes_weighted(unit_classes, &cur_taken, unit_weights);
                         self.fit_classes(&em_classes, &[target_count])?
                     } else {
-                        self.fit(&sum_taken(stats, &cur_taken), 0)?
+                        self.fit(&sum_taken_weighted(stats, &cur_taken, unit_weights), 0)?
                     };
                     let Some((next_cost, next_bank)) = refit else {
                         break;
@@ -1028,6 +1084,7 @@ impl Search<'_> {
         let (start, luma_weighted) = (current.params, current.weighted_distortion);
         let mut cdf_cache = LrCdfCache::default();
         let mut stats_cache: Option<[Vec<WienerStats>; 2]> = None;
+        let mut chroma_weights_cache: Option<Option<Vec<u32>>> = None;
         let mut chosen = [Vec::new(), Vec::new()];
         let mut best_non_off: [Option<(i128, FrameWienerNs, Vec<i64>)>; 2] = [None, None];
         for plane in 1..3 {
@@ -1044,7 +1101,7 @@ impl Search<'_> {
                     none => {
                         let units = Units::new(self.seq, &core, self.info)?;
                         let sse = units.sse(Some(plane), |regions| {
-                            Ok(self.frames.sse(Stage::Filtered, regions))
+                            Ok(self.frames.weighted_sse(Stage::Filtered, regions))
                         })?;
                         none.insert((units, sse))
                     }
@@ -1102,8 +1159,8 @@ impl Search<'_> {
                 }
                 continue;
             }
-            let all_stats = if let Some(stats) = stats_cache.as_ref() {
-                stats
+            let all_stats = if let Some(cached) = stats_cache.as_ref() {
+                cached
             } else {
                 #[cfg(test)]
                 super::record_trial(self.trial_counts.as_ref(), |c| &c.wiener_fits);
@@ -1114,6 +1171,7 @@ impl Search<'_> {
                 })?;
                 let units = Units::new(self.seq, &probe, self.info)?;
                 let input = (&self.frames, self.pool);
+                chroma_weights_cache = Some(self.plane_unit_weights(&units, 1));
                 stats_cache.insert(chroma_stats_masked(
                     input,
                     mask.as_ref(),
@@ -1121,11 +1179,13 @@ impl Search<'_> {
                     [plane == 1, true],
                 )?)
             };
+            let chroma_weights = chroma_weights_cache.as_ref().and_then(Option::as_deref);
             let stats = &all_stats[plane - 1];
             let ranked_temporal = self.rank_temporal_banks(
                 self.first_pass,
                 (plane, &temporal),
                 (stats, &[]),
+                chroma_weights,
                 preset.wiener_ns_all_refs,
                 chroma_lambda,
             )?;
@@ -1134,8 +1194,11 @@ impl Search<'_> {
             }
             let mut taken = vec![true; stats.len()];
             for _ in 0..preset.wiener_ns_chroma {
-                let Some((_, bank)) =
-                    self.fit_with_lambda(&sum_taken(stats, &taken), plane, chroma_lambda)?
+                let Some((_, bank)) = self.fit_with_lambda(
+                    &sum_taken_weighted(stats, &taken, chroma_weights),
+                    plane,
+                    chroma_lambda,
+                )?
                 else {
                     break;
                 };
@@ -1304,9 +1367,14 @@ impl Search<'_> {
         let mut restored = None;
         let sse = units.sse(Some(plane), |regions| {
             let (lr_on, choices) = (units.all(plane, kind), (&[][..], &[][..], None));
-            let (sse, frame) =
-                self.frames
-                    .trial(Stage::Filtered, core, choices, &lr_on, (regions, true))?;
+            let (sse, frame) = self.frames.trial(
+                Stage::Filtered,
+                core,
+                choices,
+                &lr_on,
+                (regions, true),
+                true,
+            )?;
             restored = frame;
             Ok(sse)
         })?;
@@ -1694,15 +1762,21 @@ pub(super) fn merge_unit_class_stats(
     (singles, totals, merged)
 }
 
-fn sum_unit_classes(unit_classes: &[UnitClasses], taken: &[bool]) -> Vec<WienerStats> {
-    let mut totals = vec![WienerStats::new(LUMA_COEFFS); PC_WIENER_LUT_CLASSES];
-    for (per_unit, &keep) in unit_classes.iter().zip(taken) {
+#[inline(never)]
+fn sum_unit_classes_weighted(
+    unit_classes: &[UnitClasses],
+    taken: &[bool],
+    unit_weights: Option<&[u32]>,
+) -> Vec<fit::WeightedStats> {
+    let mut totals = vec![fit::WeightedStats::new(LUMA_COEFFS); PC_WIENER_LUT_CLASSES];
+    for (u, (per_unit, &keep)) in unit_classes.iter().zip(taken).enumerate() {
         if !keep {
             continue;
         }
+        let w = unit_weights.map_or(UNIT_WEIGHT_Q8, |ws| ws[u]);
         for (class, stats) in per_unit {
             if let Some(total) = totals.get_mut(usize::from(*class)) {
-                total.add(stats);
+                total.add_weighted(stats, w);
             }
         }
     }
@@ -1842,11 +1916,22 @@ fn empty_bank() -> WienerNsFrameFilterBank {
     }
 }
 
-/// The sum of the statistics of the units `taken`.
-fn sum_taken(stats: &[WienerStats], taken: &[bool]) -> WienerStats {
-    let mut total = WienerStats::new(stats.first().map_or(LUMA_COEFFS, WienerStats::len));
-    for (unit, _) in stats.iter().zip(taken).filter(|&(_, &on)| on) {
-        total.add(unit);
+/// The Q8-weighted sum of the statistics of the units `taken`.
+#[inline(never)]
+fn sum_taken_weighted(
+    stats: &[WienerStats],
+    taken: &[bool],
+    unit_weights: Option<&[u32]>,
+) -> fit::WeightedStats {
+    let mut total = fit::WeightedStats::new(stats.first().map_or(LUMA_COEFFS, WienerStats::len));
+    for (u, (unit, _)) in stats
+        .iter()
+        .zip(taken)
+        .enumerate()
+        .filter(|&(_, (_, &on))| on)
+    {
+        let w = unit_weights.map_or(UNIT_WEIGHT_Q8, |ws| ws[u]);
+        total.add_weighted(unit, w);
     }
     total
 }

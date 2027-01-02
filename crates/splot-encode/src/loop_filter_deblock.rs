@@ -764,6 +764,40 @@ pub(super) fn deblocking_header_bits(planes: [Option<i32>; 4], has_chroma: bool,
     total
 }
 
+pub(super) fn params_header_bits(params: &FrameFilterParams, has_chroma: bool, bits: u32) -> u32 {
+    let planes: [Option<i32>; 4] =
+        core::array::from_fn(|i| params.deblocking[i].then_some(params.deblocking_delta_q[i]));
+    deblocking_header_bits(planes, has_chroma, bits)
+}
+
+pub(super) fn luma_cascade_candidates(
+    base: &FrameFilterParams,
+    bits: u32,
+) -> Vec<FrameFilterParams> {
+    if !base.deblocking[0] && !base.deblocking[1] {
+        return Vec::new();
+    }
+    let half = 1i32 << (bits - 1);
+    let mut out = Vec::with_capacity(2);
+    for shift in [-2i32, 2] {
+        let mut cand = *base;
+        let mut changed = false;
+        for i in 0..2 {
+            if cand.deblocking[i] {
+                let next = (cand.deblocking_delta_q[i] + shift).clamp(-half, half - 1);
+                if next != cand.deblocking_delta_q[i] {
+                    cand.deblocking_delta_q[i] = next;
+                    changed = true;
+                }
+            }
+        }
+        if changed && !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 /// Selects `[luma_v, luma_h, u, v]` minimizing chroma-weighted 3-plane SSE plus
 /// exact § 5.18.5.2 header bits at `(luma_lambda, chroma_lambda)`.
 #[inline(never)]

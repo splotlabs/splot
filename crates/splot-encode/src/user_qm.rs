@@ -10,6 +10,7 @@
 //! [`USER_QM_LEVEL`] (§ 7.14.4 `useUserQm`).
 
 use crate::encoder_syntax::{EncoderUserQm, FrameStart};
+use crate::frame::{SourceFrame, by_depth};
 use crate::headers::{ObuLayerScope, encode_quantizer_matrix_obu};
 use splot_core::headers::quantizer_matrix::{
     FundamentalQmTransform, QuantizerMatrixLevel, QuantizerMatrixObu, UserDefinedQmPlane,
@@ -17,7 +18,7 @@ use splot_core::headers::quantizer_matrix::{
 };
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::types::ExtendedLayerId;
-use splot_recon::{DequantBlockParams, QmDequant, QmUserPlane};
+use splot_recon::{BitDepth, DequantBlockParams, PlaneSlice, QmDequant, QmUserPlane, ReconSample};
 
 use crate::error::{Error, Result};
 use crate::gop::{GopFrame, SwitchKind};
@@ -54,14 +55,125 @@ pub(crate) struct UserQmConfig {
     /// custom OBU is provided.
     pub(crate) level: u8,
     available_mask: u16,
+    adaptive: bool,
     obu: QuantizerMatrixObu,
     pub(crate) facade: EncoderUserQm,
+}
+
+/// Content frequency-spectrum summary of a source frame (8-bit normalized Q4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameQmSpectrum {
+    /// Mean 2D Laplacian high-frequency energy in Q4 (`256` ≈ `16.0` on 8-bit).
+    hf_q4: u32,
+    /// Diagonal-to-cardinal gradient ratio in Q8 (`320` ≈ isotropic).
+    oblique_q8: u32,
+}
+
+impl Default for FrameQmSpectrum {
+    fn default() -> Self {
+        Self {
+            hf_q4: 256,
+            oblique_q8: 320,
+        }
+    }
+}
+
+impl FrameQmSpectrum {
+    /// Analyzes the visible luma frequency spectrum of `source` (8-bit or 10-bit).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn from_source(source: &SourceFrame) -> Self {
+        let bit_depth = source.bit_depth();
+        by_depth!(source.depth_views(), views => {
+            views[0].map_or_else(Self::default, |luma| analyze_luma_spectrum(luma, bit_depth))
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn adapt_params(self, psnr: bool) -> (usize, usize) {
+        let (base_beta, min_beta, max_beta, min_scale, max_scale) = if psnr {
+            (PSNR_BETA_DIAG_PCT, 8usize, 25usize, 224u32, 288u32)
+        } else {
+            (XPSNR_BETA_DIAG_PCT, 20usize, 50usize, 192u32, 336u32)
+        };
+        let hf = self.hf_q4.clamp(64, 640);
+        let scale_q8 = if hf <= 256 {
+            min_scale + ((hf - 64) * (256 - min_scale) + 96) / 192
+        } else {
+            256 + ((hf - 256) * (max_scale - 256) + 192) / 384
+        };
+        let oblique_delta = ((i64::from(self.oblique_q8) - 320) * 10 / 128).clamp(-10, 12);
+        let beta_pct =
+            (base_beta as i64 + oblique_delta).clamp(min_beta as i64, max_beta as i64) as usize;
+        (scale_q8 as usize, beta_pct)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn analyze_luma_spectrum<T: ReconSample>(
+    luma: PlaneSlice<'_, T>,
+    bit_depth: BitDepth,
+) -> FrameQmSpectrum {
+    let (width, height) = (luma.width(), luma.height());
+    if width < 3 || height < 3 {
+        return FrameQmSpectrum::default();
+    }
+    let step = if width * height > 1280 * 720 { 2 } else { 1 };
+    let (mut sum_h, mut sum_v, mut sum_d, mut sum_hf, mut count) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for y in (1..height - 1).step_by(step) {
+        let up = &luma.row(y - 1)[..width];
+        let mid = &luma.row(y)[..width];
+        let down = &luma.row(y + 1)[..width];
+        for ((w_up, w_mid), w_dn) in up
+            .windows(3)
+            .zip(mid.windows(3))
+            .zip(down.windows(3))
+            .step_by(step)
+        {
+            let center = i32::from(w_mid[1].to_u16());
+            let left = i32::from(w_mid[0].to_u16());
+            let right = i32::from(w_mid[2].to_u16());
+            let above = i32::from(w_up[1].to_u16());
+            let below = i32::from(w_dn[1].to_u16());
+            sum_h += u64::from(right.abs_diff(center));
+            sum_v += u64::from(below.abs_diff(center));
+            sum_d += u64::from(i32::from(w_dn[2].to_u16()).abs_diff(center))
+                + u64::from(i32::from(w_dn[0].to_u16()).abs_diff(center));
+            sum_hf += u64::from((4 * center - left - right - above - below).unsigned_abs());
+            count += 1;
+        }
+    }
+    spectrum_from_sums((sum_h + sum_v, sum_d, sum_hf, count), bit_depth)
+}
+
+#[cold]
+#[inline(never)]
+fn spectrum_from_sums(
+    (hv, sum_d, sum_hf, count): (u64, u64, u64, u64),
+    bit_depth: BitDepth,
+) -> FrameQmSpectrum {
+    if count == 0 {
+        return FrameQmSpectrum::default();
+    }
+    let denom = count << u32::from(bit_depth.bits().saturating_sub(8));
+    let hf_q4 = ((sum_hf * 16 + (denom >> 1)) / denom).min(u64::from(u32::MAX)) as u32;
+    let oblique_q8 = (sum_d * 256 + (hv >> 1))
+        .checked_div(hv)
+        .map_or(320, |v| v.clamp(128, 640) as u32);
+    FrameQmSpectrum { hf_q4, oblique_q8 }
 }
 
 impl UserQmConfig {
     /// Bitmask of declared levels `0..15` present in this QM OBU.
     pub(crate) const fn available_mask(&self) -> u16 {
         self.available_mask
+    }
+
+    /// Whether this config adapts to key/RAS frame frequency content.
+    pub(crate) const fn is_adaptive(&self) -> bool {
+        self.adaptive
     }
 
     /// Builds the active user QM config when `preset.quant_matrices == 4` and
@@ -71,8 +183,48 @@ impl UserQmConfig {
         chroma: ChromaFormatIdc,
     ) -> Result<Option<Self>> {
         (preset.quant_matrices == 4 && !preset.palette && !preset.integer_mv)
-            .then(|| Self::default_for_tuning(chroma, preset.is_psnr_qm()))
+            .then(|| {
+                let mut qm = Self::default_for_tuning(chroma, preset.is_psnr_qm())?;
+                qm.adaptive = true;
+                Ok(qm)
+            })
             .transpose()
+    }
+
+    /// Adapts this user QM ladder smoothly to `source`'s frequency spectrum.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn adapt_for_source(
+        &self,
+        source: &SourceFrame,
+        chroma: ChromaFormatIdc,
+        psnr: bool,
+    ) -> Result<Self> {
+        let mut qm = Self::for_spectrum(chroma, psnr, FrameQmSpectrum::from_source(source))?;
+        qm.adaptive = self.adaptive;
+        Ok(qm)
+    }
+
+    /// Returns a newly adapted [`UserQmConfig`] on random-access / restricted
+    /// switch frames when `base` is adaptive; `None` otherwise.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn adapt_for_frame(
+        base: Option<&Self>,
+        source: &SourceFrame,
+        chroma: ChromaFormatIdc,
+        psnr: bool,
+        plan: &GopFrame,
+    ) -> Result<Option<std::sync::Arc<Self>>> {
+        if !plan.is_random_access() && plan.switch != Some(SwitchKind::Restricted) {
+            return Ok(None);
+        }
+        let Some(base) = base.filter(|qm| qm.is_adaptive()) else {
+            return Ok(None);
+        };
+        Ok(Some(std::sync::Arc::new(
+            base.adapt_for_source(source, chroma, psnr)?,
+        )))
     }
 
     /// Builds the 5-level anisotropic CSF (`!psnr`) or PSNR (`psnr`) custom
@@ -80,18 +232,30 @@ impl UserQmConfig {
     #[cold]
     #[inline(never)]
     pub(crate) fn default_for_tuning(chroma: ChromaFormatIdc, psnr: bool) -> Result<Self> {
+        Self::for_spectrum(chroma, psnr, FrameQmSpectrum::default())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn for_spectrum(
+        chroma: ChromaFormatIdc,
+        psnr: bool,
+        spectrum: FrameQmSpectrum,
+    ) -> Result<Self> {
         let chroma_present = !chroma.is_monochrome();
-        let (beta_pct, luma_slopes, chroma_slopes) = if psnr {
-            (PSNR_BETA_DIAG_PCT, PSNR_LUMA_SLOPES, PSNR_CHROMA_SLOPES)
+        let (scale_q8, beta_pct) = spectrum.adapt_params(psnr);
+        let (base_luma, base_chroma) = if psnr {
+            (PSNR_LUMA_SLOPES, PSNR_CHROMA_SLOPES)
         } else {
-            (XPSNR_BETA_DIAG_PCT, XPSNR_LUMA_SLOPES, XPSNR_CHROMA_SLOPES)
+            (XPSNR_LUMA_SLOPES, XPSNR_CHROMA_SLOPES)
         };
+        let scale_slope = |s: usize| (s * scale_q8 + 128) >> 8;
         let levels = USER_QM_LEVELS
             .into_iter()
             .enumerate()
             .map(|(idx, level)| {
-                let luma_slope = luma_slopes[idx];
-                let chroma_slope = chroma_slopes[idx];
+                let luma_slope = scale_slope(base_luma[idx]);
+                let chroma_slope = scale_slope(base_chroma[idx]);
                 let transforms = FundamentalQmTransform::ALL
                     .into_iter()
                     .map(|transform| {
@@ -139,6 +303,7 @@ impl UserQmConfig {
         Ok(Self {
             level,
             available_mask,
+            adaptive: false,
             obu,
             facade,
         })
@@ -237,10 +402,17 @@ fn anisotropic_plane(
         let fy = row * sy;
         for col in 0..w {
             let fx = col * sx;
-            let weight = if pin_inner_core && fx * fx + fy * fy <= 4 {
+            let r2 = fx * fx + fy * fy;
+            let weight = if r2 == 0 || (pin_inner_core && r2 <= 4) {
                 BASE_WEIGHT
             } else {
-                BASE_WEIGHT + (r_eff_q8(fx, fy, beta_pct) * slope + max_r_eff / 2) / max_r_eff
+                let eff = r_eff_q8(fx, fy, beta_pct);
+                let eff = if !pin_inner_core && r2 <= 2 {
+                    eff / 2
+                } else {
+                    eff
+                };
+                BASE_WEIGHT + (eff * slope + max_r_eff / 2) / max_r_eff
             };
             values.push(weight.clamp(MIN_USER_QM_WEIGHT, MAX_USER_QM_WEIGHT) as u8);
         }
@@ -399,4 +571,101 @@ pub(crate) fn builtin_as_user_obu(levels: &[u8], chroma: ChromaFormatIdc) -> Qua
         })
         .collect();
     QuantizerMatrixObu::new(bit_map, !chroma.is_monochrome(), entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn synthetic_frame(bit_depth: BitDepth, textured: bool) -> SourceFrame {
+        let mut cfg = Config::new(64, 64);
+        cfg.bit_depth = bit_depth;
+        let shift = u32::from(bit_depth.bits() - 8);
+        let sizes = cfg.plane_sizes().unwrap();
+        let planes = core::array::from_fn(|p| {
+            let sz = sizes[p];
+            (0..sz.height())
+                .flat_map(|y| {
+                    (0..sz.width()).map(move |x| {
+                        let v = if p > 0 {
+                            128u16
+                        } else if textured {
+                            if (x + y) % 2 == 0 { 210 } else { 50 }
+                        } else {
+                            (100 + ((x + y) / 4) as u16).min(240)
+                        };
+                        v << shift
+                    })
+                })
+                .collect()
+        });
+        SourceFrame::new(&cfg, 0, planes).unwrap()
+    }
+
+    #[test]
+    fn content_adaptive_user_qm_responds_to_spectrum_and_preserves_invariants() {
+        let smooth8 = synthetic_frame(BitDepth::Eight, false);
+        let smooth10 = synthetic_frame(BitDepth::Ten, false);
+        let tex8 = synthetic_frame(BitDepth::Eight, true);
+        let tex10 = synthetic_frame(BitDepth::Ten, true);
+        assert_eq!(
+            FrameQmSpectrum::from_source(&smooth8),
+            FrameQmSpectrum::from_source(&smooth10)
+        );
+        assert_eq!(
+            FrameQmSpectrum::from_source(&tex8),
+            FrameQmSpectrum::from_source(&tex10)
+        );
+        let sp_smooth = FrameQmSpectrum::from_source(&smooth8);
+        let sp_tex = FrameQmSpectrum::from_source(&tex8);
+        assert!(sp_tex.hf_q4 > sp_smooth.hf_q4 * 4);
+        for psnr in [false, true] {
+            let qm_smooth =
+                UserQmConfig::for_spectrum(ChromaFormatIdc::Yuv420, psnr, sp_smooth).unwrap();
+            let qm_tex = UserQmConfig::for_spectrum(ChromaFormatIdc::Yuv420, psnr, sp_tex).unwrap();
+            let corner = |qm: &UserQmConfig, lvl_idx: usize| {
+                qm.obu.levels[lvl_idx].matrices.as_ref().unwrap()[0].planes[0].values[63]
+            };
+            assert!(
+                corner(&qm_tex, 0) > corner(&qm_smooth, 0),
+                "psnr={psnr}: textured corner {} should exceed smooth {}",
+                corner(&qm_tex, 0),
+                corner(&qm_smooth, 0)
+            );
+            for qm in [&qm_smooth, &qm_tex] {
+                assert!(corner(qm, 0) >= corner(qm, 4));
+                for lvl in &qm.obu.levels {
+                    let mats = lvl.matrices.as_ref().unwrap();
+                    let y8 = &mats[0].planes[0].values;
+                    assert_eq!(y8[0], BASE_WEIGHT as u8);
+                    assert!(y8.iter().all(|&w| (30..=128).contains(&w)));
+                    for r in 0..8 {
+                        for c in 0..8 {
+                            assert_eq!(y8[r * 8 + c], y8[c * 8 + r]);
+                        }
+                    }
+                    let uv84 = &mats[1].planes[1].values;
+                    let uv48 = &mats[2].planes[1].values;
+                    for r in 0..4 {
+                        for c in 0..8 {
+                            assert_eq!(uv84[r * 8 + c], uv48[c * 4 + r]);
+                        }
+                    }
+                }
+            }
+        }
+        let mut preset = *crate::test_support::tool_row(6);
+        preset.quant_matrices = 4;
+        let auto = UserQmConfig::for_preset(&preset, ChromaFormatIdc::Yuv420)
+            .unwrap()
+            .unwrap();
+        assert!(auto.is_adaptive());
+        let fixed = UserQmConfig::from_obu(
+            USER_QM_LEVEL,
+            builtin_as_user_obu(&USER_QM_LEVELS, ChromaFormatIdc::Yuv420),
+        )
+        .unwrap();
+        assert!(!fixed.is_adaptive());
+    }
 }
