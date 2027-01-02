@@ -1461,8 +1461,8 @@ impl GopPlanner {
 
     /// An empty slot, else the lowest-priority unawaited slot of `tlayer` or
     /// above; `newest_shown` is taken last by shown frames only (§ 5.18.2).
-    /// Without `free_siblings`, stale/out-of-scene slots evict first, then
-    /// higher pyramid layers, protecting recent L0 bases (and the key in >=12 slots).
+    /// In wide (>=12) DPBs without `free_siblings` or temporal layers, stale
+    /// slots evict first, then higher prior-GOP layers, keeping recent L0 bases.
     fn refresh_slot_in(
         &self,
         range: core::ops::Range<usize>,
@@ -1481,9 +1481,7 @@ impl GopPlanner {
         let pinned = (self.switch_kind == SwitchKind::Ras && self.switch_frames > 0)
             .then(|| self.key_slot())
             .flatten();
-        let wide_dpb = range.len() >= 12;
-        let layer_aware = !self.free_siblings && self.max_tlayer_id == 0;
-        let max_bases = if layer_aware && wide_dpb { 4 } else { 2 };
+        let layer_aware = range.len() >= 12 && !self.free_siblings && self.max_tlayer_id == 0;
         let keeps_bases = self.free_siblings && self.key_slot().is_none();
         let newer_bases = |base: &Slot| {
             let newer = |held: &Slot| {
@@ -1514,12 +1512,8 @@ impl GopPlanner {
                         } else if !self.in_scene(&held) || held.restricted {
                             (0, 0)
                         } else if held.layer == 0 {
-                            let newer = newer_bases(&held);
-                            let keep_key = wide_dpb && held.display_index == self.key_display;
-                            if keep_key || newer == 0 || (wide_dpb && newer < max_bases) {
+                            if held.display_index == self.key_display || newer_bases(&held) < 4 {
                                 (3, 0)
-                            } else if newer < max_bases {
-                                (1, u8::MAX)
                             } else {
                                 (0, 0)
                             }

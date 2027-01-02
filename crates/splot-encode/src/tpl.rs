@@ -206,6 +206,8 @@ pub(crate) struct TplOptions {
     pub(crate) bit_depth: BitDepth,
     /// Whether frames in the window take per-layer qindex offsets instead of one fixed qp.
     pub(crate) per_layer_noise: bool,
+    /// Whether closed-loop 2-pass TPL, weighted bi-prediction, and RD coupling are active.
+    pub(crate) closed_loop_tpl: bool,
     /// Whether hidden L1/L2 reference anchors carry block-level TPL importance.
     pub(crate) deep_block_tpl: bool,
     /// Remaining frames to the next scene/key boundary after the planned window.
@@ -231,6 +233,7 @@ impl Default for TplOptions {
             base_q: None,
             bit_depth: BitDepth::Eight,
             per_layer_noise: false,
+            closed_loop_tpl: false,
             deep_block_tpl: false,
             window_remaining: None,
             layered: false,
@@ -379,14 +382,20 @@ fn propagate(
         plan.iter()
             .map(|frame| {
                 let bias = if frame.is_intra() {
-                    -20
+                    if options.closed_loop_tpl { -20 } else { -8 }
                 } else if !options.layered && !options.low_delay {
                     0
-                } else {
+                } else if options.closed_loop_tpl {
                     match frame.layer {
                         0 => -12,
                         1 => -4,
                         2 => 0,
+                        _ => 4,
+                    }
+                } else {
+                    match frame.layer {
+                        0 => -4,
+                        1 => 0,
                         _ => 4,
                     }
                 };
@@ -407,7 +416,7 @@ fn propagate(
     );
     let Some(base_q) = options
         .base_q
-        .filter(|_| refine && options.dpb_multi_ref && plan.len() > 1)
+        .filter(|_| refine && options.closed_loop_tpl && options.dpb_multi_ref && plan.len() > 1)
     else {
         return first;
     };
@@ -446,6 +455,7 @@ fn run_propagate(
         coded_before,
         slot_noise,
         intra_spatial: options.dpb_multi_ref,
+        closed_loop_tpl: options.closed_loop_tpl,
     };
     let (cols, rows) = lookahead.grid();
     let blocks = cols * rows;
@@ -488,7 +498,8 @@ fn run_propagate(
             let gained: u64 = received.iter().map(|r| r.cost).sum();
             let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
             let satd_octaves_q8 = u64::from(log2_ratio(importance_q8));
-            let octaves_q8 = if options.per_layer_noise
+            let octaves_q8 = if options.closed_loop_tpl
+                && options.per_layer_noise
                 && slot_noise[slot] > 0
                 && gained > 0
                 && !passed.importance.is_empty()
@@ -503,7 +514,9 @@ fn run_propagate(
                 let rd_imp_q8 = u64::try_from((n_sum / w_sum.max(1)) >> 8)
                     .unwrap_or(u64::MAX)
                     .max(1 << 8);
-                (satd_octaves_q8 + u64::from(log2_ratio(rd_imp_q8))) / 2
+                let rd_octaves_q8 = u64::from(log2_ratio(rd_imp_q8))
+                    .clamp(satd_octaves_q8 * 3 / 4, satd_octaves_q8 * 5 / 4);
+                (satd_octaves_q8 + rd_octaves_q8) / 2
             } else {
                 satd_octaves_q8
             };
@@ -574,6 +587,7 @@ struct Window<'a> {
     coded_before: Option<u64>,
     slot_noise: &'a [u32],
     intra_spatial: bool,
+    closed_loop_tpl: bool,
 }
 
 impl Window<'_> {
@@ -674,7 +688,13 @@ impl Window<'_> {
             let total_cost = block_share(cost, best_cost, own.cost);
             let noise =
                 noise_share(own.noise, slot_noise, error) >> if second.is_some() { 2 } else { 0 };
-            let weights = compound_weights(best_cost, second.map(|(_, other)| other.cost));
+            let weights = if self.closed_loop_tpl {
+                compound_weights(best_cost, second.map(|(_, other)| other.cost))
+            } else if second.is_some_and(|(_, other)| other.cost == best_cost) {
+                [128, 128]
+            } else {
+                [256, 0]
+            };
             let origin = ((index % cols) as i32, (index / cols) as i32);
             for (pred, weight) in [first, second].into_iter().zip(weights) {
                 let Some((Some(target), block)) = pred else {
@@ -1622,6 +1642,7 @@ mod tests {
                 base_q: Some(140),
                 bit_depth: BitDepth::Eight,
                 per_layer_noise: true,
+                closed_loop_tpl: true,
                 deep_block_tpl: true,
                 layered: true,
                 noise: quantization_noise(140, BitDepth::Eight),
