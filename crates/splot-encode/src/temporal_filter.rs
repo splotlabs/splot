@@ -197,6 +197,31 @@ struct Weighting {
 }
 
 impl Weighting {
+    fn effective_spatial_noise_q4(self) -> u32 {
+        let d_base = u64::from(self.noise.max(1));
+        if !self.grain_boost || self.source_noise <= 16 {
+            return u32::try_from(d_base).unwrap_or(u32::MAX);
+        }
+        let sigma_n = u64::from(self.source_noise);
+        let r_q8 = (sigma_n << 8) / d_base;
+        let raw = (256 * d_base + 128 * sigma_n.min(d_base) + r_q8) >> 8;
+        let d_cap = d_base.saturating_mul(5) / 4;
+        u32::try_from(raw.min(d_cap).max(d_base)).unwrap_or(u32::MAX)
+    }
+
+    fn spatial_weight(self, sse: u64, samples: usize) -> u32 {
+        if samples == 0 {
+            return 0;
+        }
+        let sse = sse >> (2 * (self.bit_depth.bits() - 8));
+        let (error, noise) = (
+            sse * 16 / samples as u64,
+            u64::from(self.effective_spatial_noise_q4()),
+        );
+        let share = noise * u64::from(MAX_WEIGHT) / (error + noise);
+        ((share * share * u64::from(self.full)) / u64::from(MAX_WEIGHT * MAX_WEIGHT)) as u32
+    }
+
     fn dist_full(self, distance: u32) -> u32 {
         let den = 14 + 2 * distance.max(1);
         (u64::from(self.full) * 16 / u64::from(den)) as u32
@@ -825,7 +850,7 @@ fn filter_row_wiener(
                         reference,
                         bit_depth: weightings[0].bit_depth,
                     };
-                    let (mv_aligned, sse_16) = block.align(mv16, &mut quad_buf);
+                    let (mv_aligned, sse_16) = block.align(mv16, &mut quad_buf, true);
                     let (mut chosen_mv, mut chosen_sse) = (QuadMotion::Single(mv_aligned), sse_16);
                     if sse_16 > sse_split_thresh {
                         let base_mv = [round_div8(mv_aligned[0]), round_div8(mv_aligned[1])];
@@ -843,7 +868,7 @@ fn filter_row_wiener(
                             let idx8 = (by * 8 + (qy + oy) / 8) * cols8 + bx * 8 + (qx + ox) / 8;
                             let seed =
                                 best_sub_seed(&sub_block, base_mv, small8.get(idx8).copied());
-                            let (smv, ssse) = sub_block.align(seed, &mut sub_buf);
+                            let (smv, ssse) = sub_block.align(seed, &mut sub_buf, true);
                             sub_mvs[sub] = smv;
                             sub_patches[sub].copy_from_slice(&sub_buf);
                             sub_sse_total += ssse;
@@ -1178,7 +1203,8 @@ fn predict_patch(
     reference.predict_u16(backend, &params, out)
 }
 
-/// Fast spatial path used on fast presets (`p6..=p10`) and scalar fallback.
+/// Spatial temporal filter path used on fast presets (`p6..=p10`) and scalar
+/// fallback, matching baseline weighting and alignment behavior.
 #[inline(never)]
 fn filter_row_spatial(
     backend: Option<SimdBackend>,
@@ -1190,19 +1216,22 @@ fn filter_row_spatial(
     out: &mut [PlaneOut<'_>; 3],
 ) {
     let cols = centre[0].map_or(0, PlaneRef::width).div_ceil(SB);
-    let (mut own, mut accum, mut ref_buf, mut norm_buf) = (
+    let (mut own, mut accum, mut ref_buf, mut sub_buf, mut norm_buf) = (
         vec![0u16; SB * SB],
         vec![0u32; SB * SB],
         [0u16; QUAD * QUAD],
+        [0u16; 64],
         [0u16; QUAD],
     );
     let mut found = vec![[None; GRID * GRID]; neighbours.len()];
     let max_sample = i32::from(weightings[0].bit_depth.max_sample());
+    let sub_cols = GRID * 2;
     for bx in 0..cols {
         for p in 0..3 {
             let Some(plane) = centre[p] else {
                 continue;
             };
+            let weighting = weightings[p];
             let [sx, sy] = if p == 0 { [0, 0] } else { subsampling };
             let (bw, bh, qw, qh) = (SB >> sx, SB >> sy, QUAD >> sx, QUAD >> sy);
             let (x0, y0) = ((bx * SB) >> sx, (by * SB) >> sy);
@@ -1212,8 +1241,10 @@ fn filter_row_spatial(
                     initialize(simd, row, acc);
                 }
             });
-            let mut counts = [MAX_WEIGHT; GRID * GRID];
-            for (&(planes, field, dist), found) in neighbours.iter().zip(&mut found) {
+            let mut counts = [MAX_WEIGHT; GRID * GRID * 4];
+            let sse_split_thresh = (128 * u64::from(weighting.effective_spatial_noise_q4()))
+                << (2 * (weighting.bit_depth.bits() - 8));
+            for (&(planes, field, _), found) in neighbours.iter().zip(&mut found) {
                 let Some(reference) = planes[p] else {
                     if p == 0 {
                         *found = [None; GRID * GRID];
@@ -1232,12 +1263,15 @@ fn filter_row_spatial(
                             }
                             continue;
                         }
+                        let sub_idx = |sub: usize| {
+                            ((q / GRID) * 2 + sub / 2) * sub_cols + (q % GRID) * 2 + sub % 2
+                        };
                         let weight = if let Some(mvs) = mvs {
                             let Some(mv) = mvs[sub_q] else {
                                 found[q] = None;
                                 continue;
                             };
-                            let (mv_aligned, sse) = if let Some(b) = backend {
+                            let (mv_aligned, sse_16) = if let Some(b) = backend {
                                 let block = Block {
                                     backend: b,
                                     own: &own[qy * bw + qx..],
@@ -1245,9 +1279,9 @@ fn filter_row_spatial(
                                     at: [(x0 + qx) as i32, (y0 + qy) as i32],
                                     size: (qw, qh),
                                     reference,
-                                    bit_depth: weightings[0].bit_depth,
+                                    bit_depth: weighting.bit_depth,
                                 };
-                                block.align_cross(mv, &mut ref_buf[..qw * qh])
+                                block.align(mv, &mut ref_buf[..qw * qh], false)
                             } else {
                                 let from = [
                                     (x0 + qx) as i32 + i32::from(mv[0]),
@@ -1262,9 +1296,60 @@ fn filter_row_spatial(
                                 );
                                 (mv.map(|v| 8 * i32::from(v)), sse)
                             };
-                            let w = weightings[0].block_weight(sse, qw * qh, dist);
-                            found[q] = Some((mv_aligned, w));
-                            w
+                            let w16 = weighting.spatial_weight(sse_16, qw * qh);
+                            found[q] = Some((mv_aligned, w16));
+                            if let Some(b) = backend
+                                && qw == QUAD
+                                && qh == QUAD
+                                && sse_16 > sse_split_thresh
+                            {
+                                let base_mv = [
+                                    mv_aligned[0].div_euclid(8) as i16,
+                                    mv_aligned[1].div_euclid(8) as i16,
+                                ];
+                                let mut sub_blocks = [(0u64, [0u16; 64]); 4];
+                                let mut sub_sse_total = 0u64;
+                                for (sub, entry) in sub_blocks.iter_mut().enumerate() {
+                                    let (ox, oy) = ((sub % 2) * 8, (sub / 2) * 8);
+                                    let sb = Block {
+                                        backend: b,
+                                        own: &own[(qy + oy) * bw + qx + ox..],
+                                        stride: bw,
+                                        at: [(x0 + qx + ox) as i32, (y0 + qy + oy) as i32],
+                                        size: (8, 8),
+                                        reference,
+                                        bit_depth: weighting.bit_depth,
+                                    };
+                                    let (_, ssse) = sb.align(base_mv, &mut sub_buf, false);
+                                    entry.0 = ssse;
+                                    entry.1.copy_from_slice(&sub_buf);
+                                    sub_sse_total += ssse;
+                                }
+                                if sub_sse_total * 2 <= sse_16 {
+                                    let mut sub_w_sum = 0u32;
+                                    for (sub, (ssse, sp)) in sub_blocks.iter().enumerate() {
+                                        let w8 = weighting.spatial_weight(*ssse, 64);
+                                        sub_w_sum += w8;
+                                        if w8 == 0 {
+                                            continue;
+                                        }
+                                        counts[sub_idx(sub)] += w8;
+                                        let (ox, oy) = ((sub % 2) * 8, (sub / 2) * 8);
+                                        crate::kernels::encode_simd!(Some(b), simd => {
+                                            for (acc, pr) in accum[(qy + oy) * bw + qx + ox..]
+                                                .chunks_mut(bw)
+                                                .zip(sp.chunks_exact(8))
+                                                .take(8)
+                                            {
+                                                accumulate(simd, pr, w8, &mut acc[..8]);
+                                            }
+                                        });
+                                    }
+                                    found[q] = Some((mv_aligned, sub_w_sum / 4));
+                                    continue;
+                                }
+                            }
+                            w16
                         } else if let Some((mv_aligned, luma_w)) = found[q].filter(|&(_, w)| w > 0)
                         {
                             let ok = if let Some(b) = backend {
@@ -1274,7 +1359,7 @@ fn filter_row_spatial(
                                     [(x0 + qx) as i32, (y0 + qy) as i32],
                                     (qw, qh),
                                     subsampling,
-                                    weightings[p].bit_depth,
+                                    weighting.bit_depth,
                                     mv_aligned,
                                     &mut ref_buf[..qw * qh],
                                 )
@@ -1295,16 +1380,16 @@ fn filter_row_spatial(
                                 (&ref_buf[..qw * qh], qw),
                                 (qw, qh),
                             );
-                            let luma_cap =
-                                luma_w.saturating_mul(4).min(weightings[p].dist_full(dist));
-                            weightings[p].block_weight(sse, qw * qh, dist).min(luma_cap)
+                            weighting.spatial_weight(sse, qw * qh).min(luma_w)
                         } else {
                             continue;
                         };
                         if weight == 0 {
                             continue;
                         }
-                        counts[q] += weight;
+                        for sub in 0..4 {
+                            counts[sub_idx(sub)] += weight;
+                        }
                         crate::kernels::encode_simd!(backend, simd => {
                             for (acc, pr) in accum[qy * bw + qx..]
                                 .chunks_mut(bw)
@@ -1319,17 +1404,16 @@ fn filter_row_spatial(
             }
             let width = plane.width();
             let valid_h = bh.min(plane.height().saturating_sub(y0));
+            let (sw, sh) = ((qw / 2).max(1), (qh / 2).max(1));
             for row in 0..valid_h {
-                for qcol in 0..GRID {
-                    let x = x0 + qcol * qw;
+                let srow = row / sh;
+                for scol in 0..sub_cols {
+                    let x = x0 + scol * sw;
                     if x >= width {
                         break;
                     }
-                    let (len, offset, count) = (
-                        qw.min(width - x),
-                        qcol * qw,
-                        counts[(row / qh) * GRID + qcol],
-                    );
+                    let (len, offset, count) =
+                        (sw.min(width - x), scol * sw, counts[srow * sub_cols + scol]);
                     if count == MAX_WEIGHT {
                         out[p].write_row(
                             row * width + x,
@@ -1414,66 +1498,10 @@ impl Block<'_> {
         )
     }
 
-    /// Fast cross-only 1/8-pel alignment for fast presets.
+    /// Aligns a luma block with optional 1-pel integer SSE descent followed by
+    /// 1/8-pel cross and diagonal parabolic refinement.
     #[inline(never)]
-    fn align_cross(&self, mv: [i16; 2], out: &mut [u16]) -> ([i32; 2], u64) {
-        const AREA: usize = QUAD + 2;
-        let (w, h) = self.size;
-        let stride = w + 2;
-        let mut area = [0u16; AREA * AREA];
-        let from = [0, 1].map(|i| self.at[i] + i32::from(mv[i]) - 1);
-        self.reference
-            .copy_rect(from, (w + 2, h + 2), &mut area[..stride * (h + 2)]);
-        for (out_row, row) in out[..w * h]
-            .chunks_exact_mut(w)
-            .zip(area[stride..].chunks(stride))
-        {
-            out_row.copy_from_slice(&row[1..=w]);
-        }
-        let whole = self.sse(&area[stride + 1..], stride);
-        let base_mv = mv.map(|v| 8 * i32::from(v));
-        if whole == 0 {
-            return (base_mv, 0);
-        }
-        let cross = [
-            vertex(
-                self.sse(&area[stride..], stride),
-                whole,
-                self.sse(&area[stride + 2..], stride),
-            ),
-            vertex(
-                self.sse(&area[1..], stride),
-                whole,
-                self.sse(&area[2 * stride + 1..], stride),
-            ),
-        ];
-        if cross != [0, 0] {
-            let cand = [base_mv[0] + cross[0], base_mv[1] + cross[1]];
-            let mut sub_buf = [0u16; QUAD * QUAD];
-            if predict_patch(
-                self.backend,
-                self.reference,
-                self.at,
-                (w, h),
-                [0, 0],
-                self.bit_depth,
-                cand,
-                &mut sub_buf[..w * h],
-            ) {
-                let sse = self.sse(&sub_buf[..w * h], w);
-                if sse < whole {
-                    out[..w * h].copy_from_slice(&sub_buf[..w * h]);
-                    return (cand, sse);
-                }
-            }
-        }
-        (base_mv, whole)
-    }
-
-    /// Aligns a luma block with 1-pel integer SSE descent followed by 1/8-pel
-    /// cross and diagonal parabolic refinement.
-    #[inline(never)]
-    fn align(&self, mv: [i16; 2], out: &mut [u16]) -> ([i32; 2], u64) {
+    fn align(&self, mv: [i16; 2], out: &mut [u16], refine_int: bool) -> ([i32; 2], u64) {
         const AREA: usize = QUAD + 2;
         let (w, h) = self.size;
         let stride = w + 2;
@@ -1481,7 +1509,8 @@ impl Block<'_> {
         let mut center = mv;
         let mut errs = [[0u64; 3]; 3];
         let mut whole = 0u64;
-        for step in 0..2 {
+        let steps = if refine_int { 2 } else { 1 };
+        for step in 0..steps {
             let from = [0, 1].map(|i| self.at[i] + i32::from(center[i]) - 1);
             self.reference
                 .copy_rect(from, (w + 2, h + 2), &mut area[..stride * (h + 2)]);
@@ -1502,7 +1531,7 @@ impl Block<'_> {
                     }
                 }
             }
-            if step == 0 && whole > 0 && (best.0, best.1) != (1, 1) {
+            if step + 1 < steps && whole > 0 && (best.0, best.1) != (1, 1) {
                 center = [
                     center[0].saturating_add(best.0 as i16 - 1),
                     center[1].saturating_add(best.1 as i16 - 1),
