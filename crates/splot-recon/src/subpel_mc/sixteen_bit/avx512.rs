@@ -3,12 +3,13 @@
 
 //! Unscaled § 7.13.3.18 interpolation of 16-bit storage in `x86-64-v4` AVX-512 lanes.
 
+use super::super::eight_bit::avx512::v_words_v4;
 use super::avx2::eighths;
 use crate::avx512_v4::{
     load_i16x16, load_i32x16_at, load_u16x16, load_u16x32, store_i16x16, store_i16x32,
     store_i32x16_at, store_u16x16_at, store_u16x32,
 };
-use crate::subpel_mc::block::{Block, Sink, Taps};
+use crate::subpel_mc::block::{Block, Sink};
 use core::arch::x86_64::*;
 
 const fn pair_order(step: u16) -> [u16; 32] {
@@ -23,16 +24,6 @@ const fn pair_order(step: u16) -> [u16; 32] {
 
 const PAIR_ORDER_U16: [u16; 32] = pair_order(1);
 const PAIR_ORDER_I32: [u16; 32] = pair_order(2);
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn weights_v4(taps: &Taps, count: usize) -> [__m512i; 4] {
-    let mut w = [_mm512_setzero_si512(); 4];
-    for i in 0..count.min(4) {
-        w[i] = _mm512_set1_epi32(taps.full[i]);
-    }
-    w
-}
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -237,7 +228,7 @@ fn strip16_v4<const H: usize, const V: usize>(block: &Block<'_, u16>, sink: &mut
         let Some(ht) = block.horizontal else {
             return false;
         };
-        (h_indices_v4(hc, reach - 16), weights_v4(ht, hc))
+        (h_indices_v4(hc, reach - 16), v_words_v4(&ht.full, hc))
     } else {
         ([zero; 4], [zero; 4])
     };
@@ -250,7 +241,7 @@ fn strip16_v4<const H: usize, const V: usize>(block: &Block<'_, u16>, sink: &mut
         } else {
             &PAIR_ORDER_U16
         });
-        (weights_v4(vt, vc), order)
+        (v_words_v4(&vt.full, vc), order)
     } else {
         ([zero; 4], zero)
     };

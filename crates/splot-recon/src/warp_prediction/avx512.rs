@@ -195,21 +195,22 @@ fn vertical_v4<const SHARED: bool>(
     out
 }
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn warp_sums_u8_v4(
     window: &Window<'_>,
     (even_odd, natural): (&[[u8; 8]; 512], &[[u8; 8]; 512]),
     [alpha, beta, gamma, delta]: [i32; 4],
+    (h_shared, v_shared): (bool, bool),
     [sx4, sy4]: [i32; 2],
     round1: u32,
 ) -> [__m512i; 4] {
-    let pairs = if shared_shear(alpha) {
+    let pairs = if h_shared {
         horizontal_u8_v4::<true>(window, even_odd, alpha, beta, sx4)
     } else {
         horizontal_u8_v4::<false>(window, even_odd, alpha, beta, sx4)
     };
-    if shared_shear(gamma) {
+    if v_shared {
         vertical_v4::<true>(&pairs, natural, gamma, delta, sy4, round1)
     } else {
         vertical_v4::<false>(&pairs, natural, gamma, delta, sy4, round1)
@@ -224,7 +225,8 @@ pub(crate) fn section_u8_v4(
     round1: u32,
 ) -> [[i32; 8]; 8] {
     let shift = _mm_cvtsi32_si128(round1 as i32 + 8);
-    let rows = warp_sums_u8_v4(window, (&EVEN_ODD, &NATURAL), shear, phases, round1);
+    let shared = (shared_shear(shear[0]), shared_shear(shear[2]));
+    let rows = warp_sums_u8_v4(window, (&EVEN_ODD, &NATURAL), shear, shared, phases, round1);
     let mut out = [[0i32; 8]; 8];
     for r in 0..4 {
         let shifted = _mm512_sra_epi32(rows[r], shift);
@@ -295,6 +297,7 @@ pub(crate) fn put_row_u8_v4(
 ) -> u64 {
     const SHIFT: u32 = INTER_ROUND1_NON_COMPOUND + 8;
     let two_tap = shear[0] == 0 && shear[1] == 0;
+    let shared = (shared_shear(shear[0]), shared_shear(shear[2]));
     let tables = (&**EVEN_ODD, &**NATURAL);
     let zero = _mm512_setzero_si512();
     let mut written = 0u64;
@@ -305,7 +308,14 @@ pub(crate) fn put_row_u8_v4(
         let Some(target) = output.get_mut(8 * index..8 * index + 7 * stride + 8) else {
             continue;
         };
-        let rows = warp_sums_u8_v4(&window, tables, shear, phases, INTER_ROUND1_NON_COMPOUND);
+        let rows = warp_sums_u8_v4(
+            &window,
+            tables,
+            shear,
+            shared,
+            phases,
+            INTER_ROUND1_NON_COMPOUND,
+        );
         for r in 0..4 {
             let clamped = _mm512_max_epi32(_mm512_srai_epi32::<SHIFT>(rows[r]), zero);
             let bytes = _mm512_cvtusepi32_epi8(clamped);

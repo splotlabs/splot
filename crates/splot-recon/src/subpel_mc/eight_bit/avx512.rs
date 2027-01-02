@@ -18,6 +18,39 @@ use crate::subpel_mc::{
 };
 use core::arch::x86_64::*;
 
+macro_rules! shapes {
+    ($key:expr, $zero:expr, $call:ident, $decline:expr) => {
+        match $key {
+            0 => $zero,
+            1 => $call!(0, 1),
+            2 => $call!(0, 2),
+            3 => $call!(0, 3),
+            4 => $call!(0, 4),
+            5 => $call!(1, 0),
+            6 => $call!(1, 1),
+            7 => $call!(1, 2),
+            8 => $call!(1, 3),
+            9 => $call!(1, 4),
+            10 => $call!(2, 0),
+            11 => $call!(2, 1),
+            12 => $call!(2, 2),
+            13 => $call!(2, 3),
+            14 => $call!(2, 4),
+            15 => $call!(3, 0),
+            16 => $call!(3, 1),
+            17 => $call!(3, 2),
+            18 => $call!(3, 3),
+            19 => $call!(3, 4),
+            20 => $call!(4, 0),
+            21 => $call!(4, 1),
+            22 => $call!(4, 2),
+            23 => $call!(4, 3),
+            24 => $call!(4, 4),
+            _ => $decline,
+        }
+    };
+}
+
 struct Horizontal512 {
     shuffles: [__m512i; 4],
     weights: [__m512i; 4],
@@ -74,10 +107,10 @@ fn v_bytes_v4(taps: &Taps, pairs: usize) -> [__m512i; 4] {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn v_words_v4(taps: &Taps, pairs: usize) -> [__m512i; 4] {
+pub(in super::super) fn v_words_v4(vals: &[i32; 4], pairs: usize) -> [__m512i; 4] {
     let mut w = [_mm512_setzero_si512(); 4];
     for pair in 0..pairs.min(4) {
-        w[pair] = _mm512_set1_epi32(taps.words[pair]);
+        w[pair] = _mm512_set1_epi32(vals[pair]);
     }
     w
 }
@@ -132,13 +165,59 @@ fn load_h_strip32(row: &[u8], filter: &Horizontal512, hc: usize) -> Option<__m51
     Some(filter.sums_n(hc, _mm512_shuffle_i64x2::<0xD8>(z, z)))
 }
 
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn emit_strip32(
+    sink: &mut Sink<'_>,
+    row: usize,
+    col: usize,
+    w: usize,
+    values: __m512i,
+    avg: (bool, __m512i),
+) {
+    match sink {
+        Sink::Put { output, stride } => {
+            if let Some(slot) = output
+                .get_mut(row * *stride + col..)
+                .and_then(<[u8]>::first_chunk_mut::<32>)
+            {
+                store_u8x32(slot, pack_u8_v4(values));
+            }
+        }
+        Sink::PrepNarrow { output, stride } => {
+            if let Some(slot) = output
+                .get_mut(row * *stride + col..)
+                .and_then(<[i16]>::first_chunk_mut::<32>)
+            {
+                store_i16x32(slot, values);
+            }
+        }
+        Sink::AverageNarrow {
+            pred0,
+            output,
+            stride,
+            ..
+        } => {
+            let first = pred0
+                .get(row * w + col..)
+                .and_then(<[i16]>::first_chunk::<32>)
+                .map_or(_mm512_setzero_si512(), |chunk| load_i16x32(chunk));
+            if let Some(slot) = output
+                .get_mut(row * *stride + col..)
+                .and_then(<[u8]>::first_chunk_mut::<32>)
+            {
+                store_u8x32(slot, pack_u8_v4(average_v4(first, values, avg)));
+            }
+        }
+        _ => {}
+    }
+}
+
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn strip32_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
-    let hc = if H == 1 { pairs(block.horizontal) } else { H };
-    let vc = if V == 1 { pairs(block.vertical) } else { V };
     let (w, h, stride, reach) = (block.w, block.h, block.stride, if H > 0 { 40 } else { 32 });
-    let taps_m1 = (2 * vc).saturating_sub(1);
+    let taps_m1 = (2 * V).saturating_sub(1);
     let in_rows = if V > 0 { h + taps_m1 } else { h };
     let Some(src) = block.source.get(block.origin..) else {
         return false;
@@ -148,10 +227,7 @@ fn strip32_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut 
     }
     let zero = _mm512_setzero_si512();
     let filter = if H > 0 {
-        let Some(ht) = block.horizontal else {
-            return false;
-        };
-        Horizontal512::new(ht, hc)
+        Horizontal512::new(block.horizontal.unwrap_or(&SKIPPED), H)
     } else {
         Horizontal512 {
             shuffles: [zero; 4],
@@ -159,24 +235,49 @@ fn strip32_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut 
         }
     };
     let (bytes, words) = if V > 0 {
-        let Some(vt) = block.vertical else {
-            return false;
-        };
+        let vt = block.vertical.unwrap_or(&SKIPPED);
         if H > 0 {
-            ([zero; 4], v_words_v4(vt, vc))
+            ([zero; 4], v_words_v4(&vt.words, V))
         } else {
-            (v_bytes_v4(vt, vc), [zero; 4])
+            (v_bytes_v4(vt, V), [zero; 4])
         }
     } else {
         ([zero; 4], [zero; 4])
     };
-    let perm_v = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
+    let put = matches!(sink, Sink::Put { .. } | Sink::PutWide { .. });
+    let avg = if let Sink::AverageNarrow { forward, .. } = sink {
+        avg8_v4(*forward)
+    } else {
+        (true, zero)
+    };
     let (h_round, v_round) = (_mm512_set1_epi16(1 << 13), _mm512_set1_epi16(1 << 14));
-    let last_ring = (2 * vc).saturating_sub(2).min(6);
+    if V == 0 {
+        let round = if put { _mm512_set1_epi16(34) } else { h_round };
+        for row in 0..h {
+            let row_base = row * stride;
+            let mut col = 0;
+            while col < w {
+                let c = col.min(w - 32);
+                let Some(sums) = load_h_strip32(&src[row_base + c..], &filter, H) else {
+                    return false;
+                };
+                let values = if put {
+                    _mm512_srai_epi16::<6>(_mm512_add_epi16(sums, round))
+                } else {
+                    _mm512_mulhrs_epi16(sums, round)
+                };
+                emit_strip32(sink, row, c, w, values, avg);
+                col += 32;
+            }
+        }
+        return true;
+    }
+    let perm_v = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
+    let scale_v = _mm512_set1_epi16(if put { 1 << 9 } else { 1 << 13 });
     let load_line = |offset: usize| {
         if H > 0 {
             Some(_mm512_mulhrs_epi16(
-                load_h_strip32(&src[offset..], &filter, hc)?,
+                load_h_strip32(&src[offset..], &filter, H)?,
                 h_round,
             ))
         } else {
@@ -187,132 +288,53 @@ fn strip32_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut 
             ))
         }
     };
-    macro_rules! run_strip {
-        ($put:literal, |$row:ident, $c:ident, $values:ident| $emit:block) => {{
-            if V == 0 {
-                let round = if $put { _mm512_set1_epi16(34) } else { h_round };
-                for $row in 0..h {
-                    let row_base = $row * stride;
-                    let mut col = 0;
-                    while col < w {
-                        let $c = col.min(w - 32);
-                        let Some(sums) = load_h_strip32(&src[row_base + $c..], &filter, hc) else {
-                            return false;
-                        };
-                        let $values = if $put {
-                            _mm512_srai_epi16::<6>(_mm512_add_epi16(sums, round))
-                        } else {
-                            _mm512_mulhrs_epi16(sums, round)
-                        };
-                        $emit
-                        col += 32;
-                    }
+    let mut col = 0;
+    while col < w {
+        let c = col.min(w - 32);
+        let mut ring = [zero; 8];
+        for k in 0..taps_m1 {
+            let Some(v) = load_line(k * stride + c) else {
+                return false;
+            };
+            ring[k] = v;
+        }
+        for row in 0..h {
+            let Some(next) = load_line((row + taps_m1) * stride + c) else {
+                return false;
+            };
+            let tap = |k: usize| if k + 1 < 2 * V { ring[k] } else { next };
+            let values = if H > 0 {
+                let (a0, b0) = (tap(0), tap(1));
+                let mut low = _mm512_madd_epi16(_mm512_unpacklo_epi16(a0, b0), words[0]);
+                let mut high = _mm512_madd_epi16(_mm512_unpackhi_epi16(a0, b0), words[0]);
+                for p in 1..V {
+                    let (ta, tb) = (tap(2 * p), tap(2 * p + 1));
+                    let lo = _mm512_madd_epi16(_mm512_unpacklo_epi16(ta, tb), words[p]);
+                    let hi = _mm512_madd_epi16(_mm512_unpackhi_epi16(ta, tb), words[p]);
+                    (low, high) = (_mm512_add_epi32(low, lo), _mm512_add_epi32(high, hi));
+                }
+                if put {
+                    round_pack_v4::<9>(low, high, v_round)
+                } else {
+                    round_pack_v4::<5>(low, high, v_round)
                 }
             } else {
-                let scale_v = _mm512_set1_epi16(if $put { 1 << 9 } else { 1 << 13 });
-                let mut col = 0;
-                while col < w {
-                    let $c = col.min(w - 32);
-                    let mut ring = [zero; 8];
-                    for k in 0..taps_m1 {
-                        let Some(v) = load_line(k * stride + $c) else {
-                            return false;
-                        };
-                        ring[k] = v;
-                    }
-                    for $row in 0..h {
-                        let Some(next) = load_line(($row + taps_m1) * stride + $c) else {
-                            return false;
-                        };
-                        let tap = |k: usize| if k + 1 < 2 * vc { ring[k] } else { next };
-                        let $values = if H > 0 {
-                            let (a0, b0) = (tap(0), tap(1));
-                            let mut low =
-                                _mm512_madd_epi16(_mm512_unpacklo_epi16(a0, b0), words[0]);
-                            let mut high =
-                                _mm512_madd_epi16(_mm512_unpackhi_epi16(a0, b0), words[0]);
-                            for p in 1..vc {
-                                let (a, b) = (tap(2 * p), tap(2 * p + 1));
-                                let lo = _mm512_madd_epi16(_mm512_unpacklo_epi16(a, b), words[p]);
-                                let hi = _mm512_madd_epi16(_mm512_unpackhi_epi16(a, b), words[p]);
-                                (low, high) = (_mm512_add_epi32(low, lo), _mm512_add_epi32(high, hi));
-                            }
-                            if $put {
-                                round_pack_v4::<9>(low, high, v_round)
-                            } else {
-                                round_pack_v4::<5>(low, high, v_round)
-                            }
-                        } else {
-                            let mut sums = _mm512_maddubs_epi16(
-                                _mm512_unpacklo_epi8(tap(0), tap(1)),
-                                bytes[0],
-                            );
-                            for p in 1..vc {
-                                let pairs = _mm512_unpacklo_epi8(tap(2 * p), tap(2 * p + 1));
-                                sums =
-                                    _mm512_add_epi16(sums, _mm512_maddubs_epi16(pairs, bytes[p]));
-                            }
-                            _mm512_mulhrs_epi16(sums, scale_v)
-                        };
-                        $emit
-                        ring = [
-                            ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], next,
-                        ];
-                        ring[last_ring] = next;
-                    }
-                    col += 32;
+                let mut sums = _mm512_maddubs_epi16(_mm512_unpacklo_epi8(tap(0), tap(1)), bytes[0]);
+                for p in 1..V {
+                    let pairs = _mm512_unpacklo_epi8(tap(2 * p), tap(2 * p + 1));
+                    sums = _mm512_add_epi16(sums, _mm512_maddubs_epi16(pairs, bytes[p]));
                 }
+                _mm512_mulhrs_epi16(sums, scale_v)
+            };
+            emit_strip32(sink, row, c, w, values, avg);
+            for k in 0..(2 * V).saturating_sub(2) {
+                ring[k] = ring[k + 1];
             }
-            true
-        }};
+            ring[(2 * V).saturating_sub(2)] = next;
+        }
+        col += 32;
     }
-    match sink {
-        Sink::Put { output, stride: st } => {
-            let st = *st;
-            run_strip!(true, |row, c, values| {
-                if let Some(slot) = output
-                    .get_mut(row * st + c..)
-                    .and_then(<[u8]>::first_chunk_mut)
-                {
-                    store_u8x32(slot, pack_u8_v4(values));
-                }
-            })
-        }
-        Sink::PrepNarrow { output, stride: st } => {
-            let st = *st;
-            run_strip!(false, |row, c, values| {
-                if let Some(slot) = output
-                    .get_mut(row * st + c..)
-                    .and_then(<[i16]>::first_chunk_mut)
-                {
-                    store_i16x32(slot, values);
-                }
-            })
-        }
-        Sink::AverageNarrow {
-            pred0,
-            forward,
-            output,
-            stride: st,
-        } => {
-            let (st, avg) = (*st, avg8_v4(*forward));
-            run_strip!(false, |row, c, values| {
-                let first =
-                    if let Some(chunk) = pred0.get(row * w + c..).and_then(<[i16]>::first_chunk) {
-                        load_i16x32(chunk)
-                    } else {
-                        zero
-                    };
-                if let Some(slot) = output
-                    .get_mut(row * st + c..)
-                    .and_then(<[u8]>::first_chunk_mut)
-                {
-                    store_u8x32(slot, pack_u8_v4(average_v4(first, values, avg)));
-                }
-            })
-        }
-        _ => false,
-    }
+    true
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -337,14 +359,12 @@ pub(crate) fn predict_v4(block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
     if block.w < 32 || hc > 4 || vc > 4 {
         return false;
     }
-    match (hc, vc) {
-        (1..=4, 0) => strip32_v4::<1, 0>(block, sink),
-        (0, 1..=4) => strip32_v4::<0, 1>(block, sink),
-        (4, 4) => strip32_v4::<4, 4>(block, sink),
-        (3, 3) => strip32_v4::<3, 3>(block, sink),
-        (1..=4, 1..=4) => strip32_v4::<1, 1>(block, sink),
-        _ => false,
+    macro_rules! run32 {
+        ($h:literal, $v:literal) => {
+            strip32_v4::<$h, $v>(block, sink)
+        };
     }
+    shapes!(5 * hc + vc, false, run32, false)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -475,10 +495,11 @@ fn predict_cell8<const H: usize, const V: usize, const C: bool>(
     reads: &Reads,
     (horizontal, vertical): (&Taps, &Taps),
 ) -> [__m512i; 2] {
-    let (hc, vc) = (
-        if H == 0 { horizontal.count } else { H },
-        if V == 0 { vertical.count } else { V },
-    );
+    let (hc, vc) = if C {
+        (horizontal.count, vertical.count)
+    } else {
+        (H, V)
+    };
     let rows = if vc > 0 { 8 + 2 * vc - 1 } else { 8 };
     let zero = _mm512_setzero_si512();
     let Some(rows_of) = rows_of_v4::<C>(source, reads, rows) else {
@@ -529,7 +550,7 @@ fn predict_cell8<const H: usize, const V: usize, const C: bool>(
             ]
         };
     }
-    let weights = v_words_v4(vertical, vc);
+    let weights = v_words_v4(&vertical.words, vc);
     let bias = _mm512_set1_epi32(if hc > 0 { 1 << 5 } else { 1 << 1 });
     let (mut sums0, mut sums1) = ([bias; 2], [bias; 2]);
     for pair_row in 0..(vc + 2) {
@@ -557,6 +578,13 @@ fn predict_cell8<const H: usize, const V: usize, const C: bool>(
     [pack(sums0[0], sums0[1]), pack(sums1[0], sums1[1])]
 }
 
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn predict_cell8_clamped(source: &[u8], reads: &Reads, taps: (&Taps, &Taps)) -> [__m512i; 2] {
+    predict_cell8::<0, 0, true>(source, reads, taps)
+}
+
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn groups8_v4(
@@ -566,17 +594,19 @@ fn groups8_v4(
     vertical: Option<&Taps>,
 ) -> [__m512i; 2] {
     let taps = (horizontal.unwrap_or(&SKIPPED), vertical.unwrap_or(&SKIPPED));
-    let (hc, vc, clamped) = (taps.0.count, taps.1.count, reads.rows.is_some());
+    let (hc, vc) = (taps.0.count, taps.1.count);
     if hc > 4 || vc > 4 {
         return [_mm512_setzero_si512(); 2];
     }
-    match (hc, vc, clamped) {
-        (4, 4, false) => predict_cell8::<4, 4, false>(source, reads, taps),
-        (3, 3, false) => predict_cell8::<3, 3, false>(source, reads, taps),
-        (4, 4, true) => predict_cell8::<4, 4, true>(source, reads, taps),
-        (_, _, false) => predict_cell8::<0, 0, false>(source, reads, taps),
-        (_, _, true) => predict_cell8::<0, 0, true>(source, reads, taps),
+    if reads.rows.is_some() {
+        return predict_cell8_clamped(source, reads, taps);
     }
+    macro_rules! cell {
+        ($h:literal, $v:literal) => {
+            predict_cell8::<$h, $v, false>(source, reads, taps)
+        };
+    }
+    shapes!(5 * hc + vc, cell!(0, 0), cell, [_mm512_setzero_si512(); 2])
 }
 
 #[inline]
