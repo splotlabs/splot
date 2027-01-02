@@ -165,10 +165,16 @@ pub(crate) struct BlockImportance {
 }
 
 impl BlockImportance {
-    /// The importance of the blocks of `plan`. Only a key or base frame moves them by
-    /// what later frames predict from them.
+    /// The importance of the blocks of `plan`: full on L0, attenuated on
+    /// hidden L1/L2 reference anchors, and zero on shown leaves.
     pub(crate) fn frame(&self, plan: &GopFrame) -> Option<FrameImportance<'_>> {
-        let strength = if plan.layer == 0 { self.strength } else { 0 };
+        let mid_ref = !plan.show_frame && plan.refresh_frame_flags != 0;
+        let strength = match plan.layer {
+            0 => self.strength,
+            1 if mid_ref => (u16::from(self.strength) * 3 / 4) as u8,
+            2 if mid_ref => self.strength / 2,
+            _ => 0,
+        };
         Some(FrameImportance {
             logs: self.frames.get(&plan.display_index)?,
             grid: self.grid,
@@ -198,6 +204,8 @@ pub(crate) struct TplOptions {
     pub(crate) bit_depth: BitDepth,
     /// Whether frames in the window take per-layer qindex offsets instead of one fixed qp.
     pub(crate) per_layer_noise: bool,
+    /// Whether hidden L1/L2 reference anchors carry block-level TPL importance.
+    pub(crate) deep_block_tpl: bool,
     /// Remaining frames to the next scene/key boundary after the planned window.
     pub(crate) window_remaining: Option<usize>,
     /// Whether the mini-GOPs have layers. Without them all frames count alike.
@@ -221,6 +229,7 @@ impl Default for TplOptions {
             base_q: None,
             bit_depth: BitDepth::Eight,
             per_layer_noise: false,
+            deep_block_tpl: false,
             window_remaining: None,
             layered: false,
             low_delay: false,
@@ -353,8 +362,8 @@ fn cut_off_base(plan: &[GopFrame], goes_on: bool) -> Option<usize> {
     (goes_on && !plan[last].is_intra()).then_some(last)
 }
 
-/// Walks the plan backwards with per-slot quantization noise, optionally running
-/// one refinement pass when `fast_md < 2`.
+/// Walks the plan backwards with per-slot quantization noise, running a closed-loop
+/// second pass from the first pass's per-frame offsets when layered DPB TPL is active.
 fn propagate(
     lookahead: &Lookahead,
     plan: &[GopFrame],
@@ -362,35 +371,58 @@ fn propagate(
     coded_before: Option<u64>,
     options: TplOptions,
 ) -> Vec<TplFrame> {
-    let slot_noise = match options.base_q {
-        Some(base_q) if base_q > 0 && options.noise > 0 && options.per_layer_noise => {
-            let max_q = i32::from(crate::rate_control::max_qindex(options.bit_depth));
-            plan.iter()
-                .map(|frame| {
-                    let bias = if frame.is_intra() {
-                        -8
-                    } else if !options.layered && !options.low_delay {
-                        0
-                    } else {
-                        match frame.layer {
-                            0 => -4,
-                            1 => 0,
-                            _ => 4,
-                        }
-                    };
-                    let est = (i32::from(base_q) + bias).clamp(1, max_q) as u16;
-                    quantization_noise(est, options.bit_depth)
-                })
-                .collect()
-        }
-        _ => vec![options.noise; plan.len()],
+    let refine =
+        options.per_layer_noise && options.base_q.is_some_and(|q| q > 0) && options.noise > 0;
+    let slot_noise: Vec<u32> = if let Some(base_q) = options.base_q.filter(|_| refine) {
+        plan.iter()
+            .map(|frame| {
+                let bias = if frame.is_intra() {
+                    -20
+                } else if !options.layered && !options.low_delay {
+                    0
+                } else {
+                    match frame.layer {
+                        0 => -12,
+                        1 => -4,
+                        2 => 0,
+                        _ => 4,
+                    }
+                };
+                let est = crate::rate_control::with_offset(base_q, bias, options.bit_depth);
+                quantization_noise(est, options.bit_depth)
+            })
+            .collect()
+    } else {
+        vec![options.noise; plan.len()]
     };
-    run_propagate(
+    let first = run_propagate(
         lookahead,
         plan,
         references,
         coded_before,
         &slot_noise,
+        options,
+    );
+    let Some(base_q) = options
+        .base_q
+        .filter(|_| refine && options.dpb_multi_ref && plan.len() > 1)
+    else {
+        return first;
+    };
+    let refined_noise: Vec<u32> = first
+        .iter()
+        .map(|frame| {
+            let est =
+                crate::rate_control::with_offset(base_q, frame.qindex_offset, options.bit_depth);
+            quantization_noise(est, options.bit_depth)
+        })
+        .collect();
+    run_propagate(
+        lookahead,
+        plan,
+        references,
+        coded_before,
+        &refined_noise,
         options,
     )
 }
@@ -453,7 +485,26 @@ fn run_propagate(
             let intra: u64 = costs.iter().map(|&c| u64::from(c)).sum();
             let gained: u64 = received.iter().map(|r| r.cost).sum();
             let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
-            let octaves_q8 = u64::from(log2_ratio(importance_q8));
+            let satd_octaves_q8 = u64::from(log2_ratio(importance_q8));
+            let octaves_q8 = if options.per_layer_noise
+                && slot_noise[slot] > 0
+                && gained > 0
+                && !passed.importance.is_empty()
+            {
+                let (n_sum, w_sum) = received.iter().zip(&passed.importance).fold(
+                    (0u128, 0u128),
+                    |(ns, ws), (r, b)| {
+                        let w = u128::from(b.weight);
+                        (ns + w * u128::from(ONE + r.noise), ws + w)
+                    },
+                );
+                let rd_imp_q8 = u64::try_from((n_sum / w_sum.max(1)) >> 8)
+                    .unwrap_or(u64::MAX)
+                    .max(1 << 8);
+                (satd_octaves_q8 + u64::from(log2_ratio(rd_imp_q8))) / 2
+            } else {
+                satd_octaves_q8
+            };
             let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
             let has_future = slot < last_slot || options.goes_on;
             let offset = if options.low_delay && !frame.is_intra() && !has_future {
@@ -491,6 +542,10 @@ fn run_propagate(
                     0
                 },
                 block_importance: if frame.layer == 0
+                    || (options.deep_block_tpl
+                        && !frame.show_frame
+                        && frame.refresh_frame_flags != 0
+                        && frame.layer <= 2)
                     || !lookahead.visibility(frame.display_index).is_empty()
                 {
                     passed.importance
@@ -614,31 +669,27 @@ impl Window<'_> {
                 continue;
             };
             let error = second.map_or(block.error, |(_, other)| block.error.min(other.error));
-            let tied = second.is_some_and(|(_, other)| other.cost == best_cost);
-            let cost_share = block_share(cost, best_cost, own.cost) >> u32::from(tied);
-            let noise = noise_share(own.noise, slot_noise, error);
-            let noise = noise >> if second.is_some() { 2 } else { 0 };
+            let total_cost = block_share(cost, best_cost, own.cost);
+            let total_noise = noise_share(own.noise, slot_noise, error);
+            let weights = compound_weights(best_cost, second.map(|(_, other)| other.cost));
             let origin = ((index % cols) as i32, (index / cols) as i32);
-            for (target, block) in [first, second].into_iter().flatten() {
-                let cost = if block.cost == best_cost {
-                    cost_share
-                } else {
-                    0
+            for (pred, weight) in [first, second].into_iter().zip(weights) {
+                let Some((Some(target), block)) = pred else {
+                    continue;
                 };
-                if let Some(target) = target {
-                    let amount = Received {
-                        cost,
-                        noise,
-                        visible_noise: noise * visible,
-                    };
-                    spread(
-                        &mut received[target],
-                        (cols, rows),
-                        origin,
-                        block.mv,
-                        amount,
-                    );
-                }
+                let noise = (total_noise * (weight * weight)) >> 16;
+                let amount = Received {
+                    cost: (total_cost * weight) >> 8,
+                    noise,
+                    visible_noise: noise * visible,
+                };
+                spread(
+                    &mut received[target],
+                    (cols, rows),
+                    origin,
+                    block.mv,
+                    amount,
+                );
             }
         }
         passed
@@ -729,6 +780,19 @@ struct Received {
     noise: u64,
     /// `noise`, each unit times its visibility in the later block.
     visible_noise: u64,
+}
+
+/// Inverse-cost Q8 bi-prediction weights (`w1 + w2 = 256`), `(256, 0)` for single ref.
+fn compound_weights(first_cost: u32, second_cost: Option<u32>) -> [u64; 2] {
+    let Some(second_cost) = second_cost else {
+        return [256, 0];
+    };
+    let sum = u64::from(first_cost) + u64::from(second_cost);
+    if sum == 0 {
+        return [128, 128];
+    }
+    let w1 = ((u64::from(second_cost) << 8) / sum).clamp(128, 256);
+    [w1, 256 - w1]
 }
 
 /// The share of its intra cost and of `received` that a block takes from its
@@ -1516,5 +1580,77 @@ mod tests {
         let high = superblock_quant_with_mask(Some(imp), (2, 1, 16), &params, Some(240), &[]);
         assert!(low[0].0 < -16, "{low:?}");
         assert!(high[0].0 >= -8 && high[0].0 < 0, "{high:?}");
+    }
+
+    #[test]
+    fn compound_weights_split_close_refs_and_preserve_ties() {
+        assert_eq!(compound_weights(400, None), [256, 0]);
+        assert_eq!(compound_weights(0, Some(0)), [128, 128]);
+        assert_eq!(compound_weights(400, Some(400)), [128, 128]);
+        let [w1, w2] = compound_weights(200, Some(240));
+        assert_eq!(w1 + w2, 256);
+        assert!(w1 > w2 && w2 >= 100, "{w1} {w2}");
+    }
+
+    #[test]
+    fn closed_loop_tpl_and_mid_layer_importance_scale_across_deep_pyramid() {
+        let config = Config::new(64, 64);
+        let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
+        for i in 0..17 {
+            lookahead.push(&frame(&config, i, 2 * i as usize, 0), i);
+        }
+        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 16)
+            .with_ref_slots(16)
+            .with_reference_layers(4);
+        let plan: Vec<GopFrame> = [1, 16]
+            .into_iter()
+            .flat_map(|len| planner.plan(len).unwrap())
+            .filter_map(|step| match step {
+                GopStep::Code(frame) => Some(frame),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let closed = analyze(
+            &mut lookahead,
+            &plan,
+            None,
+            TplOptions {
+                dpb_multi_ref: true,
+                base_q8: Some(140),
+                base_q: Some(140),
+                bit_depth: BitDepth::Eight,
+                per_layer_noise: true,
+                deep_block_tpl: true,
+                layered: true,
+                noise: quantization_noise(140, BitDepth::Eight),
+                ..TplOptions::default()
+            },
+        );
+        let offset = |d: u64| {
+            closed
+                .iter()
+                .find(|f| f.display_index == d)
+                .unwrap()
+                .qindex_offset
+        };
+        assert!(offset(16) < offset(8), "{closed:?}");
+        assert!(offset(8) < offset(4), "{closed:?}");
+        assert!(offset(4) < offset(1), "{closed:?}");
+        let mut bi = BlockImportance {
+            grid: (4, 4, 16),
+            strength: 80,
+            ..BlockImportance::default()
+        };
+        for f in &closed {
+            if !f.block_importance.is_empty() {
+                bi.frames
+                    .insert(f.display_index, f.block_importance.clone());
+            }
+        }
+        let by_display = |d: u64| plan.iter().find(|f| f.display_index == d).unwrap();
+        assert_eq!(bi.frame(by_display(16)).unwrap().strength, 80);
+        assert_eq!(bi.frame(by_display(8)).unwrap().strength, 60);
+        assert_eq!(bi.frame(by_display(4)).unwrap().strength, 40);
+        assert!(bi.frame(by_display(1)).is_none());
     }
 }

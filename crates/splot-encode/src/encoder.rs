@@ -1174,13 +1174,14 @@ impl Encoder {
                 .verified_total()
                 .map(|total| usize::try_from(total.saturating_sub(plan_end)).unwrap_or(usize::MAX))
         };
-        let per_layer_noise = matches!(self.rc_request.goal, RateGoal::Quality { .. });
+        let per_layer_noise = !matches!(self.rc_request.goal, RateGoal::FixedQp { .. });
         let tpl_opts = tpl::TplOptions {
             dpb_multi_ref: self.row.tpl_pyramid,
             base_q8: Some(base_q8),
             base_q: Some(base),
             bit_depth: self.config.bit_depth,
             per_layer_noise,
+            deep_block_tpl: self.row.deep_block_tpl,
             window_remaining,
             layered,
             low_delay,
@@ -1736,6 +1737,7 @@ struct RowSettings {
     psnr_aq: u8,
     lambda_pct: u8,
     tpl_pyramid: bool,
+    deep_block_tpl: bool,
     dynamic_mini_gop: bool,
     /// Whether the waves of two mini-GOPs overlap; see [`overlaps`].
     overlap: bool,
@@ -1791,6 +1793,7 @@ impl RowSetup {
                 psnr_aq: params.psnr_aq,
                 lambda_pct: params.lambda_pct,
                 tpl_pyramid,
+                deep_block_tpl: params.delta_q_res <= 1 && params.mini_gop_size >= 16,
                 dynamic_mini_gop: can_adapt_mini_gop(rc, config, params, tpl_pyramid),
                 overlap: overlaps(config, params, rc),
                 flight: Flight::new((shared, ahead, lookahead_frames + held), cancel, pool),

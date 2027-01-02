@@ -377,7 +377,7 @@ preset_table! {
         "Show the previous frame again when the input matches it on all planes."
         sef_repeat:            [false, false, false, false, false, false, false, false, false, false, false],
         "Number of reference slots. Zero selects the default. The mini-GOP sizes constrain this value." [0, 16]
-        num_ref_frames:        [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        num_ref_frames:        [   16,    16,    16,     0,     0,     0,     0,     0,     0,     0,     0],
         "Select frames to code as intra-only frames."
         intra_only:            [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Code every nth periodic key frame as open-loop. Zero disables open-loop key frames. Requires long_term_id_bits to be zero."
@@ -541,13 +541,13 @@ preset_table! {
     }
     Gop {
         "Number of frames per mini-GOP. One shows every frame directly. With tpl_pyramid, a value above 2 usually gives an adaptive size, up to 32." [1, 32]
-        mini_gop_size:         [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
+        mini_gop_size:         [   16,    16,    16,     8,     8,     8,     8,     8,     8,     8,     8],
         "Number of frames per mini-GOP in bitrate modes. The mini_gop_size field limits this value. With tpl_pyramid, 3 to 16 usually give an adaptive size, up to 16." [1, 32]
         bitrate_mini_gop_size: [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Number of frames to analyze before encoding. Use at least mini_gop_size." [1, u8::MAX as i32]
-        lookahead_frames:      [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
+        lookahead_frames:      [   16,    16,    16,     8,     8,     8,     8,     8,     8,     8,     8],
         "Pyramid layers below the base that later frames may reference. Use 255 for every layer."
-        reference_layers:      [    2,     2,     2,     2,     2,     2,     2,     2,     2,     2,     2],
+        reference_layers:      [    4,     4,     3,     2,     2,     2,     2,     2,     2,     2,     2],
         "Block-level temporal model strength, in percent." [0, 200]
         tpl_delta_q:           [   80,    80,    80,    80,    80,    80,    80,    80,    80,    80,    60],
         "Adaptive mini-GOP sizing, and a temporal model that searches every reference of the decoded picture buffer."
@@ -567,7 +567,7 @@ preset_table! {
                                [4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0],
                                [0; 11], [0; 11], [0; 11]]),
         "Log2 step size for superblock quantizer offsets." [0, 3]
-        delta_q_res:           [    2,     2,     2,     2,     2,     2,     2,     2,     2,     2,     2],
+        delta_q_res:           [    1,     1,     1,     2,     2,     2,     2,     2,     2,     2,     2],
         "Luma DC quantizer offset, in qindex units. Lossless mode requires zero."
         y_dc_delta_q:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "U plane quantizer offset, in qindex units. Lossless mode requires zero."
