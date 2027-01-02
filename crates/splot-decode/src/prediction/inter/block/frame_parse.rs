@@ -115,7 +115,7 @@ impl InterFrameParser {
             }
         };
         pub(crate) fn finish(
-            self, work_units: &mut Vec<DecodeTileWorkUnit>, mut records: crate::filters::wienerns_lr::FrameFilterRecords,
+            self, backend: splot_core::simd::SimdBackend, work_units: &mut Vec<DecodeTileWorkUnit>, mut records: crate::filters::wienerns_lr::FrameFilterRecords,
             core: Arc<FrameHeaderCore>, disable_across: bool, previous_segment_ids: Option<&SegmentIdMapHandle>,
             parse_progress: &tile::ParseProgress, mut products: super::super::FrameProductWriters,
         ) -> Result<InterFrameParse> => {
@@ -142,7 +142,7 @@ impl InterFrameParser {
                 (merged_units, cdef, gdf, ccso)
             };
             super::validate_bru_regions(params.bru_modes.as_deref(), work_units)?;
-            let frame_cdfs = finish_frame_cdfs(&initial_frame_cdfs, work_units, &mut products)?;
+            let frame_cdfs = finish_frame_cdfs(backend, &initial_frame_cdfs, work_units, &mut products)?;
             if let Some(previous) = previous { products.inherit_segment_ids(previous)?; }
             let segment_ids = products.finish_segment_ids()?;
             let _ = (cdef_state.into_grid()?, gdf_state.into_grid()?);

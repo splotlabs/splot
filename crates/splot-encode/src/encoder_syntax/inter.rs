@@ -256,7 +256,13 @@ impl EncoderReferences {
         tiles: &[TileEnd],
         ccso_blocks: &[Vec<u8>],
     ) -> Result<SettledFrame> {
-        let cdfs = Arc::new(saved_cdfs(&self.sequence, &core, initial, tiles)?);
+        let cdfs = Arc::new(saved_cdfs(
+            self.backend,
+            &self.sequence,
+            &core,
+            initial,
+            tiles,
+        )?);
         let ccso = super::filters::ccso_unit_grid(&self.sequence, &core, ccso_blocks)?;
         let stores_motion = core.refresh_frame_flags.is_some_and(|flags| flags != 0)
             && self.sequence.inter.enable_ref_frame_mvs;
@@ -460,6 +466,7 @@ impl EncoderReferences {
         };
         Ok(FrameStart {
             cdfs: resolve_initial_frame_cdfs(
+                self.backend,
                 core,
                 &self.sequence,
                 self.metadata(),
@@ -644,6 +651,7 @@ impl EncoderReferences {
 /// The § 7.23 saved CDFs of the frame `core` of `sequence` that started from
 /// `initial` and whose tiles ended with `tiles`.
 fn saved_cdfs(
+    backend: splot_core::simd::SimdBackend,
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
     initial: &FrameStart,
@@ -672,6 +680,7 @@ fn saved_cdfs(
         .map_err(rule("tile CDF save policy"))?;
     let mut saved = FrameCdfSubset::from_defaults();
     saved.fold_frame_end(
+        backend,
         &initial.cdfs,
         policies
             .into_iter()

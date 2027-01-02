@@ -905,7 +905,7 @@ impl IntraTileSyntax {
     /// current CDFs and one part those of `edge`; call it between superblocks.
     pub fn take_edge_cdfs(&mut self, edge: &SuperblockEdge, blend: bool) {
         if blend {
-            self.cdfs.blend_three_to_one(&edge.cdfs);
+            self.cdfs.blend_three_to_one(self.backend, &edge.cdfs);
         } else {
             self.cdfs.copy_from(&edge.cdfs);
         }

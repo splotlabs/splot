@@ -120,7 +120,11 @@ fn folded(frame: &FrameCdfSubset, tiles: &[(&TileCdfSubset, TileCdfSavePolicy)])
     let mut out = FrameCdfSubset {
         rows: updated_tile(frame, 4).rows,
     };
-    out.fold_frame_end(frame, (0..).zip(tiles).map(|(n, &(t, p))| (n, t, p)));
+    out.fold_frame_end(
+        crate::test_support::test_backend(),
+        frame,
+        (0..).zip(tiles).map(|(n, &(t, p))| (n, t, p)),
+    );
     out
 }
 
@@ -151,8 +155,8 @@ fn frame_cdf_subset_copies_generated_defaults_without_aliasing() {
     let mut frame = FrameCdfSubset::from_defaults();
     let r = &mut frame.rows;
     eqs! {
-        *r.do_split() => DEFAULT_DO_SPLIT_CDF; *r.delta_q() => d::DEFAULT_DELTA_Q_CDF; *r.do_ext_partition() => DEFAULT_DO_EXT_PARTITION_CDF;
-        *r.do_square_split() => DEFAULT_DO_SQUARE_SPLIT_CDF; *r.rect_type() => DEFAULT_RECT_TYPE_CDF; *r.do_uneven_4way_partition() => DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF;
+        *r.do_split() => d::DEFAULT_DO_SPLIT_CDF; *r.delta_q() => d::DEFAULT_DELTA_Q_CDF; *r.do_ext_partition() => d::DEFAULT_DO_EXT_PARTITION_CDF;
+        *r.do_square_split() => d::DEFAULT_DO_SQUARE_SPLIT_CDF; *r.rect_type() => d::DEFAULT_RECT_TYPE_CDF; *r.do_uneven_4way_partition() => d::DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF;
         *r.tx_do_partition() => d::DEFAULT_TX_DO_PARTITION_CDF; *r.tx_2or3_partition_type() => d::DEFAULT_TX_2OR3_PARTITION_TYPE_CDF; *r.tx_partition_type() => d::DEFAULT_TX_PARTITION_TYPE_CDF;
         *r.tx_partition_type_reduced() => d::DEFAULT_TX_PARTITION_TYPE_REDUCED_CDF; *r.lossless_inter_tx_type() => d::DEFAULT_LOSSLESS_INTER_TX_TYPE_CDF; *r.morph_pred() => d::DEFAULT_MORPH_PRED_CDF;
         *r.fsc_mode() => d::DEFAULT_FSC_MODE_CDF; *r.mrl_index() => d::DEFAULT_MRL_INDEX_CDF; *r.mrl_sec_index() => d::DEFAULT_MRL_SEC_INDEX_CDF;
@@ -182,12 +186,12 @@ fn frame_cdf_subset_copies_generated_defaults_without_aliasing() {
         tr.do_uneven_4way_partition()[0][8][0],
     ) = (3456, 9012);
     eqs! {
-        frame.rows.do_split()[0][0] => DEFAULT_DO_SPLIT_CDF[0][0]; frame.rows.do_ext_partition()[0][4] => DEFAULT_DO_EXT_PARTITION_CDF[0][4];
-        frame.rows.do_uneven_4way_partition()[0][8] => DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF[0][8]; frame.rows.rect_type()[1][63] => DEFAULT_RECT_TYPE_CDF[1][63];
+        frame.rows.do_split()[0][0] => d::DEFAULT_DO_SPLIT_CDF[0][0]; frame.rows.do_ext_partition()[0][4] => d::DEFAULT_DO_EXT_PARTITION_CDF[0][4];
+        frame.rows.do_uneven_4way_partition()[0][8] => d::DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF[0][8]; frame.rows.rect_type()[1][63] => d::DEFAULT_RECT_TYPE_CDF[1][63];
     }
     ok! {
-        read_row(&mut tile, ds(0, 0)) != DEFAULT_DO_SPLIT_CDF[0][0]; read_row(&mut tile, dep(0, 4)) != DEFAULT_DO_EXT_PARTITION_CDF[0][4];
-        read_row(&mut tile, rt(1, 63)) != DEFAULT_RECT_TYPE_CDF[1][63]; read_row(&mut tile, du4(0, 8)) != DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF[0][8];
+        read_row(&mut tile, ds(0, 0)) != d::DEFAULT_DO_SPLIT_CDF[0][0]; read_row(&mut tile, dep(0, 4)) != d::DEFAULT_DO_EXT_PARTITION_CDF[0][4];
+        read_row(&mut tile, rt(1, 63)) != d::DEFAULT_RECT_TYPE_CDF[1][63]; read_row(&mut tile, du4(0, 8)) != d::DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF[0][8];
     }
 }
 #[test]
@@ -265,7 +269,7 @@ fn frame_end_fold_copies_or_averages_the_tiles_of_the_policy() {
         (avg(1), avg(1), r3(22_000, 7, 9)),
         (COPY, none, r3(20_000, 7, 6)),
         (none, COPY, r3(24_000, 7, 12)),
-        (none, none, DEFAULT_DO_SPLIT_CDF[0][0]),
+        (none, none, d::DEFAULT_DO_SPLIT_CDF[0][0]),
     ] {
         let mut out = folded(&frame, &[(&t0, p0), (&t1, p1)]);
         assert_eq!(out.rows.do_split()[0][0], want);
@@ -354,7 +358,7 @@ fn work_unit_boundary_applies_saved_and_frame_updates_transactionally() {
     let mut out = FrameCdfSubset::from_defaults();
     let op = std::ptr::from_ref(out.rows.as_ref());
     let tp = std::ptr::from_ref(bnd.tile_cdfs().rows.as_ref());
-    assert!(out.transfer_saved_tile(&mut bnd));
+    assert!(out.transfer_saved_tile(crate::test_support::test_backend(), &mut bnd));
     eqs! { out => upd; std::ptr::from_ref(out.rows.as_ref()) => tp; std::ptr::from_ref(bnd.tile_cdfs().rows.as_ref()) => op; }
 }
 #[test]
@@ -540,16 +544,19 @@ fn banks_blending_selectors_save_policy_and_resets() {
     let (mut edge, other) = (frame_cdf.tile_copy(), updated_tile(&sv, 29));
     *edge.rows.delta_q() = [1, 2, 3, 4, 5, 7, 32768, 5 + (3 << cs), 0];
     let mut reference = edge.clone();
-    for (i, tile) in (0..).zip([&edge, &edge, &edge, &other]) {
-        reference.rows.average::<false>(&tile.rows, i, 2);
-    }
-    edge.blend_three_to_one(&other);
+    let be = crate::test_support::test_backend();
+    splot_core::with_simd!(be, simd => {
+        for (i, tile) in (0..).zip([&edge, &edge, &edge, &other]) {
+            reference.rows.average::<false, _>(simd, &tile.rows, i, 2);
+        }
+    });
+    edge.blend_three_to_one(be, &other);
     eqs! { *edge.rows.delta_q() => [2753, 3253, 4253, 4753, 5506, 6506, 31576, 5 + (7 << cs), 0]; edge => reference; }
 
     let mut out = FrameCdfSubset::default_for_base_q(255);
-    out.blend(&frame_cdf, &sv);
+    out.blend(be, &frame_cdf, &sv);
     let mut fresh = frame_cdf.clone();
-    fresh.blend(&frame_cdf, &sv);
+    fresh.blend(be, &frame_cdf, &sv);
     assert_eq!(out, fresh);
     assert!((0..DELTA_Q_CDF_ROW_LEN - 2).all(|i| out.rows.delta_q()[i] == bp(DQ_F[i], DQ_S[i])));
     eqs! {
@@ -571,9 +578,9 @@ fn banks_blending_selectors_save_policy_and_resets() {
     rows! { tile;
         S::JmvdScaleMode => d::DEFAULT_JMVD_SCALE_MODE_CDF; S::JmvdAdaptiveScaleMode => d::DEFAULT_JMVD_ADAPTIVE_SCALE_MODE_CDF;
         S::CompoundType => d::DEFAULT_COMPOUND_TYPE_CDF; S::TipPredMode => d::DEFAULT_TIP_PRED_MODE_CDF;
-        ds(0, 0) => DEFAULT_DO_SPLIT_CDF[0][0]; dep(1, 63) => DEFAULT_DO_EXT_PARTITION_CDF[1][63];
-        du4(1, 63) => DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF[1][63]; rt(1, 63) => DEFAULT_RECT_TYPE_CDF[1][63];
-        dsq(0, 0) => DEFAULT_DO_SQUARE_SPLIT_CDF[0][0]; S::LosslessInterTxType => d::DEFAULT_LOSSLESS_INTER_TX_TYPE_CDF;
+        ds(0, 0) => d::DEFAULT_DO_SPLIT_CDF[0][0]; dep(1, 63) => d::DEFAULT_DO_EXT_PARTITION_CDF[1][63];
+        du4(1, 63) => d::DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF[1][63]; rt(1, 63) => d::DEFAULT_RECT_TYPE_CDF[1][63];
+        dsq(0, 0) => d::DEFAULT_DO_SQUARE_SPLIT_CDF[0][0]; S::LosslessInterTxType => d::DEFAULT_LOSSLESS_INTER_TX_TYPE_CDF;
     }
     rows1d! { tile;
         d::DEFAULT_COMP_MODE_CDF => |ctx| S::CompMode { ctx }; d::DEFAULT_IS_JOINT_CDF => |ctx| S::IsJoint { ctx };

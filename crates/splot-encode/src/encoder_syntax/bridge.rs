@@ -121,6 +121,7 @@ impl EncoderReferences {
             .display_order_hint()
             .ok_or(EncoderSyntaxError::Unsupported("missing bridge order hint"))?;
         let cdfs = resolve_initial_frame_cdfs(
+            self.backend,
             core,
             &self.sequence,
             self.metadata(),
