@@ -389,8 +389,22 @@ fn estimated_trial_scales_chroma_lambda_and_reconstructs_multi_tu_intra() {
             chroma_100.distortion,
             chroma_160.distortion
         );
+        let all_100 = run(100, 0..3);
+        assert_eq!(
+            all_100.distortion,
+            luma_100.distortion + chroma_100.distortion
+        );
         let all_60 = run(60, 0..3);
-        assert_eq!(all_60.distortion, luma_60.distortion + chroma_60.distortion);
+        let (sx, sy) = padded.subsampling();
+        let chroma_lambda_60 = lambda.for_chroma_at_q8(60, sx, sy, 120);
+        let expected_60 =
+            luma_60.distortion + lambda.weight_chroma_sse(chroma_lambda_60, chroma_60.distortion);
+        assert!(
+            all_60.distortion.abs_diff(expected_60) <= 16,
+            "{chroma:?}: all_60 {} vs expected {expected_60}",
+            all_60.distortion
+        );
+        assert!(all_60.distortion > luma_60.distortion + chroma_60.distortion);
 
         let blocks = writer
             .syntax_mut()
