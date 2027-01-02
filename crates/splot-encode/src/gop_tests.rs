@@ -1523,3 +1523,126 @@ fn low_delay_hierarchy_retains_periodic_anchors_and_isolates_leaves() {
         assert!(flat.iter().all(|f| f.layer == 0));
     }
 }
+
+#[test]
+fn sixteen_slot_dpb_retains_key_and_recent_bases_and_evicts_high_layers_first() {
+    for mini_gop in [16u8, 32u8] {
+        let mut planner = GopPlanner::new(NonZeroU32::new(600).unwrap(), mini_gop)
+            .with_ref_slots(16)
+            .with_reference_layers(4);
+        let mut steps = Vec::new();
+        let mut queued = 160usize;
+        while let Some(len) = planner.next_len(queued, true) {
+            steps.extend(planner.plan(len).unwrap());
+            queued -= len;
+        }
+        let mut slots: [Option<(u64, u8)>; MAX_REF_SLOTS] = [None; MAX_REF_SLOTS];
+        let mut refs = Vec::new();
+        let mut outputs = Vec::new();
+        let mut max_bases_held = 0usize;
+        for step in &steps {
+            match *step {
+                GopStep::Code(frame) => {
+                    let display = frame.display_index;
+                    if frame.frame_type == FrameType::Key {
+                        assert_eq!(frame.refresh_frame_flags, 0xffff);
+                        slots = [None; MAX_REF_SLOTS];
+                        slots[0] = Some((display, 0));
+                        refs.clear();
+                    } else {
+                        assert_eq!(frame.refresh_frame_flags >> 16, 0);
+                        assert_eq!(frame.ref_slots >> 16, 0);
+                        if display >= u64::from(mini_gop) * 2 {
+                            assert!(
+                                slots.contains(&Some((0, 0))),
+                                "mini-GOP {mini_gop}: key evicted before display {display}"
+                            );
+                        }
+                        let closest_past = refs.iter().filter(|&&d| d < display).max();
+                        let closest_future = refs.iter().filter(|&&d| d > display).min();
+                        for closest in [closest_past, closest_future].into_iter().flatten() {
+                            assert!(
+                                slots.iter().flatten().any(|&(d, _)| d == *closest),
+                                "mini-GOP {mini_gop}: frame {display} lost ref {closest}"
+                            );
+                        }
+                        if let Some(slot) = frame.first_refresh_slot() {
+                            slots[slot as usize] = Some((display, frame.layer));
+                        }
+                        let bases_held = slots
+                            .iter()
+                            .flatten()
+                            .filter(|&&(d, l)| l == 0 && d > 0)
+                            .count();
+                        max_bases_held = max_bases_held.max(bases_held);
+                    }
+                    if frame.refresh_frame_flags != 0 {
+                        refs.push(display);
+                    }
+                }
+                GopStep::ShowExisting {
+                    slot,
+                    display_index,
+                    ..
+                } => {
+                    assert_eq!(slots[slot as usize].map(|(d, _)| d), Some(display_index));
+                }
+            }
+            outputs.extend(step.output());
+        }
+        assert_eq!(outputs, (0..160).collect::<Vec<_>>());
+        assert!(
+            max_bases_held >= 4,
+            "mini-GOP {mini_gop}: expected >=4 L0 bases retained, got {max_bases_held}"
+        );
+    }
+}
+
+#[test]
+fn deep_pyramid_16_slot_dpb_roundtrips_bit_exact_with_splot_decode() {
+    use crate::config::{Config, RateControlMode};
+    use crate::preset::Preset;
+    use crate::test_support::{checked_stream, moving_frames};
+    use splot_core::annexb::parse_annex_b_obus_partial;
+    use splot_core::bitio::BitReader;
+    use splot_core::headers::sequence::parse_sequence_header;
+    use splot_core::span::ByteOffset;
+    use splot_core::types::ObuType;
+    use splot_recon::BitDepth;
+
+    for (bit_depth, keyint, count) in [
+        (BitDepth::Eight, 60u32, 9usize),
+        (BitDepth::Eight, 60, 33),
+        (BitDepth::Eight, 17, 21),
+        (BitDepth::Ten, 60, 17),
+    ] {
+        let mut config = Config::new(64, 48);
+        config.bit_depth = bit_depth;
+        config.preset = Preset::new(9).unwrap();
+        config.keyint = NonZeroU32::new(keyint).unwrap();
+        config.rate_control = RateControlMode::Crf { crf: 45 };
+        config.preset_overrides = [
+            ("num_ref_frames", "16"),
+            ("mini_gop_size", "16"),
+            ("lookahead_frames", "16"),
+            ("reference_layers", "4"),
+            ("delta_q_res", "1"),
+            ("tpl_pyramid", "true"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .to_vec();
+        let frames = moving_frames(&config, count);
+        let stream = checked_stream(&config, &frames);
+        let parsed = parse_annex_b_obus_partial(&stream);
+        assert!(parsed.error.is_none());
+        let seq = parsed
+            .obus
+            .iter()
+            .find(|o| o.header.obu_type == ObuType::SequenceHeader)
+            .map(|o| {
+                parse_sequence_header(&mut BitReader::new(o.payload, ByteOffset::new(0))).unwrap()
+            })
+            .unwrap();
+        assert_eq!(seq.inter.num_ref_frames, 16);
+    }
+}

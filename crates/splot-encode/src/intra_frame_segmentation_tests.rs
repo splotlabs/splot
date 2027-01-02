@@ -145,6 +145,7 @@ fn ext_segment_stream_mode(
         strength: 0,
         xpsnr_aq: 100,
         is_screen: false,
+        deep_block_tpl: false,
         frames: (0..queued as u64).map(|at| (at, logs.clone())).collect(),
     });
     while let Some(len) = planner.next_len(queued, true) {

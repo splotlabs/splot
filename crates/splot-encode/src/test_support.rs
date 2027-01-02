@@ -1136,7 +1136,11 @@ pub(crate) fn coded_frame_headers(annexb: &[u8]) -> Vec<(ObuHeader, FrameHeaderC
     for obu in parsed.obus {
         if obu.header.obu_type == ObuType::SequenceHeader {
             let mut r = BitReader::new(obu.payload, obu.payload_offset());
-            seq = Some(parse_sequence_header(&mut r).unwrap());
+            let parsed_seq = parse_sequence_header(&mut r).unwrap();
+            if seq.is_none() {
+                refs = ReferenceHeaderState::empty(usize::from(parsed_seq.inter.num_ref_frames));
+            }
+            seq = Some(parsed_seq);
             continue;
         }
         let is_bridge = obu.header.obu_type == ObuType::BridgeFrame;
@@ -1166,7 +1170,7 @@ pub(crate) fn coded_frame_headers(annexb: &[u8]) -> Vec<(ObuHeader, FrameHeaderC
         )
         .unwrap();
         if is_clk {
-            refs.clk_reset(8);
+            refs.clk_reset(usize::from(active_sequence.inter.num_ref_frames));
         }
         let facts = RefSlotFacts::from_header(
             &core,
