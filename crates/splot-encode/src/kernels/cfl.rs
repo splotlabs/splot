@@ -5,7 +5,6 @@
 
 use super::distortion::{load4x4, load8x2, rows4x4};
 use super::motion::{load8, store16};
-use super::{load_last16, store_last};
 use crate::encoder_syntax::{CFL_FILTERS_420, CFL_FILTERS_422};
 use crate::frame::{SourceFrame, SourcePlanes};
 use fearless_simd::{Simd, i16x8, i16x16, i32x4, i32x8, prelude::*, u16x8, u16x16, u32x4, u32x8};
@@ -137,7 +136,7 @@ trait CflTile<S: Simd, const N: usize>: SimdInt<S> {
     fn splat_i32(simd: S, value: i32) -> Self;
     fn round_cfl(simd: S, x: Self) -> Self;
     fn clamp_sample(v: Self, zero: Self, max: Self) -> Self;
-    fn hadamard(rows: [Self; N]) -> [Self; N];
+    fn hadamard(simd: S, rows: &mut [Self; N]);
     fn sum_abs(simd: S, rows: [Self; N]) -> u64;
     fn sum_abs_diff_sum(simd: S, a: [Self; N], b: [Self; N]) -> (u64, u64);
 }
@@ -167,10 +166,11 @@ impl<S: Simd> CflTile<S, 4> for i32x4<S> {
         v.max(zero).min(max)
     }
 
-    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
-    #[inline(always)]
-    fn hadamard(rows: [Self; 4]) -> [Self; 4] {
-        butterfly4(splot_recon::transpose4(butterfly4(rows)))
+    #[inline(never)]
+    fn hadamard(simd: S, rows: &mut [Self; 4]) {
+        splot_core::in_scope!(simd, {
+            *rows = butterfly4(splot_recon::transpose4(butterfly4(*rows)));
+        });
     }
 
     #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -221,10 +221,11 @@ impl<S: Simd> CflTile<S, 8> for i32x8<S> {
         v.max(zero).min(max)
     }
 
-    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
-    #[inline(always)]
-    fn hadamard(rows: [Self; 8]) -> [Self; 8] {
-        butterfly8(transpose_8x8(butterfly8(rows)))
+    #[inline(never)]
+    fn hadamard(simd: S, rows: &mut [Self; 8]) {
+        splot_core::in_scope!(simd, {
+            *rows = butterfly8(transpose_8x8(butterfly8(*rows)));
+        });
     }
 
     #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -270,6 +271,66 @@ fn min_max_i16<S: Simd>(simd: S, values: &[i16]) -> (i32, i32) {
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
+fn load_cfl_tile<S: Simd, V: CflTile<S, N>, const N: usize>(
+    simd: S,
+    src: &[i16],
+    width: usize,
+    top: usize,
+    left: usize,
+) -> [V; N] {
+    let base = &src[top * width + left..(top + N - 1) * width + left + N];
+    lanes_from_fn(
+        #[inline(always)]
+        |r| V::load_i16(simd, &base[r * width..]),
+    )
+}
+
+#[cold]
+fn alpha_satds_clipped<S: Simd, V: CflTile<S, N>, const N: usize>(
+    simd: S,
+    (ac, dc): (&[i16], i32),
+    luma_diff: &[i16],
+    (width, height): (usize, usize),
+    (min_l, max_l, max_sample): (i32, i32, i32),
+    satds: &mut [u64; 17],
+) {
+    splot_core::in_scope!(simd, {
+        let zero = V::splat_i32(simd, 0);
+        let max_v = V::splat_i32(simd, max_sample);
+        let dc_v = V::splat_i32(simd, dc);
+        for (idx, score) in satds.iter_mut().enumerate() {
+            let alpha = idx as i32 - 8;
+            if alpha == 0 {
+                continue;
+            }
+            let lo = splot_recon::math::round2_signed_i32(alpha * 32 * min_l, 11);
+            let hi = splot_recon::math::round2_signed_i32(alpha * 32 * max_l, 11);
+            if dc + lo.min(hi) < 0 || dc + lo.max(hi) > max_sample {
+                let alpha_v = V::splat_i32(simd, alpha);
+                let mut total = 0u64;
+                for top in (0..height).step_by(N) {
+                    for left in (0..width).step_by(N) {
+                        let ac_tile = load_cfl_tile::<S, V, N>(simd, ac, width, top, left);
+                        let l_tile = load_cfl_tile::<S, V, N>(simd, luma_diff, width, top, left);
+                        let mut diff: [V; N] = lanes_from_fn(
+                            #[inline(always)]
+                            |r| {
+                                let src = V::clamp_sample(dc_v + ac_tile[r], zero, max_v);
+                                let d = V::round_cfl(simd, l_tile[r] * alpha_v);
+                                let pred = V::clamp_sample(dc_v + d, zero, max_v);
+                                src - pred
+                            },
+                        );
+                        V::hadamard(simd, &mut diff);
+                        total += V::sum_abs(simd, diff);
+                    }
+                }
+                *score = total;
+            }
+        }
+    });
+}
+
 fn alpha_satds_tiles<S: Simd, V: CflTile<S, N>, const N: usize>(
     simd: S,
     (u_ac, dc_u): (&[i16], i32),
@@ -278,86 +339,55 @@ fn alpha_satds_tiles<S: Simd, V: CflTile<S, N>, const N: usize>(
     (width, height): (usize, usize),
     (min_l, max_l, max_sample): (i32, i32, i32),
 ) -> ([u64; 17], [u64; 17]) {
-    let (mut satds_u, mut satds_v) = ([0u64; 17], [0u64; 17]);
-    let load_tile = {
-        #[inline(always)]
-        |src: &[i16], top: usize, left: usize| -> [V; N] {
-            lanes_from_fn(
-                #[inline(always)]
-                |r| V::load_i16(simd, &src[(top + r) * width + left..]),
-            )
-        }
-    };
-    for top in (0..height).step_by(N) {
-        for left in (0..width).step_by(N) {
-            let hl = load_tile(luma_diff, top, left);
-            let hu = V::hadamard(load_tile(u_ac, top, left));
-            let hv = V::hadamard(load_tile(v_ac, top, left));
-            satds_u[8] += V::sum_abs(simd, hu);
-            satds_v[8] += V::sum_abs(simd, hv);
-            let mut hx = hl;
-            for alpha in 1..=8usize {
-                let hd = V::hadamard(lanes_from_fn(
-                    #[inline(always)]
-                    |r| V::round_cfl(simd, hx[r]),
-                ));
-                let (up, un) = V::sum_abs_diff_sum(simd, hu, hd);
-                let (vp, vn) = V::sum_abs_diff_sum(simd, hv, hd);
-                satds_u[8 + alpha] += up;
-                satds_u[8 - alpha] += un;
-                satds_v[8 + alpha] += vp;
-                satds_v[8 - alpha] += vn;
-                if alpha < 8 {
-                    for (x, l) in hx.iter_mut().zip(hl) {
-                        *x += l;
+    splot_core::in_scope!(simd, {
+        let (mut satds_u, mut satds_v) = ([0u64; 17], [0u64; 17]);
+        for top in (0..height).step_by(N) {
+            for left in (0..width).step_by(N) {
+                let hl = load_cfl_tile::<S, V, N>(simd, luma_diff, width, top, left);
+                let mut hu = load_cfl_tile::<S, V, N>(simd, u_ac, width, top, left);
+                let mut hv = load_cfl_tile::<S, V, N>(simd, v_ac, width, top, left);
+                V::hadamard(simd, &mut hu);
+                V::hadamard(simd, &mut hv);
+                satds_u[8] += V::sum_abs(simd, hu);
+                satds_v[8] += V::sum_abs(simd, hv);
+                let mut hx = hl;
+                for alpha in 1..=8usize {
+                    let mut hd = lanes_from_fn(
+                        #[inline(always)]
+                        |r| V::round_cfl(simd, hx[r]),
+                    );
+                    V::hadamard(simd, &mut hd);
+                    for (h, satds) in [(&hu, &mut satds_u), (&hv, &mut satds_v)] {
+                        let (pos, neg) = V::sum_abs_diff_sum(simd, *h, hd);
+                        satds[8 + alpha] += pos;
+                        satds[8 - alpha] += neg;
                     }
-                }
-            }
-        }
-    }
-    if super::BlockDims::new(width, height).is_ok() {
-        let zero = V::splat_i32(simd, 0);
-        let max_v = V::splat_i32(simd, max_sample);
-        for (ac, dc, satds) in [(u_ac, dc_u, &mut satds_u), (v_ac, dc_v, &mut satds_v)] {
-            let dc_v = V::splat_i32(simd, dc);
-            for (idx, score) in satds.iter_mut().enumerate() {
-                let alpha = idx as i32 - 8;
-                if alpha == 0 {
-                    continue;
-                }
-                let lo = splot_recon::math::round2_signed_i32(alpha * 32 * min_l, 11);
-                let hi = splot_recon::math::round2_signed_i32(alpha * 32 * max_l, 11);
-                if dc + lo.min(hi) < 0 || dc + lo.max(hi) > max_sample {
-                    let alpha_v = V::splat_i32(simd, alpha);
-                    let mut total = 0u64;
-                    for top in (0..height).step_by(N) {
-                        for left in (0..width).step_by(N) {
-                            let diff: [V; N] = lanes_from_fn(
-                                #[inline(always)]
-                                |r| {
-                                    let off = (top + r) * width + left;
-                                    let src = V::clamp_sample(
-                                        dc_v + V::load_i16(simd, &ac[off..]),
-                                        zero,
-                                        max_v,
-                                    );
-                                    let d = V::round_cfl(
-                                        simd,
-                                        V::load_i16(simd, &luma_diff[off..]) * alpha_v,
-                                    );
-                                    let pred = V::clamp_sample(dc_v + d, zero, max_v);
-                                    src - pred
-                                },
-                            );
-                            total += V::sum_abs(simd, V::hadamard(diff));
+                    if alpha < 8 {
+                        for (x, l) in hx.iter_mut().zip(hl) {
+                            *x += l;
                         }
                     }
-                    *score = total;
                 }
             }
         }
-    }
-    (satds_u, satds_v)
+        let max_delta =
+            splot_recon::math::round2_signed_i32(256 * min_l.abs().max(max_l.abs()), 11);
+        if super::BlockDims::new(width, height).is_ok() {
+            for (ac, dc, satds) in [(u_ac, dc_u, &mut satds_u), (v_ac, dc_v, &mut satds_v)] {
+                if dc - max_delta < 0 || dc + max_delta > max_sample {
+                    alpha_satds_clipped::<S, V, N>(
+                        simd,
+                        (ac, dc),
+                        luma_diff,
+                        (width, height),
+                        (min_l, max_l, max_sample),
+                        satds,
+                    );
+                }
+            }
+        }
+        (satds_u, satds_v)
+    })
 }
 
 /// Scores explicit CfL `alpha in -8..=8` (`index = alpha + 8`, so `8` is `0`)
@@ -427,15 +457,16 @@ fn map_block16<S: Simd, T: ReconSample, D: Copy + Default>(
         }
     } else {
         for (row, out) in src.chunks(stride).take(h).zip(dst.chunks_exact_mut(w)) {
-            let row = &row[..w];
-            let (chunks, tail) = row.as_chunks::<16>();
+            let (chunks, tail) = row[..w].as_chunks::<16>();
             for (s, d) in chunks.iter().zip(out.as_chunks_mut::<16>().0) {
                 emit(T::lanes(simd, s), d);
             }
             if !tail.is_empty() {
-                let mut buf = [D::default(); 16];
-                emit(load_last16(simd, row), &mut buf);
-                store_last(out, &buf);
+                let mut src_buf = [T::default(); 16];
+                let mut dst_buf = [D::default(); 16];
+                src_buf[..tail.len()].copy_from_slice(tail);
+                emit(T::lanes(simd, &src_buf), &mut dst_buf);
+                out[chunks.len() * 16..].copy_from_slice(&dst_buf[..tail.len()]);
             }
         }
     }
@@ -468,6 +499,7 @@ fn attenuate_16<S: Simd>(
 
 /// Attenuates strided `src` around `dc` by `scale_q9 / 512` into row-major
 /// `dst`, clamping each sample to `0..=max_sample`.
+#[inline(never)]
 pub(crate) fn attenuate_block<T: ReconSample>(
     backend: Option<SimdBackend>,
     src: (&[T], usize),
@@ -515,7 +547,7 @@ fn filter_row_taps<S: Simd>([prev, centre, right]: [u16x8<S>; 3], [a, b, c]: [i3
 }
 
 /// Single CfL downsampled luma sample in Q3 at chroma coordinate `(cx, cy)`.
-#[inline]
+#[inline(never)]
 pub(crate) fn luma_q3_sample<T: ReconSample>(
     (luma, luma_stride): (&[T], usize),
     (lw, lh): (usize, usize),
@@ -528,109 +560,168 @@ pub(crate) fn luma_q3_sample<T: ReconSample>(
     let max_y = lh.saturating_sub(1);
     let lx = (cx.min(max_x >> sub_x) << sub_x) as isize;
     let ly = (cy.min(max_y >> sub_y) << sub_y) as isize;
+    let clamp_rx = |x: isize| x.clamp(0, max_x as isize) as usize;
+    let clamp_ry = |y: isize| y.max(min_ref_y).clamp(0, max_y as isize) as usize;
     if sub_x == 0 && sub_y == 0 {
-        let ry = ly.max(min_ref_y).clamp(0, max_y as isize) as usize;
-        let rx = lx.clamp(0, max_x as isize) as usize;
-        return i32::from(luma[ry * luma_stride + rx].to_u16()) << 3;
+        return i32::from(luma[clamp_ry(ly) * luma_stride + clamp_rx(lx)].to_u16()) << 3;
     }
     let eff_dx = |dx: isize| if clamp_x { dx.max(0) } else { dx };
     let eff_dy = |dy: isize| if clamp_y { dy.max(0) } else { dy };
-    if sub_y == 0 {
-        let ry = ly.max(min_ref_y).clamp(0, max_y as isize) as usize;
-        let mut sum = 0i32;
-        for (dx, w) in [-1isize, 0, 1].into_iter().zip(CFL_FILTERS_422[filter]) {
-            let rx = (lx + eff_dx(dx)).clamp(0, max_x as isize) as usize;
-            sum += w * i32::from(luma[ry * luma_stride + rx].to_u16());
+    let row_sum = |ry: usize, weights: [i32; 3]| -> i32 {
+        let row = &luma[ry * luma_stride..];
+        let mut acc = 0i32;
+        for (dx, w) in [-1isize, 0, 1].into_iter().zip(weights) {
+            acc += w * i32::from(row[clamp_rx(lx + eff_dx(dx))].to_u16());
         }
-        return sum;
+        acc
+    };
+    if sub_y == 0 {
+        return row_sum(clamp_ry(ly), CFL_FILTERS_422[filter]);
     }
     let mut sum = 0i32;
     for (dy, row_w) in [-1isize, 0, 1].into_iter().zip(CFL_FILTERS_420[filter]) {
-        let ry = (ly + eff_dy(dy)).max(min_ref_y).clamp(0, max_y as isize) as usize;
-        for (dx, w) in [-1isize, 0, 1].into_iter().zip(row_w) {
-            let rx = (lx + eff_dx(dx)).clamp(0, max_x as isize) as usize;
-            sum += w * i32::from(luma[ry * luma_stride + rx].to_u16());
-        }
+        sum += row_sum(clamp_ry(ly + eff_dy(dy)), row_w);
     }
     sum
 }
 
-#[expect(clippy::inline_always, reason = "retain SIMD target features")]
-#[inline(always)]
-fn downsample_luma_diff<S: Simd, T: ReconSample>(
-    simd: S,
-    (luma, luma_stride): (&[T], usize),
+#[cold]
+fn downsample_edge<T: ReconSample>(
+    luma: (&[T], usize),
     cfg: CflDownsample,
     out: &mut [i16],
+    col_start: usize,
+    col_len: usize,
 ) {
     let (x, y) = cfg.origin;
     let (w, h) = cfg.size;
     let (lw, lh) = cfg.luma_size;
     let (sub_x, sub_y) = cfg.sub;
     let (max_x, max_y) = (lw.saturating_sub(1), lh.saturating_sub(1));
-    if sub_x == 0 && sub_y == 0 {
-        let avg16 = i16x16::splat(simd, cfg.average_q3 as i16);
-        if x + w <= lw && y + h <= lh {
-            map_block16(
-                simd,
-                (&luma[y * luma_stride + x..], luma_stride),
-                out,
-                (w, h),
-                #[inline(always)]
-                |v, dst| ((v << 3).cast_signed() - avg16).store_array(dst),
+    for r in 0..h {
+        let cy = y + r;
+        let ly = cy.min(max_y >> sub_y) << sub_y;
+        let clamp_y = r == 0 || ly.is_multiple_of(64);
+        for col in col_start..col_start + col_len {
+            let cx = x + col;
+            let lx = cx.min(max_x >> sub_x) << sub_x;
+            let clamp_x = col == 0 || lx.is_multiple_of(64);
+            let q3 = luma_q3_sample(
+                luma,
+                (lw, lh),
+                (sub_x, sub_y),
+                cfg.filter,
+                (cx, cy),
+                (clamp_x, clamp_y, 0),
             );
+            out[r * w + col] = (q3 - cfg.average_q3) as i16;
+        }
+    }
+}
+
+#[inline(never)]
+fn scale_sub_block<S: Simd, T: ReconSample>(
+    simd: S,
+    src: (&[T], usize),
+    dst: &mut [i16],
+    size: (usize, usize),
+    scale: u16,
+    bias: i16,
+) {
+    splot_core::in_scope!(simd, {
+        let scale_v = u16x16::splat(simd, scale);
+        let bias_v = i16x16::splat(simd, bias);
+        map_block16(
+            simd,
+            src,
+            dst,
+            size,
+            #[inline(always)]
+            |v, out| ((v * scale_v).cast_signed() - bias_v).store_array(out),
+        );
+    });
+}
+
+fn load_luma_triple<S: Simd, T: ReconSample>(
+    simd: S,
+    (luma, luma_stride): (&[T], usize),
+    ry: usize,
+    lx0: usize,
+    strip_w: usize,
+    clamp_mask: fearless_simd::mask16x8<S>,
+) -> [u16x8<S>; 3] {
+    splot_core::in_scope!(simd, {
+        let row = &luma[ry * luma_stride..];
+        let lo = load8(simd, &row[lx0..]);
+        let hi = if strip_w == 8 {
+            load8(simd, &row[lx0 + 8..])
+        } else {
+            lo
+        };
+        let (mid, right) = lo.deinterleave(hi);
+        let edge = u16x8::splat(simd, row[lx0.saturating_sub(1)].to_u16());
+        let prev = clamp_mask.select(mid, simd.slide_u16x8::<7>(edge, right));
+        [prev, mid, right]
+    })
+}
+
+fn downsample_luma_diff<S: Simd, T: ReconSample>(
+    simd: S,
+    luma: (&[T], usize),
+    cfg: CflDownsample,
+    out: &mut [i16],
+) {
+    splot_core::in_scope!(simd, {
+        let (x, y) = cfg.origin;
+        let (w, h) = cfg.size;
+        let (lw, lh) = cfg.luma_size;
+        let (sub_x, sub_y) = cfg.sub;
+        if sub_x == 0 && sub_y == 0 {
+            downsample_edge(luma, cfg, out, 0, w);
             return;
         }
-        for (r, dst_row) in out.chunks_exact_mut(w).enumerate() {
-            let row = &luma[(y + r).min(max_y) * luma_stride..];
-            let interior = lw.saturating_sub(x).min(w);
-            let done = interior / 16 * 16;
-            if done > 0 {
-                for (s, d) in row[x..x + done]
-                    .as_chunks::<16>()
-                    .0
-                    .iter()
-                    .zip(dst_row[..done].as_chunks_mut::<16>().0)
-                {
-                    ((T::lanes(simd, s) << 3).cast_signed() - avg16).store_array(d);
-                }
-            }
-            for (c, slot) in dst_row[done..].iter_mut().enumerate() {
-                let rx = (x + done + c).min(max_x);
-                *slot = ((i32::from(row[rx].to_u16()) << 3) - cfg.average_q3) as i16;
-            }
-        }
-        return;
-    }
-    let avg8 = i16x8::splat(simd, cfg.average_q3 as i16);
-    for c in (0..w).step_by(8) {
-        let strip_w = (w - c).min(8);
-        let lx0 = 2 * (x + c);
-        if sub_x == 1 && ((strip_w == 8 && lx0 + 16 <= lw) || (strip_w == 4 && lx0 + 8 <= lw)) {
-            let clamp_mask = u16x8::load_array(
-                simd,
-                core::array::from_fn(|k| u16::from(c + k == 0 || (x + c + k).is_multiple_of(32))),
-            )
-            .simd_ne(0);
-            let load_triple = {
-                #[inline(always)]
-                |ry: usize| -> [u16x8<S>; 3] {
-                    let row = &luma[ry * luma_stride..];
-                    let lo = load8(simd, &row[lx0..]);
-                    let hi = if strip_w == 8 {
-                        load8(simd, &row[lx0 + 8..])
+        let max_y = lh.saturating_sub(1);
+        let avg8 = i16x8::splat(simd, cfg.average_q3 as i16);
+        for c in (0..w).step_by(8) {
+            let strip_w = (w - c).min(8);
+            let lx0 = 2 * (x + c);
+            if sub_x == 1 && ((strip_w == 8 && lx0 + 16 <= lw) || (strip_w == 4 && lx0 + 8 <= lw)) {
+                let clamp_mask = u16x8::load_array(
+                    simd,
+                    core::array::from_fn(|k| {
+                        u16::from(c + k == 0 || (x + c + k).is_multiple_of(32))
+                    }),
+                )
+                .simd_ne(0);
+                let load_triple =
+                    |ry: usize| load_luma_triple(simd, luma, ry, lx0, strip_w, clamp_mask);
+                let [upper, centre, lower] = CFL_FILTERS_420[cfg.filter];
+                let weights_422 = CFL_FILTERS_422[cfg.filter];
+                let mut prev_row: Option<(usize, [u16x8<S>; 3])> = None;
+                for r in 0..h {
+                    let filtered = if sub_y == 0 {
+                        filter_row_taps(load_triple((y + r).min(max_y)), weights_422)
                     } else {
-                        lo
+                        let ly = (y + r).min(max_y >> 1) << 1;
+                        let clamp_y = r == 0 || ly.is_multiple_of(64);
+                        let ry_up = if clamp_y { ly } else { ly.saturating_sub(1) };
+                        let ry_dn = (ly + 1).min(max_y);
+                        let mid = load_triple(ly);
+                        let above = if ry_up == ly {
+                            mid
+                        } else if let Some((py, cached)) = prev_row
+                            && py == ry_up
+                        {
+                            cached
+                        } else {
+                            load_triple(ry_up)
+                        };
+                        let below = if ry_dn == ly { mid } else { load_triple(ry_dn) };
+                        prev_row = Some((ry_dn, below));
+                        filter_row_taps(above, upper)
+                            + filter_row_taps(mid, centre)
+                            + filter_row_taps(below, lower)
                     };
-                    let (mid, right) = lo.deinterleave(hi);
-                    let edge = u16x8::splat(simd, row[lx0.saturating_sub(1)].to_u16());
-                    let prev = clamp_mask.select(mid, simd.slide_u16x8::<7>(edge, right));
-                    [prev, mid, right]
-                }
-            };
-            let mut store_strip = {
-                #[inline(always)]
-                |r: usize, filtered: u16x8<S>| {
                     let diff = filtered.cast_signed() - avg8;
                     let dst = &mut out[r * w + c..r * w + c + strip_w];
                     if strip_w == 8 {
@@ -639,65 +730,16 @@ fn downsample_luma_diff<S: Simd, T: ReconSample>(
                         dst.copy_from_slice(&diff.as_array()[..4]);
                     }
                 }
-            };
-            if sub_y == 0 {
-                let weights = CFL_FILTERS_422[cfg.filter];
-                for r in 0..h {
-                    let ry = (y + r).min(max_y);
-                    store_strip(r, filter_row_taps(load_triple(ry), weights));
-                }
             } else {
-                let [upper, centre, lower] = CFL_FILTERS_420[cfg.filter];
-                let mut prev_row: Option<(usize, [u16x8<S>; 3])> = None;
-                for r in 0..h {
-                    let ly = (y + r).min(max_y >> 1) << 1;
-                    let clamp_y = r == 0 || ly.is_multiple_of(64);
-                    let ry_up = if clamp_y { ly } else { ly.saturating_sub(1) };
-                    let ry_dn = (ly + 1).min(max_y);
-                    let mid = load_triple(ly);
-                    let above = if ry_up == ly {
-                        mid
-                    } else if let Some((py, cached)) = prev_row
-                        && py == ry_up
-                    {
-                        cached
-                    } else {
-                        load_triple(ry_up)
-                    };
-                    let below = if ry_dn == ly { mid } else { load_triple(ry_dn) };
-                    prev_row = Some((ry_dn, below));
-                    let filtered = filter_row_taps(above, upper)
-                        + filter_row_taps(mid, centre)
-                        + filter_row_taps(below, lower);
-                    store_strip(r, filtered);
-                }
-            }
-        } else {
-            for r in 0..h {
-                let cy = y + r;
-                let ly = cy.min(max_y >> sub_y) << sub_y;
-                let clamp_y = r == 0 || ly.is_multiple_of(64);
-                for col in c..c + strip_w {
-                    let cx = x + col;
-                    let lx = cx.min(max_x >> sub_x) << sub_x;
-                    let clamp_x = col == 0 || lx.is_multiple_of(64);
-                    let q3 = luma_q3_sample(
-                        (luma, luma_stride),
-                        (lw, lh),
-                        (sub_x, sub_y),
-                        cfg.filter,
-                        (cx, cy),
-                        (clamp_x, clamp_y, 0),
-                    );
-                    out[r * w + col] = (q3 - cfg.average_q3) as i16;
-                }
+                downsample_edge(luma, cfg, out, c, strip_w);
             }
         }
-    }
+    });
 }
 
 /// Populates row-major `luma_diff = L_q3 - average_q3`, `u_ac = U - dc_u`, and
 /// `v_ac = V - dc_v` for a chroma transform block.
+#[inline(never)]
 pub(crate) fn prepare_cfl_ac<T: ReconSample>(
     backend: Option<SimdBackend>,
     luma: (&[T], usize),
@@ -710,24 +752,25 @@ pub(crate) fn prepare_cfl_ac<T: ReconSample>(
     if w == 0 || h == 0 || cfg.luma_size.0 == 0 || cfg.luma_size.1 == 0 {
         return;
     }
+    let interior_444 = cfg.sub == (0, 0)
+        && cfg.origin.0 + w <= cfg.luma_size.0
+        && cfg.origin.1 + h <= cfg.luma_size.1;
     super::encode_simd!(backend, simd => {
-        let sub_dc = {
-            #[inline(always)]
-            |src: (&[T], usize), dst: &mut [i16], dc: i32| {
-                let dc_v = i16x16::splat(simd, dc as i16);
-                map_block16(
-                    simd,
-                    src,
-                    dst,
-                    (w, h),
-                    #[inline(always)]
-                    |v, out| (v.cast_signed() - dc_v).store_array(out),
-                );
-            }
-        };
-        sub_dc(u_src, &mut u_ac[..w * h], dc_u);
-        sub_dc(v_src, &mut v_ac[..w * h], dc_v);
-        downsample_luma_diff(simd, luma, cfg, &mut luma_diff[..w * h]);
+        scale_sub_block(simd, u_src, &mut u_ac[..w * h], (w, h), 1, dc_u as i16);
+        scale_sub_block(simd, v_src, &mut v_ac[..w * h], (w, h), 1, dc_v as i16);
+        if interior_444 {
+            let (luma_slice, luma_stride) = luma;
+            scale_sub_block(
+                simd,
+                (&luma_slice[cfg.origin.1 * luma_stride + cfg.origin.0..], luma_stride),
+                &mut luma_diff[..w * h],
+                (w, h),
+                8,
+                cfg.average_q3 as i16,
+            );
+        } else {
+            downsample_luma_diff(simd, luma, cfg, &mut luma_diff[..w * h]);
+        }
     });
 }
 
