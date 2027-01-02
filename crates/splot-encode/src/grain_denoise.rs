@@ -196,17 +196,36 @@ fn denoise_planes<T: ReconSample>(
     prev: Option<[(&[T], usize); 3]>,
     sizes: &[PlaneSize],
     sub: (usize, usize),
+    limits: (f64, f32, f64),
+    cancel: &CancelToken,
+) -> Result<[Vec<T>; 3]> {
+    let prev = prev.filter(|prev| {
+        let Some(&luma_size) = sizes.first() else {
+            return false;
+        };
+        !scene_cut_sad(planes[0].0, prev[0].0, luma_size, limits.2)
+    });
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = backend.and_then(splot_core::simd::SimdBackend::avx512_token) {
+        return denoise_planes_simd(simd, planes, prev, sizes, sub, limits, cancel);
+    }
+    crate::kernels::encode_simd!(backend, simd => {
+        denoise_planes_simd(simd, planes, prev, sizes, sub, limits, cancel)
+    })
+}
+
+#[cold]
+fn denoise_planes_simd<S: Simd, T: ReconSample>(
+    simd: S,
+    planes: [(&[T], usize); 3],
+    prev: Option<[(&[T], usize); 3]>,
+    sizes: &[PlaneSize],
+    sub: (usize, usize),
     (target_var, max_sample, unit): (f64, f32, f64),
     cancel: &CancelToken,
 ) -> Result<[Vec<T>; 3]> {
     let tables = Dct16Tables::cached();
     let mut luma_mvs: Option<(Vec<(isize, isize)>, usize)> = None;
-    let prev = prev.filter(|prev| {
-        let Some(&luma_size) = sizes.first() else {
-            return false;
-        };
-        !scene_cut_sad(planes[0].0, prev[0].0, luma_size, unit)
-    });
     let mut denoised: [Vec<T>; 3] = Default::default();
     let mut temp = Vec::new();
     for (idx, ((out, (samples, _)), &size)) in
@@ -222,7 +241,7 @@ fn denoise_planes<T: ReconSample>(
             && prev_planes[idx].0.len() >= w * h
         {
             let (psd, est_var) =
-                estimate_noise_psd_simd(backend, samples, (w, h), target_var, tables, cancel)?;
+                estimate_noise_psd(simd, samples, w, h, target_var, tables, cancel)?;
             if est_var >= 0.64 * unit * unit {
                 if idx == 0 {
                     let cols = w.div_ceil(BLOCK_SIZE);
@@ -268,8 +287,8 @@ fn denoise_planes<T: ReconSample>(
             (samples, false)
         };
         let cached_psd = has_cached_psd.then_some(&cached_psd_buf);
-        *out = denoise_plane_simd(
-            backend,
+        *out = denoise_plane(
+            simd,
             src,
             size,
             (target_var, max_sample),
@@ -278,42 +297,6 @@ fn denoise_planes<T: ReconSample>(
         )?;
     }
     Ok(denoised)
-}
-
-#[cold]
-fn estimate_noise_psd_simd<T: ReconSample>(
-    backend: Option<splot_core::simd::SimdBackend>,
-    samples: &[T],
-    (width, height): (usize, usize),
-    target_var: f64,
-    tables: &Dct16Tables,
-    cancel: &CancelToken,
-) -> Result<([f32; BLOCK_AREA], f64)> {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(simd) = backend.and_then(splot_core::simd::SimdBackend::avx512_token) {
-        return estimate_noise_psd(simd, samples, width, height, target_var, tables, cancel);
-    }
-    crate::kernels::encode_simd!(backend, simd => {
-        estimate_noise_psd(simd, samples, width, height, target_var, tables, cancel)
-    })
-}
-
-#[cold]
-fn denoise_plane_simd<T: ReconSample>(
-    backend: Option<splot_core::simd::SimdBackend>,
-    samples: &[T],
-    size: PlaneSize,
-    limits: (f64, f32),
-    cached_psd: Option<&[f32; BLOCK_AREA]>,
-    cancel: &CancelToken,
-) -> Result<Vec<T>> {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(simd) = backend.and_then(splot_core::simd::SimdBackend::avx512_token) {
-        return denoise_plane(simd, samples, size, limits, cached_psd, cancel);
-    }
-    crate::kernels::encode_simd!(backend, simd => {
-        denoise_plane(simd, samples, size, limits, cached_psd, cancel)
-    })
 }
 
 /// Returns `true` when strided luma mean absolute difference exceeds `20 * unit`.
