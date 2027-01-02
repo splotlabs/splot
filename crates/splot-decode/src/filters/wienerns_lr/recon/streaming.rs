@@ -5,6 +5,7 @@
 
 use parking_lot::Mutex;
 use splot_core::headers::frame::FrameHeaderCore;
+use splot_core::simd::SimdBackend;
 use splot_recon::PlaneId;
 use std::sync::Arc;
 
@@ -74,10 +75,10 @@ def_fns! {
         v.resize(len, val);
         Ok(v)
     };
-    fn build_cdef_skip(need: bool, raw: Vec<u8>, need_tx: bool, (mi_rows, mi_cols): (usize, usize), start: usize, win_rows: Option<usize>) -> Result<Option<CdefSkipGrid>> => {
+    fn build_cdef_skip(backend: SimdBackend, need: bool, mut raw: Vec<u8>, need_tx: bool, (mi_rows, mi_cols): (usize, usize), start: usize, win_rows: Option<usize>) -> Result<Option<CdefSkipGrid>> => {
         if !need { return Ok(None); }
-        let vals = if need_tx { raw } else { let mut v = raw; for b in &mut v { *b = u8::from((*b & 0x55) == 0); } v };
-        match win_rows { Some(wr) => CdefSkipGrid::from_8x8_window(mi_rows, mi_cols, start, wr, vals), None => CdefSkipGrid::from_8x8(mi_rows, mi_cols, vals) }.map(Some).map_err(|_| lr_pipeline_state_error())
+        if !need_tx { super::super::finalize_cdef_skip_mask(backend, &mut raw); }
+        match win_rows { Some(wr) => CdefSkipGrid::from_8x8_window(mi_rows, mi_cols, start, wr, raw), None => CdefSkipGrid::from_8x8(mi_rows, mi_cols, raw) }.map(Some).map_err(|_| lr_pipeline_state_error())
     };
 }
 
@@ -180,7 +181,7 @@ impl StreamingFilterState {
             }
             Ok(())
         };
-        pub(super) fn snapshot_or_finalized(&self, range: (usize, usize), tile_edges: [bool; 2]) -> Result<StreamSnapshotResult> => {
+        pub(super) fn snapshot_or_finalized(&self, backend: SimdBackend, range: (usize, usize), tile_edges: [bool; 2]) -> Result<StreamSnapshotResult> => {
             if self.finalized.get().is_some() { return Ok(None); }
             let (mi_rows, mi_cols, subsampling, bru_modes, need_cdef_skip, need_tx_skip, skip_slice, per_plane_raw, cdef_grid, ccso_grid, gdf_grid, tx_skip_base, lossless_grid, all_filters) = {
                 let inner = self.inner.lock();
@@ -206,7 +207,7 @@ impl StreamingFilterState {
                     if need_filters { inner.lr_unit_filters.clone() } else { Vec::new() },
                 )
             };
-            let cdef_skip_grid = build_cdef_skip(need_cdef_skip, skip_slice.2, need_tx_skip, (mi_rows, mi_cols), skip_slice.0, Some(skip_slice.1))?;
+            let cdef_skip_grid = build_cdef_skip(backend, need_cdef_skip, skip_slice.2, need_tx_skip, (mi_rows, mi_cols), skip_slice.0, Some(skip_slice.1))?;
             let (mut lr_source_blocks, mut lr_plane_ends) = (Vec::new(), [0usize; 2]);
             for (p, raw_sb) in per_plane_raw.into_iter().enumerate() {
                 let mut sb = final_filters::filter_lr_source_blocks_for_bru(raw_sb, bru_modes.as_deref(), subsampling)?;
@@ -221,14 +222,14 @@ impl StreamingFilterState {
                 lr_source_blocks, lr_plane_ends, lr_unit_filters,
             }))
         };
-        pub(crate) fn finalize(&self, core: &FrameHeaderCore, disable_across: bool, mut full_records: FrameFilterRecords, ccso_grid: Option<Arc<CcsoUnitGrid>>) -> Result<()> => {
+        pub(crate) fn finalize(&self, backend: SimdBackend, core: &FrameHeaderCore, disable_across: bool, mut full_records: FrameFilterRecords, ccso_grid: Option<Arc<CcsoUnitGrid>>) -> Result<()> => {
             let mut inner = self.inner.lock();
             if self.finalized.get().is_some() { return Ok(()); }
             if (inner.need_cdef_skip || inner.need_tx_skip) && inner.populated_tx_skip != inner.mi_rows.checked_mul(inner.mi_cols).ok_or_else(lr_pipeline_state_error)? {
                 return Err(lr_pipeline_state_error());
             }
             let raw_skip = core::mem::take(&mut inner.cdef_skip_raw);
-            let cdef_skip_grid = build_cdef_skip(inner.need_cdef_skip, raw_skip, inner.need_tx_skip, (inner.mi_rows, inner.mi_cols), 0, None)?;
+            let cdef_skip_grid = build_cdef_skip(backend, inner.need_cdef_skip, raw_skip, inner.need_tx_skip, (inner.mi_rows, inner.mi_cols), 0, None)?;
             let mut raw_blocks = Vec::new();
             for pb in &mut inner.lr_plane_blocks { raw_blocks.append(pb); }
             let mut bru_audit = core::mem::take(&mut inner.bru_audit);

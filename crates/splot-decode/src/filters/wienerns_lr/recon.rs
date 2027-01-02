@@ -121,7 +121,7 @@ impl<T: ReconSample> core::ops::DerefMut for OwnedFilterSetup<T> {
 
 impl FilterSinkFields {
     def_fns! {
-        fn build_core(mut self, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, max_sample_fits: bool, stream: Option<Arc<StreamingFilterState>>) -> Result<FilterSetupCore> => {
+        fn build_core(mut self, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, max_sample_fits: bool, source: core::result::Result<Arc<StreamingFilterState>, SimdBackend>) -> Result<FilterSetupCore> => {
             let ((mi_rows, mi_cols), fmt) = ((self.luma_height.div_ceil(MI_SIZE), self.luma_width.div_ceil(MI_SIZE)), self.info.pixel_format());
             let subsampling = (usize::from(fmt.subsampling_x()), usize::from(fmt.subsampling_y()));
             let cdef_strengths = crate::filters::cdef::cdef_frame_strengths(&core, &mut self.filter_records.cdef_strengths).map(|()| core::mem::take(&mut self.filter_records.cdef_strengths));
@@ -130,30 +130,33 @@ impl FilterSinkFields {
             s.lifecycles.clear(); s.lifecycles.resize(s.ranges.len(), StripeLifecycle::Pending);
             let mut cdef_units = self.filter_records.cdef_units.take().unwrap_or_default();
             crate::filters::cdef::fill_cdef_units(&mut cdef_units, cdef_strengths.as_deref().unwrap_or_default(), u32::from(self.bit_depth.bits()) - 8, subsampling);
-            let (lossless_grid, lr_source_blocks, lr_plane_ends, lr_max_block_height, lr_unit_filters, cdef_skip_grid, cdef_grid, ccso_grid, gdf_grid, ccso_config, gdf_active, has_ccso) = if let Some(st) = &stream {
-                let (gdf_active, ccso_config, bru_modes, has_ccso) = st.initial_config(&core, self.bit_depth, self.gdf_reference)?;
-                if bru_modes.is_some() { self.filter_records.bru_modes = bru_modes; }
-                (None, Vec::new(), [0; 2], 0, Vec::new(), None, None, None, None, ccso_config, gdf_active, has_ccso)
-            } else {
-                let lossless_grid = if let Some(g) = self.filter_records.lossless_grid.take() { Some(g) } else if core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) { Some(LosslessBlockGrid::from_deblock_blocks_reusing((mi_rows, mi_cols), &self.filter_records.deblock_blocks, &self.filter_records.chroma_deblock_blocks, core::mem::take(&mut self.filter_records.lossless_cells))?) } else { None };
-                let lr_blocks = core::mem::take(&mut self.filter_records.lr_source_blocks);
-                let lr_blocks = bru_audit::filter_frame((&core, disable_loopfilters_across_tiles), (mi_rows, mi_cols), self.filter_records.bru_modes.as_deref(), self.gdf_grid.as_ref(), subsampling, lr_blocks)?;
-                let (lr_unit_filters, (lr_source_blocks, lr_plane_ends)) = (core::mem::take(&mut self.filter_records.lr_unit_filters), final_filters::lr_source_blocks_by_plane(lr_blocks));
-                let lr_max_block_height = lr_source_blocks.iter().map(|b| b.height).max().unwrap_or(0);
-                let lr = super::lr_uses_tx_skip(&core) && lr_plane_ends[0] > 0 && self.tx_skip_grid.is_none();
-                let rec = &mut self.filter_records;
-                let cdef_skip_grid = if core.cdef_params.as_ref().is_some_and(|c| c.cdef_on_skip_txfm_frame_enable == Some(false)) {
-                    let (grid, tx) = super::derive_cdef_skip_grid(mi_rows, mi_cols, &rec.tx_skip_records, core::mem::take(&mut rec.cdef_skip_grid_values), lr.then(|| core::mem::take(&mut rec.tx_skip_grid_values))).map_err(|_| lr_pipeline_state_error())?;
-                    if tx.is_some() { self.tx_skip_grid = tx; }
-                    Some(grid)
-                } else {
-                    if lr { self.tx_skip_grid = Some(super::derive_wienerns_lr_tx_skip_grid_reusing(mi_rows, mi_cols, &rec.tx_skip_records, core::mem::take(&mut rec.tx_skip_grid_values)).map_err(|_| lr_pipeline_state_error())?); }
-                    None
-                };
-                let ccso_config = self.ccso_grid.as_ref().map(|g| prepare_ccso(&core, g, self.bit_depth, subsampling)).transpose().map_err(|e| ccso_filter_error(&e))?;
-                let gdf_active = crate::filters::gdf::is_active(&core, self.gdf_grid.as_ref(), self.bit_depth, self.gdf_reference)?;
-                let has_ccso = self.ccso_grid.is_some();
-                (lossless_grid, lr_source_blocks, lr_plane_ends, lr_max_block_height, lr_unit_filters, cdef_skip_grid, self.cdef_grid.take(), self.ccso_grid.take(), self.gdf_grid.take(), ccso_config, gdf_active, has_ccso)
+            let (stream, lossless_grid, lr_source_blocks, lr_plane_ends, lr_max_block_height, lr_unit_filters, cdef_skip_grid, cdef_grid, ccso_grid, gdf_grid, ccso_config, gdf_active, has_ccso) = match source {
+                Ok(st) => {
+                    let (gdf_active, ccso_config, bru_modes, has_ccso) = st.initial_config(&core, self.bit_depth, self.gdf_reference)?;
+                    if bru_modes.is_some() { self.filter_records.bru_modes = bru_modes; }
+                    (Some(st), None, Vec::new(), [0; 2], 0, Vec::new(), None, None, None, None, ccso_config, gdf_active, has_ccso)
+                }
+                Err(backend) => {
+                    let lossless_grid = if let Some(g) = self.filter_records.lossless_grid.take() { Some(g) } else if core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) { Some(LosslessBlockGrid::from_deblock_blocks_reusing((mi_rows, mi_cols), &self.filter_records.deblock_blocks, &self.filter_records.chroma_deblock_blocks, core::mem::take(&mut self.filter_records.lossless_cells))?) } else { None };
+                    let lr_blocks = core::mem::take(&mut self.filter_records.lr_source_blocks);
+                    let lr_blocks = bru_audit::filter_frame((&core, disable_loopfilters_across_tiles), (mi_rows, mi_cols), self.filter_records.bru_modes.as_deref(), self.gdf_grid.as_ref(), subsampling, lr_blocks)?;
+                    let (lr_unit_filters, (lr_source_blocks, lr_plane_ends)) = (core::mem::take(&mut self.filter_records.lr_unit_filters), final_filters::lr_source_blocks_by_plane(lr_blocks));
+                    let lr_max_block_height = lr_source_blocks.iter().map(|b| b.height).max().unwrap_or(0);
+                    let lr = super::lr_uses_tx_skip(&core) && lr_plane_ends[0] > 0 && self.tx_skip_grid.is_none();
+                    let rec = &mut self.filter_records;
+                    let cdef_skip_grid = if core.cdef_params.as_ref().is_some_and(|c| c.cdef_on_skip_txfm_frame_enable == Some(false)) {
+                        let (grid, tx) = super::derive_cdef_skip_grid(backend, mi_rows, mi_cols, &rec.tx_skip_records, core::mem::take(&mut rec.cdef_skip_grid_values), lr.then(|| core::mem::take(&mut rec.tx_skip_grid_values))).map_err(|_| lr_pipeline_state_error())?;
+                        if tx.is_some() { self.tx_skip_grid = tx; }
+                        Some(grid)
+                    } else {
+                        if lr { self.tx_skip_grid = Some(super::derive_wienerns_lr_tx_skip_grid_reusing(mi_rows, mi_cols, &rec.tx_skip_records, core::mem::take(&mut rec.tx_skip_grid_values)).map_err(|_| lr_pipeline_state_error())?); }
+                        None
+                    };
+                    let ccso_config = self.ccso_grid.as_ref().map(|g| prepare_ccso(&core, g, self.bit_depth, subsampling)).transpose().map_err(|e| ccso_filter_error(&e))?;
+                    let gdf_active = crate::filters::gdf::is_active(&core, self.gdf_grid.as_ref(), self.bit_depth, self.gdf_reference)?;
+                    let has_ccso = self.ccso_grid.is_some();
+                    (None, lossless_grid, lr_source_blocks, lr_plane_ends, lr_max_block_height, lr_unit_filters, cdef_skip_grid, self.cdef_grid.take(), self.ccso_grid.take(), self.gdf_grid.take(), ccso_config, gdf_active, has_ccso)
+                }
             };
             let mut setup = FilterSetupCore {
                 core, disable_loopfilters_across_tiles, mi_rows, mi_cols, subsampling, bit_depth: self.bit_depth, cfl_ds_filter_index: self.cfl_ds_filter_index,
@@ -202,21 +205,21 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         pub const fn set_cfl_ds_filter_index(&mut self, index: u8) => self.fields.cfl_ds_filter_index = index;
         /// Sets the GDF reference-frame context, or `None` when GDF reference guidance is absent.
         pub const fn set_gdf_reference_context(&mut self, context: Option<GdfReferenceContext>) => self.fields.gdf_reference = context;
-        pub(crate) fn into_owned_filter_setup(self, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, progress: Option<Arc<FrameProgress<T>>>) -> Result<OwnedFilterSetup<T>> => {
+        pub(crate) fn into_owned_filter_setup(self, backend: SimdBackend, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, progress: Option<Arc<FrameProgress<T>>>) -> Result<OwnedFilterSetup<T>> => {
             let fits = T::try_from_u16(self.fields.bit_depth.max_sample()).is_ok();
-            let setup = self.fields.build_core(core, disable_loopfilters_across_tiles, fits, None)?;
+            let setup = self.fields.build_core(core, disable_loopfilters_across_tiles, fits, Err(backend))?;
             let progress = match (progress, self.workspace) { (Some(p), None) => p, (None, Some(w)) => Arc::new(FrameProgress::from_workspace(w, None)?), _ => return Err(lr_pipeline_state_error()) };
             progress.begin(&setup.ranges)?; Ok(OwnedFilterSetup { setup, progress })
         };
         pub(crate) fn into_streamed_filter_setup(self, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, progress: Arc<FrameProgress<T>>, stream: Arc<StreamingFilterState>) -> Result<OwnedFilterSetup<T>> => {
             let fits = T::try_from_u16(self.fields.bit_depth.max_sample()).is_ok();
-            let setup = self.fields.build_core(core, disable_loopfilters_across_tiles, fits, Some(stream))?;
+            let setup = self.fields.build_core(core, disable_loopfilters_across_tiles, fits, Ok(stream))?;
             if self.workspace.is_some() { return Err(lr_pipeline_state_error()); }
             progress.begin(&setup.ranges)?; Ok(OwnedFilterSetup { setup, progress })
         };
         /// Runs the full rolling loop-filter pipeline and returns the filtered frame with recycled records.
         pub(crate) fn into_filtered_frame(self, backend: SimdBackend, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: DeblockQuantDeltas, writer: Option<FrameSlotWriter<T>>, workers: Option<&WorkerPool>) -> FrozenFrame<T> => {
-            let setup = self.into_owned_filter_setup(core, disable_loopfilters_across_tiles, writer.as_ref().map(FrameSlotWriter::progress_handle))?;
+            let setup = self.into_owned_filter_setup(backend, core, disable_loopfilters_across_tiles, writer.as_ref().map(FrameSlotWriter::progress_handle))?;
             OwnedFilterFrontier::start(setup, deblock_quant_deltas, None)?.run(backend, None, workers)?.finish(writer).0
         };
         /// Runs loop restoration alone over post-CDEF/CCSO samples with § 7.20.2 rows from `deblocked`.
@@ -236,7 +239,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             }
             if ext[0].is_none() { return Err(lr_pipeline_state_error()); }
             (core.deblocking_filter_params, core.cdef_params, core.ccso_params, core.gdf_params) = (None, None, None, None);
-            let setup = self.into_owned_filter_setup(Arc::new(core), disable_loopfilters_across_tiles, None)?;
+            let setup = self.into_owned_filter_setup(backend, Arc::new(core), disable_loopfilters_across_tiles, None)?;
             OwnedFilterFrontier::start(setup, DeblockQuantDeltas::default(), None)?.run(backend, Some(ext), workers)?.finish(None).0
         };
     }
@@ -469,7 +472,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         fn run_window(&self, backend: SimdBackend, stripe: usize, (fringes, plan): FilledStripe<T>, external_deblocked: Option<ExternalDeblocked<'_, T>>) -> Result<()> => {
             let range = self.ranges.get(stripe).copied().ok_or_else(lr_pipeline_state_error)?;
             let (snap, plan) = if let Some(plan) = plan { (None, plan) } else {
-                let snap = match &self.stream { Some(s) => s.snapshot_or_finalized(range, self.tile_row_fringes(range))?, None => None };
+                let snap = match &self.stream { Some(s) => s.snapshot_or_finalized(backend, range, self.tile_row_fringes(range))?, None => None };
                 let plan = self.stripe_plan_with(&self.resolved_grids(snap.as_ref()), range, snap.is_some());
                 (snap, plan)
             };

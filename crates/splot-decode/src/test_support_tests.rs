@@ -24,6 +24,15 @@ pub(crate) fn frame_digest<T: ReconSample>(frame: &DecodedFrame<T>) -> String {
 pub(crate) fn test_backend() -> splot_core::simd::SimdBackend {
     splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).expect("auto backend")
 }
+pub(crate) fn test_backends() -> Vec<splot_core::simd::SimdBackend> {
+    let mut out = vec![test_backend()];
+    if let Ok(sse2) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Sse2)
+        && sse2.kind() != out[0].kind()
+    {
+        out.push(sse2);
+    }
+    out
+}
 macro_rules! with_auto_backend {
     ($backend:ident => $body:expr) => {{
         let $backend = crate::test_support::test_backend();

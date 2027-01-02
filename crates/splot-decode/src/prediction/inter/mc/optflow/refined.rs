@@ -77,7 +77,8 @@ mc_fns! {
             }
             let deltas = splot_recon::derive_optflow_mv_deltas_into_with(backend, [&*p0, &*p1], [0; 2], w, [w, h], size, bd, distances, optflow)?;
             cells.clear();
-            cells.extend(deltas.iter().map(|&d| MotionCell::from_optflow(cands, d)));
+            cells.reserve(deltas.len());
+            map_optflow_cells(backend, cands, deltas, |_, c| cells.push(c));
             (*columns, *unit_size) = (w / size, size);
             *fullpel_runs = fullpel_run_pairs(cells, *columns);
             return Ok(());
@@ -114,16 +115,28 @@ mc_fns! {
                     deltas_of!(scratch_buf(&mut search_buf.samples).each_ref().map(|a| &a[..]), starts, stride)
                 };
                 let ucols = uw / 8;
-                for (i, &d) in deltas.iter().enumerate() {
-                    if let Some(c) = cells.get_mut((y / 8 + i / ucols) * *columns + x / 8 + i % ucols) {
-                        *c = MotionCell::from_optflow(mvs, d);
-                    }
-                }
+                map_optflow_cells(backend, mvs, deltas, |i, c| {
+                    if let Some(slot) = cells.get_mut((y / 8 + i / ucols) * *columns + x / 8 + i % ucols) { *slot = c; }
+                });
             }
         }
         *fullpel_runs = fullpel_run_pairs(cells, *columns);
         Ok(())
     };
+    fn map_optflow_cells(backend: SimdBackend, base_mvs: [MotionVector; 2], deltas: &[[[i32; 2]; 2]], mut emit: impl FnMut(usize, MotionCell)) => splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
+        let b4 = i32x4::simd_from(simd, [base_mvs[0].row, base_mvs[0].col, base_mvs[1].row, base_mvs[1].col]) << 1;
+        let (b8, lo8, hi8) = (simd.combine_i32x4(b4, b4), i32x8::splat(simd, -(1 << 17)), i32x8::splat(simd, (1 << 17) - 1));
+        let mk = |v: i32x4<_>| { let [a, b, c, d] = v.to_array(); MotionCell { base_mvs, mvs: [[a, b], [c, d]] } };
+        let (pairs, rem) = deltas.as_chunks::<2>();
+        for (p, pair) in pairs.iter().enumerate() {
+            let (c0, c1) = simd.split_i32x8((b8 + i32x8::from_slice(simd, pair.as_flattened().as_flattened())).max(lo8).min(hi8));
+            emit(2 * p, mk(c0));
+            emit(2 * p + 1, mk(c1));
+        }
+        if let Some(&d) = rem.first() {
+            emit(2 * pairs.len(), mk((b4 + i32x4::from_slice(simd, d.as_flattened())).max(i32x4::splat(simd, -(1 << 17))).min(i32x4::splat(simd, (1 << 17) - 1))));
+        }
+    }));
 
     pub(crate) fn predict_refined_block[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, units: &mut RefinedUnits, offset: ByteOffset) -> Result<()> => {
         let CompoundBlend::Average { implicit_mask, cwp_weight } = block.blend else {
@@ -189,6 +202,74 @@ mod tests {
                 assert_eq!(units.temporal_mvs_at_luma_offset(simd, x, y), Ok(expected));
                 assert!(units.temporal_mvs_at_luma_offset(simd, 4 * columns, y).is_err());
             });
+        }
+    }
+
+    #[test]
+    fn map_optflow_cells_matches_scalar_oracle() {
+        let bases = [
+            [MotionVector::ZERO; 2],
+            [
+                MotionVector {
+                    row: 1 << 16,
+                    col: -(1 << 16),
+                },
+                MotionVector {
+                    row: -32768,
+                    col: 32767,
+                },
+            ],
+            [
+                MotionVector {
+                    row: -50000,
+                    col: 40000,
+                },
+                MotionVector {
+                    row: 65535,
+                    col: -65535,
+                },
+            ],
+        ];
+        let vals = [
+            0i32,
+            1,
+            -1,
+            16,
+            -16,
+            1 << 17,
+            -(1 << 17),
+            1 << 18,
+            -(1 << 18),
+            i32::from(i16::MIN),
+            i32::from(i16::MAX),
+        ];
+        let mut got = Vec::new();
+        for backend in crate::test_support::test_backends() {
+            for base in bases {
+                for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
+                    let deltas: Vec<[[i32; 2]; 2]> = (0..len)
+                        .map(|i| {
+                            [
+                                [vals[i % vals.len()], vals[(i * 3 + 1) % vals.len()]],
+                                [
+                                    vals[(i * 5 + 2) % vals.len()],
+                                    vals[(i * 7 + 3) % vals.len()],
+                                ],
+                            ]
+                        })
+                        .collect();
+                    got.clear();
+                    map_optflow_cells(backend, base, &deltas, |i, c| {
+                        assert_eq!(i, got.len());
+                        got.push(c);
+                    });
+                    let want: Vec<_> = deltas
+                        .iter()
+                        .map(|&d| MotionCell::from_optflow(base, d))
+                        .collect();
+                    assert_eq!(got, want, "len={len} base={base:?}");
+                }
+            }
         }
     }
 }

@@ -699,4 +699,61 @@ test_fns! {
         let mut ob = OwnedTrajectoryBand::new(8, 2, 1, 1, 1, 1, 8, None, &mut scratch).unwrap();
         assert_eq!((ob.as_band().row_cell(1, 0), ob.as_band().row_cell(2, 0)), (0, usize::MAX / 2));
     }
+
+    fn tip_row_projection_and_bounds_match_scalar_oracle() {
+        let mk_field = |vals: &[i16]| {
+            let mut f = ProjectedTemporalMotionField::new(14, 22).unwrap();
+            for y8 in 0..f.height8 {
+                for x8 in 0..f.width8 {
+                    let idx = y8 * f.width8 + x8;
+                    let (r, c) = (i32::from(vals[idx % vals.len()]), i32::from(vals[(idx * 5 + 3) % vals.len()]));
+                    f.set(y8, x8, mv(r, c), 3, idx % 4 != 1);
+                }
+            }
+            f
+        };
+        let wide_field = mk_field(&[i16::MIN, -REFMVS_LIMIT as i16, -257, -1, 0, 1, 257, REFMVS_LIMIT as i16, i16::MAX]);
+        let ref_field = mk_field(&[-REFMVS_LIMIT as i16, -1024, -257, -1, 0, 1, 257, 1024, REFMVS_LIMIT as i16]);
+        let cases = [
+            (&wide_field, tip_pair(0, 1, 1, -2, 3)),
+            (&wide_field, tip_pair(0, 1, 7, -5, 11)),
+            (&ref_field, tip_pair(0, 1, -31, 31, 1)),
+        ];
+        let bases = [MotionVector::ZERO, mv(MV_LIMIT, -MV_LIMIT), mv(-MV_LIMIT, MV_LIMIT), mv(32767, -32768)];
+        let mut got = Vec::new();
+        for backend in crate::test_support::test_backends() {
+            for &(field, pair) in &cases {
+                let ctx = TemporalMvContext { field: field.clone(), tip: Some(tip_projection(pair)), ..TemporalMvContext::empty() };
+                let ctx = &ctx;
+                for base in bases {
+                    for step in [1usize, 2] {
+                        for cols in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
+                            for x8 in [0usize, 1, 6, 9, 10, 20] {
+                                for rows in [0usize, 1, 2, 4] {
+                                    got.clear();
+                                    assert_eq!(ctx.project_tip_block_into(backend, &mut got, (1, x8), (rows, cols, step), base), Some(()));
+                                    let want: Vec<_> = (0..rows)
+                                        .flat_map(|r| (0..cols).map(move |c| ctx.tip_candidate(1 + r * step, x8 + c * step, base).unwrap()))
+                                        .collect();
+                                    assert_eq!(got, want, "step={step} cols={cols} x8={x8} rows={rows}");
+                                }
+                                let want_bounds = (
+                                    (cols > 0).then(|| ctx.tip_candidate(2, x8, base).unwrap()),
+                                    (0..cols).fold([0i32; 2], |acc, c| {
+                                        let m = ctx.tip_candidate(2, x8 + c * step, base).unwrap();
+                                        [acc[0].max(m[0].row), acc[1].max(m[1].row)]
+                                    }),
+                                );
+                                assert_eq!(ctx.tip_row_bounds(backend, 2, x8, cols, step, base), Some(want_bounds));
+                            }
+                        }
+                    }
+                }
+            }
+            let empty = TemporalMvContext::empty();
+            assert_eq!(empty.project_tip_block_into(backend, &mut got, (0, 0), (0, 4, 1), MotionVector::ZERO), Some(()));
+            assert_eq!(empty.project_tip_block_into(backend, &mut got, (0, 0), (1, 4, 1), MotionVector::ZERO), None);
+            assert_eq!(empty.tip_row_bounds(backend, 0, 0, 4, 1, MotionVector::ZERO), None);
+        }
+    }
 }

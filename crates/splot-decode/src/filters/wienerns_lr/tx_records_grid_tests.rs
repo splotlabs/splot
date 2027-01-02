@@ -106,8 +106,9 @@ fn tx_skip_and_cdef_skip_grids_reuse_clamp_and_reject_conflicts() {
     let ret = retention(1, 2, &[rec(0, 0, 1, 1, true, false), rec(0, 1, 1, 1, false, false)]).unwrap();
     assert_eq!((lookup(&ret, 0, 0), lookup(&ret, 0, 1)), (1, 0));
 
-    let cdef = |rows, cols, records: &[WienerNsLrTxSkipTransformRecord]| derive_cdef_skip_grid(rows, cols, records, Vec::new(), None).map(|p| p.0);
-    let both = |rows, cols, records: &[WienerNsLrTxSkipTransformRecord]| derive_cdef_skip_grid(rows, cols, records, Vec::new(), Some(vec![7]));
+    let be = crate::test_support::test_backend();
+    let cdef = |rows, cols, records: &[WienerNsLrTxSkipTransformRecord]| derive_cdef_skip_grid(be, rows, cols, records, Vec::new(), None).map(|p| p.0);
+    let both = |rows, cols, records: &[WienerNsLrTxSkipTransformRecord]| derive_cdef_skip_grid(be, rows, cols, records, Vec::new(), Some(vec![7]));
     let mixed = [rec(0, 0, 1, 2, true, false), rec(0, 2, 1, 1, false, true), rec(1, 0, 1, 3, false, true)];
     assert_eq!(cdef(2, 3, &mixed).unwrap(), crate::filters::cdef::CdefSkipGrid::from_8x8(2, 3, vec![0, 0]).unwrap());
     let over = [rec(0, 0, 2, 2, true, false), rec(2, 0, 3, 2, false, true)];
@@ -144,5 +145,27 @@ fn tx_skip_and_cdef_skip_grids_reuse_clamp_and_reject_conflicts() {
     let skip_recs: Vec<_> = split.iter().enumerate().map(|(i, r)| rec(r.row as u16, r.col as u16, r.rows as u8, r.cols as u8, false, i != 0)).collect();
     let grid = retention(8, 8, &skip_recs).unwrap();
     assert_eq!((0..8).map(|r| lookup(&grid, r, 0)).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 1, 1]);
+}
+
+#[test]
+fn skip_grid_simd_helpers_match_scalar_oracle() {
+    let lens = [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 256];
+    for backend in crate::test_support::test_backends() {
+        for &len in &lens {
+            for pat in 0u8..4 {
+                let src: Vec<u8> = (0..len).map(|i| match pat {
+                    0 => i as u8,
+                    1 => if i & 1 == 0 { 0 } else { u8::MAX },
+                    2 => if i & 1 == 0 { 0x55 } else { 0xAA },
+                    _ => [0, 1, 2, 0x54, 0xAA, 0xFF][i % 6],
+                }).collect();
+                let (mut clamped, mut mask) = (src.clone(), src.clone());
+                super::super::clamp_skip_grid_ones(backend, &mut clamped);
+                super::super::finalize_cdef_skip_mask(backend, &mut mask);
+                assert_eq!(clamped, src.iter().map(|&v| v.min(1)).collect::<Vec<_>>(), "clamp len={len} pat={pat}");
+                assert_eq!(mask, src.iter().map(|&v| u8::from((v & 0x55) == 0)).collect::<Vec<_>>(), "mask len={len} pat={pat}");
+            }
+        }
+    }
 }
 }

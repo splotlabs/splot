@@ -167,4 +167,31 @@ fn painted_sub_pu_edges_match_the_scalar_decision() {
     }
     assert!(inner.iter().all(|&count| count > 0));
 }
+
+#[test]
+fn mark_sub_pus_fixed_and_odd_widths_match_scalar_oracle() {
+    let tx64 = (0..TX_WIDTH.len()).find(|&t| (TX_WIDTH[t], TX_HEIGHT[t]) == (64, 64)).unwrap() as u8;
+    let mut facts = PlaneFacts::default();
+    for width in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16] {
+        for &(sw, sh) in &[(4usize, 4usize), (8, 8), (16, 8), (8, 16)] {
+            let extent = (width, width);
+            facts.reset(extent, splot_recon::PlaneId::Y).unwrap();
+            let block = DeblockBlock {
+                r: 0, c: 0, n4w: 16, n4h: 16, tx: tx64, flags: DeblockBlock::flags(Some(false), false),
+                qindex: 32, prediction: DeblockPredictionUnit::new(0, 0), sub_pu_size: Some(DeblockSubPuSize::new(sw, sh)),
+            };
+            facts.paint_records(core::slice::from_ref(&block), extent, (0, 0), true);
+            let exp_w = sw.ilog2() as u16 - 1;
+            let exp_h = sh.ilog2() as u16 - 1;
+            for r in 0..width {
+                let row = facts.row(r, 0, width).unwrap()[0];
+                for (c, &cell) in row.iter().enumerate() {
+                    assert_eq!(cell & 0x3f, exp_w | (exp_h << 3), "w={width} sub=({sw},{sh}) ({r},{c})");
+                    assert_eq!(cell & SUB_V != 0, c > 0 && (c * MI_SIZE) & (sw - 1) == 0);
+                    assert_eq!(cell & SUB_H != 0, r > 0 && (r * MI_SIZE) & (sh - 1) == 0);
+                }
+            }
+        }
+    }
+}
 }

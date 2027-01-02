@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use fearless_simd::{Simd, f32x4, i32x4, prelude::*, u8x16, u32x4};
+use fearless_simd::{Simd, f32x4, i32x4, i32x8, prelude::*, u8x16, u32x4};
 use splot_core::headers::frame::{RESTRICTED_ORDER_HINT, ReferenceOrder, ReferenceOrderEntry};
 use splot_core::simd::SimdBackend;
 use splot_recon::math::round2_signed;
@@ -18,7 +18,8 @@ use band_plan::{
     BandedTemporalContext, ScheduledTemporalProjection, TemporalBandSlot, TrajectoryView,
 };
 use scan::{
-    ChunkLanes, ProjectionTarget, TARGETS, project_component, project_temporal_motion_field,
+    ChunkLanes, ProjectionTarget, TARGETS, project_component, project_i32x8,
+    project_temporal_motion_field,
 };
 use selection::projection_queue;
 use tip_field::{fill_temporal_sampling_gaps, prepare_tip_field};
@@ -141,27 +142,10 @@ impl Default for TemporalMotionStorage {
 
 impl PartialEq for TemporalMotionField {
     fn eq(&self, o: &Self) -> bool {
-        (
-            self.width8,
-            self.height8,
-            self.band_rows8,
-            &self.storage,
-            self.is_inter,
-            self.is_switch,
-            self.frame_size,
-            &self.ref_order_hints,
-            &self.spare_bands,
-        ) == (
-            o.width8,
-            o.height8,
-            o.band_rows8,
-            &o.storage,
-            o.is_inter,
-            o.is_switch,
-            o.frame_size,
-            &o.ref_order_hints,
-            &o.spare_bands,
-        )
+        self.layout() == o.layout()
+            && self.metadata() == o.metadata()
+            && self.storage == o.storage
+            && self.spare_bands == o.spare_bands
     }
 }
 impl Eq for TemporalMotionField {}
@@ -644,17 +628,59 @@ impl TemporalMvContext {
         };
         pub(crate) fn order_hint_mv_context(&self) -> OrderHintMvContext<'_> => OrderHintMvContext::new(self.current_order_hint, &self.ref_order_hints, self.restricted_refs);
         pub(crate) fn tip_references(&self) -> Option<TipReferencePair> => self.tip.map(|(r, _)| r);
-        pub(crate) fn tip_candidate(&self, y8: usize, x8: usize, base_mv: MotionVector) -> Option<[MotionVector; 2]> => self.tip_candidate_row(y8, base_mv)?(x8);
-        pub(crate) fn tip_candidate_row(&self, y8: usize, base_mv: MotionVector) -> Option<impl Fn(usize) -> Option<[MotionVector; 2]> + '_> => {
+        fn tip_row_slice(&self, y8: usize) -> Option<([i32; 2], &[ProjectedTemporalMotionCell], usize)> => {
             let (_, scales) = self.tip?;
             let y8 = y8.min(self.field.height8.saturating_sub(1));
             let row = match &self.banded { Some(b) => b.row(y8), None => self.field.row(y8) }?;
-            let last = self.field.width8.saturating_sub(1);
-            Some(move |x8: usize| {
-                let cell = row.get(x8.min(last))?;
-                let proj = unpack_projected(*cell).map_or([[0; 2]; 2], |(mv, _)| scales.map(|scale| [mv.row, mv.col].map(|v| project_component(v, scale).clamp(-MV_LIMIT, MV_LIMIT))));
-                Some(proj.map(|[row, col]| MotionVector { row: (row + base_mv.row).clamp(-MV_LIMIT, MV_LIMIT), col: (col + base_mv.col).clamp(-MV_LIMIT, MV_LIMIT) }))
+            Some((scales, row, self.field.width8.saturating_sub(1)))
+        };
+        pub(crate) fn tip_candidate(&self, y8: usize, x8: usize, base_mv: MotionVector) -> Option<[MotionVector; 2]> => {
+            let (scales, row, last) = self.tip_row_slice(y8)?;
+            let proj = unpack_projected(*row.get(x8.min(last))?).map_or([[0; 2]; 2], |(mv, _)| scales.map(|scale| [mv.row, mv.col].map(|v| project_component(v, scale).clamp(-MV_LIMIT, MV_LIMIT))));
+            Some(proj.map(|[row, col]| MotionVector { row: (row + base_mv.row).clamp(-MV_LIMIT, MV_LIMIT), col: (col + base_mv.col).clamp(-MV_LIMIT, MV_LIMIT) }))
+        };
+        fn for_each_tip_4(&self, backend: SimdBackend, (y8, x8): (usize, usize), (rows, cols, step): (usize, usize, usize), base_mv: MotionVector, mut sink: impl FnMut(usize, usize, [[i32; 4]; 4])) -> Option<()> => {
+            if rows == 0 { return Some(()); }
+            let (_, scales) = self.tip?;
+            splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
+                let (scales_v, base_v) = (scales.map(|s| i32x8::splat(simd, s)), simd.combine_i32x4(i32x4::splat(simd, base_mv.row), i32x4::splat(simd, base_mv.col)));
+                let (zero8, neg_lim, pos_lim, valid_bit) = (i32x8::splat(simd, 0), i32x8::splat(simd, -MV_LIMIT), i32x8::splat(simd, MV_LIMIT), i32x8::splat(simd, PROJECTED_VALID));
+                for r in 0..rows {
+                    let (_, row, last) = self.tip_row_slice(y8.saturating_add(r.saturating_mul(step)))?;
+                    if cols > 0 && last >= row.len() { return None; }
+                    for col in (0..cols).step_by(4) {
+                        let (count, x) = ((cols - col).min(4), x8.saturating_add(col.saturating_mul(step)));
+                        let (packed, head) = if step == 1 && count == 4 && last >= 3 && x <= last - 3 {
+                            let flat = row[x..x + 4].as_flattened();
+                            let (lo, hi) = (i32x4::from_slice(simd, &flat[..4]), i32x4::from_slice(simd, &flat[4..]));
+                            (lo.unzip_low(hi), lo.unzip_high(hi))
+                        } else {
+                            let (mut p, mut h) = ([0i32; 4], [0i32; 4]);
+                            for i in 0..4 { let c = row[x.saturating_add(i.min(count - 1).saturating_mul(step)).min(last)]; (p[i], h[i]) = (c[0], c[1]); }
+                            (i32x4::simd_from(simd, p), i32x4::simd_from(simd, h))
+                        };
+                        let valid = (simd.combine_i32x4(head, head) & valid_bit).simd_ne(zero8);
+                        let mv_rc = simd.combine_i32x4((packed << 16) >> 16, packed >> 16);
+                        let proj = |s| (valid.select(project_i32x8(mv_rc, s).max(neg_lim).min(pos_lim), zero8) + base_v).max(neg_lim).min(pos_lim);
+                        let ((r0, c0), (r1, c1)) = (simd.split_i32x8(proj(scales_v[0])), simd.split_i32x8(proj(scales_v[1])));
+                        sink(col, count, [r0, c0, r1, c1].map(SimdBase::to_array));
+                    }
+                }
+                Some(())
+            }))
+        };
+        pub(crate) fn project_tip_block_into(&self, backend: SimdBackend, out: &mut Vec<[MotionVector; 2]>, origin: (usize, usize), dims: (usize, usize, usize), base_mv: MotionVector) -> Option<()> => {
+            self.for_each_tip_4(backend, origin, dims, base_mv, |_, count, [r0, c0, r1, c1]| {
+                for i in 0..count { out.push([MotionVector { row: r0[i], col: c0[i] }, MotionVector { row: r1[i], col: c1[i] }]); }
             })
+        };
+        pub(crate) fn tip_row_bounds(&self, backend: SimdBackend, y8: usize, x8: usize, cols: usize, step: usize, base_mv: MotionVector) -> Option<(Option<[MotionVector; 2]>, [i32; 2])> => {
+            let (mut first, mut max) = (None, [0i32; 2]);
+            self.for_each_tip_4(backend, (y8, x8), (1, cols, step), base_mv, |col, _, [r0, c0, r1, c1]| {
+                if col == 0 { first = Some([MotionVector { row: r0[0], col: c0[0] }, MotionVector { row: r1[0], col: c1[0] }]); }
+                max = [r0.into_iter().fold(max[0], i32::max), r1.into_iter().fold(max[1], i32::max)];
+            })?;
+            Some((first, max))
         };
         /// Both motion vectors the TIP `leaf` predicts with in the unit that holds `at`.
         pub(super) fn tip_spatial_mvs(&self, grid: &NeighbourMvGrid, at: (i32, i32), leaf: &LeafRecord) -> Option<[MotionVector; 2]> => {
@@ -862,13 +888,9 @@ fms_fns! {
 
     fn tip_projection(r: TipReferencePair) -> (TipReferencePair, [i32; 2]) => (r, [clamped_tmvp_factor(r.past_offset, r.ref_offset), clamped_tmvp_factor(r.future_offset, r.ref_offset)]);
 
-    fn list_ref_order_hint(hints: &[Option<u32>], restricted: u8, index: usize) -> Option<CompoundOrderHint> => {
-        if u32::try_from(index).ok().and_then(|i| restricted.checked_shr(i)).is_some_and(|b| b & 1 != 0) {
-            Some(CompoundOrderHint::Restricted)
-        } else {
-            hints.get(index).copied().flatten().map(CompoundOrderHint::reference)
-        }
-    };
+    fn list_ref_order_hint(hints: &[Option<u32>], restricted: u8, index: usize) -> Option<CompoundOrderHint> =>
+        if u32::try_from(index).ok().and_then(|i| restricted.checked_shr(i)).is_some_and(|b| b & 1 != 0) { Some(CompoundOrderHint::Restricted) }
+        else { hints.get(index).copied().flatten().map(CompoundOrderHint::reference) };
 
     fn reference_order_hint(slot: u32, ref_state: &splot_core::headers::frame::ReferenceHeaderState) -> Option<u32> => ref_state.valid_facts(slot as usize).map(|f| f.order_hint).filter(|&h| h != RESTRICTED_ORDER_HINT);
 
@@ -914,9 +936,7 @@ fms_fns! {
     };
 
     fn run_band_projections(backend: splot_core::simd::SimdBackend, prepared: &[Option<PreparedTemporalProjection<'_>>], config: TemporalProjectionConfig, trajectories: Option<&mut TrajectoryState>, field: &mut ProjectedTemporalMotionField) -> crate::Result<()> => {
-        if prepared.iter().flatten().next().is_none() {
-            return Ok(());
-        }
+        if prepared.iter().flatten().next().is_none() { return Ok(()); }
         let (band_rows, mut lanes) = (projection_band_rows(field.height8, config), None);
         let mut trajectory = trajectories.and_then(|s| s.grids(band_rows));
         for mut band in field.bands(band_rows) {

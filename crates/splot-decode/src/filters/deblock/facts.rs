@@ -95,11 +95,25 @@ impl PlaneFacts {
             let (height, mark_row) = axis(codes >> 3, (size.height() >> sub_y).max(1), y, rows.start, SUB_H);
             let mut set = [0u16; 16];
             for (set, col) in set.iter_mut().zip(cols.clone()) { *set = width | height << 3 | mark_col(col); }
+            match cols.len() {
+                1 => self.mark_sub_pus_rows::<1>(rows, cols.start, &set, mark_row), 2 => self.mark_sub_pus_rows::<2>(rows, cols.start, &set, mark_row),
+                4 => self.mark_sub_pus_rows::<4>(rows, cols.start, &set, mark_row), 8 => self.mark_sub_pus_rows::<8>(rows, cols.start, &set, mark_row),
+                16 => self.mark_sub_pus_rows::<16>(rows, cols.start, &set, mark_row),
+                len => for row in rows.clone() {
+                    let Some(cells) = self.info.get_mut(row * self.stride + cols.start..row * self.stride + cols.start + len) else { return; };
+                    let edge = mark_row(row);
+                    for (cell, &s) in cells.iter_mut().zip(&set) { *cell = (*cell & !0x3f) | s | edge; }
+                },
+            }
+        };
+        #[inline(always)]
+        fn mark_sub_pus_rows[const N: usize](&mut self, rows: &Range<usize>, col_start: usize, set: &[u16; 16], mark_row: impl Fn(usize) -> u16) => {
+            let (Some(last), set_n) = (self.info.len().checked_sub(N), core::array::from_fn::<_, N, _>(|i| set[i])) else { return; };
             for row in rows.clone() {
-                let at = row * self.stride + cols.start;
-                let Some(cells) = self.info.get_mut(at..at + cols.len()) else { return; };
-                let edge = mark_row(row);
-                for (cell, set) in cells.iter_mut().zip(&set) { *cell = *cell & !0x3f | set | edge; }
+                let at = row * self.stride + col_start;
+                if at > last { return; }
+                let (mask, dst) = (set_n.map(|s| s | mark_row(row)), &mut self.info[at..at + N]);
+                for i in 0..N { dst[i] = (dst[i] & !0x3f) | mask[i]; }
             }
         };
         #[inline(always)]
