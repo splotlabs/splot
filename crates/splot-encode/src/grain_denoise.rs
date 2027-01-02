@@ -214,14 +214,15 @@ fn denoise_planes<T: ReconSample>(
     {
         cancel.check()?;
         let (w, h) = (size.width(), size.height());
-        let src = if let Some(prev_planes) = prev
+        let mut cached_psd_buf = [0.0f32; BLOCK_AREA];
+        let (src, has_cached_psd) = if let Some(prev_planes) = prev
             && w >= BLOCK_SIZE
             && h >= BLOCK_SIZE
             && samples.len() >= w * h
             && prev_planes[idx].0.len() >= w * h
         {
-            let est_var =
-                estimate_noise_variance(backend, samples, (w, h), target_var, tables, cancel)?;
+            let (psd, est_var) =
+                estimate_noise_psd_simd(backend, samples, (w, h), target_var, tables, cancel)?;
             if est_var >= 0.64 * unit * unit {
                 if idx == 0 {
                     let cols = w.div_ceil(BLOCK_SIZE);
@@ -254,36 +255,46 @@ fn denoise_planes<T: ReconSample>(
                     temp.clear();
                 }
                 if temp.is_empty() {
-                    samples
+                    cached_psd_buf = psd;
+                    (samples, true)
                 } else {
-                    temp.as_slice()
+                    (temp.as_slice(), false)
                 }
             } else {
-                samples
+                cached_psd_buf = psd;
+                (samples, true)
             }
         } else {
-            samples
+            (samples, false)
         };
-        *out = denoise_plane_simd(backend, src, size, (target_var, max_sample), cancel)?;
+        let cached_psd = has_cached_psd.then_some(&cached_psd_buf);
+        *out = denoise_plane_simd(
+            backend,
+            src,
+            size,
+            (target_var, max_sample),
+            cached_psd,
+            cancel,
+        )?;
     }
     Ok(denoised)
 }
 
 #[cold]
-fn estimate_noise_variance<T: ReconSample>(
+fn estimate_noise_psd_simd<T: ReconSample>(
     backend: Option<splot_core::simd::SimdBackend>,
     samples: &[T],
     (width, height): (usize, usize),
     target_var: f64,
     tables: &Dct16Tables,
     cancel: &CancelToken,
-) -> Result<f64> {
+) -> Result<([f32; BLOCK_AREA], f64)> {
     #[cfg(target_arch = "x86_64")]
     if let Some(simd) = backend.and_then(splot_core::simd::SimdBackend::avx512_token) {
-        return Ok(estimate_noise_psd(simd, samples, width, height, target_var, tables, cancel)?.1);
+        return estimate_noise_psd(simd, samples, width, height, target_var, tables, cancel);
     }
     crate::kernels::encode_simd!(backend, simd => {
-        Ok(estimate_noise_psd(simd, samples, width, height, target_var, tables, cancel)?.1)
+        estimate_noise_psd(simd, samples, width, height, target_var, tables, cancel)
     })
 }
 
@@ -293,14 +304,15 @@ fn denoise_plane_simd<T: ReconSample>(
     samples: &[T],
     size: PlaneSize,
     limits: (f64, f32),
+    cached_psd: Option<&[f32; BLOCK_AREA]>,
     cancel: &CancelToken,
 ) -> Result<Vec<T>> {
     #[cfg(target_arch = "x86_64")]
     if let Some(simd) = backend.and_then(splot_core::simd::SimdBackend::avx512_token) {
-        return denoise_plane(simd, samples, size, limits, cancel);
+        return denoise_plane(simd, samples, size, limits, cached_psd, cancel);
     }
     crate::kernels::encode_simd!(backend, simd => {
-        denoise_plane(simd, samples, size, limits, cancel)
+        denoise_plane(simd, samples, size, limits, cached_psd, cancel)
     })
 }
 
@@ -323,7 +335,8 @@ fn scene_cut_sad<T: ReconSample>(cur: &[T], prev: &[T], size: PlaneSize, unit: f
     count > 0 && (sad as f64 / count as f64) > 20.0 * unit
 }
 
-/// Integer block-matching MVs `(dx, dy)` in `[-2..=2] x [-2..=2]` per 16x16 luma block.
+/// Hierarchical coarse-to-fine integer block-matching MVs `(dx, dy)` in
+/// `[-7..=7] x [-7..=7]` per 16x16 luma block.
 #[cold]
 fn estimate_block_mvs<T: ReconSample>(
     cur: &[T],
@@ -340,22 +353,34 @@ fn estimate_block_mvs<T: ReconSample>(
         for bx in 0..cols {
             let x0 = bx * BLOCK_SIZE;
             let x1 = (x0 + BLOCK_SIZE).min(w);
-            let mut best = (u64::MAX, 0isize, 0isize);
-            for dy in -2..=2isize {
-                for dx in -2..=2isize {
-                    let mut sad = 0u64;
-                    for y in (y0..y1).step_by(2) {
-                        let py = (y as isize + dy).clamp(0, h as isize - 1) as usize;
-                        let cr = &cur[y * w..];
-                        let pr = &prev[py * w..];
-                        for x in (x0..x1).step_by(2) {
-                            let px = (x as isize + dx).clamp(0, w as isize - 1) as usize;
-                            sad += u64::from(cr[x].to_u16().abs_diff(pr[px].to_u16()));
-                        }
+            let eval = |dx: isize, dy: isize| {
+                let mut sad = 0u64;
+                for y in (y0..y1).step_by(2) {
+                    let py = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                    let cr = &cur[y * w..];
+                    let pr = &prev[py * w..];
+                    for x in (x0..x1).step_by(2) {
+                        let px = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                        sad += u64::from(cr[x].to_u16().abs_diff(pr[px].to_u16()));
                     }
-                    let key = (sad, dy.abs() + dx.abs());
-                    if key < (best.0, best.1.abs() + best.2.abs()) {
-                        best = (sad, dx, dy);
+                }
+                sad
+            };
+            let mut best = (eval(0, 0), 0isize, 0isize);
+            for step in [4isize, 2, 1] {
+                let (cx, cy) = (best.1, best.2);
+                for dy in [cy - step, cy, cy + step] {
+                    if !(-7..=7).contains(&dy) {
+                        continue;
+                    }
+                    for dx in [cx - step, cx, cx + step] {
+                        if (dx == cx && dy == cy) || !(-7..=7).contains(&dx) {
+                            continue;
+                        }
+                        let sad = eval(dx, dy);
+                        if (sad, dy.abs() + dx.abs()) < (best.0, best.1.abs() + best.2.abs()) {
+                            best = (sad, dx, dy);
+                        }
                     }
                 }
             }
@@ -407,9 +432,11 @@ fn temporal_shrink<T: ReconSample>(
                     sse += delta * delta;
                 }
             }
-            if sse > 6.0 * sigma2 * area {
+            let rel = (1.0 - sse / (6.0 * sigma2 * area)).clamp(0.0, 1.0);
+            if rel <= 0.0 {
                 continue;
             }
+            let max_alpha = 0.45 * rel;
             for y in y0..y1 {
                 let py = (y as isize + dy).clamp(0, height as isize - 1) as usize;
                 for x in x0..x1 {
@@ -417,7 +444,7 @@ fn temporal_shrink<T: ReconSample>(
                     let cur_val = f64::from(cur[y * width + x].to_u16());
                     let prev_val = f64::from(prev[py * width + px].to_u16());
                     let diff = cur_val - prev_val;
-                    let alpha = (sigma2 / (sigma2 + 2.0 * diff * diff)).min(0.35);
+                    let alpha = (sigma2 / (sigma2 + 2.0 * diff * diff)).min(max_alpha);
                     let blended = (cur_val - alpha * diff)
                         .round()
                         .clamp(0.0, f64::from(max_sample)) as u16;
@@ -428,6 +455,41 @@ fn temporal_shrink<T: ReconSample>(
             }
         }
     }
+}
+
+/// Scales the per-band Wiener over-subtraction threshold for one DCT block:
+/// flat noisy blocks keep full strength (`1.0`) while blocks with strong
+/// directional edges or coherent low-frequency structure taper down toward
+/// near-MMSE shrinkage (`0.45`) to preserve real detail.
+fn block_wiener_scale(freq: &[f32; BLOCK_AREA], noise_energy: f32) -> f32 {
+    if noise_energy <= WIENER_EPS {
+        return 1.0;
+    }
+    let ac_e: f32 = freq[1..].iter().map(|&c| c * c).sum();
+    let snr = (ac_e / noise_energy - 1.0).max(0.0);
+    if snr <= 1.5 {
+        return 1.0;
+    }
+    let row0_e: f32 = freq[1..BLOCK_SIZE].iter().map(|&c| c * c).sum();
+    let col0_e: f32 = (1..BLOCK_SIZE)
+        .map(|r| {
+            let c = freq[r * BLOCK_SIZE];
+            c * c
+        })
+        .sum();
+    let mut low_e = 0.0f32;
+    for r in 0..4 {
+        let start = usize::from(r == 0);
+        for c in start..4 {
+            let v = freq[r * BLOCK_SIZE + c];
+            low_e += v * v;
+        }
+    }
+    let energy_w = ((snr - 1.5) / 6.0).clamp(0.0, 1.0);
+    let dir_w = (((row0_e + col0_e) / (ac_e + WIENER_EPS) - 0.35) / 0.30).clamp(0.0, 1.0);
+    let low_w = ((low_e / (ac_e + WIENER_EPS) - 0.50) / 0.30).clamp(0.0, 1.0);
+    let protect = (energy_w * (0.45 + 0.55 * dir_w.max(low_w))).clamp(0.0, 1.0);
+    1.0 - 0.55 * protect
 }
 
 /// Denoises one tightly packed plane of `size` with the noise variance and
@@ -443,6 +505,7 @@ fn denoise_plane<S: Simd, T: ReconSample>(
     samples: &[T],
     size: PlaneSize,
     (target_var, max_sample): (f64, f32),
+    cached_psd: Option<&[f32; BLOCK_AREA]>,
     cancel: &CancelToken,
 ) -> Result<Vec<T>> {
     let tables = Dct16Tables::cached();
@@ -451,8 +514,11 @@ fn denoise_plane<S: Simd, T: ReconSample>(
     if total == 0 || samples.len() < total {
         return Ok(Vec::new());
     }
-    let (noise_psd, _) =
-        estimate_noise_psd(simd, samples, width, height, target_var, tables, cancel)?;
+    let noise_psd = match cached_psd {
+        Some(&psd) => psd,
+        None => estimate_noise_psd(simd, samples, width, height, target_var, tables, cancel)?.0,
+    };
+    let noise_energy = noise_psd[1..].iter().sum::<f32>() / WIENER_ALPHA as f32;
     simd.vectorize(
         #[inline(always)]
         || {
@@ -470,6 +536,7 @@ fn denoise_plane<S: Simd, T: ReconSample>(
                     load_block(simd, samples, (width, height), (top, left), &mut block);
                     transform_2d(simd, &block, &mut freq, &tables.fwd, &tables.inv);
                     let dc = freq[0];
+                    let alpha_scale = f32x16::splat(simd, block_wiener_scale(&freq, noise_energy));
                     for (row, thresholds) in freq
                         .as_chunks_mut::<BLOCK_SIZE>()
                         .0
@@ -477,7 +544,7 @@ fn denoise_plane<S: Simd, T: ReconSample>(
                         .zip(noise_psd.as_chunks().0)
                     {
                         let coeff = f32x16::load_array_ref(simd, row);
-                        let floor = f32x16::load_array_ref(simd, thresholds);
+                        let floor = f32x16::load_array_ref(simd, thresholds) * alpha_scale;
                         let power = coeff * coeff;
                         let gain = (power - floor).max(0.0) / (power + WIENER_EPS);
                         (coeff * gain).store_array(row);
@@ -597,8 +664,12 @@ fn estimate_noise_psd<S: Simd, T: ReconSample>(
     let anchor_len = (energies.len() / FLAT_FRACTION_DIVISOR)
         .max(MIN_PSD_BLOCKS)
         .min(energies.len());
+    let anchor_med = energies[anchor_len / 2].0;
+    let trimmed_len = energies[..anchor_len]
+        .partition_point(|&(e, _)| e <= 2.5 * anchor_med)
+        .max(MIN_PSD_BLOCKS.min(anchor_len));
     let mut psd = [0.0f64; BLOCK_AREA];
-    for &(_, start) in &energies[..anchor_len] {
+    for &(_, start) in &energies[..trimmed_len] {
         cancel.check()?;
         let (top, left) = (start / width, start % width);
         load_block(simd, samples, (width, height), (top, left), &mut block);
@@ -607,7 +678,7 @@ fn estimate_noise_psd<S: Simd, T: ReconSample>(
             *dst += f64::from(c) * f64::from(c);
         }
     }
-    let inv_anchor = 1.0 / anchor_len as f64;
+    let inv_anchor = 1.0 / trimmed_len as f64;
     let mut mean_ac = 0.0;
     for val in psd.iter_mut().skip(1) {
         *val *= inv_anchor;
@@ -940,6 +1011,90 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn edge_adaptive_wiener_preserves_sharp_edges_and_tracks_panning_motion() {
+        let tables = Dct16Tables::cached();
+        let edge_block: [f32; BLOCK_AREA] =
+            core::array::from_fn(|i| if i % BLOCK_SIZE < 8 { 60.0 } else { 196.0 });
+        let mut freq = [0.0f32; BLOCK_AREA];
+        crate::kernels::encode_simd!(simd => transform_2d(simd, &edge_block, &mut freq, &tables.fwd, &tables.inv));
+        let edge_scale = block_wiener_scale(&freq, 255.0 * 36.0);
+        assert!(
+            edge_scale < 0.65,
+            "expected edge protection scale < 0.65, got {edge_scale}"
+        );
+
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            let mut cfg = Config::new(128, 96);
+            cfg.bit_depth = bit_depth;
+            let shift = bit_depth.bits() - 8;
+            let scale = f64::from(1u32 << shift);
+            let max = i32::from(bit_depth.max_sample());
+            let make_frame = |seed: u32, dx: isize, dy: isize| {
+                let mut state = seed | 1;
+                let mut y = vec![0u16; 128 * 96];
+                for row in 0..96usize {
+                    for col in 0..128usize {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        let n = ((state % 17) as i32 - 8) << shift;
+                        let sx = col as isize - dx;
+                        let sy = row as isize - dy;
+                        let base = if (36..92).contains(&sx) && (24..72).contains(&sy) {
+                            180 << shift
+                        } else {
+                            80 << shift
+                        };
+                        y[row * 128 + col] = (base + n).clamp(0, max) as u16;
+                    }
+                }
+                let mid = (128u16) << shift;
+                SourceFrame::new(&cfg, 0, [y, vec![mid; 64 * 48], vec![mid; 64 * 48]]).unwrap()
+            };
+            let f0 = make_frame(0x1111, 0, 0);
+            let f1 = make_frame(0x2222, 5, -3);
+            let d0 = denoised_frame(&f0, 20);
+            let mvs = estimate_block_mvs(&f1.samples()[0], &d0.samples()[0], 128, 96);
+            let corner_mv = mvs[8 + 2];
+            assert!(
+                (corner_mv.0 + 5).abs() <= 1 && (corner_mv.1 - 3).abs() <= 1,
+                "{bit_depth:?}: expected pan MV near (-5, 3), got {corner_mv:?}"
+            );
+            let level = NonZeroU8::new(20).unwrap();
+            let d1 = denoise_with_history(
+                crate::simd_backend(),
+                &f1,
+                Some(&d0),
+                level,
+                &CancelToken::default(),
+            )
+            .unwrap();
+            let y1 = &d1.samples()[0];
+            let left_edge = f64::from(y1[44 * 128 + 39]);
+            let right_edge = f64::from(y1[44 * 128 + 43]);
+            assert!(
+                (right_edge - left_edge) > 80.0 * scale,
+                "{bit_depth:?}: edge blurred ({left_edge} -> {right_edge})"
+            );
+            let src_samples = f1.samples();
+            let flat_src: Vec<u16> = (0..16)
+                .flat_map(|r| &src_samples[0][r * 128..r * 128 + 32])
+                .copied()
+                .collect();
+            let flat_dst: Vec<u16> = (0..16)
+                .flat_map(|r| &y1[r * 128..r * 128 + 32])
+                .copied()
+                .collect();
+            assert!(
+                mean_std(&flat_dst).1 < mean_std(&flat_src).1 * 0.45,
+                "{bit_depth:?}: flat noise not reduced ({} -> {})",
+                mean_std(&flat_src).1,
+                mean_std(&flat_dst).1
+            );
         }
     }
 }
