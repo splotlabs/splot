@@ -27,21 +27,21 @@ inter_structs! {
     /// One parsed row's reference requirement.
     #[derive(Clone, Copy, Debug, Default)] pub struct RowReferenceBounds { needs: [u32; MAX_LISTS], settle: bool }
     pub(super) struct RowReferenceGate['a] {
-        lists: [Option<ListSlot>; MAX_LISTS], ready: bool,
+        backend: splot_core::simd::SimdBackend, lists: [Option<ListSlot>; MAX_LISTS], ready: bool,
         frame: DecodedFrameInfo, temporal: &'a TemporalMvContext, tip: Option<TipReferencePair>,
     }
 }
 
 impl<'a> RowReferenceGate<'a> {
     inter_fns! {
-        pub(super) fn new[T: ReconSample](reference: &InterReferenceState<T>, core: &FrameHeaderCore, ref_frame_idx: &[u32], frame: DecodedFrameInfo, temporal: &'a TemporalMvContext) -> Self => {
+        pub(super) fn new[T: ReconSample](backend: splot_core::simd::SimdBackend, reference: &InterReferenceState<T>, core: &FrameHeaderCore, ref_frame_idx: &[u32], frame: DecodedFrameInfo, temporal: &'a TemporalMvContext) -> Self => {
             let (mut lists, frame_size) = ([None; MAX_LISTS], frame.coded_luma_size());
             for (entry, slot) in lists.iter_mut().zip(ref_frame_idx) {
                 *entry = ReferenceSlot::new(*slot as usize).ok().and_then(|s| reference.frame(s)).map(|s| {
                     (!s.is_settled()).then(|| (s.info(), PlaneScaling::of_reference_planes(s.info(), frame_size)))
                 });
             }
-            Self { lists, ready: reference.pixel_reference_gate(named_pixel_reference_slots(core)).is_ready(), frame, temporal, tip: temporal.tip_references() }
+            Self { backend, lists, ready: reference.pixel_reference_gate(named_pixel_reference_slots(core)).is_ready(), frame, temporal, tip: temporal.tip_references() }
         };
         pub(super) fn include_row(&self, row: &ReconRow, bounds: &mut RowReferenceBounds) => {
             if self.ready || bounds.settle { return; }
@@ -75,19 +75,14 @@ impl<'a> RowReferenceGate<'a> {
         };
         fn note_tip(&self, base: MotionVector, rect: McBlockRect, predict_chroma: bool, unit: usize, bounds: &mut RowReferenceBounds) => {
             let Some(references) = self.tip else { bounds.settle = true; return; };
-            let (mut batch_mvs, reach) = (None, ListReach { compound: true, ..ListReach::default() });
+            let (mut batch_mvs, reach, cols, step) = (None, ListReach { compound: true, ..ListReach::default() }, rect.luma_w.div_ceil(unit), unit / TIP_FIELD_CELL);
             for band in (0..rect.luma_h).step_by(unit) {
                 let luma_y = rect.luma_y.saturating_add(band);
-                let mut furthest = [MotionVector::ZERO; 2];
-                let Some(candidate) = self.temporal.tip_candidate_row(luma_y / TIP_FIELD_CELL, base) else { bounds.settle = true; return; };
-                for column in (0..rect.luma_w).step_by(unit) {
-                    let Some(mvs) = candidate(rect.luma_x.saturating_add(column) / TIP_FIELD_CELL) else { bounds.settle = true; return; };
-                    batch_mvs.get_or_insert(mvs);
-                    for (r, c) in furthest.iter_mut().zip(mvs) { r.row = r.row.max(c.row); }
-                }
+                let Some((first, furthest_rows)) = self.temporal.tip_row_bounds(self.backend, luma_y / TIP_FIELD_CELL, rect.luma_x / TIP_FIELD_CELL, cols, step, base) else { bounds.settle = true; return; };
+                if let Some(mvs) = first { batch_mvs.get_or_insert(mvs); }
                 let rect = McBlockRect::from_luma_rect(rect.luma_x, luma_y, rect.luma_w, TIP_MAX_UNIT);
-                for (list, mv) in [references.past_ref, references.future_ref].into_iter().zip(furthest) {
-                    self.note_list(bounds, list, mv, rect, predict_chroma, reach);
+                for (list, row) in [references.past_ref, references.future_ref].into_iter().zip(furthest_rows) {
+                    self.note_list(bounds, list, MotionVector { row, col: 0 }, rect, predict_chroma, reach);
                 }
             }
             let Some(batch_mvs) = batch_mvs else { bounds.settle = true; return; };

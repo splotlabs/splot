@@ -144,7 +144,7 @@ fn inline_mt_restored_bru_and_lr_block_helpers() {
         let sink = || populate_sink(coded(), (w, h), BitDepth::Eight, &core, &tr2, lossless, None);
         with_auto_backend!(backend => {
             let inline = sink().into_filtered_frame(backend, Arc::clone(&core), across, DeblockQuantDeltas::default(), None, None).unwrap().0.unwrap();
-            let setup = sink().into_owned_filter_setup(Arc::clone(&core), across, None).unwrap();
+            let setup = sink().into_owned_filter_setup(backend, Arc::clone(&core), across, None).unwrap();
             let mut fr = OwnedFilterFrontier::start(setup, DeblockQuantDeltas::default(), None).unwrap();
             let jobs: Vec<_> = core::iter::from_fn(|| fr.advance(backend).unwrap()).collect();
             assert!(jobs.len() >= 2);
@@ -183,7 +183,7 @@ fn inline_mt_restored_bru_and_lr_block_helpers() {
 
     let core_bru = Arc::new(full_core(&tr1, &tr1, false));
     let sink = |modes| populate_sink(make_ws::<u8>(w, h, BitDepth::Eight, 11), (w, h), BitDepth::Eight, &core_bru, &tr1, false, modes);
-    assert!(sink(Some(BruModeMap::new(32, 32, 16).unwrap())).into_owned_filter_setup(Arc::clone(&core_bru), false, None).is_err());
+    assert!(sink(Some(BruModeMap::new(32, 32, 16).unwrap())).into_owned_filter_setup(crate::test_support::test_backend(), Arc::clone(&core_bru), false, None).is_err());
     let active = || {
         let modes = BruModeMap::new(32, 32, 16).unwrap();
         for sr in 0..2 { for sc in 0..2 { modes.set(sr * 16, sc * 16, u8::from(sc == 0)); } }

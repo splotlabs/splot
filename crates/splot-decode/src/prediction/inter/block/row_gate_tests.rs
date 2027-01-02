@@ -116,7 +116,7 @@ test_fns! {
         let temporal = TemporalMvContext::with_tip_sample(FRAME_HEIGHT.div_ceil(4), FRAME_WIDTH.div_ceil(4), references, 384 / TIP_FIELD_CELL, 0, MotionVector { row: 361, col: 0 }).expect("TIP field");
         let lists = [Some(&past), Some(&future), None, None, None, None, None, None]
             .map(|s| s.map(|s| Some((s.info(), PlaneScaling::of_reference_planes(s.info(), frame.coded_luma_size())))));
-        let gate = RowReferenceGate { lists, ready: false, frame, temporal: &temporal, tip: Some(references) };
+        let gate = RowReferenceGate { backend: crate::test_support::test_backend(), lists, ready: false, frame, temporal: &temporal, tip: Some(references) };
         let bounds = gate.tip_bounds(true, MotionVector::ZERO, PlaneRect::new(0, 384, 128, 128).unwrap());
         assert_eq!(bounds.needs[1], 582);
     }

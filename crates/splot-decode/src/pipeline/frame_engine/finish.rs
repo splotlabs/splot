@@ -78,8 +78,8 @@ impl FilterSinkSetup {
 
 impl<T: ReconSample> WalkedFrame<T> {
     def_fns! {
-        pub(crate) fn into_frontier(self, progress: Arc<FrameProgress<T>>, shell: Option<OwnedFilterShell<T>>) -> Result<OwnedFilterFrontier<T>> => {
-            let setup = self.sink.into_owned_filter_setup(self.core, self.disable_loopfilters_across_tiles, Some(progress))?;
+        pub(crate) fn into_frontier(self, backend: splot_core::simd::SimdBackend, progress: Arc<FrameProgress<T>>, shell: Option<OwnedFilterShell<T>>) -> Result<OwnedFilterFrontier<T>> => {
+            let setup = self.sink.into_owned_filter_setup(backend, self.core, self.disable_loopfilters_across_tiles, Some(progress))?;
             OwnedFilterFrontier::start(setup, self.deblock_quant_deltas, shell)
         };
         pub(crate) fn info(&self) -> DecodedFrameInfo => self.sink.frame_info();

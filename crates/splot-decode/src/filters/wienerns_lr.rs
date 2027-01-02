@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use fearless_simd::{prelude::*, u8x32};
 use splot_core::headers::sequence::SequenceHeader;
+use splot_core::simd::SimdBackend;
 use splot_core::span::ByteOffset;
 use splot_recon::{LoopRestorationSourceBounds, ReconError, Result as ReconResult};
 
@@ -176,17 +178,30 @@ impl WienerNsLrTxSkipGrid {
 }
 
 def_fns! {
-    fn derive_cdef_skip_grid(rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], mut values: Vec<u8>, lr: Option<Vec<u8>>) -> ReconResult<(crate::filters::cdef::CdefSkipGrid, Option<WienerNsLrTxSkipGrid>)> => {
+    fn map_skip_grid[const CLAMP: bool](backend: SimdBackend, values: &mut [u8]) => splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
+        let (one, zero, mask55) = (u8x32::splat(simd, 1), u8x32::splat(simd, 0), u8x32::splat(simd, 0x55));
+        let apply = |v: u8x32<_>| if CLAMP { v.min(one) } else { (v & mask55).simd_eq(zero).select(one, zero) };
+        let (chunks, tail) = values.as_chunks_mut::<32>();
+        for chunk in chunks { apply(u8x32::from_slice(simd, chunk)).store_slice(chunk); }
+        if !tail.is_empty() {
+            let mut pad = [0u8; 32];
+            pad[..tail.len()].copy_from_slice(tail);
+            tail.copy_from_slice(&apply(u8x32::simd_from(simd, pad)).to_array()[..tail.len()]);
+        }
+    }));
+    pub(crate) fn clamp_skip_grid_ones(backend: SimdBackend, values: &mut [u8]) => map_skip_grid::<true>(backend, values);
+    pub(crate) fn finalize_cdef_skip_mask(backend: SimdBackend, values: &mut [u8]) => map_skip_grid::<false>(backend, values);
+    fn derive_cdef_skip_grid(backend: SimdBackend, rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], mut values: Vec<u8>, lr: Option<Vec<u8>>) -> ReconResult<(crate::filters::cdef::CdefSkipGrid, Option<WienerNsLrTxSkipGrid>)> => {
         let b_cols = cols.div_ceil(2);
         let (expected, len_8x8) = rows.checked_mul(cols).filter(|&n| n > 0).zip(rows.div_ceil(2).checked_mul(b_cols)).ok_or(ReconError::InvalidBounds { context: "CDEF skip grid dimensions" })?;
         reserve_skip_grid(&mut values, len_8x8, u8::from(lr.is_some()), "CDEF skip grid")?;
         let lr = if let Some(lr_values) = lr {
             let mut lr = write_tx_skip_grid(rows, cols, expected, records, lr_values, Some((b_cols, &mut values)), |r| if r.skip_flag { 1 } else { u8::from(r.empty) << 1 })?;
-            for cell in &mut lr.values { if *cell > 1 { *cell = 1; } }
+            clamp_skip_grid_ones(backend, &mut lr.values);
             Some(lr)
         } else {
             for_each_skip_record(rows, cols, expected, records, |bounds, r| write_cdef_skip_record(b_cols, bounds, r.skip_flag, &mut values))?;
-            for b in &mut values { *b = u8::from((*b & 0x55) == 0); }
+            finalize_cdef_skip_mask(backend, &mut values);
             None
         };
         Ok((crate::filters::cdef::CdefSkipGrid::from_8x8(rows, cols, values).map_err(|_| ReconError::InvalidBounds { context: "CDEF skip grid dimensions" })?, lr))

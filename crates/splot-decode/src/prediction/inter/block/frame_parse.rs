@@ -205,10 +205,8 @@ impl InterFrameParse {
             Ok(())
         };
         pub(in crate::prediction::inter) fn finalize_stream(
-            self,
-            parse_progress: &Arc<super::tile::ParseProgress>,
-            stream: &crate::filters::wienerns_lr::recon::StreamingFilterState,
-            reused_ccso: [Option<&crate::filters::ccso::CcsoUnitGrid>; 3],
+            self, backend: splot_core::simd::SimdBackend, parse_progress: &Arc<super::tile::ParseProgress>,
+            stream: &crate::filters::wienerns_lr::recon::StreamingFilterState, reused_ccso: [Option<&crate::filters::ccso::CcsoUnitGrid>; 3],
         ) -> Result<()> => {
             let Self { unit_count, mut records, frame_cdfs: _, mut ccso_state, segment_ids: _, core, disable_across, products } = self;
             let mut products = products.ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
@@ -220,7 +218,7 @@ impl InterFrameParse {
             let ccso_grid = products.finish_ccso(ccso_state)?;
             products.settle_ccso(ccso_grid.clone());
             parse_progress.finish_tx_records(&mut records);
-            stream.finalize(&core, disable_across, records, ccso_grid)?;
+            stream.finalize(backend, &core, disable_across, records, ccso_grid)?;
             Ok(())
         };
     }

@@ -121,6 +121,18 @@ def_fns! {
         let keep = |v: u16x16<S>| simd.select_u16x16(apply, v, zero);
         ([keep(q_thr), keep(side), keep(widths.bitcast::<u16x16<S>>()), keep(lossless(prev.info) | lossless(curr.info) << 1)], uncovered.any_true())
     };
+    fn fill_live_from_marks[S: Simd](simd: S, live: &mut [bool], marks: &[u16]) => splot_core::in_scope!(simd, {
+        let (len, zero) = (live.len().min(marks.len()), u16x16::splat(simd, 0));
+        let scatter = |dst: &mut [bool], bits: u16| for (i, d) in dst.iter_mut().enumerate() { *d = (bits >> i) & 1 != 0; };
+        let ((dst_chunks, dst_tail), (src_chunks, src_tail)) = (live[..len].as_chunks_mut::<16>(), marks[..len].as_chunks::<16>());
+        for (dst, src) in dst_chunks.iter_mut().zip(src_chunks) {
+            match u16x16::from_slice(simd, src).simd_ne(zero).to_bitmask() as u16 { 0 => dst.fill(false), u16::MAX => dst.fill(true), bits => scatter(dst, bits) }
+        }
+        if !dst_tail.is_empty() {
+            let mut pad = [0u16; 16]; pad[..src_tail.len()].copy_from_slice(src_tail);
+            scatter(dst_tail, u16x16::simd_from(simd, pad).simd_ne(zero).to_bitmask() as u16);
+        }
+    });
     const fn size_code(size: u32) -> u32 => match size.checked_ilog2() { Some(log) => log.saturating_sub(1), None => 0 };
     fn differs[T: ReconSample](new: &[T], old: impl IntoIterator<Item = T>) -> bool =>
         new.iter().zip(old).fold(0, |diff, (new, old)| diff | (new.to_u16() ^ old.to_u16())) != 0;
@@ -257,9 +269,9 @@ impl PassEdges {
                     }
                     if PASS == 1 { self.live[row_index] = !row_marks.simd_eq(u16x16::splat(simd, 0)).all_true(); }
                 }
+                if PASS == 0 { fill_live_from_marks(simd, &mut self.live, &self.marks); }
                 Ok::<(), DeblockError>(())
             })?;
-            if PASS == 0 { for (live, &mark) in self.live.iter_mut().zip(&self.marks) { *live = mark != 0; } }
             Ok(())
         };
         pub(super) fn tip[const PASS: usize](&mut self, (width, height): (usize, usize), unit: usize, mut edge: impl FnMut(usize) -> Result<DeblockEdge, DeblockError>) -> Result<(), DeblockError> => {
@@ -443,6 +455,47 @@ mod edge_timing_tests {
             },
         );
     }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn live_mask_from_marks_matches_scalar_oracle() {
+    let lens = [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65];
+    for backend in crate::test_support::test_backends() {
+        for &len in &lens {
+            let mut cases: Vec<Vec<u16>> = vec![
+                vec![0; len],
+                vec![u16::MAX; len],
+                vec![1; len],
+                (0..len)
+                    .map(|i| if i & 1 == 0 { 0 } else { 0x8000 })
+                    .collect(),
+                (0..len)
+                    .map(|i| {
+                        if i % 5 == 0 {
+                            0
+                        } else {
+                            (i as u16).wrapping_mul(257) | 1
+                        }
+                    })
+                    .collect(),
+            ];
+            for pos in (0..len).step_by((len / 4).max(1)) {
+                let mut single = vec![0u16; len];
+                single[pos] = 1 << (pos % 16);
+                cases.push(single);
+            }
+            for marks in &cases {
+                let mut live = vec![true; len + 3];
+                splot_core::with_simd!(backend, simd => fill_live_from_marks(simd, &mut live[..len], marks));
+                assert_eq!(
+                    &live[..len],
+                    &marks.iter().map(|&m| m != 0).collect::<Vec<_>>()[..]
+                );
+                assert_eq!(&live[len..], &[true; 3]);
+            }
+        }
     }
 }
 

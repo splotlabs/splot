@@ -284,10 +284,10 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         fn parse_failed(&self) -> bool => self.parse_progress.is_failed();
         pub(crate) fn project(&self, backend: splot_core::simd::SimdBackend, index: usize) -> Result<()> =>
             project_temporal_band(backend, &self.temporal_plan, &self.recon.temporal, &self.recon.reference.ref_motion_fields, index);
-        pub(crate) fn resolve(&self, index: usize) -> Result<(Range<usize>, Option<usize>)> => {
+        pub(crate) fn resolve(&self, backend: splot_core::simd::SimdBackend, index: usize) -> Result<(Range<usize>, Option<usize>)> => {
             let projected_rows = self.temporal_plan.rows8(index);
             let final_band = index.saturating_add(1) == self.temporal_plan.len();
-            let row_gate = RowReferenceGate::new(&self.recon.reference, &self.recon.core, self.recon.ref_frame_idx.as_slice(), self.recon.info, &self.recon.temporal);
+            let row_gate = RowReferenceGate::new(backend, &self.recon.reference, &self.recon.core, self.recon.ref_frame_idx.as_slice(), self.recon.info, &self.recon.temporal);
             self.materialize_rows();
             let band_trajectories = self.recon.temporal.acquire_band_trajectories(index);
             let temporal_view = band_trajectories.view();

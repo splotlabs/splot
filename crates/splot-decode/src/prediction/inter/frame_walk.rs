@@ -421,13 +421,10 @@ impl TileParseJobs {
 impl DeferredInterWalk {
     inter_fns! {
         pub(crate) fn publish_products(&mut self) -> Result<()> => self.parse.publish_products();
-        pub(crate) fn finalize_stream(
-            self,
-            reused_ccso: [Option<&crate::filters::ccso::CcsoUnitGrid>; 3],
-        ) -> Result<crate::bitstream::tile_payload::TilePayloadScratch> => {
+        pub(crate) fn finalize_stream(self, backend: splot_core::simd::SimdBackend, reused_ccso: [Option<&crate::filters::ccso::CcsoUnitGrid>; 3]) -> Result<crate::bitstream::tile_payload::TilePayloadScratch> => {
             let stream = self.parse_progress.stream().ok_or_else(block::invalid_inter_tile_scheduling_state)?;
             self.parse_progress.set_stream(None);
-            self.parse.finalize_stream(&self.parse_progress, &stream, reused_ccso)?;
+            self.parse.finalize_stream(backend, &self.parse_progress, &stream, reused_ccso)?;
             Ok(self.payload_scratch)
         };
     }
