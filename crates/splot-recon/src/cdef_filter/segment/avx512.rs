@@ -36,15 +36,34 @@ fn load_luma_u8_block(bytes: &[u8; LUMA_PADDED_BYTES], off: usize, idx: __m512i)
     }
 }
 
+macro_rules! by_cdef_mode {
+    ($mode:expr, |$m:ident| $body:expr) => {
+        match $mode {
+            CDEF_LINEAR => {
+                const $m: u8 = CDEF_LINEAR;
+                $body
+            }
+            CDEF_CLAMPED => {
+                const $m: u8 = CDEF_CLAMPED;
+                $body
+            }
+            _ => {
+                const $m: u8 = CDEF_GENERAL;
+                $body
+            }
+        }
+    };
+}
+
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn sum_taps_i8(
+fn sum_taps_i8<const MODE: u8>(
     bytes: &[u8; LUMA_PADDED_BYTES],
     taps: &[u8],
     center: __m512i,
     idx: __m512i,
-    (thresh, s128, smask): (__m512i, __m128i, __m512i),
-    (linear, track_minmax): (bool, bool),
+    (thresh, neg_or_mask, s128): (__m512i, __m512i, __m128i),
+    track_minmax: bool,
     minmax: &mut [__m512i; 2],
 ) -> __m512i {
     let zero = _mm512_setzero_si512();
@@ -56,18 +75,77 @@ fn sum_taps_i8(
             min_d = _mm512_min_epi8(min_d, diff);
             max_d = _mm512_max_epi8(max_d, diff);
         }
-        let val = if linear {
-            diff
-        } else {
-            let mag = _mm512_abs_epi8(diff);
-            let shifted = _mm512_and_si512(_mm512_srl_epi16(mag, s128), smask);
-            let clip = _mm512_subs_epu8(thresh, shifted);
-            _mm512_max_epi8(_mm512_min_epi8(diff, clip), _mm512_sub_epi8(zero, clip))
+        let val = match MODE {
+            CDEF_LINEAR => diff,
+            CDEF_CLAMPED => _mm512_max_epi8(_mm512_min_epi8(diff, thresh), neg_or_mask),
+            _ => {
+                let mag = _mm512_abs_epi8(diff);
+                let shifted = _mm512_and_si512(_mm512_srl_epi16(mag, s128), neg_or_mask);
+                let clip = _mm512_subs_epu8(thresh, shifted);
+                _mm512_max_epi8(_mm512_min_epi8(diff, clip), _mm512_sub_epi8(zero, clip))
+            }
         };
         acc = _mm512_add_epi8(acc, val);
     }
     *minmax = [min_d, max_d];
     acc
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn sum_luma_u8<const MODE: u8>(
+    bytes: &[u8; LUMA_PADDED_BYTES],
+    plan: &CdefFilterPlan,
+    center: __m512i,
+    idx: __m512i,
+    (has_pri, has_sec, heavy_first): (bool, bool, bool),
+) -> (__m512i, __m512i, [__m512i; 2]) {
+    let filter = &plan.filter;
+    let track = has_pri && has_sec;
+    let starts = &LUMA_BYTE_STARTS[filter.dir & 7];
+    let zero = _mm512_setzero_si512();
+    let mut minmax = [zero; 2];
+    let tap_params = |strength: i32, adj: i8| match MODE {
+        CDEF_LINEAR => (zero, zero, _mm_setzero_si128()),
+        CDEF_CLAMPED => {
+            let thresh = _mm512_set1_epi8(strength as i8);
+            (thresh, _mm512_sub_epi8(zero, thresh), _mm_setzero_si128())
+        }
+        _ => {
+            let adj = (adj as u32).min(8);
+            let mask = if adj >= 8 { 0 } else { 0xffu8 >> adj };
+            (
+                _mm512_set1_epi8(strength as i8),
+                _mm512_set1_epi8(mask as i8),
+                _mm_cvtsi32_si128(adj as i32),
+            )
+        }
+    };
+    let mut sum_taps = |taps: &[u8], params| {
+        sum_taps_i8::<MODE>(bytes, taps, center, idx, params, track, &mut minmax)
+    };
+    let primary = if has_pri {
+        let params = tap_params(filter.pri_str, plan.adj[0]);
+        let p0 = sum_taps(&starts[0..2], params);
+        let p1 = sum_taps(&starts[2..4], params);
+        let sum = _mm512_add_epi8(p0, p1);
+        if heavy_first {
+            _mm512_add_epi8(sum, p0)
+        } else {
+            sum
+        }
+    } else {
+        zero
+    };
+    let secondary = if has_sec {
+        let params = tap_params(filter.sec_str, plan.adj[1]);
+        let f0 = sum_taps(&starts[4..8], params);
+        let f1 = sum_taps(&starts[8..12], params);
+        _mm512_add_epi8(_mm512_add_epi8(f0, f0), f1)
+    } else {
+        zero
+    };
+    (primary, secondary, minmax)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -81,86 +159,19 @@ pub(crate) fn filter_luma_u8_v4(
         return false;
     }
     let filter = &plan.filter;
-    let has_pri = filter.pri_str != 0;
-    let has_sec = filter.sec_str != 0;
+    let (has_pri, has_sec) = (filter.pri_str != 0, filter.sec_str != 0);
     if !has_pri && !has_sec {
         return true;
     }
     let track = has_pri && has_sec;
-    let mode = plan.mode(range);
-    let linear = mode == CDEF_LINEAR;
-    let clamped = mode == CDEF_CLAMPED;
     let idx = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-    let starts = &LUMA_BYTE_STARTS[filter.dir & 7];
     let center = load_luma_u8_block(bytes, 2 * LUMA_BYTE_STRIDE + 2, idx);
-    let mut minmax = [_mm512_setzero_si512(); 2];
-
-    let shift_params = |strength: i32, adj: i8| {
-        let adj = if clamped { 8 } else { (adj as u32).min(8) };
-        let mask = if adj >= 8 { 0 } else { 0xffu8 >> adj };
-        (
-            _mm512_set1_epi8(strength as i8),
-            _mm_cvtsi32_si128(adj as i32),
-            _mm512_set1_epi8(mask as i8),
-        )
-    };
-
     let heavy_first = (filter.pri_str >> filter.coeff_shift) & 1 == 0;
     let pri_weight = if heavy_first { 2 } else { 3 };
-    let primary = if has_pri {
-        let params = shift_params(filter.pri_str, plan.adj[0]);
-        let p0 = sum_taps_i8(
-            bytes,
-            &starts[0..2],
-            center,
-            idx,
-            params,
-            (linear, track),
-            &mut minmax,
-        );
-        let p1 = sum_taps_i8(
-            bytes,
-            &starts[2..4],
-            center,
-            idx,
-            params,
-            (linear, track),
-            &mut minmax,
-        );
-        let sum = _mm512_add_epi8(p0, p1);
-        if heavy_first {
-            _mm512_add_epi8(sum, p0)
-        } else {
-            sum
-        }
-    } else {
-        _mm512_setzero_si512()
-    };
-
-    let secondary = if has_sec {
-        let params = shift_params(filter.sec_str, plan.adj[1]);
-        let f0 = sum_taps_i8(
-            bytes,
-            &starts[4..8],
-            center,
-            idx,
-            params,
-            (linear, track),
-            &mut minmax,
-        );
-        let f1 = sum_taps_i8(
-            bytes,
-            &starts[8..12],
-            center,
-            idx,
-            params,
-            (linear, track),
-            &mut minmax,
-        );
-        _mm512_add_epi8(_mm512_add_epi8(f0, f0), f1)
-    } else {
-        _mm512_setzero_si512()
-    };
+    let flags = (has_pri, has_sec, heavy_first);
+    let (primary, secondary, minmax) = by_cdef_mode!(plan.mode(range), |M| sum_luma_u8::<M>(
+        bytes, plan, center, idx, flags
+    ));
 
     let weights = _mm512_set1_epi16(i16::from_le_bytes([pri_weight, 1]));
     let round = |lanes: __m512i| -> __m512i {
@@ -183,11 +194,10 @@ pub(crate) fn filter_luma_u8_v4(
     );
     let mut buf = [0u8; 64];
     store_u8x64(&mut buf, result);
-    for (row, src) in buf.chunks_exact(8).enumerate() {
-        let Some(dst) = out.get_mut(row * out_stride..row * out_stride + 8) else {
-            return false;
-        };
-        dst.copy_from_slice(src); // splot-copy-ok: publish the filtered 8x8 luma rows
+    for (dst, src) in out.chunks_mut(out_stride).zip(buf.as_chunks::<8>().0) {
+        if let Some(slot) = dst.first_chunk_mut::<8>() {
+            *slot = *src;
+        }
     }
     true
 }
@@ -205,12 +215,12 @@ fn load_u16_quad(pad: &[u16], base: usize, stride: usize) -> __m512i {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn sum_taps_u16<const N: usize, const STRIDE: usize>(
+fn sum_taps_u16<const N: usize, const STRIDE: usize, const MODE: u8>(
     pad: &[u16; N],
     taps: &[u8],
     center: __m512i,
-    (thresh, s128): (__m512i, __m128i),
-    (linear, track_minmax): (bool, bool),
+    (thresh, neg_thresh, s128): (__m512i, __m512i, __m128i),
+    track_minmax: bool,
     minmax: &mut [__m512i; 2],
 ) -> __m512i {
     let zero = _mm512_setzero_si512();
@@ -223,12 +233,14 @@ fn sum_taps_u16<const N: usize, const STRIDE: usize>(
             max_v = _mm512_max_epi16(max_v, v);
         }
         let diff = _mm512_sub_epi16(v, center);
-        let val = if linear {
-            diff
-        } else {
-            let mag = _mm512_abs_epi16(diff);
-            let clip = _mm512_subs_epu16(thresh, _mm512_srl_epi16(mag, s128));
-            _mm512_max_epi16(_mm512_min_epi16(diff, clip), _mm512_sub_epi16(zero, clip))
+        let val = match MODE {
+            CDEF_LINEAR => diff,
+            CDEF_CLAMPED => _mm512_max_epi16(_mm512_min_epi16(diff, thresh), neg_thresh),
+            _ => {
+                let mag = _mm512_abs_epi16(diff);
+                let clip = _mm512_subs_epu16(thresh, _mm512_srl_epi16(mag, s128));
+                _mm512_max_epi16(_mm512_min_epi16(diff, clip), _mm512_sub_epi16(zero, clip))
+            }
         };
         acc = _mm512_add_epi16(acc, val);
     }
@@ -238,70 +250,48 @@ fn sum_taps_u16<const N: usize, const STRIDE: usize>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn filter_u16_zmm<const N: usize, const STRIDE: usize>(
+fn filter_u16_zmm<const N: usize, const STRIDE: usize, const MODE: u8>(
     pad: &[u16; N],
     center_off: usize,
     starts: &[u8; 12],
     plan: &CdefFilterPlan,
-    mode: u8,
 ) -> __m512i {
     let filter = &plan.filter;
-    let has_pri = filter.pri_str != 0;
-    let has_sec = filter.sec_str != 0;
+    let (has_pri, has_sec) = (filter.pri_str != 0, filter.sec_str != 0);
     let track = has_pri && has_sec;
-    let linear = mode == CDEF_LINEAR;
-    let clamped = mode == CDEF_CLAMPED;
+    let zero = _mm512_setzero_si512();
     let center = load_u16_quad(pad, center_off, STRIDE);
     let mut minmax = [center, center];
-    let mut sum = _mm512_setzero_si512();
+    let mut sum = zero;
+    let tap_params = |strength: i32, adj: i8| match MODE {
+        CDEF_LINEAR => (zero, zero, _mm_setzero_si128()),
+        CDEF_CLAMPED => {
+            let thresh = _mm512_set1_epi16(strength as i16);
+            (thresh, _mm512_sub_epi16(zero, thresh), _mm_setzero_si128())
+        }
+        _ => (
+            _mm512_set1_epi16(strength as i16),
+            zero,
+            _mm_cvtsi32_si128(i32::from(adj)),
+        ),
+    };
+    let mut sum_taps = |taps: &[u8], params| {
+        sum_taps_u16::<N, STRIDE, MODE>(pad, taps, center, params, track, &mut minmax)
+    };
     if has_pri {
         let [t0, t1] = cdef_primary_taps(filter.pri_str, filter.coeff_shift);
-        let params = (
-            _mm512_set1_epi16(filter.pri_str as i16),
-            _mm_cvtsi32_si128(if clamped { 16 } else { i32::from(plan.adj[0]) }),
-        );
-        let p0 = sum_taps_u16::<N, STRIDE>(
-            pad,
-            &starts[0..2],
-            center,
-            params,
-            (linear, track),
-            &mut minmax,
-        );
-        let p1 = sum_taps_u16::<N, STRIDE>(
-            pad,
-            &starts[2..4],
-            center,
-            params,
-            (linear, track),
-            &mut minmax,
-        );
+        let params = tap_params(filter.pri_str, plan.adj[0]);
+        let p0 = sum_taps(&starts[0..2], params);
+        let p1 = sum_taps(&starts[2..4], params);
         sum = _mm512_add_epi16(
             _mm512_mullo_epi16(p0, _mm512_set1_epi16(t0 as i16)),
             _mm512_mullo_epi16(p1, _mm512_set1_epi16(t1 as i16)),
         );
     }
     if has_sec {
-        let params = (
-            _mm512_set1_epi16(filter.sec_str as i16),
-            _mm_cvtsi32_si128(if clamped { 16 } else { i32::from(plan.adj[1]) }),
-        );
-        let f0 = sum_taps_u16::<N, STRIDE>(
-            pad,
-            &starts[4..8],
-            center,
-            params,
-            (linear, track),
-            &mut minmax,
-        );
-        let f1 = sum_taps_u16::<N, STRIDE>(
-            pad,
-            &starts[8..12],
-            center,
-            params,
-            (linear, track),
-            &mut minmax,
-        );
+        let params = tap_params(filter.sec_str, plan.adj[1]);
+        let f0 = sum_taps(&starts[4..8], params);
+        let f1 = sum_taps(&starts[8..12], params);
         sum = _mm512_add_epi16(sum, _mm512_add_epi16(_mm512_add_epi16(f0, f0), f1));
     }
     let offset = _mm512_srai_epi16::<4>(_mm512_add_epi16(
@@ -330,19 +320,21 @@ pub(crate) fn filter_luma_u16_v4(
     let mode = plan.mode(i32::from(max) - i32::from(base));
     let starts = &CDEF_SEGMENT_TAP_STARTS[plan.filter.dir & 7];
     let center_off = 2 * CDEF_SEGMENT_STRIDE + 2;
-    let mut buf = [0u16; 32];
     let (Some(first), Some(last)) = (pad.first_chunk(), pad.last_chunk()) else {
         return false;
     };
-    for (half, src) in [first, last].into_iter().enumerate() {
-        let z = filter_u16_zmm::<REACH, CDEF_SEGMENT_STRIDE>(src, center_off, starts, plan, mode);
-        store_u16x32(&mut buf, z);
-        for (r, src) in buf.chunks_exact(8).enumerate() {
-            let at = (4 * half + r) * out_stride;
-            let Some(dst) = out.get_mut(at..at + 8) else {
-                return false;
-            };
-            dst.copy_from_slice(src); // splot-copy-ok: publish the filtered 8x8 luma rows
+    let mut buf = [0u16; 64];
+    by_cdef_mode!(mode, |M| for (src, dst) in
+        [first, last].into_iter().zip(buf.as_chunks_mut::<32>().0)
+    {
+        store_u16x32(
+            dst,
+            filter_u16_zmm::<REACH, CDEF_SEGMENT_STRIDE, M>(src, center_off, starts, plan),
+        );
+    });
+    for (dst, src) in out.chunks_mut(out_stride).zip(buf.as_chunks::<8>().0) {
+        if let Some(slot) = dst.first_chunk_mut::<8>() {
+            *slot = *src;
         }
     }
     true
@@ -357,13 +349,12 @@ pub(crate) fn filter_pair_u16_v4(
 ) -> bool {
     let mode = plan.mode(i32::from(range));
     let starts = &CDEF_PAIR_SEGMENT_TAP_STARTS[plan.filter.dir & 7];
-    let z = filter_u16_zmm::<CDEF_PAIR_SEGMENT_BLOCK_AREA, CDEF_PAIR_SEGMENT_STRIDE>(
-        pad,
-        2 * CDEF_PAIR_SEGMENT_STRIDE + 4,
-        starts,
-        plan,
-        mode,
-    );
+    let center_off = 2 * CDEF_PAIR_SEGMENT_STRIDE + 4;
+    let z = by_cdef_mode!(mode, |M| filter_u16_zmm::<
+        CDEF_PAIR_SEGMENT_BLOCK_AREA,
+        CDEF_PAIR_SEGMENT_STRIDE,
+        M,
+    >(pad, center_off, starts, plan));
     store_u16x32(out, z);
     true
 }

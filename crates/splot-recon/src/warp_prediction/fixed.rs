@@ -7,8 +7,8 @@ use fearless_simd::{i16x32, prelude::*, u8x64, u16x16};
 use splot_core::simd::lanes_from_fn;
 
 use super::{
-    INTER_ROUND0, ProjectedCenter, WARP_FILTER_CENTER, WARPED_TAPS, WARPEDDIFF_PREC_BITS,
-    WarpShear, WarpedTaps, column_weights, eight_bit::NATURAL, uniform_weights, warp_taps,
+    INTER_ROUND0, ProjectedCenter, WARP_FILTER_CENTER, WARPEDDIFF_PREC_BITS, WarpShear, WarpedTaps,
+    column_weights, uniform_weights, warp_taps,
 };
 
 #[inline(always)]
@@ -98,8 +98,8 @@ pub(super) fn section(
     center: &ProjectedCenter,
     shear: &WarpShear,
     round: u32,
+    tables: (&WarpedTaps, &[u8]),
 ) -> [[i32; 8]; 8] {
-    let tables = (&**WARPED_TAPS, NATURAL.as_flattened());
     wide.vectorize(
         #[inline(always)]
         || filter(wide, samples, stride, center, shear, round, tables),

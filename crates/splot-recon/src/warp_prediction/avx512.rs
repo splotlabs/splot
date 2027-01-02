@@ -106,6 +106,7 @@ fn unpack_natural_weights_v4(near: __m512i, far: __m512i) -> [__m512i; 4] {
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn horizontal_u8_v4<const SHARED: bool>(
     window: &Window<'_>,
+    even_odd: &[[u8; 8]; 512],
     alpha: i32,
     beta: i32,
     sx4: i32,
@@ -120,7 +121,6 @@ fn horizontal_u8_v4<const SHARED: bool>(
     let first = key(sx4.wrapping_sub(7 * beta).wrapping_sub(4 * alpha));
     let (mut keys_near, mut keys_far) = dual_row_keys(first, col_step, row_step);
     let mut source_at = window.column;
-    let even_odd = &**EVEN_ODD;
     let mut pairs = [_mm512_setzero_si512(); 7];
     let mut prev = _mm512_setzero_si512();
     for j in 0..8 {
@@ -165,6 +165,7 @@ fn horizontal_u8_v4<const SHARED: bool>(
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn vertical_v4<const SHARED: bool>(
     pairs: &[__m512i; 7],
+    natural: &[[u8; 8]; 512],
     gamma: i32,
     delta: i32,
     sy4: i32,
@@ -176,7 +177,6 @@ fn vertical_v4<const SHARED: bool>(
     let round = _mm512_set1_epi32(1 << (round1 + 7));
     let first = key(sy4.wrapping_sub(4 * delta).wrapping_sub(4 * gamma));
     let (mut keys_near, mut keys_far) = dual_row_keys(first, col_step, row_step);
-    let natural = &**NATURAL;
     let mut out = [_mm512_setzero_si512(); 4];
     for r in 0..4 {
         let (near, far) = filters_v4::<SHARED>(natural, keys_near, keys_far);
@@ -195,43 +195,24 @@ fn vertical_v4<const SHARED: bool>(
     out
 }
 
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn warp_sums_u8_v4(
     window: &Window<'_>,
+    (even_odd, natural): (&[[u8; 8]; 512], &[[u8; 8]; 512]),
     [alpha, beta, gamma, delta]: [i32; 4],
     [sx4, sy4]: [i32; 2],
     round1: u32,
 ) -> [__m512i; 4] {
-    match (shared_shear(alpha), shared_shear(gamma)) {
-        (true, true) => vertical_v4::<true>(
-            &horizontal_u8_v4::<true>(window, alpha, beta, sx4),
-            gamma,
-            delta,
-            sy4,
-            round1,
-        ),
-        (true, false) => vertical_v4::<false>(
-            &horizontal_u8_v4::<true>(window, alpha, beta, sx4),
-            gamma,
-            delta,
-            sy4,
-            round1,
-        ),
-        (false, true) => vertical_v4::<true>(
-            &horizontal_u8_v4::<false>(window, alpha, beta, sx4),
-            gamma,
-            delta,
-            sy4,
-            round1,
-        ),
-        (false, false) => vertical_v4::<false>(
-            &horizontal_u8_v4::<false>(window, alpha, beta, sx4),
-            gamma,
-            delta,
-            sy4,
-            round1,
-        ),
+    let pairs = if shared_shear(alpha) {
+        horizontal_u8_v4::<true>(window, even_odd, alpha, beta, sx4)
+    } else {
+        horizontal_u8_v4::<false>(window, even_odd, alpha, beta, sx4)
+    };
+    if shared_shear(gamma) {
+        vertical_v4::<true>(&pairs, natural, gamma, delta, sy4, round1)
+    } else {
+        vertical_v4::<false>(&pairs, natural, gamma, delta, sy4, round1)
     }
 }
 
@@ -243,7 +224,7 @@ pub(crate) fn section_u8_v4(
     round1: u32,
 ) -> [[i32; 8]; 8] {
     let shift = _mm_cvtsi32_si128(round1 as i32 + 8);
-    let rows = warp_sums_u8_v4(window, shear, phases, round1);
+    let rows = warp_sums_u8_v4(window, (&EVEN_ODD, &NATURAL), shear, phases, round1);
     let mut out = [[0i32; 8]; 8];
     for r in 0..4 {
         let shifted = _mm512_sra_epi32(rows[r], shift);
@@ -314,6 +295,7 @@ pub(crate) fn put_row_u8_v4(
 ) -> u64 {
     const SHIFT: u32 = INTER_ROUND1_NON_COMPOUND + 8;
     let two_tap = shear[0] == 0 && shear[1] == 0;
+    let tables = (&**EVEN_ODD, &**NATURAL);
     let zero = _mm512_setzero_si512();
     let mut written = 0u64;
     for index in 0..sections {
@@ -323,7 +305,7 @@ pub(crate) fn put_row_u8_v4(
         let Some(target) = output.get_mut(8 * index..8 * index + 7 * stride + 8) else {
             continue;
         };
-        let rows = warp_sums_u8_v4(&window, shear, phases, INTER_ROUND1_NON_COMPOUND);
+        let rows = warp_sums_u8_v4(&window, tables, shear, phases, INTER_ROUND1_NON_COMPOUND);
         for r in 0..4 {
             let clamped = _mm512_max_epi32(_mm512_srai_epi32::<SHIFT>(rows[r]), zero);
             let bytes = _mm512_cvtusepi32_epi8(clamped);

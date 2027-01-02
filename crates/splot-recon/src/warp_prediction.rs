@@ -142,14 +142,14 @@ impl<'p> PreparedWarpPrediction<'p> {
             INTER_ROUND1_NON_COMPOUND
         };
         let rows = output.as_chunks_mut::<WARPED_BLOCK_SIZE>().0;
+        let tables = warp_tables();
         splot_core::with_simd!(backend, simd => {
             warp_predict_section(
                 backend,
                 simd,
                 reference,
-                &params,
-                &self.shear,
-                round1,
+                (&params, &self.shear),
+                (round1, tables),
                 |row, rounded| {
                     rounded.store_array(&mut rows[row]);
                     Ok(())
@@ -181,6 +181,7 @@ impl<'p> PreparedWarpPrediction<'p> {
             .filter(|&len| len <= output.len())
             .ok_or(len_err(width.saturating_mul(height), output.len()))?;
         let output = &mut output[..needed];
+        let tables = warp_tables();
         splot_core::with_simd!(backend, simd => {
             for local_y in (0..height).step_by(WARPED_BLOCK_SIZE) {
                 let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
@@ -191,9 +192,8 @@ impl<'p> PreparedWarpPrediction<'p> {
                         backend,
                         simd,
                         reference,
-                        &params,
-                        &self.shear,
-                        INTER_ROUND1_COMPOUND,
+                        (&params, &self.shear),
+                        (INTER_ROUND1_COMPOUND, tables),
                         |row, rounded| {
                             if row < section_h {
                                 let dst = &mut output[(local_y + row) * width + local_x..][..section_w];
@@ -252,6 +252,7 @@ impl<'p> PreparedWarpPrediction<'p> {
                 return Ok(());
             }
             let sections = width.div_ceil(WARPED_BLOCK_SIZE);
+            let mut tables = None;
             for local_y in (0..height.div_ceil(WARPED_BLOCK_SIZE)).map(|s| s * WARPED_BLOCK_SIZE) {
                 let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
                 let row = self.params.at(x as i32, (y + local_y) as i32);
@@ -273,9 +274,13 @@ impl<'p> PreparedWarpPrediction<'p> {
                 if written.count_ones() as usize == sections {
                     continue;
                 }
+                let t = *tables.get_or_insert_with(warp_tables);
                 for section in (0..sections).filter(|&s| s >= 64 || written >> s & 1 == 0) {
-                    let at = [section * WARPED_BLOCK_SIZE, local_y];
-                    self.clipped_section(backend, simd, reference, block, at, (output, stride))?;
+                    let (at, dst) = (
+                        [section * WARPED_BLOCK_SIZE, local_y],
+                        (&mut *output, stride),
+                    );
+                    self.clipped_section(backend, simd, reference, (block, at), t, dst)?;
                 }
             }
             Ok(())
@@ -289,8 +294,8 @@ impl<'p> PreparedWarpPrediction<'p> {
         backend: SimdBackend,
         simd: S,
         reference: &PlaneSlice<'_, T>,
-        [x, y, width, height]: [usize; 4],
-        [local_x, local_y]: [usize; 2],
+        ([x, y, width, height], [local_x, local_y]): ([usize; 4], [usize; 2]),
+        tables: WarpTables<'_>,
         (output, stride): (&mut [T], usize),
     ) -> Result<()> {
         let params = self.params.at((x + local_x) as i32, (y + local_y) as i32);
@@ -302,9 +307,8 @@ impl<'p> PreparedWarpPrediction<'p> {
                 backend,
                 simd,
                 reference,
-                &params,
-                &self.shear,
-                INTER_ROUND1_NON_COMPOUND,
+                (&params, &self.shear),
+                (INTER_ROUND1_NON_COMPOUND, tables),
                 |row, rounded| {
                     splot_core::in_scope!(simd, {
                         if row < section_h {
@@ -926,19 +930,17 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
     backend: SimdBackend,
     simd: S,
     reference: &PlaneSlice<'_, T>,
-    params: &WarpPredictBlockParams,
-    shear: &WarpShear,
-    round1: u32,
+    (params, shear): (&WarpPredictBlockParams, &WarpShear),
+    (round1, tables): (u32, WarpTables<'_>),
     store: impl FnMut(usize, i32x8<S>) -> Result<()>,
 ) -> Result<()> {
     let projected = project_section_center(params)?;
     let origin = interior_warp_source_origin(reference, params, &projected);
     let skip_full_8tap =
         shear.alpha == 0 && shear.beta == 0 && two_tap_phase(projected.sx4).is_some();
+    let (ps, rt) = ((params, shear), (round1, tables));
     if !skip_full_8tap
-        && let Some(rows) = eight_bit::section(
-            backend, reference, shear, &projected, origin, params, round1,
-        )
+        && let Some(rows) = eight_bit::section(backend, reference, ps, &projected, origin, rt)
     {
         let mut store = store;
         for (row, values) in rows.into_iter().enumerate() {
@@ -967,6 +969,8 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
     } else {
         None
     };
+    let taps = tables.0;
+    let ctx = (shear, &projected, taps);
     if let Some((samples, stride, base)) = direct {
         #[cfg(target_arch = "x86_64")]
         if shear.beta == 0
@@ -976,14 +980,14 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
             && let Some(words) = T::u16_slice(samples)
             && let Some(wide) = backend.avx512_token()
         {
-            let rows = fixed::section(wide, &words[base..], stride, &projected, shear, round1);
+            let ft = (taps, tables.2.as_flattened());
+            let rows = fixed::section(wide, &words[base..], stride, &projected, shear, round1, ft);
             let mut store = store;
             for (row, values) in rows.into_iter().enumerate() {
                 store(row, i32x8::load_array(simd, values))?;
             }
             return Ok(());
         }
-        let taps = &**WARPED_TAPS;
         splot_core::in_scope!(simd, {
             if shear.alpha == 0
                 && shear.beta == 0
@@ -1023,8 +1027,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
             simd,
             wref,
             params.bounds(),
-            shear,
-            &projected,
+            ctx,
             row_range,
             &mut intermediate,
         );
@@ -1032,7 +1035,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
     if let Some(high) = vertical_two_tap {
         return two_tap_output(simd, high, &intermediate, round1, store);
     }
-    build_output(simd, shear, &projected, &intermediate, round1, store)
+    build_output(simd, ctx, &intermediate, round1, store)
 }
 
 const TWO_TAP_FIRST: usize = 3;
@@ -1286,12 +1289,10 @@ fn build_intermediate<S: Simd>(
     simd: S,
     reference: WarpRef<'_>,
     [first_x, first_y, last_x, last_y]: [i32; 4],
-    shear: &WarpShear,
-    projected: &ProjectedCenter,
+    (shear, projected, taps): (&WarpShear, &ProjectedCenter, &WarpedTaps),
     row_range: core::ops::Range<usize>,
     intermediate: &mut Intermediate,
 ) {
-    let taps = &**WARPED_TAPS;
     splot_core::in_scope!(simd, {
         let first_col = projected.x4_int.saturating_sub(7);
         let columns = clamped_columns(simd, reference.width(), first_col, [first_x, last_x]);
@@ -1444,13 +1445,11 @@ fn transpose_warp_taps<S: Simd>(
 #[inline]
 fn build_output<S: Simd>(
     simd: S,
-    shear: &WarpShear,
-    projected: &ProjectedCenter,
+    (shear, projected, taps): (&WarpShear, &ProjectedCenter, &WarpedTaps),
     intermediate: &Intermediate,
     round1: u32,
     mut store: impl FnMut(usize, i32x8<S>) -> Result<()>,
 ) -> Result<()> {
-    let taps = &**WARPED_TAPS;
     #[cfg(target_arch = "aarch64")]
     if shear.gamma == 0
         && shear.delta != 0
@@ -1779,6 +1778,23 @@ static WARPED_TAPS: LazyLock<Box<WarpedTaps>> = LazyLock::new(|| {
     }
     taps
 });
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+type WarpTables<'a> = (&'a WarpedTaps, &'a [[u8; 8]; 512], &'a [[u8; 8]; 512]);
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+type WarpTables<'a> = (&'a WarpedTaps,);
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+fn warp_tables() -> WarpTables<'static> {
+    (&WARPED_TAPS, &eight_bit::EVEN_ODD, &eight_bit::NATURAL)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
+fn warp_tables() -> WarpTables<'static> {
+    (&WARPED_TAPS,)
+}
 
 #[inline(always)]
 fn warp_taps<S: Simd>(simd: S, warped_taps: &WarpedTaps, phase: i32) -> i16x8<S> {

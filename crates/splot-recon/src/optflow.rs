@@ -110,7 +110,12 @@ pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
         return Ok(&scratch.deltas);
     };
     let block = (preds, starts, stride, [width, height], unit_size);
-    splot_core::with_simd!(backend, simd => block_deltas(simd, backend, block, weights, &mut scratch.deltas));
+    #[cfg(target_arch = "x86_64")]
+    if let (Some(v4), Some(avx2)) = (backend.avx512_v4(), backend.avx2_token()) {
+        block_deltas_v4(avx2, v4, block, weights, &mut scratch.deltas);
+        return Ok(&scratch.deltas);
+    }
+    splot_core::with_simd!(backend, simd => block_deltas(simd, block, weights, &mut scratch.deltas));
     Ok(&scratch.deltas)
 }
 
@@ -125,44 +130,14 @@ type Block<'a, P> = ([&'a [P]; 2], [usize; 2], usize, [usize; 2], usize);
 
 type Tile<'a, P> = ([&'a [P]; 2], [usize; 2], usize);
 
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-fn block_deltas_v4<S: Simd, P: ReconSample>(
-    simd: S,
-    backend: SimdBackend,
-    block: Block<'_, P>,
-    weights: Weights,
-    deltas: &mut [[[i32; 2]; 2]],
-) {
-    block_deltas_impl::<S, P, true>(simd, backend, block, weights, deltas);
-}
-
 #[inline]
-fn block_deltas<S: Simd, P: ReconSample>(
+fn run_block_deltas<S: Simd>(
     simd: S,
-    backend: SimdBackend,
-    block: Block<'_, P>,
+    ([width, height], unit_size): ([usize; 2], usize),
     weights: Weights,
     deltas: &mut [[[i32; 2]; 2]],
+    mut tile_sums: impl FnMut([usize; 2], [usize; 2]) -> OptflowSums,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    if backend.avx512_v4().is_some() {
-        block_deltas_v4(simd, backend, block, weights, deltas);
-        return;
-    }
-    block_deltas_impl::<S, P, false>(simd, backend, block, weights, deltas);
-}
-
-#[inline]
-fn block_deltas_impl<S: Simd, P: ReconSample, const USE_V4: bool>(
-    simd: S,
-    backend: SimdBackend,
-    (preds, starts, stride, [width, height], unit_size): Block<'_, P>,
-    weights: Weights,
-    deltas: &mut [[[i32; 2]; 2]],
-) {
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = backend;
     splot_core::in_scope!(simd, {
         let shift = unit_size.trailing_zeros();
         let columns = width >> shift;
@@ -170,61 +145,8 @@ fn block_deltas_impl<S: Simd, P: ReconSample, const USE_V4: bool>(
         while y < height {
             let mut x = 0;
             while x < width {
-                let tile_starts = starts.map(|start| start + y * stride + x);
-                let tile = (preds, tile_starts, stride);
                 let size = [width - x, height - y].map(|size| size.min(GRADIENT_UNIT));
-                #[cfg(target_arch = "x86_64")]
-                let sums = if USE_V4
-                    && let Some(v4) = backend.avx512_v4()
-                    && (size == [16, 16] || size == [16, 8] || size == [8, 8])
-                {
-                    if let (Some(p0), Some(p1)) = (P::u8_slice(preds[0]), P::u8_slice(preds[1])) {
-                        crate::avx512_v4::optflow_tile_u8(
-                            v4,
-                            [p0, p1],
-                            tile_starts,
-                            stride,
-                            size,
-                            weights.distances,
-                            weights.downshift,
-                            unit_size == 4,
-                        )
-                    } else if let (Some(p0), Some(p1)) =
-                        (P::u16_slice(preds[0]), P::u16_slice(preds[1]))
-                    {
-                        crate::avx512_v4::optflow_tile_u16(
-                            v4,
-                            [p0, p1],
-                            tile_starts,
-                            stride,
-                            size,
-                            weights.distances,
-                            weights.downshift,
-                            weights.max,
-                            unit_size == 4,
-                        )
-                    } else {
-                        match size {
-                            [16, 16] => tile_sums::<S, P, 16, 16>(simd, tile, weights),
-                            [16, _] => tile_sums::<S, P, 16, 8>(simd, tile, weights),
-                            _ => tile_8x8(simd, tile, weights, unit_size == 4),
-                        }
-                    }
-                } else {
-                    match size {
-                        [16, 16] => tile_sums::<S, P, 16, 16>(simd, tile, weights),
-                        [16, _] => tile_sums::<S, P, 16, 8>(simd, tile, weights),
-                        [_, 16] => tile_sums::<S, P, 8, 16>(simd, tile, weights),
-                        _ => tile_8x8(simd, tile, weights, unit_size == 4),
-                    }
-                };
-                #[cfg(not(target_arch = "x86_64"))]
-                let sums = match size {
-                    [16, 16] => tile_sums::<S, P, 16, 16>(simd, tile, weights),
-                    [16, _] => tile_sums::<S, P, 16, 8>(simd, tile, weights),
-                    [_, 16] => tile_sums::<S, P, 8, 16>(simd, tile, weights),
-                    _ => tile_8x8(simd, tile, weights, unit_size == 4),
-                };
+                let sums = tile_sums([x, y], size);
                 if sums[3..] != [[0; 8]; 2] {
                     let solved = solve_units(simd, &sums, weights.distances);
                     let [tile_columns, tile_rows] = size.map(|size| size >> shift);
@@ -242,6 +164,65 @@ fn block_deltas_impl<S: Simd, P: ReconSample, const USE_V4: bool>(
             y += GRADIENT_UNIT;
         }
     });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn block_deltas_v4<P: ReconSample>(
+    avx2: fearless_simd::Avx2,
+    v4: splot_core::simd::Avx512V4,
+    (preds, starts, stride, shape, unit_size): Block<'_, P>,
+    weights: Weights,
+    deltas: &mut [[[i32; 2]; 2]],
+) {
+    let u8_preds = P::u8_slice(preds[0]).zip(P::u8_slice(preds[1]));
+    let u16_preds = P::u16_slice(preds[0]).zip(P::u16_slice(preds[1]));
+    run_block_deltas(
+        avx2,
+        (shape, unit_size),
+        weights,
+        deltas,
+        #[inline(always)]
+        |[x, y], size| {
+            let st = starts.map(|start| start + y * stride + x);
+            let (d, s, u4) = (weights.distances, weights.downshift, unit_size == 4);
+            if size == [8, 16] {
+                tile_sums::<_, P, 8, 16>(avx2, (preds, st, stride), weights)
+            } else if let Some((p0, p1)) = u8_preds {
+                crate::avx512_v4::optflow_tile_u8(v4, [p0, p1], st, stride, size, d, s, u4)
+            } else if let Some((p0, p1)) = u16_preds {
+                let m = weights.max;
+                crate::avx512_v4::optflow_tile_u16(v4, [p0, p1], st, stride, size, d, s, m, u4)
+            } else {
+                OptflowSums::default()
+            }
+        },
+    );
+}
+
+#[inline(never)]
+fn block_deltas<S: Simd, P: ReconSample>(
+    simd: S,
+    (preds, starts, stride, shape, unit_size): Block<'_, P>,
+    weights: Weights,
+    deltas: &mut [[[i32; 2]; 2]],
+) {
+    run_block_deltas(
+        simd,
+        (shape, unit_size),
+        weights,
+        deltas,
+        #[inline(always)]
+        |[x, y], size| {
+            let tile = (preds, starts.map(|start| start + y * stride + x), stride);
+            match size {
+                [16, 16] => tile_sums::<S, P, 16, 16>(simd, tile, weights),
+                [16, _] => tile_sums::<S, P, 16, 8>(simd, tile, weights),
+                [_, 16] => tile_sums::<S, P, 8, 16>(simd, tile, weights),
+                _ => tile_8x8(simd, tile, weights, unit_size == 4),
+            }
+        },
+    );
 }
 
 const FIRST_LANE: [u8; 16] = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1];
