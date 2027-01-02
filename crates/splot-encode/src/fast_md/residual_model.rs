@@ -1110,8 +1110,8 @@ impl SourceResidualCoder<'_> {
         let rdoq_block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let scan = coefficient_scan(tx)?;
         let g_plain = ist::plain_rd_score(&rdoq_block, coeffs, scan, &score_params);
-        let slack = tx_choice::ist_margins_q8(trials.min(usize::from(u8::MAX)) as u8, is_inter)
-            .map(|(s, _)| s);
+        let (slack, _) =
+            tx_choice::ist_margins_q8(trials.min(usize::from(u8::MAX)) as u8, is_inter);
         for set in 0..sets {
             if !is_inter
                 && set >= 4
@@ -1131,7 +1131,7 @@ impl SourceResidualCoder<'_> {
                 let header_delta = i64::from(header.sec_delta[usize::from(sec_tx_type)])
                     + i64::from(header.mps[usize::from(set)]);
                 let g_ist = score - header_delta;
-                if slack.is_none_or(|slack| g_ist.saturating_add(slack) >= g_plain) {
+                if g_ist.saturating_add(slack) >= g_plain {
                     ranked
                         .push((g_ist, ist))
                         .ok_or(TileWriterError::Unsupported(

@@ -700,6 +700,8 @@ impl SourceResidualCoder<'_> {
         );
         if self.ist_mode_trial && !syntax.leaf_is_inter() {
             plan.ist_trials = plan.ist_trials.min(self.preset.intra_ist_mode_trials);
+        } else if self.cctx_mode_trial && syntax.leaf_is_inter() {
+            plan.ist_trials = plan.ist_trials.min(1);
         }
         if let Some(tx) = plan.direct(self.candidate, tx) {
             return self.code_into(syntax, &tx, out);
@@ -725,6 +727,8 @@ impl SourceResidualCoder<'_> {
         );
         if self.ist_mode_trial && !syntax.leaf_is_inter() {
             plan.ist_trials = plan.ist_trials.min(self.preset.intra_ist_mode_trials);
+        } else if self.cctx_mode_trial && syntax.leaf_is_inter() {
+            plan.ist_trials = plan.ist_trials.min(1);
         }
         if let Some(tx) = plan.direct(self.candidate, tx) {
             return self.code(syntax, &tx);
@@ -878,12 +882,9 @@ impl SourceResidualCoder<'_> {
                 if let Some(&(g_best, _)) = candidates.first() {
                     #[cfg(test)]
                     let first_ist = candidates[0].1;
-                    let margin =
-                        ist_margins_q8(plan.ist_trials, syntax.leaf_is_inter()).map(|(_, m)| m);
+                    let (_, margin) = ist_margins_q8(plan.ist_trials, syntax.leaf_is_inter());
                     for (tried, &(g_k, ist)) in candidates.iter().enumerate() {
-                        if tried >= 1
-                            && margin.is_some_and(|margin| g_best.saturating_sub(g_k) > margin)
-                        {
+                        if tried >= 1 && g_best.saturating_sub(g_k) > margin {
                             break;
                         }
                         let d = self.code_type(syntax, &TransformBlock { ist, ..tx })?;
@@ -1205,19 +1206,20 @@ pub(crate) const RANKED_IST_SETS: u8 = 7;
 /// The secondary transforms of those sets, three `sec_tx_type` kernels in each.
 pub(crate) const IST_KERNELS: usize = 3 * RANKED_IST_SETS as usize;
 
-/// Zero-gain slack and early-stop margin (in 1/256-bit `q8` units) for IST search,
-/// or `None` on exhaustive presets (`trials >= 12` intra / `>= 3` inter).
-pub(crate) const fn ist_margins_q8(trials: u8, is_inter: bool) -> Option<(i64, i64)> {
-    if (is_inter && trials >= 3) || trials >= 12 {
-        None
+/// Zero-gain slack and early-stop margin (in 1/256-bit `q8` units) for IST search.
+pub(crate) const fn ist_margins_q8(trials: u8, is_inter: bool) -> (i64, i64) {
+    if is_inter && trials >= 3 {
+        (8 * 256, 10 * 256)
+    } else if trials >= 12 {
+        (12 * 256, 14 * 256)
     } else if trials >= 6 {
-        Some((8 * 256, 10 * 256))
+        (8 * 256, 10 * 256)
     } else if trials >= 3 {
-        Some((6 * 256, 6 * 256))
+        (6 * 256, 6 * 256)
     } else if trials == 2 {
-        Some((4 * 256, 4 * 256))
+        (4 * 256, 4 * 256)
     } else {
-        Some((2 * 256, 3 * 256))
+        (2 * 256, 3 * 256)
     }
 }
 

@@ -22,6 +22,17 @@ use super::{SourceResidualCoder, kernel};
 type RotatedPair = (Vec<i32>, Vec<i32>, u8, [Option<Coded>; 2], u64);
 
 impl SourceResidualCoder<'_> {
+    #[must_use]
+    pub(crate) fn chroma_lambda(&self) -> Lambda {
+        let (sx, sy) = self.subsampling;
+        self.lambda.for_chroma_at_q8(
+            self.preset.chroma_lambda_pct,
+            sx,
+            sy,
+            qindex_8bit(self.qindex, self.bit_depth),
+        )
+    }
+
     /// Both blocks coded plainly, or with the best Stage 0/1/2 CCTX rotation.
     pub(super) fn choose_chroma_pair(
         &mut self,
@@ -179,8 +190,7 @@ impl SourceResidualCoder<'_> {
             })
             .and_then(|(idx, _)| u8::try_from(idx + 1).ok());
         let (log2_w, log2_h) = tx_log2(u.tx_size)?;
-        let (sx, sy) = self.subsampling;
-        let lambda_chroma = Lambda::for_chroma(self.lambda, self.preset.chroma_lambda_pct, sx, sy);
+        let lambda_chroma = self.chroma_lambda();
         let r_cctx = syntax.cctx_type_costs()?;
         let r_cctx_min = *r_cctx[1..].iter().min().unwrap_or(&0);
         let (_, max_gain, _) = kernel_gain_bounds(u.tx_type, log2_w, log2_h, syntax.uses_ddt());
@@ -300,7 +310,8 @@ impl SourceResidualCoder<'_> {
         };
         let bit_cost = u128::from(lambda_chroma.sse_per_bit_q16()) << 8;
         let (slack_bits, margin_bits) = match self.preset.cctx_candidates {
-            4.. => (5u128, 8u128),
+            6.. => (6u128, 9u128),
+            4.. => (5, 8),
             3 => (3, 5),
             _ => (2, 3),
         };
@@ -406,8 +417,7 @@ impl SourceResidualCoder<'_> {
         let backend = syntax.samples.backend();
         let u_eob = eob(backend, u, levels[0])?;
         let v_eob = eob(backend, v, levels[1])?;
-        let (sx, sy) = self.subsampling;
-        let lambda = Lambda::for_chroma(self.lambda, self.preset.chroma_lambda_pct, sx, sy);
+        let lambda = self.chroma_lambda();
         let walked = |syntax: &mut IntraTileSyntax| -> core::result::Result<Bits, TileWriterError> {
             let mut sink = RateSink::frozen();
             Ok(

@@ -260,9 +260,20 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             walk.write_leaf(leaf, choice, self.coder, planes.clone())?
         };
         self.coded = walk.coded;
-        let mut distortion = 0;
+        let chroma_lambda = if planes.start == 0 {
+            self.coder.chroma_lambda()
+        } else {
+            self.lambda
+        };
+        let mut distortion = 0u64;
         for tx in blocks.iter().filter(|tx| planes.contains(&tx.plane)) {
-            distortion += self.syntax.samples.block_sse(tx)?;
+            let sse = self.syntax.samples.block_sse(tx)?;
+            let weighted = if tx.plane > 0 && planes.start == 0 {
+                self.lambda.weight_chroma_sse(chroma_lambda, sse)
+            } else {
+                sse
+            };
+            distortion = distortion.saturating_add(weighted);
         }
         Ok(RdCost {
             distortion,
@@ -433,9 +444,22 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         let costs = self.trial_costs(leaf, &candidates, &planes, start, true)?;
         let mut ranked: Vec<(u128, usize)> = costs.into_iter().zip(0..).collect();
         crate::sort_small(&mut ranked);
+        let limit = if (3..usize::MAX).contains(&keep)
+            && !md_cache::screen_tools_enabled(self.preset)
+            && ranked[0].0 > 0
+        {
+            let cutoff = ranked[0].0.saturating_add(ranked[0].0 >> 2);
+            let within = ranked[..keep]
+                .iter()
+                .take_while(|&&(c, _)| c <= cutoff)
+                .count();
+            within.max(2)
+        } else {
+            keep
+        };
         #[cfg(test)]
-        MDS1_PRUNED.set(MDS1_PRUNED.get() + ranked.len() - keep);
-        ranked.truncate(keep);
+        MDS1_PRUNED.set(MDS1_PRUNED.get() + ranked.len() - limit);
+        ranked.truncate(limit);
         if let Some(trace) = &mut self.coder.trace {
             let kept = ranked.iter().map(|&(_, index)| index);
             trace.settle(traced, kept, (ModeOutcome::Advanced, ModeOutcome::Pruned));
@@ -479,9 +503,8 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         self.coder.cctx_mode_trial = prev_cctx_trial;
         self.syntax.set_scalar_trial(false);
         let cost = cost?;
-        let (pct, (sx, sy)) = (self.preset.chroma_lambda_pct, self.coder.subsampling);
         let lambda = if planes.start > 0 {
-            self.lambda.for_chroma(pct, sx, sy)
+            self.coder.chroma_lambda()
         } else {
             self.lambda
         };

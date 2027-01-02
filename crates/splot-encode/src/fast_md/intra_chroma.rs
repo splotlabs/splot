@@ -63,7 +63,7 @@ fn best_chroma_mode_impl<const ATTENUATE: bool>(
     } else {
         (w >> sx, h >> sy)
     };
-    let scale = intra_scale(coder.lambda, units);
+    let scale = intra_scale(coder.chroma_lambda(), units);
     let traced = coder.trace.as_ref().map_or(0, SearchTrace::len);
     let luma_ready = leaf.chroma_part_luma().is_some();
     let mut copied_luma = false;

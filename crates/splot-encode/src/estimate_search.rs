@@ -54,7 +54,13 @@ impl ResidualCoder for EstimateResidualCoder<'_, '_> {
                 .residual_estimate(satd, size)
                 .saturating_add((3 * lambda.sse_per_bit_q16()) >> 16);
             self.coded |= coded < skipped;
-            self.distortion += coded.min(skipped);
+            let best = coded.min(skipped);
+            let weighted = if tx.plane > 0 && self.planes.start == 0 {
+                self.lambda.weight_chroma_sse(self.chroma_lambda, best)
+            } else {
+                best
+            };
+            self.distortion = self.distortion.saturating_add(weighted);
         }
         Ok(TransformDecision {
             tx_type: tx.tx_type,
@@ -107,13 +113,11 @@ impl TrialCoder<'_, '_> {
     ) -> Result<RdCost> {
         let mut sink = RateSink::adapting();
         let mut walk = Walk::trial(self.syntax, &mut sink);
-        let (sx, sy) = self.coder.subsampling;
+        let chroma_lambda = self.coder.chroma_lambda();
         let mut coder = EstimateResidualCoder {
             coder: &mut *self.coder,
             lambda: self.lambda,
-            chroma_lambda: self
-                .lambda
-                .for_chroma(self.preset.chroma_lambda_pct, sx, sy),
+            chroma_lambda,
             planes: planes.clone(),
             distortion: 0,
             coded: false,

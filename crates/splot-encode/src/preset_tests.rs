@@ -346,9 +346,20 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.sdp_chroma_search,
             p0.extended_sdp,
             p0.compound_candidates,
+            p0.compound_refs,
         ),
-        (0, 8, 4, 2, 1, 6)
+        (0, 8, 4, 2, 1, 6, 5)
     );
+    assert_eq!(
+        (
+            p0.chroma_lambda_pct,
+            p0.cctx_candidates,
+            p0.u_delta_q,
+            p0.v_delta_q,
+        ),
+        (58, 6, -3, -3)
+    );
+    assert_eq!(p0.tx_type_model_keep, Levels::by_frame([6, 6, 4, 4]));
     assert_eq!(p0.guide_margin, Levels::by_frame([100, 50, 15, 0]));
     assert_eq!(p0.intra_modes, Levels::by_frame([13, 13, 12, 12]));
     assert_eq!(p0.full_trials, Levels::by_frame([6, 4, 4, 4]));
@@ -363,7 +374,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.inter_ist_trials,
             p0.inter_ddt,
         ),
-        (12, 12, 3, true)
+        (12, 4, 3, true)
     );
     assert_eq!(
         (
@@ -398,9 +409,10 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.wiener_ns_all_refs,
             p0.cdef_pairs,
             p0.cdef_damping_search,
+            p0.cdef_on_skip,
             p0.df_sub_pu,
         ),
-        (2, 4, 4, true, 64, false, true)
+        (2, 4, 4, true, 64, true, true, true)
     );
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
         let expected_sdp_chroma = if i < 3 { 2 } else { u8::from(i <= 7) };
