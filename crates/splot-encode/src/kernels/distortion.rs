@@ -1927,6 +1927,7 @@ pub(super) fn satd_scalar<T: ReconSample>(
 
 /// The in-place unnormalized Walsh-Hadamard butterfly over the samples of `v`
 /// at `0, step, 2 * step, ...` (`v.len() / step` of them, a power of two).
+#[cfg(test)]
 pub(super) fn hadamard_1d(v: &mut [i32], step: usize) {
     let n = v.len().div_ceil(step);
     let mut half = 1;
