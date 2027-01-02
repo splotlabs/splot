@@ -1063,3 +1063,59 @@ fn screen_presets_keep_explicit_opfl_policy() {
         assert_eq!(row.opfl, i < 10, "p{i}");
     }
 }
+
+#[test]
+fn opfl_overrides_precede_default_opfl_refine_choose() {
+    use crate::config::PresetOrigin;
+    use crate::gop::{REFINE_ALL, REFINE_NONE, REFINE_SWITCHABLE, frame_tools};
+    use crate::headers::FrameTiles;
+
+    let ctx = PresetContext::default();
+    let opfl_choose = PresetParams::FIELD_DESCRIPTORS
+        .iter()
+        .find(|f| f.name == "opfl_refine_choose")
+        .unwrap();
+    let mode = |params: &PresetParams| frame_tools((params, ctx), &FrameTiles::default(), 128).2.5;
+    let resolve = |preset, class, overrides: &[(&str, &str)]| {
+        let mut cfg = Config::new(64, 64);
+        cfg.preset = Preset::new(preset).unwrap();
+        cfg.content_class = class;
+        cfg.preset_overrides = overrides
+            .iter()
+            .map(|&(k, v)| (k.into(), v.into()))
+            .collect();
+        cfg.resolve().unwrap()
+    };
+
+    for (preset, class) in [
+        (0, ContentClass::Natural),
+        (4, ContentClass::Natural),
+        (3, ContentClass::Screen),
+    ] {
+        let off = resolve(preset, class, &[("opfl", "false")]);
+        assert!(!off.normal.params.opfl_refine_choose);
+        assert_eq!(mode(&off.normal.params), REFINE_NONE);
+        assert_eq!(off.normal.origin(opfl_choose, ctx), PresetOrigin::Explicit);
+
+        let all = resolve(preset, class, &[("opfl_refine_all", "true")]);
+        assert!(!all.normal.params.opfl_refine_choose);
+        assert_eq!(mode(&all.normal.params), REFINE_ALL);
+        assert_eq!(all.normal.origin(opfl_choose, ctx), PresetOrigin::Explicit);
+    }
+
+    for order in [
+        &[("opfl", "false"), ("opfl_refine_choose", "true")][..],
+        &[("opfl_refine_choose", "true"), ("opfl", "false")],
+    ] {
+        let keep_choose = resolve(4, ContentClass::Natural, order);
+        assert!(keep_choose.normal.params.opfl_refine_choose);
+        assert_eq!(mode(&keep_choose.normal.params), REFINE_SWITCHABLE);
+    }
+    let all_with_choose = resolve(
+        4,
+        ContentClass::Natural,
+        &[("opfl_refine_all", "true"), ("opfl_refine_choose", "true")],
+    );
+    assert!(all_with_choose.normal.params.opfl_refine_choose);
+    assert_eq!(mode(&all_with_choose.normal.params), REFINE_SWITCHABLE);
+}

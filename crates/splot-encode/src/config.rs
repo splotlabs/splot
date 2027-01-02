@@ -1250,6 +1250,7 @@ impl Config {
         let mut explicit_bitrate_mini_gop = false;
         let mut explicit_gdf_unit_sb = false;
         let mut explicit_psnr_aq = false;
+        let mut explicit_opfl_refine_choose = false;
         for (name, value) in &self.preset_overrides {
             if self.is_lossless() && PresetParams::lossless_refuses(name, value) {
                 return Err(Error::LosslessWith { what: name.clone() });
@@ -1260,6 +1261,25 @@ impl Config {
             explicit_bitrate_mini_gop |= field == "bitrate_mini_gop_size";
             explicit_gdf_unit_sb |= field == "gdf_unit_sb";
             explicit_psnr_aq |= field == "psnr_aq";
+            explicit_opfl_refine_choose |= field == "opfl_refine_choose";
+        }
+        if !explicit_opfl_refine_choose
+            && row.opfl_refine_choose
+            && (!row.opfl || row.opfl_refine_all)
+        {
+            row.opfl_refine_choose = false;
+            let off_src = (!row.opfl).then(|| origins.get("opfl").copied()).flatten();
+            let all_src = row
+                .opfl_refine_all
+                .then(|| origins.get("opfl_refine_all").copied())
+                .flatten();
+            if let Some((_, origin)) = [off_src, all_src]
+                .into_iter()
+                .flatten()
+                .max_by_key(|&(s, _)| s)
+            {
+                record("opfl_refine_choose", origin);
+            }
         }
         if screen_row && !row.intrabc_local && !explicit_intrabc_inter && row.intrabc_inter {
             row.intrabc_inter = false;
