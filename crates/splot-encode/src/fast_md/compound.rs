@@ -8,11 +8,11 @@ use super::{
     BlockCosts, FastMdInputs, FastRankedList, FastScoreState, rank_trial, refine, trace_estimated,
 };
 use crate::encoder_syntax::{
-    CompoundMode, CompoundModes, CompoundType, InterIntra, InterPrediction, IntraTileSyntax,
-    LeafBlock, MotionVector,
+    CompoundMode, CompoundModes, CompoundType, InterPrediction, IntraTileSyntax, LeafBlock,
+    MotionVector,
 };
 use crate::intra_frame::SourceResidualCoder;
-use crate::mode_decision::{codable, luma_prediction_satd};
+use crate::mode_decision::{codable, luma_prediction_satd, single_interintra_candidates};
 use crate::motion_search::{MotionSearch, one_sided_steps};
 use crate::mvd_interp_search::FastInterCandidate;
 use crate::rd::{Bits, Lambda};
@@ -250,45 +250,21 @@ pub(super) fn eval_fast_interintra(
     {
         return Ok([None, None]);
     }
-    let (w, h) = leaf.dimensions()?;
-    let area = (w * h) as u64;
-    if single_satd <= (area >> 1) || !syntax.interintra_reads(leaf)?.0 {
-        return Ok([None, None]);
-    }
-    let (avail_up, avail_left) = syntax.interintra_availability(leaf);
-    if !avail_up && !avail_left {
-        return Ok([None, None]);
-    }
-    let clean = InterModes {
-        bawp: None,
-        interintra: None,
-        ..single
-    };
-    let costs = syntax.interintra_costs(
+    let cands = single_interintra_candidates(
+        syntax,
         leaf,
-        InterPrediction::Single(clean),
         lambda,
-        inputs.preset.interintra_search > 0,
-        false,
+        single,
+        (single_satd, 1),
+        (inputs.preset.interintra_search > 0, false),
     )?;
-    let wrap = |mode, wedge| {
-        InterPrediction::Single(InterModes {
-            interintra: Some(InterIntra { mode, wedge }),
-            ..clean
-        })
-    };
     let mut out = [None, None];
-    for (slot, cand) in [
-        costs.best_smooth.map(|(_, m)| wrap(m, None)),
-        costs.best_wedge.map(|(_, m, i)| wrap(m, Some(i))),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if let Some(pred) = cand
-            && let Some(satd) = luma_prediction_satd(syntax, leaf, pred)?
-        {
-            out[slot] = Some((pred, satd));
+    for (slot, cand) in out.iter_mut().zip(cands) {
+        if let Some(modes) = cand {
+            let pred = InterPrediction::Single(modes);
+            if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
+                *slot = Some((pred, satd));
+            }
         }
     }
     Ok(out)

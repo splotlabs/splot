@@ -139,6 +139,14 @@ pub(crate) trait PartitionSearch {
         node: Self::Node,
         partition: Partition,
     ) -> Result<Bits, Self::Error>;
+    /// Whether `node` codes `region_type` after `partition`.
+    fn codes_region_type(
+        &self,
+        _node: Self::Node,
+        _partition: Partition,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
     /// The rate of the `region_type` that `node` codes after `partition`,
     /// `INTRA_REGION` when `intra`; `None` when it codes none.
     fn region_rate(
@@ -1013,7 +1021,14 @@ async fn search<S: ShapeHooks + ?Sized>(
             }
         }
     }
-    let start = if candidates.len() > 1 || preset.extended_sdp > 0 || begun {
+    let need_save = candidates.len() > 1
+        || begun
+        || (preset.extended_sdp > 0
+            && match candidates.as_slice() {
+                [(p, _)] if *p != Partition::None => coder.codes_region_type(node, *p)?,
+                _ => false,
+            });
+    let start = if need_save {
         Some(coder.save(node, None)?)
     } else {
         None
@@ -1303,9 +1318,8 @@ async fn search_split_guided<S: ShapeHooks + ?Sized>(
         distortion: 0,
         rate: coder.partition_rate(node, partition)?,
     };
-    cost.rate += coder
-        .region_rate(node, partition, false)?
-        .unwrap_or_default();
+    let region_bits = coder.region_rate(node, partition, false)?;
+    cost.rate += region_bits.unwrap_or_default();
     let mut trees = Vec::with_capacity(children.len());
     for (i, &child) in children.iter().enumerate() {
         let spent = cost.cost(lambda);
@@ -1336,35 +1350,38 @@ async fn search_split_guided<S: ShapeHooks + ?Sized>(
         };
         (tree, cost)
     });
-    let all_intra = split
-        .as_ref()
-        .is_some_and(|(tree, _)| tree.count_leaves(&|choice| choice.inter_pred().is_some()) == 0);
-    let skip_or_zero = split.as_ref().is_some_and(|(tree, cost)| {
-        cost.distortion == 0
-            || tree.count_leaves(&|choice| {
-                !matches!(
-                    choice.inter_pred(),
-                    Some(crate::encoder_syntax::InterPrediction::SkipMode { .. })
-                )
-            }) == 0
-    });
-    let level = preset.extended_sdp;
-    let try_region = match level {
-        1 => {
-            all_intra
-                || coder.region_rescue_candidate(
-                    node,
-                    partition,
-                    split.as_ref().map(|(tree, cost)| (tree, *cost)),
-                    lambda,
-                )
-        }
-        2.. => !skip_or_zero,
-        _ => false,
-    };
-    match start {
-        Some(start) if try_region => {
-            better_region(
+    if region_bits.is_some()
+        && let Some(start) = start
+    {
+        let try_region = match preset.extended_sdp {
+            1 => {
+                let all_intra = split.as_ref().is_some_and(|(tree, _)| {
+                    tree.count_leaves(&|choice| choice.inter_pred().is_some()) == 0
+                });
+                all_intra
+                    || coder.region_rescue_candidate(
+                        node,
+                        partition,
+                        split.as_ref().map(|(tree, cost)| (tree, *cost)),
+                        lambda,
+                    )
+            }
+            2.. => {
+                let skip_or_zero = split.as_ref().is_some_and(|(tree, cost)| {
+                    cost.distortion == 0
+                        || tree.count_leaves(&|choice| {
+                            !matches!(
+                                choice.inter_pred(),
+                                Some(crate::encoder_syntax::InterPrediction::SkipMode { .. })
+                            )
+                        }) == 0
+                });
+                !skip_or_zero
+            }
+            _ => false,
+        };
+        if try_region {
+            return better_region(
                 coder,
                 (node, partition),
                 (preset, lambda),
@@ -1373,10 +1390,10 @@ async fn search_split_guided<S: ShapeHooks + ?Sized>(
                 shape,
                 (start, split),
             )
-            .await
+            .await;
         }
-        _ => Ok(split),
     }
+    Ok(split)
 }
 
 /// The cheaper of the shared-tree result `split` of `partition` at `node`

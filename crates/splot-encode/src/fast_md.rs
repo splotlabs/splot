@@ -36,8 +36,9 @@ pub(crate) use residual_model::kernel_gain_bounds;
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
 use crate::mode_decision::{
-    Guide, SearchedLeaves, ShapeParts, ShapeSearch, SharesShapes, codable, guided_partition,
-    node_hash, replays, run_search, two_pass_partition,
+    Guide, SearchedLeaves, ShapeParts, ShapeSearch, SharesShapes, allowed_partitions, codable,
+    follow_luma, guided_partition, region_rate, replays, run_search, search_bawp,
+    two_pass_partition,
 };
 use crate::mvd_interp_search::{
     FastInterCandidate, mvd_choice_scored, pick_filter_fast, select_matching_drl,
@@ -71,9 +72,7 @@ use crate::loop_filter::{CodedTile, FrameDecisions};
 use crate::motion_search::MotionSearch;
 use crate::preset::{FrameKind, PresetContext, PresetParams};
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, block_rate, typed_rate};
-use crate::rd::partition::{
-    Candidates, PartitionMemo, PartitionSearch, SearchedLeaf, search_guided_with_memo,
-};
+use crate::rd::partition::{Candidates, PartitionSearch, SearchedLeaf, search_guided_with_memo};
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::coeffs::{eob, known_eob};
 use crate::tile_writer::{
@@ -325,13 +324,18 @@ fn staged_search(
     if let Some(types) = &mut coder.types {
         types.clear()?;
     }
-    let mut memo = PartitionMemo::default();
+    let mut scratch = core::mem::take(&mut coder.trial_scratch);
+    scratch.clear();
+    let mut memo = core::mem::take(&mut scratch.memo);
+    let luma = core::mem::take(&mut scratch.luma);
+    let leaves = core::mem::take(&mut scratch.leaves);
     let (costs, told) = costs.unzip();
     let limits = (
         told.map_or_else(Arc::default, Arc::clone),
         costs.as_ref().map(|costs| costs.margin),
     );
-    let mut trial = FastPartitionCoder::new(syntax, coder, (inputs, lambda), costs);
+    let mut trial =
+        FastPartitionCoder::with_scratch(syntax, coder, (inputs, lambda), costs, (luma, leaves));
     let mut parts = trial.parts();
     let helped = parts.share_search(inputs.preset, (lambda, levels.as_ref()), limits);
     let (preset, levels) = (inputs.preset, levels.as_ref());
@@ -345,6 +349,11 @@ fn staged_search(
     );
     let result = run_search(helped.as_ref(), search);
     trial.parts().end_tasks();
+    let (luma, leaves) = trial.into_scratch();
+    scratch.luma = luma;
+    scratch.leaves = leaves;
+    scratch.memo = memo;
+    coder.trial_scratch = scratch;
     coder.first_pass = first_pass;
     Ok(result?.0)
 }
@@ -1240,7 +1249,7 @@ fn choose_inter_leaf_inner(
             let (win_modes, win_satd, win_extra, win_dup) = if syntax.per_block_mv_precision()
                 || syntax.adaptive_mvd()
             {
-                let ((ec, es, em), alt) = mvd_choice_scored(
+                let ((ec, es, _, em), alt) = mvd_choice_scored(
                     syntax,
                     motion,
                     leaf,
@@ -1250,7 +1259,7 @@ fn choose_inter_leaf_inner(
                     false,
                 )?;
                 let (wc, ws, wm) = match alt {
-                    Some((ac, asat, am)) if ac < ec => (ac, asat, am),
+                    Some((ac, asat, _, am)) if ac < ec => (ac, asat, am),
                     _ => (ec, es, em),
                 };
                 if wc < u64::MAX {
@@ -1473,7 +1482,7 @@ fn choose_inter_leaf_inner(
             let new = new_cand.filter(|(_, _, mv, _)| !near.contains(mv));
             for (mode, drl, mv, rate) in nears.chain(new) {
                 let modes = single_inter_modes(rf, mode, drl, mv);
-                if let Some((pred, satd)) = staged::best_fast_bawp(
+                if let Some((bawp_modes, satd)) = search_bawp(
                     syntax,
                     motion,
                     leaf,
@@ -1481,7 +1490,8 @@ fn choose_inter_leaf_inner(
                     inputs.preset.chroma_lambda_pct,
                     modes,
                     scales,
-                )? {
+                )?[0]
+                {
                     let bits = if mode == InterMode::Near {
                         4 + rf as u32 + drl as u32
                     } else {
@@ -1493,7 +1503,7 @@ fn choose_inter_leaf_inner(
                         satd,
                         bits,
                         rate,
-                        LeafChoice::inter(pred),
+                        LeafChoice::inter(InterPrediction::Single(bawp_modes)),
                     );
                 }
             }
@@ -1586,13 +1596,22 @@ fn choose_inter_leaf_inner(
         let intra_modes = &PLAIN_INTRA_MODES[..if is_base { 4 } else { 3 }];
         let ibp = inputs.level < 3 && inputs.preset.intra_rate_rank;
         let rates = IntraRates::new_for(syntax, lambda, leaf, (false, false, inputs.preset.fsc))?;
+        let mut block = syntax.fast_intra_block(leaf)?;
         let trace = coder.trace.as_mut();
-        let scores = score_intra_modes(syntax, trace, &rates, leaf, intra_modes, (1, ibp))?;
+        let scores = score_intra_modes(
+            syntax,
+            trace,
+            &rates,
+            (leaf, block.as_mut()),
+            intra_modes,
+            (1, ibp),
+        )?;
         let intra = widen_intra_modes(
             syntax,
             coder.trace.as_mut(),
             &rates,
             leaf,
+            (block.as_mut(), None),
             (intra_modes.len(), best.map(|(_, satd, ..)| satd), ibp),
             &scores,
         )?;
@@ -1603,7 +1622,7 @@ fn choose_inter_leaf_inner(
                 coder,
                 lambda,
                 inputs,
-                leaf,
+                (leaf, block.as_ref()),
                 intra_satd,
                 &mut intra_choice,
             )?
@@ -1760,17 +1779,37 @@ impl<'a, 'b> FastPartitionCoder<'a, 'b> {
         (inputs, lambda): (&'a FastMdInputs<'a>, Lambda),
         costs: Option<&'a mut ShapeCosts>,
     ) -> Self {
+        Self::with_scratch(
+            syntax,
+            coder,
+            (inputs, lambda),
+            costs,
+            (FastMap::default(), SearchedLeaves::default()),
+        )
+    }
+
+    pub(crate) fn with_scratch(
+        syntax: &'a mut IntraTileSyntax,
+        coder: &'a mut SourceResidualCoder<'b>,
+        (inputs, lambda): (&'a FastMdInputs<'a>, Lambda),
+        costs: Option<&'a mut ShapeCosts>,
+        (luma_tree, leaves): (FastMap<u64, Partition>, SearchedLeaves),
+    ) -> Self {
         Self {
             syntax,
             coder,
             inputs,
             lambda,
-            luma_tree: FastMap::default(),
-            leaves: SearchedLeaves::default(),
+            luma_tree,
+            leaves,
             coded: false,
             costs,
             shape_search: None,
         }
+    }
+
+    pub(crate) fn into_scratch(self) -> (FastMap<u64, Partition>, SearchedLeaves) {
+        (self.luma_tree, self.leaves)
     }
 
     /// The rival of a trial after `best`, unless a trace wants the cost of each
@@ -1857,27 +1896,6 @@ impl<'a, 'b> FastPartitionCoder<'a, 'b> {
             None => self.save(node, None),
         }
     }
-
-    fn record_luma(
-        &mut self,
-        node: PartitionNode,
-        tree: &PartitionTree,
-    ) -> crate::tile_writer::Result<()> {
-        match tree {
-            PartitionTree::Split { kind, children } => {
-                self.luma_tree.insert(node_hash(node), *kind);
-                for (child, subtree) in self.syntax.children(node, *kind)?.into_iter().zip(children)
-                {
-                    self.record_luma(child, subtree)?;
-                }
-            }
-            PartitionTree::Leaf(_) => {
-                self.luma_tree.insert(node_hash(node), Partition::None);
-            }
-            _ => {}
-        }
-        Ok(())
-    }
 }
 
 impl<'b> SharesShapes<'b> for FastPartitionCoder<'_, 'b> {
@@ -1916,11 +1934,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         &mut self,
         luma: Option<(Self::Node, &PartitionTree)>,
     ) -> crate::tile_writer::Result<()> {
-        self.luma_tree.clear();
-        if let Some((node, tree)) = luma {
-            self.record_luma(node, tree)?;
-        }
-        Ok(())
+        follow_luma(self.syntax, &mut self.luma_tree, luma)
     }
 
     fn block_log2(&self, node: Self::Node) -> crate::tile_writer::Result<(u32, u32)> {
@@ -1937,31 +1951,12 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
     }
 
     fn partitions(&self, node: Self::Node) -> crate::tile_writer::Result<Candidates<Self::Node>> {
-        let options = self.syntax.partition_options(node)?;
-        if let Some(implied) = options.implied().filter(|&p| options.allows(p)) {
-            let children = match implied {
-                Partition::None => Vec::new(),
-                _ => self.syntax.children(node, implied)?,
-            };
-            return Ok(vec![(implied, children)]);
-        }
-        let mut allowed = Vec::with_capacity(PARTITIONS.len());
-        for partition in PARTITIONS.into_iter().filter(|&p| options.allows(p)) {
-            if let Some(children) = codable_children(self.syntax, node, partition)? {
-                allowed.push((partition, children));
-            }
-        }
-        if node.is_chroma_part()
-            && !self.luma_tree.is_empty()
-            && self.inputs.preset.sdp_chroma_search == 0
-        {
-            let luma = self.luma_tree.get(&node_hash(node)).copied();
-            let merges = |&(p, _): &(Partition, _)| p == Partition::None || Some(p) == luma;
-            if allowed.iter().any(merges) {
-                allowed.retain(merges);
-            }
-        }
-        Ok(allowed)
+        allowed_partitions(
+            self.syntax,
+            node,
+            &self.luma_tree,
+            self.inputs.preset.sdp_chroma_search,
+        )
     }
 
     fn children(
@@ -2005,19 +2000,21 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         Ok(sink.bits)
     }
 
+    fn codes_region_type(
+        &self,
+        node: Self::Node,
+        partition: Partition,
+    ) -> crate::tile_writer::Result<bool> {
+        Ok(self.syntax.codes_region_type(node, partition)?)
+    }
+
     fn region_rate(
         &mut self,
         node: Self::Node,
         partition: Partition,
         intra: bool,
     ) -> crate::tile_writer::Result<Option<Bits>> {
-        if !self.syntax.codes_region_type(node, partition)? {
-            return Ok(None);
-        }
-        let mut sink = RateSink::adapting();
-        self.syntax
-            .write_region_type(node, partition, intra, &mut sink)?;
-        Ok(Some(sink.bits))
+        region_rate(self.syntax, node, partition, intra)
     }
 
     fn evaluate_leaf(
@@ -2128,6 +2125,9 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             if best_coded
                 && tx_split
                 && (best_choice.inter_pred().is_none() || self.inputs.preset.inter_tx_split > 0)
+                && best_choice.intra_modes().palette.is_none()
+                && !best_choice.intra_modes().fsc
+                && best_choice.intrabc_modes().is_none()
                 && let Ok(parts) = self.syntax.luma_tx_partitions(&leaf)
                 && parts.len() >= 2
             {
@@ -2135,27 +2135,15 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                     best_snap = Some(self.save(node, before.or(Some(&start)))?);
                 }
                 self.restore(&start)?;
-                let mut residual = core::mem::take(&mut self.coder.scratch[0]);
-                let extracted = crate::tx_partition::choice_luma_residual(
+                let (ranked, part_costs) = crate::tx_partition::rank_choice_tx_partitions(
                     self.syntax,
                     &leaf,
                     best_choice,
-                    &mut residual,
+                    (&parts, None),
+                    (self.lambda.sse_per_bit_q16(), 2),
+                    &mut self.coder.scratch[0],
                 )?;
-                let part_costs =
-                    crate::tx_partition::luma_tx_partition_costs(self.syntax, &leaf, &parts)?;
-                let ranked = if extracted {
-                    crate::tx_partition::rank_tx_partitions(
-                        (&residual, lw, (lw, lh)),
-                        &parts,
-                        &part_costs,
-                        self.lambda.sse_per_bit_q16(),
-                        2,
-                    )
-                } else {
-                    splot_core::tile::InlineVec::empty(TxPartition::None)
-                };
-                self.coder.scratch[0] = residual;
+                let mut restored = true;
                 for &tx_part in &*ranked {
                     if tx_part == best_choice.tx_partition {
                         continue;
@@ -2167,7 +2155,10 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                     if best_snap.is_none() {
                         best_snap = Some(self.save(node, before.or(Some(&start)))?);
                     }
-                    self.restore(&start)?;
+                    if !restored {
+                        self.restore(&start)?;
+                    }
+                    restored = false;
                     let rival = self.rival(best_rd, 0);
                     let p_idx = parts.iter().position(|&p| p == tx_part).unwrap_or(0);
                     let p_cost = part_costs.get(p_idx).copied().unwrap_or(0);
@@ -2288,32 +2279,20 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 let alt_part = if choice.tx_partition != TxPartition::None {
                     Some(TxPartition::None)
                 } else {
-                    let mut residual = core::mem::take(&mut self.coder.scratch[0]);
-                    let extracted = crate::tx_partition::choice_luma_residual(
+                    crate::tx_partition::rank_choice_tx_partitions(
                         self.syntax,
                         &leaf,
                         choice,
-                        &mut residual,
-                    )?;
-                    let part_costs =
-                        crate::tx_partition::luma_tx_partition_costs(self.syntax, &leaf, &parts)?;
-                    let picked = if extracted {
-                        let ranked = crate::tx_partition::rank_tx_partitions(
-                            (&residual, lw, (lw, lh)),
-                            &parts,
-                            &part_costs,
-                            self.lambda.sse_per_bit_q16(),
-                            1,
-                        );
-                        ranked.first().copied().filter(|&p| p != TxPartition::None)
-                    } else {
-                        None
-                    };
-                    self.coder.scratch[0] = residual;
-                    picked
+                        (&parts, None),
+                        (self.lambda.sse_per_bit_q16(), 1),
+                        &mut self.coder.scratch[0],
+                    )?
+                    .0
+                    .first()
+                    .copied()
+                    .filter(|&p| p != TxPartition::None)
                 };
                 if let Some(alt_part) = alt_part {
-                    self.restore(start)?;
                     let alt_choice = LeafChoice {
                         tx_partition: alt_part,
                         ..choice

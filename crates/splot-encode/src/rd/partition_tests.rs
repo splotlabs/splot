@@ -230,6 +230,10 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
         }))
     }
 
+    fn codes_region_type(&self, _: Rect, partition: Partition) -> Result<bool, Self::Error> {
+        Ok(self.allow_region && partition != Partition::None)
+    }
+
     fn region_rate(
         &mut self,
         _: Rect,

@@ -311,6 +311,34 @@ pub(crate) fn choice_luma_residual(
     Ok(true)
 }
 
+/// Predicts `choice`'s full-block luma residual into `residual` and ranks
+/// `allowed` using `part_costs` (computing them when `None`).
+pub(crate) fn rank_choice_tx_partitions(
+    syntax: &mut IntraTileSyntax,
+    leaf: &LeafBlock,
+    choice: LeafChoice,
+    (allowed, part_costs): (&[TxPartition], Option<&[u32]>),
+    (rdmult, max_keep): (u64, usize),
+    residual: &mut Vec<i32>,
+) -> Result<(InlineVec<TxPartition, 8>, InlineVec<u32, 8>)> {
+    if !choice_luma_residual(syntax, leaf, choice, residual)? {
+        return Ok((InlineVec::empty(TxPartition::None), InlineVec::empty(0u32)));
+    }
+    let owned = match part_costs {
+        Some(_) => InlineVec::empty(0u32),
+        None => luma_tx_partition_costs(syntax, leaf, allowed)?,
+    };
+    let (w, h) = leaf.dimensions()?;
+    let ranked = rank_tx_partitions(
+        (residual, w, (w, h)),
+        allowed,
+        part_costs.unwrap_or(&owned),
+        rdmult,
+        max_keep,
+    );
+    Ok((ranked, owned))
+}
+
 /// Number of luma sub-blocks emitted by `partition`.
 pub(crate) const fn partition_subblock_count(partition: TxPartition) -> usize {
     match partition {
@@ -529,7 +557,7 @@ impl TrialCoder<'_, '_> {
         start: &SyntaxSnapshot,
     ) -> Result<LeafChoice> {
         let (w, h) = leaf.dimensions()?;
-        let Some(_) = choice.inter_pred().filter(|_| {
+        let Some(prediction) = choice.inter_pred().filter(|_| {
             self.preset.inter_tx_split > 0
                 && w.max(h) >= 8
                 && choice.tx_partition == TxPartition::None
@@ -540,53 +568,38 @@ impl TrialCoder<'_, '_> {
         if partitions.len() < 2 {
             return Ok(choice);
         }
-        if w.min(h) >= 8
-            && w.max(h) < 64
-            && let Some(prediction) = choice.inter_pred()
-        {
-            let prediction = crate::tile_writer::snap_leaf_prediction(
-                self.syntax,
-                leaf,
-                prediction,
-                choice.compound_precision,
-            )?;
-            let blocks = predict_for_luma_residual(
-                self.syntax,
-                leaf,
-                prediction,
-                choice.compound_precision,
-            )?;
-            if let Some(tx) = blocks.iter().find(|tx| tx.fills_block) {
-                let quadrants = self.syntax.samples.quadrant_sse(tx)?;
-                let total: u64 = quadrants.iter().sum();
-                let max = quadrants.iter().copied().max().unwrap_or(0);
-                if max * 64 <= total * u64::from(self.preset.inter_tx_split) {
-                    self.syntax.restore(start)?;
-                    return Ok(choice);
-                }
-            }
-        }
-        let mut residual = core::mem::take(&mut self.coder.scratch[0]);
-        let extracted = choice_luma_residual(self.syntax, leaf, choice, &mut residual)?;
-        let part_costs = luma_tx_partition_costs(self.syntax, leaf, &partitions)?;
-        let ranked = if extracted {
-            rank_tx_partitions(
-                (&residual, w, (w, h)),
-                &partitions,
-                &part_costs,
-                self.lambda.sse_per_bit_q16(),
-                3,
-            )
-        } else {
-            InlineVec::empty(TxPartition::None)
-        };
-        self.coder.scratch[0] = residual;
-        if ranked.is_empty() || (ranked.len() == 1 && ranked[0] == TxPartition::None) {
+        let prediction = crate::tile_writer::snap_leaf_prediction(
+            self.syntax,
+            leaf,
+            prediction,
+            choice.compound_precision,
+        )?;
+        let blocks =
+            predict_for_luma_residual(self.syntax, leaf, prediction, choice.compound_precision)?;
+        let Some(tx) = blocks.iter().find(|tx| tx.plane == 0 && tx.fills_block) else {
             self.syntax.restore(start)?;
             return Ok(choice);
+        };
+        if w.min(h) >= 8 && w.max(h) < 64 {
+            let quadrants = self.syntax.samples.quadrant_sse(tx)?;
+            let total: u64 = quadrants.iter().sum();
+            let max = quadrants.iter().copied().max().unwrap_or(0);
+            if max * 64 <= total * u64::from(self.preset.inter_tx_split) {
+                self.syntax.restore(start)?;
+                return Ok(choice);
+            }
         }
-        let has_split = ranked.iter().any(|&p| p != TxPartition::None);
-        if !has_split {
+        let part_costs = luma_tx_partition_costs(self.syntax, leaf, &partitions)?;
+        let residual = &mut self.coder.scratch[0];
+        self.syntax.samples.block_residual(tx, residual)?;
+        let ranked = rank_tx_partitions(
+            (residual, w, (w, h)),
+            &partitions,
+            &part_costs,
+            self.lambda.sse_per_bit_q16(),
+            3,
+        );
+        if !ranked.iter().any(|&p| p != TxPartition::None) {
             self.syntax.restore(start)?;
             return Ok(choice);
         }

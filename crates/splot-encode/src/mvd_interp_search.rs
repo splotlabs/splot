@@ -11,7 +11,7 @@ use splot_recon::InterpolationFilter;
 use crate::encoder_syntax::{
     CompoundModes, INTERP_FILTERS, IntraTileSyntax, LeafBlock, MotionVector, SingleMvs,
 };
-use crate::mode_decision::{TrialCoder, codable, leaf_rect};
+use crate::mode_decision::{codable, leaf_rect};
 use crate::motion_search::MotionSearch;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda};
@@ -44,8 +44,8 @@ const COARSE_3X3_OFFSETS: [(i32, i32); 9] = [
 /// Fast inter candidate tuple shared by `fast_md` paths: `(cost, dist, bits, choice)`.
 pub(crate) type FastInterCandidate = (u64, u64, u32, LeafChoice);
 
-/// Scored single-reference `NEWMV` candidate: `(cost, satd, modes)`.
-pub(crate) type ScoredInterMvd = (u64, u64, InterModes);
+/// Scored single-reference `NEWMV` candidate: `(cost, satd, mode_bits, modes)`.
+pub(crate) type ScoredInterMvd = (u64, u64, Bits, InterModes);
 
 /// Scored interpolation-filter candidate:
 /// `(cost, satd, filter_bits, prediction, mode_bits_delta_q8)`.
@@ -230,7 +230,7 @@ fn mvd_candidate_cost(
     rate_scale: u64,
     modes: InterModes,
     satds: &mut Vec<(MotionVector, u64)>,
-) -> Result<Option<(u64, u64)>> {
+) -> Result<Option<(u64, u64, Bits)>> {
     let mut sink = RateSink::adapting();
     let priced = syntax.price_inter_modes(leaf, InterPrediction::Single(modes), &mut sink);
     if codable(priced.map_err(Into::into))?.is_none() {
@@ -247,6 +247,7 @@ fn mvd_candidate_cost(
     Ok(Some((
         satd.saturating_add(rate_scale * motion.bits_cost(sink.bits)),
         satd,
+        sink.bits,
     )))
 }
 
@@ -268,23 +269,23 @@ pub(crate) fn mvd_choice_scored(
     let rect = leaf_rect(leaf)?;
     let rate_scale = crate::kernels::satd_tile(rect.2, rect.3);
     let mut satds: Vec<(MotionVector, u64)> = Vec::new();
-    let Some((base_cost, base_satd)) =
+    let Some((base_cost, base_satd, base_bits)) =
         mvd_candidate_cost(syntax, motion, leaf, rect, rate_scale, modes, &mut satds)?
     else {
-        return Ok(((u64::MAX, u64::MAX, modes), None));
+        return Ok(((u64::MAX, u64::MAX, Bits::default(), modes), None));
     };
     if precisions.is_empty() && !amvd {
-        return Ok(((base_cost, base_satd, modes), None));
+        return Ok(((base_cost, base_satd, base_bits, modes), None));
     }
-    let mut best_exact = (base_cost, base_satd, modes);
-    let mut best = (base_cost, base_satd, modes);
+    let mut best_exact = (base_cost, base_satd, base_bits, modes);
+    let mut best = (base_cost, base_satd, base_bits, modes);
     let duplicate = |mv: MotionVector| mv != modes.mv && (mv == global || near.contains(&mv));
-    let mut consider = |cost: u64, satd: u64, candidate: InterModes| {
+    let mut consider = |cost: u64, satd: u64, bits: Bits, candidate: InterModes| {
         if candidate.mv == modes.mv && cost < best_exact.0 {
-            best_exact = (cost, satd, candidate);
+            best_exact = (cost, satd, bits, candidate);
         }
         if cost < best.0 {
-            best = (cost, satd, candidate);
+            best = (cost, satd, bits, candidate);
         }
     };
     let qindex = syntax.qindex();
@@ -311,10 +312,10 @@ pub(crate) fn mvd_choice_scored(
                 continue;
             }
             let candidate = InterModes { mv, ..template };
-            if let Some((cost, satd)) = mvd_candidate_cost(
+            if let Some((cost, satd, bits)) = mvd_candidate_cost(
                 syntax, motion, leaf, rect, rate_scale, candidate, &mut satds,
             )? {
-                consider(cost, satd, candidate);
+                consider(cost, satd, bits, candidate);
                 continue;
             }
             for (dr, dc) in SIGN_PARITY_STEPS {
@@ -330,10 +331,10 @@ pub(crate) fn mvd_choice_scored(
                     mv: alt,
                     ..template
                 };
-                if let Some((cost, satd)) = mvd_candidate_cost(
+                if let Some((cost, satd, bits)) = mvd_candidate_cost(
                     syntax, motion, leaf, rect, rate_scale, candidate, &mut satds,
                 )? {
-                    consider(cost, satd, candidate);
+                    consider(cost, satd, bits, candidate);
                 }
             }
         }
@@ -351,15 +352,15 @@ pub(crate) fn mvd_choice_scored(
                     continue;
                 }
                 let candidate = InterModes { mv, ..template };
-                if let Some((cost, satd)) = mvd_candidate_cost(
+                if let Some((cost, satd, bits)) = mvd_candidate_cost(
                     syntax, motion, leaf, rect, rate_scale, candidate, &mut satds,
                 )? {
-                    consider(cost, satd, candidate);
+                    consider(cost, satd, bits, candidate);
                 }
             }
         }
     }
-    let alt = (best.2.mv != best_exact.2.mv).then_some(best);
+    let alt = (best.3.mv != best_exact.3.mv).then_some(best);
     Ok((best_exact, alt))
 }
 
@@ -789,23 +790,4 @@ pub(crate) fn pick_filter_fast(
     trace: Option<(&mut SearchTrace, Lambda)>,
 ) -> Result<Option<FastInterCandidate>> {
     Ok(rank_filters_fast(syntax, motion, leaf, cand, rate_scale, trace)?.map(|(win, _)| win))
-}
-
-impl TrialCoder<'_, '_> {
-    /// Delegates to [`mvd_choice_scored`] for full-trial `TrialCoder` `NEWMV`
-    /// precision and AMVD bracketing.
-    pub(crate) fn mvd_choice(
-        &mut self,
-        leaf: &LeafBlock,
-        modes: InterModes,
-        found: MotionVector,
-        existing: (MotionVector, &[MotionVector]),
-    ) -> Result<(InterModes, Option<InterModes>)> {
-        let Some(motion) = self.motion else {
-            return Ok((modes, None));
-        };
-        let ((_, _, exact), alt) =
-            mvd_choice_scored(self.syntax, motion, leaf, modes, found, existing, true)?;
-        Ok((exact, alt.map(|(.., m)| m)))
-    }
 }
