@@ -5,6 +5,10 @@
 
 use core::ops::Range;
 
+use fearless_simd::{
+    Simd, SimdBase as _, SimdInt as _, SimdIntWiden as _, SimdWiden as _, i32x4, i32x8, i64x2,
+    i64x4, u64x2, u64x4,
+};
 use splot_core::tile::InlineVec;
 
 use crate::encoder_syntax::{
@@ -22,6 +26,7 @@ use crate::tile_writer::{
 const MAX_PART_REGIONS: usize = 5;
 
 /// Single-pass cell moments and 64-pt high-frequency residual energy of a luma leaf.
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
 pub(crate) struct ResidualStats {
     cols: usize,
     rows: usize,
@@ -34,6 +39,147 @@ pub(crate) struct ResidualStats {
     hf_64_y: u64,
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn acc_cell_i32x8<S: Simd>(
+    v: i32x8<S>,
+    prev: Option<i32x8<S>>,
+    cell_sum: &mut i64x4<S>,
+    cell_sq: &mut u64x4<S>,
+    hf_y: &mut u64x4<S>,
+) {
+    let (s_lo, s_hi) = v.widen();
+    *cell_sum = *cell_sum + s_lo + s_hi;
+    let (sq_lo, sq_hi) = v.widening_mul(v);
+    *cell_sq = *cell_sq + sq_lo.cast_unsigned() + sq_hi.cast_unsigned();
+    if let Some(prev_v) = prev {
+        let dy = prev_v - v;
+        let (lo, hi) = dy.widening_mul(dy);
+        *hf_y = *hf_y + (lo.cast_unsigned() >> 1) + (hi.cast_unsigned() >> 1);
+    }
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn accumulate_stats_simd<S: Simd>(
+    simd: S,
+    residual: &[i32],
+    stride: usize,
+    (w, h): (usize, usize),
+    (cols, rows, cw, ch, ch_shift): (usize, usize, usize, usize, u32),
+) -> ([i64; 16], [u64; 16], u64, u64) {
+    let mut sum = [0i64; 16];
+    let mut sum_sq = [0u64; 16];
+    let need_x = w == 64;
+    let need_y = h == 64;
+    if cw == 4 {
+        let mut hf_y = u64x2::splat(simd, 0);
+        for cr in 0..rows {
+            let mut cell_sum = [i64x2::splat(simd, 0); 4];
+            let mut cell_sq = [u64x2::splat(simd, 0); 4];
+            let r0 = cr << ch_shift;
+            for row_idx in r0..r0 + ch {
+                let row = &residual[row_idx * stride..row_idx * stride + w];
+                let do_y = need_y && (row_idx & 1) == 1;
+                let prev_row = if do_y {
+                    &residual[(row_idx - 1) * stride..(row_idx - 1) * stride + w]
+                } else {
+                    row
+                };
+                for (c, (chunk, pchunk)) in row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(prev_row.as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    let v = i32x4::load_array_ref(simd, chunk);
+                    let (s_lo, s_hi) = v.widen();
+                    cell_sum[c] = cell_sum[c] + s_lo + s_hi;
+                    let (sq_lo, sq_hi) = simd.widening_mul_i32x4(v, v);
+                    cell_sq[c] = cell_sq[c] + sq_lo.cast_unsigned() + sq_hi.cast_unsigned();
+                    if do_y {
+                        let dy = i32x4::load_array_ref(simd, pchunk) - v;
+                        let (lo, hi) = simd.widening_mul_i32x4(dy, dy);
+                        hf_y = hf_y + (lo.cast_unsigned() >> 1) + (hi.cast_unsigned() >> 1);
+                    }
+                }
+            }
+            for c in 0..cols {
+                let cell = cr * cols + c;
+                sum[cell] = cell_sum[c].reduce_sum();
+                sum_sq[cell] = cell_sq[c].reduce_sum();
+            }
+        }
+        return (sum, sum_sq, 0, hf_y.reduce_sum());
+    }
+    let mut hf_x = u64x4::splat(simd, 0);
+    let mut hf_y = u64x4::splat(simd, 0);
+    for cr in 0..rows {
+        let mut cell_sum = [i64x4::splat(simd, 0); 4];
+        let mut cell_sq = [u64x4::splat(simd, 0); 4];
+        let r0 = cr << ch_shift;
+        for row_idx in r0..r0 + ch {
+            let row = &residual[row_idx * stride..row_idx * stride + w];
+            let do_y = need_y && (row_idx & 1) == 1;
+            let prev_row = if do_y {
+                &residual[(row_idx - 1) * stride..(row_idx - 1) * stride + w]
+            } else {
+                row
+            };
+            for (c, (cell_row, prev_cell)) in row
+                .chunks_exact(cw)
+                .zip(prev_row.chunks_exact(cw))
+                .enumerate()
+            {
+                if need_x {
+                    let a = i32x8::from_slice(simd, &cell_row[..8]);
+                    let b = i32x8::from_slice(simd, &cell_row[8..16]);
+                    acc_cell_i32x8(
+                        a,
+                        do_y.then(|| i32x8::from_slice(simd, &prev_cell[..8])),
+                        &mut cell_sum[c],
+                        &mut cell_sq[c],
+                        &mut hf_y,
+                    );
+                    acc_cell_i32x8(
+                        b,
+                        do_y.then(|| i32x8::from_slice(simd, &prev_cell[8..16])),
+                        &mut cell_sum[c],
+                        &mut cell_sq[c],
+                        &mut hf_y,
+                    );
+                    let (evens, odds) = a.deinterleave(b);
+                    let dx = evens - odds;
+                    let (lo, hi) = dx.widening_mul(dx);
+                    hf_x = hf_x + (lo.cast_unsigned() >> 1) + (hi.cast_unsigned() >> 1);
+                } else {
+                    for (chunk, pchunk) in cell_row
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .zip(prev_cell.as_chunks::<8>().0)
+                    {
+                        acc_cell_i32x8(
+                            i32x8::load_array_ref(simd, chunk),
+                            do_y.then(|| i32x8::load_array_ref(simd, pchunk)),
+                            &mut cell_sum[c],
+                            &mut cell_sq[c],
+                            &mut hf_y,
+                        );
+                    }
+                }
+            }
+        }
+        for c in 0..cols {
+            let cell = cr * cols + c;
+            sum[cell] = cell_sum[c].reduce_sum();
+            sum_sq[cell] = cell_sq[c].reduce_sum();
+        }
+    }
+    (sum, sum_sq, hf_x.reduce_sum(), hf_y.reduce_sum())
+}
+
 impl ResidualStats {
     /// Computes cell sums, squared sums, and 64-pt high-frequency axis energy
     /// in one linear pass over `residual`.
@@ -44,32 +190,41 @@ impl ResidualStats {
         let ch = (h / rows).max(1);
         let cw_shift = cw.trailing_zeros();
         let ch_shift = ch.trailing_zeros();
-        let mut sum = [0i64; 16];
-        let mut sum_sq = [0u64; 16];
-        let mut hf_64_x = 0u64;
-        let mut hf_64_y = 0u64;
-        let need_x = w == 64;
-        let need_y = h == 64;
-        for row_idx in 0..h {
-            let row_off = row_idx * stride;
-            let cell_row = (row_idx >> ch_shift) * cols;
-            let row = &residual[row_off..row_off + w];
-            for (col_idx, &sample) in row.iter().enumerate() {
-                let cell = cell_row + (col_idx >> cw_shift);
-                let val = i64::from(sample);
-                sum[cell] += val;
-                sum_sq[cell] += (val * val) as u64;
-                if need_x && (col_idx & 1) == 1 {
-                    let diff = i64::from(row[col_idx - 1]) - val;
-                    hf_64_x += (diff * diff) as u64 / 2;
-                }
-                if need_y && (row_idx & 1) == 1 {
-                    let prev = i64::from(residual[(row_idx - 1) * stride + col_idx]);
-                    let diff = prev - val;
-                    hf_64_y += (diff * diff) as u64 / 2;
+        let (sum, sum_sq, hf_64_x, hf_64_y) = if cw >= 4
+            && cw.is_power_of_two()
+            && w == cols * cw
+            && ch.is_power_of_two()
+            && h == rows * ch
+        {
+            crate::kernels::encode_simd!(simd => {
+                accumulate_stats_simd(simd, residual, stride, (w, h), (cols, rows, cw, ch, ch_shift))
+            })
+        } else {
+            let mut sum = [0i64; 16];
+            let mut sum_sq = [0u64; 16];
+            let mut hf_64_x = 0u64;
+            let mut hf_64_y = 0u64;
+            for row_idx in 0..h {
+                let row_off = row_idx * stride;
+                let cell_row = (row_idx >> ch_shift) * cols;
+                let row = &residual[row_off..row_off + w];
+                for (col_idx, &sample) in row.iter().enumerate() {
+                    let cell = cell_row + (col_idx >> cw_shift);
+                    let val = i64::from(sample);
+                    sum[cell] += val;
+                    sum_sq[cell] += (val * val) as u64;
+                    if w == 64 && (col_idx & 1) == 1 {
+                        let diff = i64::from(row[col_idx - 1]) - val;
+                        hf_64_x += (diff * diff) as u64 / 2;
+                    }
+                    if h == 64 && (row_idx & 1) == 1 {
+                        let diff = i64::from(residual[(row_idx - 1) * stride + col_idx]) - val;
+                        hf_64_y += (diff * diff) as u64 / 2;
+                    }
                 }
             }
-        }
+            (sum, sum_sq, hf_64_x, hf_64_y)
+        };
         Self {
             cols,
             rows,
@@ -633,5 +788,112 @@ impl TrialCoder<'_, '_> {
         }
         self.syntax.restore(start)?;
         Ok(best_choice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oracle_residual_stats(residual: &[i32], stride: usize, w: usize, h: usize) -> ResidualStats {
+        let cols = (w / 4).clamp(1, 4);
+        let rows = (h / 4).clamp(1, 4);
+        let cw = (w / cols).max(1);
+        let ch = (h / rows).max(1);
+        let (cw_shift, ch_shift) = (cw.trailing_zeros(), ch.trailing_zeros());
+        let mut sum = [0i64; 16];
+        let mut sum_sq = [0u64; 16];
+        for r in 0..h {
+            for c in 0..w {
+                let idx = (r >> ch_shift) * cols + (c >> cw_shift);
+                let v = i64::from(residual[r * stride + c]);
+                sum[idx] += v;
+                sum_sq[idx] += v.unsigned_abs() * v.unsigned_abs();
+            }
+        }
+        let hf_64_x = if w == 64 {
+            (0..h)
+                .flat_map(|r| {
+                    (0..32).map(move |pair| {
+                        let d = i64::from(residual[r * stride + pair * 2])
+                            - i64::from(residual[r * stride + pair * 2 + 1]);
+                        (d.unsigned_abs() * d.unsigned_abs()) >> 1
+                    })
+                })
+                .sum()
+        } else {
+            0
+        };
+        let hf_64_y = if h == 64 {
+            (0..32)
+                .flat_map(|pair| {
+                    (0..w).map(move |c| {
+                        let d = i64::from(residual[(pair * 2) * stride + c])
+                            - i64::from(residual[(pair * 2 + 1) * stride + c]);
+                        (d.unsigned_abs() * d.unsigned_abs()) >> 1
+                    })
+                })
+                .sum()
+        } else {
+            0
+        };
+        ResidualStats {
+            cols,
+            rows,
+            w,
+            h,
+            cell_area: cw * ch,
+            sum,
+            sum_sq,
+            hf_64_x,
+            hf_64_y,
+        }
+    }
+
+    fn verify_case(residual: &[i32], stride: usize, w: usize, h: usize) {
+        assert_eq!(
+            ResidualStats::from_residual(residual, stride, w, h),
+            oracle_residual_stats(residual, stride, w, h),
+            "mismatch for {w}x{h} stride={stride}"
+        );
+    }
+
+    #[test]
+    fn from_residual_simd_matches_scalar_oracle() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_sample = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((seed >> 33) % 2047) as i32 - 1023
+        };
+        let shapes: Vec<(usize, usize)> = [4, 8, 16, 32, 64]
+            .into_iter()
+            .flat_map(|w| [4, 8, 16, 32, 64].into_iter().map(move |h| (w, h)))
+            .chain([(2, 4), (4, 2), (6, 6), (12, 8), (12, 12)])
+            .collect();
+        for (w, h) in shapes {
+            for stride in [w, w + 7] {
+                let len = h * stride;
+                let patterns: [Vec<i32>; 5] = [
+                    vec![0; len],
+                    vec![-1023; len],
+                    vec![1023; len],
+                    (0..len)
+                        .map(|i| {
+                            if (i / stride + i % stride) & 1 == 0 {
+                                1023
+                            } else {
+                                -1023
+                            }
+                        })
+                        .collect(),
+                    (0..len).map(|i| i32::from(i & 1 == 0)).collect(),
+                ];
+                for buf in &patterns {
+                    verify_case(buf, stride, w, h);
+                }
+                let rand_buf: Vec<i32> = (0..len).map(|_| next_sample()).collect();
+                verify_case(&rand_buf, stride, w, h);
+            }
+        }
     }
 }
