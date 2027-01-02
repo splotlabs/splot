@@ -662,32 +662,42 @@ impl SourceResidualCoder<'_> {
         })
     }
 
-    fn enter_tu_lambda(&mut self, tx: &TransformBlock) -> Result<Option<crate::rd::Lambda>> {
-        if tx.fills_block || self.candidate {
-            return Ok(None);
-        }
-        let Some(importance) = self.importance else {
-            return Ok(None);
-        };
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (sx, sy) = if tx.plane == 0 {
-            (0, 0)
+    fn with_tu_lambda<T>(
+        &mut self,
+        tx: &TransformBlock,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let prev = if tx.fills_block || self.candidate {
+            None
+        } else if let Some(importance) = self.importance {
+            let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+            let (sx, sy) = if tx.plane == 0 {
+                (0, 0)
+            } else {
+                self.subsampling
+            };
+            let rect = (
+                tx.x << sx,
+                tx.y << sy,
+                (1usize << log2_w) << sx,
+                (1usize << log2_h) << sy,
+            );
+            let tu_lambda = importance.leaf_lambda(rect);
+            if tu_lambda != self.lambda {
+                let saved = self.lambda;
+                self.set_quantizer(self.qindex, tu_lambda);
+                Some(saved)
+            } else {
+                None
+            }
         } else {
-            self.subsampling
+            None
         };
-        let rect = (
-            tx.x << sx,
-            tx.y << sy,
-            (1usize << log2_w) << sx,
-            (1usize << log2_h) << sy,
-        );
-        let tu_lambda = importance.leaf_lambda(rect);
-        if tu_lambda == self.lambda {
-            return Ok(None);
+        let res = f(self);
+        if let Some(saved) = prev {
+            self.set_quantizer(self.qindex, saved);
         }
-        let prev = self.lambda;
-        self.set_quantizer(self.qindex, tu_lambda);
-        Ok(Some(prev))
+        res
     }
 
     /// [`Self::code_type`] writing levels directly into `out`.
@@ -697,61 +707,49 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
         out: &mut Vec<i32>,
     ) -> Result<(TxType, Ist, u8)> {
-        let prev_lambda = self.enter_tu_lambda(tx)?;
-        let res = self.code_type_into_inner(syntax, tx, out);
-        if let Some(prev) = prev_lambda {
-            self.set_quantizer(self.qindex, prev);
-        }
-        res
-    }
-
-    fn code_type_into_inner(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-        out: &mut Vec<i32>,
-    ) -> Result<(TxType, Ist, u8)> {
-        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
-        let mut buffers = self.block.take().unwrap_or_default();
-        let (block, [secondary, dequant]) = &mut *buffers;
-        let tcq_on = syntax.uses_tcq(tx);
-        if block.empty && !tcq_on {
-            self.block = Some(buffers);
-            self.coded = None;
-            if tx.plane == 1 {
-                self.eob_u_nonzero = false;
-            }
-            self.fast_zero_cache.set_last_eob(Some(0));
-            out.clear();
-            return Ok((tx.tx_type, tx.ist, 0));
-        }
-        let res = self.primary(syntax, tx, block).and_then(|primary| {
-            let (params, forward, mut coeffs) = primary;
-            if let Some(params) = syntax.secondary_transform(tx)? {
-                if secondary.len() < coeffs.len() {
-                    secondary.resize(coeffs.len(), 0);
+        self.with_tu_lambda(tx, |coder| {
+            syntax.set_scalar_trial(coder.candidate || coder.trial || coder.scalar);
+            let mut buffers = coder.block.take().unwrap_or_default();
+            let (block, [secondary, dequant]) = &mut *buffers;
+            let tcq_on = syntax.uses_tcq(tx);
+            if block.empty && !tcq_on {
+                coder.block = Some(buffers);
+                coder.coded = None;
+                if tx.plane == 1 {
+                    coder.eob_u_nonzero = false;
                 }
-                let out = &mut secondary[..coeffs.len()];
-                kernels()
-                    .forward_ist(
-                        syntax.samples.backend(),
-                        &secondary_transform_layout(&params)?,
-                        coeffs,
-                        out,
-                    )
-                    .map_err(kernel)?;
-                coeffs = out;
+                coder.fast_zero_cache.set_last_eob(Some(0));
+                out.clear();
+                return Ok((tx.tx_type, tx.ist, 0));
             }
-            if tcq_on {
-                self.trellis_into(syntax, tx, (params, forward), coeffs, out)?;
-            } else {
-                self.levels_into(syntax, tx, (params, forward), coeffs, dequant, out)?;
-            }
-            Ok(())
-        });
-        self.block = Some(buffers);
-        res?;
-        Ok((tx.tx_type, tx.ist, 0))
+            let res = coder.primary(syntax, tx, block).and_then(|primary| {
+                let (params, forward, mut coeffs) = primary;
+                if let Some(params) = syntax.secondary_transform(tx)? {
+                    if secondary.len() < coeffs.len() {
+                        secondary.resize(coeffs.len(), 0);
+                    }
+                    let out = &mut secondary[..coeffs.len()];
+                    kernels()
+                        .forward_ist(
+                            syntax.samples.backend(),
+                            &secondary_transform_layout(&params)?,
+                            coeffs,
+                            out,
+                        )
+                        .map_err(kernel)?;
+                    coeffs = out;
+                }
+                if tcq_on {
+                    coder.trellis_into(syntax, tx, (params, forward), coeffs, out)?;
+                } else {
+                    coder.levels_into(syntax, tx, (params, forward), coeffs, dequant, out)?;
+                }
+                Ok(())
+            });
+            coder.block = Some(buffers);
+            res?;
+            Ok((tx.tx_type, tx.ist, 0))
+        })
     }
 
     /// Selects and codes a luma block into `out`, returning `(tx_type, ist, cctx)`.
@@ -787,12 +785,7 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
         tx_types: &[TxType],
     ) -> Result<TransformDecision> {
-        let prev_lambda = self.enter_tu_lambda(tx)?;
-        let res = self.choose_luma_inner(syntax, tx, tx_types);
-        if let Some(prev) = prev_lambda {
-            self.set_quantizer(self.qindex, prev);
-        }
-        res
+        self.with_tu_lambda(tx, |coder| coder.choose_luma_inner(syntax, tx, tx_types))
     }
 
     fn choose_luma_inner(
