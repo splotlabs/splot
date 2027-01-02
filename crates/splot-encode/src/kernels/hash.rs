@@ -40,6 +40,20 @@ pub(crate) fn mark_nonuniform<S: Simd, T: ReconSample>(
     }
 }
 
+/// Packs one bit per nonzero hash in `hashes`, 16 lanes per `u16` word.
+#[inline(always)]
+pub(crate) fn mark_nonzero_hashes<S: Simd>(simd: S, hashes: &[u32], out: &mut [u16]) {
+    use fearless_simd::{SimdMask as _, u32x16};
+    let (chunks, tail) = hashes.as_chunks::<16>();
+    for (h, dst) in chunks.iter().zip(&mut *out) {
+        *dst = u32x16::load_array_ref(simd, h).simd_ne(0).to_bitmask() as u16;
+    }
+    if !tail.is_empty() {
+        let hash = u32x16::load_array_ref(simd, last_group(tail, &mut [0; 16]));
+        out[chunks.len()] = (hash.simd_ne(0).to_bitmask() as u16) >> (16 - tail.len());
+    }
+}
+
 pub(crate) fn uniform4<T: ReconSample>(block: &[T], stride: usize, sample: u16) -> bool {
     use super::distortion::{load4x4, rows4x4};
     use fearless_simd::SimdMask as _;
@@ -627,6 +641,48 @@ mod tests {
             column_hashes_scalar(rows, &mut scalar);
             column_hashes_simd(rows, &mut simd);
             assert_eq!(simd, scalar, "{count}");
+        }
+    }
+
+    #[test]
+    fn mark_nonzero_hashes_matches_scalar() {
+        let scalar = |hashes: &[u32], out: &mut [u16]| {
+            for (dst, chunk) in out.iter_mut().zip(hashes.chunks(16)) {
+                let mut bits = 0u16;
+                for (bit, &h) in chunk.iter().enumerate() {
+                    bits |= u16::from(h != 0) << bit;
+                }
+                *dst = bits;
+            }
+        };
+        let backend = Some(crate::test_simd_backend());
+        for len in 0..=65usize {
+            let words = len.div_ceil(16);
+            for mode in 0..4u32 {
+                let hashes: Vec<u32> = (0..len)
+                    .map(|i| match mode {
+                        0 => 0,
+                        1 => u32::MAX,
+                        2 => u32::from(i + 1 == len),
+                        _ => {
+                            if (i * 7 + 3) % 3 == 0 {
+                                0
+                            } else {
+                                (i as u32 + 1).wrapping_mul(0x8000_0001)
+                            }
+                        }
+                    })
+                    .collect();
+                let (mut got, mut expected) = (
+                    vec![0xA5A5u16; words + GUARDS],
+                    vec![0xA5A5u16; words + GUARDS],
+                );
+                scalar(&hashes, &mut expected[..words]);
+                super::super::encode_simd!(backend, simd => {
+                    mark_nonzero_hashes(simd, &hashes, &mut got[..words]);
+                });
+                assert_eq!(got, expected, "len={len} mode={mode}");
+            }
         }
     }
 }

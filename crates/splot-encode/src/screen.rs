@@ -263,6 +263,7 @@ fn hashes_4x4<T: ReconSample>(
 }
 
 fn nonuniform_from_hashes(
+    backend: Option<SimdBackend>,
     hashes: Vec<u32>,
     cols: usize,
     rows: usize,
@@ -273,14 +274,12 @@ fn nonuniform_from_hashes(
         Some(src) if src.len() == words * rows => src.to_vec(),
         _ => {
             let mut mask = vec![0u16; words * rows];
-            for (row, dst) in hashes.chunks(cols).zip(mask.chunks_mut(words)) {
-                for (w_idx, chunk) in row.chunks(16).enumerate() {
-                    let mut bits = 0u16;
-                    for (bit, &h) in chunk.iter().enumerate() {
-                        bits |= u16::from(h != 0) << bit;
+            if cols > 0 {
+                crate::kernels::encode_simd!(backend, simd => {
+                    for (row, dst) in hashes.chunks_exact(cols).zip(mask.chunks_exact_mut(words)) {
+                        crate::kernels::hash::mark_nonzero_hashes(simd, row, dst);
                     }
-                    dst[w_idx] = bits;
-                }
+                });
             }
             mask
         }
@@ -319,7 +318,7 @@ fn hashes_8x8_grad<T: ReconSample>(
         (plane.width(), plane.height()),
         scale + 2,
     );
-    nonuniform_from_hashes(hashes, cols, rows, nonuniform_src)
+    nonuniform_from_hashes(backend, hashes, cols, rows, nonuniform_src)
 }
 
 /// Whether the positions of `plane` fit in a [`HashEntry`].
@@ -712,32 +711,6 @@ const DRAWN_AREA: usize = 32;
 /// Natural content has at least one block of this many that is not flat.
 const TEXTURED_AREA: usize = 8;
 
-/// Returns `(flat_pairs, sharp_edges, low_contrast_step)` across the `56`
-/// horizontal adjacent pairs in an `8x8` block.
-#[inline(never)]
-fn block_texture_stats<T: ReconSample>(
-    samples: &[T],
-    stride: usize,
-    scale: u32,
-) -> (usize, usize, bool) {
-    let flat_thresh = 1u16 << scale;
-    let sharp_thresh = 16u16 << scale;
-    let step_thresh = 12u16 << scale;
-    let mut flat_pairs = 0usize;
-    let mut sharp_edges = 0usize;
-    let mut has_step = false;
-    for r in 0..BLOCK {
-        let row = &samples[r * stride..r * stride + BLOCK];
-        for pair in row.windows(2) {
-            let diff = pair[0].to_u16().abs_diff(pair[1].to_u16());
-            flat_pairs += usize::from(diff <= flat_thresh);
-            sharp_edges += usize::from(diff >= sharp_thresh);
-            has_step |= diff >= step_thresh;
-        }
-    }
-    (flat_pairs, sharp_edges, has_step)
-}
-
 /// Whether `frame` looks like screen content by the luma of its whole 8x8
 /// blocks; `None` when it shows too little of either kind.
 #[cfg(test)]
@@ -786,7 +759,8 @@ fn analyze_luma<T: ReconSample>(
                 if !is_textured {
                     continue;
                 }
-                let (flat_pairs, sharp_edges, has_step) = block_texture_stats(ptr, width, scale);
+                let (flat_pairs, sharp_edges, has_step) =
+                    crate::kernels::colours::block_texture_stats(simd, ptr, width, scale);
                 let strict_drawn = colours <= DRAWN_COLOURS && range >= (DRAWN_RANGE_8BIT << scale);
                 drawn += usize::from(strict_drawn);
                 let screen_like = strict_drawn

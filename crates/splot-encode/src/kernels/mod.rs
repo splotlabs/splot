@@ -56,7 +56,7 @@ pub(crate) mod ccso;
 mod cctx;
 pub(crate) mod cdef;
 pub(crate) mod cfl;
-mod colours;
+pub(crate) mod colours;
 pub(crate) mod compound;
 mod distortion;
 mod forward_transform;

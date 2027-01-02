@@ -6,9 +6,9 @@
 //! each sample.
 
 use fearless_simd::{
-    Bytes as _, Simd, SimdBase as _, SimdInt as _, SimdMask as _, SimdNarrow as _, SimdSplit as _,
-    SimdWiden as _, i8x32, i16x32, mask8x32, mask16x16, u8x32, u16x16, u16x32, u32x8, u32x16,
-    u64x4,
+    Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdIntWiden as _,
+    SimdMask as _, SimdNarrow as _, SimdSplit as _, SimdWiden as _, i8x32, i16x16, i16x32, i32x8,
+    mask8x32, mask16x16, u8x16, u8x32, u16x16, u16x32, u32x8, u32x16, u64x4,
 };
 use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
@@ -362,6 +362,223 @@ fn nearest_kernel<S: Simd, T: ReconSample>(
     }
 }
 
+/// Returns `(flat_pairs, sharp_edges, low_contrast_step)` across the `56`
+/// horizontal adjacent pairs in an `8x8` block.
+#[inline(always)]
+pub(crate) fn block_texture_stats<S: Simd, T: ReconSample>(
+    simd: S,
+    samples: &[T],
+    stride: usize,
+    scale: u32,
+) -> (usize, usize, bool) {
+    const VALID: [i16; 16] = [-1, -1, -1, -1, -1, -1, -1, 0, -1, -1, -1, -1, -1, -1, -1, 0];
+    let valid = i16x16::load_array(simd, VALID);
+    let flat_v = i16x16::splat(simd, 1i16 << scale);
+    let sharp_v = i16x16::splat(simd, 16i16 << scale);
+    let mut flat_acc = i16x16::splat(simd, 0);
+    let mut sharp_acc = i16x16::splat(simd, 0);
+    let mut max_diff = i16x16::splat(simd, 0);
+    for y in [0, 2, 4, 6] {
+        let r0 = super::motion::load8(simd, &samples[y * stride..]);
+        let r1 = super::motion::load8(simd, &samples[(y + 1) * stride..]);
+        let left = r0.combine(r1);
+        let right = r0.slide::<1>(r0).combine(r1.slide::<1>(r1));
+        let diff = (left.max(right) - left.min(right)).cast_signed();
+        flat_acc -= diff.simd_le(flat_v).to_vector() & valid;
+        sharp_acc -= diff.simd_ge(sharp_v).to_vector() & valid;
+        max_diff = max_diff.max(diff & valid);
+    }
+    (
+        flat_acc.reduce_sum() as usize,
+        sharp_acc.reduce_sum() as usize,
+        max_diff.reduce_max() >= (12i16 << scale),
+    )
+}
+
+/// Per-line `(sum, sum_sq)` moments for up to 64 palette rows or columns.
+pub(crate) type LineMoments = [(i128, i128); 64];
+
+/// Exact `(sum, sum_sq)` of each onscreen row `0..rows` and (when `want_cols`)
+/// each onscreen column `0..cols` of a palette block (`cols, rows <= 64`).
+pub(crate) fn palette_line_moments(
+    backend: SimdBackend,
+    block: &[u16],
+    w: usize,
+    (cols, rows): (usize, usize),
+    want_cols: bool,
+) -> (LineMoments, LineMoments) {
+    super::encode_simd!(Some(backend), simd => {
+        let mut row_moments = [(0i128, 0i128); 64];
+        let mut col_moments = [(0i128, 0i128); 64];
+        let zero = u32x8::splat(simd, 0);
+        let mut col_sum = [zero; 8];
+        let mut col_sq = [zero; 8];
+        let mut accum_chunk = {
+            #[inline(always)]
+            |g: usize, v: u16x16<_>, row_sum: &mut u32x8<_>, row_sq: &mut i32x8<_>| {
+                *row_sum += v.pairwise_widening_add();
+                let sv = v.cast_signed();
+                *row_sq = super::distortion::add_products(*row_sq, sv, sv);
+                if want_cols {
+                    let (lo, hi) = v.widen();
+                    col_sum[2 * g] += lo;
+                    col_sum[2 * g + 1] += hi;
+                    col_sq[2 * g] += lo * lo;
+                    col_sq[2 * g + 1] += hi * hi;
+                }
+            }
+        };
+        for (r, out_row) in row_moments[..rows].iter_mut().enumerate() {
+            let row = &block[r * w..r * w + cols];
+            let (chunks, tail) = row.as_chunks::<16>();
+            let mut row_sum = zero;
+            let mut row_sq = i32x8::splat(simd, 0);
+            for (g, chunk) in chunks.iter().enumerate() {
+                accum_chunk(
+                    g,
+                    u16x16::load_array_ref(simd, chunk),
+                    &mut row_sum,
+                    &mut row_sq,
+                );
+            }
+            if !tail.is_empty() {
+                let mut pad = [0u16; 16];
+                super::copy_short(&mut pad[..tail.len()], tail);
+                accum_chunk(
+                    chunks.len(),
+                    u16x16::load_array(simd, pad),
+                    &mut row_sum,
+                    &mut row_sq,
+                );
+            }
+            *out_row = (
+                i128::from(row_sum.reduce_sum()),
+                i128::from(row_sq.reduce_sum()),
+            );
+        }
+        if want_cols {
+            for g in 0..cols.div_ceil(16) {
+                let s_lo: [u32; 8] = col_sum[2 * g].into();
+                let s_hi: [u32; 8] = col_sum[2 * g + 1].into();
+                let q_lo: [u32; 8] = col_sq[2 * g].into();
+                let q_hi: [u32; 8] = col_sq[2 * g + 1].into();
+                for lane in 0..8 {
+                    let c0 = g * 16 + lane;
+                    if c0 < cols {
+                        col_moments[c0] = (i128::from(s_lo[lane]), i128::from(q_lo[lane]));
+                    }
+                    let c1 = c0 + 8;
+                    if c1 < cols {
+                        col_moments[c1] = (i128::from(s_hi[lane]), i128::from(q_hi[lane]));
+                    }
+                }
+            }
+        }
+        (row_moments, col_moments)
+    })
+}
+
+/// Builds the split low/high byte lookup tables for an up-to-8-color palette.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn palette_lut<S: Simd>(simd: S, colors: &[u16]) -> (u8x16<S>, u8x16<S>) {
+    let mut lo = [0u8; 16];
+    let mut hi = [0u8; 16];
+    for (k, &c) in colors.iter().take(8).enumerate() {
+        lo[k] = (c & 0xFF) as u8;
+        hi[k] = (c >> 8) as u8;
+    }
+    (u8x16::load_array(simd, lo), u8x16::load_array(simd, hi))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn palette_reconstruct_16<S: Simd>(
+    simd: S,
+    idx: u8x16<S>,
+    lut_lo: u8x16<S>,
+    lut_hi: u8x16<S>,
+) -> u16x16<S> {
+    let r_lo = simd.swizzle_dyn_u8x16(lut_lo, idx);
+    let r_hi = simd.swizzle_dyn_u8x16(lut_hi, idx);
+    let (p0, p1) = r_lo.interleave(r_hi);
+    p0.combine(p1).bitcast()
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn palette_indexed_sse_row_acc<S: Simd>(
+    simd: S,
+    mut acc: u32x8<S>,
+    src: &[u16],
+    idx: &[u8],
+    lut_lo: u8x16<S>,
+    lut_hi: u8x16<S>,
+) -> u32x8<S> {
+    let len = src.len().min(idx.len());
+    let (s_chunks, s_tail) = src[..len].as_chunks::<16>();
+    let (i_chunks, i_tail) = idx[..len].as_chunks::<16>();
+    for (sc, ic) in s_chunks.iter().zip(i_chunks) {
+        let s = u16x16::load_array_ref(simd, sc);
+        let rec = palette_reconstruct_16(simd, u8x16::load_array_ref(simd, ic), lut_lo, lut_hi);
+        acc = super::distortion::add_square_pairs(acc, s, rec);
+    }
+    if !s_tail.is_empty() {
+        let s = u16x16::load_array_ref(simd, last_group(s_tail, &mut [0u16; 16]));
+        let rec = palette_reconstruct_16(
+            simd,
+            u8x16::load_array_ref(simd, last_group(i_tail, &mut [0u8; 16])),
+            lut_lo,
+            lut_hi,
+        );
+        let keep = u16x16::load_array(simd, super::fresh_lanes(s_tail.len())).cast_signed();
+        let diff = (s - rec).cast_signed() & keep;
+        acc = super::distortion::add_products(acc.cast_signed(), diff, diff).cast_unsigned();
+    }
+    acc
+}
+
+/// Sum of squared errors between `src` and `colors[idx[k]]` for one line.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn palette_indexed_sse_row<S: Simd>(
+    simd: S,
+    src: &[u16],
+    idx: &[u8],
+    lut_lo: u8x16<S>,
+    lut_hi: u8x16<S>,
+) -> u64 {
+    let acc = palette_indexed_sse_row_acc(simd, u32x8::splat(simd, 0), src, idx, lut_lo, lut_hi);
+    super::distortion::sum_pairs(acc)
+}
+
+/// Sum of squared errors between `block` and `colors[work[r * w + c]]` over `rows x cols`.
+pub(crate) fn palette_indexed_sse(
+    backend: SimdBackend,
+    block: &[u16],
+    work: &[u8],
+    w: usize,
+    (cols, rows): (usize, usize),
+    colors: &[u16],
+) -> u64 {
+    super::encode_simd!(Some(backend), simd => {
+        let (lut_lo, lut_hi) = palette_lut(simd, colors);
+        let mut acc = u32x8::splat(simd, 0);
+        for r in 0..rows {
+            let base = r * w;
+            acc = palette_indexed_sse_row_acc(
+                simd,
+                acc,
+                &block[base..base + cols],
+                &work[base..base + cols],
+                lut_lo,
+                lut_hi,
+            );
+        }
+        super::distortion::sum_pairs(acc)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::kernels::{GUARDS, bytes, tail_lengths, test_rows, test_samples};
@@ -542,6 +759,167 @@ mod tests {
                         "first={} len={len} limit={limit}",
                         first.to_u16()
                     );
+                }
+            }
+        }
+    }
+
+    fn block_texture_stats_scalar<T: ReconSample>(
+        samples: &[T],
+        stride: usize,
+        scale: u32,
+    ) -> (usize, usize, bool) {
+        let (flat_t, sharp_t, step_t) = (1u16 << scale, 16u16 << scale, 12u16 << scale);
+        let (mut flat, mut sharp, mut step) = (0usize, 0usize, false);
+        for r in 0..8 {
+            for pair in samples[r * stride..r * stride + 8].windows(2) {
+                let d = pair[0].to_u16().abs_diff(pair[1].to_u16());
+                flat += usize::from(d <= flat_t);
+                sharp += usize::from(d >= sharp_t);
+                step |= d >= step_t;
+            }
+        }
+        (flat, sharp, step)
+    }
+
+    fn check_texture_stats<T: ReconSample>(scale: u32) {
+        let backend = Some(crate::test_simd_backend());
+        let max_v = if scale == 0 { 255u16 } else { 1023u16 };
+        let thresh_diffs = [
+            0u16,
+            (1u16 << scale) - 1,
+            1u16 << scale,
+            (1u16 << scale) + 1,
+            (12u16 << scale) - 1,
+            12u16 << scale,
+            (12u16 << scale) + 1,
+            (16u16 << scale) - 1,
+            16u16 << scale,
+            (16u16 << scale) + 1,
+            max_v,
+        ];
+        for stride in [8usize, 9, 17] {
+            let tight_len = 7 * stride + 8;
+            for case in 0..=thresh_diffs.len() + 3 {
+                let mut buf = vec![T::try_from_u16(0).unwrap(); tight_len];
+                for r in 0..8 {
+                    for c in 0..8 {
+                        let v = if case < thresh_diffs.len() {
+                            if r == 3 && c == 4 {
+                                thresh_diffs[case]
+                            } else if r == 7 && c == 7 {
+                                max_v
+                            } else {
+                                0
+                            }
+                        } else if case == thresh_diffs.len() {
+                            0
+                        } else if case == thresh_diffs.len() + 1 {
+                            max_v
+                        } else if case == thresh_diffs.len() + 2 {
+                            if (r + c) & 1 == 0 { 0 } else { max_v }
+                        } else {
+                            ((r * 73 + c * 29 + stride * 11) as u16) % (max_v + 1)
+                        };
+                        buf[r * stride + c] = T::try_from_u16(v).unwrap();
+                    }
+                }
+                let expected = block_texture_stats_scalar(&buf, stride, scale);
+                let got = super::super::encode_simd!(backend, simd => {
+                    block_texture_stats(simd, &buf, stride, scale)
+                });
+                assert_eq!(got, expected, "scale={scale} stride={stride} case={case}");
+            }
+        }
+    }
+
+    #[test]
+    fn block_texture_stats_matches_scalar() {
+        check_texture_stats::<u8>(0);
+        check_texture_stats::<u16>(2);
+    }
+
+    #[test]
+    fn palette_moments_and_indexed_sse_match_scalar() {
+        let backend = crate::test_simd_backend();
+        let widths = [1usize, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64];
+        for &cols in &widths {
+            let w = cols.next_power_of_two().clamp(8, 64);
+            for rows in [1usize, 7, 16, 31, 32, 64] {
+                let h = rows.next_power_of_two().clamp(8, 64);
+                for (bits, mode) in [(8u32, 0u8), (10, 0), (8, 1), (10, 1), (10, 2)] {
+                    let peak = (1u16 << bits) - 1;
+                    let block: Vec<u16> = (0..w * h)
+                        .map(|i| match mode {
+                            0 => ((i * 131 + i / w * 53 + 17) as u16) & peak,
+                            1 => {
+                                if i & 1 == 0 {
+                                    0
+                                } else {
+                                    peak
+                                }
+                            }
+                            _ => peak,
+                        })
+                        .collect();
+                    for want_cols in [false, true] {
+                        let (got_r, got_c) =
+                            palette_line_moments(backend, &block, w, (cols, rows), want_cols);
+                        let mut exp_r = [(0i128, 0i128); 64];
+                        let mut exp_c = [(0i128, 0i128); 64];
+                        for r in 0..rows {
+                            for c in 0..cols {
+                                let s = i128::from(block[r * w + c]);
+                                exp_r[r].0 += s;
+                                exp_r[r].1 += s * s;
+                                if want_cols {
+                                    exp_c[c].0 += s;
+                                    exp_c[c].1 += s * s;
+                                }
+                            }
+                        }
+                        assert_eq!(got_r, exp_r, "rows cols={cols} rows={rows} bits={bits}");
+                        assert_eq!(got_c, exp_c, "cols cols={cols} rows={rows} bits={bits}");
+                    }
+                    for size in 2..=8usize {
+                        let colors: Vec<u16> = (0..size)
+                            .map(|k| ((k * usize::from(peak)) / (size - 1)) as u16)
+                            .collect();
+                        let work: Vec<u8> = (0..w * h)
+                            .map(|i| ((i * 7 + i / w * 3) % size) as u8)
+                            .collect();
+                        let mut exp_sse = 0u64;
+                        let mut row_sse_sum = 0u64;
+                        super::super::encode_simd!(Some(backend), simd => {
+                            let (lo, hi) = palette_lut(simd, &colors);
+                            for r in 0..rows {
+                                let base = r * w;
+                                let mut row_exp = 0u64;
+                                for c in 0..cols {
+                                    let s = block[base + c];
+                                    let rec = colors[usize::from(work[base + c])];
+                                    row_exp += u64::from(s.abs_diff(rec)).pow(2);
+                                }
+                                let row_got = palette_indexed_sse_row(
+                                    simd,
+                                    &block[base..base + cols],
+                                    &work[base..base + cols],
+                                    lo,
+                                    hi,
+                                );
+                                assert_eq!(row_got, row_exp, "row r={r} cols={cols} size={size}");
+                                exp_sse += row_exp;
+                                row_sse_sum += row_got;
+                            }
+                        });
+                        let got_sse =
+                            palette_indexed_sse(backend, &block, &work, w, (cols, rows), &colors);
+                        assert_eq!(
+                            got_sse, exp_sse,
+                            "block cols={cols} rows={rows} size={size}"
+                        );
+                        assert_eq!(got_sse, row_sse_sum);
+                    }
                 }
             }
         }
