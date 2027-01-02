@@ -184,7 +184,6 @@ type Views<'a> = [Option<PlaneRef<'a>>; 3];
 struct Neighbour<'a> {
     frame: &'a SourceFrame,
     motion: Arc<FrameMotion>,
-    distance: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -222,45 +221,16 @@ impl Weighting {
         ((share * share * u64::from(self.full)) / u64::from(MAX_WEIGHT * MAX_WEIGHT)) as u32
     }
 
-    fn dist_full(self, distance: u32) -> u32 {
-        let den = 14 + 2 * distance.max(1);
-        (u64::from(self.full) * 16 / u64::from(den)) as u32
+    fn block_weight(self, sse: u64, samples: usize) -> u32 {
+        self.spatial_weight(sse, samples)
     }
 
-    fn block_noise_q4(self) -> u32 {
-        let d = u64::from(self.noise.max(1));
-        if self.noise < 16 || self.source_noise <= 16 {
-            return self.noise.max(1);
-        }
-        let sn = u64::from(self.source_noise);
-        let cap = if self.grain_boost { d * 2 } else { d * 3 / 2 };
-        u32::try_from((d + sn.min(d) / 2).min(cap).max(d)).unwrap_or(u32::MAX)
-    }
-
-    fn block_weight(self, sse: u64, samples: usize, distance: u32) -> u32 {
-        if samples == 0 {
-            return 0;
-        }
-        let shift = 2 * u32::from(self.bit_depth.bits() - 8);
-        let mse_q4 = (sse >> shift) * 16 / samples as u64;
-        let h = u64::from(self.block_noise_q4()) * 3;
-        let wf = wiener_q10(mse_q4, h);
-        ((u64::from(self.dist_full(distance)) * u64::from(wf)) / u64::from(MAX_WEIGHT)) as u32
-    }
-
-    fn freq_noise_q4(self, block_hf_q4: u64) -> u64 {
-        let base = u64::from(self.block_noise_q4());
-        let min_h = base * 2;
-        if self.noise < 16 {
-            return min_h;
-        }
-        let hf_est = (block_hf_q4 / 2).min(u64::from(self.source_noise).max(base / 2));
-        let max_h = if self.grain_boost { base * 4 } else { base * 3 };
-        (min_h + hf_est).min(max_h)
+    fn freq_noise_q4(self) -> u64 {
+        u64::from(self.effective_spatial_noise_q4()) * 8
     }
 }
 
-/// Rational 2nd-order Wiener weight `h^2 / (h^2 + energy^2)` scaled to `MAX_WEIGHT`.
+/// Rational 2nd-order Wiener frequency shrinkage `h^2 / (h^2 + e^2)` in Q10.
 fn wiener_q10(mut energy: u64, mut h: u64) -> u32 {
     if h == 0 || energy >= h.saturating_mul(32) {
         return 0;
@@ -296,102 +266,130 @@ impl QuadRecord {
     };
 }
 
-/// Scratch buffers for 2D DCT/Wiener frequency-domain accumulation.
+/// Scratch buffers for collaborative 2D DCT/Wiener temporal filtering.
 struct WienerScratch {
+    sum_diff: [i64; HALF * HALF],
     diff: [i32; HALF * HALF],
     coeffs: [i32; HALF * HALF],
     delta: [i32; HALF * HALF],
-    num: [i64; HALF * HALF],
-    den: [u64; HALF * HALF],
-    any_nonzero: bool,
+    w_sum: u64,
 }
 
 impl WienerScratch {
     fn new_boxed() -> Box<Self> {
         Box::new(Self {
+            sum_diff: [0; HALF * HALF],
             diff: [0; HALF * HALF],
             coeffs: [0; HALF * HALF],
             delta: [0; HALF * HALF],
-            num: [0; HALF * HALF],
-            den: [u64::from(MAX_WEIGHT); HALF * HALF],
-            any_nonzero: false,
+            w_sum: 0,
         })
     }
 
     fn reset(&mut self, len: usize) {
-        self.num[..len].fill(0);
-        self.den[..len].fill(u64::from(MAX_WEIGHT));
-        self.any_nonzero = false;
+        self.sum_diff[..len].fill(0);
+        self.w_sum = 0;
     }
 
-    fn accumulate(
+    fn add_neighbour(
         &mut self,
-        backend: SimdBackend,
+        (own, own_stride): (&[u16], usize),
+        (pred, pred_stride): (&[u16], usize),
         (w, h): (usize, usize),
         w_block: u32,
-        weighting: Weighting,
     ) {
         if w_block == 0 {
             return;
         }
-        let Some((fwd, _, energy_shift)) = dct_params(w, h, weighting.bit_depth) else {
-            return;
-        };
-        let len = w * h;
-        if kernels()
-            .forward_transform_2d(backend, &fwd, &self.diff[..len], &mut self.coeffs[..len])
-            .is_err()
-        {
-            return;
-        }
-        let hf_q4 = hf_energy_q4(&self.coeffs[..len], (w, h), energy_shift);
-        let h_freq = weighting.freq_noise_q4(hf_q4);
-        let wb = u64::from(w_block);
-        for i in 0..len {
-            let c = i64::from(self.coeffs[i]);
-            let e = ((c * c) as u64) >> energy_shift;
-            let w_bin = (wb * u64::from(wiener_q10(e, h_freq))) >> 10;
-            if w_bin > 0 {
-                if c != 0 {
-                    self.num[i] += (w_bin as i64) * c;
-                    self.any_nonzero = true;
-                }
-                self.den[i] += w_bin;
+        let wb = i64::from(w_block);
+        for y in 0..h {
+            let own_row = &own[y * own_stride..y * own_stride + w];
+            let pred_row = &pred[y * pred_stride..y * pred_stride + w];
+            let dst = &mut self.sum_diff[y * w..y * w + w];
+            for x in 0..w {
+                dst[x] += wb * (i64::from(pred_row[x]) - i64::from(own_row[x]));
             }
         }
+        self.w_sum += u64::from(w_block);
     }
 
     fn finish(
         &mut self,
         backend: SimdBackend,
         (w, h): (usize, usize),
-        bit_depth: BitDepth,
+        weighting: Weighting,
     ) -> Option<&[i32]> {
-        if !self.any_nonzero {
+        if self.w_sum == 0 {
             return None;
         }
-        let (_, inv, _) = dct_params(w, h, bit_depth)?;
+        let scale_shift = u32::from(10 - weighting.bit_depth.bits());
+        let (fwd, inv, energy_shift) = dct_params(w, h)?;
         let len = w * h;
+        let ws = self.w_sum as i64;
+        let half_ws = ws / 2;
+        let mut any_diff = false;
         for i in 0..len {
-            let (n, d) = (self.num[i], self.den[i] as i64);
-            let half = d / 2;
-            self.coeffs[i] = if n >= 0 {
-                (n + half) / d
+            let s = self.sum_diff[i] << scale_shift;
+            let d = if s >= 0 {
+                (s + half_ws) / ws
             } else {
-                (n - half) / d
+                (s - half_ws) / ws
             } as i32;
+            self.diff[i] = d;
+            any_diff |= d != 0;
+        }
+        if !any_diff {
+            return None;
+        }
+        kernels()
+            .forward_transform_2d(backend, &fwd, &self.diff[..len], &mut self.coeffs[..len])
+            .ok()?;
+        let h_freq = weighting.freq_noise_q4();
+        let w0 = u64::from(MAX_WEIGHT);
+        let mut any_coeff = false;
+        for i in 0..len {
+            let c = i64::from(self.coeffs[i]);
+            if c == 0 {
+                continue;
+            }
+            let e = ((c * c) as u64) >> energy_shift;
+            let wf = u64::from(wiener_q10(e, h_freq));
+            let w_eff = (self.w_sum * wf) >> 10;
+            if w_eff == 0 {
+                self.coeffs[i] = 0;
+                continue;
+            }
+            let num = c * (w_eff as i64);
+            let den = (w0 + w_eff) as i64;
+            let half = den / 2;
+            let scaled = if num >= 0 {
+                (num + half) / den
+            } else {
+                (num - half) / den
+            } as i32;
+            self.coeffs[i] = scaled;
+            any_coeff |= scaled != 0;
+        }
+        if !any_coeff {
+            return None;
         }
         inverse_transform_2d_with(backend, &inv, &self.coeffs[..len], &mut self.delta[..len])
-            .ok()
-            .map(|()| &self.delta[..len])
+            .ok()?;
+        if scale_shift > 0 {
+            let round = 1 << (scale_shift - 1);
+            for d in &mut self.delta[..len] {
+                *d = if *d >= 0 {
+                    (*d + round) >> scale_shift
+                } else {
+                    -((-*d + round) >> scale_shift)
+                };
+            }
+        }
+        Some(&self.delta[..len])
     }
 }
 
-fn dct_params(
-    w: usize,
-    h: usize,
-    bit_depth: BitDepth,
-) -> Option<(ForwardTransform2d, InverseTransform2d, u32)> {
+fn dct_params(w: usize, h: usize) -> Option<(ForwardTransform2d, InverseTransform2d, u32)> {
     if !w.is_power_of_two()
         || !h.is_power_of_two()
         || !(4..=32).contains(&w)
@@ -401,7 +399,7 @@ fn dct_params(
     }
     let (lw, lh) = (w.trailing_zeros(), h.trailing_zeros());
     let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
-    let fwd = ForwardTransform2d::new(lw, lh, dct, dct, bit_depth).ok()?;
+    let fwd = ForwardTransform2d::new(lw, lh, dct, dct, BitDepth::Ten).ok()?;
     let (row_shift, col_shift) = transform_shift(lw, lh).ok()?;
     let inv = InverseTransform2d {
         log2_width: lw,
@@ -411,23 +409,10 @@ fn dct_params(
         col_type: dct,
         row_shift,
         col_shift,
-        bit_depth,
+        bit_depth: BitDepth::Ten,
     };
-    let bd_shift = 2 * u32::from(bit_depth.bits() - 8);
-    let energy_shift = bd_shift + if w <= 16 && h <= 16 { 2 } else { 0 };
+    let energy_shift = 4 + if w <= 16 && h <= 16 { 2 } else { 0 };
     Some((fwd, inv, energy_shift))
-}
-
-fn hf_energy_q4(coeffs: &[i32], (w, h): (usize, usize), energy_shift: u32) -> u64 {
-    let (mut sum, mut count) = (0u64, 0u64);
-    for y in h / 2..h {
-        for &val in &coeffs[y * w + w / 2..y * w + w] {
-            let c = i64::from(val);
-            sum = sum.saturating_add(((c * c) as u64) >> energy_shift);
-            count += 1;
-        }
-    }
-    sum / count.max(1)
 }
 
 #[inline(never)]
@@ -439,6 +424,38 @@ fn sse_u16(
 ) -> u64 {
     let dims = BlockDims::new(w, h).unwrap_or(BlockDims::SQUARE_8);
     crate::kernels::encode_simd!(backend, simd => splot_core::in_scope!(simd, sse_block(simd, a, b, dims)))
+}
+
+#[inline(never)]
+fn sse_3x3_u16(
+    backend: SimdBackend,
+    own: (&[u16], usize),
+    area: (&[u16], usize),
+    (w, h): (usize, usize),
+) -> ([[u64; 3]; 3], (usize, usize, u64)) {
+    let dims = BlockDims::new(w, h).unwrap_or(BlockDims::SQUARE_8);
+    let (area_buf, stride) = area;
+    crate::kernels::encode_simd!(Some(backend), simd => splot_core::in_scope!(simd, {
+        let whole = sse_block(simd, own, (&area_buf[stride + 1..], stride), dims);
+        let mut errs = [[0u64; 3]; 3];
+        errs[1][1] = whole;
+        let mut best = (1usize, 1usize, whole);
+        if whole > 0 {
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    if (dx, dy) == (1, 1) {
+                        continue;
+                    }
+                    let e = sse_block(simd, own, (&area_buf[dy * stride + dx..], stride), dims);
+                    errs[dy][dx] = e;
+                    if e < best.2 {
+                        best = (dx, dy, e);
+                    }
+                }
+            }
+        }
+        (errs, best)
+    }))
 }
 
 #[cfg(test)]
@@ -505,7 +522,6 @@ pub(crate) fn filter_frame_boosted(
                     Some(Neighbour {
                         frame: sources(o)?,
                         motion: lookahead.pair_motion((display, o))?,
-                        distance: distance as u32,
                     })
                 });
             match found {
@@ -525,7 +541,7 @@ pub(crate) fn filter_frame_boosted(
     let views = PlaneRef::from_frame(centre);
     let d_q4 = (noise / NOISE_DIVISOR).max(1);
     let full = MAX_WEIGHT * u32::from(strength) / 100;
-    let source_noise = if wiener || grain_boost {
+    let source_noise = if grain_boost {
         estimate_source_noise_q4(views, bit_depth)
     } else {
         [0; 3]
@@ -561,9 +577,9 @@ fn filter_planes(
     eight_bit: bool,
     wiener: bool,
 ) -> Option<PlaneStorage> {
-    let neighbours: Vec<(Views<'_>, &FrameMotion, u32)> = neighbours
+    let neighbours: Vec<(Views<'_>, &FrameMotion)> = neighbours
         .iter()
-        .map(|n| (PlaneRef::from_frame(n.frame), &*n.motion, n.distance))
+        .map(|n| (PlaneRef::from_frame(n.frame), &*n.motion))
         .collect();
     let height = centre[0]?.height();
     let strip_rows = |p: usize, by: usize, plane: PlaneRef<'_>| {
@@ -732,24 +748,6 @@ fn plane_noise_q4(plane: PlaneRef<'_>, bit_depth: BitDepth) -> u32 {
     vars[vars.len() / 4]
 }
 
-fn fill_diff(
-    (own, own_stride): (&[u16], usize),
-    (pred, pred_stride): (&[u16], usize),
-    (w, h): (usize, usize),
-    diff: &mut [i32],
-) {
-    for y in 0..h {
-        let (own_row, pred_row, diff_row) = (
-            &own[y * own_stride..y * own_stride + w],
-            &pred[y * pred_stride..y * pred_stride + w],
-            &mut diff[y * w..y * w + w],
-        );
-        for x in 0..w {
-            diff_row[x] = i32::from(pred_row[x]) - i32::from(own_row[x]);
-        }
-    }
-}
-
 fn copy_tile(
     src: &[u16],
     src_w: usize,
@@ -784,7 +782,7 @@ fn write_block(
 fn filter_row_wiener(
     backend: SimdBackend,
     centre: Views<'_>,
-    neighbours: &[(Views<'_>, &FrameMotion, u32)],
+    neighbours: &[(Views<'_>, &FrameMotion)],
     weightings: [Weighting; 3],
     subsampling: [u8; 2],
     by: usize,
@@ -805,7 +803,8 @@ fn filter_row_wiener(
     let mut wiener = WienerScratch::new_boxed();
     let max_sample = i32::from(weightings[0].bit_depth.max_sample());
     let bd_shift = 2 * u32::from(weightings[0].bit_depth.bits() - 8);
-    let sse_split_thresh = (8 * u64::from(weightings[0].block_noise_q4())).max(256) << bd_shift;
+    let sse_split_thresh =
+        (16 * u64::from(weightings[0].effective_spatial_noise_q4())).max(256) << bd_shift;
 
     for bx in 0..cols {
         let (x0, y0) = (bx * SB, by * SB);
@@ -821,7 +820,7 @@ fn filter_row_wiener(
             let mut any_split = false;
             let mut coherent_32 = full_32;
 
-            for (k, &(planes, field, dist)) in neighbours.iter().enumerate() {
+            for (k, &(planes, field)) in neighbours.iter().enumerate() {
                 let Some(reference) = planes[0] else {
                     records[k] = [QuadRecord::EMPTY; 4];
                     continue;
@@ -829,6 +828,7 @@ fn filter_row_wiener(
                 let whole = half_quadrant_vectors(field, (bx, by), (hx, hy));
                 let (cols8, small8) = field.blocks(0);
                 let (mut min_w, mut max_w) = (u32::MAX, 0u32);
+                let mut ref_mv: Option<[i32; 2]> = None;
                 for q in 0..4 {
                     let (lx, ly) = ((q % 2) * QUAD, (q / 2) * QUAD);
                     let (qx, qy) = (hx_off + lx, hy_off + ly);
@@ -895,15 +895,22 @@ fn filter_row_wiener(
                         HALF,
                         (lx, ly, QUAD, QUAD),
                     );
-                    let w_q = weightings[0].block_weight(chosen_sse, QUAD * QUAD, dist);
+                    let w_q = weightings[0].block_weight(chosen_sse, QUAD * QUAD);
                     records[k][q] = QuadRecord {
                         mv: chosen_mv,
                         luma_w: w_q,
                     };
+                    if let Some(m0) = ref_mv {
+                        if mv_aligned[0].abs_diff(m0[0]) > 2 || mv_aligned[1].abs_diff(m0[1]) > 2 {
+                            coherent_32 = false;
+                        }
+                    } else {
+                        ref_mv = Some(mv_aligned);
+                    }
                     min_w = min_w.min(w_q);
                     max_w = max_w.max(w_q);
                 }
-                if max_w > 0 && min_w * 2 < max_w {
+                if max_w > 0 && min_w * 4 < max_w * 3 {
                     coherent_32 = false;
                 }
             }
@@ -922,7 +929,7 @@ fn filter_row_wiener(
                 }
                 let own_y = &own_luma[qy * SB + qx..];
                 wiener.reset(bw_y * bw_y);
-                for (k, &(_, _, dist)) in neighbours.iter().enumerate() {
+                for k in 0..n_count {
                     let w_y = if use_32 {
                         if records[k].iter().map(|r| r.luma_w).sum::<u32>() < 4 {
                             0
@@ -933,22 +940,21 @@ fn filter_row_wiener(
                                 (&luma_preds[k], HALF),
                                 (HALF, HALF),
                             );
-                            weightings[0].block_weight(sse32, HALF * HALF, dist)
+                            weightings[0].block_weight(sse32, HALF * HALF)
                         }
                     } else {
                         records[k][q].luma_w
                     };
                     if w_y > 0 {
-                        fill_diff(
+                        wiener.add_neighbour(
                             (own_y, SB),
                             (&luma_preds[k][ly * HALF + lx..], HALF),
                             (bw_y, bw_y),
-                            &mut wiener.diff,
+                            w_y,
                         );
-                        wiener.accumulate(backend, (bw_y, bw_y), w_y, weightings[0]);
                     }
                 }
-                let delta = wiener.finish(backend, (bw_y, bw_y), weightings[0].bit_depth);
+                let delta = wiener.finish(backend, (bw_y, bw_y), weightings[0]);
                 write_block(
                     (own_y, SB),
                     delta,
@@ -990,7 +996,7 @@ fn filter_row_wiener(
                     }
                     let own_c = &own_chroma[ly * cw32 + lx..];
                     wiener.reset(bw_c * bh_c);
-                    for (k, &(planes, _, dist)) in neighbours.iter().enumerate() {
+                    for (k, &(planes, _)) in neighbours.iter().enumerate() {
                         let Some(reference) = planes[p] else {
                             continue;
                         };
@@ -1036,21 +1042,17 @@ fn filter_row_wiener(
                             (&chroma_pred[..bw_c * bh_c], bw_c),
                             (bw_c, bh_c),
                         );
-                        let luma_cap = luma_w.saturating_mul(4).min(weightings[p].dist_full(dist));
-                        let w_c = weightings[p]
-                            .block_weight(sse_c, bw_c * bh_c, dist)
-                            .min(luma_cap);
+                        let w_c = weightings[p].block_weight(sse_c, bw_c * bh_c).min(luma_w);
                         if w_c > 0 {
-                            fill_diff(
+                            wiener.add_neighbour(
                                 (own_c, cw32),
                                 (&chroma_pred[..bw_c * bh_c], bw_c),
                                 (bw_c, bh_c),
-                                &mut wiener.diff,
+                                w_c,
                             );
-                            wiener.accumulate(backend, (bw_c, bh_c), w_c, weightings[p]);
                         }
                     }
-                    let delta = wiener.finish(backend, (bw_c, bh_c), weightings[p].bit_depth);
+                    let delta = wiener.finish(backend, (bw_c, bh_c), weightings[p]);
                     write_block(
                         (own_c, cw32),
                         delta,
@@ -1209,19 +1211,18 @@ fn predict_patch(
 fn filter_row_spatial(
     backend: Option<SimdBackend>,
     centre: Views<'_>,
-    neighbours: &[(Views<'_>, &FrameMotion, u32)],
+    neighbours: &[(Views<'_>, &FrameMotion)],
     weightings: [Weighting; 3],
     subsampling: [u8; 2],
     by: usize,
     out: &mut [PlaneOut<'_>; 3],
 ) {
     let cols = centre[0].map_or(0, PlaneRef::width).div_ceil(SB);
-    let (mut own, mut accum, mut ref_buf, mut sub_buf, mut norm_buf) = (
+    let (mut own, mut accum, mut ref_buf, mut sub_buf) = (
         vec![0u16; SB * SB],
         vec![0u32; SB * SB],
         [0u16; QUAD * QUAD],
         [0u16; 64],
-        [0u16; QUAD],
     );
     let mut found = vec![[None; GRID * GRID]; neighbours.len()];
     let max_sample = i32::from(weightings[0].bit_depth.max_sample());
@@ -1244,7 +1245,7 @@ fn filter_row_spatial(
             let mut counts = [MAX_WEIGHT; GRID * GRID * 4];
             let sse_split_thresh = (128 * u64::from(weighting.effective_spatial_noise_q4()))
                 << (2 * (weighting.bit_depth.bits() - 8));
-            for (&(planes, field, _), found) in neighbours.iter().zip(&mut found) {
+            for (&(planes, field), found) in neighbours.iter().zip(&mut found) {
                 let Some(reference) = planes[p] else {
                     if p == 0 {
                         *found = [None; GRID * GRID];
@@ -1405,29 +1406,35 @@ fn filter_row_spatial(
             let width = plane.width();
             let valid_h = bh.min(plane.height().saturating_sub(y0));
             let (sw, sh) = ((qw / 2).max(1), (qh / 2).max(1));
-            for row in 0..valid_h {
-                let srow = row / sh;
-                for scol in 0..sub_cols {
-                    let x = x0 + scol * sw;
-                    if x >= width {
-                        break;
-                    }
-                    let (len, offset, count) =
-                        (sw.min(width - x), scol * sw, counts[srow * sub_cols + scol]);
-                    if count == MAX_WEIGHT {
-                        out[p].write_row(
-                            row * width + x,
-                            &own[row * bw + offset..][..len],
-                            None,
-                            max_sample,
-                        );
-                    } else {
-                        crate::kernels::encode_simd!(backend, simd => {
-                            normalize(simd, &accum[row * bw + offset..][..len], count, &mut norm_buf[..len]);
-                        });
-                        out[p].write_row(row * width + x, &norm_buf[..len], None, max_sample);
+            crate::kernels::encode_simd!(backend, simd => splot_core::in_scope!(simd, {
+                for row in 0..valid_h {
+                    let srow = row / sh;
+                    for scol in 0..sub_cols {
+                        let x = x0 + scol * sw;
+                        if x >= width {
+                            break;
+                        }
+                        let count = counts[srow * sub_cols + scol];
+                        if count != MAX_WEIGHT {
+                            let (len, offset) = (sw.min(width - x), scol * sw);
+                            normalize(
+                                simd,
+                                &accum[row * bw + offset..][..len],
+                                count,
+                                &mut own[row * bw + offset..][..len],
+                            );
+                        }
                     }
                 }
+            }));
+            let valid_w = bw.min(width.saturating_sub(x0));
+            for row in 0..valid_h {
+                out[p].write_row(
+                    row * width + x0,
+                    &own[row * bw..][..valid_w],
+                    None,
+                    max_sample,
+                );
             }
         }
     }
@@ -1514,23 +1521,14 @@ impl Block<'_> {
             let from = [0, 1].map(|i| self.at[i] + i32::from(center[i]) - 1);
             self.reference
                 .copy_rect(from, (w + 2, h + 2), &mut area[..stride * (h + 2)]);
-            whole = self.sse(&area[stride + 1..], stride);
-            let mut best = (1usize, 1usize, whole);
-            if whole > 0 {
-                for dy in 0..3 {
-                    for dx in 0..3 {
-                        let e = if (dx, dy) == (1, 1) {
-                            whole
-                        } else {
-                            self.sse(&area[dy * stride + dx..], stride)
-                        };
-                        errs[dy][dx] = e;
-                        if e < best.2 {
-                            best = (dx, dy, e);
-                        }
-                    }
-                }
-            }
+            let (e_grid, best) = sse_3x3_u16(
+                self.backend,
+                (self.own, self.stride),
+                (&area, stride),
+                (w, h),
+            );
+            errs = e_grid;
+            whole = errs[1][1];
             if step + 1 < steps && whole > 0 && (best.0, best.1) != (1, 1) {
                 center = [
                     center[0].saturating_add(best.0 as i16 - 1),

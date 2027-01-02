@@ -279,8 +279,8 @@ fn only_key_and_hidden_base_frames_are_filtered() {
     );
 }
 
-/// Weights follow the 2nd-order Wiener response at both bit depths, decay with
-/// temporal distance, and drop to zero far beyond the noise threshold.
+/// Weights follow the RD-calibrated Wiener response at both bit depths and
+/// drop to zero far beyond the noise threshold.
 #[test]
 fn weights_follow_the_share_of_the_noise() {
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
@@ -291,15 +291,16 @@ fn weights_follow_the_share_of_the_noise() {
             bit_depth,
             grain_boost: false,
         };
-        let weight = |mse: u64, dist: u32| {
-            weighting.block_weight((mse * 64) << (2 * (bit_depth.bits() - 8)), 64, dist)
-        };
+        let weight =
+            |mse: u64| weighting.block_weight((mse * 64) << (2 * (bit_depth.bits() - 8)), 64);
         assert_eq!(
-            [weight(0, 1), weight(6, 1), weight(200, 1)],
-            [512, 256, 0],
+            [weight(0), weight(2), weight(200)],
+            [512, 128, 0],
             "{bit_depth:?}"
         );
-        assert!(weight(0, 4) < weight(0, 2) && weight(0, 2) < weight(0, 1));
+        let spatial =
+            |mse: u64| weighting.spatial_weight((mse * 64) << (2 * (bit_depth.bits() - 8)), 64);
+        assert_eq!([spatial(0), spatial(2), spatial(200)], [512, 128, 0]);
     }
     assert_eq!(wiener_q10(0, 64), MAX_WEIGHT);
     assert_eq!(wiener_q10(64, 64), MAX_WEIGHT / 2);
@@ -600,4 +601,38 @@ fn fast_spatial_mode_denoises_and_is_thread_invariant() {
     )
     .unwrap();
     assert_eq!(parallel, filtered);
+}
+
+/// Collaborative 2D DCT/Wiener round-trip matches full/zero shrinkage within
+/// +/-1 sample across 8x8, 16x16, and 32x32 blocks at both 8-bit and 10-bit.
+#[test]
+fn wiener_scratch_roundtrip_and_zero_bypass() {
+    let backend = crate::test_simd_backend();
+    let mut wiener = WienerScratch::new_boxed();
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let scale = 1u16 << (bit_depth.bits() - 8);
+        let weighting = Weighting {
+            noise: 10_000_000,
+            source_noise: 0,
+            full: MAX_WEIGHT,
+            bit_depth,
+            grain_boost: false,
+        };
+        for (w, h) in [(8, 8), (16, 16), (32, 32), (8, 16), (16, 32)] {
+            let len = w * h;
+            let own: Vec<u16> = (0..len).map(|i| (100 + (i % 17) as u16) * scale).collect();
+            let pred: Vec<u16> = own.iter().map(|&v| v + 8 * scale).collect();
+            wiener.reset(len);
+            assert!(wiener.finish(backend, (w, h), weighting).is_none());
+            wiener.add_neighbour((&own, w), (&pred, w), (w, h), MAX_WEIGHT);
+            let delta = wiener.finish(backend, (w, h), weighting).unwrap();
+            let expected = 4 * i32::from(scale);
+            for &d in delta {
+                assert!(
+                    (d - expected).abs() <= 1,
+                    "{bit_depth:?} {w}x{h}: got {d}, expected {expected}"
+                );
+            }
+        }
+    }
 }
