@@ -17,7 +17,7 @@ use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
 use splot_recon::SecondaryInverseTransform;
 
 use crate::rd::coeff_rate::{EobPolicy, IstHeaderCosts, RowCaches, clamp_rate};
-use crate::rd::{Bits, symbol_cost};
+use crate::rd::{Bits, symbol_cost, symbol_cost_n};
 
 use super::{
     EncoderSyntaxError, IntraTileSyntax, LeafBlock, Result, TransformBlock, TxType, rule, tx_log2,
@@ -330,6 +330,26 @@ impl IntraTileSyntax {
         tx: &TransformBlock,
         cache: &mut RowCaches,
     ) -> Result<EobPolicy> {
+        self.quant_eob_policy_inner::<false>(tx, cache)
+    }
+
+    /// Exact quantizer-side EOB policy for `tx`, pricing `SecTxType = 0` when IST is enabled.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn quant_eob_policy_exact(
+        &mut self,
+        tx: &TransformBlock,
+        cache: &mut RowCaches,
+    ) -> Result<EobPolicy> {
+        self.quant_eob_policy_inner::<true>(tx, cache)
+    }
+
+    #[inline]
+    fn quant_eob_policy_inner<const EXACT: bool>(
+        &mut self,
+        tx: &TransformBlock,
+        cache: &mut RowCaches,
+    ) -> Result<EobPolicy> {
         if tx.plane > 0 || self.uses_fsc(tx) {
             return Ok(EobPolicy::UNCONSTRAINED);
         }
@@ -337,14 +357,14 @@ impl IntraTileSyntax {
         if !is_inter
             && self.tools.reduced_tx_set == 2
             && !self.tools.lossless
+            && (!EXACT || !self.tools.enable_intra_ist)
             && tx.ist == Ist::OFF
             && tx.tx_type == TxType::DctDct
         {
             return Ok(EobPolicy::UNCONSTRAINED);
         }
-        self.without_cdf_journal(|syntax| {
-            syntax.luma_eob_policy(tx, tx.ist != Ist::OFF, Some(cache))
-        })
+        let compute_ist = EXACT || tx.ist != Ist::OFF;
+        self.without_cdf_journal(|syntax| syntax.luma_eob_policy(tx, compute_ist, Some(cache)))
     }
 
     fn luma_eob_policy(
@@ -421,7 +441,7 @@ impl IntraTileSyntax {
                     is_inter: usize::from(is_inter_luma),
                     tx_size_sqr: tx_size_sqr(tx.tx_size)?,
                 };
-                let mut bits = symbol_cost(self.tile_row(row)?, ist.sec_tx_type.into());
+                let mut bits = symbol_cost_n::<4>(self.tile_row(row)?, ist.sec_tx_type.into());
                 if ist.sec_tx_type > 0 && !is_inter_luma {
                     bits += symbol_cost(self.tile_row(Self::ist_set_row(tx)?)?, ist.set.into());
                 }
@@ -1355,6 +1375,13 @@ mod tests {
                     );
                 }
             }
+            let exact_policy = syntax.eob_policy(&base).unwrap();
+            let quant_policy = syntax.quant_eob_policy_exact(&base, &mut cache).unwrap();
+            assert_eq!(quant_policy, exact_policy, "{tx_type:?} Ist::OFF policy");
+            assert!(
+                quant_policy.ist_cost > 0,
+                "{tx_type:?} must price SecTxType=0"
+            );
         }
     }
 }

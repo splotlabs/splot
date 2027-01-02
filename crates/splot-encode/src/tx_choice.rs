@@ -182,6 +182,49 @@ pub(crate) fn frame_qm_levels(
     })
 }
 
+/// Whether high-quality RDO refinements are active (full-trial presets 0..=4).
+#[inline]
+pub(crate) fn is_hq_rdo(preset: &PresetParams) -> bool {
+    preset.deblock_rd
+        && !preset.chroma_fast.values().contains(&true)
+        && preset.full_trials.values().iter().any(|&v| v > 0)
+}
+
+/// Perceptual RDOQ/TCQ frequency-weighting percentage (`0..=100`) for `tx`.
+#[cold]
+#[inline(never)]
+pub(crate) fn perceptual_rdo_alpha(
+    preset: &PresetParams,
+    tx: &TransformBlock,
+    qindex: u32,
+    bit_depth: BitDepth,
+    is_screen: bool,
+) -> u8 {
+    if preset.quant_matrices != 0 {
+        return preset.active_qm_rdo_alpha();
+    }
+    if tx.plane != 0
+        || !is_hq_rdo(preset)
+        || preset.is_psnr_qm()
+        || preset.palette
+        || preset.integer_mv
+        || is_screen
+        || tx.ist != Ist::OFF
+        || qindex == 0
+    {
+        return 0;
+    }
+    let q8 = crate::rd::qindex_8bit(qindex, bit_depth);
+    if q8 <= 88 {
+        return 0;
+    }
+    if q8 <= 148 {
+        ((q8 - 88) * 18 / 60) as u8
+    } else {
+        (18 - (q8 - 148).min(64) * 12 / 64) as u8
+    }
+}
+
 /// The number of offered luma types `preset` tries in `context`: `2 * tx_type_depth + 1`.
 pub(crate) const fn tx_type_candidates(preset: &PresetParams, context: PresetContext) -> usize {
     2 * preset.tx_type_depth.at(context) as usize + 1
@@ -634,6 +677,58 @@ impl SourceResidualCoder<'_> {
         })
     }
 
+    #[cold]
+    #[inline(never)]
+    fn swap_tu_lambda(&mut self, tx: &TransformBlock) -> Result<Option<crate::rd::Lambda>> {
+        let Some(importance) = self.importance else {
+            return Ok(None);
+        };
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (sx, sy) = if tx.plane == 0 {
+            (0, 0)
+        } else {
+            self.subsampling
+        };
+        let rect = (
+            tx.x << sx,
+            tx.y << sy,
+            (1usize << log2_w) << sx,
+            (1usize << log2_h) << sy,
+        );
+        let tu_lambda = importance.leaf_lambda(rect);
+        if tu_lambda == self.lambda {
+            return Ok(None);
+        }
+        let saved = self.lambda;
+        self.set_quantizer(self.qindex, tu_lambda);
+        Ok(Some(saved))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restore_tu_lambda(&mut self, saved: crate::rd::Lambda) {
+        self.set_quantizer(self.qindex, saved);
+    }
+
+    #[inline]
+    fn with_tu_lambda<T>(
+        &mut self,
+        tx: &TransformBlock,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let prev = if self.hq_rdo && !tx.fills_block && !self.candidate && self.importance.is_some()
+        {
+            self.swap_tu_lambda(tx)?
+        } else {
+            None
+        };
+        let res = f(self);
+        if let Some(saved) = prev {
+            self.restore_tu_lambda(saved);
+        }
+        res
+    }
+
     /// [`Self::code_type`] writing levels directly into `out`.
     pub(crate) fn code_type_into(
         &mut self,
@@ -641,47 +736,49 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
         out: &mut Vec<i32>,
     ) -> Result<(TxType, Ist, u8)> {
-        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
-        let mut buffers = self.block.take().unwrap_or_default();
-        let (block, [secondary, dequant]) = &mut *buffers;
-        let tcq_on = syntax.uses_tcq(tx);
-        if block.empty && !tcq_on {
-            self.block = Some(buffers);
-            self.coded = None;
-            if tx.plane == 1 {
-                self.eob_u_nonzero = false;
-            }
-            self.fast_zero_cache.set_last_eob(Some(0));
-            out.clear();
-            return Ok((tx.tx_type, tx.ist, 0));
-        }
-        let res = self.primary(syntax, tx, block).and_then(|primary| {
-            let (params, forward, mut coeffs) = primary;
-            if let Some(params) = syntax.secondary_transform(tx)? {
-                if secondary.len() < coeffs.len() {
-                    secondary.resize(coeffs.len(), 0);
+        self.with_tu_lambda(tx, |coder| {
+            syntax.set_scalar_trial(coder.candidate || coder.trial || coder.scalar);
+            let mut buffers = coder.block.take().unwrap_or_default();
+            let (block, [secondary, dequant]) = &mut *buffers;
+            let tcq_on = syntax.uses_tcq(tx);
+            if block.empty && !tcq_on {
+                coder.block = Some(buffers);
+                coder.coded = None;
+                if tx.plane == 1 {
+                    coder.eob_u_nonzero = false;
                 }
-                let out = &mut secondary[..coeffs.len()];
-                kernels()
-                    .forward_ist(
-                        syntax.samples.backend(),
-                        &secondary_transform_layout(&params)?,
-                        coeffs,
-                        out,
-                    )
-                    .map_err(kernel)?;
-                coeffs = out;
+                coder.fast_zero_cache.set_last_eob(Some(0));
+                out.clear();
+                return Ok((tx.tx_type, tx.ist, 0));
             }
-            if tcq_on {
-                self.trellis_into(syntax, tx, (params, forward), coeffs, out)?;
-            } else {
-                self.levels_into(syntax, tx, (params, forward), coeffs, dequant, out)?;
-            }
-            Ok(())
-        });
-        self.block = Some(buffers);
-        res?;
-        Ok((tx.tx_type, tx.ist, 0))
+            let res = coder.primary(syntax, tx, block).and_then(|primary| {
+                let (params, forward, mut coeffs) = primary;
+                if let Some(params) = syntax.secondary_transform(tx)? {
+                    if secondary.len() < coeffs.len() {
+                        secondary.resize(coeffs.len(), 0);
+                    }
+                    let out = &mut secondary[..coeffs.len()];
+                    kernels()
+                        .forward_ist(
+                            syntax.samples.backend(),
+                            &secondary_transform_layout(&params)?,
+                            coeffs,
+                            out,
+                        )
+                        .map_err(kernel)?;
+                    coeffs = out;
+                }
+                if tcq_on {
+                    coder.trellis_into(syntax, tx, (params, forward), coeffs, out)?;
+                } else {
+                    coder.levels_into(syntax, tx, (params, forward), coeffs, dequant, out)?;
+                }
+                Ok(())
+            });
+            coder.block = Some(buffers);
+            res?;
+            Ok((tx.tx_type, tx.ist, 0))
+        })
     }
 
     /// Selects and codes a luma block into `out`, returning `(tx_type, ist, cctx)`.
@@ -712,6 +809,15 @@ impl SourceResidualCoder<'_> {
     /// The offered type of the preset's leading `tx_types` with the lowest
     /// `D + lambda * R`, with the exact coefficient and type rate.
     pub(crate) fn choose_luma(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        tx_types: &[TxType],
+    ) -> Result<TransformDecision> {
+        self.with_tu_lambda(tx, |coder| coder.choose_luma_inner(syntax, tx, tx_types))
+    }
+
+    fn choose_luma_inner(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
@@ -971,6 +1077,27 @@ impl SourceResidualCoder<'_> {
                 (u128::MAX, None),
             )?;
             let mut has_zero = best_eob == 0;
+            if self.hq_rdo && chosen.ist != Ist::OFF && chosen.tx_type != TxType::DctDct {
+                let plain_tx = TransformBlock {
+                    tx_type: chosen.tx_type,
+                    ist: Ist::OFF,
+                    ..*base_tx
+                };
+                let d = self.code_type(syntax, &plain_tx)?;
+                let l = self.fast_zero_cache.take_last_eob();
+                let eob = known_eob(backend, &plain_tx, &d.levels, l)?;
+                has_zero |= eob == 0;
+                let limit = best_cost.unwrap_or(u128::MAX);
+                if let Some(cost) =
+                    self.luma_cost(syntax, &plain_tx, (&d.levels, Some(eob)), (limit, None))?
+                {
+                    let prev = core::mem::replace(&mut best, d);
+                    self.reclaim_levels(prev.levels);
+                    (best_tx, best_eob, best_cost) = (plain_tx, eob, Some(cost));
+                } else {
+                    self.reclaim_levels(d.levels);
+                }
+            }
             let dct_offered = offered.contains(&TxType::DctDct);
             if dct_offered {
                 let dct_tx = TransformBlock {
@@ -1301,4 +1428,89 @@ pub(crate) fn decode_residual(
         .and_then(run);
     syntax.residual.quant = quant_buf;
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preset::{PRESETS, SCREEN_PRESETS};
+
+    #[test]
+    fn perceptual_rdo_alpha_gates_psnr_screen_low_qp_and_ist() {
+        let luma = TransformBlock {
+            tx_type: TxType::DctDct,
+            plane: 0,
+            x: 0,
+            y: 0,
+            tx_size: 2,
+            fills_block: true,
+            ist: Ist::OFF,
+            cctx: 0,
+        };
+        let chroma = TransformBlock { plane: 1, ..luma };
+        let ist_tx = TransformBlock {
+            ist: Ist {
+                sec_tx_type: 1,
+                set: 0,
+            },
+            ..luma
+        };
+        let nat = &PRESETS[0];
+        let psnr = PresetParams {
+            xpsnr_aq: 0,
+            ..*nat
+        };
+        assert_eq!(
+            perceptual_rdo_alpha(&psnr, &luma, 160, BitDepth::Eight, false),
+            0
+        );
+        assert_eq!(
+            perceptual_rdo_alpha(&SCREEN_PRESETS[0], &luma, 160, BitDepth::Eight, false),
+            0
+        );
+        assert_eq!(
+            perceptual_rdo_alpha(nat, &luma, 160, BitDepth::Eight, true),
+            0
+        );
+        assert_eq!(
+            perceptual_rdo_alpha(nat, &ist_tx, 160, BitDepth::Eight, false),
+            0
+        );
+        assert_eq!(
+            perceptual_rdo_alpha(nat, &luma, 0, BitDepth::Eight, false),
+            0
+        );
+        assert_eq!(
+            perceptual_rdo_alpha(nat, &luma, 80, BitDepth::Eight, false),
+            0
+        );
+        assert_eq!(
+            perceptual_rdo_alpha(nat, &luma, 88, BitDepth::Eight, false),
+            0
+        );
+
+        let mid = perceptual_rdo_alpha(nat, &luma, 118, BitDepth::Eight, false);
+        let peak = perceptual_rdo_alpha(nat, &luma, 148, BitDepth::Eight, false);
+        let extreme = perceptual_rdo_alpha(nat, &luma, 212, BitDepth::Eight, false);
+        let chroma_peak = perceptual_rdo_alpha(nat, &chroma, 148, BitDepth::Eight, false);
+        assert!(mid > 0 && mid < peak && peak == 18);
+        assert!(extreme > 0 && extreme < peak);
+        assert_eq!(chroma_peak, 0);
+        for p in 5..=10 {
+            assert_eq!(
+                perceptual_rdo_alpha(&PRESETS[p], &luma, 148, BitDepth::Eight, false),
+                0
+            );
+        }
+
+        let qm_preset = PresetParams {
+            quant_matrices: 1,
+            qm_rdo_alpha: 60,
+            ..*nat
+        };
+        assert_eq!(
+            perceptual_rdo_alpha(&qm_preset, &luma, 80, BitDepth::Eight, false),
+            60
+        );
+    }
 }
