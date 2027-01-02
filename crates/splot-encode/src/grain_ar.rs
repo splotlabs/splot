@@ -170,14 +170,20 @@ impl Normal {
         if energy <= 0.0 || self.count < SAMPLES_PER_TAP * set.len().max(1) {
             return None;
         }
-        let matrix = set
+        let k = set.len();
+        let mut matrix: Vec<f64> = set
             .iter()
             .flat_map(|&i| set.iter().map(move |&j| self.at(i, j)))
             .collect();
+        let avg_diag = (0..k).map(|i| matrix[i * k + i]).sum::<f64>() / k.max(1) as f64;
+        let ridge = 1e-4 * avg_diag;
+        for i in 0..k {
+            matrix[i * k + i] += ridge;
+        }
         let rhs: Vec<f64> = set.iter().map(|&i| self.at(i, target)).collect();
         let coeffs = solve(matrix, rhs.clone())?;
         let explained: f64 = coeffs.iter().zip(&rhs).map(|(a, b)| a * b).sum();
-        Some((coeffs, (energy - explained) / energy))
+        Some((coeffs, (energy - explained).max(0.0) / energy))
     }
 }
 
@@ -400,6 +406,49 @@ pub(super) fn fit(
     }
 }
 
+/// Damps a causal 2D AR filter until its § 7.21.7.3 impulse response decays
+/// cleanly with bounded amplification, preventing IIR blowups and clipping.
+pub(super) fn stabilize_taps(taps: &mut [f64], lag: usize) {
+    const GRID: usize = 24;
+    if lag == 0 || taps.is_empty() {
+        return;
+    }
+    let pairs: Vec<(isize, isize)> = offsets()
+        .filter(|&(row, col)| row + lag >= MAX_LAG && col.abs_diff(MAX_LAG) <= lag)
+        .map(|(row, col)| {
+            (
+                row as isize - MAX_LAG as isize,
+                col as isize - MAX_LAG as isize,
+            )
+        })
+        .collect();
+    for _ in 0..16 {
+        let mut h = [[0.0f64; GRID + 2 * MAX_LAG]; GRID + MAX_LAG];
+        h[MAX_LAG][MAX_LAG] = 1.0;
+        let mut energy = 0.0f64;
+        let mut edge_max = 0.0f64;
+        for y in MAX_LAG..MAX_LAG + GRID {
+            for x in MAX_LAG..MAX_LAG + GRID {
+                let mut v = h[y][x];
+                for (&a, &(dy, dx)) in taps.iter().zip(&pairs) {
+                    v += a * h[(y as isize + dy) as usize][(x as isize + dx) as usize];
+                }
+                h[y][x] = v;
+                energy += v * v;
+                if y == MAX_LAG + GRID - 1 || x == MAX_LAG + GRID - 1 {
+                    edge_max = edge_max.max(v.abs());
+                }
+            }
+        }
+        if energy.is_finite() && energy <= 25.0 && edge_max <= 0.25 {
+            return;
+        }
+        for tap in taps.iter_mut() {
+            *tap *= 0.85;
+        }
+    }
+}
+
 /// Codes the filter `fit` into `model` with the largest
 /// `ar_coeff_shift_minus_6` that holds every tap, and returns the noise
 /// deviation, in samples, that one scaling unit gives in each plane at
@@ -441,31 +490,48 @@ fn calibrate_with(
     let grain_max = f64::from((128u32 << (bit_depth.bits() - 8)) - 1);
     let corrections = if fast { CORRECTIONS_FAST } else { CORRECTIONS };
     let (mut taps, mut luma) = (fit.taps.clone(), fit.luma);
-    let mut ratio = [0.0; 3];
+    let lag = usize::from(fit.lag);
+    for plane_taps in &mut taps {
+        stabilize_taps(plane_taps, lag);
+    }
+    let mut ratio = core::array::from_fn(|i| {
+        if i == 0 {
+            1.0
+        } else {
+            (1.0 / (1.0 - fit.luma[i] * fit.luma[i]).max(0.15).sqrt()).clamp(1.0, 4.0)
+        }
+    });
     for round in 0..=corrections {
         let shift = choose_shift(&taps, &luma, ratio);
         model.ar_coeff_shift_minus_6 = shift - 6;
         code_taps(model, (&taps, &luma), ratio, shift);
         let (template, noise) = run(model, true, round < corrections)?;
-        if CLIP_SIGMAS * template.iter().fold(0.0f64, |a, &b| a.max(b)) * 256.0 > grain_max
-            && model.grain_scale_shift < 3
-        {
+        let mut max_dev = template.iter().fold(0.0f64, |a, &b| a.max(b));
+        while CLIP_SIGMAS * max_dev * 256.0 > grain_max && model.grain_scale_shift < 3 {
             model.grain_scale_shift += 1;
+            max_dev *= 0.5;
         }
         if template[0] > 0.0 {
-            ratio = template.map(|deviation| deviation / template[0]);
+            ratio = template.map(|deviation| {
+                if deviation > 0.0 {
+                    (deviation / template[0]).clamp(0.1, 4.0)
+                } else {
+                    0.0
+                }
+            });
         }
         if round < corrections {
             let tile = Some(CALIBRATION_TILE);
             let (fitted, fitted_luma) = taps_at(
                 &normals(backend, &noise, fit.noisy, fit.sub, tile),
-                usize::from(fit.lag),
+                lag,
                 fit.noisy[0],
             );
             for ((taps, source), fitted) in taps.iter_mut().zip(&fit.taps).zip(&fitted) {
                 for ((tap, source), fitted) in taps.iter_mut().zip(source).zip(fitted) {
                     *tap += source - fitted;
                 }
+                stabilize_taps(taps, lag);
             }
             for ((tap, source), fitted) in luma.iter_mut().zip(fit.luma).zip(fitted_luma) {
                 *tap += source - fitted;

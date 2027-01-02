@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 
 use crate::headers::{FrameFilmGrain, ObuLayerScope, encode_film_grain_slot_obu};
-use splot_core::headers::film_grain::{FilmGrainModel, MAX_FILM_GRAIN};
+use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint, MAX_FILM_GRAIN};
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::simd::SimdBackend;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
@@ -46,6 +46,19 @@ pub(crate) const SCALE_REL_RMS_THRESHOLD: f64 = 0.15;
 /// (~0.02-0.06) while separating distinct spatial correlation regimes.
 pub(crate) const AR_L2_THRESHOLD: f64 = 0.12;
 
+/// Hysteresis multiplier favoring the previously active slot when it still
+/// matches within thresholds, preventing frame-to-frame slot ping-ponging.
+const LAST_SLOT_HYSTERESIS: f64 = 0.75;
+
+/// Maximum scaling relative RMS and AR L2 change over which a new slot model
+/// is smoothly damped toward the previous active slot to prevent grain popping
+/// on gradual drifts without delaying genuine scene or regime shifts.
+const BLEND_MAX_SCALE_REL_RMS: f64 = 0.26;
+/// See [`BLEND_MAX_SCALE_REL_RMS`].
+const BLEND_MAX_AR_L2: f64 = 0.18;
+/// Weight placed on the newly estimated model during a mild transition blend.
+const BLEND_NEW_WEIGHT: f64 = 0.70;
+
 /// 8-bit sample grid used to evaluate effective chroma scaling over `(luma,
 /// chroma)` pairs so changes in `(cb/cr_mult, luma_mult, offset)` or
 /// `chroma_scaling_from_luma` are compared in the § 7.21.7.5 synthesis domain.
@@ -67,6 +80,7 @@ struct SlotEntry {
 pub(crate) struct GrainSlotTable {
     slots: [Option<SlotEntry>; MAX_FILM_GRAIN],
     clock: u64,
+    last_slot: Option<u8>,
 }
 
 /// The film grain of an output frame, and the `OBU_FILM_GRAIN` in front of it, which can be
@@ -293,6 +307,7 @@ impl GrainSlotTable {
     /// `OBU_FILM_GRAIN` payloads transmitted before it.
     pub(crate) fn reset(&mut self) {
         self.slots = Default::default();
+        self.last_slot = None;
     }
 
     /// Selects an `fgm_id` slot (`0..=7`) for `model` on an output frame in
@@ -310,20 +325,27 @@ impl GrainSlotTable {
         leading: bool,
     ) -> Result<(u8, Vec<u8>)> {
         self.clock = self.clock.wrapping_add(1);
+        let eligible = |entry: &SlotEntry| {
+            entry.mlayer.get() <= mlayer.get()
+                && entry.tlayer.get() <= tlayer.get()
+                && (leading || !entry.from_leading)
+        };
         let best = self
             .slots
             .iter()
             .enumerate()
             .filter_map(|(slot, entry)| {
                 let entry = entry.as_ref()?;
-                if entry.mlayer.get() > mlayer.get()
-                    || entry.tlayer.get() > tlayer.get()
-                    || (!leading && entry.from_leading)
-                {
+                if !eligible(entry) {
                     return None;
                 }
                 let distance = model_distance(&model, &entry.model)?;
-                Some((slot, distance))
+                let score = if self.last_slot == Some(slot as u8) {
+                    distance * LAST_SLOT_HYSTERESIS
+                } else {
+                    distance
+                };
+                Some((slot, score))
             })
             .min_by(|&(slot_a, dist_a), &(slot_b, dist_b)| {
                 dist_a.total_cmp(&dist_b).then_with(|| slot_a.cmp(&slot_b))
@@ -332,8 +354,15 @@ impl GrainSlotTable {
             if let Some(entry) = self.slots[slot].as_mut() {
                 entry.last_used = self.clock;
             }
+            self.last_slot = Some(slot as u8);
             return Ok((slot as u8, Vec::new()));
         }
+        let model = self
+            .last_slot
+            .and_then(|slot| self.slots[usize::from(slot)].as_ref())
+            .filter(|entry| eligible(entry))
+            .and_then(|entry| blend_mild_transition(&entry.model, &model))
+            .unwrap_or(model);
         let target = self.pick_slot_to_write((mlayer, tlayer), leading);
         let obu = encode_film_grain_slot_obu(
             chroma_idc,
@@ -353,6 +382,7 @@ impl GrainSlotTable {
             from_leading: leading,
             last_used: self.clock,
         });
+        self.last_slot = Some(target);
         Ok((target, obu))
     }
 
@@ -397,6 +427,122 @@ impl GrainSlotTable {
         }
         lru(&|_| true).unwrap_or(0)
     }
+}
+
+/// Blends `curr` toward `prev` in effective scaling and normalized AR space
+/// when both share modes, plane activity, chroma indexing, lag and template
+/// scale shift and differ moderately within [`BLEND_MAX_SCALE_REL_RMS`] and
+/// [`BLEND_MAX_AR_L2`].
+fn blend_mild_transition(prev: &FilmGrainModel, curr: &FilmGrainModel) -> Option<FilmGrainModel> {
+    if prev.overlap_flag != curr.overlap_flag
+        || prev.clip_to_restricted_range != curr.clip_to_restricted_range
+        || prev.mc_identity != curr.mc_identity
+        || prev.film_grain_block_size != curr.film_grain_block_size
+        || prev.chroma_scaling_from_luma != curr.chroma_scaling_from_luma
+        || prev.ar_coeff_lag != curr.ar_coeff_lag
+        || prev.grain_scale_shift != curr.grain_scale_shift
+        || prev.point_y.is_empty() != curr.point_y.is_empty()
+        || prev.point_cb.is_empty() != curr.point_cb.is_empty()
+        || prev.point_cr.is_empty() != curr.point_cr.is_empty()
+        || prev.cb_mult != curr.cb_mult
+        || prev.cb_luma_mult != curr.cb_luma_mult
+        || prev.cb_offset != curr.cb_offset
+        || prev.cr_mult != curr.cr_mult
+        || prev.cr_luma_mult != curr.cr_luma_mult
+        || prev.cr_offset != curr.cr_offset
+    {
+        return None;
+    }
+    let (scale_prev, scale_curr) = (effective_scale(prev), effective_scale(curr));
+    let mut max_scale = luma_scale_rel_rms(prev, scale_prev, curr, scale_curr)?;
+    for plane in [1usize, 2] {
+        max_scale = max_scale.max(chroma_scale_rel_rms(
+            prev, scale_prev, curr, scale_curr, plane,
+        )?);
+    }
+    let max_ar = (0..3)
+        .map(|plane| ar_l2_distance(prev, curr, plane))
+        .fold(0.0f64, f64::max);
+    if max_scale > BLEND_MAX_SCALE_REL_RMS || max_ar > BLEND_MAX_AR_L2 {
+        return None;
+    }
+    let w_new = BLEND_NEW_WEIGHT;
+    let w_old = 1.0 - w_new;
+    let base_shift = f64::from(1u32 << u32::from(curr.grain_scale_shift));
+    let blend_points = |old_pts: &[FilmGrainScalingPoint], new_pts: &[FilmGrainScalingPoint]| {
+        new_pts
+            .iter()
+            .map(|p| {
+                let old_eff = scaling_at(old_pts, f64::from(p.value)) * scale_prev;
+                let new_eff = f64::from(p.scaling) * scale_curr;
+                (p.value, (w_new * new_eff + w_old * old_eff) * base_shift)
+            })
+            .collect::<Vec<_>>()
+    };
+    let blended = [
+        blend_points(&prev.point_y, &curr.point_y),
+        blend_points(&prev.point_cb, &curr.point_cb),
+        blend_points(&prev.point_cr, &curr.point_cr),
+    ];
+    let largest = blended
+        .iter()
+        .flatten()
+        .map(|&(_, y)| y)
+        .fold(0.0f64, f64::max);
+    let scaling_minus_8 = (0..=3u8)
+        .rev()
+        .find(|&m| largest * f64::from(1u32 << m) <= 255.0)
+        .unwrap_or(0);
+    let step = f64::from(1u32 << scaling_minus_8);
+    let quant_pts = |pts: &[(u32, f64)]| {
+        pts.iter()
+            .map(|&(v, y)| {
+                FilmGrainScalingPoint::new(v, (y * step).round().clamp(0.0, 255.0) as u32)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut out = curr.clone();
+    out.grain_scaling_minus_8 = scaling_minus_8;
+    out.point_y = quant_pts(&blended[0]);
+    out.point_cb = quant_pts(&blended[1]);
+    out.point_cr = quant_pts(&blended[2]);
+
+    let div_prev = f64::from(1u32 << (6 + u32::from(prev.ar_coeff_shift_minus_6)));
+    let div_curr = f64::from(1u32 << (6 + u32::from(curr.ar_coeff_shift_minus_6)));
+    let blend_ar = |old_ar: &[i32], new_ar: &[i32]| {
+        if old_ar.len() != new_ar.len() {
+            return new_ar
+                .iter()
+                .map(|&c| f64::from(c) / div_curr)
+                .collect::<Vec<_>>();
+        }
+        old_ar
+            .iter()
+            .zip(new_ar)
+            .map(|(&o, &n)| w_new * f64::from(n) / div_curr + w_old * f64::from(o) / div_prev)
+            .collect()
+    };
+    let ar_f = [
+        blend_ar(&prev.ar_coeffs_y, &curr.ar_coeffs_y),
+        blend_ar(&prev.ar_coeffs_cb, &curr.ar_coeffs_cb),
+        blend_ar(&prev.ar_coeffs_cr, &curr.ar_coeffs_cr),
+    ];
+    let max_tap = ar_f.iter().flatten().fold(0.0f64, |m, &c| m.max(c.abs()));
+    let shift = (6..=9u8)
+        .rev()
+        .find(|&s| max_tap * f64::from(1u32 << s) <= 127.0)
+        .unwrap_or(6);
+    out.ar_coeff_shift_minus_6 = shift - 6;
+    let ar_scale = f64::from(1u32 << shift);
+    let quant_ar = |v: &[f64]| {
+        v.iter()
+            .map(|&c| (c * ar_scale).round().clamp(-128.0, 127.0) as i32)
+            .collect::<Vec<_>>()
+    };
+    out.ar_coeffs_y = quant_ar(&ar_f[0]);
+    out.ar_coeffs_cb = quant_ar(&ar_f[1]);
+    out.ar_coeffs_cr = quant_ar(&ar_f[2]);
+    Some(out)
 }
 
 /// Normalized distance in `0.0..=1.0` when `a` and `b` match within

@@ -999,55 +999,125 @@ fn bin(index: f64) -> usize {
     (index.max(0.0) as usize * BINS / 256).min(BINS - 1)
 }
 
+/// Median of a non-empty mutable slice.
+fn median_f64(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
+}
+
 /// The `(point value, RMS deviation)` of each intensity bin of the
-/// `(index, deviation)` blocks; the value is the mean index of the bin.
-/// Sparse bins below [`MIN_BIN_BLOCKS`] are dropped when another bin meets it.
+/// `(index, deviation)` blocks after MAD outlier rejection; the value is the
+/// mean index of the kept blocks. Sparse bins below [`MIN_BIN_BLOCKS`] are
+/// dropped when another bin meets it.
 fn bin_noise(blocks: impl Iterator<Item = (f64, f64)>) -> Vec<(u8, f64)> {
-    let mut sums = [(0.0, 0.0, 0usize); BINS];
+    let mut bins: [Vec<(f64, f64)>; BINS] = core::array::from_fn(|_| Vec::new());
     for (index, sigma) in blocks {
-        let sum = &mut sums[bin(index)];
-        *sum = (sum.0 + index, sum.1 + sigma * sigma, sum.2 + 1);
+        bins[bin(index)].push((index, sigma));
     }
-    let min_count = if sums.iter().any(|&(_, _, count)| count >= MIN_BIN_BLOCKS) {
+    let min_count = if bins.iter().any(|b| b.len() >= MIN_BIN_BLOCKS) {
         MIN_BIN_BLOCKS
     } else {
         1
     };
-    sums.iter()
-        .filter(|&&(_, _, count)| count >= min_count)
-        .map(|&(index, energy, count)| {
-            let count = count as f64;
-            (
-                (index / count).clamp(0.0, 255.0) as u8,
-                (energy / count).sqrt(),
-            )
-        })
-        .collect()
+    let mut out = Vec::new();
+    for entries in bins {
+        if entries.len() < min_count {
+            continue;
+        }
+        let nonzero: Vec<(f64, f64)> = entries.iter().copied().filter(|&(_, s)| s > 0.0).collect();
+        let active = if nonzero.len() >= MIN_BIN_BLOCKS {
+            nonzero
+        } else {
+            entries
+        };
+        let kept = if active.len() >= 5 {
+            let mut sigmas: Vec<f64> = active.iter().map(|&(_, s)| s).collect();
+            let med = median_f64(&mut sigmas);
+            let mut devs: Vec<f64> = sigmas.iter().map(|&s| (s - med).abs()).collect();
+            let spread = (median_f64(&mut devs) * 1.4826).max(0.15 * med);
+            let lo = if med > 0.0 { 0.25 * med } else { 0.0 };
+            let hi = med + 2.5 * spread;
+            let inliers: Vec<(f64, f64)> = active
+                .iter()
+                .copied()
+                .filter(|&(_, s)| (lo..=hi).contains(&s))
+                .collect();
+            if inliers.len() >= min_count {
+                inliers
+            } else {
+                active
+            }
+        } else {
+            active
+        };
+        let count = kept.len() as f64;
+        let (index_sum, energy) = kept
+            .iter()
+            .fold((0.0, 0.0), |(i, e), &(idx, s)| (i + idx, e + s * s));
+        out.push((
+            (index_sum / count).clamp(0.0, 255.0) as u8,
+            (energy / count).sqrt(),
+        ));
+    }
+    out
 }
 
-/// The `(cb_mult, cb_luma_mult, cb_offset)` whose § 7.21.7.5 index spans the
-/// 8-bit range along the least-squares direction of the chroma deviation of
-/// the `(luma, chroma, deviation)` blocks; [`CHROMA_INDEX`] when that
-/// direction varies by less than [`INDEX_VARIATION`] of the mean deviation
-/// or explains less than [`INDEX_EXPLAINED`] of its variance.
-fn chroma_index(blocks: &[(f64, f64, f64)]) -> (u8, u8, u16) {
+/// Solves the weighted linear system `sigma ~ u * luma + v * chroma + c`.
+fn weighted_chroma_fit(blocks: &[(f64, f64, f64)], weights: &[f64]) -> Option<[f64; 3]> {
     let mut normal = vec![0.0; 9];
     let mut rhs = vec![0.0; 3];
-    for &(luma, chroma, sigma) in blocks {
+    for (&(luma, chroma, sigma), &w) in blocks.iter().zip(weights) {
         let row = [luma, chroma, 1.0];
         for (i, a) in row.iter().enumerate() {
-            rhs[i] += a * sigma;
+            rhs[i] += w * a * sigma;
             for (j, b) in row.iter().enumerate() {
-                normal[i * 3 + j] += a * b;
+                normal[i * 3 + j] += w * a * b;
             }
         }
     }
-    let slopes = ar::solve(normal, rhs)
-        .map(|s| [s[0], s[1], s[2]])
-        .or_else(|| single_predictor_fit(blocks));
-    let Some(slopes) = slopes else {
-        return CHROMA_INDEX;
+    ar::solve(normal, rhs).map(|s| [s[0], s[1], s[2]])
+}
+
+/// The `(cb_mult, cb_luma_mult, cb_offset)` whose § 7.21.7.5 index spans the
+/// 8-bit range along the Huber-weighted least-squares direction of the chroma
+/// deviation of the `(luma, chroma, deviation)` blocks; [`CHROMA_INDEX`] when
+/// that direction varies by less than [`INDEX_VARIATION`] of the mean
+/// deviation or explains less than [`INDEX_EXPLAINED`] of its variance.
+fn chroma_index(blocks: &[(f64, f64, f64)]) -> (u8, u8, u16) {
+    let mut weights = vec![1.0; blocks.len()];
+    let (mut slopes, can_irls) = match weighted_chroma_fit(blocks, &weights) {
+        Some(s) => (s, blocks.len() >= 6),
+        None => match single_predictor_fit(blocks) {
+            Some(s) => (s, false),
+            None => return CHROMA_INDEX,
+        },
     };
+    if can_irls {
+        let mut abs_res = vec![0.0; blocks.len()];
+        for _ in 0..2 {
+            for (dst, &(luma, chroma, sigma)) in abs_res.iter_mut().zip(blocks) {
+                *dst = (sigma - slopes[0] * luma - slopes[1] * chroma - slopes[2]).abs();
+            }
+            let mad = median_f64(&mut abs_res.clone()) * 1.4826;
+            if mad <= 1e-9 {
+                break;
+            }
+            let delta = 1.345 * mad;
+            for (w, &r) in weights.iter_mut().zip(&abs_res) {
+                *w = if r <= delta {
+                    1.0
+                } else {
+                    let t = delta / r;
+                    t * t
+                };
+            }
+            if let Some(refined) = weighted_chroma_fit(blocks, &weights) {
+                slopes = refined;
+            } else {
+                break;
+            }
+        }
+    }
     let (u, v) = (slopes[0], slopes[1]);
     let span = |values: &mut dyn Iterator<Item = f64>| {
         let (low, high) = values.fold((f64::MAX, f64::MIN), |(low, high), x| {
@@ -1055,14 +1125,20 @@ fn chroma_index(blocks: &[(f64, f64, f64)]) -> (u8, u8, u16) {
         });
         high - low
     };
-    let mean = blocks.iter().map(|block| block.2).sum::<f64>() / blocks.len().max(1) as f64;
+    let w_sum: f64 = weights.iter().sum::<f64>().max(f64::EPSILON);
+    let mean = blocks
+        .iter()
+        .zip(&weights)
+        .map(|(block, &w)| w * block.2)
+        .sum::<f64>()
+        / w_sum;
     let luma_span = span(&mut blocks.iter().map(|block| block.0));
     let chroma_span = span(&mut blocks.iter().map(|block| block.1));
     let (mut total, mut unexplained) = (0.0, 0.0);
-    for &(luma, chroma, sigma) in blocks {
+    for (&(luma, chroma, sigma), &w) in blocks.iter().zip(&weights) {
         let error = sigma - u * luma - v * chroma - slopes[2];
-        total += (sigma - mean) * (sigma - mean);
-        unexplained += error * error;
+        total += w * (sigma - mean) * (sigma - mean);
+        unexplained += w * error * error;
     }
     if u.abs() * luma_span + v.abs() * chroma_span < INDEX_VARIATION * mean
         || unexplained > (1.0 - INDEX_EXPLAINED) * total

@@ -967,3 +967,161 @@ fn denoised_flat_mask_rejects_axis_aligned_edges_and_keeps_flat_blocks() {
     assert!(mask[..MIN_BLOCKS + 2].iter().all(|&keep| keep));
     assert_eq!(mask[MIN_BLOCKS + 2..], [false, false]);
 }
+
+#[test]
+fn ar_stability_and_chroma_luma_calibration_are_accurate() {
+    let mut stable = vec![0.0, 0.3, 0.0, 0.5];
+    let orig = stable.clone();
+    ar::stabilize_taps(&mut stable, 1);
+    assert_eq!(stable, orig);
+
+    let mut separable = vec![-0.49, 0.7, 0.0, 0.7];
+    let orig_sep = separable.clone();
+    ar::stabilize_taps(&mut separable, 1);
+    assert_eq!(separable, orig_sep);
+
+    let mut unstable = vec![0.0, 0.65, 0.0, 0.65];
+    ar::stabilize_taps(&mut unstable, 1);
+    assert!(
+        unstable.iter().map(|v| v.abs()).sum::<f64>() < 1.0,
+        "unstable filter was not damped: {unstable:?}"
+    );
+
+    for (bit_depth, fast) in [
+        (BitDepth::Eight, false),
+        (BitDepth::Eight, true),
+        (BitDepth::Ten, true),
+    ] {
+        let mut cfg = Config::new(WIDTH as u32, HEIGHT as u32);
+        cfg.bit_depth = bit_depth;
+        cfg.chroma = PixelFormat::Yuv444;
+        let scale = f64::from(1u32 << (bit_depth.bits() - 8));
+        let max = i32::from(bit_depth.max_sample());
+        let y_n = ar_noise(WIDTH, HEIGHT, (0.0, 0.0), 0x3141_5927);
+        let u_n = ar_noise(WIDTH, HEIGHT, (0.0, 0.0), 0x2718_2819);
+        let v_n = ar_noise(WIDTH, HEIGHT, (0.0, 0.0), 0x1618_0339);
+        let y: Vec<u16> = y_n
+            .iter()
+            .map(|&n| {
+                ((128.0 + 5.0 * n) * scale)
+                    .round()
+                    .clamp(0.0, f64::from(max)) as u16
+            })
+            .collect();
+        let make_c = |w: &[f64]| {
+            y_n.iter()
+                .zip(w)
+                .map(|(&yn, &wn)| {
+                    let cn = 0.6 * yn + 0.8 * wn;
+                    ((128.0 + 5.0 * cn) * scale)
+                        .round()
+                        .clamp(0.0, f64::from(max)) as u16
+                })
+                .collect::<Vec<_>>()
+        };
+        let frame = SourceFrame::new(&cfg, 0, [y, make_c(&u_n), make_c(&v_n)]).unwrap();
+        let modes = GrainModes {
+            fast_calibration: fast,
+            ..GrainModes::default()
+        };
+        let model = estimate(&frame, PixelFormat::Yuv444, modes)
+            .unwrap()
+            .unwrap();
+        let mid = 128u16 << (bit_depth.bits() - 8);
+        let clean = [
+            vec![mid; WIDTH * HEIGHT],
+            vec![mid; WIDTH * HEIGHT],
+            vec![mid; WIDTH * HEIGHT],
+        ];
+        let out = grained(bit_depth, PixelFormat::Yuv444, &clean, &model);
+        let (mut xy, mut xx, mut yy) = (0.0f64, 0.0f64, 0.0f64);
+        for (&sy, &sc) in out[0].iter().zip(&out[1]) {
+            let dy = f64::from(sy) - f64::from(mid);
+            let dc = f64::from(sc) - f64::from(mid);
+            xy += dy * dc;
+            xx += dy * dy;
+            yy += dc * dc;
+        }
+        let synth_corr = xy / (xx * yy).sqrt();
+        assert!(
+            (synth_corr - 0.6).abs() < 0.12,
+            "{bit_depth:?} fast={fast}: expected synth chroma-luma corr ~0.6, got {synth_corr:.3} ({model:?})"
+        );
+    }
+}
+
+#[test]
+fn robust_bin_noise_and_chroma_index_reject_outliers() {
+    let mut blocks: Vec<(f64, f64)> = (0..10).map(|_| (120.0, 4.0)).collect();
+    blocks.push((120.0, 18.0));
+    blocks.push((120.0, 0.0));
+    let bins = bin_noise(blocks.into_iter());
+    assert_eq!(bins.len(), 1);
+    assert!(
+        (bins[0].1 - 4.0).abs() < 0.15,
+        "outlier inflated bin_noise: {bins:?}"
+    );
+
+    let mut chroma_blocks: Vec<(f64, f64, f64)> = (0..12)
+        .map(|i| {
+            let luma = if i < 6 { 60.0 } else { 180.0 };
+            let chroma = 120.0 + f64::from((i % 3) * 8);
+            let sigma = if i < 6 { 2.0 } else { 6.0 };
+            (luma, chroma, sigma)
+        })
+        .collect();
+    chroma_blocks.push((60.0, 128.0, 22.0));
+    let idx = chroma_index(&chroma_blocks);
+    assert_ne!(
+        idx.1, 128,
+        "outlier broke luma-driven chroma_index: {idx:?}"
+    );
+}
+
+#[test]
+fn slot_hysteresis_and_mild_drift_blending_prevent_popping() {
+    use splot_core::annexb::parse_annex_b_obus_partial;
+    use splot_core::bitio::BitReader;
+    use splot_core::headers::film_grain::parse_film_grain;
+    use splot_core::span::ByteOffset;
+    use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
+
+    let mut table = slots::GrainSlotTable::default();
+    let chroma = ChromaFormatIdc::Yuv420;
+    let base_l = (
+        ExtendedLayerId::BASE,
+        EmbeddedLayerId::BASE,
+        TemporalLayerId::BASE,
+    );
+    let (s0, obu0) = table
+        .select(test_slot_model(80, [16, 0, 8, 0]), chroma, base_l, false)
+        .unwrap();
+    assert_eq!(s0, 0);
+    assert!(!obu0.is_empty());
+
+    let (s1, obu1) = table
+        .select(test_slot_model(100, [16, 0, 8, 0]), chroma, base_l, false)
+        .unwrap();
+    assert_eq!(s1, 1);
+    assert!(!obu1.is_empty());
+    let parsed_obus = parse_annex_b_obus_partial(&obu1);
+    assert!(parsed_obus.error.is_none() && parsed_obus.obus.len() == 1);
+    let fg = parse_film_grain(&mut BitReader::new(
+        parsed_obus.obus[0].payload,
+        ByteOffset::new(0),
+    ))
+    .unwrap();
+    let blended = &fg.models[0].model;
+    let eff = f64::from(blended.point_y[0].scaling)
+        / f64::from(1u32 << u32::from(blended.grain_scaling_minus_8));
+    assert!(
+        (eff - 94.0).abs() <= 1.0,
+        "expected mild transition blend ~94, got {eff}"
+    );
+
+    let (reused, obu_empty) = table
+        .select(test_slot_model(86, [16, 0, 8, 0]), chroma, base_l, false)
+        .unwrap();
+    assert_eq!(reused, 1, "hysteresis should keep active slot 1");
+    assert!(obu_empty.is_empty());
+}
