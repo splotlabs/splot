@@ -1582,6 +1582,7 @@ impl Encoder {
         ];
         let pool = self.coder.pool();
         let boost = self.config.film_grain && self.config.denoise_noise_level == 0;
+        let wiener = self.config.preset.get() <= 5;
         planned
             .iter()
             .map(|(plan, qp)| {
@@ -1600,6 +1601,7 @@ impl Encoder {
                     subsampling,
                     pool.as_ref(),
                     boost,
+                    wiener,
                 )
             })
             .collect()

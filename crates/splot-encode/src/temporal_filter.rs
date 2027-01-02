@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use fearless_simd::Simd;
 use splot_core::simd::SimdBackend;
 use splot_parallel::WorkerPool;
 use splot_recon::{
@@ -36,6 +35,151 @@ const QUAD: usize = 16;
 const GRID: usize = SB / QUAD;
 const SPLIT_EIGHTHS: u64 = 7;
 const NOISE_DIVISOR: u32 = 4;
+
+#[derive(Clone, Copy)]
+enum PlaneRef<'a> {
+    Eight(PlaneSlice<'a, u8>),
+    Ten(PlaneSlice<'a, u16>),
+}
+
+impl<'a> PlaneRef<'a> {
+    fn from_frame(frame: &'a SourceFrame) -> [Option<Self>; 3] {
+        match frame.planes() {
+            SourcePlanes::Eight(p) => frame.views(p).map(|v| v.map(Self::Eight)),
+            SourcePlanes::Ten(p) => frame.views(p).map(|v| v.map(Self::Ten)),
+        }
+    }
+
+    fn width(self) -> usize {
+        match self {
+            Self::Eight(p) => p.width(),
+            Self::Ten(p) => p.width(),
+        }
+    }
+
+    fn height(self) -> usize {
+        match self {
+            Self::Eight(p) => p.height(),
+            Self::Ten(p) => p.height(),
+        }
+    }
+
+    fn row_u16(self, y: usize, out: &mut [u16]) {
+        match self {
+            Self::Eight(p) => {
+                for (dst, &src) in out.iter_mut().zip(p.row(y)) {
+                    *dst = u16::from(src);
+                }
+            }
+            Self::Ten(p) => out.copy_from_slice(&p.row(y)[..out.len()]),
+        }
+    }
+
+    fn copy_rect(self, at: [i32; 2], size: (usize, usize), dst: &mut [u16]) {
+        match self {
+            Self::Eight(plane) => copy_rect_samples(plane, at, size, dst),
+            Self::Ten(plane) => copy_rect_samples(plane, at, size, dst),
+        }
+    }
+
+    #[inline(never)]
+    fn predict_u16(
+        self,
+        backend: SimdBackend,
+        params: &SubpelPredictParams,
+        out: &mut [u16],
+    ) -> bool {
+        let len = params.w * params.h;
+        match self {
+            Self::Eight(p) => {
+                let mut tmp = [0u8; HALF * HALF];
+                if subpel_predict_block_strided_into_with(
+                    backend,
+                    &p,
+                    params,
+                    &mut tmp[..len],
+                    params.w,
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                for (d, &s) in out[..len].iter_mut().zip(&tmp[..len]) {
+                    *d = u16::from(s);
+                }
+                true
+            }
+            Self::Ten(p) => subpel_predict_block_strided_into_with(
+                backend,
+                &p,
+                params,
+                &mut out[..len],
+                params.w,
+            )
+            .is_ok(),
+        }
+    }
+}
+
+fn copy_rect_samples<T: ReconSample>(
+    plane: PlaneSlice<'_, T>,
+    [x, y]: [i32; 2],
+    (w, h): (usize, usize),
+    dst: &mut [u16],
+) {
+    let width = plane.width();
+    let before = (-x).clamp(0, w as i32) as usize;
+    let after = (width as i32 - x).clamp(before as i32, w as i32) as usize;
+    let from = x.clamp(0, width as i32) as usize;
+    for (row, out) in dst.chunks_exact_mut(w).take(h).enumerate() {
+        let line = plane.row((y + row as i32).max(0) as usize);
+        out[..before].fill(line[0].to_u16());
+        for (d, &s) in out[before..after]
+            .iter_mut()
+            .zip(&line[from..from + after - before])
+        {
+            *d = s.to_u16();
+        }
+        out[after..].fill(line[width - 1].to_u16());
+    }
+}
+
+enum PlaneOut<'a> {
+    Eight(&'a mut [u8]),
+    Ten(&'a mut [u16]),
+}
+
+impl PlaneOut<'_> {
+    fn write_row(&mut self, offset: usize, src: &[u16], delta: Option<&[i32]>, max_sample: i32) {
+        let len = src.len();
+        match self {
+            Self::Eight(buf) => {
+                let dst = &mut buf[offset..offset + len];
+                if let Some(delta) = delta {
+                    for x in 0..len {
+                        dst[x] = (i32::from(src[x]) + delta[x]).clamp(0, max_sample) as u8;
+                    }
+                } else {
+                    for x in 0..len {
+                        dst[x] = src[x] as u8;
+                    }
+                }
+            }
+            Self::Ten(buf) => {
+                let dst = &mut buf[offset..offset + len];
+                if let Some(delta) = delta {
+                    for x in 0..len {
+                        dst[x] = (i32::from(src[x]) + delta[x]).clamp(0, max_sample) as u16;
+                    }
+                } else {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+    }
+}
+
+type Views<'a> = [Option<PlaneRef<'a>>; 3];
 
 struct Neighbour<'a> {
     frame: &'a SourceFrame,
@@ -127,7 +271,7 @@ impl QuadRecord {
     };
 }
 
-/// Non-generic scratch buffers for 2D DCT/Wiener frequency-domain accumulation.
+/// Scratch buffers for 2D DCT/Wiener frequency-domain accumulation.
 struct WienerScratch {
     diff: [i32; HALF * HALF],
     coeffs: [i32; HALF * HALF],
@@ -261,6 +405,17 @@ fn hf_energy_q4(coeffs: &[i32], (w, h): (usize, usize), energy_shift: u32) -> u6
     sum / count.max(1)
 }
 
+#[inline(never)]
+fn sse_u16(
+    backend: Option<SimdBackend>,
+    a: (&[u16], usize),
+    b: (&[u16], usize),
+    (w, h): (usize, usize),
+) -> u64 {
+    let dims = BlockDims::new(w, h).unwrap_or(BlockDims::SQUARE_8);
+    crate::kernels::encode_simd!(backend, simd => splot_core::in_scope!(simd, sse_block(simd, a, b, dims)))
+}
+
 #[cfg(test)]
 pub(crate) fn filter_frame(
     lookahead: &Lookahead,
@@ -280,14 +435,16 @@ pub(crate) fn filter_frame(
         subsampling,
         pool,
         false,
+        true,
     )
 }
 
 /// Filters `plan` from the lookahead window `sources`, optionally boosting the
-/// adaptive noise ceiling when `grain_boost` is active.
+/// adaptive noise ceiling when `grain_boost` is active and selecting 2D
+/// DCT/Wiener (`wiener = true`) or fast spatial filtering (`wiener = false`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "matches filter_frame plus grain_boost flag"
+    reason = "matches filter_frame plus grain_boost and wiener flags"
 )]
 pub(crate) fn filter_frame_boosted(
     lookahead: &Lookahead,
@@ -298,6 +455,7 @@ pub(crate) fn filter_frame_boosted(
     subsampling: [u8; 2],
     pool: Option<&WorkerPool>,
     grain_boost: bool,
+    wiener: bool,
 ) -> Option<SourceFrame> {
     let key = plan.is_intra();
     let (frames, strength) = settings[usize::from(!key)];
@@ -339,100 +497,123 @@ pub(crate) fn filter_frame_boosted(
         return None;
     }
     let bit_depth = centre.bit_depth();
+    let views = PlaneRef::from_frame(centre);
     let d_q4 = (noise / NOISE_DIVISOR).max(1);
     let full = MAX_WEIGHT * u32::from(strength) / 100;
-    let weightings_of = |sn: [u32; 3]| {
-        sn.map(|source_noise| Weighting {
-            noise: d_q4,
-            source_noise,
-            full,
-            bit_depth,
-            grain_boost,
-        })
+    let source_noise = if wiener || grain_boost {
+        estimate_source_noise_q4(views, bit_depth)
+    } else {
+        [0; 3]
     };
-    let planes = match centre.planes() {
-        SourcePlanes::Eight(p) => {
-            let views = centre.views(p);
-            let w = weightings_of(estimate_source_noise_q4(views, bit_depth));
-            PlaneStorage::Eight(filter(
-                lookahead.backend,
-                views,
-                &filtered,
-                w,
-                subsampling,
-                pool,
-            )?)
-        }
-        SourcePlanes::Ten(p) => {
-            let views = centre.views(p);
-            let w = weightings_of(estimate_source_noise_q4(views, bit_depth));
-            PlaneStorage::Ten(filter(
-                lookahead.backend,
-                views,
-                &filtered,
-                w,
-                subsampling,
-                pool,
-            )?)
-        }
-    };
+    let weightings = source_noise.map(|source_noise| Weighting {
+        noise: d_q4,
+        source_noise,
+        full,
+        bit_depth,
+        grain_boost,
+    });
+    let planes = filter_planes(
+        lookahead.backend,
+        views,
+        &filtered,
+        weightings,
+        subsampling,
+        pool,
+        bit_depth == BitDepth::Eight,
+        wiener,
+    )?;
     Some(centre.with_planes(centre.plane_sizes(), planes))
 }
 
-type Views<'a, T> = [Option<PlaneSlice<'a, T>>; 3];
-
-fn filter<T: ReconSample>(
+#[expect(clippy::too_many_arguments, reason = "internal plane-strip dispatcher")]
+fn filter_planes(
     backend: Option<SimdBackend>,
-    centre: Views<'_, T>,
+    centre: Views<'_>,
     neighbours: &[&Neighbour<'_>],
     weightings: [Weighting; 3],
     subsampling: [u8; 2],
     pool: Option<&WorkerPool>,
-) -> Option<[Vec<T>; 3]> {
-    let neighbours: Vec<(Views<'_, T>, &FrameMotion, u32)> = neighbours
+    eight_bit: bool,
+    wiener: bool,
+) -> Option<PlaneStorage> {
+    let neighbours: Vec<(Views<'_>, &FrameMotion, u32)> = neighbours
         .iter()
-        .map(|n| Some((n.frame.views(n.frame.planes_of()?), &*n.motion, n.distance)))
-        .collect::<Option<_>>()?;
+        .map(|n| (PlaneRef::from_frame(n.frame), &*n.motion, n.distance))
+        .collect();
     let height = centre[0]?.height();
-    let mut planes: [Vec<T>; 3] = centre.map(|view| {
-        view.map_or(Vec::new(), |plane| {
-            vec![T::default(); plane.width() * plane.height()]
-        })
-    });
-    let mut rests: [&mut [T]; 3] = planes.each_mut().map(Vec::as_mut_slice);
-    let mut strips = Vec::new();
-    for by in 0..height.div_ceil(SB) {
-        let strip: [&mut [T]; 3] = core::array::from_fn(|p| {
-            let rest = core::mem::take(&mut rests[p]);
-            let Some(plane) = centre[p] else {
-                return rest;
-            };
-            let sy = if p == 0 { 0 } else { subsampling[1] };
-            let rows = (((by + 1) * SB) >> sy).min(plane.height()) - ((by * SB) >> sy);
-            let (strip, after) = rest.split_at_mut(rows * plane.width());
-            rests[p] = after;
-            strip
-        });
-        strips.push((by, strip));
-    }
-    crate::kernels::encode_simd!(backend, simd => {
-        let row = |(by, mut out): (usize, [&mut [T]; 3])| {
-            splot_core::in_scope!(simd, filter_row(
-                (simd, backend),
-                centre,
-                &neighbours,
-                weightings,
-                subsampling,
-                by,
-                &mut out,
-            ));
+    let strip_rows = |p: usize, by: usize, plane: PlaneRef<'_>| {
+        let sy = if p == 0 { 0 } else { subsampling[1] };
+        let rows = (((by + 1) * SB) >> sy).min(plane.height()) - ((by * SB) >> sy);
+        rows * plane.width()
+    };
+    let run_strips = |strips: Vec<(usize, [PlaneOut<'_>; 3])>| {
+        let row = |(by, mut out): (usize, [PlaneOut<'_>; 3])| {
+            if wiener && let Some(backend) = backend {
+                filter_row_wiener(
+                    backend,
+                    centre,
+                    &neighbours,
+                    weightings,
+                    subsampling,
+                    by,
+                    &mut out,
+                );
+            } else {
+                filter_row_spatial(
+                    backend,
+                    centre,
+                    &neighbours,
+                    weightings,
+                    subsampling,
+                    by,
+                    &mut out,
+                );
+            }
         };
         match pool {
             Some(pool) => drop(pool.map(strips, row)),
             None => strips.into_iter().for_each(row),
         }
-    });
-    Some(planes)
+    };
+    if eight_bit {
+        let mut planes: [Vec<u8>; 3] =
+            centre.map(|v| v.map_or(Vec::new(), |p| vec![0; p.width() * p.height()]));
+        let mut rests = planes.each_mut().map(Vec::as_mut_slice);
+        let mut strips = Vec::new();
+        for by in 0..height.div_ceil(SB) {
+            let strip = core::array::from_fn(|p| {
+                let rest = core::mem::take(&mut rests[p]);
+                let Some(plane) = centre[p] else {
+                    return PlaneOut::Eight(rest);
+                };
+                let (head, tail) = rest.split_at_mut(strip_rows(p, by, plane));
+                rests[p] = tail;
+                PlaneOut::Eight(head)
+            });
+            strips.push((by, strip));
+        }
+        run_strips(strips);
+        Some(PlaneStorage::Eight(planes))
+    } else {
+        let mut planes: [Vec<u16>; 3] =
+            centre.map(|v| v.map_or(Vec::new(), |p| vec![0; p.width() * p.height()]));
+        let mut rests = planes.each_mut().map(Vec::as_mut_slice);
+        let mut strips = Vec::new();
+        for by in 0..height.div_ceil(SB) {
+            let strip = core::array::from_fn(|p| {
+                let rest = core::mem::take(&mut rests[p]);
+                let Some(plane) = centre[p] else {
+                    return PlaneOut::Ten(rest);
+                };
+                let (head, tail) = rest.split_at_mut(strip_rows(p, by, plane));
+                rests[p] = tail;
+                PlaneOut::Ten(head)
+            });
+            strips.push((by, strip));
+        }
+        run_strips(strips);
+        Some(PlaneStorage::Ten(planes))
+    }
 }
 
 fn dc_flash_or_cut(centre: &SourceFrame, other: &SourceFrame) -> bool {
@@ -440,40 +621,23 @@ fn dc_flash_or_cut(centre: &SourceFrame, other: &SourceFrame) -> bool {
     if other.bit_depth() != bit_depth || centre.plane_sizes() != other.plane_sizes() {
         return true;
     }
-    match (centre.planes(), other.planes()) {
-        (SourcePlanes::Eight(a), SourcePlanes::Eight(b)) => {
-            dc_flash_luma(centre.views(a)[0], other.views(b)[0], bit_depth)
-        }
-        (SourcePlanes::Ten(a), SourcePlanes::Ten(b)) => {
-            dc_flash_luma(centre.views(a)[0], other.views(b)[0], bit_depth)
-        }
-        _ => true,
-    }
-}
-
-fn dc_flash_luma<T: ReconSample>(
-    a: Option<PlaneSlice<'_, T>>,
-    b: Option<PlaneSlice<'_, T>>,
-    bit_depth: BitDepth,
-) -> bool {
-    let (Some(a), Some(b)) = (a, b) else {
+    let (Some(a), Some(b)) = (
+        PlaneRef::from_frame(centre)[0],
+        PlaneRef::from_frame(other)[0],
+    ) else {
         return false;
     };
     let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
     if w == 0 || h == 0 {
         return false;
     }
-    let (sa, sb, pa, pb) = (
-        a.stride_samples(),
-        b.stride_samples(),
-        a.samples(),
-        b.samples(),
-    );
+    let (mut ra, mut rb) = (vec![0u16; w], vec![0u16; w]);
     let (mut sum_a, mut sum_b, mut sum_abs, mut count) = (0u64, 0u64, 0u64, 0u64);
     for y in (0..h).step_by(4) {
-        let (ra, rb) = (&pa[y * sa..y * sa + w], &pb[y * sb..y * sb + w]);
+        a.row_u16(y, &mut ra);
+        b.row_u16(y, &mut rb);
         for x in (0..w).step_by(4) {
-            let (va, vb) = (u64::from(ra[x].to_u16()), u64::from(rb[x].to_u16()));
+            let (va, vb) = (u64::from(ra[x]), u64::from(rb[x]));
             sum_a += va;
             sum_b += vb;
             sum_abs += va.abs_diff(vb);
@@ -492,11 +656,11 @@ fn dc_flash_luma<T: ReconSample>(
     mean_a.abs_diff(mean_b) > 28 || mad > 112
 }
 
-fn estimate_source_noise_q4<T: ReconSample>(views: Views<'_, T>, bit_depth: BitDepth) -> [u32; 3] {
+fn estimate_source_noise_q4(views: Views<'_>, bit_depth: BitDepth) -> [u32; 3] {
     core::array::from_fn(|p| views[p].map_or(0, |plane| plane_noise_q4(plane, bit_depth)))
 }
 
-fn plane_noise_q4<T: ReconSample>(plane: PlaneSlice<'_, T>, bit_depth: BitDepth) -> u32 {
+fn plane_noise_q4(plane: PlaneRef<'_>, bit_depth: BitDepth) -> u32 {
     let (w, h) = (plane.width(), plane.height());
     let bs = if w >= 16 && h >= 16 {
         16usize
@@ -505,23 +669,24 @@ fn plane_noise_q4<T: ReconSample>(plane: PlaneSlice<'_, T>, bit_depth: BitDepth)
     } else {
         return 0;
     };
-    let (stride, samples) = (plane.stride_samples(), plane.samples());
     let shift = u32::from(bit_depth.bits().saturating_sub(8));
     let blocks_total = (w / bs) * (h / bs);
     let step = if blocks_total > 256 { bs * 2 } else { bs };
     let interior = ((bs - 2) * (bs - 2)) as u64;
     let mut vars = Vec::with_capacity(blocks_total.min(256));
+    let mut patch = [0u16; 16 * 16];
     for y0 in (0..=h - bs).step_by(step) {
         for x0 in (0..=w - bs).step_by(step) {
+            plane.copy_rect([x0 as i32, y0 as i32], (bs, bs), &mut patch[..bs * bs]);
             let mut lap_sum = 0u64;
-            for y in y0 + 1..y0 + bs - 1 {
+            for y in 1..bs - 1 {
                 let (top, mid, bot) = (
-                    &samples[(y - 1) * stride..],
-                    &samples[y * stride..],
-                    &samples[(y + 1) * stride..],
+                    &patch[(y - 1) * bs..],
+                    &patch[y * bs..],
+                    &patch[(y + 1) * bs..],
                 );
-                for x in x0 + 1..x0 + bs - 1 {
-                    let s = |v: T| i32::from(v.to_u16());
+                for x in 1..bs - 1 {
+                    let s = |v: u16| i32::from(v);
                     let lap = s(top[x - 1]) - 2 * s(top[x]) + s(top[x + 1]) - 2 * s(mid[x - 1])
                         + 4 * s(mid[x])
                         - 2 * s(mid[x + 1])
@@ -542,9 +707,9 @@ fn plane_noise_q4<T: ReconSample>(plane: PlaneSlice<'_, T>, bit_depth: BitDepth)
     vars[vars.len() / 4]
 }
 
-fn fill_diff<T: ReconSample>(
-    (own, own_stride): (&[T], usize),
-    (pred, pred_stride): (&[T], usize),
+fn fill_diff(
+    (own, own_stride): (&[u16], usize),
+    (pred, pred_stride): (&[u16], usize),
     (w, h): (usize, usize),
     diff: &mut [i32],
 ) {
@@ -555,15 +720,15 @@ fn fill_diff<T: ReconSample>(
             &mut diff[y * w..y * w + w],
         );
         for x in 0..w {
-            diff_row[x] = i32::from(pred_row[x].to_u16()) - i32::from(own_row[x].to_u16());
+            diff_row[x] = i32::from(pred_row[x]) - i32::from(own_row[x]);
         }
     }
 }
 
-fn copy_tile<T: Copy>(
-    src: &[T],
+fn copy_tile(
+    src: &[u16],
     src_w: usize,
-    dst: &mut [T],
+    dst: &mut [u16],
     dst_w: usize,
     (ox, oy, w, h): (usize, usize, usize, usize),
 ) {
@@ -572,59 +737,45 @@ fn copy_tile<T: Copy>(
     }
 }
 
-fn write_block<T: ReconSample>(
-    (own, own_stride): (&[T], usize),
+fn write_block(
+    (own, own_stride): (&[u16], usize),
     delta: Option<&[i32]>,
     (w, h): (usize, usize),
     (frame_x, frame_y, local_y): (usize, usize, usize),
     (plane_w, plane_h, max_sample): (usize, usize, i32),
-    out: &mut [T],
+    out: &mut PlaneOut<'_>,
 ) {
     let (valid_w, valid_h) = (
         w.min(plane_w.saturating_sub(frame_x)),
         h.min(plane_h.saturating_sub(frame_y)),
     );
     for y in 0..valid_h {
-        let dst = &mut out[(local_y + y) * plane_w + frame_x..][..valid_w];
         let src = &own[y * own_stride..y * own_stride + valid_w];
-        if let Some(delta) = delta {
-            let d_row = &delta[y * w..y * w + valid_w];
-            for x in 0..valid_w {
-                let v = (i32::from(src[x].to_u16()) + d_row[x]).clamp(0, max_sample) as u16;
-                dst[x] = T::try_from_u16(v).unwrap_or(src[x]);
-            }
-        } else {
-            dst.copy_from_slice(src);
-        }
+        let d_row = delta.map(|d| &d[y * w..y * w + valid_w]);
+        out.write_row((local_y + y) * plane_w + frame_x, src, d_row, max_sample);
     }
 }
 
-#[expect(clippy::inline_always, reason = "retain SIMD target features")]
-#[inline(always)]
-fn filter_row<S: Simd, T: ReconSample>(
-    (simd, backend): (S, Option<SimdBackend>),
-    centre: Views<'_, T>,
-    neighbours: &[(Views<'_, T>, &FrameMotion, u32)],
+fn filter_row_wiener(
+    backend: SimdBackend,
+    centre: Views<'_>,
+    neighbours: &[(Views<'_>, &FrameMotion, u32)],
     weightings: [Weighting; 3],
     subsampling: [u8; 2],
     by: usize,
-    out: &mut [&mut [T]; 3],
+    out: &mut [PlaneOut<'_>; 3],
 ) {
     let Some(luma) = centre[0] else {
         return;
     };
-    let Some(backend) = backend else {
-        filter_row_spatial_fallback(simd, centre, neighbours, weightings, subsampling, by, out);
-        return;
-    };
     let cols = luma.width().div_ceil(SB);
     let n_count = neighbours.len();
-    let mut own_luma_buf = vec![T::default(); SB * SB];
-    let mut own_chroma_buf = vec![T::default(); HALF * HALF];
-    let mut luma_preds = vec![[T::default(); HALF * HALF]; n_count];
-    let mut chroma_pred = [T::default(); HALF * HALF];
-    let mut quad_buf = [T::default(); QUAD * QUAD];
-    let mut sub_buf = [T::default(); 64];
+    let mut own_luma = vec![0u16; SB * SB];
+    let mut own_chroma = vec![0u16; HALF * HALF];
+    let mut luma_preds = vec![[0u16; HALF * HALF]; n_count];
+    let mut chroma_pred = [0u16; HALF * HALF];
+    let mut quad_buf = [0u16; QUAD * QUAD];
+    let mut sub_buf = [0u16; 64];
     let mut records = vec![[QuadRecord::EMPTY; 4]; n_count];
     let mut wiener = WienerScratch::new_boxed();
     let max_sample = i32::from(weightings[0].bit_depth.max_sample());
@@ -633,8 +784,7 @@ fn filter_row<S: Simd, T: ReconSample>(
 
     for bx in 0..cols {
         let (x0, y0) = (bx * SB, by * SB);
-        let (luma_own, luma_stride) =
-            rows_at(luma, [x0 as i32, y0 as i32], (SB, SB), &mut own_luma_buf);
+        luma.copy_rect([x0 as i32, y0 as i32], (SB, SB), &mut own_luma);
 
         for half in 0..4 {
             let (hx, hy) = (half % 2, half / 2);
@@ -667,10 +817,9 @@ fn filter_row<S: Simd, T: ReconSample>(
                         continue;
                     };
                     let block = Block {
-                        simd,
                         backend,
-                        own: &luma_own[qy * luma_stride + qx..],
-                        stride: luma_stride,
+                        own: &own_luma[qy * SB + qx..],
+                        stride: SB,
                         at: [(x0 + qx) as i32, (y0 + qy) as i32],
                         size: (QUAD, QUAD),
                         reference,
@@ -681,12 +830,12 @@ fn filter_row<S: Simd, T: ReconSample>(
                     if sse_16 > sse_split_thresh {
                         let base_mv = [round_div8(mv_aligned[0]), round_div8(mv_aligned[1])];
                         let mut sub_mvs = [[0i32; 2]; 4];
-                        let mut sub_patches = [[T::default(); 64]; 4];
+                        let mut sub_patches = [[0u16; 64]; 4];
                         let mut sub_sse_total = 0u64;
                         for sub in 0..4 {
                             let (ox, oy) = ((sub % 2) * 8, (sub / 2) * 8);
                             let sub_block = Block {
-                                own: &luma_own[(qy + oy) * luma_stride + qx + ox..],
+                                own: &own_luma[(qy + oy) * SB + qx + ox..],
                                 at: [(x0 + qx + ox) as i32, (y0 + qy + oy) as i32],
                                 size: (8, 8),
                                 ..block
@@ -735,73 +884,54 @@ fn filter_row<S: Simd, T: ReconSample>(
             }
 
             let use_32 = coherent_32 && !any_split;
-            let luma_own_32 = &luma_own[hy_off * luma_stride + hx_off..];
-            if use_32 {
-                wiener.reset(HALF * HALF);
+            let (blocks_y, bw_y) = if use_32 { (1, HALF) } else { (4, QUAD) };
+            for q in 0..blocks_y {
+                let (lx, ly) = if use_32 {
+                    (0, 0)
+                } else {
+                    ((q % 2) * QUAD, (q / 2) * QUAD)
+                };
+                let (qx, qy) = (hx_off + lx, hy_off + ly);
+                if x0 + qx >= luma.width() || y0 + qy >= luma.height() {
+                    continue;
+                }
+                let own_y = &own_luma[qy * SB + qx..];
+                wiener.reset(bw_y * bw_y);
                 for (k, &(_, _, dist)) in neighbours.iter().enumerate() {
-                    if records[k].iter().map(|r| r.luma_w).sum::<u32>() < 4 {
-                        continue;
-                    }
-                    let sse32 = splot_core::in_scope!(
-                        simd,
-                        sse_block(
-                            simd,
-                            (luma_own_32, luma_stride),
-                            (&luma_preds[k], HALF),
-                            BlockDims::new(HALF, HALF).unwrap_or(BlockDims::SQUARE_8),
-                        )
-                    );
-                    let w32 = weightings[0].block_weight(sse32, HALF * HALF, dist);
-                    if w32 > 0 {
+                    let w_y = if use_32 {
+                        if records[k].iter().map(|r| r.luma_w).sum::<u32>() < 4 {
+                            0
+                        } else {
+                            let sse32 = sse_u16(
+                                Some(backend),
+                                (own_y, SB),
+                                (&luma_preds[k], HALF),
+                                (HALF, HALF),
+                            );
+                            weightings[0].block_weight(sse32, HALF * HALF, dist)
+                        }
+                    } else {
+                        records[k][q].luma_w
+                    };
+                    if w_y > 0 {
                         fill_diff(
-                            (luma_own_32, luma_stride),
-                            (&luma_preds[k], HALF),
-                            (HALF, HALF),
+                            (own_y, SB),
+                            (&luma_preds[k][ly * HALF + lx..], HALF),
+                            (bw_y, bw_y),
                             &mut wiener.diff,
                         );
-                        wiener.accumulate(backend, (HALF, HALF), w32, weightings[0]);
+                        wiener.accumulate(backend, (bw_y, bw_y), w_y, weightings[0]);
                     }
                 }
-                let delta = wiener.finish(backend, (HALF, HALF), weightings[0].bit_depth);
+                let delta = wiener.finish(backend, (bw_y, bw_y), weightings[0].bit_depth);
                 write_block(
-                    (luma_own_32, luma_stride),
+                    (own_y, SB),
                     delta,
-                    (HALF, HALF),
-                    (x0 + hx_off, y0 + hy_off, hy_off),
+                    (bw_y, bw_y),
+                    (x0 + qx, y0 + qy, qy),
                     (luma.width(), luma.height(), max_sample),
-                    out[0],
+                    &mut out[0],
                 );
-            } else {
-                for q in 0..4 {
-                    let (lx, ly) = ((q % 2) * QUAD, (q / 2) * QUAD);
-                    let (qx, qy) = (hx_off + lx, hy_off + ly);
-                    if x0 + qx >= luma.width() || y0 + qy >= luma.height() {
-                        continue;
-                    }
-                    let own_q = &luma_own[qy * luma_stride + qx..];
-                    wiener.reset(QUAD * QUAD);
-                    for k in 0..n_count {
-                        let w_q = records[k][q].luma_w;
-                        if w_q > 0 {
-                            fill_diff(
-                                (own_q, luma_stride),
-                                (&luma_preds[k][ly * HALF + lx..], HALF),
-                                (QUAD, QUAD),
-                                &mut wiener.diff,
-                            );
-                            wiener.accumulate(backend, (QUAD, QUAD), w_q, weightings[0]);
-                        }
-                    }
-                    let delta = wiener.finish(backend, (QUAD, QUAD), weightings[0].bit_depth);
-                    write_block(
-                        (own_q, luma_stride),
-                        delta,
-                        (QUAD, QUAD),
-                        (x0 + qx, y0 + qy, qy),
-                        (luma.width(), luma.height(), max_sample),
-                        out[0],
-                    );
-                }
             }
 
             let [sx, sy] = subsampling;
@@ -814,11 +944,10 @@ fn filter_row<S: Simd, T: ReconSample>(
                 if cx0 >= plane.width() || cy0 >= plane.height() {
                     continue;
                 }
-                let (c_own, c_stride) = rows_at(
-                    plane,
+                plane.copy_rect(
                     [cx0 as i32, cy0 as i32],
                     (cw32, ch32),
-                    &mut own_chroma_buf,
+                    &mut own_chroma[..cw32 * ch32],
                 );
                 let (blocks, bw_c, bh_c) = if use_32 {
                     (1, cw32, ch32)
@@ -834,7 +963,7 @@ fn filter_row<S: Simd, T: ReconSample>(
                     if cx0 + lx >= plane.width() || cy0 + ly >= plane.height() {
                         continue;
                     }
-                    let own_c = &c_own[ly * c_stride + lx..];
+                    let own_c = &own_chroma[ly * cw32 + lx..];
                     wiener.reset(bw_c * bh_c);
                     for (k, &(planes, _, dist)) in neighbours.iter().enumerate() {
                         let Some(reference) = planes[p] else {
@@ -876,14 +1005,11 @@ fn filter_row<S: Simd, T: ReconSample>(
                         if !ok {
                             continue;
                         }
-                        let sse_c = splot_core::in_scope!(
-                            simd,
-                            sse_block(
-                                simd,
-                                (own_c, c_stride),
-                                (&chroma_pred[..bw_c * bh_c], bw_c),
-                                BlockDims::new(bw_c, bh_c).unwrap_or(BlockDims::SQUARE_8),
-                            )
+                        let sse_c = sse_u16(
+                            Some(backend),
+                            (own_c, cw32),
+                            (&chroma_pred[..bw_c * bh_c], bw_c),
+                            (bw_c, bh_c),
                         );
                         let luma_cap = luma_w.saturating_mul(4).min(weightings[p].dist_full(dist));
                         let w_c = weightings[p]
@@ -891,7 +1017,7 @@ fn filter_row<S: Simd, T: ReconSample>(
                             .min(luma_cap);
                         if w_c > 0 {
                             fill_diff(
-                                (own_c, c_stride),
+                                (own_c, cw32),
                                 (&chroma_pred[..bw_c * bh_c], bw_c),
                                 (bw_c, bh_c),
                                 &mut wiener.diff,
@@ -901,12 +1027,12 @@ fn filter_row<S: Simd, T: ReconSample>(
                     }
                     let delta = wiener.finish(backend, (bw_c, bh_c), weightings[p].bit_depth);
                     write_block(
-                        (own_c, c_stride),
+                        (own_c, cw32),
                         delta,
                         (bw_c, bh_c),
                         (cx0 + lx, cy0 + ly, (hy_off >> sy) + ly),
                         (plane.width(), plane.height(), max_sample),
-                        out[p],
+                        &mut out[p],
                     );
                 }
             }
@@ -918,16 +1044,16 @@ fn filter_row<S: Simd, T: ReconSample>(
     clippy::too_many_arguments,
     reason = "chroma 32x32 predictor avoids extra wrapper struct"
 )]
-fn predict_chroma_32<T: ReconSample>(
+fn predict_chroma_32(
     backend: SimdBackend,
-    reference: PlaneSlice<'_, T>,
+    reference: PlaneRef<'_>,
     at: [i32; 2],
     (w, h): (usize, usize),
     subsampling: [u8; 2],
     bit_depth: BitDepth,
     records: &[QuadRecord; 4],
-    out: &mut [T],
-    quad_buf: &mut [T],
+    out: &mut [u16],
+    quad_buf: &mut [u16],
 ) -> bool {
     if let QuadMotion::Single(mv0) = records[0].mv
         && records
@@ -972,16 +1098,16 @@ fn predict_chroma_32<T: ReconSample>(
     clippy::too_many_arguments,
     reason = "chroma quadrant predictor avoids extra wrapper struct"
 )]
-fn predict_chroma_quad<T: ReconSample>(
+fn predict_chroma_quad(
     backend: SimdBackend,
-    reference: PlaneSlice<'_, T>,
+    reference: PlaneRef<'_>,
     at: [i32; 2],
     (w, h): (usize, usize),
     subsampling: [u8; 2],
     bit_depth: BitDepth,
     mv: QuadMotion,
-    out: &mut [T],
-    sub_buf: &mut [T],
+    out: &mut [u16],
+    sub_buf: &mut [u16],
 ) -> bool {
     match mv {
         QuadMotion::None => false,
@@ -1020,17 +1146,21 @@ fn predict_chroma_quad<T: ReconSample>(
 
 #[expect(clippy::too_many_arguments, reason = "thin subpel predictor wrapper")]
 #[inline(never)]
-fn predict_patch<T: ReconSample>(
+fn predict_patch(
     backend: SimdBackend,
-    reference: PlaneSlice<'_, T>,
+    reference: PlaneRef<'_>,
     at: [i32; 2],
     (w, h): (usize, usize),
     subsampling: [u8; 2],
     bit_depth: BitDepth,
     mv: [i32; 2],
-    out: &mut [T],
+    out: &mut [u16],
 ) -> bool {
     let [start_x, start_y] = [0, 1].map(|i| (at[i] << 10) + ((mv[i] << 7) >> subsampling[i]));
+    if start_x.trailing_zeros() >= 10 && start_y.trailing_zeros() >= 10 {
+        reference.copy_rect([start_x >> 10, start_y >> 10], (w, h), &mut out[..w * h]);
+        return true;
+    }
     let params = SubpelPredictParams {
         interp: InterpolationFilter::EightTapSharp,
         w,
@@ -1045,84 +1175,151 @@ fn predict_patch<T: ReconSample>(
         last_y: reference.height() as i32 - 1,
         bit_depth,
     };
-    subpel_predict_block_strided_into_with(backend, &reference, &params, out, w).is_ok()
+    reference.predict_u16(backend, &params, out)
 }
 
-/// Scalar fallback when no `SimdBackend` is available for DCT/subpel kernels.
-#[expect(clippy::inline_always, reason = "retain SIMD target features")]
-#[inline(always)]
-fn filter_row_spatial_fallback<S: Simd, T: ReconSample>(
-    simd: S,
-    centre: Views<'_, T>,
-    neighbours: &[(Views<'_, T>, &FrameMotion, u32)],
+/// Fast spatial path used on fast presets (`p6..=p10`) and scalar fallback.
+#[inline(never)]
+fn filter_row_spatial(
+    backend: Option<SimdBackend>,
+    centre: Views<'_>,
+    neighbours: &[(Views<'_>, &FrameMotion, u32)],
     weightings: [Weighting; 3],
     subsampling: [u8; 2],
     by: usize,
-    out: &mut [&mut [T]; 3],
+    out: &mut [PlaneOut<'_>; 3],
 ) {
-    let cols = centre[0].map_or(0, |luma| luma.width().div_ceil(SB));
-    let (mut own, mut accum, mut ref_buf) = (
-        vec![T::default(); SB * SB],
+    let cols = centre[0].map_or(0, PlaneRef::width).div_ceil(SB);
+    let (mut own, mut accum, mut ref_buf, mut norm_buf) = (
+        vec![0u16; SB * SB],
         vec![0u32; SB * SB],
-        [T::default(); QUAD * QUAD],
+        [0u16; QUAD * QUAD],
+        [0u16; QUAD],
     );
+    let mut found = vec![[None; GRID * GRID]; neighbours.len()];
+    let max_sample = i32::from(weightings[0].bit_depth.max_sample());
     for bx in 0..cols {
-        for (p, plane) in centre.into_iter().flatten().enumerate() {
+        for p in 0..3 {
+            let Some(plane) = centre[p] else {
+                continue;
+            };
             let [sx, sy] = if p == 0 { [0, 0] } else { subsampling };
             let (bw, bh, qw, qh) = (SB >> sx, SB >> sy, QUAD >> sx, QUAD >> sy);
             let (x0, y0) = ((bx * SB) >> sx, (by * SB) >> sy);
-            let (own, stride) = rows_at(plane, [x0 as i32, y0 as i32], (bw, bh), &mut own);
-            for (acc, row) in accum.chunks_exact_mut(bw).zip(own.chunks(stride)).take(bh) {
-                initialize(simd, &row[..bw], acc);
-            }
+            plane.copy_rect([x0 as i32, y0 as i32], (bw, bh), &mut own[..bw * bh]);
+            crate::kernels::encode_simd!(backend, simd => {
+                for (acc, row) in accum.chunks_exact_mut(bw).zip(own.chunks_exact(bw)).take(bh) {
+                    initialize(simd, row, acc);
+                }
+            });
             let mut counts = [MAX_WEIGHT; GRID * GRID];
-            for &(planes, field, dist) in neighbours {
+            for (&(planes, field, dist), found) in neighbours.iter().zip(&mut found) {
                 let Some(reference) = planes[p] else {
+                    if p == 0 {
+                        *found = [None; GRID * GRID];
+                    }
                     continue;
                 };
                 for half in 0..4 {
                     let (hx, hy) = (half % 2, half / 2);
-                    for (sub_q, mv) in half_quadrant_vectors(field, (bx, by), (hx, hy))
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let Some(mv) = mv else { continue };
+                    let mvs = (p == 0).then(|| half_quadrant_vectors(field, (bx, by), (hx, hy)));
+                    for sub_q in 0..4 {
                         let q = (2 * hy + sub_q / 2) * GRID + 2 * hx + sub_q % 2;
                         let (qx, qy) = (q % GRID * qw, q / GRID * qh);
                         if x0 + qx >= plane.width() || y0 + qy >= plane.height() {
+                            if p == 0 {
+                                found[q] = None;
+                            }
                             continue;
                         }
-                        let from = [
-                            (x0 + qx) as i32 + (i32::from(mv[0]) >> sx),
-                            (y0 + qy) as i32 + (i32::from(mv[1]) >> sy),
-                        ];
-                        let (pred, ps) = rows_at(reference, from, (qw, qh), &mut ref_buf);
-                        let sse = splot_core::in_scope!(
-                            simd,
-                            sse_block(
-                                simd,
-                                (&own[qy * stride + qx..], stride),
-                                (pred, ps),
-                                BlockDims::new(qw, qh).unwrap_or(BlockDims::SQUARE_8)
-                            )
-                        );
-                        let w = weightings[p].block_weight(sse, qw * qh, dist);
-                        if w == 0 {
-                            continue;
-                        }
-                        counts[q] += w;
-                        for (acc, pr) in accum[qy * bw + qx..]
-                            .chunks_mut(bw)
-                            .zip(pred.chunks(ps))
-                            .take(qh)
+                        let weight = if let Some(mvs) = mvs {
+                            let Some(mv) = mvs[sub_q] else {
+                                found[q] = None;
+                                continue;
+                            };
+                            let (mv_aligned, sse) = if let Some(b) = backend {
+                                let block = Block {
+                                    backend: b,
+                                    own: &own[qy * bw + qx..],
+                                    stride: bw,
+                                    at: [(x0 + qx) as i32, (y0 + qy) as i32],
+                                    size: (qw, qh),
+                                    reference,
+                                    bit_depth: weightings[0].bit_depth,
+                                };
+                                block.align_cross(mv, &mut ref_buf[..qw * qh])
+                            } else {
+                                let from = [
+                                    (x0 + qx) as i32 + i32::from(mv[0]),
+                                    (y0 + qy) as i32 + i32::from(mv[1]),
+                                ];
+                                reference.copy_rect(from, (qw, qh), &mut ref_buf[..qw * qh]);
+                                let sse = sse_u16(
+                                    None,
+                                    (&own[qy * bw + qx..], bw),
+                                    (&ref_buf[..qw * qh], qw),
+                                    (qw, qh),
+                                );
+                                (mv.map(|v| 8 * i32::from(v)), sse)
+                            };
+                            let w = weightings[0].block_weight(sse, qw * qh, dist);
+                            found[q] = Some((mv_aligned, w));
+                            w
+                        } else if let Some((mv_aligned, luma_w)) = found[q].filter(|&(_, w)| w > 0)
                         {
-                            accumulate(simd, &pr[..qw], w, &mut acc[..qw]);
+                            let ok = if let Some(b) = backend {
+                                predict_patch(
+                                    b,
+                                    reference,
+                                    [(x0 + qx) as i32, (y0 + qy) as i32],
+                                    (qw, qh),
+                                    subsampling,
+                                    weightings[p].bit_depth,
+                                    mv_aligned,
+                                    &mut ref_buf[..qw * qh],
+                                )
+                            } else {
+                                let from = [
+                                    (x0 + qx) as i32 + (mv_aligned[0] >> (3 + sx)),
+                                    (y0 + qy) as i32 + (mv_aligned[1] >> (3 + sy)),
+                                ];
+                                reference.copy_rect(from, (qw, qh), &mut ref_buf[..qw * qh]);
+                                true
+                            };
+                            if !ok {
+                                continue;
+                            }
+                            let sse = sse_u16(
+                                backend,
+                                (&own[qy * bw + qx..], bw),
+                                (&ref_buf[..qw * qh], qw),
+                                (qw, qh),
+                            );
+                            let luma_cap =
+                                luma_w.saturating_mul(4).min(weightings[p].dist_full(dist));
+                            weightings[p].block_weight(sse, qw * qh, dist).min(luma_cap)
+                        } else {
+                            continue;
+                        };
+                        if weight == 0 {
+                            continue;
                         }
+                        counts[q] += weight;
+                        crate::kernels::encode_simd!(backend, simd => {
+                            for (acc, pr) in accum[qy * bw + qx..]
+                                .chunks_mut(bw)
+                                .zip(ref_buf.chunks_exact(qw))
+                                .take(qh)
+                            {
+                                accumulate(simd, pr, weight, &mut acc[..qw]);
+                            }
+                        });
                     }
                 }
             }
             let width = plane.width();
-            for (row, line) in out[p].chunks_exact_mut(width).enumerate() {
+            let valid_h = bh.min(plane.height().saturating_sub(y0));
+            for row in 0..valid_h {
                 for qcol in 0..GRID {
                     let x = x0 + qcol * qw;
                     if x >= width {
@@ -1134,14 +1331,17 @@ fn filter_row_spatial_fallback<S: Simd, T: ReconSample>(
                         counts[(row / qh) * GRID + qcol],
                     );
                     if count == MAX_WEIGHT {
-                        line[x..x + len].copy_from_slice(&own[row * stride + offset..][..len]);
-                    } else {
-                        normalize(
-                            simd,
-                            &accum[row * bw + offset..][..len],
-                            count,
-                            &mut line[x..x + len],
+                        out[p].write_row(
+                            row * width + x,
+                            &own[row * bw + offset..][..len],
+                            None,
+                            max_sample,
                         );
+                    } else {
+                        crate::kernels::encode_simd!(backend, simd => {
+                            normalize(simd, &accum[row * bw + offset..][..len], count, &mut norm_buf[..len]);
+                        });
+                        out[p].write_row(row * width + x, &norm_buf[..len], None, max_sample);
                     }
                 }
             }
@@ -1153,22 +1353,20 @@ fn round_div8(v: i32) -> i16 {
     ((v + if v >= 0 { 4 } else { -4 }) / 8) as i16
 }
 
-fn best_sub_seed<S: Simd, T: ReconSample>(
-    block: &Block<'_, S, T>,
-    base_mv: [i16; 2],
-    hme8: Option<Motion>,
-) -> [i16; 2] {
+fn best_sub_seed(block: &Block<'_>, base_mv: [i16; 2], hme8: Option<Motion>) -> [i16; 2] {
     let Some(hme) = hme8.filter(|m| m.sad != Motion::NONE.sad && m.mv != base_mv) else {
         return base_mv;
     };
-    let mut buf = [T::default(); 64];
+    let mut buf = [0u16; 64];
     let mut sse_of = |mv: [i16; 2]| {
         let from = [
             block.at[0] + i32::from(mv[0]),
             block.at[1] + i32::from(mv[1]),
         ];
-        let (p, s) = rows_at(block.reference, from, block.size, &mut buf);
-        block.sse(p, s)
+        block
+            .reference
+            .copy_rect(from, block.size, &mut buf[..block.size.0 * block.size.1]);
+        block.sse(&buf, block.size.0)
     };
     if sse_of(hme.mv) < sse_of(base_mv) {
         hme.mv
@@ -1196,40 +1394,98 @@ fn half_quadrant_vectors(
 }
 
 #[derive(Clone, Copy)]
-struct Block<'a, S: Simd, T: ReconSample> {
-    simd: S,
+struct Block<'a> {
     backend: SimdBackend,
-    own: &'a [T],
+    own: &'a [u16],
     stride: usize,
     at: [i32; 2],
     size: (usize, usize),
-    reference: PlaneSlice<'a, T>,
+    reference: PlaneRef<'a>,
     bit_depth: BitDepth,
 }
 
-impl<S: Simd, T: ReconSample> Block<'_, S, T> {
-    fn sse(&self, pred: &[T], stride: usize) -> u64 {
-        let dims = BlockDims::new(self.size.0, self.size.1).unwrap_or(BlockDims::SQUARE_8);
-        splot_core::in_scope!(
-            self.simd,
-            sse_block(self.simd, (self.own, self.stride), (pred, stride), dims)
+impl Block<'_> {
+    fn sse(&self, pred: &[u16], stride: usize) -> u64 {
+        sse_u16(
+            Some(self.backend),
+            (self.own, self.stride),
+            (pred, stride),
+            self.size,
         )
+    }
+
+    /// Fast cross-only 1/8-pel alignment for fast presets.
+    #[inline(never)]
+    fn align_cross(&self, mv: [i16; 2], out: &mut [u16]) -> ([i32; 2], u64) {
+        const AREA: usize = QUAD + 2;
+        let (w, h) = self.size;
+        let stride = w + 2;
+        let mut area = [0u16; AREA * AREA];
+        let from = [0, 1].map(|i| self.at[i] + i32::from(mv[i]) - 1);
+        self.reference
+            .copy_rect(from, (w + 2, h + 2), &mut area[..stride * (h + 2)]);
+        for (out_row, row) in out[..w * h]
+            .chunks_exact_mut(w)
+            .zip(area[stride..].chunks(stride))
+        {
+            out_row.copy_from_slice(&row[1..=w]);
+        }
+        let whole = self.sse(&area[stride + 1..], stride);
+        let base_mv = mv.map(|v| 8 * i32::from(v));
+        if whole == 0 {
+            return (base_mv, 0);
+        }
+        let cross = [
+            vertex(
+                self.sse(&area[stride..], stride),
+                whole,
+                self.sse(&area[stride + 2..], stride),
+            ),
+            vertex(
+                self.sse(&area[1..], stride),
+                whole,
+                self.sse(&area[2 * stride + 1..], stride),
+            ),
+        ];
+        if cross != [0, 0] {
+            let cand = [base_mv[0] + cross[0], base_mv[1] + cross[1]];
+            let mut sub_buf = [0u16; QUAD * QUAD];
+            if predict_patch(
+                self.backend,
+                self.reference,
+                self.at,
+                (w, h),
+                [0, 0],
+                self.bit_depth,
+                cand,
+                &mut sub_buf[..w * h],
+            ) {
+                let sse = self.sse(&sub_buf[..w * h], w);
+                if sse < whole {
+                    out[..w * h].copy_from_slice(&sub_buf[..w * h]);
+                    return (cand, sse);
+                }
+            }
+        }
+        (base_mv, whole)
     }
 
     /// Aligns a luma block with 1-pel integer SSE descent followed by 1/8-pel
     /// cross and diagonal parabolic refinement.
     #[inline(never)]
-    fn align(&self, mv: [i16; 2], out: &mut [T]) -> ([i32; 2], u64) {
+    fn align(&self, mv: [i16; 2], out: &mut [u16]) -> ([i32; 2], u64) {
         const AREA: usize = QUAD + 2;
         let (w, h) = self.size;
-        let mut area = [T::default(); AREA * AREA];
+        let stride = w + 2;
+        let mut area = [0u16; AREA * AREA];
         let mut center = mv;
         let mut errs = [[0u64; 3]; 3];
         let mut whole = 0u64;
         for step in 0..2 {
             let from = [0, 1].map(|i| self.at[i] + i32::from(center[i]) - 1);
-            let (area_ref, stride) = rows_at(self.reference, from, (w + 2, h + 2), &mut area);
-            whole = self.sse(&area_ref[stride + 1..], stride);
+            self.reference
+                .copy_rect(from, (w + 2, h + 2), &mut area[..stride * (h + 2)]);
+            whole = self.sse(&area[stride + 1..], stride);
             let mut best = (1usize, 1usize, whole);
             if whole > 0 {
                 for dy in 0..3 {
@@ -1237,7 +1493,7 @@ impl<S: Simd, T: ReconSample> Block<'_, S, T> {
                         let e = if (dx, dy) == (1, 1) {
                             whole
                         } else {
-                            self.sse(&area_ref[dy * stride + dx..], stride)
+                            self.sse(&area[dy * stride + dx..], stride)
                         };
                         errs[dy][dx] = e;
                         if e < best.2 {
@@ -1255,7 +1511,7 @@ impl<S: Simd, T: ReconSample> Block<'_, S, T> {
             }
             for (out_row, row) in out[..w * h]
                 .chunks_exact_mut(w)
-                .zip(area_ref[stride..].chunks(stride))
+                .zip(area[stride..].chunks(stride))
             {
                 out_row.copy_from_slice(&row[1..=w]);
             }
@@ -1266,7 +1522,7 @@ impl<S: Simd, T: ReconSample> Block<'_, S, T> {
         }
         let base_mv = center.map(|v| 8 * i32::from(v));
         let (mut best_mv, mut best_sse) = (base_mv, whole);
-        let mut sub_buf = [T::default(); QUAD * QUAD];
+        let mut sub_buf = [0u16; QUAD * QUAD];
         let cross = [
             vertex(errs[1][0], whole, errs[1][2]),
             vertex(errs[0][1], whole, errs[2][1]),
@@ -1312,32 +1568,6 @@ fn vertex(before: u64, at: u64, after: u64) -> i32 {
     (8 * (before - after) + curve)
         .div_euclid(2 * curve)
         .clamp(-7, 7) as i32
-}
-
-fn rows_at<'a, T: ReconSample>(
-    plane: PlaneSlice<'a, T>,
-    [x, y]: [i32; 2],
-    (w, h): (usize, usize),
-    copy: &'a mut [T],
-) -> (&'a [T], usize) {
-    let (width, height) = (plane.width(), plane.height());
-    if let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y))
-        && x + w <= width
-        && y + h <= height
-    {
-        let stride = plane.stride_samples();
-        return (&plane.samples()[y * stride + x..], stride);
-    }
-    let before = (-x).clamp(0, w as i32) as usize;
-    let after = (width as i32 - x).clamp(before as i32, w as i32) as usize;
-    let from = x.clamp(0, width as i32) as usize;
-    for (row, out) in copy.chunks_exact_mut(w).take(h).enumerate() {
-        let line = plane.row((y + row as i32).max(0) as usize);
-        out[..before].fill(line[0]);
-        out[before..after].copy_from_slice(&line[from..from + after - before]);
-        out[after..].fill(line[width - 1]);
-    }
-    (copy, w)
 }
 
 #[cfg(test)]

@@ -360,16 +360,12 @@ fn a_block_replicates_the_edges_of_its_plane() -> splot_recon::Result<()> {
     let plane = PlaneSlice::from_strided(&samples, stride, width, height)?;
     let (w, h) = (4, 3);
     for (x, y) in (-9..12).flat_map(|x| (-9..12).map(move |y| (x, y))) {
-        let mut copy = [0; 12];
-        let (block, block_stride) = rows_at(plane, [x, y], (w, h), &mut copy);
+        let mut copy = [0u16; 12];
+        PlaneRef::Eight(plane).copy_rect([x, y], (w, h), &mut copy);
         for (row, col) in (0..h).flat_map(|row| (0..w).map(move |col| (row, col))) {
             let at = |from: i32, by: usize, len: usize| (from + by as i32).clamp(0, len as i32 - 1);
             let expected = at(y, row, height) as usize * stride + at(x, col, width) as usize;
-            assert_eq!(
-                usize::from(block[row * block_stride + col]),
-                expected,
-                "{x} {y}"
-            );
+            assert_eq!(usize::from(copy[row * w + col]), expected, "{x} {y}");
         }
     }
     Ok(())
@@ -420,7 +416,7 @@ fn wiener_preserves_sharp_edge_while_denoising_noise() {
         let sizes = config.plane_sizes().unwrap();
         let planes = core::array::from_fn(|p| {
             let size = sizes[p];
-            let sx = if p == 0 { 0 } else { 1 };
+            let sx = usize::from(p != 0);
             (0..size.width() * size.height())
                 .map(|i| {
                     let x = (i % size.width()) << sx;
@@ -462,7 +458,7 @@ fn wiener_preserves_sharp_edge_while_denoising_noise() {
     for y in 0..64 {
         for x in 0..128 {
             let i = y * 128 + x;
-            if x < 48 || x >= 84 {
+            if !(48..84).contains(&x) {
                 flat_before += u64::from(src_y[i].abs_diff(cln_y[i])).pow(2);
                 flat_after += u64::from(flt_y[i].abs_diff(cln_y[i])).pow(2);
             } else if (64..68).contains(&x) {
@@ -561,5 +557,47 @@ fn odd_dimensions_ten_bit_444_are_thread_invariant() {
         2,
         Some(&pool),
     );
-    assert!(parallel == serial);
+    assert_eq!(parallel, serial);
+}
+
+/// Fast spatial mode (`wiener = false`) denoises panning noise cleanly on luma
+/// and chroma and matches across thread counts.
+#[test]
+fn fast_spatial_mode_denoises_and_is_thread_invariant() {
+    let config = Config::new(128, 64);
+    let make = |i| frame(&config, i, 2.0, 12, i + 31);
+    let noisy = clip(&config, 5, make, None);
+    let sources = |display: u64| noisy.frames.get(usize::try_from(display).ok()?);
+    let filtered = filter_frame_boosted(
+        &noisy.lookahead,
+        &sources,
+        &plan(2, FrameType::Inter),
+        20 * NOISE,
+        [(2, 100); 2],
+        [1, 1],
+        None,
+        false,
+        false,
+    )
+    .unwrap();
+    let clean = frame(&config, 2, 2.0, 0, 0);
+    for p in 0..3 {
+        let before = mse(&noisy.frames[2].samples()[p], &clean.samples()[p]);
+        let after = mse(&filtered.samples()[p], &clean.samples()[p]);
+        assert!(after < 0.55 * before, "plane {p}: {after} vs {before}");
+    }
+    let pool = WorkerPool::new(ThreadCount::from(4)).unwrap();
+    let parallel = filter_frame_boosted(
+        &noisy.lookahead,
+        &sources,
+        &plan(2, FrameType::Inter),
+        20 * NOISE,
+        [(2, 100); 2],
+        [1, 1],
+        Some(&pool),
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(parallel, filtered);
 }
