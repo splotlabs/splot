@@ -221,6 +221,14 @@ impl PaletteSearch {
             for b_idx in 0..base_count {
                 let base = bases[b_idx];
                 let colors = base.colors();
+                let mut sum_count = [0i128; PALETTE_COLORS];
+                let mut sum_weighted = [0i128; PALETTE_COLORS];
+                for &(count, sample) in runs {
+                    let cluster = nearest(colors, sample).0;
+                    let count = i128::from(count);
+                    sum_count[cluster] += count;
+                    sum_weighted[cluster] += count * i128::from(sample);
+                }
                 let mut snapped = base.colors;
                 let mut taken = [false; PALETTE_COLORS * 2];
                 for (k, &orig) in colors.iter().enumerate() {
@@ -233,14 +241,9 @@ impl PaletteSearch {
                             best = Some((i128::MIN / 2, m, cached));
                             break;
                         }
-                        let mut delta_d = 0i128;
-                        for &(count, sample) in runs {
-                            if nearest(colors, sample).0 == k {
-                                let d_new = i128::from(sample) - i128::from(cached);
-                                let d_old = i128::from(sample) - i128::from(orig);
-                                delta_d += i128::from(count) * (d_new * d_new - d_old * d_old);
-                            }
-                        }
+                        let (c, o) = (i128::from(cached), i128::from(orig));
+                        let delta_d =
+                            sum_count[k] * (c * c - o * o) - 2 * (c - o) * sum_weighted[k];
                         if (delta_d << (16 + Bits::FRAC_BITS)) < rate_q24
                             && best.is_none_or(|(bd, ..)| delta_d < bd)
                         {
@@ -289,18 +292,23 @@ impl PaletteSearch {
         let rect = leaf_rect(leaf)?;
         let (_, _, w, h) = rect;
         let (cols, rows) = syntax.palette_onscreen(leaf)?;
+        let backend = syntax.samples.backend();
         syntax.samples.luma_values(rect, &mut self.block)?;
-        self.map_counted(syntax.samples.backend(), palette);
+        self.map_counted(backend, palette);
         let size = palette.colors().len();
         let colors = palette.colors();
         let idx_costs = syntax.palette_index_costs(size)?;
         let row_costs = syntax.palette_row_flag_costs()?;
         let sse_q16 = i128::from(lambda.sse_per_bit_q16());
-        let orientations: &[bool] = if w < 64 && h < 64 {
-            &[false, true]
-        } else {
-            &[false]
-        };
+        let want_cols = w < 64 && h < 64;
+        let orientations: &[bool] = if want_cols { &[false, true] } else { &[false] };
+        let (row_moments, col_moments) = crate::kernels::colours::palette_line_moments(
+            backend,
+            &self.block,
+            w,
+            (cols, rows),
+            want_cols,
+        );
         let mut score_map = |work: &mut [u8]| -> Result<(u128, Bits)> {
             for row in work.chunks_exact_mut(w).take(rows) {
                 let last = row[cols - 1];
@@ -310,14 +318,14 @@ impl PaletteSearch {
             for row in past.chunks_exact_mut(w) {
                 row.copy_from_slice(&coded[(rows - 1) * w..]);
             }
-            let mut dist = 0u64;
-            for r in 0..rows {
-                for c in 0..cols {
-                    let s = self.block[r * w + c];
-                    let rec = colors[usize::from(work[r * w + c])];
-                    dist += u64::from(s.abs_diff(rec)).pow(2);
-                }
-            }
+            let dist = crate::kernels::colours::palette_indexed_sse(
+                backend,
+                &self.block,
+                work,
+                w,
+                (cols, rows),
+                colors,
+            );
             let rate = syntax.palette_rate_cached(
                 (leaf.row4(), leaf.col4()),
                 palette,
@@ -398,88 +406,86 @@ impl PaletteSearch {
                 }
             }
 
-            let mut prev_flag = 3usize;
-            for i in 0..outer {
-                let mut cur_d = 0i128;
-                let mut cur_bits = 0i128;
-                for j in 0..inner {
-                    let (r, c) = coord(i, j);
-                    let src = i128::from(self.block[r * w + c]);
-                    let idx = usize::from(work[r * w + c]);
-                    let diff = src - i128::from(colors[idx]);
-                    cur_d += diff * diff;
-                    if r == 0 && c == 0 {
-                        cur_bits += i128::from(Bits::whole(size.ilog2().max(1)).0);
-                    } else if let Ok((ctx, order)) = palette_color_index_context(&work, w, r, c)
-                        && let Some(sym) = order[..size].iter().position(|&v| usize::from(v) == idx)
-                    {
-                        cur_bits += i128::from(idx_costs[ctx][sym].0);
-                    }
-                }
-                let mut cur_flag = 0usize;
-                let mut best_line_j = (cur_d << (16 + Bits::FRAC_BITS))
-                    + sse_q16 * (cur_bits + i128::from(row_costs[prev_flag][0].0));
-                if i > 0 {
-                    let mut copy_d = 0i128;
-                    for j in 0..inner {
-                        let (r, c) = coord(i, j);
-                        let (pr, pc) = coord(i - 1, j);
-                        let src = i128::from(self.block[r * w + c]);
-                        let diff = src - i128::from(colors[usize::from(work[pr * w + pc])]);
-                        copy_d += diff * diff;
-                    }
-                    let copy_j = (copy_d << (16 + Bits::FRAC_BITS))
-                        + sse_q16 * i128::from(row_costs[prev_flag][2].0);
-                    if copy_j < best_line_j {
-                        best_line_j = copy_j;
-                        cur_flag = 2;
-                    }
-                }
-                let mut best_fill = None;
-                if inner > 1 {
-                    let (r0, c0) = coord(i, 0);
-                    for m in 0..size {
-                        let mut fill_d = 0i128;
-                        for j in 0..inner {
-                            let (r, c) = coord(i, j);
-                            let src = i128::from(self.block[r * w + c]);
-                            let diff = src - i128::from(colors[m]);
-                            fill_d += diff * diff;
+            let line_moments = if transposed {
+                &col_moments
+            } else {
+                &row_moments
+            };
+            crate::kernels::encode_simd!(Some(backend), simd => {
+                let (lut_lo, lut_hi) = crate::kernels::colours::palette_lut(simd, colors);
+                let mut prev_flag = 3usize;
+                let mut col_src = [0u16; 64];
+                let mut col_idx = [0u8; 64];
+                let mut prev_idx = [0u8; 64];
+                for i in 0..outer {
+                    let (src_line, cur_idx_line) = if transposed {
+                        for r in 0..inner {
+                            col_src[r] = self.block[r * w + i];
+                            col_idx[r] = work[r * w + i];
                         }
-                        let sym_bits = if r0 == 0 && c0 == 0 {
-                            i128::from(Bits::whole(size.ilog2().max(1)).0)
-                        } else if let Ok((ctx, order)) =
-                            palette_color_index_context(&work, w, r0, c0)
-                            && let Some(sym) =
-                                order[..size].iter().position(|&v| usize::from(v) == m)
-                        {
-                            i128::from(idx_costs[ctx][sym].0)
+                        (&col_src[..inner], &col_idx[..inner])
+                    } else {
+                        let base = i * w;
+                        (&self.block[base..base + inner], &work[base..base + inner])
+                    };
+                    let cur_d = i128::from(crate::kernels::colours::palette_indexed_sse_row(
+                        simd,
+                        src_line,
+                        cur_idx_line,
+                        lut_lo,
+                        lut_hi,
+                    ));
+                    let cur_bits =
+                        line_cur_bits(&work, w, size, i, inner, transposed, &idx_costs);
+                    let mut cur_flag = 0usize;
+                    let mut best_line_j = (cur_d << (16 + Bits::FRAC_BITS))
+                        + sse_q16 * (cur_bits + i128::from(row_costs[prev_flag][0].0));
+                    if i > 0 {
+                        let prev_line = if transposed {
+                            for r in 0..inner {
+                                prev_idx[r] = work[r * w + (i - 1)];
+                            }
+                            &prev_idx[..inner]
                         } else {
-                            continue;
+                            let base = (i - 1) * w;
+                            &work[base..base + inner]
                         };
-                        let fill_j = (fill_d << (16 + Bits::FRAC_BITS))
-                            + sse_q16 * (sym_bits + i128::from(row_costs[prev_flag][1].0));
-                        if fill_j < best_line_j {
-                            best_line_j = fill_j;
-                            best_fill = Some(m as u8);
+                        let copy_d = i128::from(crate::kernels::colours::palette_indexed_sse_row(
+                            simd, src_line, prev_line, lut_lo, lut_hi,
+                        ));
+                        let copy_j = (copy_d << (16 + Bits::FRAC_BITS))
+                            + sse_q16 * i128::from(row_costs[prev_flag][2].0);
+                        if copy_j < best_line_j {
+                            best_line_j = copy_j;
+                            cur_flag = 2;
                         }
                     }
-                }
-                if let Some(fill_idx) = best_fill {
-                    cur_flag = 1;
-                    for j in 0..inner {
-                        let (r, c) = coord(i, j);
-                        work[r * w + c] = fill_idx;
+                    let best_fill = if inner > 1 {
+                        line_best_fill(
+                            &work,
+                            w,
+                            colors,
+                            i,
+                            inner,
+                            transposed,
+                            &idx_costs,
+                            row_costs[prev_flag][1],
+                            sse_q16,
+                            line_moments[i],
+                            best_line_j,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(fill_idx) = best_fill {
+                        cur_flag = 1;
+                        apply_line_fill(&mut work, w, i, inner, transposed, fill_idx);
+                    } else if cur_flag == 2 {
+                        apply_line_copy(&mut work, w, i, inner, transposed);
                     }
-                } else if cur_flag == 2 {
-                    for j in 0..inner {
-                        let (r, c) = coord(i, j);
-                        let (pr, pc) = coord(i - 1, j);
-                        work[r * w + c] = work[pr * w + pc];
-                    }
+                    prev_flag = cur_flag;
                 }
-                prev_flag = cur_flag;
-            }
+            });
 
             let (cost, rate) = score_map(&mut work)?;
             if cost < best.0 {
@@ -614,6 +620,99 @@ fn palette(colors: [u16; PALETTE_COLORS], size: usize) -> Palette {
     Palette {
         size: size as u8,
         colors,
+    }
+}
+
+fn line_cur_bits(
+    work: &[u8],
+    w: usize,
+    size: usize,
+    i: usize,
+    inner: usize,
+    transposed: bool,
+    idx_costs: &[[Bits; PALETTE_COLORS]; 5],
+) -> i128 {
+    let mut cur_bits = 0i128;
+    for j in 0..inner {
+        let (r, c) = if transposed { (j, i) } else { (i, j) };
+        let idx = usize::from(work[r * w + c]);
+        if r == 0 && c == 0 {
+            cur_bits += i128::from(Bits::whole(size.ilog2().max(1)).0);
+        } else if let Ok((ctx, order)) = palette_color_index_context(work, w, r, c)
+            && let Some(sym) = order[..size].iter().position(|&v| usize::from(v) == idx)
+        {
+            cur_bits += i128::from(idx_costs[ctx][sym].0);
+        }
+    }
+    cur_bits
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "non-generic line-fill helper out of SIMD loop"
+)]
+fn line_best_fill(
+    work: &[u8],
+    w: usize,
+    colors: &[u16],
+    i: usize,
+    inner: usize,
+    transposed: bool,
+    idx_costs: &[[Bits; PALETTE_COLORS]; 5],
+    fill_flag_cost: Bits,
+    sse_q16: i128,
+    (line_sum, line_sq): (i128, i128),
+    mut best_line_j: i128,
+) -> Option<u8> {
+    let size = colors.len();
+    let (r0, c0) = if transposed { (0, i) } else { (i, 0) };
+    let origin_bits = (r0 == 0 && c0 == 0).then(|| i128::from(Bits::whole(size.ilog2().max(1)).0));
+    let ctx_order = if origin_bits.is_none() {
+        Some(palette_color_index_context(work, w, r0, c0).ok()?)
+    } else {
+        None
+    };
+    let mut best_fill = None;
+    for (m, &color) in colors.iter().enumerate() {
+        let sym_bits = if let Some(bits) = origin_bits {
+            bits
+        } else if let Some((ctx, order)) = ctx_order
+            && let Some(sym) = order[..size].iter().position(|&v| usize::from(v) == m)
+        {
+            i128::from(idx_costs[ctx][sym].0)
+        } else {
+            continue;
+        };
+        let cm = i128::from(color);
+        let fill_d = line_sq - 2 * cm * line_sum + (inner as i128) * cm * cm;
+        let fill_j = (fill_d << (16 + Bits::FRAC_BITS))
+            + sse_q16 * (sym_bits + i128::from(fill_flag_cost.0));
+        if fill_j < best_line_j {
+            best_line_j = fill_j;
+            best_fill = Some(m as u8);
+        }
+    }
+    best_fill
+}
+
+fn apply_line_fill(work: &mut [u8], w: usize, i: usize, inner: usize, transposed: bool, fill: u8) {
+    if transposed {
+        for r in 0..inner {
+            work[r * w + i] = fill;
+        }
+    } else {
+        work[i * w..i * w + inner].fill(fill);
+    }
+}
+
+fn apply_line_copy(work: &mut [u8], w: usize, i: usize, inner: usize, transposed: bool) {
+    if transposed {
+        for r in 0..inner {
+            work[r * w + i] = work[r * w + (i - 1)];
+        }
+    } else {
+        let prev = (i - 1) * w;
+        work.copy_within(prev..prev + inner, i * w);
     }
 }
 
@@ -763,7 +862,13 @@ mod tests {
         );
     }
 
-    fn syntax_64x64(luma: Vec<u16>, qindex: u32) -> crate::encoder_syntax::IntraTileSyntax {
+    fn syntax_for(
+        width: u32,
+        height: u32,
+        bit_depth: BitDepth,
+        luma: Vec<u16>,
+        qindex: u32,
+    ) -> crate::encoder_syntax::IntraTileSyntax {
         use crate::encoder_syntax::IntraTileSyntax;
         use crate::headers::{
             EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
@@ -775,10 +880,15 @@ mod tests {
         use splot_core::headers::frame::TxMode;
         use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 
+        let bd_idc = if bit_depth == BitDepth::Ten {
+            BitDepthIdc::Ten
+        } else {
+            BitDepthIdc::Eight
+        };
         let seq = build_encoder_sequence_header(&EncoderStreamParams {
-            width: 64,
-            height: 64,
-            bit_depth: BitDepthIdc::Eight,
+            width,
+            height,
+            bit_depth: bd_idc,
             chroma: ChromaFormatIdc::Yuv420,
             sb_size: SuperblockSize::Block64x64,
             tools: EncoderToolFlags::default(),
@@ -798,11 +908,20 @@ mod tests {
         )
         .unwrap();
         let mut syntax = IntraTileSyntax::new(&seq, &frame, &refs, 0).unwrap();
-        let mut cfg = Config::new(64, 64);
+        let mut cfg = Config::new(width, height);
+        cfg.bit_depth = bit_depth;
         cfg.chroma = PixelFormat::Yuv420;
+        let cw = (width as usize).div_ceil(2);
+        let ch = (height as usize).div_ceil(2);
+        let mid = if bit_depth == BitDepth::Ten { 512 } else { 128 };
         let src =
-            SourceFrame::new(&cfg, 0, [luma, vec![128; 32 * 32], vec![128; 32 * 32]]).unwrap();
-        let padded = Source::new(&src, PixelFormat::Yuv420, 64, 64);
+            SourceFrame::new(&cfg, 0, [luma, vec![mid; cw * ch], vec![mid; cw * ch]]).unwrap();
+        let padded = Source::new(
+            &src,
+            PixelFormat::Yuv420,
+            (width as usize).next_multiple_of(64),
+            (height as usize).next_multiple_of(64),
+        );
         syntax.samples.set_source(&padded).unwrap();
         syntax
     }
@@ -813,7 +932,7 @@ mod tests {
         for r in 0..64 {
             luma[r * 64 + 7] = 196;
         }
-        let mut syntax = syntax_64x64(luma, 140);
+        let mut syntax = syntax_for(64, 64, BitDepth::Eight, luma, 140);
         let root = syntax.superblock_root(0, 0);
         let leaf = syntax.leaf(root).unwrap();
         let pal = palette([190, 200, 0, 0, 0, 0, 0, 0], 2);
@@ -880,7 +999,7 @@ mod tests {
                 luma[r * 64 + c] = if ((r ^ c) & 1) == 0 { 100 } else { 101 };
             }
         }
-        let mut syntax = syntax_64x64(luma, 1);
+        let mut syntax = syntax_for(64, 64, BitDepth::Eight, luma, 1);
         let root = syntax.superblock_root(0, 0);
         let leaf = syntax.leaf(root).unwrap();
         let mut search = PaletteSearch::default();
@@ -888,6 +1007,128 @@ mod tests {
         let expected = search.map(&syntax.samples, &leaf, &pal).unwrap().to_vec();
         let (map, _) = search.map_rd(&leaf, &pal, &mut syntax, lambda).unwrap();
         assert_eq!(map, expected.as_slice());
+    }
+
+    #[test]
+    fn palette_cache_snap_matches_scalar_delta_d_oracle() {
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let scale = if bd == BitDepth::Ten { 4u16 } else { 1u16 };
+            let groups: Vec<(u32, u16)> = [
+                (90, 12),
+                (55, 16),
+                (45, 96),
+                (35, 102),
+                (28, 178),
+                (20, 184),
+                (15, 240),
+                (10, 244),
+            ]
+            .into_iter()
+            .map(|(n, v)| (n, v * scale))
+            .collect();
+            let mut search = histogram(&groups);
+            let cache: Vec<u16> = [14, 99, 180, 242, 0, 255]
+                .into_iter()
+                .map(|v| v * scale)
+                .collect();
+            let lambda = Lambda::from_qindex(160, bd).unwrap();
+            let saved_bits = u32::from(bd.bits()).saturating_sub(1);
+            let rate_q24 =
+                i128::from(lambda.sse_per_bit_q16()) * i128::from(Bits::whole(saved_bits).0);
+            let base = search.palette(4).unwrap();
+            let colors = base.colors();
+            let mut expected_snapped = base.colors;
+            let mut taken = [false; PALETTE_COLORS * 2];
+            for (k, &orig) in colors.iter().enumerate() {
+                let mut best: Option<(i128, usize, u16)> = None;
+                for (m, &cached) in cache.iter().enumerate() {
+                    if taken[m] {
+                        continue;
+                    }
+                    if cached == orig {
+                        best = Some((i128::MIN / 2, m, cached));
+                        break;
+                    }
+                    let delta_d: i128 = groups
+                        .iter()
+                        .filter(|&&(_, s)| nearest(colors, s).0 == k)
+                        .map(|&(cnt, s)| {
+                            let dn = i128::from(s) - i128::from(cached);
+                            let do_ = i128::from(s) - i128::from(orig);
+                            i128::from(cnt) * (dn * dn - do_ * do_)
+                        })
+                        .sum();
+                    if (delta_d << (16 + Bits::FRAC_BITS)) < rate_q24
+                        && best.is_none_or(|(b, ..)| delta_d < b)
+                    {
+                        best = Some((delta_d, m, cached));
+                    }
+                }
+                if let Some((_, m, cached)) = best {
+                    taken[m] = true;
+                    expected_snapped[k] = cached;
+                }
+            }
+            let expected = unique_sorted_palette(expected_snapped, colors.len()).unwrap();
+            let cands = search.palette_with_cache(4, &cache, lambda, bd);
+            assert!(
+                cands.contains(&expected),
+                "{bd:?}: {expected:?} not in {cands:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_rd_handles_transposed_uneven_onscreen_and_ten_bit_extremes() {
+        use crate::encoder_syntax::Partition;
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let max_v = bd.max_sample();
+            let (fw, fh) = (24usize, 20usize);
+            let mut luma = vec![0u16; fw * fh];
+            for r in 0..fh {
+                for c in 0..fw {
+                    luma[r * fw + c] = if c == 13 && r == 10 {
+                        max_v / 3
+                    } else if c % 3 == 0 {
+                        0
+                    } else {
+                        max_v
+                    };
+                }
+            }
+            let mut syntax = syntax_for(fw as u32, fh as u32, bd, luma, 160);
+            let root = syntax.superblock_root(0, 0);
+            let half = syntax.children(root, Partition::Horz).unwrap()[0];
+            let child = syntax.children(half, Partition::Vert).unwrap()[0];
+            let leaf = syntax.leaf(child).unwrap();
+            let (cols, rows) = syntax.palette_onscreen(&leaf).unwrap();
+            assert_eq!((cols, rows), (24, 24));
+            let pal = palette([0, max_v / 3, max_v, 0, 0, 0, 0, 0], 3);
+            let mut search = PaletteSearch::default();
+            let lambda = Lambda::from_qindex(160, bd).unwrap();
+            let naive = search.map(&syntax.samples, &leaf, &pal).unwrap().to_vec();
+            let (map, rate) = search.map_rd(&leaf, &pal, &mut syntax, lambda).unwrap();
+            assert_eq!(map.len(), 32 * 32);
+            assert!(map.iter().all(|&v| v < 3));
+            for r in 0..rows {
+                assert!(
+                    map[r * 32 + cols..r * 32 + 32]
+                        .iter()
+                        .all(|&v| v == map[r * 32 + cols - 1])
+                );
+            }
+            for r in rows..32 {
+                assert_eq!(&map[r * 32..(r + 1) * 32], &map[(rows - 1) * 32..rows * 32]);
+            }
+            let recomputed_rate = syntax
+                .palette_rate_cached((0, 0), &pal, &map, (32, 32), (cols, rows))
+                .unwrap();
+            assert_eq!(rate, recomputed_rate);
+            let naive_rate = syntax
+                .palette_rate_cached((0, 0), &pal, &naive, (32, 32), (cols, rows))
+                .unwrap();
+            assert!(rate <= naive_rate, "{bd:?}: {rate:?} vs {naive_rate:?}");
+        }
     }
 
     #[test]
