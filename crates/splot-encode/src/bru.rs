@@ -349,7 +349,7 @@ fn active_superblocks<T: ReconSample + PartialEq>(
             let is_active = !unchanged && sb_is_active(simd, &planes, rect, sub, limits);
             active.push(is_active);
             metrics.push(if is_active && !lossless {
-                sb_lossy_metrics(&planes, rect, sub, shift)
+                sb_lossy_metrics(simd, &planes, rect, sub, shift)
             } else {
                 SbMetrics::default()
             });
@@ -358,12 +358,23 @@ fn active_superblocks<T: ReconSample + PartialEq>(
     Some((active, metrics))
 }
 
-fn sb_lossy_metrics<T: ReconSample>(
+/// Collect the plane squared error and largest mean absolute error among
+/// clipped 8×8 tiles. Keep the two SADs in separate halves of each vector.
+/// Eight rows of a 10-bit difference fit signed 16-bit lanes. Widen the
+/// squares before reduction and shift only after summing the whole plane.
+#[inline(always)]
+fn sb_lossy_metrics<S: fearless_simd::Simd, T: ReconSample>(
+    simd: S,
     planes: &[(PlaneSlice<'_, T>, PlaneRef<'_, T>)],
     (x0, y0, x1, y1): (usize, usize, usize, usize),
     (sub_x, sub_y): (usize, usize),
     shift: u8,
 ) -> SbMetrics {
+    use crate::kernels::load_last16;
+    use fearless_simd::{
+        SimdBase as _, SimdCombine as _, SimdInt as _, SimdIntWiden as _, SimdSplit as _,
+        SimdWiden as _, i16x16, u16x8, u32x8,
+    };
     let (mut sse_8, mut area, mut peak_sub_q6) = (0u64, 0u64, 0u64);
     for (plane, (src, ref_plane)) in planes.iter().enumerate() {
         let (sx, sy) = if plane == 0 { (0, 0) } else { (sub_x, sub_y) };
@@ -376,32 +387,94 @@ fn sb_lossy_metrics<T: ReconSample>(
         let ref_samples = ref_plane.samples();
         let ref_stride = ref_plane.stride_samples();
         let w = px1 - px0;
-        let cols8 = w.div_ceil(8).min(32);
-        let mut sub_sads = [0u32; 32];
+        let rows_at = |row| {
+            let base = (rect.y() + row) * ref_stride + rect.x();
+            (
+                &src.row(row)[px0..px1],
+                &ref_samples[base + px0..base + px1],
+            )
+        };
         let mut sub_sse = 0u64;
-        for y in py0..py1 {
-            let s_row = &src.row(y)[px0..px1];
-            let r_base = (rect.y() + y) * ref_stride + rect.x();
-            let r_row = &ref_samples[r_base + px0..r_base + px1];
-            for (c, (sc, rc)) in s_row.chunks(8).zip(r_row.chunks(8)).take(cols8).enumerate() {
-                let mut csad = 0u32;
-                for (&a, &b) in sc.iter().zip(rc) {
-                    let d = u32::from(a.to_u16().abs_diff(b.to_u16()));
-                    csad += d;
-                    sub_sse += u64::from(d) * u64::from(d);
+        for y in (py0..py1).step_by(8) {
+            let rows = (py1 - y).min(8);
+            if w <= 8 {
+                let mut sad = i16x16::splat(simd, 0);
+                let mut sse = u32x8::splat(simd, 0);
+                for row in y..y + rows {
+                    let (a, b) = rows_at(row);
+                    let pack = {
+                        #[inline(always)]
+                        |x: &[T]| {
+                            let mut tmp = [T::default(); 16];
+                            match x.len() {
+                                1 => tmp[..1].copy_from_slice(x),
+                                2 => tmp[..2].copy_from_slice(x),
+                                _ => return load_last16(simd, x),
+                            }
+                            T::lanes(simd, &tmp)
+                        }
+                    };
+                    let d = (pack(a) - pack(b)).cast_signed();
+                    sad += d.abs();
+                    sse += d.pairwise_dot_product(d).cast_unsigned();
                 }
-                sub_sads[c] += csad;
+                sub_sse += u64::from(sse.reduce_sum());
+                let sum = sad.pairwise_widening_add().reduce_sum() as u64;
+                peak_sub_q6 = peak_sub_q6.max(((sum << 6) >> shift) / (w * rows) as u64);
+                continue;
             }
-            let rows_in_blk = (y - py0) % 8 + 1;
-            if rows_in_blk == 8 || y + 1 == py1 {
-                for (c, sad) in sub_sads[..cols8].iter_mut().enumerate() {
-                    let cw = (w - c * 8).min(8);
-                    let sub_area = (cw * rows_in_blk).max(1) as u64;
-                    let sub_q6 = ((u64::from(*sad) << 6) >> shift) / sub_area;
-                    peak_sub_q6 = peak_sub_q6.max(sub_q6);
-                    *sad = 0;
+            let mut sse = u32x8::splat(simd, 0);
+            let mut peak = |sum: u64, width: usize| {
+                peak_sub_q6 = peak_sub_q6.max(((sum << 6) >> shift) / (width * rows) as u64);
+            };
+
+            let mut sums = [i16x16::splat(simd, 0); 16];
+            for row in y..y + rows {
+                let mut add = {
+                    #[inline(always)]
+                    |sum: &mut i16x16<S>, d: i16x16<S>| {
+                        *sum += d.abs();
+                        sse += d.pairwise_dot_product(d).cast_unsigned();
+                    }
+                };
+                let (a, b) = rows_at(row);
+                let (a, ta) = a.as_chunks::<16>();
+                let (b, tb) = b.as_chunks::<16>();
+                for ((x, y), sum) in a.iter().zip(b).zip(&mut sums) {
+                    add(sum, (T::lanes(simd, x) - T::lanes(simd, y)).cast_signed());
+                }
+                if !ta.is_empty()
+                    && let Some(sum) = sums.get_mut(a.len())
+                {
+                    let pack = {
+                        #[inline(always)]
+                        |x: &[T]| {
+                            let (lo, hi) = x.split_at(x.len().min(8));
+                            let take = |h| load_last16(simd, h).split().1;
+                            take(lo).combine(if hi.is_empty() {
+                                u16x8::splat(simd, 0)
+                            } else {
+                                take(hi)
+                            })
+                        }
+                    };
+                    add(sum, (pack(ta) - pack(tb)).cast_signed());
                 }
             }
+            for (sum, left) in sums.iter().zip((0..w).step_by(16)) {
+                let (lo, hi) = sum.pairwise_widening_add().split();
+                let n = w - left;
+                if rows == 8 && n >= 16 {
+                    peak(lo.reduce_sum().max(hi.reduce_sum()) as u64, 8);
+                    continue;
+                }
+                peak(lo.reduce_sum() as u64, n.min(8));
+                if n > 8 {
+                    peak(hi.reduce_sum() as u64, (n - 8).min(8));
+                }
+            }
+            let (lo, hi) = sse.widen();
+            sub_sse += (lo + hi).reduce_sum();
         }
         sse_8 += sub_sse >> (2 * shift);
         area += (w * (py1 - py0)) as u64;
