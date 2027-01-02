@@ -9,7 +9,6 @@
 //! tile in an Annex B temporal unit.
 
 use crate::headers::encode_temporal_delimiter_obu;
-use crate::write::seq_header::write_sequence_decoder_model_info;
 use crate::write::seq_tile::{explicit_tile_layout, uniform_tile_layout, write_tile_params};
 use crate::write::{
     BitWriter, LrReferenceFilters, WriteError, write_annexb_obu, write_ccso_plane_params,
@@ -30,10 +29,14 @@ use splot_core::headers::frame::{
     gdf_per_block_is_coded, get_qindex_ignore_delta_q, init_core_from_prefix, parse_core_body,
     parse_frame_header_prefix,
 };
+#[cfg(test)]
+use splot_core::headers::sequence::parse_sequence_header;
 use splot_core::headers::sequence::{
-    BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, CroppingWindow, LcrId, LevelIdx, MAX_SEQ_NUM,
-    ProfileIdc, SequenceDecoderModelInfo, SequenceHeader, SuperblockSize, Tier,
-    parse_sequence_header,
+    BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, CroppingWindow, DrlReorder, EmbeddedLayerCount,
+    LcrId, LevelIdx, MLayerDependencyMap, ProfileIdc, SequenceDecoderModelInfo,
+    SequenceFilterConfig, SequenceHeader, SequenceHeaderId, SequenceInterConfig,
+    SequenceIntraConfig, SequencePartitionConfig, SequenceSccConfig, SequenceSegmentConfig,
+    SequenceTileConfig, SequenceTqEntropyConfig, SuperblockSize, TLayerDependencyMap, Tier,
 };
 use splot_core::headers::tile_group::TileGroupFraming;
 use splot_core::hls::{MfhId, MultiFrameHeaderRecord};
@@ -150,10 +153,10 @@ const MAX_PARAMETERS_LEVEL: LevelIdx = LevelIdx::from_bits(31);
 /// [`EncoderToolFlags::order_hint_bits`] is `None` (§ 5.4.6).
 const DEFAULT_ORDER_HINT_BITS: u8 = 8;
 /// `base_*_delta_q` value that gives a zero `Base*DeltaQ` (`-DELTA_DCQUANT_MIN`, § 3).
-const ZERO_BASE_DELTA_Q: u32 = 23;
+const ZERO_BASE_DELTA_Q: u8 = 23;
 /// `df_par_bits_minus_2` without `EncoderToolFlags::df_par_bits_extra`:
 /// `DfDeltaQ` spans `-4..=3` (§ 5.18.5.2).
-const DF_PAR_BITS_MINUS_2: u32 = 1;
+const DF_PAR_BITS_MINUS_2: u8 = 1;
 /// The largest `reduced_tx_set` (`f(2)`, § 5.18.2).
 pub(super) const MAX_REDUCED_TX_SET: u8 = 3;
 
@@ -856,30 +859,16 @@ pub enum EncoderHeaderError {
 pub fn build_encoder_sequence_header(
     params: &EncoderStreamParams,
 ) -> Result<SequenceHeader, EncoderHeaderError> {
-    let bytes = sequence_header_bits(params)?;
-    let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
-    let header = parse_sequence_header(&mut reader)?;
-    if !header.is_fully_parsed() {
-        return Err(EncoderHeaderError::Incomplete);
-    }
-    Ok(header)
-}
-
-fn dimension_bits(value: u32) -> Result<u32, EncoderHeaderError> {
-    if !(1..=(1 << 16)).contains(&value) {
-        return Err(EncoderHeaderError::InvalidDimension { value });
-    }
-    Ok(ceil_log2(value).max(1))
-}
-
-fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, EncoderHeaderError> {
     let tools = params.tools;
     let monochrome = params.chroma.is_monochrome();
-    let width_bits = dimension_bits(params.width)?;
-    let height_bits = dimension_bits(params.height)?;
+    for value in [params.width, params.height] {
+        if !(1..=(1 << 16)).contains(&value) {
+            return Err(EncoderHeaderError::InvalidDimension { value });
+        }
+    }
     let profile = tools
         .profile
-        .unwrap_or(lowest_profile(params.chroma, tools.max_mlayer_id));
+        .unwrap_or_else(|| lowest_profile(params.chroma, tools.max_mlayer_id));
     if !profile.allows_chroma(params.chroma) {
         return Err(EncoderHeaderError::InvalidProfile {
             profile,
@@ -901,179 +890,154 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
             tier: tools.tier,
         });
     }
-    if u32::from(tools.seq_header_id) >= MAX_SEQ_NUM {
-        return Err(WriteError::NonCanonicalSequenceValue {
+    let seq_header_id = SequenceHeaderId::try_new(u32::from(tools.seq_header_id)).ok_or(
+        WriteError::NonCanonicalSequenceValue {
             what: "seq_header_id",
+        },
+    )?;
+    if single
+        && (tools.max_tlayer_id.get() > 0
+            || tools.max_mlayer_id.get() > 0
+            || tools.implicit_output
+            || tools.seq_lcr_id.get() > 0)
+    {
+        return Err(WriteError::NonCanonicalSequenceValue {
+            what: "single_picture_header_flag",
         }
         .into());
     }
-    let mut w = BitWriter::with_capacity(64);
-    w.write_uvlc(u32::from(tools.seq_header_id))?; // seq_header_id
-    w.write_bits(u32::from(profile.get()), 5)?;
-    w.write_flag(single)?; // single_picture_header_flag
-    w.write_bits(u32::from(level.get()), 5)?;
-    if level.codes_tier(single) {
-        w.write_flag(tools.tier == Tier::High)?;
-    }
-    w.write_uvlc(u32::from(params.chroma.get()))?;
-    w.write_uvlc(u32::from(params.bit_depth.get()))?;
-    if single {
-        if tools.max_tlayer_id.get() > 0
-            || tools.max_mlayer_id.get() > 0
-            || tools.implicit_output
-            || tools.seq_lcr_id.get() > 0
-        {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "single_picture_header_flag",
-            }
-            .into());
-        }
-    } else {
-        w.write_bits_u8(tools.seq_lcr_id.get(), 3)?;
-        w.write_flag(false)?; // still_picture
-        w.write_bits(u32::from(tools.max_tlayer_id.get()), 2)?;
-        let max_mlayer = tools.max_mlayer_id.get();
-        w.write_bits(u32::from(max_mlayer), 3)?;
-        if max_mlayer > 0 {
-            w.write_bits(u32::from(max_mlayer), ceil_log2(u32::from(max_mlayer) + 1))?;
-        }
-        w.write_flag(!tools.implicit_output)?; // monotonic_output_order_flag
-    }
-    w.write_bits(width_bits - 1, 4)?;
-    w.write_bits(height_bits - 1, 4)?;
-    w.write_bits(params.width - 1, width_bits)?;
-    w.write_bits(params.height - 1, height_bits)?;
-    w.write_flag(tools.crop.is_some())?; // seq_cropping_window_present_flag
-    if let Some(window) = tools.crop {
-        if !window.fits(params.width, params.height, params.chroma) {
-            return Err(EncoderHeaderError::InvalidCroppingWindow {
-                window,
-                width: params.width,
-                height: params.height,
-            });
-        }
-        for offset in [window.left, window.right, window.top, window.bottom] {
-            w.write_uvlc(offset)?;
-        }
+    if let Some(window) = tools.crop
+        && !window.fits(params.width, params.height, params.chroma)
+    {
+        return Err(EncoderHeaderError::InvalidCroppingWindow {
+            window,
+            width: params.width,
+            height: params.height,
+        });
     }
     let delay = tools.initial_display_delay_minus_1;
     let tick = tools.num_units_in_decoding_tick;
     let info_without_tick = tick.is_none() && tools.decoder_model_info.is_some();
-    let zero_tick = tick == Some(0);
-    if info_without_tick || zero_tick || single && (delay.is_some() || tick.is_some()) {
+    if info_without_tick || tick == Some(0) || single && (delay.is_some() || tick.is_some()) {
         return Err(WriteError::NonCanonicalSequenceValue {
             what: "decoder_model_info_present_flag",
         }
         .into());
     }
-    if !single {
-        w.write_flag(delay.is_some())?; // seq_initial_display_delay_present_flag
-        if let Some(delay) = delay {
-            w.write_bits(u32::from(delay), 4)?;
+    if !monochrome && (single || !tools.sdp) && tools.extended_sdp {
+        return Err(WriteError::NonCanonicalSequenceValue {
+            what: "enable_extended_sdp",
         }
-        w.write_flag(tick.is_some())?; // decoder_model_info_present_flag
-        if let Some(tick) = tick {
-            w.write_bits(tick, 32)?;
-            w.write_flag(tools.decoder_model_info.is_some())?;
-            if let Some(info) = &tools.decoder_model_info {
-                write_sequence_decoder_model_info(&mut w, info)?;
-            }
-        }
+        .into());
     }
-    if tools.max_mlayer_id.get() > 0 {
-        w.write_flag(false)?;
-    }
-    if tools.max_tlayer_id.get() > 0 {
-        w.write_flag(false)?; // tlayer_dependency_present_flag
-    }
-
-    w.write_flag(params.sb_size == SuperblockSize::Block256x256)?;
-    if params.sb_size != SuperblockSize::Block256x256 {
-        w.write_flag(params.sb_size == SuperblockSize::Block128x128)?;
-    }
-    if !monochrome {
-        w.write_flag(tools.sdp)?;
-        if tools.sdp && !single {
-            w.write_flag(tools.extended_sdp)?;
-        } else if tools.extended_sdp {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "enable_extended_sdp",
-            }
-            .into());
-        }
-    }
-    w.write_flag(tools.ext_partitions)?;
-    if tools.ext_partitions {
-        w.write_flag(tools.uneven_4way_partitions)?;
-    }
-    w.write_flag(tools.reduce_pb_aspect_ratio.is_some())?;
-    if let Some(four) = tools.reduce_pb_aspect_ratio {
-        w.write_flag(four)?; // max_pb_aspect_ratio_log2_minus_1
-    }
-
-    w.write_flag(tools.ext_seg)?; // enable_ext_seg
-    w.write_flag(false)?; // seq_seg_info_present_flag
-
-    w.write_flag(tools.dip)?;
-    w.write_flag(tools.intra_edge_filter)?;
-    w.write_flag(tools.mrls)?;
-    w.write_flag(tools.cfl)?;
-    if !monochrome {
-        w.write_bits_u8(tools.cfl_ds_filter, 2)?;
-    }
-    w.write_flag(tools.mhccp)?;
-    w.write_flag(tools.ibp)?;
-
-    if single {
-        write_single_picture_inter_config(&mut w, tools)?;
-    } else {
-        write_inter_config(&mut w, tools)?;
-        w.write_flag(tools.screen_content)?; // seq_choose_screen_content_tools
-        if tools.screen_content {
-            w.write_flag(true)?; // seq_choose_integer_mv
-        } else {
-            w.write_flag(false)?; // seq_force_screen_content_tools
-        }
-    }
-
-    write_transform_quant_entropy_config(&mut w, tools, monochrome)?;
-
-    w.write_flag(tools.disable_loopfilters_across_tiles)?;
-    w.write_flag(tools.cdef)?;
-    w.write_flag(tools.gdf)?;
-    if tools.gdf && params.sb_size == SuperblockSize::Block64x64 {
-        w.write_flag(tools.gdf_unit_matches_sb_size)?;
-    }
-    w.write_flag(tools.loop_restoration)?;
-    if tools.loop_restoration {
-        let [pc_wiener, wiener_nonsep, uv_wiener_nonsep] = tools.lr_tools_disable;
-        w.write_flag(pc_wiener)?;
-        w.write_flag(wiener_nonsep)?;
-        w.write_flag(uv_wiener_nonsep != wiener_nonsep)?; // lr_tools_uv_present
-        if uv_wiener_nonsep != wiener_nonsep {
-            w.write_flag(uv_wiener_nonsep)?;
-        }
-    }
-    w.write_flag(tools.ccso)?;
-    if tools.ccso {
-        w.write_flag(tools.ccso_unit_matches_sb_size)?;
-    }
-    if !single {
-        w.write_flag(tools.cdef_on_skip_txfm == CdefOnSkipTxfm::AlwaysOn)?;
-        if tools.cdef_on_skip_txfm != CdefOnSkipTxfm::AlwaysOn {
-            w.write_flag(tools.cdef_on_skip_txfm == CdefOnSkipTxfm::Disabled)?;
-        }
-    } else if tools.cdef_on_skip_txfm != CdefOnSkipTxfm::Adaptive {
+    if single && tools.cdef_on_skip_txfm != CdefOnSkipTxfm::Adaptive {
         return Err(WriteError::NonCanonicalSequenceValue {
             what: "cdef_on_skip_txfm",
         }
         .into());
     }
-    w.write_bits(DF_PAR_BITS_MINUS_2 + u32::from(tools.df_par_bits_extra), 2)?;
 
-    w.write_flag(tools.seq_tiles.is_some())?; // seq_tile_info_present_flag
-    if let Some(tiles) = tools.seq_tiles {
-        w.write_flag(tiles.allow_tile_info_change)?;
+    let mut header = SequenceHeader::minimal_intra(params.width, params.height).ok_or(
+        EncoderHeaderError::InvalidDimension {
+            value: params.width,
+        },
+    )?;
+    let (max_tlayer_id, max_mlayer_id) = if single {
+        (TemporalLayerId::BASE, EmbeddedLayerId::BASE)
+    } else {
+        (tools.max_tlayer_id, tools.max_mlayer_id)
+    };
+    let seq_max_mlayer_count =
+        EmbeddedLayerCount::try_from_minus_1(u32::from(max_mlayer_id.get()), max_mlayer_id).ok_or(
+            WriteError::NonCanonicalSequenceValue {
+                what: "max_mlayer_id",
+            },
+        )?;
+    let g = &mut header.general;
+    g.seq_header_id = seq_header_id;
+    g.seq_profile_idc = profile;
+    g.single_picture_header_flag = single;
+    g.seq_level_idx = level;
+    g.seq_tier = tools.tier;
+    g.chroma_format_idc = params.chroma;
+    g.bit_depth_idc = params.bit_depth;
+    g.seq_lcr_id = if single {
+        LcrId::from_bits(0)
+    } else {
+        tools.seq_lcr_id
+    };
+    g.still_picture = single;
+    g.max_tlayer_id = max_tlayer_id;
+    g.max_mlayer_id = max_mlayer_id;
+    g.seq_max_mlayer_count = seq_max_mlayer_count;
+    g.monotonic_output_order_flag = single || !tools.implicit_output;
+    g.seq_cropping_window_present_flag = tools.crop.is_some();
+    g.cropping_window = tools.crop.unwrap_or_default();
+    g.seq_initial_display_delay_minus_1 = delay;
+    g.decoder_model_info_present_flag = tick.is_some();
+    g.num_units_in_decoding_tick = tick;
+    g.seq_decoder_model_info_present_flag = tools.decoder_model_info.is_some();
+    g.decoder_model_info = tools.decoder_model_info;
+    g.mlayer_dependency_map = MLayerDependencyMap::default_for(max_mlayer_id);
+    g.tlayer_dependency_map = TLayerDependencyMap::default_for(max_tlayer_id, max_mlayer_id);
+
+    header.partition = SequencePartitionConfig {
+        use_256x256_superblock: params.sb_size == SuperblockSize::Block256x256,
+        use_128x128_superblock: params.sb_size == SuperblockSize::Block128x128,
+        enable_sdp: !monochrome && tools.sdp,
+        enable_extended_sdp: !monochrome && tools.sdp && !single && tools.extended_sdp,
+        enable_ext_partitions: tools.ext_partitions,
+        enable_uneven_4way_partitions: tools.ext_partitions && tools.uneven_4way_partitions,
+        reduce_pb_aspect_ratio: tools.reduce_pb_aspect_ratio.is_some(),
+        max_pb_aspect_ratio: match tools.reduce_pb_aspect_ratio {
+            Some(false) => 2,
+            Some(true) => 4,
+            None => 8,
+        },
+    };
+    header.segment = SequenceSegmentConfig {
+        enable_ext_seg: tools.ext_seg,
+        max_segments: if tools.ext_seg { 16 } else { 8 },
+        seq_seg_info_present_flag: false,
+        seq_allow_seg_info_change: None,
+        segment_info: None,
+    };
+    header.intra = SequenceIntraConfig {
+        enable_dip: tools.dip,
+        enable_intra_edge_filter: tools.intra_edge_filter,
+        enable_mrls: tools.mrls,
+        enable_cfl_intra: tools.cfl,
+        cfl_ds_filter_index: if monochrome { 0 } else { tools.cfl_ds_filter },
+        enable_mhccp: tools.mhccp,
+        enable_ibp: tools.ibp,
+    };
+    header.inter = encoder_inter_config(tools, single)?;
+    header.screen_content = SequenceSccConfig {
+        seq_force_screen_content_tools: if single || tools.screen_content { 2 } else { 0 },
+        seq_force_integer_mv: 2,
+    };
+    header.transform_quant_entropy = encoder_tqe_config(tools, monochrome, single);
+    let [pc_wiener, wiener_nonsep, uv_wiener_nonsep] = tools.lr_tools_disable;
+    let lr = tools.loop_restoration;
+    header.filter = SequenceFilterConfig {
+        disable_loopfilters_across_tiles: tools.disable_loopfilters_across_tiles,
+        enable_cdef: tools.cdef,
+        enable_gdf: tools.gdf,
+        gdf_unit_matches_sb_size: tools.gdf
+            && params.sb_size == SuperblockSize::Block64x64
+            && tools.gdf_unit_matches_sb_size,
+        enable_restoration: lr,
+        lr_pc_wiener_disabled: lr && pc_wiener,
+        lr_wiener_nonsep_disabled: lr && wiener_nonsep,
+        lr_uv_pc_wiener_disabled: lr,
+        lr_tools_uv_present: lr && uv_wiener_nonsep != wiener_nonsep,
+        lr_uv_wiener_nonsep_disabled: lr && uv_wiener_nonsep,
+        enable_ccso: tools.ccso,
+        ccso_unit_matches_sb_size: tools.ccso && tools.ccso_unit_matches_sb_size,
+        cdef_on_skip_txfm: tools.cdef_on_skip_txfm,
+        df_par_bits_minus_2: DF_PAR_BITS_MINUS_2.saturating_add(tools.df_par_bits_extra),
+    };
+    header.tile = if let Some(tiles) = tools.seq_tiles {
         let input = TileParamsInput {
             frame_width: params.width,
             frame_height: params.height,
@@ -1084,15 +1048,27 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
             seq_level_idx: level,
         };
         let layout = uniform_tile_layout(&input, tiles.cols_log2, tiles.rows_log2)?;
-        write_tile_params(
-            &mut w,
-            &layout.params,
-            &layout.sb_col_starts,
-            &layout.sb_row_starts,
-            &input,
-        )?;
-    }
-    w.write_flag(tools.film_grain)?; // film_grain_params_present
+        SequenceTileConfig {
+            seq_tile_info_present_flag: true,
+            allow_tile_info_change: Some(tiles.allow_tile_info_change),
+            params: Some(layout.params),
+            seq_sb_col_starts: std::sync::Arc::from(layout.sb_col_starts.as_ref()),
+            seq_sb_row_starts: std::sync::Arc::from(layout.sb_row_starts.as_ref()),
+        }
+    } else {
+        SequenceTileConfig::default()
+    };
+    header.film_grain_params_present = Some(tools.film_grain);
+    header.unimplemented_at = None;
+    write_sequence_header(&mut BitWriter::with_capacity(64), &header)?;
+    Ok(header)
+}
+
+#[cfg(test)]
+fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, EncoderHeaderError> {
+    let header = build_encoder_sequence_header(params)?;
+    let mut w = BitWriter::with_capacity(64);
+    write_sequence_header(&mut w, &header)?;
     w.align_to_byte();
     Ok(w.into_bytes())
 }
@@ -1124,37 +1100,22 @@ const fn profile_allows_mlayer(profile: ProfileIdc, max_mlayer_id: EmbeddedLayer
     }
 }
 
-/// § 5.4.6 for a non-single-picture header with the motion vector prediction,
-/// difference and compound tools of `tools` and every other inter tool off.
-/// The § 5.4.6 elements that a `single_picture_header_flag = 1` header codes;
-/// every inter tool takes its inferred value, so its flag is not read.
-fn write_single_picture_inter_config(
-    w: &mut BitWriter,
+fn encoder_inter_config(
     tools: EncoderToolFlags,
-) -> Result<(), WriteError> {
-    w.write_flag(tools.refmvbank)?;
-    w.write_flag(tools.drl_reorder.is_none())?; // disable_drl_reorder
-    if let Some(constrain) = tools.drl_reorder {
-        w.write_flag(constrain)?; // constrain_drl_reorder
-    }
-    w.write_ns(tools.max_bvp_drl_bits_minus_1, 3)?; // ns(MAX_REF_BV_STACK_SIZE - 1)
-    w.write_flag(false)?; // allow_frame_max_bvp_drl_bits
-    w.write_flag(tools.bawp) // enable_bawp
-}
-
-fn write_inter_config(w: &mut BitWriter, tools: EncoderToolFlags) -> Result<(), WriteError> {
-    let modes = (u32::from(tools.interintra) << 3) | if tools.warp { 0b0111 } else { 0 };
-    w.write_bits(modes, 4)?; // seq_enabled_motion_modes[INTERINTRA..MOTION_MODES]
-    if modes != 0 {
-        w.write_flag(true)?; // seq_frame_motion_modes_present_flag
-    }
-    if tools.warp {
-        w.write_flag(true)?; // enable_six_param_warp_delta
-    }
-    w.write_flag(tools.masked_compound)?; // enable_masked_compound
-    w.write_flag(tools.ref_frame_mvs)?;
-    if tools.ref_frame_mvs {
-        w.write_flag(false)?; // reduced_ref_frame_mvs_mode
+    single: bool,
+) -> Result<SequenceInterConfig, WriteError> {
+    let mut c = SequenceInterConfig::default();
+    c.enable_refmvbank = tools.refmvbank;
+    c.drl_reorder = match tools.drl_reorder {
+        None => DrlReorder::Disabled,
+        Some(true) => DrlReorder::Constraint,
+        Some(false) => DrlReorder::Always,
+    };
+    c.seq_max_bvp_drl_bits_minus_1 = tools.max_bvp_drl_bits_minus_1;
+    c.enable_bawp = tools.bawp;
+    if single {
+        c.num_ref_frames = 2;
+        return Ok(c);
     }
     let order_hint_bits = tools.order_hint_bits.unwrap_or(DEFAULT_ORDER_HINT_BITS);
     if !(1..=16).contains(&order_hint_bits) {
@@ -1162,114 +1123,95 @@ fn write_inter_config(w: &mut BitWriter, tools: EncoderToolFlags) -> Result<(), 
             what: "order_hint_bits_minus_1",
         });
     }
-    w.write_bits(u32::from(order_hint_bits) - 1, 4)?;
-    w.write_flag(tools.refmvbank)?;
-    w.write_flag(tools.drl_reorder.is_none())?; // disable_drl_reorder
-    if let Some(constrain) = tools.drl_reorder {
-        w.write_flag(constrain)?; // constrain_drl_reorder
-    }
-    w.write_flag(tools.explicit_ref_frame_map)?;
-    w.write_flag(tools.num_ref_frames.is_some())?; // explicit_num_ref_frames
-    if let Some(slots) = tools.num_ref_frames {
+    let num_ref_frames = if let Some(slots) = tools.num_ref_frames {
         if !(1..=16).contains(&slots) {
             return Err(WriteError::NonCanonicalSequenceValue {
                 what: "num_ref_frames_minus_1",
             });
         }
-        w.write_bits(u32::from(slots) - 1, 4)?; // num_ref_frames_minus_1
-    }
+        slots
+    } else {
+        8
+    };
     if tools.long_term_frame_id_bits > 7 {
         return Err(WriteError::NonCanonicalSequenceValue {
             what: "long_term_frame_id_bits",
         });
     }
-    w.write_bits(u32::from(tools.long_term_frame_id_bits), 3)?;
-    w.write_ns(tools.max_drl_bits_minus_1, 5)?; // ns(MAX_REF_MV_STACK_SIZE - 1)
-    w.write_flag(false)?; // allow_frame_max_drl_bits
-    w.write_ns(tools.max_bvp_drl_bits_minus_1, 3)?; // ns(MAX_REF_BV_STACK_SIZE - 1)
-    w.write_flag(false)?; // allow_frame_max_bvp_drl_bits
-    w.write_bits(if tools.same_ref_compound { 2 } else { 0 }, 2)?; // num_same_ref_compound
-    w.write_flag(tools.tip)?; // enable_tip
-    if tools.tip {
-        w.write_flag(!tools.tip_output)?; // disable_tip_output
-        w.write_flag(tools.tip_hole_fill)?; // enable_tip_hole_fill
-    }
-    w.write_flag(tools.mv_traj)?; // enable_mv_traj
-    w.write_flag(tools.bawp)?; // enable_bawp
-    w.write_flag(tools.cwp)?; // enable_cwp
-    w.write_flag(tools.implicit_mask)?; // enable_imp_msk_bld
-    w.write_flag(tools.df_sub_pu)?; // enable_df_sub_pu
-    if tools.tip && tools.tip_output && tools.df_sub_pu {
-        w.write_flag(tools.tip_explicit_qp)?; // enable_tip_explicit_qp
-    }
-    w.write_bits(if tools.opfl_refine { 3 } else { 0 }, 2)?; // enable_opfl_refine
-    w.write_flag(tools.refinemv)?; // enable_refinemv
-    if tools.tip && (tools.opfl_refine || tools.refinemv) {
-        w.write_flag(tools.tip_refinemv)?; // enable_tip_refinemv
-    }
-    w.write_flag(tools.bru)?; // enable_bru
-    for flag in tools.mvd_tools {
-        w.write_flag(flag)?; // adaptive_mvd, mvd_sign_derive, flex_mvres
-    }
-    w.write_flag(tools.global_motion)?; // enable_global_motion
-    w.write_flag(tools.short_refresh) // enable_short_refresh_frame_flags
+    c.seq_enabled_motion_modes = [false, tools.interintra, tools.warp, tools.warp, tools.warp];
+    c.seq_frame_motion_modes_present_flag = tools.interintra || tools.warp;
+    c.enable_six_param_warp_delta = tools.warp;
+    c.enable_masked_compound = tools.masked_compound;
+    c.enable_ref_frame_mvs = tools.ref_frame_mvs;
+    c.order_hint_bits = order_hint_bits;
+    c.explicit_ref_frame_map = tools.explicit_ref_frame_map;
+    c.num_ref_frames = num_ref_frames;
+    c.long_term_frame_id_bits = tools.long_term_frame_id_bits;
+    c.seq_max_drl_bits_minus_1 = tools.max_drl_bits_minus_1;
+    c.num_same_ref_compound = if tools.same_ref_compound { 2 } else { 0 };
+    c.enable_tip = tools.tip;
+    c.enable_tip_output = tools.tip && tools.tip_output;
+    c.enable_tip_hole_fill = tools.tip && tools.tip_hole_fill;
+    c.enable_mv_traj = tools.mv_traj;
+    c.enable_cwp = tools.cwp;
+    c.enable_imp_msk_bld = tools.implicit_mask;
+    c.enable_df_sub_pu = tools.df_sub_pu;
+    c.enable_tip_explicit_qp = c.enable_tip_output && tools.df_sub_pu && tools.tip_explicit_qp;
+    c.enable_opfl_refine = if tools.opfl_refine { 3 } else { 0 };
+    c.enable_refinemv = tools.refinemv;
+    c.enable_tip_refinemv =
+        tools.tip && (tools.opfl_refine || tools.refinemv) && tools.tip_refinemv;
+    c.enable_bru = tools.bru;
+    [
+        c.enable_adaptive_mvd,
+        c.enable_mvd_sign_derive,
+        c.enable_flex_mvres,
+    ] = tools.mvd_tools;
+    c.enable_global_motion = tools.global_motion;
+    c.enable_short_refresh_frame_flags = tools.short_refresh;
+    Ok(c)
 }
 
-/// § 5.4.8 with zero `Base*DeltaQ` and the frame delta enables of
-/// [`EncoderToolFlags::plane_delta_q`].
-fn write_transform_quant_entropy_config(
-    w: &mut BitWriter,
+fn encoder_tqe_config(
     tools: EncoderToolFlags,
     monochrome: bool,
-) -> Result<(), WriteError> {
-    w.write_flag(tools.fsc)?;
-    if !tools.fsc {
-        w.write_flag(tools.idtx_intra)?;
-    }
-    w.write_flag(tools.intra_ist)?;
-    w.write_flag(tools.inter_ist)?;
-    if !monochrome {
-        w.write_flag(tools.chroma_dct_only)?;
-    }
-    if !tools.single_picture {
-        w.write_flag(tools.inter_ddt)?;
-    }
-    w.write_flag(tools.reduced_tx_part_set)?;
-    if !monochrome {
-        w.write_flag(tools.cctx)?;
-    }
-    w.write_flag(tools.tcq)?;
-    if tools.tcq && !tools.single_picture {
-        w.write_flag(true)?; // choose_tcq_per_frame
-    }
-    if !tools.tcq || !tools.single_picture {
-        w.write_flag(tools.parity_hiding)?;
-    }
-    if !tools.single_picture {
-        w.write_flag(tools.avg_cdf.is_some())?; // enable_avg_cdf
-        if let Some(across_tiles) = tools.avg_cdf {
-            w.write_flag(across_tiles)?; // avg_cdf_type
-        }
-    }
+    single: bool,
+) -> SequenceTqEntropyConfig {
     let [y, u, v] = tools.plane_delta_q.map(|delta| delta != 0);
     let uv = !monochrome && (u || v);
-    if !monochrome {
-        w.write_flag(tools.plane_delta_q[1] != tools.plane_delta_q[2])?; // separate_uv_delta_q
-    }
-    w.write_flag(!y)?; // equal_ac_dc_q
+    let mut c = SequenceTqEntropyConfig::default();
+    c.enable_fsc = tools.fsc;
+    c.enable_idtx_intra = tools.fsc || tools.idtx_intra;
+    c.enable_intra_ist = tools.intra_ist;
+    c.enable_inter_ist = tools.inter_ist;
+    c.enable_chroma_dctonly = !monochrome && tools.chroma_dct_only;
+    c.enable_inter_ddt = !single && tools.inter_ddt;
+    c.reduced_tx_part_set = tools.reduced_tx_part_set;
+    c.enable_cctx = !monochrome && tools.cctx;
+    c.enable_tcq = tools.tcq;
+    c.choose_tcq_per_frame = tools.tcq && !single;
+    c.enable_parity_hiding = (!tools.tcq || !single) && tools.parity_hiding;
+    (c.enable_avg_cdf, c.avg_cdf_type) = if single {
+        (true, 1)
+    } else {
+        (
+            tools.avg_cdf.is_some(),
+            u8::from(tools.avg_cdf.unwrap_or(false)),
+        )
+    };
+    c.separate_uv_delta_q = !monochrome && tools.plane_delta_q[1] != tools.plane_delta_q[2];
+    c.equal_ac_dc_q = !y;
     if y {
-        w.write_bits(ZERO_BASE_DELTA_Q, 5)?; // base_y_dc_delta_q
-        w.write_flag(true)?; // y_dc_delta_q_enabled
+        c.base_y_dc_delta_q = ZERO_BASE_DELTA_Q;
+        c.y_dc_delta_q_enabled = true;
     }
     if !monochrome {
-        if y {
-            w.write_bits(ZERO_BASE_DELTA_Q, 5)?; // base_uv_dc_delta_q
-            w.write_flag(uv)?; // uv_dc_delta_q_enabled
-        }
-        w.write_bits(ZERO_BASE_DELTA_Q, 5)?; // base_uv_ac_delta_q
-        w.write_flag(uv)?; // uv_ac_delta_q_enabled
+        c.base_uv_dc_delta_q = ZERO_BASE_DELTA_Q;
+        c.uv_dc_delta_q_enabled = y && uv;
+        c.base_uv_ac_delta_q = ZERO_BASE_DELTA_Q;
+        c.uv_ac_delta_q_enabled = uv;
     }
-    Ok(())
+    c
 }
 
 /// Builds the `OBU_CLOSED_LOOP_KEY` frame header for `seq` at `base_q_idx`.

@@ -1427,7 +1427,7 @@ fn ac_step_matches_candidates_and_all_zero_early_exit() {
     let mut scratch = TcqScratch::default();
     let coeffs = [19i32; 64];
     let mut levels = [7i32; 64];
-    let (eob, _) = tcq(
+    let (eob, coded) = tcq(
         crate::test_simd_backend(),
         &b,
         &coeffs,
@@ -1436,8 +1436,8 @@ fn ac_step_matches_candidates_and_all_zero_early_exit() {
         &mut levels,
     )
     .unwrap();
-    assert_eq!(eob, 0);
-    assert!(levels.iter().all(|&l| l == 0));
+    assert_eq!((eob, coded), (0, None));
+    assert!(levels.iter().all(|&l| l == 7));
 }
 
 #[test]

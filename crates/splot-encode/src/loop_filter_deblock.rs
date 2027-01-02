@@ -5,10 +5,10 @@
 //! visible SSE.
 
 use splot_core::headers::frame::FrameType;
-use splot_decode::codec_shared::filters::deblock::{DeblockFactsCache, DeblockPassScratch};
+use splot_decode::codec_shared::filters::deblock::DeblockFactsCache;
 
-use super::samples::SinglePlaneScratch;
-use super::{PLANES, Search, Stage, map_tiles};
+use super::samples::{DeblockTrialScratch, SinglePlaneScratch};
+use super::{Search, map_tiles};
 #[cfg(test)]
 use super::{record_trial, record_worker_trial};
 use crate::error::Result;
@@ -19,96 +19,83 @@ use crate::rd::{Bits, Lambda, RdCost};
 type DeblockJob = (usize, Option<i32>, Option<i32>);
 
 impl Search<'_> {
+    fn run_deblock_job(
+        &self,
+        facts: &DeblockFactsCache,
+        scratch: &mut DeblockTrialScratch,
+        job: DeblockJob,
+        cached_pass0: Option<&SinglePlaneScratch>,
+        need_y_v_sse: bool,
+    ) -> Result<(u64, u64)> {
+        #[cfg(test)]
+        {
+            record_worker_trial(self.trial_counts.as_ref(), |c| &c.deblock);
+            record_trial(self.trial_counts.as_ref(), |c| &c.deblock_total);
+        }
+        self.cancel.check()?;
+        self.frames.deblock_plane_job(
+            self.first_pass,
+            facts,
+            scratch,
+            job,
+            cached_pass0,
+            need_y_v_sse && job.0 == 0,
+        )
+    }
+
     /// Runs `jobs` (`(plane, pass0_delta, pass1_delta)`) in parallel over
-    /// `self.pool` using isolated per-worker scratch, returning `(pass0_sse,
-    /// final_sse)` per job.
+    /// `self.pool` using isolated per-worker scratch reused across jobs,
+    /// returning `(pass0_sse, final_sse)` per job.
     fn run_deblock_jobs(
         &self,
         facts: &DeblockFactsCache,
         jobs: Vec<DeblockJob>,
         cached_pass0: Option<&SinglePlaneScratch>,
+        need_y_v_sse: bool,
     ) -> Result<Vec<(u64, u64)>> {
-        map_tiles(self.pool, jobs, |(plane, pass0, pass1)| {
-            #[cfg(test)]
-            {
-                record_worker_trial(self.trial_counts.as_ref(), |c| &c.deblock);
-                record_trial(self.trial_counts.as_ref(), |c| &c.deblock_total);
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(pool) = self.pool else {
+            let mut scratch = self.frames.new_deblock_scratch();
+            let mut out = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                out.push(self.run_deblock_job(
+                    facts,
+                    &mut scratch,
+                    job,
+                    cached_pass0,
+                    need_y_v_sse,
+                )?);
             }
-            self.cancel.check()?;
-            let mut scratch = DeblockPassScratch::default();
-            let mut buf = self.frames.new_plane_scratch();
-            match (pass0, pass1) {
-                (Some(dv), Some(dh)) => {
-                    if let Some(yv) = cached_pass0 {
-                        let (sse, _) = self.frames.deblock_plane_sse(
-                            self.first_pass,
-                            facts,
-                            &mut scratch,
-                            &mut buf,
-                            plane,
-                            1,
-                            Some(yv),
-                            dh,
-                            false,
-                        )?;
-                        Ok((0, sse))
-                    } else {
-                        let (v_sse, yv) = self.frames.deblock_plane_sse(
-                            self.first_pass,
-                            facts,
-                            &mut scratch,
-                            &mut buf,
-                            plane,
-                            0,
-                            None,
-                            dv,
-                            true,
-                        )?;
-                        let (vh_sse, _) = self.frames.deblock_plane_sse(
-                            self.first_pass,
-                            facts,
-                            &mut scratch,
-                            &mut buf,
-                            plane,
-                            1,
-                            yv.as_ref(),
-                            dh,
-                            false,
-                        )?;
-                        Ok((v_sse, vh_sse))
-                    }
-                }
-                (Some(dv), None) => {
-                    let (v_sse, _) = self.frames.deblock_plane_sse(
-                        self.first_pass,
-                        facts,
-                        &mut scratch,
-                        &mut buf,
-                        plane,
-                        0,
-                        None,
-                        dv,
-                        false,
-                    )?;
-                    Ok((v_sse, v_sse))
-                }
-                (None, Some(dh)) => {
-                    let (h_sse, _) = self.frames.deblock_plane_sse(
-                        self.first_pass,
-                        facts,
-                        &mut scratch,
-                        &mut buf,
-                        plane,
-                        1,
-                        None,
-                        dh,
-                        false,
-                    )?;
-                    Ok((0, h_sse))
-                }
-                (None, None) => Ok((0, 0)),
+            return Ok(out);
+        };
+        let total = jobs.len();
+        let workers = pool.threads().get().min(total);
+        let mut batches: Vec<Vec<(usize, DeblockJob)>> = (0..workers)
+            .map(|_| Vec::with_capacity(total.div_ceil(workers)))
+            .collect();
+        for (idx, job) in jobs.into_iter().enumerate() {
+            batches[idx % workers].push((idx, job));
+        }
+        let parts = map_tiles(Some(pool), batches, |batch| {
+            let mut scratch = self.frames.new_deblock_scratch();
+            let mut part = Vec::with_capacity(batch.len());
+            for (idx, job) in batch {
+                part.push((
+                    idx,
+                    self.run_deblock_job(facts, &mut scratch, job, cached_pass0, need_y_v_sse)?,
+                ));
             }
-        })
+            Ok(part)
+        })?;
+        let mut out = vec![(0, 0); total];
+        for part in parts {
+            for (idx, res) in part {
+                out[idx] = res;
+            }
+        }
+        Ok(out)
     }
 
     /// Searches per-plane `apply_deblocking_filter`, `df_delta_q`, optional H/V
@@ -138,8 +125,7 @@ impl Search<'_> {
         } else {
             deblock_ladder(bits).take(levels).collect()
         };
-        let off_vec = self.frames.sse(Stage::Recon, &PLANES);
-        let off: [u64; 3] = core::array::from_fn(|plane| off_vec[plane]);
+        let off = self.frames.recon_sse();
         let fmt = self.info.pixel_format();
         let chroma_lambda = self.lambda.for_chroma(
             preset.chroma_lambda_pct,
@@ -147,6 +133,7 @@ impl Search<'_> {
             fmt.subsampling_y(),
         );
         let facts = self.frames.prepare_deblock(self.first_pass, false)?;
+        let need_y_v_sse = preset.deblock_luma_split && self.fast_level < 2;
 
         let plane_count = if chroma { 3 } else { 1 };
         let mut jobs = Vec::with_capacity(plane_count * initial_ladder.len());
@@ -155,14 +142,18 @@ impl Search<'_> {
                 jobs.push((plane, Some(d), Some(d)));
             }
         }
-        let results = self.run_deblock_jobs(&facts, jobs, None)?;
-        let mut y_v_sse = Vec::with_capacity(initial_ladder.len() + 4);
+        let results = self.run_deblock_jobs(&facts, jobs, None, need_y_v_sse)?;
+        let mut y_v_sse = Vec::with_capacity(if need_y_v_sse {
+            initial_ladder.len() + 4
+        } else {
+            0
+        });
         let mut ladder_deltas = initial_ladder.clone();
         let mut ladder_sse: Vec<[u64; 3]> = vec![[0; 3]; initial_ladder.len()];
         for (idx, &(v_sse, vh_sse)) in results.iter().enumerate() {
             let plane = idx / initial_ladder.len();
             let d_idx = idx % initial_ladder.len();
-            if plane == 0 {
+            if need_y_v_sse && plane == 0 {
                 y_v_sse.push((initial_ladder[d_idx], v_sse));
             }
             ladder_sse[d_idx][plane] = vh_sse;
@@ -207,14 +198,14 @@ impl Search<'_> {
                         ref_jobs.push((plane, Some(d), Some(d)));
                     }
                 }
-                let ref_res = self.run_deblock_jobs(&facts, ref_jobs, None)?;
+                let ref_res = self.run_deblock_jobs(&facts, ref_jobs, None, need_y_v_sse)?;
                 let base_idx = ladder_deltas.len();
                 ladder_deltas.extend(&refine_deltas);
                 ladder_sse.resize(ladder_deltas.len(), [0; 3]);
                 for (idx, &(v_sse, vh_sse)) in ref_res.iter().enumerate() {
                     let plane = idx / refine_deltas.len();
                     let d_idx = base_idx + (idx % refine_deltas.len());
-                    if plane == 0 {
+                    if need_y_v_sse && plane == 0 {
                         y_v_sse.push((refine_deltas[idx % refine_deltas.len()], v_sse));
                     }
                     ladder_sse[d_idx][plane] = vh_sse;
@@ -228,13 +219,12 @@ impl Search<'_> {
             }
         }
 
-        let ladder_vecs: Vec<Vec<u64>> = ladder_sse.iter().map(|s| s.to_vec()).collect();
         let (u_if_on, v_if_on) = if preset.deblock_rd {
             (
                 pick_chroma_rd(
                     &off,
                     &ladder_deltas,
-                    &ladder_vecs,
+                    &ladder_sse,
                     1,
                     chroma,
                     bits,
@@ -243,7 +233,7 @@ impl Search<'_> {
                 pick_chroma_rd(
                     &off,
                     &ladder_deltas,
-                    &ladder_vecs,
+                    &ladder_sse,
                     2,
                     chroma,
                     bits,
@@ -252,8 +242,8 @@ impl Search<'_> {
             )
         } else {
             (
-                pick_chroma_sse(&off, &ladder_deltas, &ladder_vecs, 1, chroma),
-                pick_chroma_sse(&off, &ladder_deltas, &ladder_vecs, 2, chroma),
+                pick_chroma_sse(&off, &ladder_deltas, &ladder_sse, 1, chroma),
+                pick_chroma_sse(&off, &ladder_deltas, &ladder_sse, 2, chroma),
             )
         };
 
@@ -261,7 +251,7 @@ impl Search<'_> {
             choose_deblock_planes_rd(
                 &off,
                 &ladder_deltas,
-                &ladder_vecs,
+                &ladder_sse,
                 (chroma, bits),
                 (self.lambda, chroma_lambda),
             )
@@ -331,7 +321,7 @@ impl Search<'_> {
                         let ref_d = refine_deblock_deltas(bv, bits, &tested);
                         if !ref_d.is_empty() {
                             let jobs = ref_d.iter().map(|&d| (0, Some(d), None)).collect();
-                            let res = self.run_deblock_jobs(&facts, jobs, None)?;
+                            let res = self.run_deblock_jobs(&facts, jobs, None, false)?;
                             for (&d, &(v_sse, _)) in ref_d.iter().zip(&res) {
                                 y_v_sse.push((d, v_sse));
                             }
@@ -351,7 +341,7 @@ impl Search<'_> {
                     .filter(|&d| d != planes[0])
                     .collect();
                 let jobs: Vec<DeblockJob> = v_cands.iter().map(|&d| (0, d, dh_fixed)).collect();
-                let res = self.run_deblock_jobs(&facts, jobs, None)?;
+                let res = self.run_deblock_jobs(&facts, jobs, None, false)?;
                 let mut evals: Vec<(Option<i32>, u64)> = v_cands
                     .drain(..)
                     .zip(res.into_iter().map(|r| r.1))
@@ -369,7 +359,7 @@ impl Search<'_> {
                     let ref_d = refine_deblock_deltas(bv, bits, &tested);
                     if !ref_d.is_empty() {
                         let jobs = ref_d.iter().map(|&d| (0, Some(d), dh_fixed)).collect();
-                        let res = self.run_deblock_jobs(&facts, jobs, None)?;
+                        let res = self.run_deblock_jobs(&facts, jobs, None, false)?;
                         for (&d, &(_, s)) in ref_d.iter().zip(&res) {
                             evals.push((Some(d), s));
                         }
@@ -385,19 +375,9 @@ impl Search<'_> {
 
             let dv_fixed = planes[0];
             if let Some(dv) = dv_fixed {
-                let mut local_scratch = DeblockPassScratch::default();
-                let mut local_buf = self.frames.new_plane_scratch();
-                let (yv_only_sse, cached_yv) = self.frames.deblock_plane_sse(
-                    self.first_pass,
-                    &facts,
-                    &mut local_scratch,
-                    &mut local_buf,
-                    0,
-                    0,
-                    None,
-                    dv,
-                    true,
-                )?;
+                let (yv_only_sse, cached_yv) =
+                    self.frames
+                        .cache_deblock_pass0(self.first_pass, &facts, 0, dv, true)?;
                 let (cand, sse, cost) = score_planes(yv_only_sse, [Some(dv), None, None, None]);
                 if cost < best_cost {
                     (planes, plane_sse, best_cost) = (cand, sse, cost);
@@ -409,7 +389,7 @@ impl Search<'_> {
                     .collect();
                 let jobs: Vec<DeblockJob> =
                     h_cands.iter().map(|&d| (0, Some(dv), Some(d))).collect();
-                let res = self.run_deblock_jobs(&facts, jobs, cached_yv.as_ref())?;
+                let res = self.run_deblock_jobs(&facts, jobs, cached_yv.as_ref(), false)?;
                 let mut evals: Vec<(i32, u64)> = h_cands
                     .into_iter()
                     .zip(res.into_iter().map(|r| r.1))
@@ -430,7 +410,7 @@ impl Search<'_> {
                     let ref_d = refine_deblock_deltas(bh, bits, &tested);
                     if !ref_d.is_empty() {
                         let jobs = ref_d.iter().map(|&d| (0, Some(dv), Some(d))).collect();
-                        let res = self.run_deblock_jobs(&facts, jobs, cached_yv.as_ref())?;
+                        let res = self.run_deblock_jobs(&facts, jobs, cached_yv.as_ref(), false)?;
                         for (&d, &(_, s)) in ref_d.iter().zip(&res) {
                             evals.push((d, s));
                         }
@@ -450,7 +430,7 @@ impl Search<'_> {
                     .filter(|&d| Some(d) != planes[1])
                     .collect();
                 let jobs: Vec<DeblockJob> = h_cands.iter().map(|&d| (0, None, Some(d))).collect();
-                let res = self.run_deblock_jobs(&facts, jobs, None)?;
+                let res = self.run_deblock_jobs(&facts, jobs, None, false)?;
                 let mut evals: Vec<(i32, u64)> = h_cands
                     .into_iter()
                     .zip(res.into_iter().map(|r| r.1))
@@ -471,7 +451,7 @@ impl Search<'_> {
                     let ref_d = refine_deblock_deltas(bh, bits, &tested);
                     if !ref_d.is_empty() {
                         let jobs = ref_d.iter().map(|&d| (0, None, Some(d))).collect();
-                        let res = self.run_deblock_jobs(&facts, jobs, None)?;
+                        let res = self.run_deblock_jobs(&facts, jobs, None, false)?;
                         for (&d, &(_, s)) in ref_d.iter().zip(&res) {
                             evals.push((d, s));
                         }
@@ -507,7 +487,7 @@ impl Search<'_> {
                 if let Some(d0) = planes[0] {
                     let cands = clamp_shifts(d0);
                     let jobs = cands.iter().map(|&d| (0, Some(d), Some(d))).collect();
-                    let res = self.run_deblock_jobs(&facts_sub, jobs, None)?;
+                    let res = self.run_deblock_jobs(&facts_sub, jobs, None, false)?;
                     if let Some((best_d, best_s)) = cands
                         .into_iter()
                         .zip(res.into_iter().map(|r| r.1))
@@ -534,7 +514,7 @@ impl Search<'_> {
                 if let Some(d0) = planes[0] {
                     let cands = clamp_shifts(d0);
                     let jobs = cands.iter().map(|&d| (0, Some(d), planes[1])).collect();
-                    let res = self.run_deblock_jobs(&facts_sub, jobs, None)?;
+                    let res = self.run_deblock_jobs(&facts_sub, jobs, None, false)?;
                     if let Some((best_d, best_s)) = cands
                         .into_iter()
                         .zip(res.into_iter().map(|r| r.1))
@@ -559,26 +539,14 @@ impl Search<'_> {
                 if let Some(d1) = planes[1] {
                     let cands = clamp_shifts(d1);
                     let cached_yv = if let Some(dv) = sub_planes[0] {
-                        let mut scratch = DeblockPassScratch::default();
-                        let mut buf = self.frames.new_plane_scratch();
                         self.frames
-                            .deblock_plane_sse(
-                                self.first_pass,
-                                &facts_sub,
-                                &mut scratch,
-                                &mut buf,
-                                0,
-                                0,
-                                None,
-                                dv,
-                                true,
-                            )?
+                            .cache_deblock_pass0(self.first_pass, &facts_sub, 0, dv, false)?
                             .1
                     } else {
                         None
                     };
                     let jobs = cands.iter().map(|&d| (0, sub_planes[0], Some(d))).collect();
-                    let res = self.run_deblock_jobs(&facts_sub, jobs, cached_yv.as_ref())?;
+                    let res = self.run_deblock_jobs(&facts_sub, jobs, cached_yv.as_ref(), false)?;
                     if let Some((best_d, best_s)) = cands
                         .into_iter()
                         .zip(res.into_iter().map(|r| r.1))
@@ -605,7 +573,7 @@ impl Search<'_> {
                 if let Some(dc) = planes[p + 1] {
                     let cands = clamp_shifts(dc);
                     let jobs = cands.iter().map(|&d| (p, Some(d), Some(d))).collect();
-                    let res = self.run_deblock_jobs(&facts_sub, jobs, None)?;
+                    let res = self.run_deblock_jobs(&facts_sub, jobs, None, false)?;
                     if let Some((best_d, best_s)) = cands
                         .into_iter()
                         .zip(res.into_iter().map(|r| r.1))
@@ -701,7 +669,7 @@ fn frame_deblock_cost(
 fn pick_chroma_rd(
     off: &[u64; 3],
     ladder: &[i32],
-    ladder_sse: &[Vec<u64>],
+    ladder_sse: &[[u64; 3]],
     plane: usize,
     has_chroma: bool,
     bits: u32,
@@ -719,9 +687,10 @@ fn pick_chroma_rd(
     };
     let mut best = (rd(off[plane], 0), None, off[plane]);
     for (&d, sse) in ladder.iter().zip(ladder_sse) {
-        let cost = rd(sse[plane], 1 + if d == 0 { 0 } else { bits });
+        let s = sse[plane];
+        let cost = rd(s, 1 + if d == 0 { 0 } else { bits });
         if cost < best.0 {
-            best = (cost, Some(d), sse[plane]);
+            best = (cost, Some(d), s);
         }
     }
     (best.1, best.2)
@@ -730,7 +699,7 @@ fn pick_chroma_rd(
 fn pick_chroma_sse(
     off: &[u64; 3],
     ladder: &[i32],
-    ladder_sse: &[Vec<u64>],
+    ladder_sse: &[[u64; 3]],
     plane: usize,
     has_chroma: bool,
 ) -> (Option<i32>, u64) {
@@ -801,7 +770,7 @@ pub(super) fn deblocking_header_bits(planes: [Option<i32>; 4], has_chroma: bool,
 pub(super) fn choose_deblock_planes_rd(
     off: &[u64; 3],
     ladder: &[i32],
-    ladder_sse: &[Vec<u64>],
+    ladder_sse: &[[u64; 3]],
     (has_chroma, bits): (bool, u32),
     (luma_lambda, chroma_lambda): (Lambda, Lambda),
 ) -> ([Option<i32>; 4], [u64; 3]) {

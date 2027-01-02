@@ -53,6 +53,13 @@ pub(super) const PLANES: [Region; 3] = [(0, WHOLE), (1, WHOLE), (2, WHOLE)];
 /// Single-plane sample buffer for isolated deblocking trials.
 pub(super) type SinglePlaneScratch = ByDepth<Vec<u8>, Vec<u16>>;
 
+/// Reusable per-worker scratch for isolated deblocking trials.
+pub(super) struct DeblockTrialScratch {
+    pass: DeblockPassScratch,
+    plane_buf: SinglePlaneScratch,
+    live: Vec<bool>,
+}
+
 /// The rectangles of a plane that a restored frame takes from `frame`.
 pub(super) struct RestoredPart<'a> {
     pub(super) frame: &'a ReconFrame,
@@ -185,61 +192,81 @@ impl<'a> FilterFrames<'a> {
         })
     }
 
-    /// Single-plane scratch buffer matching the video's sample depth.
-    pub(super) fn new_plane_scratch(&self) -> SinglePlaneScratch {
-        match self {
-            Self::Eight(_) => ByDepth::Eight(Vec::new()),
-            Self::Ten(_) => ByDepth::Ten(Vec::new()),
+    /// Reusable scratch for isolated deblocking trials matching the video's sample depth.
+    pub(super) fn new_deblock_scratch(&self) -> DeblockTrialScratch {
+        DeblockTrialScratch {
+            pass: DeblockPassScratch::default(),
+            plane_buf: match self {
+                Self::Eight(_) => ByDepth::Eight(Vec::new()),
+                Self::Ten(_) => ByDepth::Ten(Vec::new()),
+            },
+            live: Vec::new(),
         }
     }
 
-    /// Runs one deblocking pass (`0` vertical, `1` horizontal) on `plane`,
-    /// returning visible-region SSE and optionally keeping the filtered buffer.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "single-plane deblock trial inputs and optional state cache"
-    )]
-    pub(super) fn deblock_plane_sse(
+    /// Runs a single-plane deblocking job (`(plane, pass0_delta, pass1_delta)`),
+    /// returning `(pass0_sse, final_sse)` and running pass 1 in-place when
+    /// `cached_pass0` is `None`.
+    pub(super) fn deblock_plane_job(
         &self,
         core: &FrameHeaderCore,
         facts: &DeblockFactsCache,
-        scratch: &mut DeblockPassScratch,
-        plane_buf: &mut SinglePlaneScratch,
+        scratch: &mut DeblockTrialScratch,
+        job: (usize, Option<i32>, Option<i32>),
+        cached_pass0: Option<&SinglePlaneScratch>,
+        need_v_sse: bool,
+    ) -> Result<(u64, u64)> {
+        let input = match cached_pass0 {
+            Some(ByDepth::Eight(v)) => ByDepth::Eight(Some(v.as_slice())),
+            Some(ByDepth::Ten(v)) => ByDepth::Ten(Some(v.as_slice())),
+            None => match self {
+                Self::Eight(_) => ByDepth::Eight(None),
+                Self::Ten(_) => ByDepth::Ten(None),
+            },
+        };
+        let triple = self
+            .as_ref()
+            .zip(scratch.plane_buf.as_mut())
+            .and_then(|pair| pair.zip(input))
+            .map_err(coding("deblock plane buffer"))?;
+        by_depth!(triple, ((f, buf), input) => {
+            f.deblock_plane_job(
+                core,
+                facts,
+                (&mut scratch.pass, buf, &mut scratch.live),
+                job,
+                input,
+                need_v_sse,
+            )
+        })
+    }
+
+    /// Runs pass 0 (vertical) on `plane`, returning optional visible SSE and
+    /// the filtered plane buffer for reuse across horizontal-pass trials.
+    pub(super) fn cache_deblock_pass0(
+        &self,
+        core: &FrameHeaderCore,
+        facts: &DeblockFactsCache,
         plane: usize,
-        pass: usize,
-        input: Option<&SinglePlaneScratch>,
         df_delta_q: i32,
-        keep: bool,
+        measure_sse: bool,
     ) -> Result<(u64, Option<SinglePlaneScratch>)> {
-        match (self, plane_buf) {
-            (Self::Eight(frames), ByDepth::Eight(buf)) => {
-                let input = match input {
-                    Some(ByDepth::Eight(v)) => Some(v.as_slice()),
-                    Some(ByDepth::Ten(_)) => {
-                        return Err(coding("deblock plane buffer")(MixedDepths));
-                    }
-                    None => None,
-                };
-                let (sse, kept) = frames.deblock_plane_sse(
-                    core, facts, scratch, buf, plane, pass, input, df_delta_q, keep,
-                )?;
-                Ok((sse, kept.map(ByDepth::Eight)))
-            }
-            (Self::Ten(frames), ByDepth::Ten(buf)) => {
-                let input = match input {
-                    Some(ByDepth::Ten(v)) => Some(v.as_slice()),
-                    Some(ByDepth::Eight(_)) => {
-                        return Err(coding("deblock plane buffer")(MixedDepths));
-                    }
-                    None => None,
-                };
-                let (sse, kept) = frames.deblock_plane_sse(
-                    core, facts, scratch, buf, plane, pass, input, df_delta_q, keep,
-                )?;
-                Ok((sse, kept.map(ByDepth::Ten)))
-            }
-            _ => Err(coding("deblock plane buffer")(MixedDepths)),
-        }
+        let mut scratch = self.new_deblock_scratch();
+        let pair = self
+            .as_ref()
+            .zip(scratch.plane_buf.as_mut())
+            .map_err(coding("deblock plane buffer"))?;
+        let (sse, ok) = by_depth!(pair, (f, buf) => {
+            f.cache_deblock_pass0(
+                core,
+                facts,
+                (&mut scratch.pass, buf, &mut scratch.live),
+                plane,
+                df_delta_q,
+                measure_sse,
+            )?
+        });
+        Ok((sse, ok.then_some(scratch.plane_buf)))
     }
 
     /// Precomputes immutable § 7.17 deblocking facts for this frame.
@@ -275,6 +302,7 @@ impl<'a> FilterFrames<'a> {
         pub(super) fn has(&self, stage: Stage) -> bool;
         pub(super) fn drop_after(&mut self, stage: Stage);
         pub(super) fn sse(&self, stage: Stage, regions: &[Region]) -> Vec<u64>;
+        pub(super) fn recon_sse(&self) -> [u64; 3];
         pub(super) fn advance(
             &mut self,
             steps: (Stage, Stage),
@@ -362,7 +390,10 @@ impl<T: CodecSample> Frames<'_, T> {
     /// Keeps `frame` as the one `stage` left.
     fn keep(&mut self, stage: Stage, frame: DecodedFrame<T>) {
         match stage {
-            Stage::Recon => self.recon = frame,
+            Stage::Recon => {
+                self.recon = frame;
+                self.recon_sse = [const { std::sync::OnceLock::new() }; 3];
+            }
             _ => self.kept[stage as usize - 1] = Some(frame),
         }
     }
@@ -400,33 +431,21 @@ impl<T: CodecSample> Frames<'_, T> {
             .map_err(coding("deblock facts"))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "single-plane deblock trial inputs and optional state cache"
-    )]
-    fn deblock_plane_sse(
-        &self,
-        core: &FrameHeaderCore,
-        facts: &DeblockFactsCache,
-        scratch: &mut DeblockPassScratch,
-        plane_buf: &mut Vec<T>,
-        plane: usize,
-        pass: usize,
-        input: Option<&[T]>,
-        df_delta_q: i32,
-        keep: bool,
-    ) -> Result<(u64, Option<Vec<T>>)> {
-        let (Some(source), Some(recon_plane)) = (
-            self.source.get(plane).copied().flatten(),
-            PLANE_IDS.get(plane).and_then(|&id| self.recon.plane(id)),
-        ) else {
-            return Ok((0, None));
-        };
-        let backend = self.backend.ok_or(Error::Unsupported {
-            what: "SIMD backend",
-        })?;
-        let info = self.recon.info();
-        let (pixel_format, bit_depth) = (info.pixel_format(), info.bit_depth());
+    fn recon_sse(&self) -> [u64; 3] {
+        core::array::from_fn(|plane| {
+            let (Some(source), Some(recon_plane)) = (
+                self.source.get(plane).copied().flatten(),
+                PLANE_IDS.get(plane).and_then(|&id| self.recon.plane(id)),
+            ) else {
+                return 0;
+            };
+            *self.recon_sse[plane]
+                .get_or_init(|| plane_sse(self.backend, source, recon_plane, WHOLE))
+        })
+    }
+
+    fn deblock_geometry(&self, facts: &DeblockFactsCache, plane: usize) -> (usize, usize, usize) {
+        let pixel_format = self.recon.info().pixel_format();
         let (sub_x, sub_y) = if plane == 0 {
             (0, 0)
         } else {
@@ -437,7 +456,15 @@ impl<T: CodecSample> Frames<'_, T> {
         };
         let (mi_rows, mi_cols) = facts.mi_size();
         let (storage_w, storage_h) = ((mi_cols * 4) >> sub_x, (mi_rows * 4) >> sub_y);
-        let stride = storage_w.max(16);
+        (storage_w, storage_h, storage_w.max(16))
+    }
+
+    fn stage_deblock_plane(
+        recon_plane: &Plane<T>,
+        input: Option<&[T]>,
+        (storage_w, storage_h, stride): (usize, usize, usize),
+        plane_buf: &mut Vec<T>,
+    ) -> Result<()> {
         let len = stride * storage_h;
         plane_buf.resize(len, T::default());
         if let Some(cached) = input {
@@ -462,8 +489,90 @@ impl<T: CodecSample> Frames<'_, T> {
                 dst_row.copy_from_slice(src_row); // splot-copy-ok: stage single-plane deblock trial buffer
             }
         }
+        Ok(())
+    }
+
+    fn deblock_full_buf_sse(
+        &self,
+        source: PlaneSlice<'_, T>,
+        plane_buf: &[T],
+        stride: usize,
+    ) -> u64 {
+        let (vis_w, vis_h) = (source.width(), source.height());
+        sse_rows(
+            self.backend,
+            (0..vis_h).map(|y| {
+                let coded = &plane_buf[y * stride..y * stride + vis_w];
+                let original = source.row(y).get(..vis_w).unwrap_or(&[]);
+                (coded, original)
+            }),
+        )
+    }
+
+    fn deblock_single_pass_sse(
+        &self,
+        (source, recon_plane): (PlaneSlice<'_, T>, &Plane<T>),
+        (plane_buf, stride): (&[T], usize),
+        (plane, pass): (usize, usize),
+        live: &[bool],
+    ) -> u64 {
+        let base_sse = *self.recon_sse[plane]
+            .get_or_init(|| plane_sse(self.backend, source, recon_plane, WHOLE));
+        let (vis_w, vis_h) = (source.width(), source.height());
+        match (live.iter().position(|&b| b), live.iter().rposition(|&b| b)) {
+            (None, _) | (_, None) => base_sse,
+            (Some(first), Some(last)) => {
+                let (x0, x1, y0, y1) = if pass == 0 {
+                    (
+                        (first * 4).saturating_sub(8).min(vis_w),
+                        (last * 4 + 8).min(vis_w),
+                        0,
+                        vis_h,
+                    )
+                } else {
+                    (
+                        0,
+                        vis_w,
+                        ((1 + first) * 4).saturating_sub(8).min(vis_h),
+                        ((1 + last) * 4 + 8).min(vis_h),
+                    )
+                };
+                if (x1 - x0) * (y1 - y0) * 2 < vis_w * vis_h {
+                    let band_new = sse_rows(
+                        self.backend,
+                        (y0..y1).map(|y| {
+                            let coded = &plane_buf[y * stride + x0..y * stride + x1];
+                            let original = source.row(y).get(x0..x1).unwrap_or(&[]);
+                            (coded, original)
+                        }),
+                    );
+                    let band_old = plane_sse(
+                        self.backend,
+                        source,
+                        recon_plane,
+                        (x0, y0, x1 - x0, y1 - y0),
+                    );
+                    base_sse.saturating_sub(band_old) + band_new
+                } else {
+                    self.deblock_full_buf_sse(source, plane_buf, stride)
+                }
+            }
+        }
+    }
+
+    fn run_deblock_pass(
+        &self,
+        core: &FrameHeaderCore,
+        facts: &DeblockFactsCache,
+        (scratch, plane_buf, live): (&mut DeblockPassScratch, &mut [T], &mut Vec<bool>),
+        (plane, pass, df_delta_q): (usize, usize, i32),
+        (storage_w, storage_h, stride): (usize, usize, usize),
+    ) -> Result<()> {
+        let backend = self.backend.ok_or(Error::Unsupported {
+            what: "SIMD backend",
+        })?;
+        let info = self.recon.info();
         let quant_delta = deblock_quant_deltas(self.seq, core).ac_delta(plane);
-        let mut live = Vec::new();
         T::deblock_plane_pass(
             backend,
             facts,
@@ -473,75 +582,143 @@ impl<T: CodecSample> Frames<'_, T> {
                 pass,
                 df_delta_q,
                 quant_delta,
-                bit_depth,
-                pixel_format,
+                info.bit_depth(),
+                info.pixel_format(),
             ),
             (plane_buf, stride, storage_w, storage_h),
-            &mut live,
+            live,
         )
-        .map_err(coding("deblock plane pass"))?;
-        let kept = keep.then(|| plane_buf.clone()); // splot-copy-ok: cache vertical-pass luma deblock state
-        let (vis_w, vis_h) = (source.width(), source.height());
-        let sse = if input.is_none() {
-            let base_sse = *self.recon_sse[plane]
-                .get_or_init(|| plane_sse(self.backend, source, recon_plane, WHOLE));
-            match (live.iter().position(|&b| b), live.iter().rposition(|&b| b)) {
-                (None, _) | (_, None) => base_sse,
-                (Some(first), Some(last)) => {
-                    let (x0, x1, y0, y1) = if pass == 0 {
-                        (
-                            (first * 4).saturating_sub(8).min(vis_w),
-                            (last * 4 + 8).min(vis_w),
-                            0,
-                            vis_h,
+        .map_err(coding("deblock plane pass"))
+    }
+
+    fn deblock_plane_job(
+        &self,
+        core: &FrameHeaderCore,
+        facts: &DeblockFactsCache,
+        (scratch, plane_buf, live): (&mut DeblockPassScratch, &mut Vec<T>, &mut Vec<bool>),
+        (plane, pass0, pass1): (usize, Option<i32>, Option<i32>),
+        cached_pass0: Option<&[T]>,
+        need_v_sse: bool,
+    ) -> Result<(u64, u64)> {
+        let (Some(source), Some(recon_plane)) = (
+            self.source.get(plane).copied().flatten(),
+            PLANE_IDS.get(plane).and_then(|&id| self.recon.plane(id)),
+        ) else {
+            return Ok((0, 0));
+        };
+        let geom @ (_, _, stride) = self.deblock_geometry(facts, plane);
+        match (pass0, pass1) {
+            (Some(dv), Some(dh)) => {
+                if let Some(cached) = cached_pass0 {
+                    Self::stage_deblock_plane(recon_plane, Some(cached), geom, plane_buf)?;
+                    self.run_deblock_pass(
+                        core,
+                        facts,
+                        (scratch, plane_buf, live),
+                        (plane, 1, dh),
+                        geom,
+                    )?;
+                    Ok((0, self.deblock_full_buf_sse(source, plane_buf, stride)))
+                } else {
+                    Self::stage_deblock_plane(recon_plane, None, geom, plane_buf)?;
+                    self.run_deblock_pass(
+                        core,
+                        facts,
+                        (scratch, plane_buf, live),
+                        (plane, 0, dv),
+                        geom,
+                    )?;
+                    let pass0_live = live.iter().any(|&b| b);
+                    let v_sse = if need_v_sse {
+                        self.deblock_single_pass_sse(
+                            (source, recon_plane),
+                            (plane_buf, stride),
+                            (plane, 0),
+                            live,
                         )
                     } else {
-                        (
-                            0,
-                            vis_w,
-                            ((1 + first) * 4).saturating_sub(8).min(vis_h),
-                            ((1 + last) * 4 + 8).min(vis_h),
-                        )
+                        0
                     };
-                    if (x1 - x0) * (y1 - y0) * 2 < vis_w * vis_h {
-                        let band_new = sse_rows(
-                            self.backend,
-                            (y0..y1).map(|y| {
-                                let coded = &plane_buf[y * stride + x0..y * stride + x1];
-                                let original = source.row(y).get(x0..x1).unwrap_or(&[]);
-                                (coded, original)
-                            }),
-                        );
-                        let band_old = plane_sse(
-                            self.backend,
-                            source,
-                            recon_plane,
-                            (x0, y0, x1 - x0, y1 - y0),
-                        );
-                        base_sse.saturating_sub(band_old) + band_new
-                    } else {
-                        sse_rows(
-                            self.backend,
-                            (0..vis_h).map(|y| {
-                                let coded = &plane_buf[y * stride..y * stride + vis_w];
-                                let original = source.row(y).get(..vis_w).unwrap_or(&[]);
-                                (coded, original)
-                            }),
+                    self.run_deblock_pass(
+                        core,
+                        facts,
+                        (scratch, plane_buf, live),
+                        (plane, 1, dh),
+                        geom,
+                    )?;
+                    let pass1_live = live.iter().any(|&b| b);
+                    let vh_sse = if !pass0_live {
+                        self.deblock_single_pass_sse(
+                            (source, recon_plane),
+                            (plane_buf, stride),
+                            (plane, 1),
+                            live,
                         )
-                    }
+                    } else if !pass1_live && need_v_sse {
+                        v_sse
+                    } else {
+                        self.deblock_full_buf_sse(source, plane_buf, stride)
+                    };
+                    Ok((v_sse, vh_sse))
                 }
             }
-        } else {
-            sse_rows(
-                self.backend,
-                (0..vis_h).map(|y| {
-                    let coded = &plane_buf[y * stride..y * stride + vis_w];
-                    let original = source.row(y).get(..vis_w).unwrap_or(&[]);
-                    (coded, original)
-                }),
-            )
+            (Some(delta), None) | (None, Some(delta)) => {
+                let pass = usize::from(pass0.is_none());
+                Self::stage_deblock_plane(recon_plane, None, geom, plane_buf)?;
+                self.run_deblock_pass(
+                    core,
+                    facts,
+                    (scratch, plane_buf, live),
+                    (plane, pass, delta),
+                    geom,
+                )?;
+                let sse = self.deblock_single_pass_sse(
+                    (source, recon_plane),
+                    (plane_buf, stride),
+                    (plane, pass),
+                    live,
+                );
+                Ok((if pass == 0 { sse } else { 0 }, sse))
+            }
+            (None, None) => Ok((0, 0)),
+        }
+    }
+
+    fn cache_deblock_pass0(
+        &self,
+        core: &FrameHeaderCore,
+        facts: &DeblockFactsCache,
+        (scratch, plane_buf, live): (&mut DeblockPassScratch, &mut Vec<T>, &mut Vec<bool>),
+        plane: usize,
+        df_delta_q: i32,
+        measure_sse: bool,
+    ) -> Result<(u64, bool)> {
+        let (Some(source), Some(recon_plane)) = (
+            self.source.get(plane).copied().flatten(),
+            PLANE_IDS.get(plane).and_then(|&id| self.recon.plane(id)),
+        ) else {
+            return Ok((0, false));
         };
-        Ok((sse, kept))
+        let geom @ (_, _, stride) = self.deblock_geometry(facts, plane);
+        Self::stage_deblock_plane(recon_plane, None, geom, plane_buf)?;
+        self.run_deblock_pass(
+            core,
+            facts,
+            (scratch, plane_buf, live),
+            (plane, 0, df_delta_q),
+            geom,
+        )?;
+        let sse = if measure_sse {
+            self.deblock_single_pass_sse(
+                (source, recon_plane),
+                (plane_buf, stride),
+                (plane, 0),
+                live,
+            )
+        } else {
+            0
+        };
+        Ok((sse, true))
     }
 
     /// The squared error of the frame `stage` left over the visible part of
@@ -1086,24 +1263,17 @@ pub(super) mod tests {
             let case = build_case(spec);
             assert_eq!(case.recorder.has_sub_pu_edges(), spec.sub_pu, "case {idx}");
             let frames = make_filter_frames(&case);
+            assert_eq!(
+                frames.recon_sse().to_vec(),
+                frames.sse(Stage::Recon, &PLANES)
+            );
             let facts = frames.prepare_deblock(&case.core, spec.sub_pu).unwrap();
-            let mut scratch = DeblockPassScratch::default();
-            let mut buf = frames.new_plane_scratch();
+            let mut scratch = frames.new_deblock_scratch();
 
             let mut oracle_core = case.core.clone();
             let (dv, dh) = (3, -5);
             let (yv_sse, yv) = frames
-                .deblock_plane_sse(
-                    &case.core,
-                    &facts,
-                    &mut scratch,
-                    &mut buf,
-                    0,
-                    0,
-                    None,
-                    dv,
-                    true,
-                )
+                .cache_deblock_pass0(&case.core, &facts, 0, dv, true)
                 .unwrap();
             oracle_core.deblocking_filter_params = Some(DeblockingFilterParams {
                 allow_df_sub_pu: spec.sub_pu,
@@ -1117,17 +1287,24 @@ pub(super) mod tests {
                 "case {idx} Y V-only"
             );
 
-            let (yvh_sse, _) = frames
-                .deblock_plane_sse(
+            let (_, yvh_sse) = frames
+                .deblock_plane_job(
                     &case.core,
                     &facts,
                     &mut scratch,
-                    &mut buf,
-                    0,
-                    1,
+                    (0, Some(dv), Some(dh)),
                     yv.as_ref(),
-                    dh,
                     false,
+                )
+                .unwrap();
+            let (yv_inplace, yvh_inplace) = frames
+                .deblock_plane_job(
+                    &case.core,
+                    &facts,
+                    &mut scratch,
+                    (0, Some(dv), Some(dh)),
+                    None,
+                    true,
                 )
                 .unwrap();
             oracle_core.deblocking_filter_params = Some(DeblockingFilterParams {
@@ -1136,22 +1313,18 @@ pub(super) mod tests {
                 df_delta_q_present: [true; 4],
                 df_delta_q: [dv, dh, 0, 0],
             });
-            assert_eq!(
-                yvh_sse,
-                run_full_frame_sse(&case, &oracle_core, &[])[0],
-                "case {idx} Y V+H"
-            );
+            let expected_yvh = run_full_frame_sse(&case, &oracle_core, &[])[0];
+            assert_eq!(yvh_sse, expected_yvh, "case {idx} Y V+H cached");
+            assert_eq!(yv_inplace, yv_sse, "case {idx} Y V in-place");
+            assert_eq!(yvh_inplace, expected_yvh, "case {idx} Y V+H in-place");
 
-            let (yh_sse, _) = frames
-                .deblock_plane_sse(
+            let (_, yh_sse) = frames
+                .deblock_plane_job(
                     &case.core,
                     &facts,
                     &mut scratch,
-                    &mut buf,
-                    0,
-                    1,
+                    (0, None, Some(dh)),
                     None,
-                    dh,
                     false,
                 )
                 .unwrap();
@@ -1169,29 +1342,13 @@ pub(super) mod tests {
 
             if spec.chroma != ChromaFormatIdc::Monochrome {
                 for (plane, dc) in [(1usize, -4), (2usize, 3)] {
-                    let (_, cv) = frames
-                        .deblock_plane_sse(
+                    let (_, cvh_sse) = frames
+                        .deblock_plane_job(
                             &case.core,
                             &facts,
                             &mut scratch,
-                            &mut buf,
-                            plane,
-                            0,
+                            (plane, Some(dc), Some(dc)),
                             None,
-                            dc,
-                            true,
-                        )
-                        .unwrap();
-                    let (cvh_sse, _) = frames
-                        .deblock_plane_sse(
-                            &case.core,
-                            &facts,
-                            &mut scratch,
-                            &mut buf,
-                            plane,
-                            1,
-                            cv.as_ref(),
-                            dc,
                             false,
                         )
                         .unwrap();

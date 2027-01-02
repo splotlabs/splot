@@ -90,17 +90,29 @@ impl IntraTileSyntax {
 }
 
 impl FrameStart {
-    /// A copy of the `ccso_blk` CDF row of `plane` for context `ctx` that
-    /// every tile of the frame starts from (§ 5.20.10.2).
+    /// Copies of the `ccso_blk` CDF rows of `0..planes` across all four
+    /// contexts that every tile of the frame starts from (§ 5.20.10.2).
     ///
     /// # Errors
-    /// Returns [`EncoderSyntaxError::Rule`] for an invalid plane or context.
-    pub fn ccso_blk_cdf(&self, plane: usize, ctx: usize) -> Result<Vec<u16>> {
+    /// Returns [`EncoderSyntaxError::Rule`] for an invalid plane or context,
+    /// or [`EncoderSyntaxError::Unsupported`] for an unexpected row length.
+    pub fn ccso_blk_cdfs(&self, planes: usize) -> Result<Vec<[[u16; 3]; 4]>> {
         let mut cdfs = self.cdfs.tile_copy();
-        let row = cdfs
-            .row_mut(TileCdfSelector::CcsoBlk { plane, ctx })
-            .map_err(rule("CDF row"))?;
-        Ok(row.to_vec())
+        let mut out = Vec::with_capacity(planes);
+        for plane in 0..planes {
+            let mut rows = [[0u16; 3]; 4];
+            for (ctx, dst) in rows.iter_mut().enumerate() {
+                let row = cdfs
+                    .row_mut(TileCdfSelector::CcsoBlk { plane, ctx })
+                    .map_err(rule("CDF row"))?;
+                let slice: &[u16; 3] = (&*row).try_into().map_err(|_| {
+                    EncoderSyntaxError::Unsupported("unexpected ccso_blk CDF row length")
+                })?;
+                *dst = *slice;
+            }
+            out.push(rows);
+        }
+        Ok(out)
     }
 }
 
@@ -284,6 +296,14 @@ impl CcsoBlockMap {
         self.state
             .set_block_value(plane, unit.0, unit.1, u8::from(on))
             .map_err(rule("ccso_blk"))
+    }
+
+    /// Resets every `ccso_blk` cell of `plane` in this tile back to its
+    /// initial value (`0`) so the map can be reused across search candidates.
+    pub fn clear_plane(&mut self, plane: usize) {
+        for (row, col) in self.state.window.units() {
+            let _ = self.state.set_block_value(plane, row, col, 0);
+        }
     }
 }
 

@@ -246,15 +246,12 @@ fn chroma_options(
         .collect()
 }
 
-/// The options of the units `large` of the same planes with units `ratio(plane)` times
-/// as large: the sums of those of the `coded` units that each covers. The last unit of a
-/// row or a column takes a rest below half a unit (§ 5.20.10.4), so no unit of `coded` is
-/// in two of `large`.
-fn merged_options(
-    (coded, options): (&[CodedUnit], &Options),
+fn for_each_parent_unit(
+    coded: &[CodedUnit],
     large: &[CodedUnit],
     ratio: impl Fn(usize) -> usize,
-) -> Options {
+    mut f: impl FnMut(usize, usize),
+) {
     let mut last = [(0, 0); 3];
     for (_, unit) in large {
         let last = &mut last[unit.plane];
@@ -267,22 +264,36 @@ fn merged_options(
     for (index, (_, unit)) in large.iter().enumerate() {
         at[place(unit.plane, unit.row, unit.col)] = index;
     }
-    let mut merged = vec![Vec::new(); large.len()];
-    for ((_, unit), options) in coded.iter().zip(options) {
+    for (child, (_, unit)) in coded.iter().enumerate() {
         let (ratio, last) = (ratio(unit.plane), last[unit.plane]);
         let (row, col) = (
             (unit.row / ratio).min(last.0),
             (unit.col / ratio).min(last.1),
         );
-        let parent: &mut Vec<_> = &mut merged[at[place(unit.plane, row, col)]];
+        f(child, at[place(unit.plane, row, col)]);
+    }
+}
+
+/// The options of the units `large` of the same planes with units `ratio(plane)` times
+/// as large: the sums of those of the `coded` units that each covers. The last unit of a
+/// row or a column takes a rest below half a unit (§ 5.20.10.4), so no unit of `coded` is
+/// in two of `large`.
+fn merged_options(
+    (coded, options): (&[CodedUnit], &Options),
+    large: &[CodedUnit],
+    ratio: impl Fn(usize) -> usize,
+) -> Options {
+    let mut merged = vec![Vec::new(); large.len()];
+    for_each_parent_unit(coded, large, ratio, |child, parent_idx| {
+        let parent = &mut merged[parent_idx];
         if parent.is_empty() {
-            parent.clone_from(options);
+            parent.clone_from(&options[child]);
         } else {
-            for (sum, option) in parent.iter_mut().zip(options) {
+            for (sum, option) in parent.iter_mut().zip(&options[child]) {
                 sum.1 += option.1;
             }
         }
-    }
+    });
     merged
 }
 
@@ -615,9 +626,6 @@ impl Search<'_> {
             };
             let w_core = self.header(&widened_pc)?;
             let w_units = Units::new(self.seq, &w_core, self.info)?;
-            let w_off = w_units.sse(None, |regions| {
-                Ok(self.frames.sse(Stage::Filtered, regions))
-            })?;
             let (w_stats, w_classes, w_unit_classes) = if sb_unit_classes.is_empty() {
                 (
                     merge_unit_stats(&units.coded, sb_stats, &w_units.coded, ratio),
@@ -646,17 +654,19 @@ impl Search<'_> {
                 preset,
             )?;
             if !shortlist.is_empty() {
-                let w_pc_delta = if pc_off {
-                    Vec::new()
-                } else {
-                    let (sse, frame) =
-                        self.restore(&w_core, &w_units, (0, LrUnitType::PcWiener))?;
-                    self.keep_better(restored, ((0, LrUnitType::PcWiener), frame), false);
-                    sse.iter()
-                        .zip(&w_off)
-                        .map(|(&a, &b)| a as i64 - b as i64)
-                        .collect()
-                };
+                let mut w_off = vec![0u64; w_units.coded.len()];
+                let mut w_pc_delta = vec![0i64; if pc_off { 0 } else { w_units.coded.len() }];
+                for_each_parent_unit(
+                    &units.coded,
+                    &w_units.coded,
+                    |of| if of == 0 { ratio } else { 1 },
+                    |child, parent| {
+                        w_off[parent] += off_sse[child];
+                        if !pc_off {
+                            w_pc_delta[parent] += pc_delta[child];
+                        }
+                    },
+                );
                 let allow_sw = !pc_off && state.best.params.lr_luma_wiener_ns.is_some();
                 for (_, bank) in shortlist {
                     self.try_luma_bank(
@@ -867,10 +877,19 @@ impl Search<'_> {
         let set = pc_wiener_filter_set_index(self.qindex);
         let ranked = self.fit_classes_fast(classes, counts)?;
         let refine_limit = if self.fast_level == 0 { 2 } else { 1 };
+        let allow_lossy = matches!(self.kind, FrameKind::Mid | FrameKind::Leaf);
         let mut initial_multi: Vec<(i128, u8, WienerNsFrameFilterBank)> = Vec::new();
-        for &(_, count) in ranked.iter().take(refine_limit) {
-            if let Some((cost, bank)) = self.fit_classes(classes, &[count])? {
-                initial_multi.push((cost, count, bank));
+        for mut entry in ranked.into_iter().take(refine_limit) {
+            if let Some((cost, bank)) = fit::match_multi_class(
+                &entry.merged,
+                &mut entry.classes,
+                0,
+                ref_slice,
+                view,
+                self.lambda,
+                allow_lossy,
+            )? {
+                initial_multi.push((cost, entry.count, bank));
             }
         }
         crate::sort_small_by_key(&mut initial_multi, |&(cost, count, _)| (cost, count));
@@ -920,7 +939,6 @@ impl Search<'_> {
                         .filter(|&c| usize::from(c) <= active_subs.max(1) && c <= count)
                         .max()
                         .unwrap_or(1);
-                    let allow_lossy = matches!(self.kind, FrameKind::Mid | FrameKind::Leaf);
                     let refit = if usize::from(target_count) == cur_count {
                         fit::fit_multi_class(&merged, 0, ref_slice, view, self.lambda, allow_lossy)?
                     } else if target_count > 1 {

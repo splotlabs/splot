@@ -41,15 +41,20 @@ const PRODUCT_BITS: u32 = 24;
 
 /// One quantizer step (DC or AC).
 #[derive(Clone, Copy, Debug)]
-struct Step {
-    q2: u32,
-    max_level: u32,
-    zero_below: i32,
-    reciprocal: f32,
+pub(super) struct Step {
+    pub(super) q2: u32,
+    pub(super) max_level: u32,
+    pub(super) zero_below: i32,
+    pub(super) reciprocal: f32,
 }
 
 impl Step {
-    fn new(q2: u32, dq_denom: u32, bound: u32, rounding_q8: u32) -> Result<Self, KernelError> {
+    pub(super) fn new(
+        q2: u32,
+        dq_denom: u32,
+        bound: u32,
+        rounding_q8: u32,
+    ) -> Result<Self, KernelError> {
         if !dq_denom.is_power_of_two()
             || dq_denom > 8
             || q2 < 8 * dq_denom
@@ -322,7 +327,7 @@ pub(super) fn quantize_error_scalar(
     Ok((nonzero, error))
 }
 
-trait QuantLanes<S: Simd, const N: usize>:
+pub(super) trait QuantLanes<S: Simd, const N: usize>:
     SimdIntWiden<
         S,
         Element = i32,
@@ -344,33 +349,32 @@ impl<S: Simd> QuantLanes<S, 16> for fearless_simd::i32x16<S> {
 
 /// Per-lane [`Step`] fields. All values and their products are below `2^31`.
 #[derive(Clone, Copy)]
-struct StepLanes<S: Simd, V: QuantLanes<S, N>, const N: usize> {
-    q2: V,
-    max_level: V,
-    reciprocal: V::Floats,
+pub(super) struct StepLanes<S: Simd, V: QuantLanes<S, N>, const N: usize> {
+    pub(super) q2: V,
+    pub(super) max_level: V,
+    pub(super) reciprocal: V::Floats,
     /// Smallest nonzero magnitude. Below `r(1)` rounding requires a strict
     /// threshold crossing. With rounding disabled, `r(1)` itself qualifies.
-    zero_below: V,
+    pub(super) zero_below: V,
 }
 
 const LANES: usize = 8;
 
 /// The values that all steps of a [`Quantizer`] share.
-struct Shared<V> {
+pub(super) struct Shared<V> {
     /// `log2(8 * dqDenom)`.
-    shift: V,
+    pub(super) shift: V,
     /// The positive `Clip3` bound.
-    limit: V,
+    pub(super) limit: V,
     /// `256 - rounding`.
-    threshold: V,
+    pub(super) threshold: V,
 }
 
 impl<S: Simd, V: QuantLanes<S, N>, const N: usize> StepLanes<S, V, N> {
-    /// Lane `i` takes `step(i)`.
+    /// Lane `i` takes `steps[i]`.
     #[expect(clippy::inline_always, reason = "retain SIMD target features")]
     #[inline(always)]
-    fn new(simd: S, step: impl Fn(usize) -> Step) -> Self {
-        let steps: [Step; N] = core::array::from_fn(step);
+    pub(super) fn from_steps(simd: S, steps: &[Step; N]) -> Self {
         Self {
             q2: V::from_fn(simd, |i| steps[i].q2 as i32),
             max_level: V::from_fn(simd, |i| steps[i].max_level as i32),
@@ -379,10 +383,18 @@ impl<S: Simd, V: QuantLanes<S, N>, const N: usize> StepLanes<S, V, N> {
         }
     }
 
+    /// Lane `i` takes `step(i)`.
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
+    fn new(simd: S, step: impl Fn(usize) -> Step) -> Self {
+        let steps: [Step; N] = core::array::from_fn(step);
+        Self::from_steps(simd, &steps)
+    }
+
     /// `self` with the first lane of `dc`.
     #[expect(clippy::inline_always, reason = "retain SIMD target features")]
     #[inline(always)]
-    fn with_first(self, simd: S, dc: Self) -> Self {
+    pub(super) fn with_first(self, simd: S, dc: Self) -> Self {
         let first = V::load_array(simd, {
             let mut mask = [0; N];
             mask[0] = 1;
@@ -399,7 +411,7 @@ impl<S: Simd, V: QuantLanes<S, N>, const N: usize> StepLanes<S, V, N> {
 
     #[expect(clippy::inline_always, reason = "retain SIMD target features")]
     #[inline(always)]
-    fn splat(simd: S, step: Step) -> Self {
+    pub(super) fn splat(simd: S, step: Step) -> Self {
         Self {
             q2: V::splat(simd, step.q2 as i32),
             max_level: V::splat(simd, step.max_level as i32),
@@ -879,8 +891,7 @@ fn quantize_chunks<
                 .select(V::splat(simd, 0) - level, level)
                 .store_array(l);
             if let Some(d) = d {
-                let dq = ((level * steps.q2 + 4) >> shared.shift).min(limit - negative.to_vector());
-                let dq = negative.select(V::splat(simd, 0) - dq, dq);
+                let dq = dequant_lanes(simd, &shared, steps, level, negative);
                 dq.store_array(d);
                 add_error(c - dq);
             }
@@ -918,7 +929,7 @@ fn quantize_chunks<
 /// the next reconstruction is the same, so no value rounds up from it.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn magnitudes<S: Simd, V: QuantLanes<S, N>, const N: usize>(
+pub(super) fn magnitudes<S: Simd, V: QuantLanes<S, N>, const N: usize>(
     shared: &Shared<V>,
     steps: &StepLanes<S, V, N>,
     a: V,
@@ -933,6 +944,20 @@ fn magnitudes<S: Simd, V: QuantLanes<S, N>, const N: usize>(
     let level = stay.select(estimate, estimate + 1).min(steps.max_level);
     let up = ((a - r) << 8).simd_gt((next - r) * shared.threshold);
     up.select(level + 1, level)
+}
+
+/// Signed § 7.14.4 reconstruction of nonnegative `level` magnitudes with `negative` sign mask.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(super) fn dequant_lanes<S: Simd, V: QuantLanes<S, N>, const N: usize>(
+    simd: S,
+    shared: &Shared<V>,
+    steps: &StepLanes<S, V, N>,
+    level: V,
+    negative: V::Mask,
+) -> V {
+    let dq = ((level * steps.q2 + 4) >> shared.shift).min(shared.limit - negative.to_vector());
+    negative.select(V::splat(simd, 0) - dq, dq)
 }
 
 #[cfg(test)]
