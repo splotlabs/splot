@@ -279,20 +279,31 @@ fn only_key_and_hidden_base_frames_are_filtered() {
     );
 }
 
-/// A neighbour weighs `strength` percent of the frame when it equals the
-/// frame, a quarter of that where its error is the noise, and nothing far
-/// beyond it, at both bit depths.
+/// Weights follow the 2nd-order Wiener response at both bit depths, decay with
+/// temporal distance, and drop to zero far beyond the noise threshold.
 #[test]
 fn weights_follow_the_share_of_the_noise() {
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let weighting = Weighting {
             noise: 32,
+            source_noise: 0,
             full: MAX_WEIGHT / 2,
             bit_depth,
+            grain_boost: false,
         };
-        let weight = |mse: u64| weighting.of((mse * 64) << (2 * (bit_depth.bits() - 8)), 64);
-        assert_eq!([0, 2, 200].map(weight), [512, 128, 0], "{bit_depth:?}");
+        let weight = |mse: u64, dist: u32| {
+            weighting.block_weight((mse * 64) << (2 * (bit_depth.bits() - 8)), 64, dist)
+        };
+        assert_eq!(
+            [weight(0, 1), weight(6, 1), weight(200, 1)],
+            [512, 256, 0],
+            "{bit_depth:?}"
+        );
+        assert!(weight(0, 4) < weight(0, 2) && weight(0, 2) < weight(0, 1));
     }
+    assert_eq!(wiener_q10(0, 64), MAX_WEIGHT);
+    assert_eq!(wiener_q10(64, 64), MAX_WEIGHT / 2);
+    assert_eq!(wiener_q10(64 * 32, 64), 0);
 }
 
 /// The parabola through the errors at -1, 0 and 1 sample finds the minimum
@@ -385,4 +396,170 @@ fn all_cut_neighbours_return_none_without_filtering() {
     )
     .filter(&plan(0, FrameType::Key), NOISE, 2, None);
     assert!(filtered.is_none());
+}
+
+/// Zero quantization noise (lossless mode) bypasses temporal filtering.
+#[test]
+fn zero_noise_bypasses_filtering() {
+    let config = Config::new(64, 64);
+    let noisy = clip(&config, 3, |i| frame(&config, i, 0.0, 10, i + 1), None);
+    assert!(
+        noisy
+            .filter(&plan(1, FrameType::Inter), 0, 1, None)
+            .is_none()
+    );
+}
+
+/// Frequency-domain Wiener shrinkage denoises noisy regions while preserving a
+/// sharp mismatched edge without ghosting.
+#[test]
+fn wiener_preserves_sharp_edge_while_denoising_noise() {
+    let config = Config::new(128, 64);
+    let make = |index: u32, amp: u32| {
+        let mut state = (index + 7).wrapping_mul(2_654_435_761) | 1;
+        let sizes = config.plane_sizes().unwrap();
+        let planes = core::array::from_fn(|p| {
+            let size = sizes[p];
+            let sx = if p == 0 { 0 } else { 1 };
+            (0..size.width() * size.height())
+                .map(|i| {
+                    let x = (i % size.width()) << sx;
+                    let edge_x = if index == 2 && (32..96).contains(&x) {
+                        68
+                    } else {
+                        64
+                    };
+                    let base = if p == 0 {
+                        if x < edge_x { 48i32 } else { 208 }
+                    } else {
+                        128
+                    };
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let n = if amp == 0 {
+                        0
+                    } else {
+                        (state % (2 * amp + 1)) as i32 - amp as i32
+                    };
+                    (base + n).clamp(0, 255) as u16
+                })
+                .collect()
+        });
+        SourceFrame::new(&config, u64::from(index), planes).unwrap()
+    };
+    let noisy = clip(&config, 5, |i| make(i, 10), None);
+    let filtered = noisy
+        .filter(&plan(2, FrameType::Inter), 4 * NOISE, 2, None)
+        .unwrap();
+    let clean = make(2, 0);
+    let (src_y, flt_y, cln_y) = (
+        &noisy.frames[2].samples()[0],
+        &filtered.samples()[0],
+        &clean.samples()[0],
+    );
+    let (mut flat_before, mut flat_after, mut edge_err) = (0u64, 0u64, 0u64);
+    for y in 0..64 {
+        for x in 0..128 {
+            let i = y * 128 + x;
+            if x < 48 || x >= 84 {
+                flat_before += u64::from(src_y[i].abs_diff(cln_y[i])).pow(2);
+                flat_after += u64::from(flt_y[i].abs_diff(cln_y[i])).pow(2);
+            } else if (64..68).contains(&x) {
+                edge_err += u64::from(flt_y[i].abs_diff(cln_y[i])).pow(2);
+            }
+        }
+    }
+    assert!(
+        flat_after * 2 < flat_before,
+        "flat: {flat_after} vs {flat_before}"
+    );
+    assert!(
+        edge_err < 64 * 4 * 400,
+        "edge ghosting too high: {edge_err}"
+    );
+}
+
+/// Opposite horizontal motion across an 8-row shear boundary inside 16x16
+/// blocks triggers 8x8 sub-block refinement on both luma and chroma planes.
+#[test]
+fn subblock_motion_denoises_luma_and_chroma_across_shear() {
+    for (bit_depth, chroma) in [
+        (BitDepth::Eight, PixelFormat::Yuv420),
+        (BitDepth::Ten, PixelFormat::Yuv422),
+        (BitDepth::Eight, PixelFormat::Yuv444),
+    ] {
+        let mut config = Config::new(128, 64);
+        config.bit_depth = bit_depth;
+        config.chroma = chroma;
+        let scale = 1 << (bit_depth.bits() - 8);
+        let make = |index: u32, amp: u32| {
+            let sizes = config.plane_sizes().unwrap();
+            let mut state = (index + 19).wrapping_mul(2_654_435_761) | 1;
+            let planes = core::array::from_fn(|p| {
+                let Some(&size) = sizes.get(p) else {
+                    return Vec::new();
+                };
+                let (sx, sy) = if p == 0 {
+                    (0, 0)
+                } else {
+                    (config.chroma.subsampling_x(), config.chroma.subsampling_y())
+                };
+                (0..size.width() * size.height())
+                    .map(|i| {
+                        let y = (i / size.width()) << sy;
+                        let pan = if y < 24 { 4.0 } else { -4.0 };
+                        let x = ((i % size.width()) << sx) as f64 - pan * f64::from(index);
+                        let yf = y as f64;
+                        let v = 128.0
+                            + 45.0 * (0.23 * x + 0.07 * yf + p as f64).sin()
+                            + 35.0 * (0.15 * yf - 0.06 * x).cos();
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        let n = if amp == 0 {
+                            0.0
+                        } else {
+                            f64::from(state % (2 * amp + 1)) - f64::from(amp)
+                        };
+                        ((v + n).clamp(0.0, 255.0) * f64::from(scale)).round() as u16
+                    })
+                    .collect()
+            });
+            SourceFrame::new(&config, u64::from(index), planes).unwrap()
+        };
+        let noisy = clip(&config, 5, |i| make(i, 12), None);
+        let filtered = noisy
+            .filter(&plan(2, FrameType::Inter), 16 * NOISE, 2, None)
+            .unwrap();
+        let clean = make(2, 0);
+        for p in 0..3 {
+            let before = mse(&noisy.frames[2].samples()[p], &clean.samples()[p]);
+            let after = mse(&filtered.samples()[p], &clean.samples()[p]);
+            assert!(
+                after < 0.55 * before,
+                "{bit_depth:?} {chroma:?} plane {p}: {after} vs {before}"
+            );
+        }
+    }
+}
+
+/// Odd dimensions and 10-bit 4:4:4 filter identically across thread counts.
+#[test]
+fn odd_dimensions_ten_bit_444_are_thread_invariant() {
+    let mut config = Config::new(135, 73);
+    config.bit_depth = BitDepth::Ten;
+    config.chroma = PixelFormat::Yuv444;
+    let make = |i| frame(&config, i, 2.5, 10, i + 23);
+    let serial =
+        clip(&config, 5, make, None).filter(&plan(2, FrameType::Inter), 4 * NOISE, 2, None);
+    assert!(serial.is_some());
+    let pool = WorkerPool::new(ThreadCount::from(4)).unwrap();
+    let parallel = clip(&config, 5, make, Some(pool.clone())).filter(
+        &plan(2, FrameType::Inter),
+        4 * NOISE,
+        2,
+        Some(&pool),
+    );
+    assert!(parallel == serial);
 }
