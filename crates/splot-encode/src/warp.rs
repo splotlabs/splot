@@ -23,9 +23,15 @@ use crate::encoder_syntax::{
     WARP_DELTA_HIGH_MAX, WARP_DELTA_LOW_MAX, WarpModel, WarpModes,
 };
 use crate::global_motion_search::solve_linear;
+use crate::kernels::encode_simd;
 use crate::motion_search::MotionSearch;
 use crate::rd::{Bits, coeff_rate::RateSink};
 use crate::tile_writer::{InterPrediction, Result, snap_mv};
+use fearless_simd::{
+    Select as _, Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdIntWiden as _,
+    SimdWiden as _, i32x8, i64x4, u16x8,
+};
+use splot_core::simd::SimdBackend;
 use splot_recon::WarpShear;
 
 /// The warp leaves per thousand inter leaves below which a layer stops coding
@@ -390,8 +396,14 @@ impl Scorer<'_, '_> {
             }
             let count = if six_param && warp_idx == 1 { 4 } else { 2 };
             let bd_shift = 2 * u32::from(bd_bits.saturating_sub(8));
-            let Some(p) = fit_delta_gn(self.dims, &src, &err, count, f64::from(1u32 << bd_shift))
-            else {
+            let Some(p) = fit_delta_gn(
+                Some(self.syntax.samples.backend()),
+                self.dims,
+                &src,
+                &err,
+                count,
+                f64::from(1u32 << bd_shift),
+            ) else {
                 continue;
             };
             let project = |scale: f64, limit: i32| {
@@ -639,49 +651,260 @@ impl Scorer<'_, '_> {
     }
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn add_wide_mul<S: Simd>(acc: &mut i64x4<S>, a: i32x8<S>, b: i32x8<S>) {
+    let (lo, hi) = a.widening_mul(b);
+    *acc += lo + hi;
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn load_u16_as_i32x8<S: Simd>(simd: S, slice: &[u16]) -> i32x8<S> {
+    let (lo, hi) = u16x8::from_slice(simd, slice).widen();
+    lo.combine(hi).cast_signed()
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn load_pred8<S: Simd>(simd: S, src: &[u16], err: &[i32], base: usize) -> i32x8<S> {
+    load_u16_as_i32x8(simd, &src[base..base + 8]) - i32x8::from_slice(simd, &err[base..base + 8])
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn load_step1<S: Simd>(
+    simd: S,
+    src: &[u16],
+    err: &[i32],
+    (row_up, row, row_dn): (usize, usize, usize),
+    x: usize,
+) -> (i32x8<S>, i32x8<S>, i32x8<S>) {
+    let ix2 = load_pred8(simd, src, err, row + x + 1) - load_pred8(simd, src, err, row + x - 1);
+    let iy2 = load_pred8(simd, src, err, row_dn + x) - load_pred8(simd, src, err, row_up + x);
+    let r = i32x8::from_slice(simd, &err[row + x..row + x + 8]);
+    (ix2, iy2, r)
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn load_step2<S: Simd>(
+    simd: S,
+    src: &[u16],
+    err: &[i32],
+    (row_up, row, row_dn): (usize, usize, usize),
+    x: usize,
+) -> (i32x8<S>, i32x8<S>, i32x8<S>) {
+    let e0 = i32x8::from_slice(simd, &err[row + x - 1..row + x + 7]);
+    let e1 = i32x8::from_slice(simd, &err[row + x + 7..row + x + 15]);
+    let p0 = load_u16_as_i32x8(simd, &src[row + x - 1..row + x + 7]) - e0;
+    let p1 = load_u16_as_i32x8(simd, &src[row + x + 7..row + x + 15]) - e1;
+    let (even_l, _) = p0.deinterleave(p1);
+    let p_end = i32::from(src[row + x + 15]) - err[row + x + 15];
+    let even_r = simd.slide_i32x8::<1>(even_l, i32x8::splat(simd, p_end));
+    let ix2 = even_r - even_l;
+    let (_, odd_up) = load_pred8(simd, src, err, row_up + x - 1).deinterleave(load_pred8(
+        simd,
+        src,
+        err,
+        row_up + x + 7,
+    ));
+    let (_, odd_dn) = load_pred8(simd, src, err, row_dn + x - 1).deinterleave(load_pred8(
+        simd,
+        src,
+        err,
+        row_dn + x + 7,
+    ));
+    let iy2 = odd_dn - odd_up;
+    let (_, r) = e0.deinterleave(e1);
+    (ix2, iy2, r)
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn visit_grad_rows<S: Simd>(
+    simd: S,
+    (w, h): (usize, usize),
+    src: &[u16],
+    err: &[i32],
+    step: usize,
+    mut push: impl FnMut(i32x8<S>, i32x8<S>, i32x8<S>, i32x8<S>, i32x8<S>),
+) {
+    let (cx, cy) = ((w / 2) as i32 - 1, (h / 2) as i32 - 1);
+    let zero = i32x8::splat(simd, 0);
+    let idx8 = i32x8::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7]);
+    let col_offs = if step == 1 {
+        idx8
+    } else {
+        i32x8::load_array(simd, [0, 2, 4, 6, 8, 10, 12, 14])
+    };
+    let wide_enough = if step == 1 { w >= 10 } else { w >= 17 };
+    for y in (1..h - 1).step_by(step) {
+        let dy = i32x8::splat(simd, y as i32 - cy);
+        let rows = ((y - 1) * w, y * w, (y + 1) * w);
+        if !wide_enough {
+            let (mut ix2_a, mut iy2_a, mut r_a) = ([0i32; 8], [0i32; 8], [0i32; 8]);
+            let pred_at = |i: usize| i32::from(src[i]) - err[i];
+            for (lane, col) in (1..w - 1).step_by(step).enumerate() {
+                ix2_a[lane] = pred_at(rows.1 + col + 1) - pred_at(rows.1 + col - 1);
+                iy2_a[lane] = pred_at(rows.2 + col) - pred_at(rows.0 + col);
+                r_a[lane] = err[rows.1 + col];
+            }
+            let dx = i32x8::splat(simd, 1 - cx) + col_offs;
+            push(
+                i32x8::load_array(simd, ix2_a),
+                i32x8::load_array(simd, iy2_a),
+                i32x8::load_array(simd, r_a),
+                dx,
+                dy,
+            );
+            continue;
+        }
+        let mut x = 1usize;
+        if step == 1 {
+            while x + 8 < w {
+                let (ix2, iy2, r) = load_step1(simd, src, err, rows, x);
+                let dx = i32x8::splat(simd, x as i32 - cx) + col_offs;
+                push(ix2, iy2, r, dx, dy);
+                x += 8;
+            }
+            if x < w - 1 {
+                let rem = (w - 1) - x;
+                let start_x = w - 9;
+                let keep = idx8.simd_ge(i32x8::splat(simd, (8 - rem) as i32));
+                let (ix2, iy2, r) = load_step1(simd, src, err, rows, start_x);
+                let dx = i32x8::splat(simd, start_x as i32 - cx) + col_offs;
+                push(
+                    keep.select(ix2, zero),
+                    keep.select(iy2, zero),
+                    keep.select(r, zero),
+                    dx,
+                    dy,
+                );
+            }
+        } else {
+            while x + 15 < w {
+                let (ix2, iy2, r) = load_step2(simd, src, err, rows, x);
+                let dx = i32x8::splat(simd, x as i32 - cx) + col_offs;
+                push(ix2, iy2, r, dx, dy);
+                x += 16;
+            }
+            if x < w - 1 {
+                let rem = (w - 1 - x).div_ceil(2);
+                let start_x = x + (rem - 1) * 2 - 14;
+                let keep = idx8.simd_ge(i32x8::splat(simd, (8 - rem) as i32));
+                let (ix2, iy2, r) = load_step2(simd, src, err, rows, start_x);
+                let dx = i32x8::splat(simd, start_x as i32 - cx) + col_offs;
+                push(
+                    keep.select(ix2, zero),
+                    keep.select(iy2, zero),
+                    keep.select(r, zero),
+                    dx,
+                    dy,
+                );
+            }
+        }
+    }
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn gn_normal_eqs<S: Simd>(
+    simd: S,
+    dims: (usize, usize),
+    src: &[u16],
+    err: &[i32],
+    dof: usize,
+    step: usize,
+) -> ([[i64; 4]; 4], [i64; 4]) {
+    let z = i64x4::splat(simd, 0);
+    if dof == 2 {
+        let (mut h00, mut h01, mut h11) = (z, z, z);
+        let (mut r0, mut r1) = (z, z);
+        visit_grad_rows(simd, dims, src, err, step, |ix2, iy2, r, dx, dy| {
+            let j0 = ix2 * dx + iy2 * dy;
+            let j1 = ix2 * dy - iy2 * dx;
+            add_wide_mul(&mut h00, j0, j0);
+            add_wide_mul(&mut h01, j0, j1);
+            add_wide_mul(&mut h11, j1, j1);
+            add_wide_mul(&mut r0, j0, r);
+            add_wide_mul(&mut r1, j1, r);
+        });
+        let s01 = h01.reduce_sum();
+        let h = [
+            [h00.reduce_sum(), s01, 0, 0],
+            [s01, h11.reduce_sum(), 0, 0],
+            [0; 4],
+            [0; 4],
+        ];
+        (h, [r0.reduce_sum(), r1.reduce_sum(), 0, 0])
+    } else {
+        let (mut h00, mut h01, mut h02, mut h03) = (z, z, z, z);
+        let (mut h11, mut h13, mut h22, mut h23, mut h33) = (z, z, z, z, z);
+        let (mut r0, mut r1, mut r2, mut r3) = (z, z, z, z);
+        visit_grad_rows(simd, dims, src, err, step, |ix2, iy2, r, dx, dy| {
+            let (j0, j1, j2, j3) = (ix2 * dx, ix2 * dy, iy2 * dx, iy2 * dy);
+            add_wide_mul(&mut h00, j0, j0);
+            add_wide_mul(&mut h01, j0, j1);
+            add_wide_mul(&mut h02, j0, j2);
+            add_wide_mul(&mut h03, j0, j3);
+            add_wide_mul(&mut h11, j1, j1);
+            add_wide_mul(&mut h13, j1, j3);
+            add_wide_mul(&mut h22, j2, j2);
+            add_wide_mul(&mut h23, j2, j3);
+            add_wide_mul(&mut h33, j3, j3);
+            add_wide_mul(&mut r0, j0, r);
+            add_wide_mul(&mut r1, j1, r);
+            add_wide_mul(&mut r2, j2, r);
+            add_wide_mul(&mut r3, j3, r);
+        });
+        let (s01, s02, s03) = (h01.reduce_sum(), h02.reduce_sum(), h03.reduce_sum());
+        let (s13, s23) = (h13.reduce_sum(), h23.reduce_sum());
+        let h = [
+            [h00.reduce_sum(), s01, s02, s03],
+            [s01, h11.reduce_sum(), s03, s13],
+            [s02, s03, h22.reduce_sum(), s23],
+            [s03, s13, s23, h33.reduce_sum()],
+        ];
+        (
+            h,
+            [
+                r0.reduce_sum(),
+                r1.reduce_sum(),
+                r2.reduce_sum(),
+                r3.reduce_sum(),
+            ],
+        )
+    }
+}
+
 /// Solves `(J^T J + λI) Δp = J^T (src - pred)` for 2-DOF (`ROTZOOM`) or 4-DOF
 /// (`6-param`) linear increments in normalized fixed-point `1/65536` units.
 #[inline(never)]
 fn fit_delta_gn(
+    backend: Option<SimdBackend>,
     (w, h): (usize, usize),
     src: &[u16],
     err: &[i32],
     dof: usize,
     bd_scale: f64,
 ) -> Option<[f64; 4]> {
-    if w < 4 || h < 4 {
+    if w < 4 || h < 4 || src.len() < w * h || err.len() < w * h {
         return None;
     }
-    let (cx, cy) = ((w / 2) as f64 - 1.0, (h / 2) as f64 - 1.0);
     let step = if w * h > 1024 { 2 } else { 1 };
-    let (mut hessian, mut rhs, mut used) = ([[0.0f64; 6]; 6], [0.0f64; 6], 0usize);
-    let pred = |x: usize, y: usize| -> f64 {
-        let idx = y * w + x;
-        f64::from(src[idx]) - f64::from(err[idx])
-    };
-    for y in (1..h - 1).step_by(step) {
-        let dy = y as f64 - cy;
-        for x in (1..w - 1).step_by(step) {
-            let dx = x as f64 - cx;
-            let ix = 0.5 * (pred(x + 1, y) - pred(x - 1, y));
-            let iy = 0.5 * (pred(x, y + 1) - pred(x, y - 1));
-            let jac = if dof == 2 {
-                [ix * dx + iy * dy, ix * dy - iy * dx, 0.0, 0.0]
-            } else {
-                [ix * dx, ix * dy, iy * dx, iy * dy]
-            };
-            let r = f64::from(err[y * w + x]);
-            for row in 0..dof {
-                rhs[row] += jac[row] * r;
-                for col in 0..dof {
-                    hessian[row][col] += jac[row] * jac[col];
-                }
-            }
-            used += 1;
-        }
-    }
+    let used = (w - 2).div_ceil(step) * (h - 2).div_ceil(step);
     if used < 16 {
         return None;
+    }
+    let (h_int, r_int) =
+        encode_simd!(backend, simd => gn_normal_eqs(simd, (w, h), src, err, dof, step));
+    let (mut hessian, mut rhs) = ([[0.0f64; 6]; 6], [0.0f64; 6]);
+    for row in 0..dof {
+        rhs[row] = (r_int[row] as f64) * 0.5;
+        for col in 0..dof {
+            hessian[row][col] = (h_int[row][col] as f64) * 0.25;
+        }
     }
     let diag_mean: f64 = (0..dof).map(|i| hessian[i][i]).sum::<f64>() / dof as f64;
     let lambda = diag_mean * 0.02 + 16.0 * bd_scale * f64::from((w * h) as u32);
@@ -972,6 +1195,160 @@ mod tests {
                 &format!("warp-hp-{bit_depth:?}"),
             );
             assert_same_samples(&avm, &decode(&units), &format!("warp-hp-{bit_depth:?}"));
+        }
+    }
+
+    fn fit_delta_gn_scalar_oracle(
+        (w, h): (usize, usize),
+        src: &[u16],
+        err: &[i32],
+        dof: usize,
+        bd_scale: f64,
+    ) -> Option<[f64; 4]> {
+        if w < 4 || h < 4 || src.len() < w * h || err.len() < w * h {
+            return None;
+        }
+        let (cx, cy) = ((w / 2) as f64 - 1.0, (h / 2) as f64 - 1.0);
+        let step = if w * h > 1024 { 2 } else { 1 };
+        let (mut hessian, mut rhs, mut used) = ([[0.0f64; 6]; 6], [0.0f64; 6], 0usize);
+        let pred = |x: usize, y: usize| -> f64 {
+            let idx = y * w + x;
+            f64::from(src[idx]) - f64::from(err[idx])
+        };
+        for y in (1..h - 1).step_by(step) {
+            let dy = y as f64 - cy;
+            for x in (1..w - 1).step_by(step) {
+                let dx = x as f64 - cx;
+                let ix = 0.5 * (pred(x + 1, y) - pred(x - 1, y));
+                let iy = 0.5 * (pred(x, y + 1) - pred(x, y - 1));
+                let jac = if dof == 2 {
+                    [ix * dx + iy * dy, ix * dy - iy * dx, 0.0, 0.0]
+                } else {
+                    [ix * dx, ix * dy, iy * dx, iy * dy]
+                };
+                let r = f64::from(err[y * w + x]);
+                for row in 0..dof {
+                    rhs[row] += jac[row] * r;
+                    for col in 0..dof {
+                        hessian[row][col] += jac[row] * jac[col];
+                    }
+                }
+                used += 1;
+            }
+        }
+        if used < 16 {
+            return None;
+        }
+        let diag_mean: f64 = (0..dof).map(|i| hessian[i][i]).sum::<f64>() / dof as f64;
+        let lambda = diag_mean * 0.02 + 16.0 * bd_scale * f64::from((w * h) as u32);
+        for (i, row) in hessian.iter_mut().enumerate().take(dof) {
+            row[i] += lambda;
+        }
+        let dp = solve_linear(&mut hessian, &mut rhs, dof)?;
+        Some([dp[0], dp[1], dp[2], dp[3]])
+    }
+
+    fn synth_gn_inputs(n: usize, max: u16, pattern: u8) -> (Vec<u16>, Vec<i32>) {
+        let mut src = Vec::with_capacity(n);
+        let mut err = Vec::with_capacity(n);
+        let lim = i32::from(max);
+        for i in 0..n {
+            let (s, p) = match pattern {
+                0 => (0u16, 0i32),
+                1 => (max, lim),
+                2 => {
+                    let odd = (i ^ (i >> 3)) & 1 != 0;
+                    (if odd { max } else { 0 }, if odd { 0 } else { lim })
+                }
+                _ => {
+                    let h1 = (i.wrapping_mul(2_654_435_761) >> 16) as u16;
+                    let h2 = (i.wrapping_mul(2_246_822_519) >> 16) as u16;
+                    (h1 % (max + 1), i32::from(h2 % (max + 1)))
+                }
+            };
+            src.push(s);
+            err.push(i32::from(s) - p);
+        }
+        (src, err)
+    }
+
+    fn assert_gn_bit_exact(
+        dims: (usize, usize),
+        src: &[u16],
+        err: &[i32],
+        dof: usize,
+        bd_scale: f64,
+    ) {
+        let expected = fit_delta_gn_scalar_oracle(dims, src, err, dof, bd_scale);
+        for backend in [None, Some(crate::test_simd_backend())] {
+            let actual = fit_delta_gn(backend, dims, src, err, dof, bd_scale);
+            assert_eq!(
+                actual.map(|v| v.map(f64::to_bits)),
+                expected.map(|v| v.map(f64::to_bits)),
+                "dims={dims:?} dof={dof} bd_scale={bd_scale} be={backend:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fit_delta_gn_simd_is_bit_exact_to_scalar_oracle() {
+        let cases: &[(usize, usize)] = &[
+            (4, 4),
+            (5, 5),
+            (6, 6),
+            (8, 8),
+            (10, 8),
+            (14, 10),
+            (16, 8),
+            (16, 16),
+            (20, 12),
+            (30, 14),
+            (32, 16),
+            (32, 32),
+            (8, 256),
+            (16, 128),
+            (17, 128),
+            (19, 128),
+            (64, 32),
+            (64, 64),
+            (65, 32),
+            (67, 32),
+            (128, 64),
+            (128, 128),
+        ];
+        for &(max, bd_scale) in &[(255u16, 1.0f64), (1023u16, 16.0f64)] {
+            for pattern in 0..4u8 {
+                for &dims in cases {
+                    let (src, err) = synth_gn_inputs(dims.0 * dims.1, max, pattern);
+                    for dof in [2usize, 4] {
+                        assert_gn_bit_exact(dims, &src, &err, dof, bd_scale);
+                    }
+                }
+            }
+        }
+        let (src, mut err) = synth_gn_inputs(16 * 16, 1023, 3);
+        for (i, e) in err.iter_mut().enumerate() {
+            *e = if i & 1 == 0 { 50_000 } else { -50_000 };
+        }
+        for dof in [2usize, 4] {
+            let expected = fit_delta_gn_scalar_oracle((16, 16), &src, &err, dof, 16.0).unwrap();
+            let actual = fit_delta_gn(
+                Some(crate::test_simd_backend()),
+                (16, 16),
+                &src,
+                &err,
+                dof,
+                16.0,
+            )
+            .unwrap();
+            for k in 0..4 {
+                assert!(
+                    (actual[k] - expected[k]).abs() <= 1e-12 * expected[k].abs().max(1.0),
+                    "huge err mismatch k={k}: actual={} expected={}",
+                    actual[k],
+                    expected[k]
+                );
+            }
         }
     }
 }
