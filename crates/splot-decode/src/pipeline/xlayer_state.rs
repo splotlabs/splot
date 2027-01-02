@@ -171,7 +171,7 @@ def_fns! {
                 MsdoViolation::ReservedLevel(l) => ("A.4", format!("OBU_MSDO uses reserved multistream_level_idx {l}")),
                 MsdoViolation::LargePictureOutOfRange => ("6.6", "OBU_MSDO multistream_large_picture_idc exceeds declared stream count".to_owned()),
                 MsdoViolation::SubXLayerReserved(id) => ("6.6", format!("OBU_MSDO sub_xlayer_id {id} must be below GLOBAL_XLAYER_ID (31)")),
-                MsdoViolation::SubProfileInvalid { profile, max_profile } => ("6.6", format!("OBU_MSDO sub_stream_max_profile {profile} is invalid for multistream_profile_idc {max_profile}")),
+                MsdoViolation::SubProfileReserved(profile) | MsdoViolation::SubProfileExceedsMax { profile, .. } => ("6.6", format!("OBU_MSDO sub_stream_max_profile {profile} is invalid for multistream_profile_idc {}", msdo.multistream_profile_idc.get())),
             };
             return Err(malformed(env.offset, spec, msg));
         }

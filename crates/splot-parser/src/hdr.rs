@@ -11,6 +11,7 @@ use splot_core::headers::metadata::{
 use splot_core::headers::sequence::{MAX_NUM_MLAYERS, MAX_NUM_TLAYERS, SequenceHeader};
 use splot_core::hls_state::ancillary::{
     METADATA_LAYER_CURRENT, METADATA_LAYER_VALUES, MetadataPersistence as Persistence,
+    metadata_layers,
 };
 use splot_core::obu::{ObuHeader, ObuPayload, ParsedObu, PayloadStatus};
 use splot_core::span::ByteOffset;
@@ -132,15 +133,15 @@ pub struct HdrMetadata {
 
 impl HdrMetadata {
     pub(crate) fn unknown(reason: HdrUncertainty) -> Self {
+        fn u<V>(reason: HdrUncertainty) -> HdrStatus<V> {
+            HdrStatus::Unresolved {
+                reason,
+                declaration: None,
+            }
+        }
         Self {
-            content_light: HdrStatus::Unresolved {
-                reason,
-                declaration: None,
-            },
-            mastering_display: HdrStatus::Unresolved {
-                reason,
-                declaration: None,
-            },
+            content_light: u(reason),
+            mastering_display: u(reason),
         }
     }
 }
@@ -243,7 +244,7 @@ struct Layer {
     limits: Option<(M, T)>,
     fields: Vec<Fields>,
     frames: [Frame; MAX_NUM_MLAYERS],
-    pending: Vec<(HdrOrigin, Change)>,
+    pending: Vec<(HdrOrigin, u8, Change)>,
     failure: Option<HdrUncertainty>,
     pending_failure: Option<HdrUncertainty>,
     reset: bool,
@@ -277,41 +278,35 @@ impl HdrState {
     }
     pub(crate) fn observe(&mut self, obu: &ObuEnvelope<'_>, payload: Option<&ObuPayload<'_>>) {
         let x = obu.header.extended_layer_id;
-        let mut record = |group_index,
-                          suffix,
-                          layer_idc,
-                          persistence_idc,
-                          xlayer_map: Option<u32>,
-                          maps: &[u8],
-                          change: Change| {
+        let mut record = |gi, suf, lid, pid, xmap: Option<u32>, maps: &[u8], change: Change| {
+            let resolved = (lid < 4
+                && !(lid == METADATA_LAYER_CURRENT && x.is_global())
+                && !(lid == METADATA_LAYER_VALUES && maps.is_empty()))
+            .then(|| metadata_layers(&obu.header, lid, xmap, maps));
             for (id, layer) in (0u8..).zip(&mut self.layers) {
-                if (!x.is_global() && x.get() != id) || layer.pending_failure.is_some() {
+                if (!x.is_global() && x.get() != id)
+                    || xmap.is_some_and(|m| m & (1u32 << id) == 0)
+                    || layer.pending_failure.is_some()
+                {
                     continue;
                 }
-                let index = if let Some(mask) = xlayer_map {
-                    let bit = 1u32 << id;
-                    if mask & bit == 0 {
-                        continue;
-                    }
-                    (mask & (bit - 1)).count_ones() as usize
-                } else {
-                    0
-                };
+                let mask = resolved.map_or(u8::MAX, |m| m[usize::from(id)]);
                 let origin = HdrOrigin {
                     offset: obu.offset,
                     size: obu.size,
                     header: obu.header,
-                    group_index,
-                    suffix,
-                    layer_idc,
-                    persistence_idc,
-                    xlayer_map,
-                    mlayer_map: maps.get(index).copied(),
+                    group_index: gi,
+                    suffix: suf,
+                    layer_idc: lid,
+                    persistence_idc: pid,
+                    xlayer_map: xmap,
+                    mlayer_map: (lid == METADATA_LAYER_VALUES && resolved.is_some())
+                        .then_some(mask),
                 };
                 if layer.pending.len() >= 1024 {
                     layer.pending_failure = Some(HdrUncertainty::Limit(obu.offset));
                 } else {
-                    layer.pending.push((origin, change));
+                    layer.pending.push((origin, mask, change));
                 }
             }
         };
@@ -320,16 +315,9 @@ impl HdrState {
                 syntax: PayloadStatus::Parsed(ParsedObu::MetadataShort(s)),
                 tail: Some(Ok(())),
             }) => {
-                if let Some(change) = change(s.metadata_type, s.muh_cancel_flag, s.unit.as_ref()) {
-                    record(
-                        None,
-                        s.metadata_is_suffix,
-                        s.muh_layer_idc,
-                        s.muh_persistence_idc,
-                        None,
-                        &[],
-                        change,
-                    );
+                if let Some(c) = change(s.metadata_type, s.muh_cancel_flag, s.unit.as_ref()) {
+                    let (lid, pid) = (s.muh_layer_idc, s.muh_persistence_idc);
+                    record(None, s.metadata_is_suffix, lid, pid, None, &[], c);
                 }
             }
             Some(ObuPayload {
@@ -337,18 +325,11 @@ impl HdrState {
                 tail: Some(Ok(())),
             }) => {
                 for (i, u) in g.units.iter().enumerate() {
-                    if let Some(change) =
-                        change(u.metadata_type, u.muh_cancel_flag, u.unit.as_ref())
-                    {
-                        record(
-                            Some(i),
-                            g.metadata_is_suffix,
-                            u.muh_layer_idc.unwrap_or_default(),
-                            u.muh_persistence_idc.unwrap_or_default(),
-                            u.muh_xlayer_map,
-                            &u.muh_mlayer_maps,
-                            change,
-                        );
+                    if let Some(c) = change(u.metadata_type, u.muh_cancel_flag, u.unit.as_ref()) {
+                        let lid = u.muh_layer_idc.unwrap_or_default();
+                        let pid = u.muh_persistence_idc.unwrap_or_default();
+                        let (xm, ms) = (u.muh_xlayer_map, u.muh_mlayer_maps.as_slice());
+                        record(Some(i), g.metadata_is_suffix, lid, pid, xm, ms, c);
                     }
                 }
             }
@@ -400,7 +381,7 @@ impl HdrState {
             f.mdcv.expire();
         }
         let g = &seq.general;
-        for (origin, change) in layer.pending.drain(..) {
+        for (origin, mlayer_mask, change) in layer.pending.drain(..) {
             let global = Persistence::from_idc(origin.persistence_idc) == Persistence::Global;
             for f in &mut layer.fields {
                 match change {
@@ -423,20 +404,11 @@ impl HdrState {
             for m in 0..=g.max_mlayer_id.get() {
                 let mid = M::from_bits(m);
                 let frame = frames[usize::from(m)];
-                match origin.layer_idc {
-                    METADATA_LAYER_CURRENT
-                        if !origin.header.extended_layer_id.is_global() && source != mid =>
-                    {
-                        continue;
-                    }
-                    METADATA_LAYER_VALUES
-                        if origin.mlayer_map.is_some_and(|mask| {
-                            mask & (1 << m) == 0 || !g.mlayer_dependency_map.depends_on(mid, source)
-                        }) =>
-                    {
-                        continue;
-                    }
-                    _ => {}
+                if mlayer_mask & (1 << m) == 0
+                    || (origin.mlayer_map.is_some()
+                        && !g.mlayer_dependency_map.depends_on(mid, source))
+                {
+                    continue;
                 }
                 for t in 0..=g.max_tlayer_id.get() {
                     let tid = T::from_bits(t);

@@ -181,13 +181,8 @@ pub(crate) fn parse_tile_group_prefix_with_reader<O: SyntaxObserver>(
     })
 }
 impl From<&TileInfo> for TileGroupLayout {
-    fn from(info: &TileInfo) -> Self {
-        Self::new(
-            info.tile_cols,
-            info.tile_rows,
-            info.tile_cols_log2,
-            info.tile_rows_log2,
-        )
+    fn from(i: &TileInfo) -> Self {
+        Self::new(i.tile_cols, i.tile_rows, i.tile_cols_log2, i.tile_rows_log2)
     }
 }
 impl TileGroupLayout {
@@ -220,6 +215,25 @@ impl TileGroupStructure {
             payload_size: None,
         }
     }
+    /// Returns the `tile_group_payload()` slice and effective `TileSizeBytes` (§ 5.20.1).
+    pub fn payload_region<'a>(
+        &self,
+        obu_payload: &'a [u8],
+        tile_size_bytes: Option<u32>,
+    ) -> Option<(&'a [u8], u32)> {
+        let (hb, ps) = self
+            .header_bytes
+            .zip(self.payload_size)
+            .filter(|_| self.tg_end >= self.tg_start)?;
+        let tsb = tile_size_bytes
+            .filter(|t| (1..=4).contains(t))
+            .or_else(|| (self.tg_end == self.tg_start).then_some(1))?;
+        let start = usize::try_from(hb).ok()?;
+        let end = usize::try_from(hb.saturating_add(ps))
+            .unwrap_or(usize::MAX)
+            .min(obu_payload.len());
+        Some((obu_payload.get(start..end)?, tsb))
+    }
 }
 /// Parses `tile_group_obu()` § 5.19 structure following `frame_header()`.
 ///
@@ -230,7 +244,7 @@ pub fn parse_tile_group_structure(
     layout: TileGroupLayout,
     sz: u64,
 ) -> Result<TileGroupStructure> {
-    parse_tile_group_structure_with_bru(reader, layout, sz, None)
+    parse_tile_group_structure_inner(reader, layout, sz, false, None)
 }
 /// [`parse_tile_group_structure`] with optional BRU per-tile active flags.
 ///
@@ -242,68 +256,66 @@ pub fn parse_tile_group_structure_with_bru(
     sz: u64,
     bru_tile_active: Option<&mut Vec<bool>>,
 ) -> Result<TileGroupStructure> {
-    SyntaxReader::with_noop(reader, |sr| {
-        parse_tile_group_structure_with_reader(sr, layout, sz, bru_tile_active)
-    })
+    let use_bru = bru_tile_active.is_some();
+    parse_tile_group_structure_inner(reader, layout, sz, use_bru, bru_tile_active)
 }
-pub(crate) fn parse_tile_group_structure_with_reader<O: SyntaxObserver>(
-    sr: &mut SyntaxReader<'_, '_, O>,
+/// [`parse_tile_group_structure`] skipping BRU active flags when `use_bru` is set.
+///
+/// # Errors
+/// As [`parse_tile_group_structure`].
+pub fn parse_tile_group_structure_bru(
+    reader: &mut BitReader<'_>,
     layout: TileGroupLayout,
     sz: u64,
-    bru_tile_active: Option<&mut Vec<bool>>,
+    use_bru: bool,
 ) -> Result<TileGroupStructure> {
-    sr.in_struct("tile_group_obu", Some("5.19"), |sr| {
-        let num_tiles = layout.num_tiles;
-        let mut s = TileGroupStructure::whole_frame(num_tiles);
-        let result = (|| -> Result<()> {
-            s.tile_start_and_end_present_flag = sr.read_flag_or(
-                num_tiles > 1,
-                "tile_start_and_end_present_flag",
-                "NumTiles <= 1",
-                false,
-            )?;
-            if num_tiles > 1 && s.tile_start_and_end_present_flag {
-                let bits = layout.tile_bits();
-                s.tg_start = sr.read_bits("tg_start", bits)?;
-                s.tg_end = sr.read_bits("tg_end", bits)?;
-            } else {
-                sr.inferred_u64("tg_start", "!tile_start_and_end_present_flag", 0);
-                sr.inferred_u64(
-                    "tg_end",
-                    "!tile_start_and_end_present_flag",
-                    u64::from(s.tg_end),
-                );
-            }
-            if let Some(actives) = bru_tile_active {
-                actives.clear();
-                for tile_num in s.tg_start..=s.tg_end {
-                    let active = if num_tiles > 1 {
-                        sr.in_loop_item("tile", tile_num as usize, |sr| {
-                            sr.read_flag("bru_tile_active")
-                        })?
-                    } else {
-                        sr.inferred_bool("bru_tile_active", "NumTiles <= 1", true);
-                        true
-                    };
-                    actives.push(active);
-                }
-            }
-            sr.byte_align_zero()
-        })();
-        match result {
-            Ok(()) => {
-                let hb = sr.consumed_bits() / 8;
-                s.header_bytes = Some(hb);
-                s.payload_size = Some(sz.saturating_sub(hb));
-                Ok(s)
-            }
-            Err(Error::UnexpectedEof { .. }) => {
-                s.outcome = TileGroupStructureOutcome::Truncated;
-                Ok(s)
-            }
-            Err(other) => Err(other),
+    parse_tile_group_structure_inner(reader, layout, sz, use_bru, None)
+}
+fn parse_tile_group_structure_inner(
+    reader: &mut BitReader<'_>,
+    layout: TileGroupLayout,
+    sz: u64,
+    use_bru: bool,
+    mut bru_tile_active: Option<&mut Vec<bool>>,
+) -> Result<TileGroupStructure> {
+    let num_tiles = layout.num_tiles;
+    let mut s = TileGroupStructure::whole_frame(num_tiles);
+    let result = (|| -> Result<()> {
+        if num_tiles > 1 && reader.read_flag()? {
+            s.tile_start_and_end_present_flag = true;
+            let bits = layout.tile_bits();
+            s.tg_start = reader.read_bits(bits)?;
+            s.tg_end = reader.read_bits(bits)?;
         }
-    })
+        if use_bru {
+            let count = if s.tg_end >= s.tg_start {
+                u64::from(s.tg_end - s.tg_start) + 1
+            } else {
+                0
+            };
+            if let Some(actives) = bru_tile_active.as_deref_mut() {
+                actives.clear();
+                for _ in 0..count {
+                    actives.push(num_tiles <= 1 || reader.read_flag()?);
+                }
+            } else if num_tiles > 1 {
+                reader.skip_bits(count)?;
+            }
+        }
+        reader.byte_align_zero()
+    })();
+    match result {
+        Ok(()) => {
+            let hb = reader.consumed_bits() / 8;
+            (s.header_bytes, s.payload_size) = (Some(hb), Some(sz.saturating_sub(hb)));
+            Ok(s)
+        }
+        Err(Error::UnexpectedEof { .. }) => {
+            s.outcome = TileGroupStructureOutcome::Truncated;
+            Ok(s)
+        }
+        Err(other) => Err(other),
+    }
 }
 impl TileFramingDefect {
     /// `TileNum` of the offending tile.
@@ -318,14 +330,17 @@ impl TileFramingDefect {
     pub const fn size_field_offset(self) -> u64 {
         match self {
             Self::SizeFieldTruncated {
-                size_field_offset, ..
+                size_field_offset: o,
+                ..
             }
             | Self::TileSizeOverflowsPayload {
-                size_field_offset, ..
-            } => size_field_offset,
-            Self::ZeroSizeTile {
-                tile_data_offset, ..
-            } => tile_data_offset,
+                size_field_offset: o,
+                ..
+            }
+            | Self::ZeroSizeTile {
+                tile_data_offset: o,
+                ..
+            } => o,
         }
     }
 }
@@ -510,9 +525,7 @@ impl RecordedFrameHeaderBits {
             num_frame_header_bits.min((bits.len() as u64).saturating_mul(8));
         bits.truncate(num_frame_header_bits.div_ceil(8) as usize);
         let tail = num_frame_header_bits % 8;
-        if tail != 0
-            && let Some(byte) = bits.last_mut()
-        {
+        if let Some(byte) = bits.last_mut().filter(|_| tail != 0) {
             *byte &= u8::MAX << (8 - tail);
         }
         Self {

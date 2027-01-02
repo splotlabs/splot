@@ -10,7 +10,10 @@ use splot_core::{
         layer_config_record::LayerConfigurationRecord,
     },
     hls::{MultiFrameHeader, MultistreamDecoderOperation},
-    hls_state::lcr::{LcrViolation, validate_lcr_record},
+    hls_state::{
+        lcr::{LcrViolation, validate_lcr_record},
+        msdo::{MsdoViolation, validate_msdo_fields},
+    },
     level::{is_defined_config_idc, is_defined_max_interop, is_reserved_level},
 };
 
@@ -32,13 +35,15 @@ pub(super) fn check_msdo(
     rep: &mut ValidationReport,
 ) {
     let off = obu.offset;
-    check_err!(msdo.num_streams_minus_2 > 2 => rep, off, "msdo/too-many-streams", "6.6"; "num_streams_minus_2 {} must not exceed 2", msdo.num_streams_minus_2);
-    let mp = msdo.multistream_profile_idc.get();
-    for (i, sub) in msdo.sub_streams().iter().enumerate() {
-        check_err!(mp < sub.sub_stream_max_profile => rep, off, "msdo/profile-below-substream-max", "6.6"; "multistream_profile_idc {mp} is below sub_stream_max_profile[{i}] {} (§ 6.6: multistream_profile_idc must be >= every sub_stream_max_profile[i])", sub.sub_stream_max_profile);
-    }
-    check_err!(is_reserved_level(msdo.multistream_level_idx) => rep, off, "annex-a/level-reserved", "A.4"; "multistream_level_idx {} is reserved by Table A.7.", msdo.multistream_level_idx);
-    check_err!(msdo.multistream_profile_idc.is_reserved() => rep, off, "annex-a/profile-reserved", "A.2"; "multistream_profile_idc {mp} is reserved (5..=30); it conforms to no AV2 profile defined in this version of the specification (§ 6.6 binds its value space to seq_profile_idc / Annex A.2 Table A.1; the spec's \"Table A.4\" cross-reference is an erratum)");
+    validate_msdo_fields(msdo, |v| {
+        match_err! { v => rep, off;
+            MsdoViolation::NumStreamsOutOfRange(n) => "msdo/too-many-streams", "6.6", ("num_streams_minus_2 {n} must not exceed 2");
+            MsdoViolation::SubProfileExceedsMax { sub_index, profile, max_profile } => "msdo/profile-below-substream-max", "6.6", ("multistream_profile_idc {max_profile} is below sub_stream_max_profile[{sub_index}] {profile} (§ 6.6: multistream_profile_idc must be >= every sub_stream_max_profile[i])");
+            MsdoViolation::ReservedLevel(lv) => "annex-a/level-reserved", "A.4", ("multistream_level_idx {lv} is reserved by Table A.7.");
+            MsdoViolation::ReservedProfile(mp) => "annex-a/profile-reserved", "A.2", ("multistream_profile_idc {mp} is reserved (5..=30); it conforms to no AV2 profile defined in this version of the specification (§ 6.6 binds its value space to seq_profile_idc / Annex A.2 Table A.1; the spec's \"Table A.4\" cross-reference is an erratum)");
+            _;
+        }
+    });
 }
 
 pub(super) fn check_multi_frame_header(

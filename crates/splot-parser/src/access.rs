@@ -6,7 +6,7 @@
 use splot_core::headers::frame::{FrameHeaderCore, FrameHeaderParseStatus};
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
 use splot_core::span::ByteOffset;
-use splot_core::types::{ExtendedLayerId, GLOBAL_XLAYER_ID};
+use splot_core::types::{ExtendedLayerId, GLOBAL_XLAYER_ID, XLayerSet};
 use std::collections::BTreeMap;
 
 /// The random access process that applies to an extended layer (AV2 § 7.4.1).
@@ -84,7 +84,8 @@ pub(crate) struct UnitAccess {
     /// Walk each pair in reverse. The atlas is a leaf, so following the parent
     /// record can replace the pair without discarding a pending dependency.
     sent: BTreeMap<LayerObject, [Option<LayerObject>; 2]>,
-    layers: BTreeMap<ExtendedLayerId, LayerAccess>,
+    active: XLayerSet,
+    layers: [Option<Box<LayerAccess>>; 32],
 }
 
 #[derive(Debug, Default)]
@@ -124,11 +125,13 @@ impl UnitAccess {
         used: [Option<AccessDependency>; 3],
         core: Option<&FrameHeaderCore>,
     ) {
-        let layer = self.layers.entry(x).or_default();
+        self.active.insert(x);
+        let layer = self.layers[usize::from(x.get())].get_or_insert_default();
         layer.kind = layer.kind.or(kind);
         layer.incomplete |= !core.is_some_and(is_complete);
-        let direct = used.into_iter().flatten();
-        let mut pending = direct
+        let mut pending = used
+            .into_iter()
+            .flatten()
             .chain(core.into_iter().flat_map(header_dependencies))
             .rev();
         let mut links = [].iter().rev().flatten().copied();
@@ -150,17 +153,24 @@ impl UnitAccess {
     /// Returns the evidence of a complete unit and clears it.
     pub(crate) fn take(&mut self, unit_offset: ByteOffset) -> Vec<RandomAccess> {
         self.sent.clear();
-        let layers = core::mem::take(&mut self.layers).into_iter();
-        let access = layers.filter_map(|(layer, access)| {
-            Some(RandomAccess {
-                layer,
-                kind: access.kind?,
-                unit_offset,
-                missing: access.missing,
-                complete: !access.incomplete,
+        core::mem::take(&mut self.active)
+            .iter()
+            .filter_map(|layer| {
+                let access = self.layers[usize::from(layer.get())].as_deref_mut()?;
+                let (kind, incomplete) =
+                    (access.kind.take(), core::mem::take(&mut access.incomplete));
+                if kind.is_none() {
+                    access.missing.clear();
+                }
+                Some(RandomAccess {
+                    layer,
+                    kind: kind?,
+                    unit_offset,
+                    missing: core::mem::take(&mut access.missing),
+                    complete: !incomplete,
+                })
             })
-        });
-        access.collect()
+            .collect()
     }
 }
 

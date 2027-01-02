@@ -73,8 +73,12 @@ pub_enums! {
         LargePictureOutOfRange,
         /// `sub_xlayer_id` is 31, the global layer.
         SubXLayerReserved(u8),
-        /// The profile of a sub-stream is reserved, or more than the multistream profile.
-        SubProfileInvalid {
+        /// `sub_stream_max_profile` is a reserved value, 5 to 30.
+        SubProfileReserved(u8),
+        /// `sub_stream_max_profile` exceeds `multistream_profile_idc`.
+        SubProfileExceedsMax {
+            /// Position of the entry in the MSDO, from 0.
+            sub_index: usize,
             /// `sub_stream_max_profile`.
             profile: u8,
             /// `multistream_profile_idc`.
@@ -239,15 +243,14 @@ pub fn validate_msdo_fields(
     msdo: &MultistreamDecoderOperation,
     mut on_violation: impl FnMut(MsdoViolation),
 ) {
+    let mp = msdo.multistream_profile_idc.get();
     if msdo.num_streams_minus_2 > 2 {
         on_violation(MsdoViolation::NumStreamsOutOfRange(
             msdo.num_streams_minus_2,
         ));
     }
     if msdo.multistream_profile_idc.is_reserved() {
-        on_violation(MsdoViolation::ReservedProfile(
-            msdo.multistream_profile_idc.get(),
-        ));
+        on_violation(MsdoViolation::ReservedProfile(mp));
     }
     if is_reserved_level(msdo.multistream_level_idx) {
         on_violation(MsdoViolation::ReservedLevel(msdo.multistream_level_idx));
@@ -259,16 +262,19 @@ pub fn validate_msdo_fields(
     {
         on_violation(MsdoViolation::LargePictureOutOfRange);
     }
-    for sub in msdo.sub_streams() {
+    for (sub_index, sub) in msdo.sub_streams().iter().enumerate() {
+        let profile = sub.sub_stream_max_profile;
         if sub.sub_xlayer_id >= GLOBAL_XLAYER_ID.get() {
             on_violation(MsdoViolation::SubXLayerReserved(sub.sub_xlayer_id));
         }
-        if ProfileIdc::from_bits(sub.sub_stream_max_profile).is_reserved()
-            || sub.sub_stream_max_profile > msdo.multistream_profile_idc.get()
-        {
-            on_violation(MsdoViolation::SubProfileInvalid {
-                profile: sub.sub_stream_max_profile,
-                max_profile: msdo.multistream_profile_idc.get(),
+        if ProfileIdc::from_bits(profile).is_reserved() {
+            on_violation(MsdoViolation::SubProfileReserved(profile));
+        }
+        if profile > mp {
+            on_violation(MsdoViolation::SubProfileExceedsMax {
+                sub_index,
+                profile,
+                max_profile: mp,
             });
         }
     }

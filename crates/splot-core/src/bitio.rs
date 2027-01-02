@@ -136,10 +136,7 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn read_bits(&mut self, n: u32) -> Result<u32> {
         if n > 32 {
-            return Err(Error::BitWidthTooLarge {
-                requested: n,
-                max: 32,
-            });
+            return Err(bit_width_err(n, 32));
         }
         if n == 0 {
             return Ok(0);
@@ -152,27 +149,8 @@ impl<'a> BitReader<'a> {
             return Ok((window >> (64 - total_bit)) as u32 & (u32::MAX >> (32 - n)));
         }
         let window = be_window(self.data, self.byte_pos);
-        self.advance_checked(n)?;
+        self.skip_bits(u64::from(n))?;
         Ok((window >> (64 - bit_pos - n)) as u32 & (u32::MAX >> (32 - n)))
-    }
-
-    fn advance_checked(&mut self, n: u32) -> Result<()> {
-        let start = self.consumed_bit_count();
-        let within_payload = start
-            .checked_add(n as usize)
-            .is_some_and(|end| end <= self.data.len().saturating_mul(8));
-        if !within_payload {
-            self.byte_pos = self.data.len();
-            self.bit_pos = 0;
-            return Err(Error::UnexpectedEof {
-                offset: self.byte_offset(),
-                needed: 1,
-            });
-        }
-        let consumed = start + n as usize;
-        self.byte_pos = consumed / 8;
-        self.bit_pos = (consumed % 8) as u8;
-        Ok(())
     }
 
     /// Reads `n` bits (MSB-first) into a `u8`.
@@ -182,25 +160,31 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn read_bits_u8(&mut self, n: u32) -> Result<u8> {
         if n > 8 {
-            return Err(Error::BitWidthTooLarge {
-                requested: n,
-                max: 8,
-            });
+            return Err(bit_width_err(n, 8));
         }
         Ok(self.read_bits(n)? as u8)
     }
 
-    /// Skips `n` bits, reading them in 32-bit chunks.
+    /// Skips `n` bits.
     ///
     /// # Errors
     /// Returns [`Error::UnexpectedEof`] at end of input, with the reader positioned at end of input.
-    pub fn skip_bits(&mut self, mut n: u64) -> Result<()> {
-        while n > 0 {
-            let chunk = n.min(32) as u32;
-            self.read_bits(chunk)?;
-            n -= u64::from(chunk);
+    pub fn skip_bits(&mut self, n: u64) -> Result<()> {
+        let bits = u64::from(self.bit_pos) + (n % 8);
+        let bit_pos = (bits % 8) as u8;
+        if let Some(byte_pos) = usize::try_from((n / 8) + (bits / 8))
+            .ok()
+            .and_then(|b| self.byte_pos.checked_add(b))
+            && (byte_pos < self.data.len() || (byte_pos == self.data.len() && bit_pos == 0))
+        {
+            (self.byte_pos, self.bit_pos) = (byte_pos, bit_pos);
+            return Ok(());
         }
-        Ok(())
+        (self.byte_pos, self.bit_pos) = (self.data.len(), 0);
+        Err(Error::UnexpectedEof {
+            offset: self.byte_offset(),
+            needed: 1,
+        })
     }
 
     /// Reads an AV2 `su(n)` signed integer descriptor (AV2 v1.0.0 § 4.11.7).
@@ -210,10 +194,7 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn read_su(&mut self, n: u32) -> Result<i32> {
         if n == 0 || n > 32 {
-            return Err(Error::BitWidthTooLarge {
-                requested: n,
-                max: 32,
-            });
+            return Err(bit_width_err(n, 32));
         }
         let value = self.read_bits(n)?;
         let shift = 32 - n;
@@ -326,10 +307,7 @@ impl<'a> BitReader<'a> {
     /// Returns [`Error::BitWidthTooLarge`] if `n > 32`, [`Error::InvalidRg`] if the unary prefix does not terminate within 32 bits or the value does not fit in a `u32`, or [`Error::UnexpectedEof`] if the code is truncated.
     pub fn read_rg(&mut self, n: u32) -> Result<u32> {
         if n > 32 {
-            return Err(Error::BitWidthTooLarge {
-                requested: n,
-                max: 32,
-            });
+            return Err(bit_width_err(n, 32));
         }
         if let Some(window) = try_be_u64(self.data, self.byte_pos) {
             let bit_pos = u32::from(self.bit_pos);
@@ -456,24 +434,24 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
     pub(crate) fn try_consume_valid_trailing_bits(&mut self, nb_bits: u64) -> bool {
-        if nb_bits == 0 || nb_bits != self.remaining_bits() {
-            return false;
-        }
-        let Some(&first_byte) = self.data.get(self.byte_pos) else {
+        let Some(&first) = self.data.get(self.byte_pos) else {
             return false;
         };
-        let mask = 0xFFu8 >> self.bit_pos;
-        let expected = 1u8 << (7 - self.bit_pos);
-        if (first_byte & mask) != expected {
+        if nb_bits == 0
+            || nb_bits != self.remaining_bits()
+            || (first & (0xFFu8 >> self.bit_pos)) != (1u8 << (7 - self.bit_pos))
+            || self.data[self.byte_pos + 1..].iter().any(|&b| b != 0)
+        {
             return false;
         }
-        if self.data[self.byte_pos + 1..].iter().any(|&b| b != 0) {
-            return false;
-        }
-        self.byte_pos = self.data.len();
-        self.bit_pos = 0;
+        (self.byte_pos, self.bit_pos) = (self.data.len(), 0);
         true
     }
+}
+
+#[cold]
+fn bit_width_err(requested: u32, max: u32) -> Error {
+    Error::BitWidthTooLarge { requested, max }
 }
 
 #[cfg(test)]

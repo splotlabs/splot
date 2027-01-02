@@ -14,10 +14,8 @@ pub(super) fn tile_group_structure_checks(
 ) {
     use TileFramingDefect as D;
     let (off, num_tiles) = (obu.offset, tiles.layout.num_tiles);
-    let mut actives = Vec::new();
-    let actives = tiles.use_bru.then_some(&mut actives);
     let size = obu.payload.len() as u64;
-    let Ok(st) = parse_tile_group_structure_with_bru(reader, tiles.layout, size, actives) else {
+    let Ok(st) = parse_tile_group_structure_bru(reader, tiles.layout, size, tiles.use_bru) else {
         emit_err!(rep, off, "tile-group/byte-alignment-zero-bit", "6.2.4"; "the §5.19 tile_group_obu() byte_alignment() padding contains a non-zero zero_bit (§6.2.4 requires every alignment bit to be 0)");
         return;
     };
@@ -32,25 +30,12 @@ pub(super) fn tile_group_structure_checks(
     if tg_end < tg_start || (num_tiles > 0 && tg_end >= num_tiles) {
         return;
     }
-    let (hb, ps) = opt_or!(st.header_bytes.zip(st.payload_size));
-    let tsb = match tiles.tile_size_bytes {
-        Some(v) if (1..=4).contains(&v) => v,
-        None if tg_end == tg_start => 1,
-        _ => return,
-    };
-    let (start_off, end_off) = (
-        usize::try_from(hb).unwrap_or(usize::MAX),
-        usize::try_from(hb.saturating_add(ps)).unwrap_or(usize::MAX),
-    );
-    let def = opt_or!(
-        obu.payload
-            .get(start_off..end_off.min(obu.payload.len()))
-            .and_then(|reg| check_tile_group_framing(reg, tg_start, tg_end, tsb, false))
-    );
+    let (reg, tsb) = opt_or!(st.payload_region(obu.payload, tiles.tile_size_bytes));
+    let def = opt_or!(check_tile_group_framing(reg, tg_start, tg_end, tsb, false));
     let anchor = ByteOffset::new(
         obu.payload_offset()
             .get()
-            .saturating_add(hb)
+            .saturating_add(st.header_bytes.unwrap_or(0))
             .saturating_add(def.size_field_offset()),
     );
     match_err! { def => rep, anchor;

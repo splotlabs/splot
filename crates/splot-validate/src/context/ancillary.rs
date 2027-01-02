@@ -3,7 +3,9 @@
 
 //! Quantizer-matrix, film-grain, content-interpretation, metadata, scan-type, and timecode checks.
 
-use splot_core::hls_state::ancillary::{FrameQmViolation, QmObserveViolation, QmSlotTable};
+use splot_core::hls_state::ancillary::{
+    FrameQmViolation, QmObserveViolation, QmSlotTable, metadata_layers,
+};
 
 use super::*;
 
@@ -221,31 +223,25 @@ fn derive_hdr_assoc(
 ) -> Option<HdrAssociation> {
     let x = obu.header.extended_layer_id;
     match lid {
-        1 if x.is_global() => Some(HdrAssociation::Universal),
-        1 => Some(HdrAssociation::XLayerWide(x)),
-        2 if !x.is_global() => {
-            let mut ms = [0u8; 32];
-            ms[usize::from(x.get())] = 1u8 << obu.header.embedded_layer_id.get();
-            Some(HdrAssociation::Masks(ms))
+        1 => {
+            return Some(if x.is_global() {
+                HdrAssociation::Universal
+            } else {
+                HdrAssociation::XLayerWide(x)
+            });
         }
-        3 => {
-            let mut ms = [0u8; 32];
-            if x.is_global() {
-                let (xm, mut it) = (xmap?, mmaps.iter());
-                for xi in 0..31u8 {
-                    if xm & (1 << xi) != 0 {
-                        ms[usize::from(xi)] |= *it.next()?;
-                    }
-                }
-            } else if let [single] = mmaps {
-                ms[usize::from(x.get())] = *single;
-            }
-            ms.iter()
-                .any(|&v| v != 0)
-                .then_some(HdrAssociation::Masks(ms))
+        2 if !x.is_global() => {}
+        3 if x.is_global() => {
+            (mmaps.len() >= (xmap? & 0x7FFF_FFFF).count_ones() as usize).then_some(())?;
         }
-        _ => None,
+        3 if mmaps.len() == 1 => {}
+        _ => return None,
     }
+    let mut ms = [0u8; 32];
+    ms[..31].copy_from_slice(&metadata_layers(&obu.header, lid, xmap, mmaps));
+    ms.iter()
+        .any(|&v| v != 0)
+        .then_some(HdrAssociation::Masks(ms))
 }
 
 fn pic_struct_group(v: u8) -> Option<(u8, &'static str)> {

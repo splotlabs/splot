@@ -314,25 +314,10 @@ fn tile_group_view(obu: &Obu<'_>, core: &FrameHeaderCore) -> Option<JsonObj> {
     reader.skip_bits(core.consumed_bits + 1).ok()?;
     let s = parse_tile_group_structure(&mut reader, layout, obu.payload.len() as u64).ok()?;
     let (mut framing_vec, mut defect) = (Vec::new(), None);
-    if let (Some(hb), Some(ps)) = (s.header_bytes, s.payload_size)
-        && s.tg_end >= s.tg_start
-    {
-        let count = u64::from(s.tg_end - s.tg_start) + 1;
-        let tsb = tile_info
-            .tile_size_bytes
-            .filter(|t| (1..=4).contains(t))
-            .or((count == 1).then_some(1));
-        let start = usize::try_from(hb).unwrap_or(usize::MAX);
-        let end = usize::try_from(hb.saturating_add(ps))
-            .unwrap_or(usize::MAX)
-            .min(obu.payload.len());
-        if let Some(tsb) = tsb
-            && let Some(region) = obu.payload.get(start..end)
-        {
-            let framing = parse_tile_group_framing(region, s.tg_start, s.tg_end, tsb, false);
-            framing_vec = framing.tiles.iter().map(|t| jobj! { "tile_num": t.tile_num, ?"size_field_offset": t.size_field_offset, "tile_data_offset": t.tile_data_offset, "tile_size": t.tile_size }).collect();
-            defect = framing.defect.map(TileFramingDefect::label);
-        }
+    if let Some((region, tsb)) = s.payload_region(obu.payload, tile_info.tile_size_bytes) {
+        let framing = parse_tile_group_framing(region, s.tg_start, s.tg_end, tsb, false);
+        framing_vec = framing.tiles.iter().map(|t| jobj! { "tile_num": t.tile_num, ?"size_field_offset": t.size_field_offset, "tile_data_offset": t.tile_data_offset, "tile_size": t.tile_size }).collect();
+        defect = framing.defect.map(TileFramingDefect::label);
     }
     Some(jobj! {
         @"payload_kind": "tile_group_structure", "num_tiles": layout.num_tiles,

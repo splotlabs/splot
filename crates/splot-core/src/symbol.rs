@@ -1376,11 +1376,7 @@ impl<'a> SymbolDecoder<'a> {
         }
         self.consume(cur, prev);
         if update {
-            let state = if N < 4 {
-                (word >> (16 * (N - 1))) as u16
-            } else {
-                cdf[N - 1]
-            };
+            let state = (word >> (16 * (N - 1))) as u16;
             word = adapt_word::<N>(cdf, word, symbol, trusted_rate::<N>(state));
         }
         (symbol, word)
@@ -1437,11 +1433,7 @@ impl<'a> SymbolDecoder<'a> {
         let trailing_bit_position = current.checked_sub(rewind).ok_or_else(|| {
             self.state_error(SymbolDecoderErrorKind::TrailingBitOutOfRange { bit_position: 0 })
         })?;
-        let skip = if symbol_max_bits > 0 {
-            symbol_max_bits as u64
-        } else {
-            0
-        };
+        let skip = symbol_max_bits.max(0) as u64;
         let padding_end_position = current.checked_add(skip).ok_or_else(|| {
             self.state_error(SymbolDecoderErrorKind::PaddingEndOutOfRange {
                 bit_position: u64::MAX,
@@ -1478,11 +1470,20 @@ impl<'a> SymbolDecoder<'a> {
                 SymbolDecoderErrorKind::MissingTrailingOneBit,
             ));
         }
-        for bit_position in trailing_bit_position + 1..padding_end_position {
-            if self.bit_at(bit_position) != Some(0) {
-                return Err(self
-                    .state_error_at_bit(bit_position, SymbolDecoderErrorKind::NonZeroPaddingBit));
+        let next = trailing_bit_position + 1;
+        if let Some((&first, rest)) = self
+            .data
+            .get((next / 8) as usize..(padding_end_position / 8) as usize)
+            .and_then(<[u8]>::split_first)
+            && let Some(bit) = match first & (0xFFu8 >> (next % 8)) {
+                0 => rest
+                    .iter()
+                    .position(|&b| b != 0)
+                    .map(|i| (next & !7) + (i as u64 + 1) * 8 + u64::from(rest[i].leading_zeros())),
+                b => Some((next & !7) + u64::from(b.leading_zeros())),
             }
+        {
+            return Err(self.state_error_at_bit(bit, SymbolDecoderErrorKind::NonZeroPaddingBit));
         }
         Ok(SymbolDecoderSummary {
             consumed_bits: SymbolBitPosition::new(padding_end_position),

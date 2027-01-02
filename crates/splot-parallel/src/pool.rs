@@ -258,51 +258,41 @@ struct PoolCore {
 
 impl PoolCore {
     fn drain_urgent(&self) -> bool {
-        if self.urgent.0.load(Ordering::Relaxed) == 0 {
-            return false;
-        }
-        let urgent: Vec<Arc<PoolJob>> = {
-            let jobs = self.jobs.read();
-            jobs.iter()
-                .rev()
-                .take_while(|job| job.urgent)
-                .cloned()
-                .collect()
-        };
-        urgent.iter().any(|job| job.drain(self, None))
+        self.urgent.0.load(Ordering::Relaxed) != 0 && self.drain_jobs(true)
     }
 
     fn drain_any(&self) -> bool {
-        let epoch = self.jobs_epoch.0.load(Ordering::Acquire);
+        self.drain_jobs(false)
+    }
+
+    fn drain_jobs(&self, urgent_only: bool) -> bool {
+        let epoch = (!urgent_only).then(|| self.jobs_epoch.0.load(Ordering::Acquire));
         let first = {
             let jobs = self.jobs.read();
-            if jobs.is_empty() {
-                return false;
-            }
-            jobs.iter().rev().find(|job| !job.is_done()).cloned()
+            jobs.iter()
+                .rev()
+                .take_while(|job| !urgent_only || job.urgent)
+                .find(|job| !job.is_done())
+                .cloned()
         };
         let Some(first_job) = first else {
             return false;
         };
-        if first_job.drain(self, Some(epoch)) {
+        if first_job.drain(self, epoch) {
             return true;
         }
         let first_ptr = Arc::as_ptr(&first_job);
-        let fallback_epoch = self.jobs_epoch.0.load(Ordering::Acquire);
+        let fallback_epoch = (!urgent_only).then(|| self.jobs_epoch.0.load(Ordering::Acquire));
         let snapshot: Vec<Arc<PoolJob>> = {
             let jobs = self.jobs.read();
             jobs.iter()
                 .rev()
+                .take_while(|job| !urgent_only || job.urgent)
                 .filter(|job| !job.is_done() && !core::ptr::eq(Arc::as_ptr(job), first_ptr))
                 .cloned()
                 .collect()
         };
-        for job in snapshot {
-            if job.drain(self, Some(fallback_epoch)) {
-                return true;
-            }
-        }
-        false
+        snapshot.iter().any(|job| job.drain(self, fallback_epoch))
     }
 
     /// Changes after each new job and item.
