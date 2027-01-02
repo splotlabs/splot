@@ -21,10 +21,12 @@
 
 use std::collections::BTreeMap;
 
+use fearless_simd::{Select as _, Simd, SimdBase as _, SimdFloat as _, SimdMask as _, f64x4};
 use splot_core::headers::frame::global_motion::base_prediction;
 use splot_core::headers::frame::{RESTRICTED_ORDER_HINT, get_relative_dist};
 
 use crate::gop::GopFrame;
+use crate::kernels::encode_simd;
 use crate::lookahead::{BLOCK, BlockMotion, Lookahead, Sources, nearest};
 use crate::rate_control::FrameType;
 
@@ -331,7 +333,7 @@ pub(super) fn detect_consensus(
         pairs.to_vec(),
         1,
         iterations,
-        |pairs| [shift(pairs[next(pairs.len())]), None],
+        &mut |pairs| [shift(pairs[next(pairs.len())]), None],
         radius,
     )?;
     let mut next = sampler(seed);
@@ -339,7 +341,7 @@ pub(super) fn detect_consensus(
         pairs.to_vec(),
         1,
         iterations,
-        |pairs| {
+        &mut |pairs| {
             let (p0, p1) = draw_stratified_pair(pairs, &buckets, &mut next);
             [shift(p0), two_point(p0, p1)]
         },
@@ -396,42 +398,62 @@ fn draw_stratified_pair(
     (pairs[i], pairs[j])
 }
 
-/// Weighted least-squares (`ROTZOOM` and `AFFINE`) with Huber IRLS passes.
-pub(super) fn irls_fit(pairs: &[Pair], rotzoom_only: bool, tau: f64) -> Option<[Option<Model>; 2]> {
-    let mut models = weighted_least_squares(pairs, None, rotzoom_only);
-    let idx = usize::from(!rotzoom_only);
-    let mut model = models[idx].or(models[0])?;
-    let mut weights = vec![1.0; pairs.len()];
-    for _ in 0..2 {
-        let [a, b, c, d, tx, ty] = model;
-        for (w, &[x, y, u, v]) in weights.iter_mut().zip(pairs) {
-            let err = (a * x + b * y + tx - u).hypot(c * x + d * y + ty - v);
-            *w = if err <= tau { 1.0 } else { tau / err };
-        }
-        models = weighted_least_squares(pairs, Some(&weights), rotzoom_only);
-        model = models[idx].or(models[0])?;
-    }
-    Some(models)
+struct SoaPairs<'a> {
+    chunks: Vec<[[f64; 4]; 4]>,
+    tail: &'a [Pair],
 }
 
-/// Weighted rotation-zoom (slot 0) and affine (slot 1) fits over `pairs`.
-pub(super) fn weighted_least_squares(
+impl<'a> SoaPairs<'a> {
+    fn pack(pairs: &'a [Pair]) -> Self {
+        let (groups, tail) = pairs.as_chunks::<4>();
+        let chunks = groups
+            .iter()
+            .map(|g| {
+                [
+                    [g[0][0], g[1][0], g[2][0], g[3][0]],
+                    [g[0][1], g[1][1], g[2][1], g[3][1]],
+                    [g[0][2], g[1][2], g[2][2], g[3][2]],
+                    [g[0][3], g[1][3], g[2][3], g[3][3]],
+                ]
+            })
+            .collect();
+        Self { chunks, tail }
+    }
+}
+
+fn huber_weights_scalar(&[a, b, c, d, tx, ty]: &Model, pairs: &[Pair], tau: f64, out: &mut [f64]) {
+    for (w, &[x, y, u, v]) in out.iter_mut().zip(pairs) {
+        let err = (a * x + b * y + tx - u).hypot(c * x + d * y + ty - v);
+        *w = if err <= tau { 1.0 } else { tau / err };
+    }
+}
+
+fn accum_means_scalar(
     pairs: &[Pair],
-    weights: Option<&[f64]>,
-    rotzoom_only: bool,
-) -> [Option<Model>; 2] {
-    let w_at = |i: usize| weights.and_then(|w| w.get(i).copied()).unwrap_or(1.0);
-    let (mut sw, mut sx, mut sy, mut su, mut sv) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    w_at: impl Fn(usize) -> f64,
+    (mut sw, mut sx, mut sy, mut su, mut sv): (f64, f64, f64, f64, f64),
+) -> (f64, f64, f64, f64, f64) {
     for (i, &[x, y, u, v]) in pairs.iter().enumerate() {
         let w = w_at(i);
         (sw, sx, sy, su, sv) = (sw + w, sx + w * x, sy + w * y, su + w * u, sv + w * v);
     }
-    if sw <= 0.0 {
-        return [None, None];
-    }
-    let (mx, my, mu, mv) = (sx / sw, sy / sw, su / sw, sv / sw);
-    let (mut sxx, mut sxy, mut syy, mut sxu, mut syu, mut sxv, mut syv) =
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    (sw, sx, sy, su, sv)
+}
+
+fn accum_moments_scalar(
+    pairs: &[Pair],
+    w_at: impl Fn(usize) -> f64,
+    (mx, my, mu, mv): (f64, f64, f64, f64),
+    [
+        mut sxx,
+        mut sxy,
+        mut syy,
+        mut sxu,
+        mut syu,
+        mut sxv,
+        mut syv,
+    ]: [f64; 7],
+) -> [f64; 7] {
     for (i, &[x, y, u, v]) in pairs.iter().enumerate() {
         let w = w_at(i);
         let (x, y, u, v) = (x - mx, y - my, u - mu, v - mv);
@@ -443,6 +465,14 @@ pub(super) fn weighted_least_squares(
             syv + w * y * v,
         );
     }
+    [sxx, sxy, syy, sxu, syu, sxv, syv]
+}
+
+fn solve_wls(
+    (mx, my, mu, mv): (f64, f64, f64, f64),
+    [sxx, sxy, syy, sxu, syu, sxv, syv]: [f64; 7],
+    rotzoom_only: bool,
+) -> [Option<Model>; 2] {
     let model = |a, b, c, d| [a, b, c, d, mu - a * mx - b * my, mv - c * mx - d * my];
     let den = sxx + syy;
     let rotzoom = (den >= 1.0).then(|| {
@@ -458,53 +488,241 @@ pub(super) fn weighted_least_squares(
     [rotzoom, affine]
 }
 
+fn wls_scalar(pairs: &[Pair], weights: Option<&[f64]>, rotzoom_only: bool) -> [Option<Model>; 2] {
+    let w_at = |i: usize| weights.and_then(|w| w.get(i).copied()).unwrap_or(1.0);
+    let (sw, sx, sy, su, sv) = accum_means_scalar(pairs, w_at, (0.0, 0.0, 0.0, 0.0, 0.0));
+    if sw <= 0.0 {
+        return [None, None];
+    }
+    let means = (sx / sw, sy / sw, su / sw, sv / sw);
+    let moments = accum_moments_scalar(pairs, w_at, means, [0.0; 7]);
+    solve_wls(means, moments, rotzoom_only)
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn wls_soa<S: Simd>(
+    simd: S,
+    soa: &SoaPairs<'_>,
+    weights: Option<(&[[f64; 4]], &[f64])>,
+    rotzoom_only: bool,
+) -> [Option<Model>; 2] {
+    let zero = f64x4::splat(simd, 0.0);
+    let one = f64x4::splat(simd, 1.0);
+    let (mut vsw, mut vsx, mut vsy, mut vsu, mut vsv) = (zero, zero, zero, zero, zero);
+    for (i, &[xs, ys, us, vs]) in soa.chunks.iter().enumerate() {
+        let w = weights.map_or(one, |(wc, _)| f64x4::load_array_ref(simd, &wc[i]));
+        vsw += w;
+        vsx += w * f64x4::load_array_ref(simd, &xs);
+        vsy += w * f64x4::load_array_ref(simd, &ys);
+        vsu += w * f64x4::load_array_ref(simd, &us);
+        vsv += w * f64x4::load_array_ref(simd, &vs);
+    }
+    let tail_w = |i: usize| weights.map_or(1.0, |(_, wt)| wt[i]);
+    let (sw, sx, sy, su, sv) = accum_means_scalar(
+        soa.tail,
+        tail_w,
+        (
+            vsw.reduce_sum(),
+            vsx.reduce_sum(),
+            vsy.reduce_sum(),
+            vsu.reduce_sum(),
+            vsv.reduce_sum(),
+        ),
+    );
+    if sw <= 0.0 {
+        return [None, None];
+    }
+    let means = (sx / sw, sy / sw, su / sw, sv / sw);
+    let (vmx, vmy, vmu, vmv) = (
+        f64x4::splat(simd, means.0),
+        f64x4::splat(simd, means.1),
+        f64x4::splat(simd, means.2),
+        f64x4::splat(simd, means.3),
+    );
+    let (mut vsxx, mut vsxy, mut vsyy, mut vsxu, mut vsyu, mut vsxv, mut vsyv) =
+        (zero, zero, zero, zero, zero, zero, zero);
+    for (i, &[xs, ys, us, vs]) in soa.chunks.iter().enumerate() {
+        let w = weights.map_or(one, |(wc, _)| f64x4::load_array_ref(simd, &wc[i]));
+        let x = f64x4::load_array_ref(simd, &xs) - vmx;
+        let y = f64x4::load_array_ref(simd, &ys) - vmy;
+        let u = f64x4::load_array_ref(simd, &us) - vmu;
+        let v = f64x4::load_array_ref(simd, &vs) - vmv;
+        let (wx, wy) = (w * x, w * y);
+        vsxx += wx * x;
+        vsxy += wx * y;
+        vsyy += wy * y;
+        vsxu += wx * u;
+        vsyu += wy * u;
+        vsxv += wx * v;
+        vsyv += wy * v;
+    }
+    let moments = accum_moments_scalar(
+        soa.tail,
+        tail_w,
+        means,
+        [
+            vsxx.reduce_sum(),
+            vsxy.reduce_sum(),
+            vsyy.reduce_sum(),
+            vsxu.reduce_sum(),
+            vsyu.reduce_sum(),
+            vsxv.reduce_sum(),
+            vsyv.reduce_sum(),
+        ],
+    );
+    solve_wls(means, moments, rotzoom_only)
+}
+
+#[inline(never)]
+fn wls_soa_simd(
+    soa: &SoaPairs<'_>,
+    weights: Option<(&[[f64; 4]], &[f64])>,
+    rotzoom_only: bool,
+) -> [Option<Model>; 2] {
+    encode_simd!(simd => wls_soa(simd, soa, weights, rotzoom_only))
+}
+
+/// Weighted least-squares (`ROTZOOM` and `AFFINE`) with Huber IRLS passes.
+#[inline(never)]
+pub(super) fn irls_fit(pairs: &[Pair], rotzoom_only: bool, tau: f64) -> Option<[Option<Model>; 2]> {
+    let idx = usize::from(!rotzoom_only);
+    if pairs.len() < 8 {
+        let mut models = wls_scalar(pairs, None, rotzoom_only);
+        let mut model = models[idx].or(models[0])?;
+        let mut weights = [1.0; 7];
+        let weights = &mut weights[..pairs.len()];
+        for _ in 0..2 {
+            huber_weights_scalar(&model, pairs, tau, weights);
+            models = wls_scalar(pairs, Some(weights), rotzoom_only);
+            model = models[idx].or(models[0])?;
+        }
+        return Some(models);
+    }
+    let soa = SoaPairs::pack(pairs);
+    let mut w_chunks = vec![[0.0f64; 4]; soa.chunks.len()];
+    let mut w_tail = [0.0f64; 3];
+    let mut models = [None, None];
+    for iter in 0..3 {
+        let w = (iter > 0).then_some((&w_chunks[..], &w_tail[..soa.tail.len()]));
+        models = wls_soa_simd(&soa, w, rotzoom_only);
+        let model = models[idx].or(models[0])?;
+        if iter == 2 {
+            break;
+        }
+        encode_simd!(simd => {
+            let one = f64x4::splat(simd, 1.0);
+            let vtau = f64x4::splat(simd, tau);
+            let [va, vb, vc, vd, vtx, vty] = model.map(|v| f64x4::splat(simd, v));
+            for (dst, &[xs, ys, us, vs]) in w_chunks.iter_mut().zip(&soa.chunks) {
+                let x = f64x4::load_array_ref(simd, &xs);
+                let y = f64x4::load_array_ref(simd, &ys);
+                let eu = va * x + vb * y + vtx - f64x4::load_array_ref(simd, &us);
+                let ev = vc * x + vd * y + vty - f64x4::load_array_ref(simd, &vs);
+                let err = (eu * eu + ev * ev).sqrt();
+                err.simd_le(vtau).select(one, vtau / err).store_array(dst);
+            }
+        });
+        huber_weights_scalar(&model, soa.tail, tau, &mut w_tail[..soa.tail.len()]);
+    }
+    Some(models)
+}
+
+/// Weighted rotation-zoom (slot 0) and affine (slot 1) fits over `pairs`.
+pub(super) fn weighted_least_squares(
+    pairs: &[Pair],
+    weights: Option<&[f64]>,
+    rotzoom_only: bool,
+) -> [Option<Model>; 2] {
+    if pairs.len() < 8 || weights.is_some_and(|w| w.len() < pairs.len()) {
+        return wls_scalar(pairs, weights, rotzoom_only);
+    }
+    let soa = SoaPairs::pack(pairs);
+    let w_parts = weights.map(|w| w[..pairs.len()].as_chunks::<4>());
+    wls_soa_simd(&soa, w_parts, rotzoom_only)
+}
+
 pub(super) fn linear_motion([a, b, c, d, ..]: Model, w: f64, h: f64) -> f64 {
     ((a - 1.0).abs() * w + b.abs() * h).max(c.abs() * w + (d - 1.0).abs() * h) / 2.0
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn count_inlier_misses<S: Simd>(
+    simd: S,
+    &[xs, ys, us, vs]: &[[f64; 4]; 4],
+    [va, vb, vc, vd, vtx, vty]: [f64x4<S>; 6],
+    r2: f64x4<S>,
+) -> usize {
+    let x = f64x4::load_array_ref(simd, &xs);
+    let y = f64x4::load_array_ref(simd, &ys);
+    let eu = va * x + vb * y + vtx - f64x4::load_array_ref(simd, &us);
+    let ev = vc * x + vd * y + vty - f64x4::load_array_ref(simd, &vs);
+    let miss = !(eu * eu + ev * ev).simd_le(r2);
+    ((miss.to_bitmask() as u8) & 0xF).count_ones() as usize
+}
+
 /// Keeps the first highest-scoring hypothesis if it covers `required` pairs.
 /// Counting misses in small groups bounds the extra work after a loss becomes certain.
+#[inline(never)]
 pub(super) fn select_inliers(
     mut pairs: Vec<Pair>,
     required: usize,
     iterations: usize,
-    mut sample: impl FnMut(&[Pair]) -> [Option<Model>; 2],
+    sample: &mut dyn FnMut(&[Pair]) -> [Option<Model>; 2],
     radius: f64,
 ) -> Option<Vec<Pair>> {
-    if pairs.len() < MIN_PAIRS {
+    if pairs.len() < MIN_PAIRS || required > pairs.len() {
         return None;
     }
+    let r2_scalar = radius * radius;
     let fits = |&[a, b, c, d, tx, ty]: &Model, &[x, y, u, v]: &Pair| {
         let eu = a * x + b * y + tx - u;
         let ev = c * x + d * y + ty - v;
-        eu * eu + ev * ev <= radius * radius
+        eu * eu + ev * ev <= r2_scalar
     };
-    let mut best = None;
+    let soa = SoaPairs::pack(&pairs);
+    let (chunk_pairs, rem_chunk) = soa.chunks.as_chunks::<2>();
     let mut fewest_misses = pairs.len() - required + 1;
-    let (groups, tail) = pairs.as_chunks::<8>();
-    'hypothesis: for model in (0..iterations).flat_map(|_| sample(&pairs)).flatten() {
-        if best.as_ref() == Some(&model) {
-            continue;
-        }
-        let mut misses = 0;
-        for chunk in groups {
-            misses += chunk.iter().filter(|pair| !fits(&model, pair)).count();
-            if misses >= fewest_misses {
-                continue 'hypothesis;
+    let selected = encode_simd!(simd => {
+        let r2 = f64x4::splat(simd, r2_scalar);
+        let mut best = None;
+        let mut all_fit = false;
+        'hypothesis: for model in (0..iterations).flat_map(|_| sample(&pairs)).flatten() {
+            if best.as_ref() == Some(&model) {
+                continue;
+            }
+            let m = model.map(|v| f64x4::splat(simd, v));
+            let mut misses = 0;
+            for [c0, c1] in chunk_pairs {
+                misses +=
+                    count_inlier_misses(simd, c0, m, r2) + count_inlier_misses(simd, c1, m, r2);
+                if misses >= fewest_misses {
+                    continue 'hypothesis;
+                }
+            }
+            if let [c] = rem_chunk {
+                misses += count_inlier_misses(simd, c, m, r2);
+            }
+            misses += soa.tail.iter().filter(|pair| !fits(&model, pair)).count();
+            if misses == 0 {
+                all_fit = true;
+                break;
+            }
+            if misses < fewest_misses {
+                fewest_misses = misses;
+                best = Some(model);
             }
         }
-        misses += tail.iter().filter(|pair| !fits(&model, pair)).count();
-        if misses == 0 {
-            return Some(pairs);
-        }
-        if misses < fewest_misses {
-            fewest_misses = misses;
-            best = Some(model);
+        if all_fit { Some(None) } else { best.map(Some) }
+    });
+    match selected? {
+        None => Some(pairs),
+        Some(model) => {
+            pairs.retain(|pair| fits(&model, pair));
+            Some(pairs)
         }
     }
-    let model = best?;
-    pairs.retain(|pair| fits(&model, pair));
-    Some(pairs)
 }
 
 /// A deterministic xorshift sampler of indices below its argument, seeded by
@@ -563,7 +781,7 @@ mod tests {
                 })
                 .collect();
             let expected = pairs.iter().copied().step_by(2).collect::<Vec<_>>();
-            let selected = select_inliers(pairs, 1, 1, |_| models, INLIER_SAMPLES);
+            let selected = select_inliers(pairs, 1, 1, &mut |_| models, INLIER_SAMPLES);
             assert_eq!(selected, Some(expected));
         }
     }
@@ -670,6 +888,195 @@ mod tests {
                 (model, turns),
                 "{motion:?} {near} {scattered}: {found:?}"
             );
+        }
+    }
+
+    fn select_inliers_scalar(
+        mut pairs: Vec<Pair>,
+        required: usize,
+        iterations: usize,
+        mut sample: impl FnMut(&[Pair]) -> [Option<Model>; 2],
+        radius: f64,
+    ) -> Option<Vec<Pair>> {
+        if pairs.len() < MIN_PAIRS || required > pairs.len() {
+            return None;
+        }
+        let fits = |&[a, b, c, d, tx, ty]: &Model, &[x, y, u, v]: &Pair| {
+            let eu = a * x + b * y + tx - u;
+            let ev = c * x + d * y + ty - v;
+            eu * eu + ev * ev <= radius * radius
+        };
+        let mut best = None;
+        let mut fewest_misses = pairs.len() - required + 1;
+        let (groups, tail) = pairs.as_chunks::<8>();
+        'hypothesis: for model in (0..iterations).flat_map(|_| sample(&pairs)).flatten() {
+            if best.as_ref() == Some(&model) {
+                continue;
+            }
+            let mut misses = 0;
+            for chunk in groups {
+                misses += chunk.iter().filter(|pair| !fits(&model, pair)).count();
+                if misses >= fewest_misses {
+                    continue 'hypothesis;
+                }
+            }
+            misses += tail.iter().filter(|pair| !fits(&model, pair)).count();
+            if misses == 0 {
+                return Some(pairs);
+            }
+            if misses < fewest_misses {
+                fewest_misses = misses;
+                best = Some(model);
+            }
+        }
+        let model = best?;
+        pairs.retain(|pair| fits(&model, pair));
+        Some(pairs)
+    }
+
+    fn irls_fit_scalar(pairs: &[Pair], rotzoom_only: bool, tau: f64) -> Option<[Option<Model>; 2]> {
+        let mut models = wls_scalar(pairs, None, rotzoom_only);
+        let idx = usize::from(!rotzoom_only);
+        let mut model = models[idx].or(models[0])?;
+        let mut weights = vec![1.0; pairs.len()];
+        for _ in 0..2 {
+            huber_weights_scalar(&model, pairs, tau, &mut weights);
+            models = wls_scalar(pairs, Some(&weights), rotzoom_only);
+            model = models[idx].or(models[0])?;
+        }
+        Some(models)
+    }
+
+    fn assert_models_close(got: [Option<Model>; 2], exp: [Option<Model>; 2], ctx: &str) {
+        for slot in 0..2 {
+            match (got[slot], exp[slot]) {
+                (Some(a), Some(b)) => {
+                    for k in 0..6 {
+                        assert!(
+                            (a[k] - b[k]).abs() <= 1e-10 * b[k].abs().max(1.0),
+                            "{ctx} slot={slot} k={k}: {a:?} vs {b:?}"
+                        );
+                    }
+                }
+                (None, None) => {}
+                _ => panic!("{ctx} slot={slot}: {got:?} vs {exp:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn select_inliers_matches_scalar_bit_exact() {
+        let radius = 1.5;
+        let true_m = [
+            1.0 + 1.0 / 512.0,
+            1.0 / 1024.0,
+            -1.0 / 768.0,
+            1.0 - 1.0 / 512.0,
+            2.25,
+            -1.75,
+        ];
+        let alt_m = [1.0, 0.0, 0.0, 1.0, 2.25, -1.75];
+        let hyps = [Some(alt_m), Some(true_m)];
+        for n in 0..=35 {
+            let pairs: Vec<Pair> = (0..n)
+                .map(|i| {
+                    let x = ((i * 197) % 3840) as f64;
+                    let y = ((i * 113) % 2160) as f64;
+                    let u0 = true_m[0] * x + true_m[1] * y + true_m[4];
+                    let v0 = true_m[2] * x + true_m[3] * y + true_m[5];
+                    let (du, dv) = match i % 5 {
+                        0 => (radius, 0.0),
+                        1 => (0.0, -radius),
+                        2 => (radius + 1e-12, 0.0),
+                        3 => (0.5, -0.5),
+                        _ => (12.0, -9.0),
+                    };
+                    [x, y, u0 + du, v0 + dv]
+                })
+                .collect();
+            for req in [1, (n / 2).max(1), n] {
+                let got = select_inliers(pairs.clone(), req, 4, &mut |_| hyps, radius);
+                let exp = select_inliers_scalar(pairs.clone(), req, 4, |_| hyps, radius);
+                assert_eq!(got, exp, "n={n} req={req}");
+            }
+            let exact_pairs: Vec<Pair> = (0..n)
+                .map(|i| {
+                    let x = ((i * 151) % 3840) as f64;
+                    let y = ((i * 89) % 2160) as f64;
+                    [
+                        x,
+                        y,
+                        true_m[0] * x + true_m[1] * y + true_m[4],
+                        true_m[2] * x + true_m[3] * y + true_m[5],
+                    ]
+                })
+                .collect();
+            assert_eq!(
+                select_inliers(
+                    exact_pairs.clone(),
+                    1,
+                    2,
+                    &mut |_| [Some(true_m), None],
+                    radius
+                ),
+                select_inliers_scalar(exact_pairs, 1, 2, |_| [Some(true_m), None], radius),
+                "all-inlier n={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn irls_and_wls_match_scalar() {
+        let model = [
+            1.0 + 1.0 / 256.0,
+            1.0 / 512.0,
+            -1.0 / 384.0,
+            1.0 - 1.0 / 320.0,
+            -3.5,
+            4.25,
+        ];
+        for &n in &[2usize, 3, 8, 17, 35] {
+            let pairs: Vec<Pair> = (0..n)
+                .map(|i| {
+                    let x = (((i * 317) % 3800) + 20) as f64;
+                    let y = (((i * 211) % 2120) + 20) as f64;
+                    let outlier = if i % 4 == 3 {
+                        15.0
+                    } else {
+                        0.25 * (i % 3) as f64
+                    };
+                    let u = model[0] * x + model[1] * y + model[4] + outlier;
+                    let v = model[2] * x + model[3] * y + model[5] - outlier * 0.5;
+                    [x, y, u, v]
+                })
+                .collect();
+            let weights: Vec<f64> = (0..n).map(|i| 0.2 + ((i * 7) % 11) as f64 * 0.1).collect();
+            for rotzoom_only in [true, false] {
+                assert_models_close(
+                    weighted_least_squares(&pairs, None, rotzoom_only),
+                    wls_scalar(&pairs, None, rotzoom_only),
+                    &format!("wls unweighted n={n} rz={rotzoom_only}"),
+                );
+                assert_models_close(
+                    weighted_least_squares(&pairs, Some(&weights), rotzoom_only),
+                    wls_scalar(&pairs, Some(&weights), rotzoom_only),
+                    &format!("wls weighted n={n} rz={rotzoom_only}"),
+                );
+                assert_models_close(
+                    weighted_least_squares(&pairs, Some(&weights[..n / 2]), rotzoom_only),
+                    wls_scalar(&pairs, Some(&weights[..n / 2]), rotzoom_only),
+                    &format!("wls short-weights n={n} rz={rotzoom_only}"),
+                );
+                let got_irls = irls_fit(&pairs, rotzoom_only, INLIER_SAMPLES);
+                let exp_irls = irls_fit_scalar(&pairs, rotzoom_only, INLIER_SAMPLES);
+                match (got_irls, exp_irls) {
+                    (Some(a), Some(b)) => {
+                        assert_models_close(a, b, &format!("irls n={n} rz={rotzoom_only}"));
+                    }
+                    (None, None) => {}
+                    _ => panic!("irls n={n} rz={rotzoom_only}: {got_irls:?} vs {exp_irls:?}"),
+                }
+            }
         }
     }
 }

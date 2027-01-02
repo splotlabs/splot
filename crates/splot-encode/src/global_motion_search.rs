@@ -20,6 +20,10 @@
 
 use crate::write::BitWriter;
 use crate::write::global_motion::write_global_param;
+use fearless_simd::{
+    Select as _, Simd, SimdBase as _, SimdCombine as _, SimdCvtFloat as _, SimdFloat as _,
+    SimdInt as _, SimdMask as _, SimdWiden as _, f32x4, f32x8, f64x4, i32x4,
+};
 use splot_core::simd::SimdBackend;
 use splot_recon::{
     BitDepth, PlaneSlice, PreparedWarpPrediction, ReconSample, WarpPredictBlockParams, WarpShear,
@@ -31,7 +35,9 @@ use crate::global_motion::{
     PREC, Pair, PairMotion, TRANS_MAX, TRANS_STEP, detect_consensus, draw_stratified, irls_fit,
     linear_motion, quadrant_buckets, quantize, sampler, select_inliers,
 };
-use crate::kernels::{BlockDims, sad_with};
+use crate::kernels::{
+    BlockDims, encode_simd, gradient_products, load_as_u32, motion::half_row, sad_with,
+};
 use crate::lookahead::BlockMotion;
 
 /// RANSAC hypotheses per pair of frames.
@@ -54,47 +60,6 @@ const MAX_ERROR_RATIO_NUM: u128 = 85;
 /// Denominator of [`MAX_ERROR_RATIO_NUM`].
 const MAX_ERROR_RATIO_DEN: u128 = 100;
 
-#[derive(Clone, Copy)]
-enum PlaneSamples<'a> {
-    U8(&'a [u8]),
-    U16(&'a [u16]),
-}
-
-impl PlaneSamples<'_> {
-    #[inline]
-    fn at(self, idx: usize) -> u32 {
-        match self {
-            Self::U8(s) => u32::from(s[idx]),
-            Self::U16(s) => u32::from(s[idx]),
-        }
-    }
-    #[inline]
-    fn f64_at(self, idx: usize) -> f64 {
-        f64::from(self.at(idx))
-    }
-    #[inline]
-    const fn len(self) -> usize {
-        match self {
-            Self::U8(s) => s.len(),
-            Self::U16(s) => s.len(),
-        }
-    }
-}
-
-trait SampleView: ReconSample {
-    fn as_samples(slice: &[Self]) -> PlaneSamples<'_>;
-}
-impl SampleView for u8 {
-    fn as_samples(slice: &[Self]) -> PlaneSamples<'_> {
-        PlaneSamples::U8(slice)
-    }
-}
-impl SampleView for u16 {
-    fn as_samples(slice: &[Self]) -> PlaneSamples<'_> {
-        PlaneSamples::U16(slice)
-    }
-}
-
 /// The packed luma of the current and the reference source frames.
 struct LumaPair<'a, T> {
     backend: SimdBackend,
@@ -105,7 +70,7 @@ struct LumaPair<'a, T> {
     bit_depth: BitDepth,
 }
 
-impl<'a, T: SampleView> LumaPair<'a, T> {
+impl<'a, T: ReconSample> LumaPair<'a, T> {
     /// The pair of `current`, whose luma is `luma`, and `reference`.
     fn new(
         backend: SimdBackend,
@@ -122,10 +87,6 @@ impl<'a, T: SampleView> LumaPair<'a, T> {
             height: size.height(),
             bit_depth: current.bit_depth(),
         })
-    }
-
-    fn samples(&self) -> (PlaneSamples<'a>, PlaneSamples<'a>) {
-        (T::as_samples(self.current), T::as_samples(self.reference))
     }
 
     fn sad(&self, src: &[T], other: (&[T], usize), dims: BlockDims) -> u64 {
@@ -157,16 +118,16 @@ pub(crate) fn estimate(
 }
 
 /// [`estimate`] for one sample type.
-fn estimate_pair<T: SampleView>(
+fn estimate_pair<T: ReconSample>(
     frames: &LumaPair<'_, T>,
     (motion, _intra): (&[BlockMotion], &[u32]),
     ((cols, _rows), block): ((usize, usize), usize),
     (pred_bases, sad_per_bit, seed): (&[[i32; 6]], u64, u64),
 ) -> Option<PairMotion> {
-    let (cur_s, ref_s) = frames.samples();
     let pairs = collect_pairs(
-        cur_s,
-        ref_s,
+        frames.backend,
+        frames.current,
+        frames.reference,
         (frames.width, frames.height, frames.bit_depth),
         motion,
         (cols, block),
@@ -212,7 +173,15 @@ fn estimate_pair<T: SampleView>(
     let dims = (frames.width, frames.height, frames.bit_depth);
     for (rotzoom, model_ls) in [(true, rotzoom_ls), (false, affine_ls)] {
         if let Some(ls) = model_ls {
-            let gn = refine_model_gn(cur_s, ref_s, dims, &inliers, ls, rotzoom);
+            let gn = refine_model_gn(
+                frames.backend,
+                frames.current,
+                frames.reference,
+                dims,
+                &inliers,
+                ls,
+                rotzoom,
+            );
             for cand in [Some(ls), gn].into_iter().flatten().filter_map(quantize) {
                 push_seed(rotzoom, cand);
             }
@@ -254,12 +223,131 @@ fn bd_variance_scale(bit_depth: BitDepth) -> f64 {
     f64::from(1u32 << (2 * u32::from(bit_depth.bits().saturating_sub(8))))
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn samples4_f64<S: Simd, T: ReconSample>(simd: S, vals: [T; 4]) -> f64x4<S> {
+    let ints = i32x4::load_array(simd, vals.map(|v| i32::from(v.to_u16())));
+    f32x4::float_from(ints)
+        .combine(f32x4::splat(simd, 0.0))
+        .widen()
+        .0
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_row_f64<S: Simd, T: ReconSample>(simd: S, row: &[T], out: &mut [f64x4<S>]) {
+    if out.len() == 2 {
+        let (lo, hi) = f32x8::float_from(load_as_u32(simd, row).cast_signed()).widen();
+        out[0] = lo;
+        out[1] = hi;
+    } else {
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = samples4_f64(simd, row[4 * i..].as_chunks::<4>().0[0]);
+        }
+    }
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load4_step2_f64<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> f64x4<S> {
+    let c = row.as_chunks::<7>().0[0];
+    samples4_f64(simd, [c[0], c[2], c[4], c[6]])
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn h_interp_row<S: Simd, T: ReconSample>(
+    simd: S,
+    row: &[T],
+    w0x: f64x4<S>,
+    w1x: f64x4<S>,
+    out: &mut [f64x4<S>],
+) {
+    let zero = f64x4::splat(simd, 0.0);
+    let (mut left, mut right) = ([zero; 2], [zero; 2]);
+    let n = out.len();
+    load_row_f64(simd, row, &mut left[..n]);
+    load_row_f64(simd, &row[1..], &mut right[..n]);
+    for i in 0..n {
+        out[i] = w0x * left[i] + w1x * right[i];
+    }
+}
+
+fn bilinear_patch_origin(
+    (rw, rh): (usize, usize),
+    ref_len: usize,
+    (x0, y0, side): (usize, usize, usize),
+    (vx, vy): (f64, f64),
+) -> Option<(usize, usize, f64, f64)> {
+    if side == 0 || rw < side + 1 || rh < side + 1 || ref_len < rw.saturating_mul(rh) {
+        return None;
+    }
+    if !vx.is_finite() || !vy.is_finite() {
+        return None;
+    }
+    let (x_min, y_min) = (x0 as f64 + vx, y0 as f64 + vy);
+    let (x_max, y_max) = ((x0 + side - 1) as f64 + vx, (y0 + side - 1) as f64 + vy);
+    if x_min < 0.0 || y_min < 0.0 || x_max > (rw - 2) as f64 || y_max > (rh - 2) as f64 {
+        return None;
+    }
+    let (rx0, ry0) = (x_min.floor() as usize, y_min.floor() as usize);
+    if rx0 + side >= rw || ry0 + side >= rh {
+        return None;
+    }
+    Some((rx0, ry0, x_min - rx0 as f64, y_min - ry0 as f64))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn visit_bilinear_patch<S: Simd, T: ReconSample>(
+    simd: S,
+    ref_p: &[T],
+    (rw, rh): (usize, usize),
+    (x0, y0, side): (usize, usize, usize),
+    v: (f64, f64),
+    mut on_row: impl FnMut(usize, &[f64x4<S>]),
+) -> Option<()> {
+    let (rx0, ry0, fx, fy) = bilinear_patch_origin((rw, rh), ref_p.len(), (x0, y0, side), v)?;
+    let chunks = side / 4;
+    let zero = f64x4::splat(simd, 0.0);
+    let (w0x, w1x) = (f64x4::splat(simd, 1.0 - fx), f64x4::splat(simd, fx));
+    let (w0y, w1y) = (f64x4::splat(simd, 1.0 - fy), f64x4::splat(simd, fy));
+    let (mut prev, mut next, mut row) = ([zero; 2], [zero; 2], [zero; 2]);
+    for dy in 0..=side {
+        h_interp_row(
+            simd,
+            &ref_p[(ry0 + dy) * rw + rx0..],
+            w0x,
+            w1x,
+            &mut next[..chunks],
+        );
+        if dy > 0 {
+            for k in 0..chunks {
+                row[k] = w0y * prev[k] + w1y * next[k];
+            }
+            on_row(dy - 1, &row[..chunks]);
+        }
+        prev = next;
+    }
+    Some(())
+}
+
 /// Collects subpixel point pairs from structure-tensor corner patches using
 /// coarse-to-fine (`2x -> 1x`) damped 2x2 Gauss-Newton patch alignment.
 #[inline(never)]
-fn collect_pairs(
-    cur: PlaneSamples<'_>,
-    reference: PlaneSamples<'_>,
+fn collect_pairs<T: ReconSample>(
+    backend: SimdBackend,
+    cur: &[T],
+    reference: &[T],
     (width, height, bit_depth): (usize, usize, BitDepth),
     motion: &[BlockMotion],
     (cols, block): (usize, usize),
@@ -267,9 +355,8 @@ fn collect_pairs(
     if width < 12 || height < 12 {
         return Vec::new();
     }
-    let half_cur = downsample_2x(cur, width, height);
-    let half_ref = downsample_2x(reference, width, height);
-    let (half_cur_s, half_ref_s) = (PlaneSamples::U16(&half_cur), PlaneSamples::U16(&half_ref));
+    let half_cur = downsample_2x(backend, cur, width, height);
+    let half_ref = downsample_2x(backend, reference, width, height);
     let (hw, hh) = (width / 2, height / 2);
     let scale = f64::from((block / crate::lookahead::BLOCK) as i32);
     let bd_scale = bd_variance_scale(bit_depth);
@@ -279,182 +366,229 @@ fn collect_pairs(
         (block / 2).max(8)
     };
     let mut pairs = Vec::new();
-    for y in (1..height.saturating_sub(9)).step_by(step) {
-        for x in (1..width.saturating_sub(9)).step_by(step) {
-            let Some([sxx, sxy, syy]) = structure_tensor_8x8(cur, width, x, y) else {
-                continue;
-            };
-            let (trace, det) = (sxx + syy, sxx * syy - sxy * sxy);
-            if trace < MIN_PATCH_GRAD * bd_scale || det - CORNER_K * trace * trace <= 0.0 {
-                continue;
-            }
-            let block_idx = (y / block.max(1)) * cols + (x / block.max(1));
-            let look_mv = motion.get(block_idx).map_or((0.0, 0.0), |m| {
-                (f64::from(m.mv.0) * scale, f64::from(m.mv.1) * scale)
-            });
-            let (hx, hy) = (x / 2, y / 2);
-            let seed_half = (look_mv.0 * 0.5, look_mv.1 * 0.5);
-            let half_ssd = |v| patch_ssd_f64(half_cur_s, hw, half_ref_s, (hw, hh), (hx, hy, 4), v);
-            let half_v = if hw >= 6 && hh >= 6 && hx >= 1 && hy >= 1 {
-                let zero_better = half_ssd((0.0, 0.0)) < half_ssd(seed_half);
-                let init = if seed_half != (0.0, 0.0) && zero_better {
-                    (0.0, 0.0)
-                } else {
-                    seed_half
+    encode_simd!(Some(backend), simd => {
+        for y in (1..height.saturating_sub(9)).step_by(step) {
+            for x in (1..width.saturating_sub(9)).step_by(step) {
+                let Some([sxx, sxy, syy]) = structure_tensor_8x8(backend, cur, width, x, y) else {
+                    continue;
                 };
-                align_patch_gn(
-                    (half_cur_s, hw),
-                    (half_ref_s, (hw, hh)),
-                    (hx, hy, 4),
-                    init,
-                    32.0 * bd_scale,
-                )
-            } else {
-                seed_half
-            };
-            let (vx, vy) = align_patch_gn(
-                (cur, width),
-                (reference, (width, height)),
-                (x, y, 8),
-                (half_v.0 * 2.0, half_v.1 * 2.0),
-                64.0 * bd_scale,
-            );
-            let (cx, cy) = (x as f64 + 4.0, y as f64 + 4.0);
-            pairs.push([cx, cy, cx + vx, cy + vy]);
+                let (trace, det) = (sxx + syy, sxx * syy - sxy * sxy);
+                if trace < MIN_PATCH_GRAD * bd_scale || det - CORNER_K * trace * trace <= 0.0 {
+                    continue;
+                }
+                let block_idx = (y / block.max(1)) * cols + (x / block.max(1));
+                let look_mv = motion.get(block_idx).map_or((0.0, 0.0), |m| {
+                    (f64::from(m.mv.0) * scale, f64::from(m.mv.1) * scale)
+                });
+                let (hx, hy) = (x / 2, y / 2);
+                let seed_half = (look_mv.0 * 0.5, look_mv.1 * 0.5);
+                let mut v = seed_half;
+                let has_half = hw >= 6 && hh >= 6 && hx >= 1 && hy >= 1;
+                if has_half && seed_half != (0.0, 0.0) {
+                    let mut ssds = [None; 2];
+                    for (slot, cand) in ssds.iter_mut().zip([(0.0, 0.0), seed_half]) {
+                        *slot = patch_ssd_f64(
+                            simd,
+                            &half_cur,
+                            hw,
+                            &half_ref,
+                            (hw, hh),
+                            (hx, hy, 4),
+                            cand,
+                        );
+                    }
+                    if ssds[0] < ssds[1] {
+                        v = (0.0, 0.0);
+                    }
+                }
+                for (run, cur_p, ref_p, patch, damping) in [
+                    (
+                        has_half,
+                        (&half_cur[..], hw),
+                        (&half_ref[..], (hw, hh)),
+                        (hx, hy, 4),
+                        32.0 * bd_scale,
+                    ),
+                    (
+                        true,
+                        (cur, width),
+                        (reference, (width, height)),
+                        (x, y, 8),
+                        64.0 * bd_scale,
+                    ),
+                ] {
+                    if run {
+                        v = align_patch_gn(simd, cur_p, ref_p, patch, v, damping);
+                    }
+                    if patch.2 == 4 {
+                        v = (v.0 * 2.0, v.1 * 2.0);
+                    }
+                }
+                let (cx, cy) = (x as f64 + 4.0, y as f64 + 4.0);
+                pairs.push([cx, cy, cx + v.0, cy + v.1]);
+            }
         }
-    }
+    });
     pairs
 }
 
-#[inline]
-fn luma_grad(plane: PlaneSamples<'_>, stride: usize, x: usize, y: usize) -> (f64, f64) {
-    let row = y * stride + x;
-    (
-        0.5 * (plane.f64_at(row + 1) - plane.f64_at(row - 1)),
-        0.5 * (plane.f64_at(row + stride) - plane.f64_at(row - stride)),
-    )
-}
-
 #[inline(never)]
-fn downsample_2x(plane: PlaneSamples<'_>, w: usize, h: usize) -> Vec<u16> {
+fn downsample_2x<T: ReconSample>(backend: SimdBackend, plane: &[T], w: usize, h: usize) -> Vec<T> {
     let (hw, hh) = (w / 2, h / 2);
-    (0..hh)
-        .flat_map(|y| {
-            let (r0, r1) = (2 * y * w, (2 * y + 1) * w);
-            (0..hw).map(move |x| {
-                let s = plane.at(r0 + 2 * x)
-                    + plane.at(r0 + 2 * x + 1)
-                    + plane.at(r1 + 2 * x)
-                    + plane.at(r1 + 2 * x + 1);
-                ((s + 2) >> 2) as u16
-            })
-        })
-        .collect()
+    if hw == 0 || hh == 0 || plane.len() < 2 * hh * w {
+        return Vec::new();
+    }
+    let mut out = vec![T::default(); hw * hh];
+    encode_simd!(Some(backend), simd => {
+        for y in 0..hh {
+            half_row(
+                simd,
+                &plane[2 * y * w..(2 * y + 1) * w],
+                &plane[(2 * y + 1) * w..(2 * y + 2) * w],
+                &mut out[y * hw..(y + 1) * hw],
+            );
+        }
+    });
+    out
 }
 
-fn structure_tensor_8x8(
-    plane: PlaneSamples<'_>,
+fn structure_tensor_8x8<T: ReconSample>(
+    backend: SimdBackend,
+    plane: &[T],
     stride: usize,
     x0: usize,
     y0: usize,
 ) -> Option<[f64; 3]> {
-    if y0 == 0 || (y0 + 8) * stride + x0 + 9 >= plane.len() {
+    if x0 == 0
+        || y0 == 0
+        || x0 + 9 > stride
+        || (y0 + 8).saturating_mul(stride).saturating_add(x0 + 9) >= plane.len()
+    {
         return None;
     }
-    let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
-    for dy in 0..8 {
-        for dx in 0..8 {
-            let (ix, iy) = luma_grad(plane, stride, x0 + dx, y0 + dy);
-            (sxx, sxy, syy) = (sxx + ix * ix, sxy + ix * iy, syy + iy * iy);
-        }
-    }
-    Some([sxx, sxy, syy])
+    let [sxx, sxy, syy] = gradient_products(
+        backend,
+        (&plane[(y0 - 1) * stride + (x0 - 1)..], stride),
+        (8, 8),
+    );
+    Some([0.25 * sxx as f64, 0.25 * (-sxy) as f64, 0.25 * syy as f64])
 }
 
-#[inline]
-fn sample_bilinear(plane: PlaneSamples<'_>, (w, h): (usize, usize), x: f64, y: f64) -> Option<f64> {
-    if x < 0.0 || y < 0.0 || x > (w.saturating_sub(2)) as f64 || y > (h.saturating_sub(2)) as f64 {
-        return None;
-    }
-    let (xi, yi) = (x.floor() as usize, y.floor() as usize);
-    let (fx, fy) = (x - xi as f64, y - yi as f64);
-    let idx = yi * w + xi;
-    let [p00, p10, p01, p11] = [
-        plane.f64_at(idx),
-        plane.f64_at(idx + 1),
-        plane.f64_at(idx + w),
-        plane.f64_at(idx + w + 1),
-    ];
-    Some((1.0 - fy) * ((1.0 - fx) * p00 + fx * p10) + fy * ((1.0 - fx) * p01 + fx * p11))
-}
-
-fn patch_ssd_f64(
-    cur: PlaneSamples<'_>,
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn patch_ssd_f64<S: Simd, T: ReconSample>(
+    simd: S,
+    cur: &[T],
     cur_stride: usize,
-    ref_p: PlaneSamples<'_>,
+    ref_p: &[T],
     ref_dims: (usize, usize),
     (x0, y0, side): (usize, usize, usize),
-    (vx, vy): (f64, f64),
+    v: (f64, f64),
 ) -> Option<f64> {
-    let mut ssd = 0.0;
-    for dy in 0..side {
-        for dx in 0..side {
-            let r_val = sample_bilinear(
-                ref_p,
-                ref_dims,
-                (x0 + dx) as f64 + vx,
-                (y0 + dy) as f64 + vy,
-            )?;
-            let err = r_val - cur.f64_at((y0 + dy) * cur_stride + (x0 + dx));
+    if side == 0 || side > 8 || !side.is_multiple_of(4) || cur_stride == 0 {
+        return None;
+    }
+    if cur.len()
+        < (y0 + side - 1)
+            .saturating_mul(cur_stride)
+            .saturating_add(x0 + side)
+    {
+        return None;
+    }
+    let mut ssd = f64x4::splat(simd, 0.0);
+    let mut c_row = [ssd; 2];
+    visit_bilinear_patch(simd, ref_p, ref_dims, (x0, y0, side), v, |dy, r_row| {
+        load_row_f64(
+            simd,
+            &cur[(y0 + dy) * cur_stride + x0..],
+            &mut c_row[..r_row.len()],
+        );
+        for (&r, &c) in r_row.iter().zip(&c_row[..r_row.len()]) {
+            let err = r - c;
             ssd += err * err;
         }
-    }
-    Some(ssd)
+    })?;
+    Some(ssd.reduce_sum())
 }
 
-#[inline(never)]
-fn align_patch_gn(
-    (cur, cur_stride): (PlaneSamples<'_>, usize),
-    (ref_p, ref_dims): (PlaneSamples<'_>, (usize, usize)),
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn align_patch_gn<S: Simd, T: ReconSample>(
+    simd: S,
+    (cur, cur_stride): (&[T], usize),
+    (ref_p, ref_dims): (&[T], (usize, usize)),
     (x0, y0, side): (usize, usize, usize),
     init: (f64, f64),
     damping: f64,
 ) -> (f64, f64) {
-    let (mut vx, mut vy) = init;
-    let Some(mut best_ssd) =
-        patch_ssd_f64(cur, cur_stride, ref_p, ref_dims, (x0, y0, side), (vx, vy))
-    else {
+    if side == 0 || side > 8 || !side.is_multiple_of(4) || cur_stride == 0 {
         return init;
-    };
+    }
     let cur_h = cur.len() / cur_stride;
-    for _ in 0..4 {
-        let (mut sxx, mut sxy, mut syy, mut gx, mut gy) = (damping, 0.0, damping, 0.0, 0.0);
-        let mut ok = true;
-        'rows: for dy in 0..side {
-            let py = y0 + dy;
-            if py == 0 || py + 1 >= cur_h {
-                ok = false;
-                break;
-            }
-            for dx in 0..side {
-                let px = x0 + dx;
-                if px == 0 || px + 1 >= cur_stride {
-                    ok = false;
-                    break 'rows;
-                }
-                let Some(r_val) = sample_bilinear(ref_p, ref_dims, px as f64 + vx, py as f64 + vy)
-                else {
-                    ok = false;
-                    break 'rows;
-                };
-                let err = r_val - cur.f64_at(py * cur_stride + px);
-                let (ix, iy) = luma_grad(cur, cur_stride, px, py);
-                (sxx, sxy, syy) = (sxx + ix * ix, sxy + ix * iy, syy + iy * iy);
-                (gx, gy) = (gx + ix * err, gy + iy * err);
-            }
+    if x0 == 0 || y0 == 0 || x0 + side >= cur_stride || y0 + side >= cur_h {
+        return init;
+    }
+    let chunks = side / 4;
+    let zero = f64x4::splat(simd, 0.0);
+    let half = f64x4::splat(simd, 0.5);
+    let mut cur_v = [zero; 16];
+    let mut ix_v = [zero; 16];
+    let mut iy_v = [zero; 16];
+    let (mut v_sxx, mut v_sxy, mut v_syy) = (zero, zero, zero);
+    for dy in 0..side {
+        let py = y0 + dy;
+        let base = dy * chunks;
+        let (mut rm, mut rp, mut up, mut dn) = ([zero; 2], [zero; 2], [zero; 2], [zero; 2]);
+        load_row_f64(
+            simd,
+            &cur[py * cur_stride + x0..],
+            &mut cur_v[base..base + chunks],
+        );
+        load_row_f64(simd, &cur[py * cur_stride + x0 - 1..], &mut rm[..chunks]);
+        load_row_f64(simd, &cur[py * cur_stride + x0 + 1..], &mut rp[..chunks]);
+        load_row_f64(simd, &cur[(py - 1) * cur_stride + x0..], &mut up[..chunks]);
+        load_row_f64(simd, &cur[(py + 1) * cur_stride + x0..], &mut dn[..chunks]);
+        for k in 0..chunks {
+            let ix = half * (rp[k] - rm[k]);
+            let iy = half * (dn[k] - up[k]);
+            ix_v[base + k] = ix;
+            iy_v[base + k] = iy;
+            v_sxx += ix * ix;
+            v_sxy += ix * iy;
+            v_syy += iy * iy;
         }
-        let det = sxx * syy - sxy * sxy;
-        if !ok || det <= 1e-6 {
+    }
+    let (sxx, sxy, syy) = (
+        damping + v_sxx.reduce_sum(),
+        v_sxy.reduce_sum(),
+        damping + v_syy.reduce_sum(),
+    );
+    let det = sxx * syy - sxy * sxy;
+    if det <= 1e-6 {
+        return init;
+    }
+    let (mut best_v, mut cand, mut best_ssd) = (init, init, f64::INFINITY);
+    for iter in 0..=4 {
+        let (mut v_ssd, mut v_gx, mut v_gy) = (zero, zero, zero);
+        if visit_bilinear_patch(simd, ref_p, ref_dims, (x0, y0, side), cand, |dy, r_row| {
+            let base = dy * chunks;
+            for (k, &r) in r_row.iter().enumerate() {
+                let err = r - cur_v[base + k];
+                v_ssd += err * err;
+                v_gx += ix_v[base + k] * err;
+                v_gy += iy_v[base + k] * err;
+            }
+        })
+        .is_none()
+        {
+            break;
+        }
+        let (ssd, gx, gy) = (v_ssd.reduce_sum(), v_gx.reduce_sum(), v_gy.reduce_sum());
+        if iter > 0 && ssd >= best_ssd {
+            break;
+        }
+        (best_v, best_ssd) = (cand, ssd);
+        if iter == 4 {
             break;
         }
         let dvx = (-(syy * gx - sxy * gy) / det).clamp(-1.5, 1.5);
@@ -462,92 +596,133 @@ fn align_patch_gn(
         if dvx.hypot(dvy) < 0.02 {
             break;
         }
-        let (nx, ny) = (vx + dvx, vy + dvy);
-        let Some(ssd) = patch_ssd_f64(cur, cur_stride, ref_p, ref_dims, (x0, y0, side), (nx, ny))
-        else {
-            break;
-        };
-        if ssd >= best_ssd {
-            break;
-        }
-        (vx, vy, best_ssd) = (nx, ny, ssd);
+        cand = (best_v.0 + dvx, best_v.1 + dvy);
     }
-    (vx, vy)
+    best_v
 }
 
 /// Damped intensity-domain Gauss-Newton refinement `(J^T J + λI) Δp = -J^T r`
 /// over inlier patches before lattice quantization (`4` DOF for `ROTZOOM`,
 /// `6` DOF for `AFFINE`).
 #[inline(never)]
-fn refine_model_gn(
-    cur: PlaneSamples<'_>,
-    reference: PlaneSamples<'_>,
+fn refine_model_gn<T: ReconSample>(
+    backend: SimdBackend,
+    cur: &[T],
+    reference: &[T],
     (w, h, bit_depth): (usize, usize, BitDepth),
     inliers: &[Pair],
     init: Model,
     rotzoom: bool,
 ) -> Option<Model> {
-    let mut model = init;
-    let lambda = 64.0 * bd_variance_scale(bit_depth);
-    let (dof, stride) = (if rotzoom { 4 } else { 6 }, (inliers.len() / 48).max(1));
-    for _ in 0..3 {
-        let (mut hessian, mut grad, mut used) = ([[0.0f64; 6]; 6], [0.0f64; 6], 0usize);
-        let [m2, m3, m4, m5, tx, ty] = model;
-        for &[cx, cy, ..] in inliers.iter().step_by(stride) {
-            let (px0, py0) = (
-                (cx as usize).saturating_sub(4),
-                (cy as usize).saturating_sub(4),
-            );
-            if px0 < 1 || py0 < 1 || px0 + 9 >= w || py0 + 9 >= h {
-                continue;
-            }
-            for dy in (0..8).step_by(2) {
-                let py = py0 + dy;
-                for dx in (0..8).step_by(2) {
-                    let (px, xf, yf) = (px0 + dx, (px0 + dx) as f64, py as f64);
-                    let Some(r_val) = sample_bilinear(
-                        reference,
-                        (w, h),
-                        m2 * xf + m3 * yf + tx,
-                        m4 * xf + m5 * yf + ty,
-                    ) else {
+    if w < 2 || h < 2 || cur.len() < w.saturating_mul(h) || reference.len() < w.saturating_mul(h) {
+        return Some(init);
+    }
+    encode_simd!(Some(backend), simd => {
+        let mut model = init;
+        let lambda = 64.0 * bd_variance_scale(bit_depth);
+        let (dof, stride) = (if rotzoom { 4 } else { 6 }, (inliers.len() / 48).max(1));
+        let zero = f64x4::splat(simd, 0.0);
+        let one = f64x4::splat(simd, 1.0);
+        let half = f64x4::splat(simd, 0.5);
+        let lim_x = f64x4::splat(simd, (w - 2) as f64);
+        let lim_y = f64x4::splat(simd, (h - 2) as f64);
+        let dx_off = f64x4::load_array(simd, [0.0, 2.0, 4.0, 6.0]);
+        for _ in 0..3 {
+            let (mut v_hess, mut v_grad, mut used) = ([[zero; 6]; 6], [zero; 6], 0usize);
+            let [m2, m3, m4, m5, tx, ty] = model;
+            let [vm2, vm3, vm4, vm5, vtx, vty] = model.map(|v| f64x4::splat(simd, v));
+            for &[cx, cy, ..] in inliers.iter().step_by(stride) {
+                let (px0, py0) = (
+                    (cx as usize).saturating_sub(4),
+                    (cy as usize).saturating_sub(4),
+                );
+                if px0 < 1 || py0 < 1 || px0 + 9 >= w || py0 + 9 >= h {
+                    continue;
+                }
+                let xf = f64x4::splat(simd, px0 as f64) + dx_off;
+                for dy in (0..8).step_by(2) {
+                    let py = py0 + dy;
+                    let yf = f64x4::splat(simd, py as f64);
+                    let wx = vm2 * xf + vm3 * yf + vtx;
+                    let wy = vm4 * xf + vm5 * yf + vty;
+                    let valid = wx.simd_ge(zero)
+                        & wy.simd_ge(zero)
+                        & wx.simd_le(lim_x)
+                        & wy.simd_le(lim_y);
+                    let bits = (valid.to_bitmask() as u8) & 0xF;
+                    if bits == 0 {
                         continue;
-                    };
-                    let (ix, iy) = luma_grad(cur, w, px, py);
-                    let neg_err = cur.f64_at(py * w + px) - r_val;
+                    }
+                    let (xi, yi) = (wx.floor(), wy.floor());
+                    let (fx, fy) = (wx - xi, wy - yi);
+                    let (xi_a, yi_a) = (xi.to_array(), yi.to_array());
+                    let (mut p00, mut p10, mut p01, mut p11) = ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]);
+                    for lane in 0..4 {
+                        if (bits >> lane) & 1 != 0 {
+                            let idx = yi_a[lane] as usize * w + xi_a[lane] as usize;
+                            p00[lane] = f64::from(reference[idx].to_u16());
+                            p10[lane] = f64::from(reference[idx + 1].to_u16());
+                            p01[lane] = f64::from(reference[idx + w].to_u16());
+                            p11[lane] = f64::from(reference[idx + w + 1].to_u16());
+                        }
+                    }
+                    let r_val = (one - fy)
+                        * ((one - fx) * f64x4::load_array(simd, p00)
+                            + fx * f64x4::load_array(simd, p10))
+                        + fy * ((one - fx) * f64x4::load_array(simd, p01)
+                            + fx * f64x4::load_array(simd, p11));
+                    let c_val = load4_step2_f64(simd, &cur[py * w + px0..]);
+                    let ix = valid.select(
+                        half * (load4_step2_f64(simd, &cur[py * w + px0 + 1..])
+                            - load4_step2_f64(simd, &cur[py * w + px0 - 1..])),
+                        zero,
+                    );
+                    let iy = valid.select(
+                        half * (load4_step2_f64(simd, &cur[(py + 1) * w + px0..])
+                            - load4_step2_f64(simd, &cur[(py - 1) * w + px0..])),
+                        zero,
+                    );
+                    let neg_err = valid.select(c_val - r_val, zero);
                     let jac = if rotzoom {
-                        [ix * xf + iy * yf, ix * yf - iy * xf, ix, iy, 0.0, 0.0]
+                        [ix * xf + iy * yf, ix * yf - iy * xf, ix, iy, zero, zero]
                     } else {
                         [ix * xf, ix * yf, iy * xf, iy * yf, ix, iy]
                     };
                     for row in 0..dof {
-                        grad[row] += jac[row] * neg_err;
-                        for col in 0..dof {
-                            hessian[row][col] += jac[row] * jac[col];
+                        v_grad[row] += jac[row] * neg_err;
+                        for col in row..dof {
+                            v_hess[row][col] += jac[row] * jac[col];
                         }
                     }
-                    used += 1;
+                    used += bits.count_ones() as usize;
                 }
             }
+            if used < 32 {
+                break;
+            }
+            let (mut hessian, mut grad) = ([[0.0f64; 6]; 6], [0.0f64; 6]);
+            for row in 0..dof {
+                grad[row] = v_grad[row].reduce_sum();
+                hessian[row][row] = v_hess[row][row].reduce_sum() + lambda;
+                for col in (row + 1)..dof {
+                    let val = v_hess[row][col].reduce_sum();
+                    hessian[row][col] = val;
+                    hessian[col][row] = val;
+                }
+            }
+            let [d0, d1, d2, d3, d4, d5] = solve_linear(&mut hessian, &mut grad, dof)?;
+            let next = if rotzoom {
+                [m2 + d0, m3 + d1, m4 - d1, m5 + d0, tx + d2, ty + d3]
+            } else {
+                [m2 + d0, m3 + d1, m4 + d2, m5 + d3, tx + d4, ty + d5]
+            };
+            if (next[4] - tx).hypot(next[5] - ty) > 4.0 {
+                break;
+            }
+            model = next;
         }
-        if used < 32 {
-            break;
-        }
-        for (i, row) in hessian.iter_mut().enumerate().take(dof) {
-            row[i] += lambda;
-        }
-        let [d0, d1, d2, d3, d4, d5] = solve_linear(&mut hessian, &mut grad, dof)?;
-        let next = if rotzoom {
-            [m2 + d0, m3 + d1, m4 - d1, m5 + d0, tx + d2, ty + d3]
-        } else {
-            [m2 + d0, m3 + d1, m4 + d2, m5 + d3, tx + d4, ty + d5]
-        };
-        if (next[4] - tx).hypot(next[5] - ty) > 4.0 {
-            break;
-        }
-        model = next;
-    }
-    Some(model)
+        Some(model)
+    })
 }
 
 /// Solves `a * x = b` for an `n x n` (`n <= 6`) linear system with partial pivoting.
@@ -580,7 +755,7 @@ pub(crate) fn solve_linear(a: &mut [[f64; 6]; 6], b: &mut [f64; 6], n: usize) ->
 /// The luma SAD of the decoder's block warp with `params` over the cost grid;
 /// `None` for a model whose shear the decoder refuses.
 #[inline(never)]
-fn warp_sad<T: SampleView>(frames: &LumaPair<'_, T>, params: &[i32; 6]) -> Option<u64> {
+fn warp_sad<T: ReconSample>(frames: &LumaPair<'_, T>, params: &[i32; 6]) -> Option<u64> {
     let shear = WarpShear::new(*params)?;
     let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
     let block = WarpPredictBlockParams {
@@ -627,7 +802,7 @@ fn ransac(pairs: Vec<Pair>, width: usize, height: usize, seed: u64) -> Option<Ve
         pairs,
         required,
         ITERATIONS,
-        |pairs| {
+        &mut |pairs| {
             let [i, j, k] = draw_stratified(pairs, &buckets, 3, &mut next);
             let picked = [pairs[i], pairs[j], pairs[k]];
             [
@@ -773,7 +948,7 @@ mod tests {
         sad_per_bit: u64,
         seed: u64,
     ) -> Option<[i32; 6]> {
-        fn model<T: SampleView>(
+        fn model<T: ReconSample>(
             current: &[T],
             reference: &[T],
             motion: &[BlockMotion],
@@ -982,5 +1157,473 @@ mod tests {
             }
         }
         assert_eq!(run_grid(&parallax, &reference, &pan_mv, 3045, 9), None);
+    }
+
+    fn gen_plane<T: ReconSample>(width: usize, height: usize, max: u16, kind: u8) -> Vec<T> {
+        let limit = u32::from(max);
+        (0..width * height)
+            .map(|idx| {
+                let (col, row) = (idx % width, idx / width);
+                let val = match kind {
+                    0 => 0,
+                    1 => limit,
+                    2 => limit * (((col + row) & 1) as u32),
+                    3 => (col as u32 * 7 + row as u32 * 11) % (limit + 1),
+                    _ => {
+                        ((col as u32 * 37 + row as u32 * 53 + ((col ^ row) as u32) * 19) * 29)
+                            % (limit + 1)
+                    }
+                };
+                T::try_from_u16(val as u16).unwrap()
+            })
+            .collect()
+    }
+
+    fn grad_scalar<T: ReconSample>(
+        plane: &[T],
+        stride: usize,
+        col: usize,
+        row: usize,
+    ) -> (f64, f64) {
+        let pos = row * stride + col;
+        (
+            0.5 * (f64::from(plane[pos + 1].to_u16()) - f64::from(plane[pos - 1].to_u16())),
+            0.5 * (f64::from(plane[pos + stride].to_u16())
+                - f64::from(plane[pos - stride].to_u16())),
+        )
+    }
+
+    fn bilinear_scalar<T: ReconSample>(
+        plane: &[T],
+        (width, height): (usize, usize),
+        pos_x: f64,
+        pos_y: f64,
+    ) -> Option<f64> {
+        if !pos_x.is_finite()
+            || !pos_y.is_finite()
+            || pos_x < 0.0
+            || pos_y < 0.0
+            || pos_x > (width.saturating_sub(2)) as f64
+            || pos_y > (height.saturating_sub(2)) as f64
+        {
+            return None;
+        }
+        let (xi, yi) = (pos_x.floor() as usize, pos_y.floor() as usize);
+        let (fx, fy) = (pos_x - xi as f64, pos_y - yi as f64);
+        let idx = yi * width + xi;
+        let [p00, p10, p01, p11] =
+            [idx, idx + 1, idx + width, idx + width + 1].map(|at| f64::from(plane[at].to_u16()));
+        Some((1.0 - fy) * ((1.0 - fx) * p00 + fx * p10) + fy * ((1.0 - fx) * p01 + fx * p11))
+    }
+
+    fn downsample_2x_scalar<T: ReconSample>(plane: &[T], w: usize, h: usize) -> Vec<T> {
+        let (hw, hh) = (w / 2, h / 2);
+        (0..hh)
+            .flat_map(|y| {
+                let (r0, r1) = (2 * y * w, (2 * y + 1) * w);
+                (0..hw).map(move |x| {
+                    let s = u32::from(plane[r0 + 2 * x].to_u16())
+                        + u32::from(plane[r0 + 2 * x + 1].to_u16())
+                        + u32::from(plane[r1 + 2 * x].to_u16())
+                        + u32::from(plane[r1 + 2 * x + 1].to_u16());
+                    T::try_from_u16(((s + 2) >> 2) as u16).unwrap()
+                })
+            })
+            .collect()
+    }
+
+    fn structure_tensor_scalar<T: ReconSample>(
+        plane: &[T],
+        stride: usize,
+        x0: usize,
+        y0: usize,
+    ) -> Option<[f64; 3]> {
+        if x0 == 0
+            || y0 == 0
+            || x0 + 9 > stride
+            || (y0 + 8).saturating_mul(stride).saturating_add(x0 + 9) >= plane.len()
+        {
+            return None;
+        }
+        let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
+        for dy in 0..8 {
+            for dx in 0..8 {
+                let (ix, iy) = grad_scalar(plane, stride, x0 + dx, y0 + dy);
+                (sxx, sxy, syy) = (sxx + ix * ix, sxy + ix * iy, syy + iy * iy);
+            }
+        }
+        Some([sxx, sxy, syy])
+    }
+
+    fn patch_ssd_scalar<T: ReconSample>(
+        cur: &[T],
+        cur_stride: usize,
+        ref_p: &[T],
+        ref_dims: (usize, usize),
+        (x0, y0, side): (usize, usize, usize),
+        (vx, vy): (f64, f64),
+    ) -> Option<f64> {
+        let mut ssd = 0.0;
+        for dy in 0..side {
+            for dx in 0..side {
+                let r = bilinear_scalar(
+                    ref_p,
+                    ref_dims,
+                    (x0 + dx) as f64 + vx,
+                    (y0 + dy) as f64 + vy,
+                )?;
+                let err = r - f64::from(cur[(y0 + dy) * cur_stride + (x0 + dx)].to_u16());
+                ssd += err * err;
+            }
+        }
+        Some(ssd)
+    }
+
+    fn align_patch_gn_scalar<T: ReconSample>(
+        (cur, cur_stride): (&[T], usize),
+        (ref_p, ref_dims): (&[T], (usize, usize)),
+        (x0, y0, side): (usize, usize, usize),
+        init: (f64, f64),
+        damping: f64,
+    ) -> (f64, f64) {
+        let (mut vx, mut vy) = init;
+        let Some(mut best_ssd) =
+            patch_ssd_scalar(cur, cur_stride, ref_p, ref_dims, (x0, y0, side), (vx, vy))
+        else {
+            return init;
+        };
+        let cur_h = cur.len() / cur_stride;
+        for _ in 0..4 {
+            let (mut sxx, mut sxy, mut syy, mut gx, mut gy) = (damping, 0.0, damping, 0.0, 0.0);
+            let mut ok = true;
+            'rows: for dy in 0..side {
+                let py = y0 + dy;
+                if py == 0 || py + 1 >= cur_h {
+                    ok = false;
+                    break;
+                }
+                for dx in 0..side {
+                    let px = x0 + dx;
+                    if px == 0 || px + 1 >= cur_stride {
+                        ok = false;
+                        break 'rows;
+                    }
+                    let Some(r) = bilinear_scalar(ref_p, ref_dims, px as f64 + vx, py as f64 + vy)
+                    else {
+                        ok = false;
+                        break 'rows;
+                    };
+                    let err = r - f64::from(cur[py * cur_stride + px].to_u16());
+                    let (ix, iy) = grad_scalar(cur, cur_stride, px, py);
+                    (sxx, sxy, syy) = (sxx + ix * ix, sxy + ix * iy, syy + iy * iy);
+                    (gx, gy) = (gx + ix * err, gy + iy * err);
+                }
+            }
+            let det = sxx * syy - sxy * sxy;
+            if !ok || det <= 1e-6 {
+                break;
+            }
+            let dvx = (-(syy * gx - sxy * gy) / det).clamp(-1.5, 1.5);
+            let dvy = (-(-sxy * gx + sxx * gy) / det).clamp(-1.5, 1.5);
+            if dvx.hypot(dvy) < 0.02 {
+                break;
+            }
+            let (nx, ny) = (vx + dvx, vy + dvy);
+            let Some(ssd) =
+                patch_ssd_scalar(cur, cur_stride, ref_p, ref_dims, (x0, y0, side), (nx, ny))
+            else {
+                break;
+            };
+            if ssd >= best_ssd {
+                break;
+            }
+            (vx, vy, best_ssd) = (nx, ny, ssd);
+        }
+        (vx, vy)
+    }
+
+    fn refine_model_gn_scalar<T: ReconSample>(
+        cur: &[T],
+        reference: &[T],
+        (w, h, bit_depth): (usize, usize, BitDepth),
+        inliers: &[Pair],
+        init: Model,
+        rotzoom: bool,
+    ) -> Option<Model> {
+        let mut model = init;
+        let lambda = 64.0 * bd_variance_scale(bit_depth);
+        let (dof, stride) = (if rotzoom { 4 } else { 6 }, (inliers.len() / 48).max(1));
+        for _ in 0..3 {
+            let (mut hessian, mut grad, mut used) = ([[0.0f64; 6]; 6], [0.0f64; 6], 0usize);
+            let [m2, m3, m4, m5, tx, ty] = model;
+            for &[cx, cy, ..] in inliers.iter().step_by(stride) {
+                let (px0, py0) = (
+                    (cx as usize).saturating_sub(4),
+                    (cy as usize).saturating_sub(4),
+                );
+                if px0 < 1 || py0 < 1 || px0 + 9 >= w || py0 + 9 >= h {
+                    continue;
+                }
+                for dy in (0..8).step_by(2) {
+                    let py = py0 + dy;
+                    for dx in (0..8).step_by(2) {
+                        let (px, xf, yf) = (px0 + dx, (px0 + dx) as f64, py as f64);
+                        let Some(r) = bilinear_scalar(
+                            reference,
+                            (w, h),
+                            m2 * xf + m3 * yf + tx,
+                            m4 * xf + m5 * yf + ty,
+                        ) else {
+                            continue;
+                        };
+                        let (ix, iy) = grad_scalar(cur, w, px, py);
+                        let neg_err = f64::from(cur[py * w + px].to_u16()) - r;
+                        let jac = if rotzoom {
+                            [ix * xf + iy * yf, ix * yf - iy * xf, ix, iy, 0.0, 0.0]
+                        } else {
+                            [ix * xf, ix * yf, iy * xf, iy * yf, ix, iy]
+                        };
+                        for row in 0..dof {
+                            grad[row] += jac[row] * neg_err;
+                            for col in 0..dof {
+                                hessian[row][col] += jac[row] * jac[col];
+                            }
+                        }
+                        used += 1;
+                    }
+                }
+            }
+            if used < 32 {
+                break;
+            }
+            for (i, row) in hessian.iter_mut().enumerate().take(dof) {
+                row[i] += lambda;
+            }
+            let [d0, d1, d2, d3, d4, d5] = solve_linear(&mut hessian, &mut grad, dof)?;
+            let next = if rotzoom {
+                [m2 + d0, m3 + d1, m4 - d1, m5 + d0, tx + d2, ty + d3]
+            } else {
+                [m2 + d0, m3 + d1, m4 + d2, m5 + d3, tx + d4, ty + d5]
+            };
+            if (next[4] - tx).hypot(next[5] - ty) > 4.0 {
+                break;
+            }
+            model = next;
+        }
+        Some(model)
+    }
+
+    fn check_all_search_kernels<T: ReconSample + PartialEq + core::fmt::Debug>(
+        max: u16,
+        bit_depth: BitDepth,
+    ) {
+        let backend = crate::test_simd_backend();
+        for &(w, h) in &[
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (3, 5),
+            (12, 12),
+            (17, 15),
+            (33, 21),
+            (64, 19),
+        ] {
+            for kind in 0..5 {
+                let plane = gen_plane::<T>(w, h, max, kind);
+                assert_eq!(
+                    downsample_2x(backend, &plane, w, h),
+                    downsample_2x_scalar(&plane, w, h),
+                    "downsample {w}x{h} kind={kind}"
+                );
+            }
+        }
+        let mut saw_nonzero_sxy = false;
+        for &(w, h) in &[(12, 12), (17, 15), (25, 21)] {
+            for kind in 0..5 {
+                let plane = gen_plane::<T>(w, h, max, kind);
+                for &(x0, y0) in &[
+                    (0, 1),
+                    (1, 0),
+                    (1, 1),
+                    (w - 10, h - 10),
+                    (w - 9, 1),
+                    (w - 9, h - 9),
+                    (w.saturating_sub(8), 1),
+                ] {
+                    let got = structure_tensor_8x8(backend, &plane, w, x0, y0);
+                    let exp = structure_tensor_scalar(&plane, w, x0, y0);
+                    assert_eq!(got, exp, "tensor {w}x{h} ({x0},{y0}) kind={kind}");
+                    if let Some([_, sxy, _]) = got
+                        && sxy != 0.0
+                    {
+                        saw_nonzero_sxy = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_nonzero_sxy);
+
+        let (pw, ph) = (19, 17);
+        let bd_scale = bd_variance_scale(bit_depth);
+        encode_simd!(Some(backend), simd => {
+            for kind in 0..5 {
+                let ref_p = gen_plane::<T>(pw, ph, max, kind);
+                let cur_p = gen_plane::<T>(pw, ph, max, (kind + 3) % 5);
+                for &(side, x0, y0, v) in &[
+                    (4, 1, 1, (0.0, 0.0)),
+                    (4, 1, 1, (0.375, 0.625)),
+                    (4, pw - 6, ph - 6, (0.75, 0.5)),
+                    (4, pw - 5, ph - 5, (0.0, 0.0)),
+                    (4, pw - 5, ph - 5, (0.25, 0.0)),
+                    (4, 1, 1, (-1.25, 0.0)),
+                    (4, 1, 1, (f64::NAN, 0.0)),
+                    (8, 1, 1, (0.0, 0.0)),
+                    (8, 2, 2, (0.4, -0.6)),
+                    (8, pw - 10, ph - 10, (0.875, 0.75)),
+                    (8, pw - 9, ph - 9, (0.0, 0.0)),
+                    (8, pw - 9, ph - 9, (0.0, 0.125)),
+                ] {
+                    let got = patch_ssd_f64(simd, &cur_p, pw, &ref_p, (pw, ph), (x0, y0, side), v);
+                    let exp = patch_ssd_scalar(&cur_p, pw, &ref_p, (pw, ph), (x0, y0, side), v);
+                    match (got, exp) {
+                        (Some(a), Some(b)) => assert!(
+                            (a - b).abs() <= 1e-10 * b.abs().max(1.0),
+                            "ssd side={side} ({x0},{y0}) v={v:?}: {a} vs {b}"
+                        ),
+                        (None, None) => {}
+                        _ => panic!("ssd mismatch side={side} ({x0},{y0}) v={v:?}: {got:?} vs {exp:?}"),
+                    }
+                    let got_gn = align_patch_gn(
+                        simd,
+                        (&cur_p, pw),
+                        (&ref_p, (pw, ph)),
+                        (x0, y0, side),
+                        v,
+                        32.0 * bd_scale,
+                    );
+                    let exp_gn = align_patch_gn_scalar(
+                        (&cur_p, pw),
+                        (&ref_p, (pw, ph)),
+                        (x0, y0, side),
+                        v,
+                        32.0 * bd_scale,
+                    );
+                    if got_gn.0.is_finite() {
+                        assert!(
+                            (got_gn.0 - exp_gn.0).abs() <= 1e-10
+                                && (got_gn.1 - exp_gn.1).abs() <= 1e-10,
+                            "gn side={side} kind={kind} ({x0},{y0}) v={v:?}: {got_gn:?} vs {exp_gn:?}"
+                        );
+                    }
+                }
+            }
+        });
+
+        let (rw, rh) = (64, 48);
+        let cur = gen_plane::<T>(rw, rh, max, 4);
+        let reference = gen_plane::<T>(rw, rh, max, 3);
+        let inliers: Vec<Pair> = (0..24)
+            .map(|i| {
+                let (x, y) = (f64::from((i % 6) * 10 + 6), f64::from((i / 6) * 10 + 6));
+                [x, y, x + 0.5, y - 0.25]
+            })
+            .collect();
+        let init = [
+            1.0 + 1.0 / 64.0,
+            1.0 / 128.0,
+            -1.0 / 96.0,
+            1.0 - 1.0 / 80.0,
+            1.25,
+            -0.75,
+        ];
+        for rotzoom in [true, false] {
+            let got = refine_model_gn(
+                backend,
+                &cur,
+                &reference,
+                (rw, rh, bit_depth),
+                &inliers,
+                init,
+                rotzoom,
+            )
+            .unwrap();
+            let exp = refine_model_gn_scalar(
+                &cur,
+                &reference,
+                (rw, rh, bit_depth),
+                &inliers,
+                init,
+                rotzoom,
+            )
+            .unwrap();
+            for k in 0..6 {
+                assert!(
+                    (got[k] - exp[k]).abs() <= 1e-10,
+                    "refine_model_gn rotzoom={rotzoom} k={k}: {got:?} vs {exp:?}"
+                );
+            }
+        }
+
+        let (w4k, h4k) = (3840, 2160);
+        let mut cur_4k = vec![T::default(); w4k * h4k];
+        let mut ref_4k = vec![T::default(); w4k * h4k];
+        let inliers_4k: Vec<Pair> = (0..20)
+            .map(|i| {
+                let x = 200 + (i % 5) * 850;
+                let y = 120 + (i / 5) * 600;
+                for dy in 0..12 {
+                    for dx in 0..12 {
+                        let px = x - 6 + dx;
+                        let py = y - 6 + dy;
+                        let c_val = ((dx * 29 + dy * 47 + i * 13) % usize::from(max + 1)) as u16;
+                        let r_val = ((dx * 31 + dy * 43 + i * 17) % usize::from(max + 1)) as u16;
+                        cur_4k[py * w4k + px] = T::try_from_u16(c_val).unwrap();
+                        ref_4k[py * w4k + px] = T::try_from_u16(r_val).unwrap();
+                    }
+                }
+                [x as f64, y as f64, x as f64 + 0.5, y as f64 - 0.5]
+            })
+            .collect();
+        let init_4k = [
+            1.0 + 1.0 / 2048.0,
+            -1.0 / 4096.0,
+            1.0 / 4096.0,
+            1.0 - 1.0 / 2048.0,
+            0.25,
+            -0.25,
+        ];
+        for rotzoom in [true, false] {
+            let got = refine_model_gn(
+                backend,
+                &cur_4k,
+                &ref_4k,
+                (w4k, h4k, bit_depth),
+                &inliers_4k,
+                init_4k,
+                rotzoom,
+            )
+            .unwrap();
+            let exp = refine_model_gn_scalar(
+                &cur_4k,
+                &ref_4k,
+                (w4k, h4k, bit_depth),
+                &inliers_4k,
+                init_4k,
+                rotzoom,
+            )
+            .unwrap();
+            for k in 0..6 {
+                assert!(
+                    (got[k] - exp[k]).abs() <= 1e-10,
+                    "4K refine_model_gn rotzoom={rotzoom} k={k}: {got:?} vs {exp:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simd_kernels_match_scalar_oracles() {
+        check_all_search_kernels::<u8>(255, BitDepth::Eight);
+        check_all_search_kernels::<u16>(1023, BitDepth::Ten);
     }
 }
