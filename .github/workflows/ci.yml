@@ -69,7 +69,7 @@ jobs:
           sccache: "false"
 
       - name: Install typos, cargo-machete and cargo-deny
-        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: typos,cargo-machete,cargo-deny
 
@@ -465,7 +465,7 @@ jobs:
       - *checkout
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-deny
 
@@ -511,7 +511,7 @@ jobs:
       - *checkout
 
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-fuzz
 
@@ -640,7 +640,7 @@ jobs:
           sccache: "false"
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-llvm-cov
 
