@@ -245,7 +245,9 @@ pub use intra_ibp_dc::predict_intra_ibp_dc_rect_into_with;
 pub use intra_smooth::{
     IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode, predict_intra_smooth_rect_into_with,
 };
-pub use inverse_transform::{InverseTransform1dType, inverse_transform_1d};
+pub use inverse_transform::{
+    InverseTransform1dType, inverse_transform_1d, inverse_transform_1d_with,
+};
 pub use inverse_transform_2d::{
     DctWeights, InverseTransform2d, InverseTransform2dDim, inverse_transform_2d_with,
 };

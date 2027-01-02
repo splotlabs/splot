@@ -17,22 +17,28 @@ fn blend_i16_simd<S: Simd, O: NarrowOut, const TEN_BIT: bool>(
     mask: (&[u8], usize),
     size @ (w, _): (usize, usize),
 ) {
-    let blend8 = |a: &[i16; 8], b: &[i16; 8], wt: u16x8<S>| {
-        blend_i16::<S, TEN_BIT>(
-            i16x8::load_array_ref(simd, a),
-            i16x8::load_array_ref(simd, b),
-            wt.bitcast(),
-        )
+    let blend8 = {
+        #[inline(always)]
+        |a: &[i16; 8], b: &[i16; 8], wt: u16x8<S>| {
+            blend_i16::<S, TEN_BIT>(
+                i16x8::load_array_ref(simd, a),
+                i16x8::load_array_ref(simd, b),
+                wt.bitcast(),
+            )
+        }
     };
     if w >= 16 {
         let Some((preds, mask_slice)) = validate_mask_block(output_stride, preds, mask, size)
         else {
             return;
         };
-        let chunk16 = |p0: &[i16; 16], p1: &[i16; 16], m: &[u8; 16], out: &mut [O; 16]| {
-            let (m_lo, m_hi) = u8x16::load_array_ref(simd, m).widen();
-            if let ([a0, a1], [b0, b1]) = (p0.as_chunks::<8>().0, p1.as_chunks::<8>().0) {
-                O::put16(blend8(a0, b0, m_lo), blend8(a1, b1, m_hi), out);
+        let chunk16 = {
+            #[inline(always)]
+            |p0: &[i16; 16], p1: &[i16; 16], m: &[u8; 16], out: &mut [O; 16]| {
+                let (m_lo, m_hi) = u8x16::load_array_ref(simd, m).widen();
+                if let ([a0, a1], [b0, b1]) = (p0.as_chunks::<8>().0, p1.as_chunks::<8>().0) {
+                    O::put16(blend8(a0, b0, m_lo), blend8(a1, b1, m_hi), out);
+                }
             }
         };
         match w {
@@ -72,6 +78,7 @@ fn blend_i16_simd<S: Simd, O: NarrowOut, const TEN_BIT: bool>(
         preds,
         mask,
         size,
+        #[inline(always)]
         |p0, p1, m, out| {
             O::put(blend8(p0, p1, load_bytes(simd, *m).bitcast()), out);
         },
@@ -276,7 +283,7 @@ pub fn blend_mask_strided_wide_with<O: ReconSample>(
 ) {
     let max = i32::from(bit_depth.max_sample());
     with_wide_simd!(backend, output, simd, out => {
-        mask_block((out, output_stride), preds, mask, size, |p0, p1, m, out| {
+        mask_block((out, output_stride), preds, mask, size, #[inline(always)] |p0, p1, m, out| {
             WideSample::put(wide_blend(simd, (p0, p1), load_bytes(simd, *m), max), out);
         });
     });
@@ -433,7 +440,7 @@ trait WideSample: Copy + Default {
 }
 
 impl WideSample for u8 {
-    #[inline]
+    #[inline(always)]
     fn put<S: Simd>(values: [i32x4<S>; 2], output: &mut [u8; LANES]) {
         let values: i16x8<S> = values[0].saturating_narrow(values[1]);
         *output = to_bytes(values.bitcast());
@@ -441,14 +448,14 @@ impl WideSample for u8 {
 }
 
 impl WideSample for u16 {
-    #[inline]
+    #[inline(always)]
     fn put<S: Simd>(values: [i32x4<S>; 2], output: &mut [u16; LANES]) {
         let values: i16x8<S> = values[0].saturating_narrow(values[1]);
         *output = values.bitcast::<u16x8<S>>().to_array();
     }
 }
 
-#[inline]
+#[inline(always)]
 fn load_bytes<S: Simd>(simd: S, bytes: [u8; LANES]) -> i16x8<S> {
     let (low, _) = u64x2::splat(simd, u64::from_le_bytes(bytes))
         .bitcast::<u8x16<S>>()
@@ -456,7 +463,7 @@ fn load_bytes<S: Simd>(simd: S, bytes: [u8; LANES]) -> i16x8<S> {
     low.bitcast()
 }
 
-#[inline]
+#[inline(always)]
 fn to_bytes<S: Simd>(values: u16x8<S>) -> [u8; LANES] {
     values.narrow(values).bitcast::<u64x2<S>>()[0].to_le_bytes()
 }
@@ -737,33 +744,35 @@ fn subsample_mask_simd<S: Simd>(
     w: usize,
     sub_y: u32,
 ) {
-    let pairs = |y: usize| {
-        luma.get(y * stride..)
-            .unwrap_or_default()
-            .get(..2 * w)
-            .unwrap_or_default()
-    };
-    for (y, out) in mask.chunks_exact_mut(w.max(1)).enumerate() {
-        let (upper, lower) = (pairs(y << sub_y), pairs((y << sub_y) + sub_y as usize));
-        let ((wide_upper, upper), (wide_lower, lower)) =
-            (upper.as_chunks::<32>(), lower.as_chunks::<32>());
-        let (wide_out, out) = out.as_chunks_mut::<16>();
-        for ((upper, lower), out) in wide_upper.iter().zip(wide_lower).zip(wide_out) {
-            let sums = u8x32::load_array_ref(simd, upper).pairwise_widening_add()
-                + u8x32::load_array_ref(simd, lower).pairwise_widening_add();
-            let (low, high) = simd.split_u16x16((sums + 2) >> 2);
-            low.narrow(high).store_array(out);
+    splot_core::in_scope!(simd, {
+        let pairs = |y: usize| {
+            luma.get(y * stride..)
+                .unwrap_or_default()
+                .get(..2 * w)
+                .unwrap_or_default()
+        };
+        for (y, out) in mask.chunks_exact_mut(w.max(1)).enumerate() {
+            let (upper, lower) = (pairs(y << sub_y), pairs((y << sub_y) + sub_y as usize));
+            let ((wide_upper, upper), (wide_lower, lower)) =
+                (upper.as_chunks::<32>(), lower.as_chunks::<32>());
+            let (wide_out, out) = out.as_chunks_mut::<16>();
+            for ((upper, lower), out) in wide_upper.iter().zip(wide_lower).zip(wide_out) {
+                let sums = u8x32::load_array_ref(simd, upper).pairwise_widening_add()
+                    + u8x32::load_array_ref(simd, lower).pairwise_widening_add();
+                let (low, high) = simd.split_u16x16((sums + 2) >> 2);
+                low.narrow(high).store_array(out);
+            }
+            let rows = upper.as_chunks().0.iter().zip(lower.as_chunks().0);
+            for ((upper, lower), out) in rows.zip(out.as_chunks_mut().0) {
+                let sums = load_bytes(simd, *upper).pairwise_widening_add()
+                    + load_bytes(simd, *lower).pairwise_widening_add();
+                store_quarter((sums + 2) >> 2, out);
+            }
         }
-        let rows = upper.as_chunks().0.iter().zip(lower.as_chunks().0);
-        for ((upper, lower), out) in rows.zip(out.as_chunks_mut().0) {
-            let sums = load_bytes(simd, *upper).pairwise_widening_add()
-                + load_bytes(simd, *lower).pairwise_widening_add();
-            store_quarter((sums + 2) >> 2, out);
-        }
-    }
+    });
 }
 
-#[inline]
+#[inline(always)]
 fn store_quarter<S: Simd>(values: i32x4<S>, output: &mut [u8; LANES / 2]) {
     let bytes = to_bytes(values.narrow(values).bitcast());
     *output = core::array::from_fn(|lane| bytes[lane]);

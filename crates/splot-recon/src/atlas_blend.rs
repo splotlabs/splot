@@ -117,66 +117,86 @@ impl<T: IntraLaneSample> AtlasSample for T {
                     let v = T::load8(simd, &group(part));
                     store(simd, simd.zip_low_u16x8(v, v), dst);
                 }
-            } else if delta <= wid {
-                let (mut offsets, mut thresh) = ([0u32; 8], [0u32; 8]);
-                let (mut adv, mut frac) = (0u64, 0u64);
-                for (off, th) in offsets.iter_mut().zip(&mut thresh) {
-                    (*off, *th) = (adv as u32, (wid - frac) as u32);
-                    frac += delta;
-                    if frac >= wid {
-                        frac -= wid;
-                        adv += 1;
-                    }
-                }
-                let (offsets, thresh) = (u32x8::load_array(simd, offsets), u32x8::load_array(simd, thresh));
-                let shuf = {
-                    #[inline(always)]
-                    |ph: u64| {
-                        let cross = u32x8::splat(simd, ph as u32).simd_ge(thresh);
-                        let (lo, hi) = simd.split_u32x8(cross.select(offsets + 1, offsets));
-                        (simd.narrow_u32x4(lo, hi) * 0x0202 + u16::from_ne_bytes([0, 1])).bitcast::<u8x16<_>>()
-                    }
-                };
+            } else if delta / wid <= 16 {
+                let (offsets, thresh, adv, frac) = step_table(wid, delta);
+                let (offsets, thresh) = (
+                    u32x8::load_array(simd, offsets),
+                    u32x8::load_array(simd, thresh),
+                );
+                let lane_id = u32x8::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7]);
                 for dst in out.chunks_mut(8) {
-                    let s = T::load8(simd, &group(&source[idx as usize..])).bitcast::<u8x16<_>>();
-                    store(simd, s.swizzle_dyn_precise(shuf(phase)).bitcast(), dst);
-                    idx += adv;
-                    phase += frac;
-                    if phase >= wid {
-                        phase -= wid;
-                        idx += 1;
+                    let rel = u32x8::splat(simd, phase as u32)
+                        .simd_ge(thresh)
+                        .select(offsets + 1, offsets);
+                    if delta <= wid || rel.to_array()[dst.len() - 1] < 8 {
+                        let s = T::load8(simd, &group(&source[idx as usize..])).bitcast::<u8x16<_>>();
+                        store(simd, s.swizzle_dyn_precise(byte_pairs(simd, rel)).bitcast(), dst);
+                    } else {
+                        let rel_arr = rel.to_array();
+                        let mut val = u8x16::splat(simd, 0);
+                        let active = lane_id.simd_lt(u32x8::splat(simd, dst.len() as u32));
+                        let mut lane = 0;
+                        while lane < dst.len() {
+                            let w_off = rel_arr[lane];
+                            let d = rel - u32x8::splat(simd, w_off);
+                            let in_win = d.simd_lt(u32x8::splat(simd, 8)) & active;
+                            let s = T::load8(simd, &group(&source[idx as usize + w_off as usize..]))
+                                .bitcast::<u8x16<_>>();
+                            let sel = byte_pairs(simd, in_win.select(d, u32x8::splat(simd, 64)));
+                            val |= s.swizzle_dyn_precise(sel);
+                            lane += (in_win.to_bitmask() as u8).count_ones() as usize;
+                        }
+                        store(simd, val.bitcast(), dst);
                     }
+                    step_pos(&mut idx, &mut phase, adv, frac, wid);
                 }
             } else {
                 let (step_q, step_r) = (delta / wid, delta % wid);
+                let last = (source.len() - 1) as u64;
                 for dst in out.chunks_mut(8) {
-                    let mut indices = [0; 8];
-                    for slot in indices.iter_mut().take(dst.len()) {
-                        *slot = idx as usize;
-                        idx += step_q;
-                        phase += step_r;
-                        if phase >= wid {
-                            phase -= wid;
-                            idx += 1;
+                    let mut cur = (idx, phase);
+                    let gathered = splot_core::simd::lanes_from_fn::<T, 8>(|k| {
+                        let sample = source[cur.0.min(last) as usize];
+                        if k < dst.len() {
+                            step_pos(&mut cur.0, &mut cur.1, step_q, step_r, wid);
                         }
-                    }
-                    let (mut val, mut lane) = (u8x16::splat(simd, 0), 0);
-                    while lane < dst.len() {
-                        let (start, mut sel) = (indices[lane], [0x80; 16]);
-                        while lane < dst.len() && indices[lane] - start < 8 {
-                            let byte = 2 * (indices[lane] - start) as u8;
-                            (sel[2 * lane], sel[2 * lane + 1]) = (byte, byte + 1);
-                            lane += 1;
-                        }
-                        let s = T::load8(simd, &group(&source[start..])).bitcast::<u8x16<_>>();
-                        val |= s.swizzle_dyn_precise(u8x16::load_array(simd, sel));
-                    }
-                    store(simd, val.bitcast(), dst);
+                        sample
+                    });
+                    (idx, phase) = cur;
+                    store(simd, T::load8(simd, &gathered), dst);
                 }
             }
         }));
         Ok(())
     }
+}
+
+#[inline(always)]
+fn step_pos(idx: &mut u64, phase: &mut u64, adv: u64, frac: u64, wid: u64) {
+    *idx += adv;
+    *phase += frac;
+    if *phase >= wid {
+        *phase -= wid;
+        *idx += 1;
+    }
+}
+
+#[inline(always)]
+fn step_table(wid: u64, delta: u64) -> ([u32; 8], [u32; 8], u64, u64) {
+    let (step_q, step_r) = (delta / wid, delta % wid);
+    let (mut offsets, mut thresh) = ([0u32; 8], [0u32; 8]);
+    let (mut adv, mut frac) = (0u64, 0u64);
+    for (off, th) in offsets.iter_mut().zip(&mut thresh) {
+        (*off, *th) = (adv as u32, (wid - frac) as u32);
+        step_pos(&mut adv, &mut frac, step_q, step_r, wid);
+    }
+    (offsets, thresh, adv, frac)
+}
+
+#[inline(always)]
+fn byte_pairs<S: Simd>(simd: S, rel: u32x8<S>) -> u8x16<S> {
+    let (lo, hi) = simd.split_u32x8(rel);
+    (simd.narrow_u32x4(lo, hi) * 0x0202 + u16::from_ne_bytes([0, 1])).bitcast()
 }
 
 #[inline(always)]
@@ -302,30 +322,61 @@ mod tests {
             }
         }
         fn check_nearest<T: AtlasSample>(be: SimdBackend, mask: u16) {
-            let src: Vec<_> = (0..80u16)
-                .map(|i| T::try_from_u16((i * 193 + 37) & mask).unwrap())
-                .collect();
             let guard = T::try_from_u16(251).unwrap();
-            for w in [17u32, 80, 129, 160, 320, u32::MAX] {
-                for step in [1u32, 2] {
-                    for first in [0u32, 1, 2, 7, 15, w - 9, w - 1] {
-                        for len in [0, 1, 7, 8, 9, 16, 17, 33] {
-                            if len > (w - first).div_ceil(step) as usize {
-                                continue;
-                            }
-                            let mut out = vec![guard; len + 2];
-                            T::nearest_atlas_row(be, &mut out[1..=len], &src, w, first, step == 2)
+            let ws = [
+                1u32,
+                18,
+                36,
+                82,
+                192,
+                230,
+                288,
+                384,
+                524,
+                576,
+                1152,
+                u32::MAX,
+            ];
+            for pat in 0..4u8 {
+                let src: Vec<T> = (0..576u32)
+                    .map(|i| {
+                        let v = match pat {
+                            0 => 0,
+                            1 => mask,
+                            2 => [0, mask][(i & 1) as usize],
+                            _ => (i.wrapping_mul(193).wrapping_add(37) as u16) & mask,
+                        };
+                        T::try_from_u16(v).unwrap()
+                    })
+                    .collect();
+                for w in ws {
+                    for step in [1u32, 2] {
+                        for first in [0u32, 1, 2, 7, 15, w.saturating_sub(9), w - 1] {
+                            for len in [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 33] {
+                                if first >= w || len > (w - first).div_ceil(step) as usize {
+                                    continue;
+                                }
+                                let mut out = vec![guard; len + 2];
+                                T::nearest_atlas_row(
+                                    be,
+                                    &mut out[1..=len],
+                                    &src,
+                                    w,
+                                    first,
+                                    step == 2,
+                                )
                                 .unwrap();
-                            assert_eq!(
-                                [out[0].to_u16(), out[len + 1].to_u16()],
-                                [guard.to_u16(); 2]
-                            );
-                            for (i, &got) in out[1..=len].iter().enumerate() {
-                                let idx = ((u64::from(first) + i as u64 * u64::from(step))
-                                    * src.len() as u64
-                                    / u64::from(w))
-                                    as usize;
-                                assert_eq!(got.to_u16(), src[idx].to_u16());
+                                assert_eq!(
+                                    [out[0].to_u16(), out[len + 1].to_u16()],
+                                    [guard.to_u16(); 2]
+                                );
+                                for (i, &got) in out[1..=len].iter().enumerate() {
+                                    let idx = ((u64::from(first) + i as u64 * u64::from(step))
+                                        * src.len() as u64
+                                        / u64::from(w))
+                                        as usize;
+                                    assert_eq!(got.to_u16(), src[idx].to_u16());
+                                }
                             }
                         }
                     }

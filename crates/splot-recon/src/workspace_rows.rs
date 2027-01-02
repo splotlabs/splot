@@ -211,8 +211,16 @@ impl<'a, T: ReconSample> IntraBlockFrame<'a, T> {
             let (st, rows) = (self.stride.max(1), self.samples.get(self.row_start..).unwrap_or_default());
             let (want, col) = (out.len().min(self.rows_below), (self.origin - self.row_start).wrapping_sub(1));
             if col >= st { return 0; }
-            let len = if want * st <= rows.len() { want } else { rows.len() / st };
-            for (row, slot) in out[..len].iter_mut().enumerate() { *slot = rows[row * st + col]; }
+            let len = want.min(rows.len() / st);
+            let (chunks, tail) = out[..len].as_chunks_mut::<8>();
+            let (groups, rem) = rows[..len * st].split_at(chunks.len() * 8 * st);
+            for (dst, chunk) in chunks.iter_mut().zip(groups.chunks_exact(8 * st)) {
+                let s = &chunk[col..];
+                *dst = [0, 1, 2, 3, 4, 5, 6, 7].map(|k| s[k * st]);
+            }
+            for (slot, row) in tail.iter_mut().zip(rem.chunks_exact(st)) {
+                *slot = row[col];
+            }
             len
         };
     }
@@ -278,22 +286,27 @@ mod tests {
         );
     }
 
+    fn sample_grid<T: ReconSample>(pat: u8, max: u16, st: &mut u64) -> Vec<T> {
+        let span = u64::from(max) + 1;
+        (0..72 * 72)
+            .map(|i| {
+                let s = match pat {
+                    0 => 0,
+                    1 => max,
+                    2 => [max, 0][((i % 72) ^ (i / 72)) & 1],
+                    _ => (crate::lcg_next(st) % span) as u16,
+                };
+                T::try_from_u16(s).unwrap()
+            })
+            .collect()
+    }
+
     fn check_dc<T: ReconSample>(bd: BitDepth, st: &mut u64) {
         let (be, max) = (crate::test_backend(), bd.max_sample());
-        let (span, full) = (u64::from(max) + 1, PlaneRect::new(0, 0, 72, 72).unwrap());
+        let full = PlaneRect::new(0, 0, 72, 72).unwrap();
         let mut w = ws(bd, 72, 72, T::default());
         for pat in 0..4u8 {
-            let base: Vec<T> = (0..72 * 72)
-                .map(|i| {
-                    let s = match pat {
-                        0 => 0,
-                        1 => max,
-                        2 => [max, 0][((i % 72) ^ (i / 72)) % 2],
-                        _ => (crate::lcg_next(st) % span) as u16,
-                    };
-                    T::try_from_u16(s).unwrap()
-                })
-                .collect();
+            let base = sample_grid::<T>(pat, max, st);
             for sz in (2..=6).flat_map(|lw| (2..=6).map(move |lh| blk(lw, lh))) {
                 for (x, y) in [(0, 0), (0, 8), (8, 0), (8, 8)] {
                     w.write_rect_with(be, PlaneId::Y, full, &base, 72).unwrap();
@@ -322,10 +335,43 @@ mod tests {
         }
     }
 
+    fn check_left_col<T: ReconSample>(bd: BitDepth, st: &mut u64) {
+        let (be, max) = (crate::test_backend(), bd.max_sample());
+        let (full, guard) = (
+            PlaneRect::new(0, 0, 72, 72).unwrap(),
+            T::try_from_u16(137.min(max)).unwrap(),
+        );
+        let mut w = ws(bd, 72, 72, T::default());
+        for pat in 0..4u8 {
+            let base = sample_grid::<T>(pat, max, st);
+            w.write_rect_with(be, PlaneId::Y, full, &base, 72).unwrap();
+            for (x, y) in [(0, 0), (1, 0), (1, 8), (8, 4), (36, 7)] {
+                for req in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 64, 80] {
+                    let mut out = vec![guard; req + 2];
+                    let got = w
+                        .with_intra_block_frame(PlaneId::Y, x, y, blk(2, 2), |f| {
+                            Ok::<_, ReconError>(f.left_column(&mut out[1..=req]))
+                        })
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(got, if x == 0 { 0 } else { req.min(72 - y) });
+                    assert_eq!(out[0].to_u16(), guard.to_u16());
+                    assert!(out[1 + got..].iter().all(|v| v.to_u16() == guard.to_u16()));
+                    for (r, v) in out[1..=got].iter().enumerate() {
+                        let exp = w.reconstructed_sample(PlaneId::Y, x - 1, y + r).unwrap();
+                        assert_eq!(v.to_u16(), exp.to_u16());
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn intra_block_frame_matches_spec() {
         let mut st = 0x2f6e_2b1c_9d4a_1357u64;
         check_dc::<u8>(BitDepth::Eight, &mut st);
         check_dc::<u16>(BitDepth::Ten, &mut st);
+        check_left_col::<u8>(BitDepth::Eight, &mut st);
+        check_left_col::<u16>(BitDepth::Ten, &mut st);
     }
 }

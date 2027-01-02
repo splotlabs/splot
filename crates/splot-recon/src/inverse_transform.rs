@@ -9,7 +9,8 @@ use splot_tables::tables::transform_1d::{
 };
 
 use crate::{BitDepth, Result};
-use fearless_simd::{Bytes as _, Simd, SimdBase as _, i32x4};
+use fearless_simd::{Bytes as _, Simd, SimdBase as _, SimdInt, i32x4, i32x8};
+use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
 
 /// AV2 § 7.15.4.1 Table 7.1 kernel-based 1D inverse transform type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,25 +37,34 @@ pub fn inverse_transform_1d(
     bit_depth: BitDepth,
     out: &mut [i32],
 ) -> Result<()> {
+    let backend = resolve_backend(SimdPolicy::Auto)
+        .map_err(|_| crate::error::param_err("MissingSimdBaseline"))?;
+    inverse_transform_1d_with(backend, src, tx_type, shift, col_tx, bit_depth, out)
+}
+
+/// Applies the AV2 § 7.15.2.1 1D inverse transform to `src`, writing `out`, using `backend`.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+pub fn inverse_transform_1d_with(
+    backend: SimdBackend,
+    src: &[i32],
+    tx_type: InverseTransform1dType,
+    shift: u8,
+    col_tx: bool,
+    bit_depth: BitDepth,
+    out: &mut [i32],
+) -> Result<()> {
     let kernel = select_kernel(src.len(), tx_type)
         .ok_or_else(|| crate::error::param_err("InvalidInverseTransformSize"))?;
     if out.len() != src.len() {
         return Err(crate::error::len_err(0, 0));
     }
-    #[cfg(target_arch = "x86_64")]
-    let floor = fearless_simd::Level::baseline().as_sse2();
-    #[cfg(target_arch = "aarch64")]
-    let floor = fearless_simd::Level::baseline().as_neon();
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let floor = Some(fearless_simd::Fallback::new());
-    let simd = floor.ok_or_else(|| crate::error::param_err("MissingSimdBaseline"))?;
     let pass = (shift, col_tx, bit_depth);
-    match kernel {
-        Kernel1d::N4(k) => kernel_transform::<1, 4>(simd, src, k, false, pass, out),
-        Kernel1d::N8(k, rev) => kernel_transform::<2, 8>(simd, src, k, rev, pass, out),
-        Kernel1d::N16(k, rev) => kernel_transform::<4, 16>(simd, src, k, rev, pass, out),
-        Kernel1d::N32(k) => kernel_transform::<8, 32>(simd, src, k, false, pass, out),
-    }
+    splot_core::with_simd!(backend, simd => match kernel {
+        Kernel1d::N4(k) => kernel_transform::<_, i32x4<_>, 4, 1, 4>(simd, src, k, false, pass, out),
+        Kernel1d::N8(k, rev) => kernel_transform::<_, i32x8<_>, 8, 1, 8>(simd, src, k, rev, pass, out),
+        Kernel1d::N16(k, rev) => kernel_transform::<_, i32x8<_>, 8, 2, 16>(simd, src, k, rev, pass, out),
+        Kernel1d::N32(k) => kernel_transform::<_, i32x8<_>, 8, 4, 32>(simd, src, k, false, pass, out),
+    });
     Ok(())
 }
 
@@ -96,42 +106,71 @@ pub(crate) fn select_kernel(sz: usize, tx_type: InverseTransform1dType) -> Optio
     })
 }
 
+trait KernelLanes<S: Simd>: SimdInt<S, Element = i32> {
+    fn dot_i16(simd: S, w: Self, c: Self) -> Self;
+    fn rev(self) -> Self;
+}
+
+impl<S: Simd> KernelLanes<S> for i32x4<S> {
+    #[inline(always)]
+    fn dot_i16(simd: S, w: Self, c: Self) -> Self {
+        simd.pairwise_dot_product_i16x8((w & 0xffff).bitcast(), c.bitcast())
+    }
+    #[inline(always)]
+    fn rev(self) -> Self {
+        self.reverse()
+    }
+}
+
+impl<S: Simd> KernelLanes<S> for i32x8<S> {
+    #[inline(always)]
+    fn dot_i16(simd: S, w: Self, c: Self) -> Self {
+        simd.pairwise_dot_product_i16x16((w & 0xffff).bitcast(), c.bitcast())
+    }
+    #[inline(always)]
+    fn rev(self) -> Self {
+        self.reverse()
+    }
+}
+
 /// The largest sum is bounded by 32 × 126 × 2¹⁷, so shifts of 31 or more round to zero.
-fn kernel_transform<const M: usize, const N: usize>(
-    simd: impl Simd,
+fn kernel_transform<S: Simd, V: KernelLanes<S>, const W: usize, const M: usize, const N: usize>(
+    simd: S,
     src: &[i32],
     kernel: &[[i32; N]; N],
     reversed: bool,
     (shift, col_tx, bit_depth): (u8, bool, BitDepth),
     out: &mut [i32],
 ) {
-    const { assert!(N == M * 4) };
-    let in_bound = 1i32 << (bit_depth.bits() + 7);
-    let out_bound = if col_tx { in_bound >> 7 } else { in_bound };
-    let shift = u32::from(shift).min(31);
-    let mut acc = [i32x4::splat(simd, ((1u32 << shift) >> 1) as i32); M];
-    for (&coeff, row) in src.iter().zip(kernel) {
-        if coeff == 0 {
-            continue;
+    const { assert!(N == M * W) };
+    splot_core::in_scope!(simd, {
+        let in_bound = 1i32 << (bit_depth.bits() + 7);
+        let out_bound = if col_tx { in_bound >> 7 } else { in_bound };
+        let shift = u32::from(shift).min(31);
+        let mut acc = [V::splat(simd, ((1u32 << shift) >> 1) as i32); M];
+        for (&coeff, row) in src.iter().zip(kernel) {
+            if coeff == 0 {
+                continue;
+            }
+            let c = V::splat(simd, coeff.clamp(-in_bound, in_bound - 1));
+            for (sum, chunk) in acc.iter_mut().zip(row.as_chunks::<W>().0) {
+                let w = V::from_slice(simd, chunk);
+                *sum += if bit_depth == BitDepth::Eight {
+                    V::dot_i16(simd, w, c)
+                } else {
+                    w * c
+                };
+            }
         }
-        let c = i32x4::splat(simd, coeff).max(-in_bound).min(in_bound - 1);
-        for (sum, chunk) in acc.iter_mut().zip(row.as_chunks::<4>().0) {
-            let w = i32x4::load_array_ref(simd, chunk);
-            *sum += if bit_depth == BitDepth::Eight {
-                simd.pairwise_dot_product_i16x8((w & 0xffff).bitcast(), c.bitcast())
-            } else {
-                w * c
-            };
+        if reversed {
+            acc.reverse();
         }
-    }
-    if reversed {
-        acc.reverse();
-    }
-    for (dst, sum) in out.as_chunks_mut::<4>().0.iter_mut().zip(acc) {
-        let sum = if reversed { sum.reverse() } else { sum };
-        let clipped = (sum >> shift).max(-out_bound).min(out_bound - 1);
-        clipped.store_array(dst);
-    }
+        let (lo, hi) = (V::splat(simd, -out_bound), V::splat(simd, out_bound - 1));
+        for (dst, sum) in out.as_chunks_mut::<W>().0.iter_mut().zip(acc) {
+            let sum = if reversed { sum.rev() } else { sum };
+            (sum >> shift).max(lo).min(hi).store_slice(dst);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -144,8 +183,11 @@ mod tests {
     use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
 
     fn run(src: &[i32], tx: InverseTransform1dType, sh: u8, col: bool, bd: BitDepth) -> Vec<i32> {
-        let mut out = vec![0; src.len()];
+        let (mut out, mut with_out) = (vec![0; src.len()], vec![0; src.len()]);
         inverse_transform_1d(src, tx, sh, col, bd, &mut out).unwrap();
+        inverse_transform_1d_with(crate::test_backend(), src, tx, sh, col, bd, &mut with_out)
+            .unwrap();
+        assert_eq!(out, with_out);
         out
     }
 
