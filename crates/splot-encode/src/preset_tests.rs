@@ -1071,12 +1071,16 @@ fn opfl_overrides_precede_default_opfl_refine_choose() {
     use crate::headers::FrameTiles;
 
     let ctx = PresetContext::default();
-    let opfl_choose = PresetParams::FIELD_DESCRIPTORS
-        .iter()
-        .find(|f| f.name == "opfl_refine_choose")
-        .unwrap();
+    let desc = |name| {
+        PresetParams::FIELD_DESCRIPTORS
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap()
+    };
+    let opfl_choose = desc("opfl_refine_choose");
+    let tip_refinemv = desc("tip_refinemv");
     let mode = |params: &PresetParams| frame_tools((params, ctx), &FrameTiles::default(), 128).2.5;
-    let resolve = |preset, class, overrides: &[(&str, &str)]| {
+    let try_resolve = |preset, class, overrides: &[(&str, &str)]| {
         let mut cfg = Config::new(64, 64);
         cfg.preset = Preset::new(preset).unwrap();
         cfg.content_class = class;
@@ -1084,26 +1088,45 @@ fn opfl_overrides_precede_default_opfl_refine_choose() {
             .iter()
             .map(|&(k, v)| (k.into(), v.into()))
             .collect();
-        cfg.resolve().unwrap()
+        cfg.resolve()
     };
+    let resolve =
+        |preset, class, overrides: &[(&str, &str)]| try_resolve(preset, class, overrides).unwrap();
 
-    for (preset, class, off_overrides) in [
-        (3, ContentClass::Screen, &[("opfl", "false")][..]),
-        (
-            6,
-            ContentClass::Screen,
-            &[("opfl", "false"), ("tip_refinemv", "false")][..],
-        ),
-    ] {
-        let off = resolve(preset, class, off_overrides);
+    for (preset, class) in [(3, ContentClass::Screen), (6, ContentClass::Screen)] {
+        let off = resolve(preset, class, &[("opfl", "false")]);
         assert!(!off.normal.params.opfl_refine_choose);
         assert_eq!(mode(&off.normal.params), REFINE_NONE);
         assert_eq!(off.normal.origin(opfl_choose, ctx), PresetOrigin::Explicit);
+        if preset == 6 {
+            assert!(!off.normal.params.tip_refinemv);
+            assert_eq!(off.normal.origin(tip_refinemv, ctx), PresetOrigin::Explicit);
+        }
 
         let all = resolve(preset, class, &[("opfl_refine_all", "true")]);
         assert!(!all.normal.params.opfl_refine_choose);
         assert_eq!(mode(&all.normal.params), REFINE_ALL);
         assert_eq!(all.normal.origin(opfl_choose, ctx), PresetOrigin::Explicit);
+    }
+
+    for preset in [5, 6] {
+        let auto = resolve(preset, ContentClass::Auto, &[("opfl", "false")]);
+        let screen = auto.screen.as_ref().unwrap();
+        assert!(!screen.params.opfl_refine_choose);
+        assert!(!screen.params.tip_refinemv);
+        assert_eq!(mode(&screen.params), REFINE_NONE);
+        assert_eq!(screen.origin(opfl_choose, ctx), PresetOrigin::Explicit);
+        assert_eq!(screen.origin(tip_refinemv, ctx), PresetOrigin::Explicit);
+
+        assert!(matches!(
+            try_resolve(
+                preset,
+                ContentClass::Auto,
+                &[("opfl", "false"), ("tip_refinemv", "true")],
+            ),
+            Err(crate::Error::Preset(err))
+                if matches!(*err, PresetError::OutOfRange { field: "tip_refinemv", .. })
+        ));
     }
 
     for (preset, class) in [(4, ContentClass::Natural), (3, ContentClass::Screen)] {
