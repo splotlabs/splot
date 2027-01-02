@@ -150,6 +150,7 @@ const fn out_of_range(_field: &'static str) -> ReconError {
     crate::error::param_err("FilmGrainModelOutOfRange")
 }
 
+#[inline(always)]
 fn load<S: Simd>(simd: S, grain: &[i16], at: usize) -> i16x16<S> {
     i16x16::from_slice(simd, &grain[at..at + STEP])
 }
@@ -234,28 +235,30 @@ impl<'a> ArPlane<'a> {
 
 impl LumaTap<'_> {
     fn average<S: Simd>(&self, simd: S, (row, column): (usize, usize)) -> (i32x8<S>, i32x8<S>) {
-        let luma_row = ((row - LUMA_GRAIN_BASE) << self.sub_y) + LUMA_GRAIN_BASE;
-        let luma_column = ((column - LUMA_GRAIN_BASE) << self.sub_x) + LUMA_GRAIN_BASE;
-        let rows = |column: usize| {
-            let at = luma_row * LUMA_GRAIN_WIDTH + luma_column + column;
-            let top = load(simd, self.grain, at);
-            if self.sub_y == 1 {
-                top + load(simd, self.grain, at + LUMA_GRAIN_WIDTH)
+        splot_core::in_scope!(simd, {
+            let luma_row = ((row - LUMA_GRAIN_BASE) << self.sub_y) + LUMA_GRAIN_BASE;
+            let luma_column = ((column - LUMA_GRAIN_BASE) << self.sub_x) + LUMA_GRAIN_BASE;
+            let rows = |column: usize| {
+                let at = luma_row * LUMA_GRAIN_WIDTH + luma_column + column;
+                let top = load(simd, self.grain, at);
+                if self.sub_y == 1 {
+                    top + load(simd, self.grain, at + LUMA_GRAIN_WIDTH)
+                } else {
+                    top
+                }
+            };
+            let (low, high) = if self.sub_x == 1 {
+                (
+                    simd.pairwise_widening_add_i16x16(rows(0)),
+                    simd.pairwise_widening_add_i16x16(rows(STEP)),
+                )
             } else {
-                top
-            }
-        };
-        let (low, high) = if self.sub_x == 1 {
-            (
-                simd.pairwise_widening_add_i16x16(rows(0)),
-                simd.pairwise_widening_add_i16x16(rows(STEP)),
-            )
-        } else {
-            simd.widen_i16x16(rows(0))
-        };
-        let shift = (self.sub_x + self.sub_y) as u32;
-        let rounding = (1 << shift) >> 1;
-        ((low + rounding) >> shift, (high + rounding) >> shift)
+                simd.widen_i16x16(rows(0))
+            };
+            let shift = (self.sub_x + self.sub_y) as u32;
+            let rounding = (1 << shift) >> 1;
+            ((low + rounding) >> shift, (high + rounding) >> shift)
+        })
     }
 }
 

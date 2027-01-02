@@ -97,12 +97,14 @@ pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
 
 #[inline]
 fn add_residual_u16_lanes<S: Simd>(simd: S, residual: &[i32], max: i32, out: &mut [u16]) {
-    let (out_groups, out) = out.as_chunks_mut::<8>();
-    let (residual_groups, residual) = residual.as_chunks::<8>();
-    for (slot, res) in out_groups.iter_mut().zip(residual_groups) {
-        *slot = add_residual_lanes(simd, *slot, res, max);
-    }
-    add_residual_u16_tail(simd, residual, max, out);
+    splot_core::in_scope!(simd, {
+        let (out_groups, out) = out.as_chunks_mut::<8>();
+        let (residual_groups, residual) = residual.as_chunks::<8>();
+        for (slot, res) in out_groups.iter_mut().zip(residual_groups) {
+            *slot = add_residual_lanes(simd, *slot, res, max);
+        }
+        add_residual_u16_tail(simd, residual, max, out);
+    });
 }
 
 #[inline]
@@ -174,13 +176,13 @@ pub(crate) fn add_constant_u8_rows_with(
     splot_core::with_simd!(backend, simd => {
         if geometry.2 >= 32 {
             let (plus, minus) = (u8x32::splat(simd, plus), u8x32::splat(simd, minus));
-            add_constant_rows::<u8, 32>(samples, geometry, |v| {
+            add_constant_rows::<_, u8, 32>(simd, samples, geometry, #[inline(always)] |v| {
                 let v = simd.saturating_add_u8x32(u8x32::load_array(simd, v), plus);
                 simd.saturating_sub_u8x32(v, minus).into()
             });
         } else {
             let (plus, minus) = (u8x16::splat(simd, plus), u8x16::splat(simd, minus));
-            add_constant_rows::<u8, 16>(samples, geometry, |v| {
+            add_constant_rows::<_, u8, 16>(simd, samples, geometry, #[inline(always)] |v| {
                 let v = simd.saturating_add_u8x16(u8x16::load_array(simd, v), plus);
                 simd.saturating_sub_u8x16(v, minus).into()
             });
@@ -209,7 +211,7 @@ pub(crate) fn add_constant_u16_rows_with(
                 u16x16::splat(simd, minus),
                 u16x16::splat(simd, max_sample),
             );
-            add_constant_rows::<u16, 16>(samples, geometry, |v| {
+            add_constant_rows::<_, u16, 16>(simd, samples, geometry, #[inline(always)] |v| {
                 let v = simd.saturating_add_u16x16(u16x16::load_array(simd, v), plus);
                 simd.min_u16x16(simd.saturating_sub_u16x16(v, minus), max).into()
             });
@@ -219,7 +221,7 @@ pub(crate) fn add_constant_u16_rows_with(
                 u16x8::splat(simd, minus),
                 u16x8::splat(simd, max_sample),
             );
-            add_constant_rows::<u16, 8>(samples, geometry, |v| {
+            add_constant_rows::<_, u16, 8>(simd, samples, geometry, #[inline(always)] |v| {
                 let v = simd.saturating_add_u16x8(u16x8::load_array(simd, v), plus);
                 simd.min_u16x8(simd.saturating_sub_u16x8(v, minus), max).into()
             });
@@ -228,43 +230,46 @@ pub(crate) fn add_constant_u16_rows_with(
 }
 
 #[inline]
-fn add_constant_rows<T: Copy + Default, const LANES: usize>(
+fn add_constant_rows<S: Simd, T: Copy + Default, const LANES: usize>(
+    simd: S,
     samples: &mut [T],
     (base, stride, width, height): (usize, usize, usize, usize),
     add: impl Fn([T; LANES]) -> [T; LANES],
 ) {
-    macro_rules! rows {
-        ($width:expr) => {
-            for row in 0..height {
-                let Some(row) = samples
-                    .get_mut(base + row * stride..)
-                    .and_then(|r| r.get_mut(..$width))
-                else {
-                    break;
-                };
-                let (groups, tail) = row.as_chunks_mut::<LANES>();
-                for group in groups {
-                    *group = add(*group);
+    splot_core::in_scope!(simd, {
+        macro_rules! rows {
+            ($width:expr) => {
+                for row in 0..height {
+                    let Some(row) = samples
+                        .get_mut(base + row * stride..)
+                        .and_then(|r| r.get_mut(..$width))
+                    else {
+                        break;
+                    };
+                    let (groups, tail) = row.as_chunks_mut::<LANES>();
+                    for group in groups {
+                        *group = add(*group);
+                    }
+                    if !tail.is_empty() {
+                        let mut lanes = [T::default(); LANES];
+                        let len = tail.len();
+                        lanes[..len].copy_from_slice(tail); // splot-copy-ok: zero-padded lane group
+                        tail.copy_from_slice(&add(lanes)[..len]); // splot-copy-ok: the group's own lanes
+                    }
                 }
-                if !tail.is_empty() {
-                    let mut lanes = [T::default(); LANES];
-                    let len = tail.len();
-                    lanes[..len].copy_from_slice(tail); // splot-copy-ok: zero-padded lane group
-                    tail.copy_from_slice(&add(lanes)[..len]); // splot-copy-ok: the group's own lanes
-                }
-            }
-        };
-    }
-    match width {
-        4 => rows!(4),
-        8 => rows!(8),
-        16 => rows!(16),
-        32 => rows!(32),
-        _ => rows!(width),
-    }
+            };
+        }
+        match width {
+            4 => rows!(4),
+            8 => rows!(8),
+            16 => rows!(16),
+            32 => rows!(32),
+            _ => rows!(width),
+        }
+    });
 }
 
-#[inline]
+#[inline(always)]
 fn clip_add_u8<S: Simd, const LANES: usize>(
     simd: S,
     prediction: &[u8; LANES],
@@ -307,7 +312,7 @@ fn clip_add_u8<S: Simd, const LANES: usize>(
     out
 }
 
-#[inline]
+#[inline(always)]
 fn add_residual_lanes<S: Simd, const LANES: usize>(
     simd: S,
     prediction: [u16; LANES],
@@ -335,7 +340,7 @@ fn add_residual_lanes<S: Simd, const LANES: usize>(
     out
 }
 
-#[inline]
+#[inline(always)]
 fn clip_add_words<S: Simd>(simd: S, pred: u16x8<S>, res: i32x8<S>, max: i32) -> u16x8<S> {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = simd.level().as_avx2() {

@@ -174,7 +174,7 @@ fn put_tile<S: Simd>(simd: S, tile: &mut [i32], index: usize, v: i32x8<S>) {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn tile_group<S: Simd>(simd: S, words: &[i32; 4]) -> i16x8<S> {
     i32x4::from_slice(simd, words).bitcast()
 }
@@ -198,7 +198,7 @@ fn put_out<S: Simd>(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn add_u8_pair<S: Simd>(simd: S, rows: &mut [u8], stride: usize, res: i16x8<S>) -> Option<()> {
     let (a, b) = rows.split_at_mut_checked(stride)?;
     let (a, b) = (a.first_chunk_mut::<4>()?, b.first_chunk_mut::<4>()?);
@@ -208,7 +208,7 @@ fn add_u8_pair<S: Simd>(simd: S, rows: &mut [u8], stride: usize, res: i16x8<S>) 
     Some(())
 }
 
-#[inline]
+#[inline(always)]
 fn add_u16_pair<S: Simd>(
     simd: S,
     rows: &mut [u16],
@@ -237,78 +237,84 @@ fn add_tile_scaled<S: Simd, T: ReconSample>(
     stride: usize,
     max: i16,
 ) {
-    macro_rules! run_rows {
-        ($slice:expr, |$rows:ident, $res:ident| $add4:expr, |$out:ident, $v:ident| $add8:expr) => {{
-            if aw == 4 {
-                for (w2, $rows) in tile
-                    .chunks_exact(2)
-                    .zip($slice.chunks_mut(2 * stride.max(2)))
-                {
-                    let $res = tile_group(simd, &[w2[0], w2[1], w2[0], w2[1]]);
-                    if $add4.is_none() {
-                        return;
-                    }
-                }
-                return;
-            }
-            for (r, words) in tile.chunks_exact(aw / 2).enumerate() {
-                for dy in 0..sy {
-                    let Some(row) = $slice.get_mut((r * sy + dy) * stride..) else {
-                        continue;
-                    };
-                    for (g, chunk) in words
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(row.chunks_exact_mut(8 * sx))
+    splot_core::in_scope!(simd, {
+        macro_rules! run_rows {
+            ($slice:expr, |$rows:ident, $res:ident| $add4:expr, |$out:ident, $v:ident| $add8:expr) => {{
+                if aw == 4 {
+                    for (w2, $rows) in tile
+                        .chunks_exact(2)
+                        .zip($slice.chunks_mut(2 * stride.max(2)))
                     {
-                        let v = tile_group(simd, g);
-                        let p = if sx == 2 {
-                            [simd.zip_low_i16x8(v, v), simd.zip_high_i16x8(v, v)]
-                        } else {
-                            [v, v]
+                        let $res = tile_group(simd, &[w2[0], w2[1], w2[0], w2[1]]);
+                        if $add4.is_none() {
+                            return;
+                        }
+                    }
+                    return;
+                }
+                for (r, words) in tile.chunks_exact(aw / 2).enumerate() {
+                    for dy in 0..sy {
+                        let Some(row) = $slice.get_mut((r * sy + dy) * stride..) else {
+                            continue;
                         };
-                        for ($v, slot) in p[..sx].iter().copied().zip(chunk.chunks_exact_mut(8)) {
-                            if let Some($out) = slot.first_chunk_mut::<8>() {
-                                $add8;
+                        for (g, chunk) in words
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(row.chunks_exact_mut(8 * sx))
+                        {
+                            let v = tile_group(simd, g);
+                            let p = if sx == 2 {
+                                [simd.zip_low_i16x8(v, v), simd.zip_high_i16x8(v, v)]
+                            } else {
+                                [v, v]
+                            };
+                            for ($v, slot) in p[..sx].iter().copied().zip(chunk.chunks_exact_mut(8))
+                            {
+                                if let Some($out) = slot.first_chunk_mut::<8>() {
+                                    $add8;
+                                }
                             }
                         }
                     }
                 }
-            }
-        }};
-    }
-    if let Some(dst) = T::u16_slice_mut(&mut *dst) {
-        run_rows!(
-            dst,
-            |r, res| add_u16_pair(simd, r, stride, res, max),
-            |out, v| *out = add_u16x8(simd, *out, v, max)
-        );
-    } else if let Some(dst) = T::u8_slice_mut(dst) {
-        run_rows!(dst, |r, res| add_u8_pair(simd, r, stride, res), |out, v| {
-            *out = add_u8x8(simd, u64::from_le_bytes(*out), v).to_le_bytes();
-        });
-    }
+            }};
+        }
+        if let Some(dst) = T::u16_slice_mut(&mut *dst) {
+            run_rows!(
+                dst,
+                |r, res| add_u16_pair(simd, r, stride, res, max),
+                |out, v| *out = add_u16x8(simd, *out, v, max)
+            );
+        } else if let Some(dst) = T::u8_slice_mut(dst) {
+            run_rows!(dst, |r, res| add_u8_pair(simd, r, stride, res), |out, v| {
+                *out = add_u8x8(simd, u64::from_le_bytes(*out), v).to_le_bytes();
+            });
+        }
+    });
 }
 
 fn add_tile_u8<S: Simd>(simd: S, tile: &[i32], w: usize, dst: &mut [u8], stride: usize) {
-    let groups = tile.as_chunks::<4>().0;
-    if w == 4 {
-        for (res, rows) in groups.iter().zip(dst.chunks_mut(2 * stride.max(2))) {
-            if add_u8_pair(simd, rows, stride, tile_group(simd, res)).is_none() {
-                return;
+    splot_core::in_scope!(simd, {
+        let groups = tile.as_chunks::<4>().0;
+        if w == 4 {
+            for (res, rows) in groups.iter().zip(dst.chunks_mut(2 * stride.max(2))) {
+                if add_u8_pair(simd, rows, stride, tile_group(simd, res)).is_none() {
+                    return;
+                }
+            }
+            return;
+        }
+        for (res, row) in groups
+            .chunks_exact(w / 8)
+            .zip(dst.chunks_mut(stride.max(1)))
+        {
+            for (res, out) in res.iter().zip(row.as_chunks_mut::<8>().0) {
+                *out =
+                    add_u8x8(simd, u64::from_le_bytes(*out), tile_group(simd, res)).to_le_bytes();
             }
         }
-        return;
-    }
-    for (res, row) in groups
-        .chunks_exact(w / 8)
-        .zip(dst.chunks_mut(stride.max(1)))
-    {
-        for (res, out) in res.iter().zip(row.as_chunks_mut::<8>().0) {
-            *out = add_u8x8(simd, u64::from_le_bytes(*out), tile_group(simd, res)).to_le_bytes();
-        }
-    }
+    });
 }
 
 fn add_tile_u16<S: Simd>(
@@ -318,39 +324,41 @@ fn add_tile_u16<S: Simd>(
     (dst, stride): (&mut [u16], usize),
     max: i16,
 ) {
-    let groups = tile.as_chunks::<4>().0;
-    if w == 4 {
-        for (res, rows) in groups.iter().zip(dst.chunks_mut(2 * stride.max(2))) {
-            if add_u16_pair(simd, rows, stride, tile_group(simd, res), max).is_none() {
-                return;
+    splot_core::in_scope!(simd, {
+        let groups = tile.as_chunks::<4>().0;
+        if w == 4 {
+            for (res, rows) in groups.iter().zip(dst.chunks_mut(2 * stride.max(2))) {
+                if add_u16_pair(simd, rows, stride, tile_group(simd, res), max).is_none() {
+                    return;
+                }
+            }
+            return;
+        }
+        if w == 8 {
+            for (res, row) in groups.iter().zip(dst.chunks_mut(stride.max(1))) {
+                if let Some(out) = row.first_chunk_mut::<8>() {
+                    *out = add_u16x8(simd, *out, tile_group(simd, res), max);
+                }
+            }
+            return;
+        }
+        let rows = tile.chunks_exact(w / 2).zip(dst.chunks_mut(stride.max(1)));
+        for (res, row) in rows {
+            let res = res.as_chunks::<8>().0;
+            for (res, out) in res.iter().zip(row.as_chunks_mut::<16>().0) {
+                let res: i16x16<S> = i32x8::from_slice(simd, res).bitcast();
+                let pred = u16x16::load_array(simd, *out).bitcast::<i16x16<S>>();
+                let sum = simd
+                    .saturating_add_i16x16(pred, res)
+                    .max(i16x16::splat(simd, 0))
+                    .min(i16x16::splat(simd, max));
+                *out = sum.bitcast::<u16x16<S>>().into();
             }
         }
-        return;
-    }
-    if w == 8 {
-        for (res, row) in groups.iter().zip(dst.chunks_mut(stride.max(1))) {
-            if let Some(out) = row.first_chunk_mut::<8>() {
-                *out = add_u16x8(simd, *out, tile_group(simd, res), max);
-            }
-        }
-        return;
-    }
-    let rows = tile.chunks_exact(w / 2).zip(dst.chunks_mut(stride.max(1)));
-    for (res, row) in rows {
-        let res = res.as_chunks::<8>().0;
-        for (res, out) in res.iter().zip(row.as_chunks_mut::<16>().0) {
-            let res: i16x16<S> = i32x8::from_slice(simd, res).bitcast();
-            let pred = u16x16::load_array(simd, *out).bitcast::<i16x16<S>>();
-            let sum = simd
-                .saturating_add_i16x16(pred, res)
-                .max(i16x16::splat(simd, 0))
-                .min(i16x16::splat(simd, max));
-            *out = sum.bitcast::<u16x16<S>>().into();
-        }
-    }
+    });
 }
 
-#[inline]
+#[inline(always)]
 fn add_u16x8<S: Simd>(simd: S, pred: [u16; 8], res: i16x8<S>, max: i16) -> [u16; 8] {
     let pred = u16x8::load_array(simd, pred).bitcast::<i16x8<S>>();
     let sum = simd
@@ -360,7 +368,7 @@ fn add_u16x8<S: Simd>(simd: S, pred: [u16; 8], res: i16x8<S>, max: i16) -> [u16;
     sum.bitcast::<u16x8<S>>().into()
 }
 
-#[inline]
+#[inline(always)]
 fn add_u8x8<S: Simd>(simd: S, pred: u64, res: i16x8<S>) -> u64 {
     let pred: u8x16<S> = u64x2::load_array(simd, [pred, 0]).bitcast();
     let (pred, _) = simd.widen_u8x16(pred);
@@ -599,7 +607,7 @@ impl InverseTransformAdd {
             }
         }
         if let Some(words) = T::u16_slice_mut(&mut *dst)
-            && let Some(value) = self.flat_residual(coeffs, dequant, bit_depth)
+            && let Some(value) = self.flat_residual_with(Some(backend), coeffs, dequant, bit_depth)
         {
             let block = (0, stride, w, self.h());
             crate::reconstruct::add_constant_u16_rows_with(
@@ -641,7 +649,7 @@ impl InverseTransformAdd {
             && let Some(dst) = T::u8_slice_mut(&mut *dst)
         {
             if self.flat
-                && let Some(dc) = dc_prefix(coeffs, w)
+                && let Some(dc) = dc_prefix(backend, coeffs, w)
             {
                 neon::add_flat(token, *self, (dc, dequant), (dst, stride));
             } else if w * h <= 32 {
@@ -689,7 +697,7 @@ impl InverseTransformAdd {
             && let Some(dst) = T::u8_slice_mut(&mut *dst)
         {
             if self.flat
-                && let Some(dc) = dc_prefix(coeffs, adj_w)
+                && let Some(dc) = dc_prefix(backend, coeffs, adj_w)
             {
                 neon::add_flat(token, *self, (dc, dequant), (dst, stride));
             } else {
@@ -888,20 +896,29 @@ impl InverseTransformAdd {
         }
     }
 
-    /// The constant residual at `bit_depth` of a `DCT_DCT` block whose only nonzero coefficient is the first of `coeffs` (as `Self::add_with` takes them), or `None` when the block's residual is not constant.
     #[inline]
-    #[must_use]
-    pub(crate) fn flat_residual(
+    fn flat_residual_with(
         &self,
+        backend: Option<SimdBackend>,
         coeffs: &[i32],
         dequant: Option<FlatDequant>,
         bit_depth: BitDepth,
     ) -> Option<i32> {
-        if !self.flat {
+        if !self.flat || coeffs.len() > self.adj_w() {
             return None;
         }
-        let t = self.transform8(dequant, bit_depth);
-        let dc = dc_only(&t, coeffs, t.w)?;
+        let &first = coeffs.first()?;
+        let dc = if coeffs.len() == 1 {
+            first
+        } else {
+            let be = backend.or_else(|| {
+                splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).ok()
+            })?;
+            dc_prefix(be, coeffs, self.adj_w())?
+        };
+        let dc = dequant.map_or(dc, |dq| {
+            dequant_coefficient(dc, dq.dc, 1 << dq.denom_shift, bit_depth)
+        });
         let (row_bound, col_bound) = bounds(bit_depth);
         let round = |v: i32, shift: u8| (v + (1 << (shift - 1))) >> shift;
         let dc = if self.rescale {
@@ -912,6 +929,18 @@ impl InverseTransformAdd {
         let dc = dc.clamp(-row_bound, row_bound - 1);
         let row = round(dc * 64, self.row_shift).clamp(-row_bound, row_bound - 1);
         Some(round(row * 64, self.col_shift).clamp(-col_bound, col_bound - 1))
+    }
+
+    /// The constant residual at `bit_depth` of a `DCT_DCT` block whose only nonzero coefficient is the first of `coeffs` (as `Self::add_with` takes them), or `None` when the block's residual is not constant.
+    #[inline]
+    #[must_use]
+    pub(crate) fn flat_residual(
+        &self,
+        coeffs: &[i32],
+        dequant: Option<FlatDequant>,
+        bit_depth: BitDepth,
+    ) -> Option<i32> {
+        self.flat_residual_with(None, coeffs, dequant, bit_depth)
     }
 }
 
@@ -979,37 +1008,43 @@ fn valid(t: &Transform8, dequant: &[i32]) -> bool {
 }
 
 #[inline]
-fn dc_prefix(coeffs: &[i32], w: usize) -> Option<i32> {
+fn dc_prefix(backend: SimdBackend, coeffs: &[i32], w: usize) -> Option<i32> {
     use fearless_simd::prelude::*;
     if coeffs.len() > w {
         return None;
     }
     let &dc = coeffs.first()?;
-    #[cfg(target_arch = "x86_64")]
-    let s = fearless_simd::Level::baseline().as_sse2()?;
-    #[cfg(target_arch = "aarch64")]
-    let s = fearless_simd::Level::baseline().as_neon()?;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let s = fearless_simd::Fallback::new();
-    let (chunks, tail) = coeffs.as_chunks::<4>();
-    let bits = if let Some((first, rest)) = chunks.split_first() {
-        let ac = i32x4::load_array(s, [dc, 0, 0, 0]) ^ i32x4::from_slice(s, first);
-        let all = rest.iter().fold(ac, |v, row| v | i32x4::from_slice(s, row));
-        if tail.is_empty() {
-            all
+    if coeffs.len() == 1 {
+        return Some(dc);
+    }
+    splot_core::with_simd!(backend, s => splot_core::in_scope!(s, {
+        let zero = if let Some((first, rest)) = coeffs.as_chunks::<8>().0.split_first() {
+            let ac = i32x8::load_array(s, [dc, 0, 0, 0, 0, 0, 0, 0]) ^ i32x8::from_slice(s, first);
+            let mut all = rest.iter().fold(ac, |v, r| v | i32x8::from_slice(s, r));
+            if !coeffs.len().is_multiple_of(8) {
+                all |= i32x8::from_slice(s, coeffs.last_chunk::<8>()?);
+            }
+            all.simd_eq(i32x8::splat(s, 0)).all_true()
         } else {
-            all | i32x4::from_slice(s, coeffs.last_chunk::<4>()?)
-        }
-    } else {
-        let a = coeffs.get(1).copied().unwrap_or(0);
-        let b = coeffs.get(2).copied().unwrap_or(0);
-        i32x4::load_array(s, [0, a, b, 0])
-    };
-    bits.simd_eq(i32x4::splat(s, 0)).all_true().then_some(dc)
+            let all = if let Some(first) = coeffs.first_chunk::<4>() {
+                let ac = i32x4::load_array(s, [dc, 0, 0, 0]) ^ i32x4::from_slice(s, first);
+                if coeffs.len() > 4 {
+                    ac | i32x4::from_slice(s, coeffs.last_chunk::<4>()?)
+                } else {
+                    ac
+                }
+            } else {
+                let (a, b) = (coeffs.get(1).copied().unwrap_or(0), coeffs.get(2).copied().unwrap_or(0));
+                i32x4::load_array(s, [0, a, b, 0])
+            };
+            all.simd_eq(i32x4::splat(s, 0)).all_true()
+        };
+        zero.then_some(dc)
+    }))
 }
 
-fn dc_only(t: &Transform8, dequant: &[i32], in_w: usize) -> Option<i32> {
-    let dc = dc_prefix(dequant, in_w)?;
+fn dc_only(backend: SimdBackend, t: &Transform8, dequant: &[i32], in_w: usize) -> Option<i32> {
+    let dc = dc_prefix(backend, dequant, in_w)?;
     Some(t.dequant.map_or(dc, |dq| {
         dequant_coefficient(dc, dq.dc, 1 << dq.denom_shift, t.bit_depth)
     }))
@@ -1106,7 +1141,7 @@ pub(super) fn run(
     let (Some(row), Some(col)) = (pass(t.row, t.w), pass(t.col, t.h)) else {
         return false;
     };
-    if let Some(dc) = dc_only(&t, dequant, in_w) {
+    if let Some(dc) = dc_only(backend, &t, dequant, in_w) {
         splot_core::with_simd!(backend, simd => {
             dc_only_transform(simd, t, dc, (row, col), out, residual);
         });
@@ -1284,48 +1319,50 @@ fn dc_only_transform<S: Simd>(
     out: &mut [i32],
     residual: bool,
 ) {
-    let (row_bound, col_bound) = bounds(t.bit_depth);
-    let dc = row_input(i32x8::splat(simd, dc), t.rescale, row_bound);
-    let (row_shift, col_shift) = (
-        u32::from(t.row_shift).min(31),
-        u32::from(t.col_shift).min(31),
-    );
-    let kr = first_kernel_row(row, t.w);
-    let kc = first_kernel_row(col, t.h);
-    let row0 = |c: usize| {
-        let k = kr.as_chunks::<8>().0.get(c).map_or([0; 8], |k| *k);
-        clip_round(i32x8::from_slice(simd, &k) * dc, row_shift, row_bound)
-    };
-    let dct = |dim| dim == InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
-    if dct(t.row) && dct(t.col) {
-        let value: [i32; 8] = round_lanes(row0(0) * kc[0], col_shift).into();
-        let value = i32x8::splat(simd, value[0]);
-        for index in 0..t.w * t.h / 8 {
-            put_out(simd, out, index, value, col_bound, residual);
+    splot_core::in_scope!(simd, {
+        let (row_bound, col_bound) = bounds(t.bit_depth);
+        let dc = row_input(i32x8::splat(simd, dc), t.rescale, row_bound);
+        let (row_shift, col_shift) = (
+            u32::from(t.row_shift).min(31),
+            u32::from(t.col_shift).min(31),
+        );
+        let kr = first_kernel_row(row, t.w);
+        let kc = first_kernel_row(col, t.h);
+        let row0 = |c: usize| {
+            let k = kr.as_chunks::<8>().0.get(c).map_or([0; 8], |k| *k);
+            clip_round(i32x8::from_slice(simd, &k) * dc, row_shift, row_bound)
+        };
+        let dct = |dim| dim == InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
+        if dct(t.row) && dct(t.col) {
+            let value: [i32; 8] = round_lanes(row0(0) * kc[0], col_shift).into();
+            let value = i32x8::splat(simd, value[0]);
+            for index in 0..t.w * t.h / 8 {
+                put_out(simd, out, index, value, col_bound, residual);
+            }
+            return;
         }
-        return;
-    }
-    if t.w == 4 {
-        let (row0, _) = simd.split_i32x8(row0(0));
-        let row0 = simd.combine_i32x4(row0, row0);
-        for (index, &[a, b]) in kc.as_chunks::<2>().0.iter().take(t.h / 2).enumerate() {
-            let k = i32x8::from_slice(simd, &[a, a, a, a, b, b, b, b]);
-            let v = round_lanes(row0 * k, col_shift);
-            put_out(simd, out, index, v, col_bound, residual);
+        if t.w == 4 {
+            let (row0, _) = simd.split_i32x8(row0(0));
+            let row0 = simd.combine_i32x4(row0, row0);
+            for (index, &[a, b]) in kc.as_chunks::<2>().0.iter().take(t.h / 2).enumerate() {
+                let k = i32x8::from_slice(simd, &[a, a, a, a, b, b, b, b]);
+                let v = round_lanes(row0 * k, col_shift);
+                put_out(simd, out, index, v, col_bound, residual);
+            }
+            return;
         }
-        return;
-    }
-    let chunks = t.w / 8;
-    let mut row0s = [i32x8::splat(simd, 0); 4];
-    for (c, slot) in row0s.iter_mut().enumerate().take(chunks) {
-        *slot = row0(c);
-    }
-    for (r, &k) in kc.iter().take(t.h).enumerate() {
-        for (c, &row0) in row0s.iter().take(chunks).enumerate() {
-            let v = round_lanes(row0 * k, col_shift);
-            put_out(simd, out, r * chunks + c, v, col_bound, residual);
+        let chunks = t.w / 8;
+        let mut row0s = [i32x8::splat(simd, 0); 4];
+        for (c, slot) in row0s.iter_mut().enumerate().take(chunks) {
+            *slot = row0(c);
         }
-    }
+        for (r, &k) in kc.iter().take(t.h).enumerate() {
+            for (c, &row0) in row0s.iter().take(chunks).enumerate() {
+                let v = round_lanes(row0 * k, col_shift);
+                put_out(simd, out, r * chunks + c, v, col_bound, residual);
+            }
+        }
+    });
 }
 
 #[inline]
@@ -1679,18 +1716,21 @@ mod tests {
 
     #[test]
     fn dc_prefix_rejects_each_nonzero_ac_lane() {
+        let be = crate::test_backend();
         let mut seed = 0x726b_8839;
         let mut row = [0; 33];
         for width in [4, 8, 16, 32] {
             for n in 0..=width + 1 {
-                row[0] = crate::lcg_next(&mut seed) as i32;
-                assert_eq!(
-                    dc_prefix(&row[..n], width),
-                    (1..=width).contains(&n).then_some(row[0])
-                );
+                for dc in [0, i32::MIN, i32::MAX, crate::lcg_next(&mut seed) as i32] {
+                    row[0] = dc;
+                    assert_eq!(
+                        dc_prefix(be, &row[..n], width),
+                        (1..=width).contains(&n).then_some(dc)
+                    );
+                }
                 for i in 1..n {
                     row[i] = [i32::MIN, i32::MAX, 1, -1][i % 4];
-                    assert_eq!(dc_prefix(&row[..n], width), None, "{width} {n} {i}");
+                    assert_eq!(dc_prefix(be, &row[..n], width), None, "{width} {n} {i}");
                     row[i] = 0;
                 }
             }
