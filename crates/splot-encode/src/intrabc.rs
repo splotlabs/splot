@@ -387,244 +387,15 @@ impl BvSearch {
     /// `price`, the reference vectors, a lambda and a shift, adds the
     /// approximate BVD and DRL rate to the cost. It also adds the matches of
     /// samples without their low `shift` bits, the same number in each call.
-    pub(crate) fn search<T: ReconSample>(
+    pub(crate) fn search<T: IntrabcSample>(
         &self,
         (luma, stride): (&[T], usize),
-        (x, y, w, h): (usize, usize, usize, usize),
+        rect: (usize, usize, usize, usize),
         valid: &dyn Fn([i32; 2]) -> bool,
         small: bool,
         price: Option<(&[MotionVector], Lambda, u32)>,
     ) -> Option<([i32; 2], u64)> {
-        let coarse_shift = price.map(|(_, _, shift)| shift);
-        let min_score = price.map_or(0, |(_, lambda, _)| {
-            RdCost {
-                distortion: 0,
-                rate: Bits::whole(4),
-            }
-            .cost(lambda)
-        });
-        let score = |mv, sse| match price {
-            Some((refs, lambda, _)) => approx_bv_rd(mv, sse, refs, lambda),
-            None => u128::from(sse),
-        };
-        let cost = |dy: i64, dx: i64| {
-            copy_cost(self.backend, (luma, stride), (x, y, w, h), valid, (dy, dx))
-        };
-        let mut best: Option<([i32; 2], u64, u128)> = None;
-        if w < SIDE || h < SIDE {
-            if !small {
-                return None;
-            }
-            let prev4 = self.ensure_prev4(luma, stride);
-            if w >= SMALL_SIDE && h >= SMALL_SIDE {
-                for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
-                    for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
-                        let (ax, ay) = (x + ox, y + oy);
-                        if ax < self.columns4
-                            && ay < self.rows4
-                            && !self.is_uniform((luma, stride), (ax, ay), true)
-                            && Self::scan_chain_rd(
-                                prev4,
-                                self.columns4,
-                                (ax, ay),
-                                (MAX_SCAN, MAX_CANDIDATES, min_score),
-                                &cost,
-                                &score,
-                                &mut best,
-                            )
-                        {
-                            return best.map(|(mv, sse, _)| (mv, sse));
-                        }
-                    }
-                }
-            }
-            let (ax, ay) = (x & !(SIDE - 1), y & !(SIDE - 1));
-            if ax < self.columns
-                && ay < self.rows
-                && Self::scan_chain_rd(
-                    &self.prev,
-                    self.columns,
-                    (ax, ay),
-                    (MAX_SCAN, MAX_CANDIDATES, min_score),
-                    &cost,
-                    &score,
-                    &mut best,
-                )
-            {
-                return best.map(|(mv, sse, _)| (mv, sse));
-            }
-            if let Some(shift) = coarse_shift
-                && best.is_none_or(|(_, sse, _)| sse > (w * h) as u64)
-                && w >= SMALL_SIDE
-                && h >= SMALL_SIDE
-            {
-                let prev4_q = self.ensure_shifted::<_, SMALL_SIDE, false>(luma, stride, shift);
-                for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
-                    for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
-                        let (ax, ay) = (x + ox, y + oy);
-                        if ax < self.columns4
-                            && ay < self.rows4
-                            && !self.is_uniform((luma, stride), (ax, ay), true)
-                            && Self::scan_chain_rd(
-                                prev4_q,
-                                self.columns4,
-                                (ax, ay),
-                                (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
-                                &cost,
-                                &score,
-                                &mut best,
-                            )
-                        {
-                            return best.map(|(mv, sse, _)| (mv, sse));
-                        }
-                    }
-                }
-                if best.is_none() {
-                    let prev4_g = self.ensure_shifted::<_, SMALL_SIDE, true>(luma, stride, shift);
-                    for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
-                        for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
-                            let (ax, ay) = (x + ox, y + oy);
-                            if ax < self.columns4
-                                && ay < self.rows4
-                                && !self.is_uniform((luma, stride), (ax, ay), true)
-                                && Self::scan_chain_rd(
-                                    prev4_g,
-                                    self.columns4,
-                                    (ax, ay),
-                                    (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
-                                    &cost,
-                                    &score,
-                                    &mut best,
-                                )
-                            {
-                                return best.map(|(mv, sse, _)| (mv, sse));
-                            }
-                        }
-                    }
-                }
-            }
-            return Some(refine_rd(
-                best.map(|(mv, sse, _)| (mv, sse))?,
-                min_score,
-                cost,
-                score,
-            ));
-        }
-
-        if x >= self.columns || y >= self.rows {
-            return None;
-        }
-        let mut searched_top_left = false;
-        if !self.is_uniform((luma, stride), (x, y), false) {
-            searched_top_left = true;
-            if Self::scan_chain_rd(
-                &self.prev,
-                self.columns,
-                (x, y),
-                (MAX_SCAN, MAX_CANDIDATES, min_score),
-                &cost,
-                &score,
-                &mut best,
-            ) {
-                return best.map(|(mv, sse, _)| (mv, sse));
-            }
-        }
-        if w > SIDE || h > SIDE || !searched_top_left {
-            let candidates = [
-                (SIDE, 0),
-                (SIDE * 2, 0),
-                (0, SIDE),
-                (w - SIDE, h - SIDE),
-                (
-                    ((w - SIDE) / 2) & !(SIDE - 1),
-                    ((h - SIDE) / 2) & !(SIDE - 1),
-                ),
-                (w - SIDE, 0),
-                (0, h - SIDE),
-            ];
-            let mut seen_probes = [(usize::MAX, usize::MAX); 8];
-            let mut nseen = 0usize;
-            if searched_top_left {
-                seen_probes[0] = (0, 0);
-                nseen = 1;
-            }
-            for &(ox, oy) in &candidates {
-                if ox + SIDE > w || oy + SIDE > h || seen_probes[..nseen].contains(&(ox, oy)) {
-                    continue;
-                }
-                seen_probes[nseen] = (ox, oy);
-                nseen += 1;
-                let (ax, ay) = (x + ox, y + oy);
-                if ax >= self.columns
-                    || ay >= self.rows
-                    || self.is_uniform((luma, stride), (ax, ay), false)
-                {
-                    continue;
-                }
-                if Self::scan_chain_rd(
-                    &self.prev,
-                    self.columns,
-                    (ax, ay),
-                    (SUB_MAX_SCAN, SUB_MAX_CANDIDATES, min_score),
-                    &cost,
-                    &score,
-                    &mut best,
-                ) {
-                    return best.map(|(mv, sse, _)| (mv, sse));
-                }
-            }
-            if !searched_top_left
-                && best.is_none()
-                && Self::scan_chain_rd(
-                    &self.prev,
-                    self.columns,
-                    (x, y),
-                    (MAX_SCAN, MAX_CANDIDATES, min_score),
-                    &cost,
-                    &score,
-                    &mut best,
-                )
-            {
-                return best.map(|(mv, sse, _)| (mv, sse));
-            }
-        }
-        if let Some(shift) = coarse_shift
-            && best.is_none_or(|(_, sse, _)| sse > (w * h) as u64)
-            && !self.is_uniform((luma, stride), (x, y), false)
-        {
-            let prev8_q = self.ensure_shifted::<_, SIDE, false>(luma, stride, shift);
-            if Self::scan_chain_rd(
-                prev8_q,
-                self.columns,
-                (x, y),
-                (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
-                &cost,
-                &score,
-                &mut best,
-            ) {
-                return best.map(|(mv, sse, _)| (mv, sse));
-            }
-            if best.is_none() {
-                let prev8_g = self.ensure_shifted::<_, SIDE, true>(luma, stride, shift);
-                if Self::scan_chain_rd(
-                    prev8_g,
-                    self.columns,
-                    (x, y),
-                    (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
-                    &cost,
-                    &score,
-                    &mut best,
-                ) {
-                    return best.map(|(mv, sse, _)| (mv, sse));
-                }
-            }
-        }
-        Some(refine_rd(
-            best.map(|(mv, sse, _)| (mv, sse))?,
-            min_score,
-            cost,
-            score,
-        ))
+        self.search_slices(T::luma_plane(luma, stride), rect, valid, small, price)
     }
 }
 
@@ -647,6 +418,53 @@ impl IntrabcSample for u8 {
 impl IntrabcSample for u16 {
     fn luma_plane(luma: &[Self], stride: usize) -> LumaPlane<'_> {
         LumaPlane::Ten(luma, stride)
+    }
+}
+
+enum ChainSink<'a> {
+    Best(&'a mut Option<([i32; 2], u64, u128)>, Option<u32>),
+    Pool(&'a mut SeedPool, u32, u64, u64),
+}
+
+impl ChainSink<'_> {
+    fn on_hit(&mut self, mv: [i32; 2], sse: u64, rd: u128, coarse: bool) -> bool {
+        match self {
+            Self::Best(best, _) if best.is_none_or(|(_, _, best_rd)| rd < best_rd) => {
+                **best = Some((mv, sse, rd));
+                true
+            }
+            Self::Best(..) => false,
+            Self::Pool(pool, _, _, max_coarse_sse) => {
+                if !coarse || sse <= *max_coarse_sse {
+                    pool.push(mv, sse, rd);
+                }
+                pool.is_saturated_exact()
+            }
+        }
+    }
+
+    fn coarse_shift(&self, area: u64) -> Option<u32> {
+        match self {
+            Self::Best(best, shift) => best
+                .is_none_or(|(_, sse, _)| sse > area)
+                .then_some(*shift)
+                .flatten(),
+            Self::Pool(pool, shift, tol_bd, _) => pool
+                .best_sse()
+                .is_none_or(|s| s > *tol_bd)
+                .then_some(*shift),
+        }
+    }
+
+    fn needs_grad(&self) -> bool {
+        match self {
+            Self::Best(best, _) => best.is_none(),
+            Self::Pool(pool, _, tol_bd, _) => pool.best_sse().is_none_or(|s| s > *tol_bd),
+        }
+    }
+
+    fn is_best(&self) -> bool {
+        matches!(self, Self::Best(..))
     }
 }
 
@@ -718,6 +536,193 @@ impl BvSearch {
         }
     }
 
+    #[inline(never)]
+    fn scan_hash_chains(
+        &self,
+        plane: LumaPlane<'_>,
+        (x, y, w, h): (usize, usize, usize, usize),
+        min_score: u128,
+        cost: &dyn Fn(i64, i64) -> Option<([i32; 2], u64)>,
+        score: &dyn Fn([i32; 2], u64) -> u128,
+        sink: &mut ChainSink<'_>,
+    ) -> bool {
+        let exact = (MAX_SCAN, MAX_CANDIDATES, min_score);
+        let coarse_lim = (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score);
+        let sub_lim = (SUB_MAX_SCAN, SUB_MAX_CANDIDATES, min_score);
+        let scan_at = |sink: &mut ChainSink<'_>,
+                       prev: &[u32],
+                       (ax, ay): (usize, usize),
+                       (check_uniform, is_small, coarse): (bool, bool, bool),
+                       limits| {
+            let (cols, rows) = if is_small {
+                (self.columns4, self.rows4)
+            } else {
+                (self.columns, self.rows)
+            };
+            if ax >= cols
+                || ay >= rows
+                || (check_uniform && self.is_uniform_plane(plane, (ax, ay), is_small))
+            {
+                return false;
+            }
+            Self::scan_chain_with(
+                prev,
+                cols,
+                (ax, ay),
+                limits,
+                cost,
+                score,
+                &mut |mv, s, r| sink.on_hit(mv, s, r, coarse),
+            )
+        };
+        let area = (w * h) as u64;
+        if w < SIDE || h < SIDE {
+            let scan_small = |sink: &mut ChainSink<'_>, prev: &[u32], coarse: bool, limits| {
+                for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
+                    for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
+                        if scan_at(sink, prev, (x + ox, y + oy), (true, true, coarse), limits) {
+                            if !coarse || sink.is_best() {
+                                return true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                false
+            };
+            let prev4 = self.ensure_prev4_plane(plane);
+            if w >= SMALL_SIDE && h >= SMALL_SIDE && scan_small(sink, prev4, false, exact) {
+                return true;
+            }
+            let aligned = (x & !(SIDE - 1), y & !(SIDE - 1));
+            if scan_at(sink, &self.prev, aligned, (false, false, false), exact) && sink.is_best() {
+                return true;
+            }
+            if w >= SMALL_SIDE
+                && h >= SMALL_SIDE
+                && let Some(shift) = sink.coarse_shift(area)
+            {
+                for grad in [false, true] {
+                    if grad && !sink.needs_grad() {
+                        break;
+                    }
+                    let prev4_c = self.ensure_shifted_plane(plane, true, grad, shift);
+                    if scan_small(sink, prev4_c, true, coarse_lim) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if x >= self.columns || y >= self.rows {
+            return false;
+        }
+        let uniform_tl = self.is_uniform_plane(plane, (x, y), false);
+        let exact_done =
+            !uniform_tl && scan_at(sink, &self.prev, (x, y), (false, false, false), exact);
+        if exact_done && sink.is_best() {
+            return true;
+        }
+        if !exact_done && (w > SIDE || h > SIDE || uniform_tl) {
+            let mut seen_probes = [(usize::MAX, usize::MAX); 8];
+            let mut nseen = usize::from(sink.is_best() && !uniform_tl);
+            if nseen == 1 {
+                seen_probes[0] = (0, 0);
+            }
+            for &(ox, oy) in &hash_probes(w, h) {
+                if ox + SIDE > w || oy + SIDE > h {
+                    continue;
+                }
+                if sink.is_best() {
+                    if seen_probes[..nseen].contains(&(ox, oy)) {
+                        continue;
+                    }
+                    seen_probes[nseen] = (ox, oy);
+                    nseen += 1;
+                }
+                if scan_at(
+                    sink,
+                    &self.prev,
+                    (x + ox, y + oy),
+                    (true, false, false),
+                    sub_lim,
+                ) {
+                    if sink.is_best() {
+                        return true;
+                    }
+                    break;
+                }
+            }
+            if sink.is_best()
+                && uniform_tl
+                && sink.needs_grad()
+                && scan_at(sink, &self.prev, (x, y), (false, false, false), exact)
+            {
+                return true;
+            }
+        }
+        if !uniform_tl && let Some(shift) = sink.coarse_shift(area) {
+            for grad in [false, true] {
+                if grad && !sink.needs_grad() {
+                    break;
+                }
+                let prev8_c = self.ensure_shifted_plane(plane, false, grad, shift);
+                if scan_at(sink, prev8_c, (x, y), (false, false, true), coarse_lim)
+                    && sink.is_best()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline(never)]
+    fn search_slices(
+        &self,
+        plane: LumaPlane<'_>,
+        (x, y, w, h): (usize, usize, usize, usize),
+        valid: &dyn Fn([i32; 2]) -> bool,
+        small: bool,
+        price: Option<(&[MotionVector], Lambda, u32)>,
+    ) -> Option<([i32; 2], u64)> {
+        if (w < SIDE || h < SIDE) && !small {
+            return None;
+        }
+        let min_score = price.map_or(0, |(_, lambda, _)| {
+            RdCost {
+                distortion: 0,
+                rate: Bits::whole(4),
+            }
+            .cost(lambda)
+        });
+        let score = |mv, sse| match price {
+            Some((refs, lambda, _)) => approx_bv_rd(mv, sse, refs, lambda),
+            None => u128::from(sse),
+        };
+        let cost =
+            |dy: i64, dx: i64| self.copy_metric_plane(plane, (x, y, w, h), valid, (dy, dx), false);
+        let mut best: Option<([i32; 2], u64, u128)> = None;
+        let shift = price.map(|(_, _, shift)| shift);
+        if self.scan_hash_chains(
+            plane,
+            (x, y, w, h),
+            min_score,
+            &cost,
+            &score,
+            &mut ChainSink::Best(&mut best, shift),
+        ) {
+            return best.map(|(mv, sse, _)| (mv, sse));
+        }
+        Some(refine_rd(
+            best.map(|(mv, sse, _)| (mv, sse))?,
+            min_score,
+            cost,
+            score,
+        ))
+    }
+
     /// Multi-seed whole-sample search collecting up to `max_seeds` distinct-region
     /// candidates across spatial/BVP seeds, exact hashes, shifted/gradient fallbacks,
     /// and a compact `+-2` diamond polish of the top seeds.
@@ -756,174 +761,24 @@ impl BvSearch {
             |dy: i64, dx: i64| self.copy_metric_plane(plane, (x, y, w, h), valid, (dy, dx), false);
         let mut pool = SeedPool::new(max_seeds);
         let _ = force_integer_mv;
-        let ref_sse_cap = ((w * h) as u64).saturating_mul(256 << (shift.saturating_sub(4) * 2));
+        let max_coarse_sse = ((w * h) as u64).saturating_mul(256 << (shift.saturating_sub(4) * 2));
         for &r in refs.iter().take(8) {
             let whole = lower_whole_pel(r);
             if let Some((mv, sse)) = cost(i64::from(whole[0] / 8), i64::from(whole[1] / 8))
-                && sse <= ref_sse_cap
+                && sse <= max_coarse_sse
             {
                 pool.push(mv, sse, score(mv, sse));
             }
         }
-        let max_coarse_sse = ((w * h) as u64).saturating_mul(256 << (shift.saturating_sub(4) * 2));
-        let collect_exact = |pool: &mut SeedPool,
-                             prev: &[u32],
-                             cols: usize,
-                             rows: usize,
-                             (ox, oy): (usize, usize),
-                             is_small: bool,
-                             limits: (usize, usize, u128),
-                             sse_cap: u64| {
-            let (ax, ay) = (x + ox, y + oy);
-            if ax >= cols || ay >= rows || self.is_uniform_plane(plane, (ax, ay), is_small) {
-                return false;
-            }
-            Self::scan_chain_with(
-                prev,
-                cols,
-                (ax, ay),
-                limits,
-                &cost,
-                &score,
-                &mut |mv, sse, rd| {
-                    if sse <= sse_cap {
-                        pool.push(mv, sse, rd);
-                    }
-                    pool.is_saturated_exact()
-                },
-            )
-        };
-        if w < SIDE || h < SIDE {
-            let prev4 = self.ensure_prev4_plane(plane);
-            if w >= SMALL_SIDE && h >= SMALL_SIDE {
-                for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
-                    for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
-                        if collect_exact(
-                            &mut pool,
-                            prev4,
-                            self.columns4,
-                            self.rows4,
-                            (ox, oy),
-                            true,
-                            (MAX_SCAN, MAX_CANDIDATES, min_score),
-                            u64::MAX,
-                        ) {
-                            return pool.into_vec();
-                        }
-                    }
-                }
-            }
-            let (ax, ay) = (x & !(SIDE - 1), y & !(SIDE - 1));
-            if ax < self.columns && ay < self.rows {
-                Self::scan_chain_with(
-                    &self.prev,
-                    self.columns,
-                    (ax, ay),
-                    (MAX_SCAN, MAX_CANDIDATES, min_score),
-                    &cost,
-                    &score,
-                    &mut |mv, sse, rd| {
-                        pool.push(mv, sse, rd);
-                        pool.is_saturated_exact()
-                    },
-                );
-            }
-            if pool.best_sse().is_none_or(|s| s > tol_bd) && w >= SMALL_SIDE && h >= SMALL_SIDE {
-                let prev4_q = self.ensure_shifted_plane(plane, true, false, shift);
-                for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
-                    for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
-                        if collect_exact(
-                            &mut pool,
-                            prev4_q,
-                            self.columns4,
-                            self.rows4,
-                            (ox, oy),
-                            true,
-                            (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
-                            max_coarse_sse,
-                        ) {
-                            break;
-                        }
-                    }
-                }
-                if pool.best_sse().is_none_or(|s| s > tol_bd) {
-                    let prev4_g = self.ensure_shifted_plane(plane, true, true, shift);
-                    for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
-                        for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
-                            if collect_exact(
-                                &mut pool,
-                                prev4_g,
-                                self.columns4,
-                                self.rows4,
-                                (ox, oy),
-                                true,
-                                (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
-                                max_coarse_sse,
-                            ) {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        } else if x < self.columns && y < self.rows {
-            let exact_done = collect_exact(
-                &mut pool,
-                &self.prev,
-                self.columns,
-                self.rows,
-                (0, 0),
-                false,
-                (MAX_SCAN, MAX_CANDIDATES, min_score),
-                u64::MAX,
-            );
-            if !exact_done && (w > SIDE || h > SIDE || self.is_uniform_plane(plane, (x, y), false))
-            {
-                let probes = hash_probes(w, h);
-                for &(ox, oy) in &probes {
-                    if ox + SIDE <= w
-                        && oy + SIDE <= h
-                        && collect_exact(
-                            &mut pool,
-                            &self.prev,
-                            self.columns,
-                            self.rows,
-                            (ox, oy),
-                            false,
-                            (SUB_MAX_SCAN, SUB_MAX_CANDIDATES, min_score),
-                            u64::MAX,
-                        )
-                    {
-                        break;
-                    }
-                }
-            }
-            if pool.best_sse().is_none_or(|s| s > tol_bd) {
-                let prev8_q = self.ensure_shifted_plane(plane, false, false, shift);
-                collect_exact(
-                    &mut pool,
-                    prev8_q,
-                    self.columns,
-                    self.rows,
-                    (0, 0),
-                    false,
-                    (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
-                    max_coarse_sse,
-                );
-                if pool.best_sse().is_none_or(|s| s > tol_bd) {
-                    let prev8_g = self.ensure_shifted_plane(plane, false, true, shift);
-                    collect_exact(
-                        &mut pool,
-                        prev8_g,
-                        self.columns,
-                        self.rows,
-                        (0, 0),
-                        false,
-                        (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
-                        max_coarse_sse,
-                    );
-                }
-            }
+        if self.scan_hash_chains(
+            plane,
+            (x, y, w, h),
+            min_score,
+            &cost,
+            &score,
+            &mut ChainSink::Pool(&mut pool, shift, tol_bd, max_coarse_sse),
+        ) {
+            return pool.into_vec();
         }
         pool.polish_diamond(&cost, &score);
         if let Some((best_mv, best_sse)) = pool.best()

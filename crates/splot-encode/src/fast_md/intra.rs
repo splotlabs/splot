@@ -117,16 +117,17 @@ const DIRECTIONS: usize = 2;
 
 /// The modes that a fast search scores for a leaf, and the direction of its
 /// source.
-struct FastModes {
+pub(super) struct FastModes {
     modes: [IntraMode; PLAIN_INTRA_MODES.len() + DIRECTIONS],
     len: usize,
     direction: Option<Direction>,
+    primary: Option<IntraMode>,
 }
 
 impl FastModes {
     /// [`PLAIN_INTRA_MODES`] and the diagonal ones of the best [`DIRECTIONS`]
     /// of `block`.
-    fn new(
+    pub(super) fn new(
         syntax: &IntraTileSyntax,
         block: Option<&FastIntraBlock>,
     ) -> crate::tile_writer::Result<Self> {
@@ -135,6 +136,7 @@ impl FastModes {
         modes[..plain].copy_from_slice(&PLAIN_INTRA_MODES);
         let mut len = plain;
         let mut direction = None;
+        let mut primary = None;
         let source = block.map(|block| syntax.samples.rank_directions(block));
         if let Some(source) = source.transpose()?.flatten() {
             for mode in &source.plain[..DIRECTIONS] {
@@ -144,12 +146,18 @@ impl FastModes {
                 }
             }
             direction = Some(source.exact);
+            primary = Some(source.plain[0]);
         }
         Ok(Self {
             modes,
             len,
             direction,
+            primary,
         })
+    }
+
+    pub(super) const fn primary(&self) -> Option<IntraMode> {
+        self.primary
     }
 
     fn as_slice(&self) -> &[IntraMode] {
@@ -186,7 +194,7 @@ pub(super) fn choose_intra_leaf(
     }
 
     let screen_tools = inputs.preset.palette || inputs.preset.fsc || coder.intrabc.is_some();
-    let block = syntax.fast_intra_block(leaf)?;
+    let mut block = syntax.fast_intra_block(leaf)?;
     let modes = FastModes::new(syntax, block.as_ref())?;
     let ibp = inputs.level < 3 && inputs.preset.intra_rate_rank;
     let rates = IntraRates::new_for(
@@ -201,7 +209,14 @@ pub(super) fn choose_intra_leaf(
     )?;
     let keep = if inputs.level >= 2 { 2 } else { 0 };
     let trace = coder.trace.as_mut();
-    let scores = score_intra_modes(syntax, trace, &rates, leaf, modes.as_slice(), (keep, ibp))?;
+    let scores = score_intra_modes(
+        syntax,
+        trace,
+        &rates,
+        (leaf, block.as_mut()),
+        modes.as_slice(),
+        (keep, ibp),
+    )?;
     let mut best = scores.best;
     if inputs.level == 1 || !screen_tools {
         let trace = coder.trace.as_mut();
@@ -298,7 +313,7 @@ pub(super) fn choose_intra_leaf(
         && syntax.dip_allowed(leaf, IntraModes::DC)
         && let Some(ref blk) = block
     {
-        best = try_dip_candidates(syntax, leaf, blk, (inputs, &rates, best))?;
+        best = try_dip_candidates(syntax, blk, (&rates, best))?;
     }
     let (mut choice, best_satd) = (best.choice, best.satd);
 
@@ -316,7 +331,7 @@ pub(super) fn choose_intra_leaf(
         cands.push(choice);
         cands.extend(copy.map(|(ibc, ..)| ibc));
         if best_satd > 0 {
-            push_screen_intra(syntax, coder, inputs, leaf, cands)?;
+            push_screen_intra(syntax, coder, inputs, (leaf, block.as_ref(), &modes), cands)?;
         }
         if leaf.has_chroma() {
             for cand in cands.iter_mut() {
@@ -341,7 +356,15 @@ pub(super) fn choose_intra_leaf(
         return Ok(cands[0]);
     }
 
-    maybe_pick_screen_intra(syntax, coder, lambda, inputs, leaf, best_satd, &mut choice)?;
+    maybe_pick_screen_intra(
+        syntax,
+        coder,
+        lambda,
+        inputs,
+        (leaf, block.as_ref()),
+        best_satd,
+        &mut choice,
+    )?;
 
     if leaf.has_chroma()
         && let Some(m) = choice.intra_modes_mut()
@@ -359,24 +382,17 @@ pub(super) fn choose_intra_leaf(
         && let Ok(parts) = syntax.luma_tx_partitions(leaf)
         && parts.len() >= 2
     {
-        let (w, h) = leaf.dimensions()?;
-        let mut residual = core::mem::take(&mut coder.scratch[0]);
-        let extracted =
-            crate::tx_partition::choice_luma_residual(syntax, leaf, choice, &mut residual)?;
-        let part_costs = crate::tx_partition::luma_tx_partition_costs(syntax, leaf, &parts)?;
-        if extracted {
-            let ranked = crate::tx_partition::rank_tx_partitions(
-                (&residual, w, (w, h)),
-                &parts,
-                &part_costs,
-                lambda.sse_per_bit_q16(),
-                1,
-            );
-            if let Some(&part) = ranked.first() {
-                choice.tx_partition = part;
-            }
+        let (ranked, _) = crate::tx_partition::rank_choice_tx_partitions(
+            syntax,
+            leaf,
+            choice,
+            (&parts, None),
+            (lambda.sse_per_bit_q16(), 1),
+            &mut coder.scratch[0],
+        )?;
+        if let Some(&part) = ranked.first() {
+            choice.tx_partition = part;
         }
-        coder.scratch[0] = residual;
     }
     Ok(choice)
 }
@@ -386,25 +402,21 @@ pub(super) fn choose_intra_leaf(
 #[inline(never)]
 fn try_dip_candidates(
     syntax: &mut IntraTileSyntax,
-    leaf: &LeafBlock,
     blk: &FastIntraBlock,
-    (inputs, rates, mut best): (&FastMdInputs<'_>, &IntraRates, ScoredIntra),
+    (rates, mut best): (&IntraRates, ScoredIntra),
 ) -> crate::tile_writer::Result<ScoredIntra> {
-    let raw = syntax.samples.fast_dip_scores(blk)?;
-    let mut cands = [(u64::MAX, IntraModes::DC); 12];
-    for (slot, (mode, transpose, satd)) in cands.iter_mut().zip(raw) {
+    for (mode, transpose, satd) in syntax.samples.fast_dip_scores(blk)? {
         let modes = IntraModes {
             dip: Some(Dip { mode, transpose }),
             ..IntraModes::DC
         };
-        *slot = (satd.saturating_add(rates.satd(modes)?), modes);
-    }
-    crate::sort_small_by_key(&mut cands, |&(s, _)| s);
-    let keep = usize::from(inputs.preset.dip_trials).min(if inputs.level >= 2 { 1 } else { 2 });
-    for &(_, modes) in cands.iter().take(keep) {
-        if let Some(cand) = ScoredIntra::of(syntax, leaf, modes, rates)?
-            && cand.score() < best.score()
-        {
+        let rate = rates.satd(modes)?;
+        let cand = ScoredIntra {
+            choice: LeafChoice::largest(modes),
+            satd,
+            rate,
+        };
+        if cand.score() < best.score() {
             best = cand;
         }
     }
@@ -420,6 +432,7 @@ pub(super) fn widen_intra_modes(
     mut trace: Option<&mut SearchTrace>,
     rates: &IntraRates,
     leaf: &LeafBlock,
+    (block, cached_modes): (Option<&mut FastIntraBlock>, Option<&FastModes>),
     (scored, inter, ibp_waip): (usize, Option<u64>, bool),
     first: &IntraScores,
 ) -> crate::tile_writer::Result<ScoredIntra> {
@@ -428,15 +441,21 @@ pub(super) fn widen_intra_modes(
     }
     let mut scores = *first;
     let mut angle = None;
-    if let Some(block) = syntax.fast_intra_block(leaf)? {
-        let modes = FastModes::new(syntax, Some(&block))?;
+    if let Some(block) = block {
+        let owned_modes;
+        let modes = if let Some(modes) = cached_modes {
+            modes
+        } else {
+            owned_modes = FastModes::new(syntax, Some(block))?;
+            &owned_modes
+        };
         angle = modes.direction;
         let others = &modes.as_slice()[scored..];
         let other = score_intra_modes(
             syntax,
             trace.as_deref_mut(),
             rates,
-            leaf,
+            (leaf, Some(block)),
             others,
             (2, ibp_waip),
         )?;
@@ -718,17 +737,19 @@ fn push_screen_intra(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
     inputs: &FastMdInputs<'_>,
-    leaf: &LeafBlock,
+    (leaf, block, modes): (&LeafBlock, Option<&FastIntraBlock>, &FastModes),
     cands: &mut Vec<LeafChoice>,
 ) -> crate::tile_writer::Result<()> {
     if inputs.preset.fsc && syntax.fsc_allowed(leaf) {
         let mut sad_mode = IntraMode::Dc;
-        if let Some(block) = syntax.fast_intra_block(leaf)? {
-            let modes = FastModes::new(syntax, Some(&block))?;
+        if let Some(block) = block {
             let samples = &mut syntax.samples;
-            let costs = samples.fast_intra_costs(&block, modes.as_slice(), true)?;
-            let modes = modes.as_slice().iter().copied();
-            let least = modes.min_by_key(|&mode| costs[mode as usize]);
+            let costs = samples.fast_intra_costs(block, modes.as_slice(), true)?;
+            let least = modes
+                .as_slice()
+                .iter()
+                .copied()
+                .min_by_key(|&mode| costs[mode as usize]);
             sad_mode = least.unwrap_or(sad_mode);
         }
         let satd_mode = cands[0].intra_modes().y_mode;
@@ -937,7 +958,7 @@ pub(super) fn maybe_pick_screen_intra(
     coder: &mut SourceResidualCoder<'_>,
     lambda: Lambda,
     inputs: &FastMdInputs<'_>,
-    leaf: &LeafBlock,
+    (leaf, block): (&LeafBlock, Option<&FastIntraBlock>),
     best_satd: u64,
     choice: &mut LeafChoice,
 ) -> crate::tile_writer::Result<Option<u64>> {
@@ -984,10 +1005,10 @@ pub(super) fn maybe_pick_screen_intra(
             && distinct <= if inputs.level >= 2 { 32 } else { 64 }
             && best_satd > (area * 3) << scale_shift
             && choice.intra_modes().angle_delta == 0
-            && let Some(block) = syntax.fast_intra_block(leaf)?
+            && let Some(block) = block
         {
             let mode = choice.intra_modes().y_mode;
-            let costs = syntax.samples.fast_intra_costs(&block, &[mode], true)?;
+            let costs = syntax.samples.fast_intra_costs(block, &[mode], true)?;
             let intra_sad = costs[mode as usize];
             let mut best_pal: Option<(u64, crate::encoder_syntax::Palette, u64)> = None;
             let sizes: &[usize] = if inputs.level >= 2 {
@@ -1184,16 +1205,12 @@ pub(super) fn score_intra_modes(
     syntax: &mut IntraTileSyntax,
     mut trace: Option<&mut SearchTrace>,
     rates: &IntraRates,
-    leaf: &LeafBlock,
+    (leaf, mut block): (&LeafBlock, Option<&mut FastIntraBlock>),
     modes_list: &[IntraMode],
     (keep, ibp): (usize, bool),
 ) -> crate::tile_writer::Result<IntraScores> {
     use IntraMode::{Dc, Horizontal, Paeth, Vertical};
-    let mut fast = syntax.fast_intra_block(leaf)?;
-    if !ibp && let Some(blk) = &mut fast {
-        blk.enable_ibp = false;
-    }
-    let shortlist = keep > 0 && fast.is_some() && modes_list.len() > 2;
+    let shortlist = keep > 0 && block.is_some() && modes_list.len() > 2;
     let mut bits = [Bits::default(); 13];
     for &y_mode in modes_list {
         let modes = IntraModes {
@@ -1202,22 +1219,32 @@ pub(super) fn score_intra_modes(
         };
         bits[y_mode as usize] = rates.modes.of(modes)?;
     }
+    let mut fast_costs =
+        |samples: &mut crate::encoder_syntax::Samples, modes: &[IntraMode], sad| {
+            let Some(blk) = block.as_deref_mut() else {
+                return Ok(None);
+            };
+            let prev = blk.enable_ibp;
+            blk.enable_ibp = prev && ibp;
+            let res = samples.fast_intra_costs(blk, modes, sad);
+            blk.enable_ibp = prev;
+            res.map(Some)
+        };
     let mut rank = |modes: &[IntraMode],
                     sad: bool,
                     keep: usize,
                     mut trace: Option<&mut SearchTrace>|
      -> crate::tile_writer::Result<_> {
         let per_bit_q8 = rates.scale.1 >> u32::from(sad);
-        let costs = match &fast {
-            Some(block) if sad => Some(syntax.samples.fast_intra_costs(block, modes, true)?),
-            Some(block) => {
-                let (mut plain, mut len) = ([Dc; 13], 0);
-                for mode in modes.iter().filter(|mode| !is_diagonal(**mode)) {
-                    plain[len] = *mode;
-                    len += 1;
-                }
-                let samples = &mut syntax.samples;
-                let mut costs = samples.fast_intra_costs(block, &plain[..len], false)?;
+        let costs = if sad {
+            fast_costs(&mut syntax.samples, modes, true)?
+        } else {
+            let (mut plain, mut len) = ([Dc; 13], 0);
+            for mode in modes.iter().filter(|mode| !is_diagonal(**mode)) {
+                plain[len] = *mode;
+                len += 1;
+            }
+            if let Some(mut costs) = fast_costs(&mut syntax.samples, &plain[..len], false)? {
                 for &y_mode in modes.iter().filter(|mode| is_diagonal(**mode)) {
                     let modes = IntraModes {
                         y_mode,
@@ -1227,8 +1254,9 @@ pub(super) fn score_intra_modes(
                     costs[y_mode as usize] = satd.unwrap_or(u64::MAX);
                 }
                 Some(costs)
+            } else {
+                None
             }
-            None => None,
         };
         let traced = if costs.is_none() {
             trace.as_ref().map_or(0, |t| t.len())
@@ -1610,14 +1638,20 @@ mod tests {
                     node = syntax.children(node, partition).unwrap()[child];
                 }
                 let leaf = syntax.leaf(node).unwrap();
-                let block = syntax.fast_intra_block(&leaf).unwrap();
+                let mut block = syntax.fast_intra_block(&leaf).unwrap();
                 let modes = FastModes::new(&syntax, block.as_ref()).unwrap();
                 let list = modes.as_slice();
                 let rates = IntraRates::new(&mut syntax, lambda, &leaf).unwrap();
                 let refined = [0, 2].map(|keep| {
-                    let scores =
-                        score_intra_modes(&mut syntax, None, &rates, &leaf, list, (keep, true))
-                            .unwrap();
+                    let scores = score_intra_modes(
+                        &mut syntax,
+                        None,
+                        &rates,
+                        (&leaf, block.as_mut()),
+                        list,
+                        (keep, true),
+                    )
+                    .unwrap();
                     let found = (&scores, modes.direction, true);
                     let best = refine_direction(&mut syntax, None, &rates, &leaf, found).unwrap();
                     best.score()
@@ -1724,8 +1758,11 @@ mod tests {
             reference_intra: None,
             far_references: false,
         };
+        let block = syntax.fast_intra_block(&leaf).unwrap();
+        let modes = FastModes::new(&syntax, block.as_ref()).unwrap();
         let mut cands = vec![LeafChoice::largest(IntraModes::DC)];
-        push_screen_intra(&mut syntax, &mut coder, &inputs, &leaf, &mut cands).unwrap();
+        let screen = (&leaf, block.as_ref(), &modes);
+        push_screen_intra(&mut syntax, &mut coder, &inputs, screen, &mut cands).unwrap();
         let lossy_palettes: Vec<_> = cands
             .iter()
             .filter(|c| c.intra_modes().palette.is_some())
@@ -1740,7 +1777,14 @@ mod tests {
 
         coder.lossless = true;
         let mut lossless_cands = vec![LeafChoice::largest(IntraModes::DC)];
-        push_screen_intra(&mut syntax, &mut coder, &inputs, &leaf, &mut lossless_cands).unwrap();
+        push_screen_intra(
+            &mut syntax,
+            &mut coder,
+            &inputs,
+            screen,
+            &mut lossless_cands,
+        )
+        .unwrap();
         let lossless_palettes: Vec<_> = lossless_cands
             .iter()
             .filter(|c| c.intra_modes().palette.is_some())

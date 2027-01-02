@@ -7,25 +7,26 @@ use splot_recon::InterpolationFilter;
 
 use super::compound::{analytic_jmvd_seed, eval_fast_interintra, refine_compound_mvs};
 use super::intra::{
-    IntraRates, PLAIN_INTRA_MODES, choose_intra_leaf, maybe_pick_screen_intra, score_intra_modes,
-    try_intrabc_leaf, widen_intra_modes,
+    FastModes, IntraRates, PLAIN_INTRA_MODES, choose_intra_leaf, maybe_pick_screen_intra,
+    score_intra_modes, try_intrabc_leaf, widen_intra_modes,
 };
 use super::intra_chroma::best_chroma_mode;
 use super::refine;
 use super::{BlockCosts, FastMdInputs, single_inter_modes, tip_satd, trace_estimated};
 use crate::encoder_syntax::{
-    Bawp, CompoundMode, CompoundModes, CompoundType, InterPrediction, IntraTileSyntax, LeafBlock,
-    MotionVector, WarpModel,
+    CompoundMode, CompoundModes, CompoundType, FastIntraBlock, InterPrediction, IntraTileSyntax,
+    LeafBlock, MotionVector, WarpModel,
 };
 use crate::intra_frame::SourceResidualCoder;
-use crate::mode_decision::{TrialCoder, codable, luma_prediction_satd, warp_interintra_candidates};
+use crate::mode_decision::{
+    codable, luma_prediction_satd, search_bawp, warp_interintra_candidates,
+};
 use crate::motion_search::MotionSearch;
 use crate::mvd_interp_search::{
     choose_compound_precision, mvd_choice_scored, rank_filters_fast, reselect_single_drl,
     select_drl_bases,
 };
 use crate::preset::FrameKind;
-use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda};
 use crate::tile_writer::{InterMode, InterModes, LeafChoice, snap_leaf_prediction, snap_mv};
 use crate::trace::{LeafCandidate, ModeOutcome, SearchTrace};
@@ -311,118 +312,6 @@ pub(crate) fn choose_leaf_shortlist(
     Ok(single_list(choice))
 }
 
-/// `modes` with a BAWP scale (`chroma = false` for Stage-A luma scoring) and
-/// its luma SATD; `None` where `leaf` does not read `use_bawp` or the template
-/// leaves the reference.
-pub(super) fn bawp_satd(
-    syntax: &mut IntraTileSyntax,
-    leaf: &LeafBlock,
-    modes: InterModes,
-    explicit_scale: Option<bool>,
-) -> crate::tile_writer::Result<Option<(InterPrediction, u64)>> {
-    if !codable(syntax.bawp_reads(leaf, modes).map_err(Into::into))?.unwrap_or(false) {
-        return Ok(None);
-    }
-    let pred = InterPrediction::Single(InterModes {
-        bawp: Some(Bawp {
-            explicit_scale,
-            chroma: false,
-        }),
-        ..modes
-    });
-    Ok(luma_prediction_satd(syntax, leaf, pred)?.map(|satd| (pred, satd)))
-}
-
-/// Ranks `scales` via Stage-A luma SATD (`chroma = false`) and confirms the top
-/// scale on Stage-B unified `(luma, chroma)` SATD + rate against plain `modes`,
-/// returning `(winner_prediction, winner_luma_satd)` only when BAWP wins.
-#[inline(never)]
-pub(super) fn best_fast_bawp(
-    syntax: &mut IntraTileSyntax,
-    motion: &MotionSearch,
-    leaf: &LeafBlock,
-    dims: (usize, usize),
-    chroma_lambda_pct: u8,
-    modes: InterModes,
-    scales: &[Option<bool>],
-) -> crate::tile_writer::Result<Option<(InterPrediction, u64)>> {
-    if !codable(syntax.bawp_reads(leaf, modes).map_err(Into::into))?.unwrap_or(false) {
-        return Ok(None);
-    }
-    let top_scale = match scales {
-        [] => return Ok(None),
-        [only] => *only,
-        _ => {
-            let mut best: Option<(u64, Option<bool>)> = None;
-            for &explicit_scale in scales {
-                if let Some((pred, satd)) = bawp_satd(syntax, leaf, modes, explicit_scale)? {
-                    let mut sink = RateSink::adapting();
-                    syntax.price_inter_modes(leaf, pred, &mut sink)?;
-                    let cost = satd.saturating_add(motion.satd_bits_cost(dims, sink.bits));
-                    if best.is_none_or(|(c, _)| cost < c) {
-                        best = Some((cost, explicit_scale));
-                    }
-                }
-            }
-            let Some((_, scale)) = best else {
-                return Ok(None);
-            };
-            scale
-        }
-    };
-    if !leaf.has_chroma() {
-        let bawp_pred = InterPrediction::Single(InterModes {
-            bawp: Some(Bawp {
-                explicit_scale: top_scale,
-                chroma: false,
-            }),
-            ..modes
-        });
-        let Some(bawp_satd_y) = luma_prediction_satd(syntax, leaf, bawp_pred)? else {
-            return Ok(None);
-        };
-        let Some(base_satd_y) = luma_prediction_satd(syntax, leaf, InterPrediction::Single(modes))?
-        else {
-            return Ok(None);
-        };
-        let (mut bs, mut ws) = (RateSink::adapting(), RateSink::adapting());
-        syntax.price_inter_modes(leaf, InterPrediction::Single(modes), &mut bs)?;
-        syntax.price_inter_modes(leaf, bawp_pred, &mut ws)?;
-        let base_cost = base_satd_y.saturating_add(motion.satd_bits_cost(dims, bs.bits));
-        let bawp_cost = bawp_satd_y.saturating_add(motion.satd_bits_cost(dims, ws.bits));
-        return Ok((bawp_cost < base_cost).then_some((bawp_pred, bawp_satd_y)));
-    }
-    let Some((base_score, _)) = TrialCoder::score_inter_planes(
-        syntax,
-        motion,
-        leaf,
-        dims,
-        chroma_lambda_pct,
-        InterPrediction::Single(modes),
-    )?
-    else {
-        return Ok(None);
-    };
-    let mut best: Option<(u64, InterPrediction, u64)> = None;
-    for chroma in [true, false] {
-        let pred = InterPrediction::Single(InterModes {
-            bawp: Some(Bawp {
-                explicit_scale: top_scale,
-                chroma,
-            }),
-            ..modes
-        });
-        if let Some((score, satd_y)) =
-            TrialCoder::score_inter_planes(syntax, motion, leaf, dims, chroma_lambda_pct, pred)?
-            && score < base_score
-            && best.is_none_or(|(bs, ..)| score < bs)
-        {
-            best = Some((score, pred, satd_y));
-        }
-    }
-    Ok(best.map(|(_, pred, satd_y)| (pred, satd_y)))
-}
-
 #[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
 #[inline(never)]
 fn inter_shortlist(
@@ -643,7 +532,7 @@ fn inter_shortlist(
                 found_cands[0]
             };
             let modes = single_inter_modes(rf, InterMode::New, drl, snapped);
-            let ((coded_cost, coded_satd, coded_modes), alt) =
+            let ((coded_cost, coded_satd, _, coded_modes), alt) =
                 if syntax.per_block_mv_precision() || syntax.adaptive_mvd() {
                     mvd_choice_scored(
                         syntax,
@@ -657,10 +546,10 @@ fn inter_shortlist(
                 } else {
                     let satd = costs.satd(syntax, (rf, snapped))?;
                     let cost = satd.saturating_add(rate_scale * rate_sad);
-                    ((cost, satd, modes), None)
+                    ((cost, satd, Bits::default(), modes), None)
                 };
             let mut win = (coded_cost, coded_satd, coded_modes);
-            if let Some((alt_cost, alt_satd, alt_modes)) = alt
+            if let Some((alt_cost, alt_satd, _, alt_modes)) = alt
                 && alt_cost < win.0
             {
                 win = (alt_cost, alt_satd, alt_modes);
@@ -682,7 +571,7 @@ fn inter_shortlist(
                     (coded_cost, coded_satd, InterPrediction::Single(coded_modes)),
                 );
             }
-            if let Some((alt_cost, alt_satd, alt_modes)) = alt
+            if let Some((alt_cost, alt_satd, _, alt_modes)) = alt
                 && !is_dup(alt_modes.mv)
             {
                 push_new(
@@ -1247,7 +1136,7 @@ fn inter_shortlist(
             } else {
                 &[None]
             };
-            if let Some((pred, satd)) = best_fast_bawp(
+            if let Some((bawp_modes, satd)) = search_bawp(
                 syntax,
                 motion,
                 leaf,
@@ -1255,13 +1144,14 @@ fn inter_shortlist(
                 inputs.preset.chroma_lambda_pct,
                 modes,
                 scales,
-            )? {
+            )?[0]
+            {
                 Slots::push_inter(
                     &mut slots.best_new,
                     Some(&mut slots.second_new),
                     (syntax, motion, leaf, rate_scale),
                     coder.trace.as_mut().map(|t| (t, lambda)),
-                    pred,
+                    InterPrediction::Single(bawp_modes),
                     (satd, 0),
                     6,
                 )?;
@@ -1302,35 +1192,44 @@ fn inter_shortlist(
         .is_some_and(|cells| !cells.near(rect, inputs.preset.ref_intra_margin));
     let can_intra = !skip_intra && syntax.intra_allowed(leaf);
     let intra_satd_floor = area.saturating_mul(if estimate_res { 3 } else { 2 });
-    let diag_pass =
-        |syntax: &mut IntraTileSyntax, floor: u64| -> crate::tile_writer::Result<bool> {
-            if estimate_res {
-                return Ok(false);
+    let mut cached_block: Option<Option<FastIntraBlock>> = None;
+    let mut cached_modes: Option<FastModes> = None;
+    let mut need_intra = can_intra && slots.best_inter().is_none_or(|b| b.satd > intra_satd_floor);
+    if can_intra && !need_intra && !estimate_res {
+        let block = syntax.fast_intra_block(leaf)?;
+        if let Some(ref blk) = block {
+            let modes = FastModes::new(syntax, Some(blk))?;
+            if let Some(diag) = modes.primary() {
+                let satd = syntax.samples.fast_intra_costs(blk, &[diag], false)?[diag as usize];
+                need_intra = satd <= intra_satd_floor;
             }
-            let Some(block) = syntax.fast_intra_block(leaf)? else {
-                return Ok(false);
-            };
-            let Some(dirs) = syntax.samples.rank_directions(&block)? else {
-                return Ok(false);
-            };
-            let diag = dirs.plain[0];
-            let satd = syntax.samples.fast_intra_costs(&block, &[diag], false)?[diag as usize];
-            Ok(satd <= floor)
-        };
-    let need_intra = can_intra
-        && (slots.best_inter().is_none_or(|b| b.satd > intra_satd_floor)
-            || diag_pass(syntax, intra_satd_floor)?);
+            cached_modes = Some(modes);
+        }
+        cached_block = Some(block);
+    }
     if need_intra {
+        let mut block = match cached_block {
+            Some(block) => block,
+            None => syntax.fast_intra_block(leaf)?,
+        };
         let first = &PLAIN_INTRA_MODES[..5];
         let ibp = inputs.level < 3 && inputs.preset.intra_rate_rank;
         let rates = IntraRates::new_for(syntax, lambda, leaf, (false, false, inputs.preset.fsc))?;
         let trace = coder.trace.as_mut();
-        let scores = score_intra_modes(syntax, trace, &rates, leaf, first, (0, ibp))?;
+        let scores = score_intra_modes(
+            syntax,
+            trace,
+            &rates,
+            (leaf, block.as_mut()),
+            first,
+            (0, ibp),
+        )?;
         let intra = widen_intra_modes(
             syntax,
             coder.trace.as_mut(),
             &rates,
             leaf,
+            (block.as_mut(), cached_modes.as_ref()),
             (first.len(), slots.best_inter().map(|b| b.satd), ibp),
             &scores,
         )?;
@@ -1341,7 +1240,7 @@ fn inter_shortlist(
                 coder,
                 lambda,
                 inputs,
-                leaf,
+                (leaf, block.as_ref()),
                 intra_satd,
                 &mut intra_choice,
             )?

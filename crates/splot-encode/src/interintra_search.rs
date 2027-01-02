@@ -14,56 +14,6 @@ use crate::encoder_syntax::{Bawp, InterIntra, WarpModes};
 use super::*;
 
 impl TrialCoder<'_, '_> {
-    /// Smooth and (when `preset.interintra_search > 0`) wedge `interintra`
-    /// winners of `base` (`bawp` cleared) using closed-form luma SSE+RD
-    /// (`TileSamples::single_interintra_costs`). Empty where the leaf reads no
-    /// `inter_intra` or fails pre-gating.
-    pub(super) fn interintra_choice(
-        &mut self,
-        leaf: &LeafBlock,
-        motion: &MotionSearch,
-        base: InterModes,
-        base_satd: u64,
-    ) -> Result<[Option<InterModes>; 2]> {
-        let _ = motion;
-        let (reads, _) = self.syntax.interintra_reads(leaf)?;
-        if !reads {
-            return Ok([None, None]);
-        }
-        #[cfg(test)]
-        let forced = super::FORCE_INTERINTRA.get();
-        #[cfg(not(test))]
-        let forced = false;
-        let (w, h) = leaf.dimensions()?;
-        let area = (w * h) as u64;
-        let (avail_up, avail_left) = self.syntax.interintra_availability(leaf);
-        if !forced && ((!avail_up && !avail_left) || base_satd <= (area >> 2)) {
-            return Ok([None, None]);
-        }
-        let clean = InterModes {
-            bawp: None,
-            interintra: None,
-            ..base
-        };
-        let costs = self.syntax.interintra_costs(
-            leaf,
-            InterPrediction::Single(clean),
-            self.lambda,
-            self.preset.interintra_search > 0,
-            forced,
-        )?;
-        let wrap = |mode, wedge| InterModes {
-            interintra: Some(InterIntra { mode, wedge }),
-            ..clean
-        };
-        Ok([
-            costs.best_smooth.map(|(_, mode)| wrap(mode, None)),
-            costs
-                .best_wedge
-                .map(|(_, mode, index)| wrap(mode, Some(index))),
-        ])
-    }
-
     /// Unified Stage-B BAWP score `(satd_y + weighted_uv + rate_cost, satd_y)`
     /// via full-plane prediction (`luma_only = false`).
     #[inline(never)]
@@ -135,125 +85,26 @@ impl TrialCoder<'_, '_> {
                 }
             }
         }
-        for base in cand_bases {
-            let found = self.bawp_choice(leaf, motion, base)?;
-            choices.extend(
-                found
-                    .into_iter()
-                    .flatten()
-                    .map(|modes| LeafChoice::inter(InterPrediction::Single(modes))),
-            );
-        }
-        Ok(())
-    }
-
-    /// Two-stage BAWP search on `base`: Stage A ranks `explicit_scale` by
-    /// luma-only SATD + mode rate (`bawp.chroma = false`), then Stage B
-    /// scores the top scale with `chroma = true` vs `false` on unified luma +
-    /// chroma SATD + rate, returning BAWP only when it beats plain `base`.
-    #[inline(never)]
-    pub(super) fn bawp_choice(
-        &mut self,
-        leaf: &LeafBlock,
-        motion: &MotionSearch,
-        base: InterModes,
-    ) -> Result<[Option<InterModes>; 2]> {
-        let base = InterModes {
-            interintra: None,
-            ..base
-        };
-        if !codable(self.syntax.bawp_reads(leaf, base).map_err(Into::into))?.unwrap_or(false) {
-            return Ok([None, None]);
-        }
         let dims = leaf.dimensions()?;
-        let mut best_stage_a: Option<(u64, Option<bool>)> = None;
-        for explicit_scale in [None, Some(true), Some(false)] {
-            let modes = InterModes {
-                bawp: Some(Bawp {
-                    explicit_scale,
-                    chroma: false,
-                }),
-                ..base
-            };
-            let prediction = InterPrediction::Single(modes);
-            let Some(mut cost) = luma_prediction_satd(self.syntax, leaf, prediction)? else {
-                continue;
-            };
-            let mut sink = RateSink::adapting();
-            self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
-            cost += motion.satd_bits_cost(dims, sink.bits);
-            if best_stage_a.is_none_or(|(c, _)| cost < c) {
-                best_stage_a = Some((cost, explicit_scale));
-            }
-        }
-        let Some((stage_a_cost, top_scale)) = best_stage_a else {
-            return Ok([None, None]);
-        };
-        if !leaf.has_chroma() {
-            let Some(mut base_cost) =
-                luma_prediction_satd(self.syntax, leaf, InterPrediction::Single(base))?
-            else {
-                return Ok([None, None]);
-            };
-            let mut sink = RateSink::adapting();
-            self.syntax
-                .price_inter_modes(leaf, InterPrediction::Single(base), &mut sink)?;
-            base_cost += motion.satd_bits_cost(dims, sink.bits);
-            let won = stage_a_cost < base_cost;
-            let best = won.then_some(InterModes {
-                bawp: Some(Bawp {
-                    explicit_scale: top_scale,
-                    chroma: false,
-                }),
-                ..base
-            });
-            return Ok([best, None]);
-        }
-        let chroma_pct = self.preset.chroma_lambda_pct;
-        let Some((base_score, _)) = Self::score_inter_planes(
-            self.syntax,
-            motion,
-            leaf,
-            dims,
-            chroma_pct,
-            InterPrediction::Single(base),
-        )?
-        else {
-            return Ok([None, None]);
-        };
-        let mut winners: [Option<(u64, InterModes)>; 2] = [None, None];
-        for (slot, chroma) in winners.iter_mut().zip([true, false]) {
-            let modes = InterModes {
-                bawp: Some(Bawp {
-                    explicit_scale: top_scale,
-                    chroma,
-                }),
-                ..base
-            };
-            if let Some((score, _)) = Self::score_inter_planes(
+        let keep = if self.preset.bawp_search > 0 { 2 } else { 1 };
+        for base in cand_bases {
+            let found = search_bawp(
                 self.syntax,
                 motion,
                 leaf,
                 dims,
-                chroma_pct,
-                InterPrediction::Single(modes),
-            )? && score < base_score
-            {
-                *slot = Some((score, modes));
-            }
+                self.preset.chroma_lambda_pct,
+                base,
+                &[None, Some(true), Some(false)],
+            )?;
+            choices.extend(
+                found[..keep]
+                    .iter()
+                    .flatten()
+                    .map(|&(modes, _)| LeafChoice::inter(InterPrediction::Single(modes))),
+            );
         }
-        if let (Some(a), Some(b)) = (winners[0], winners[1])
-            && b.0 < a.0
-        {
-            winners.swap(0, 1);
-        } else if winners[0].is_none() && winners[1].is_some() {
-            winners.swap(0, 1);
-        }
-        let out0 = winners[0].map(|(_, m)| m);
-        let out1 = winners[1]
-            .filter(|_| self.preset.bawp_search > 0)
-            .map(|(_, m)| m);
-        Ok([out0, out1])
+        Ok(())
     }
 
     /// The `WARPMV` `base` with its best smooth-mask `warp_inter_intra`
@@ -319,4 +170,143 @@ pub(crate) fn warp_interintra_candidates(
             .best_wedge
             .map(|(_, mode, index)| wrap(mode, Some(index))),
     ])
+}
+
+/// Shared closed-form single-reference `interintra` probe (`smooth` + optional
+/// `wedge`) used by both `TrialCoder` and `fast_md`.
+pub(crate) fn single_interintra_candidates(
+    syntax: &mut IntraTileSyntax,
+    leaf: &LeafBlock,
+    lambda: Lambda,
+    base: InterModes,
+    (base_satd, satd_shift): (u64, u32),
+    (wedge, forced): (bool, bool),
+) -> Result<[Option<InterModes>; 2]> {
+    if !syntax.interintra_reads(leaf)?.0 {
+        return Ok([None, None]);
+    }
+    let (w, h) = leaf.dimensions()?;
+    let area = (w * h) as u64;
+    let (avail_up, avail_left) = syntax.interintra_availability(leaf);
+    if !forced && ((!avail_up && !avail_left) || base_satd <= (area >> satd_shift)) {
+        return Ok([None, None]);
+    }
+    let clean = InterModes {
+        bawp: None,
+        interintra: None,
+        ..base
+    };
+    let costs =
+        syntax.interintra_costs(leaf, InterPrediction::Single(clean), lambda, wedge, forced)?;
+    let wrap = |mode, wedge| InterModes {
+        interintra: Some(InterIntra { mode, wedge }),
+        ..clean
+    };
+    Ok([
+        costs.best_smooth.map(|(_, mode)| wrap(mode, None)),
+        costs
+            .best_wedge
+            .map(|(_, mode, index)| wrap(mode, Some(index))),
+    ])
+}
+
+/// Shared two-stage BAWP search over `scales`: Stage A ranks `scales` by
+/// luma-only SATD + mode rate (`bawp.chroma = false`), then Stage B compares
+/// `chroma = true` vs `false` (or reuses the Stage-A luma score when
+/// `!leaf.has_chroma()`) against plain `base`, returning up to two winning
+/// `(modes, luma_satd)` candidates best-first.
+#[inline(never)]
+pub(crate) fn search_bawp(
+    syntax: &mut IntraTileSyntax,
+    motion: &MotionSearch,
+    leaf: &LeafBlock,
+    dims: (usize, usize),
+    chroma_lambda_pct: u8,
+    base: InterModes,
+    scales: &[Option<bool>],
+) -> Result<[Option<(InterModes, u64)>; 2]> {
+    let base = InterModes {
+        interintra: None,
+        ..base
+    };
+    if scales.is_empty()
+        || !codable(syntax.bawp_reads(leaf, base).map_err(Into::into))?.unwrap_or(false)
+    {
+        return Ok([None, None]);
+    }
+    let with_bawp = |explicit_scale, chroma| InterModes {
+        bawp: Some(Bawp {
+            explicit_scale,
+            chroma,
+        }),
+        ..base
+    };
+    let luma_cost =
+        |syntax: &mut IntraTileSyntax, modes: InterModes| -> Result<Option<(u64, u64)>> {
+            let pred = InterPrediction::Single(modes);
+            let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? else {
+                return Ok(None);
+            };
+            let mut sink = RateSink::adapting();
+            syntax.price_inter_modes(leaf, pred, &mut sink)?;
+            Ok(Some((
+                satd.saturating_add(motion.satd_bits_cost(dims, sink.bits)),
+                satd,
+            )))
+        };
+    let (top_scale, stage_a) = if let [only] = scales {
+        (*only, None)
+    } else {
+        let mut best: Option<(u64, u64, Option<bool>)> = None;
+        for &scale in scales {
+            if let Some((cost, satd)) = luma_cost(syntax, with_bawp(scale, false))?
+                && best.is_none_or(|(c, ..)| cost < c)
+            {
+                best = Some((cost, satd, scale));
+            }
+        }
+        let Some((cost, satd, scale)) = best else {
+            return Ok([None, None]);
+        };
+        (scale, Some((cost, satd)))
+    };
+    if !leaf.has_chroma() {
+        let modes = with_bawp(top_scale, false);
+        let Some((bawp_cost, bawp_satd)) = (match stage_a {
+            Some(pair) => Some(pair),
+            None => luma_cost(syntax, modes)?,
+        }) else {
+            return Ok([None, None]);
+        };
+        let Some((base_cost, _)) = luma_cost(syntax, base)? else {
+            return Ok([None, None]);
+        };
+        return Ok([(bawp_cost < base_cost).then_some((modes, bawp_satd)), None]);
+    }
+    let plane_cost = |syntax: &mut IntraTileSyntax, modes| {
+        TrialCoder::score_inter_planes(
+            syntax,
+            motion,
+            leaf,
+            dims,
+            chroma_lambda_pct,
+            InterPrediction::Single(modes),
+        )
+    };
+    let Some((base_score, _)) = plane_cost(syntax, base)? else {
+        return Ok([None, None]);
+    };
+    let mut winners = [None; 2];
+    for (slot, chroma) in winners.iter_mut().zip([true, false]) {
+        let modes = with_bawp(top_scale, chroma);
+        if let Some((score, satd_y)) = plane_cost(syntax, modes)?
+            && score < base_score
+        {
+            *slot = Some((score, modes, satd_y));
+        }
+    }
+    if winners[1].is_some_and(|b| winners[0].is_none_or(|a| b.0 < a.0)) {
+        winners.swap(0, 1);
+    }
+    Ok(winners.map(|w| w.map(|(_, m, satd_y)| (m, satd_y))))
 }

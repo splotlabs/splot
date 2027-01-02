@@ -250,29 +250,50 @@ impl TrialCoder<'_, '_> {
         let rate_aware = self.preset.intra_rate_rank || trials > 1;
         let mut ranked = if let Some(block) = fast {
             let raw = self.syntax.samples.fast_dip_scores(block)?;
-            let mut fast_ranked: Vec<(u64, IntraModes)> = raw
-                .into_iter()
-                .map(|(mode, transpose, satd)| {
-                    (
+            let mut fast_ranked = [(0u64, 0u64, IntraModes::DC); 12];
+            if rate_aware {
+                let (w, h) = leaf.dimensions()?;
+                let rates = self.syntax.luma_mode_rates(leaf)?;
+                let sad_lambda_q8 = self.lambda.sse_per_bit_q16().isqrt();
+                let tile = crate::kernels::satd_tile(w, h);
+                for (slot, (mode, transpose, satd)) in fast_ranked.iter_mut().zip(raw) {
+                    let modes = IntraModes {
+                        dip: Some(Dip { mode, transpose }),
+                        ..IntraModes::DC
+                    };
+                    let bits = rates.of(modes)?;
+                    let rate_cost = tile.saturating_mul(bits.0.saturating_mul(sad_lambda_q8) >> 16);
+                    *slot = (satd.saturating_add(rate_cost), satd, modes);
+                }
+            } else {
+                for (slot, (mode, transpose, satd)) in fast_ranked.iter_mut().zip(raw) {
+                    *slot = (
+                        satd,
                         satd,
                         IntraModes {
                             dip: Some(Dip { mode, transpose }),
                             ..IntraModes::DC
                         },
+                    );
+                }
+            }
+            crate::sort_small_by_key(&mut fast_ranked, |&(score, ..)| score);
+            let mut out: Vec<(u64, IntraModes)> = fast_ranked[..trials.min(fast_ranked.len())]
+                .iter()
+                .map(|&(score, satd, modes)| {
+                    (
+                        if self.preset.intra_rate_rank {
+                            score
+                        } else {
+                            satd
+                        },
+                        modes,
                     )
                 })
                 .collect();
-            if rate_aware {
-                self.add_mode_rate(leaf, &mut fast_ranked, false)?;
+            if !self.preset.intra_rate_rank && rate_aware {
+                sort_by_satd(&mut out);
             }
-            sort_by_satd(&mut fast_ranked);
-            let mut out = Vec::with_capacity(trials);
-            self.rank(
-                leaf,
-                fast_ranked.into_iter().take(trials).map(|(_, m)| m),
-                LUMA,
-                &mut out,
-            )?;
             out
         } else {
             let modes = self.syntax.dip_modes()?;
@@ -284,12 +305,12 @@ impl TrialCoder<'_, '_> {
             });
             let mut out = Vec::with_capacity(usize::from(modes) * 2);
             self.rank(leaf, candidates, LUMA, &mut out)?;
+            if self.preset.intra_rate_rank {
+                self.add_mode_rate(leaf, &mut out, false)?;
+            }
+            sort_by_satd(&mut out);
             out
         };
-        if self.preset.intra_rate_rank {
-            self.add_mode_rate(leaf, &mut ranked, false)?;
-        }
-        sort_by_satd(&mut ranked);
         #[cfg(test)]
         if trials > 1 {
             let key = (leaf.row4(), leaf.col4(), leaf.block_size());
@@ -494,13 +515,13 @@ impl TrialCoder<'_, '_> {
         let mut candidates = self.shortlist(ranked);
         let base_choice = LeafChoice::largest(base);
         self.push_dpcm(leaf, &mut candidates, base_choice, false)?;
-        self.best_chroma(leaf, candidates, start).map(|(_, c)| c)
+        self.best_chroma(leaf, &candidates, start).map(|(_, c)| c)
     }
 
     fn best_chroma(
         &mut self,
         leaf: &LeafBlock,
-        candidates: Vec<LeafChoice>,
+        candidates: &[LeafChoice],
         start: &SyntaxSnapshot,
     ) -> Result<(Option<u128>, LeafChoice)> {
         let prev = self.coder.cctx_mode_trial;
@@ -567,18 +588,18 @@ impl TrialCoder<'_, '_> {
         }
         let (mut choice, alt_mode, runner_up) = {
             let (mut choice, alt_mode, mut runner_up) = if staged_diverse {
-                self.best_diverse_luma(leaf, luma, start, Some(2))?
+                self.best_diverse_luma(leaf, &luma, start, Some(2))?
             } else if tx_search && !self.estimate && full_trials > 0 && luma.len() > 1 && !screen {
-                self.best_diverse_luma(leaf, luma, start, None)?
+                self.best_diverse_luma(leaf, &luma, start, None)?
             } else if joint_chroma && luma.len() > 1 {
                 self.coder.ist_mode_trial = true;
-                let res = self.best_top2_luma(leaf, luma, start);
+                let res = self.best_top2_luma(leaf, &luma, start);
                 self.coder.ist_mode_trial = false;
                 let (best_c, second_c) = res?;
                 (best_c, None, second_c)
             } else {
                 self.coder.ist_mode_trial = true;
-                let res = self.best(leaf, luma, LUMA, start);
+                let res = self.best(leaf, &luma, LUMA, start);
                 self.coder.ist_mode_trial = false;
                 (res?, None, None)
             };
@@ -630,7 +651,7 @@ impl TrialCoder<'_, '_> {
                     }
                     self.syntax.restore(start)?;
                 }
-                choice = self.best(leaf, candidates, LUMA, start)?;
+                choice = self.best(leaf, &candidates, LUMA, start)?;
                 if choice.intra_modes().palette.is_some() {
                     runner_up = None;
                 }
@@ -641,7 +662,7 @@ impl TrialCoder<'_, '_> {
             let mut candidates = vec![choice];
             self.push_dpcm(leaf, &mut candidates, LeafChoice::DC, true)?;
             if candidates.len() > 1 {
-                choice = self.best(leaf, candidates, LUMA, start)?;
+                choice = self.best(leaf, &candidates, LUMA, start)?;
             }
         }
         if choice.intra_modes().palette.is_none() && tx_search {
@@ -726,7 +747,7 @@ impl TrialCoder<'_, '_> {
         {
             self.estimate = true;
         }
-        let (_, chosen) = self.best_chroma(leaf, chroma, &luma)?;
+        let (_, chosen) = self.best_chroma(leaf, &chroma, &luma)?;
         self.estimate = prev_estimate;
         let total = if need_cost {
             self.trial_cost(leaf, chosen, ALL, start)?
@@ -739,11 +760,11 @@ impl TrialCoder<'_, '_> {
     fn best_top2_luma(
         &mut self,
         leaf: &LeafBlock,
-        candidates: Vec<LeafChoice>,
+        candidates: &[LeafChoice],
         start: &SyntaxSnapshot,
     ) -> Result<(LeafChoice, Option<LeafChoice>)> {
         let candidates = self.mds1(leaf, candidates, LUMA, start)?;
-        if let [only] = candidates.as_slice() {
+        if let [only] = &*candidates {
             self.syntax.restore(start)?;
             return Ok((*only, None));
         }
@@ -761,17 +782,17 @@ impl TrialCoder<'_, '_> {
     fn best_diverse_luma(
         &mut self,
         leaf: &LeafBlock,
-        candidates: Vec<LeafChoice>,
+        candidates: &[LeafChoice],
         start: &SyntaxSnapshot,
         staged_keep: Option<usize>,
     ) -> Result<(LeafChoice, Option<LeafChoice>, Option<LeafChoice>)> {
         self.coder.ist_mode_trial = true;
         let res = (|| {
             let (candidates, pre_costs) = if let Some(keep) = staged_keep {
-                let kept = if candidates.len() > keep {
+                let kept: Cow<'_, [LeafChoice]> = if candidates.len() > keep {
                     let est_traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
                     self.estimate = true;
-                    let est = self.trial_costs(leaf, &candidates, &LUMA, start, true)?;
+                    let est = self.trial_costs(leaf, candidates, &LUMA, start, true)?;
                     self.estimate = false;
                     let mut ranked: Vec<(u128, usize)> = est.iter().copied().zip(0..).collect();
                     crate::sort_small(&mut ranked);
@@ -784,12 +805,14 @@ impl TrialCoder<'_, '_> {
                             (ModeOutcome::Advanced, ModeOutcome::Pruned),
                         );
                     }
-                    ranked
-                        .into_iter()
-                        .map(|(_, index)| candidates[index])
-                        .collect()
+                    Cow::Owned(
+                        ranked
+                            .into_iter()
+                            .map(|(_, index)| candidates[index])
+                            .collect(),
+                    )
                 } else {
-                    candidates
+                    Cow::Borrowed(candidates)
                 };
                 let pre_traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
                 let costs = self.trial_costs(leaf, &kept, &LUMA, start, true)?;
@@ -797,7 +820,7 @@ impl TrialCoder<'_, '_> {
             } else {
                 (self.mds1(leaf, candidates, LUMA, start)?, None)
             };
-            if let [only] = candidates.as_slice() {
+            if let [only] = &*candidates {
                 if let (Some((_, pre_traced)), Some(trace)) = (pre_costs, &mut self.coder.trace) {
                     trace.settle(
                         pre_traced,
@@ -864,7 +887,6 @@ impl TrialCoder<'_, '_> {
         let mut best_choice = base;
         let mut best_trial = 0usize;
         let mut trial_idx = 1usize;
-        let (w, h) = leaf.dimensions()?;
         let part_costs =
             crate::tx_partition::luma_tx_partition_costs(self.syntax, leaf, partitions)?;
         let alt = alt_mode.filter(|a| {
@@ -878,25 +900,14 @@ impl TrialCoder<'_, '_> {
         let max_keep = if staged { 3 } else { partitions.len() };
         for mode_cand in [Some(choice), alt].into_iter().flatten() {
             self.syntax.restore(start)?;
-            let mut residual = core::mem::take(&mut self.coder.scratch[0]);
-            let extracted = crate::tx_partition::choice_luma_residual(
+            let (ranked, _) = crate::tx_partition::rank_choice_tx_partitions(
                 self.syntax,
                 leaf,
                 mode_cand,
-                &mut residual,
+                (partitions, Some(&part_costs)),
+                (self.lambda.sse_per_bit_q16(), max_keep),
+                &mut self.coder.scratch[0],
             )?;
-            let ranked = if extracted {
-                crate::tx_partition::rank_tx_partitions(
-                    (&residual, w, (w, h)),
-                    partitions,
-                    &part_costs,
-                    self.lambda.sse_per_bit_q16(),
-                    max_keep,
-                )
-            } else {
-                splot_core::tile::InlineVec::empty(TxPartition::None)
-            };
-            self.coder.scratch[0] = residual;
             let iter_parts: &[TxPartition] = if ranked.is_empty() {
                 partitions
             } else {
@@ -1019,7 +1030,7 @@ impl TrialCoder<'_, '_> {
                 }
             }
         }
-        self.best(leaf, candidates, LUMA, start)
+        self.best(leaf, &candidates, LUMA, start)
     }
 }
 
