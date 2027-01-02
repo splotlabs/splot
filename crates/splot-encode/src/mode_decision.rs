@@ -448,10 +448,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             && !md_cache::screen_tools_enabled(self.preset)
             && ranked[0].0 > 0
         {
-            let cutoff = ranked[0]
-                .0
-                .saturating_add(ranked[0].0 >> 2)
-                .saturating_add(ranked[0].0 >> 3);
+            let cutoff = ranked[0].0.saturating_add(ranked[0].0 >> 1);
             let within = ranked[..keep]
                 .iter()
                 .take_while(|&&(c, _)| c <= cutoff)

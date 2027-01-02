@@ -279,9 +279,9 @@ fn qp_adaptive_chroma_lambda_and_joint_sse_weighting() {
     let weighted = base.weight_chroma_sse(mid_q, sse);
     let full = (u128::from(sse) * u128::from(base.scale_q16) / u128::from(mid_q.scale_q16)) as u64;
     assert!(weighted > sse && weighted < full);
-    let expected = ((u128::from(sse) * u128::from(base.scale_q16 + mid_q.scale_q16)
-        + u128::from(mid_q.scale_q16))
-        / u128::from(2 * mid_q.scale_q16)) as u64;
+    let expected = ((u128::from(sse) * u128::from(base.scale_q16 + 3 * mid_q.scale_q16)
+        + u128::from(2 * mid_q.scale_q16))
+        / u128::from(4 * mid_q.scale_q16)) as u64;
     assert_eq!(weighted, expected);
 }
 
