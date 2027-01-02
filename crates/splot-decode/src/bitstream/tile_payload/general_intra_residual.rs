@@ -86,7 +86,6 @@ usize_consts! {
     MAX_ADJUSTED_COEFFS = 32 * 32; MAX_ORIGINAL_SAMPLES = 64 * 64;
 }
 const ANGLE_STEP: i32 = 3;
-const MRL_INDEX_TO_DELTA: [i32; 4] = [0, 1, -1, 0];
 const WAIP_ANGLE_LIMITS: [i32; 8] = [0, 61, 73, 82, 86, 0, 0, 0];
 pub const ZERO_QUANTIZER_DELTAS: QuantizerDeltas = QuantizerDeltas {
     y_dc: 0,
@@ -1425,7 +1424,7 @@ pub(super) fn directional_intra_dir(
         .get(mode)
         .copied()
         .ok_or_else(|| invalid_reconstruction_state_error(err_ctx))?;
-    let mrl = MRL_INDEX_TO_DELTA
+    let mrl = crate::pipeline::general_intra::MRL_INDEX_TO_DELTA
         .get(usize::from(ctx.mrl_index))
         .copied()
         .ok_or_else(|| invalid_reconstruction_state_error(err_ctx))?;

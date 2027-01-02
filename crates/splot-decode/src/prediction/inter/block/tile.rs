@@ -327,8 +327,9 @@ impl TileParser {
                 let prediction_rows = (seg.segmentation_update_map && seg.segmentation_temporal_update).then_some(context.params.sb_h4);
                 TileSegmentIdState::new_for_tile(tile_rows.clone(), tile_cols.clone(), prediction_rows).map_err(|e| inter_tile_segment_id_error(&e))?
             } else { TileSegmentIdState::disabled() };
-            parse.mv_grid.reset_for_tile(tile_rows.clone(), tile_cols.clone(), context.params.sb_h4, grid_mode)
-                .map_err(|e| inter_tile_grid_error(&e, "inter parser MV grid"))?;
+            if frame_uses_mv_grid(context.core, context.params) {
+                parse.mv_grid.reset_for_tile(tile_rows.clone(), tile_cols.clone(), context.params.sb_h4, grid_mode).map_err(|e| inter_tile_grid_error(&e, "inter parser MV grid"))?;
+            }
             parse.filter_records.needs = context.params.filter_record_needs; parse.filter_records.clear();
             let walk = GeneralIntraPartitionTreeCursor::for_tile(tile, context.sequence, context.core, context.params.limits, core::mem::take(&mut parse.traversal))
                 .map_err(|e| map_inter_frontier_error(e, tile_offset))?;
@@ -384,7 +385,7 @@ impl TileParser {
                 if let Some(modes) = &context.params.bru_modes { modes.set(origin[0], origin[1], walk.bru_mode()); }
                 if sync_superblocks.is_none() || walk.at_row_start() { break true; }
             };
-            if walk.window_violated() || self.mv_grid.window_violated() { return Err(invalid_inter_tile_scheduling_state()); }
+            if walk.window_violated() || (frame_uses_mv_grid(context.core, context.params) && self.mv_grid.window_violated()) { return Err(invalid_inter_tile_scheduling_state()); }
             if !more {
                 let walk = self.walk.take().ok_or(DecodeHeaderStateError::InvalidInterTileTraversalState)?;
                 self.output.traversal = walk.into_storage();
@@ -471,9 +472,10 @@ impl TileResolveState {
             let single = sync_superblocks.is_empty().then(|| row.superblock.clone()).flatten();
             let superblocks = if sync_superblocks.is_empty() { single.as_slice() } else { sync_superblocks };
             if superblocks.is_empty() { return Ok(()); }
+            let uses_grid = frame_uses_mv_grid(core, params);
             if core.frame_is_intra == Some(true) && !params.allow_intrabc && row.slots.is_empty() {
                 if superblocks.iter().any(|sb| row.entries.get(sb.entries.clone()).is_none()) { return Err(invalid_inter_tile_scheduling_state()); }
-                grid.resolve_new_intra_leaves();
+                if uses_grid { grid.resolve_new_intra_leaves(); }
             } else {
                 let ibc_local = if params.allow_local_intrabc { self.ibc_local.ensure_active()? } else { None };
                 resolve_parsed_leaves(superblocks, row, &mut MvResolutionState {
@@ -486,7 +488,7 @@ impl TileResolveState {
                     tile_offset, sb_h4: params.sb_h4, mi_rows: params.mi_rows, mi_cols: params.mi_cols,
                 })?;
             }
-            if grid.window_violated() { return Err(invalid_inter_tile_scheduling_state()); }
+            if uses_grid && grid.window_violated() { return Err(invalid_inter_tile_scheduling_state()); }
             Ok(())
         };
     }
@@ -806,16 +808,17 @@ inter_fns! {
         };
         luma.checked_add(chroma).ok_or_else(|| DecodeHeaderStateError::InvalidBlockGeometry.into())
     };
+    #[cfg(test)] pub(super) fn frame_uses_mv_grid(core: &FrameHeaderCore, params: &TileWalkParams) -> bool => { !matches!(core.frame_is_intra, Some(true)) || params.allow_intrabc || crate::prediction::inter::find_mv_stack::neighbour_state_tests::is_recording() };
+    #[cfg(not(test))] pub(super) const fn frame_uses_mv_grid(core: &FrameHeaderCore, params: &TileWalkParams) -> bool => !matches!(core.frame_is_intra, Some(true)) || params.allow_intrabc;
     fn precompute_recon_row[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, row: &mut ReconRow, surface: &mut CurrentFrameSurface<'_, T>, tile_offset: ByteOffset,
+        backend: splot_core::simd::SimdBackend, row: &mut ReconRow, surface: &mut CurrentFrameSurface<'_, T>,
         (scratch, motion_blocks): (&mut deferred_recon::InterReconScratch<T>, &mut Vec<TemporalMotionBlock>),
-        block_decoded: &TileBlockDecodedState, (temporal, context): (&TemporalMvContext, &TileDecodeContext<'_, T>),
+        block_decoded: &TileBlockDecodedState, params: &TileWalkParams, shared: &deferred_recon::ReconShared<'_, T>,
     ) -> bool => {
         let ReconRow { superblock, residual_coeffs, entries, slots, warps, residual_blocks, precompute_error, .. } = row;
         let Some(superblock) = superblock.as_mut() else { return false; };
         let info = surface.info();
-        let shared = context.recon(tile_offset, temporal);
-        let TileWalkParams { sb_h4, record_motion, .. } = *context.params;
+        let TileWalkParams { sb_h4, record_motion, .. } = *params;
         let entry_start = superblock.entries.start;
         let Some(entries) = entries.get_mut(superblock.entries.clone()) else { return false; };
         let (mut skipped_any, mut surface_written) = (false, false);
@@ -836,11 +839,11 @@ inter_fns! {
             let result = if safe {
                 surface_written = true;
                 entry.state = EntryState::Spent;
-                scratch.reconstruct(backend, command, surface, block_decoded, record_motion.then_some(&mut *motion_blocks), residual_blocks, residual_coeffs, &shared)
+                scratch.reconstruct(backend, command, surface, block_decoded, record_motion.then_some(&mut *motion_blocks), residual_blocks, residual_coeffs, shared)
             } else {
                 skipped_any = true;
                 if !record_motion { continue; }
-                scratch.predict(backend, command, surface, None, Some(&mut *motion_blocks), &shared)
+                scratch.predict(backend, command, surface, None, Some(&mut *motion_blocks), shared)
             };
             if let Err(error) = result {
                 motion_blocks.truncate(start);
@@ -977,14 +980,15 @@ inter_fns! {
         let quantizer = crate::bitstream::tile_payload::FrameQuantizerSnapshot::capture();
         scratch.ordered.general_intra_mut().residual.quantizer.install_snapshot(&quantizer);
         let references = reference.pixel_reference_gate(super::super::named_pixel_reference_slots(core));
-        let ordered = &mut scratch.ordered;
+        let (ordered, mut shared) = (&mut scratch.ordered, None);
         let walked = decode_tiles_inner(
             &mut scratch.parse, frame_filter_records, plan, params, sequence, core, temporal_context,
             super::super::previous_segment_handle(core, reference), cdef_state, gdf_state, ccso_state, motion_field, segment_ids,
             &mut || references.wait(),
             &mut |tile_offset, superblocks, row, temporal, parsed, decoded_any, block_decoded| {
-                let shared = context.recon(tile_offset, temporal_context);
-                pixel_commit::replay_recon_row(backend, superblocks, row, temporal, parsed, decoded_any, params.record_motion, ordered, Some(&mut workspace), block_decoded, &shared)
+                let shared = shared.get_or_insert_with(|| context.recon(tile_offset, temporal_context));
+                shared.tile_offset = tile_offset;
+                pixel_commit::replay_recon_row(backend, superblocks, row, temporal, parsed, decoded_any, params.record_motion, ordered, Some(&mut workspace), block_decoded, shared)
             },
         )?;
         Ok((scratch, workspace, walked))

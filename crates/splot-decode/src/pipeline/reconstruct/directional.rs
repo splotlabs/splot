@@ -15,11 +15,11 @@ use splot_recon::{
 };
 
 use super::{
-    IntraEdgeAvailability, Res, commit_mrl_luma_block, fill_edge_from_neighbour,
-    gather_column_clamped, gather_row_clamped, invalid_directional_edge_state as inv_edge,
-    load_edges, noneighbour_above, noneighbour_corner, noneighbour_left, predict_blended_block,
-    predict_intra_block, reconstruct_dc_block, reconstruct_paeth_block, reconstruct_smooth_block,
-    resize_intra_scratch, synth_edge,
+    IntraEdgeAvailability, Res, add_residual_if_nonzero, commit_mrl_luma_block,
+    fill_edge_from_neighbour, gather_column_clamped, gather_row_clamped,
+    invalid_directional_edge_state as inv_edge, load_edges, noneighbour_above, noneighbour_corner,
+    noneighbour_left, predict_blended_block, predict_intra_block, reconstruct_dc_block,
+    reconstruct_paeth_block, reconstruct_smooth_block, resize_intra_scratch, synth_edge,
 };
 use crate::bitstream::tile_payload::{BlockTarget, CoeffBlock, SupportedChromaMode as Cm};
 use crate::pipeline::general_intra::GeneralIntraReconScratch;
@@ -115,6 +115,27 @@ def_fns! {
     };
 
     pub(crate) fn reconstruct_cardinal_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, dir: IntraCardinalDirection, av: IntraEdgeAvailability) -> Res => {
+        if av.read_edge_available(matches!(dir, IntraCardinalDirection::Vertical)) && ws.with_intra_block_frame(tg.plane_id, tg.x, tg.y, tg.size, |frame| {
+            match dir {
+                IntraCardinalDirection::Vertical => {
+                    let (row, out, stride) = frame.above_row_and_target();
+                    let Some(above) = row.get(..tg.size.width()) else { return Ok::<_, crate::bitstream::tile_payload::GeneralIntraResidualError>(false); };
+                    sr::predict_intra_cardinal_directional_rect_into(be, tg.bit_depth, tg.size, dir, IntraDirectionalAngleEdges::above(above), out, stride)?;
+                }
+                IntraCardinalDirection::Horizontal => {
+                    let mut lb = [T::default(); 64];
+                    let Some(left) = lb.get_mut(..tg.size.height()) else { return Ok(false); };
+                    if frame.left_column(left) != left.len() { return Ok(false); }
+                    let (out, stride) = frame.target();
+                    sr::predict_intra_cardinal_directional_rect_into(be, tg.bit_depth, tg.size, dir, IntraDirectionalAngleEdges::left(left), out, stride)?;
+                }
+            }
+            Ok(true)
+        })? == Some(true) { return add_residual_if_nonzero(be, ws, &mut scratch.residual, block, tg); }
+        reconstruct_cardinal_block_fallback(be, ws, scratch, block, tg, dir, av)
+    };
+    #[cold] #[inline(never)]
+    fn reconstruct_cardinal_block_fallback[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, dir: IntraCardinalDirection, av: IntraEdgeAvailability) -> Res => {
         let mut edges = sr::CurrentFrameIntraEdges::default();
         let (left, above) = load_edges(ws, tg, av, &mut edges)?;
         let mut synth = [T::default(); 128];

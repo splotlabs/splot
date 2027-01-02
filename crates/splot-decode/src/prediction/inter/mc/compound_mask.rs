@@ -17,7 +17,7 @@ use super::super::mv_scaling::PlaneScaling;
 use super::{
     CompoundBlend, CompoundMcBlock, McScratch, Pred0Scratch, compound_average_weights_are_uniform,
     grown, mc_planes, predict_compound_average_into, predict_plane_with_samples,
-    translational_compound_plane, write_plane_with_samples,
+    translational_compound_plane, uses_narrow_compound, write_plane_with_samples,
 };
 use crate::Result;
 
@@ -69,8 +69,7 @@ mc_fns! {
 
     fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
         let (info, bit_depth) = (sink.info(), sink.info().bit_depth());
-        let narrow = (T::u8_slice(&[]).is_some() && bit_depth == BitDepth::Eight)
-            || (T::u16_slice(&[]).is_some() && bit_depth == BitDepth::Ten);
+        let narrow = uses_narrow_compound::<T>(bit_depth);
         let (storage, planes) = (info.storage_luma_size(), mc_planes(info.pixel_format()));
         let (scratch, samples, compound) = (&mut mc.mask, &mut mc.samples, &mut mc.compound_predictions[0]);
         for (plane, sx, sy) in planes {
