@@ -324,11 +324,29 @@ impl IntraTileSyntax {
         self.without_cdf_journal(|syntax| syntax.luma_eob_policy(tx, true, None))
     }
 
-    /// Quantizer-side EOB policy for `tx`, matching [`Self::code_luma_tx_type`].
+    /// Quantizer-side EOB policy for `tx`: skips `SecTxType = 0` lookup when `tx.ist == Ist::OFF`.
     pub(crate) fn quant_eob_policy(
         &mut self,
         tx: &TransformBlock,
         cache: &mut RowCaches,
+    ) -> Result<EobPolicy> {
+        self.quant_eob_policy_inner(tx, cache, false)
+    }
+
+    /// Exact quantizer-side EOB policy for `tx`, pricing `SecTxType = 0` when IST is enabled.
+    pub(crate) fn quant_eob_policy_exact(
+        &mut self,
+        tx: &TransformBlock,
+        cache: &mut RowCaches,
+    ) -> Result<EobPolicy> {
+        self.quant_eob_policy_inner(tx, cache, true)
+    }
+
+    fn quant_eob_policy_inner(
+        &mut self,
+        tx: &TransformBlock,
+        cache: &mut RowCaches,
+        price_ist_off: bool,
     ) -> Result<EobPolicy> {
         if tx.plane > 0 || self.uses_fsc(tx) {
             return Ok(EobPolicy::UNCONSTRAINED);
@@ -337,13 +355,14 @@ impl IntraTileSyntax {
         if !is_inter
             && self.tools.reduced_tx_set == 2
             && !self.tools.lossless
-            && !self.tools.enable_intra_ist
+            && (!price_ist_off || !self.tools.enable_intra_ist)
             && tx.ist == Ist::OFF
             && tx.tx_type == TxType::DctDct
         {
             return Ok(EobPolicy::UNCONSTRAINED);
         }
-        self.without_cdf_journal(|syntax| syntax.luma_eob_policy(tx, true, Some(cache)))
+        let compute_ist = price_ist_off || tx.ist != Ist::OFF;
+        self.without_cdf_journal(|syntax| syntax.luma_eob_policy(tx, compute_ist, Some(cache)))
     }
 
     fn luma_eob_policy(
@@ -1355,7 +1374,7 @@ mod tests {
                 }
             }
             let exact_policy = syntax.eob_policy(&base).unwrap();
-            let quant_policy = syntax.quant_eob_policy(&base, &mut cache).unwrap();
+            let quant_policy = syntax.quant_eob_policy_exact(&base, &mut cache).unwrap();
             assert_eq!(quant_policy, exact_policy, "{tx_type:?} Ist::OFF policy");
             assert!(
                 quant_policy.ist_cost > 0,

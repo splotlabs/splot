@@ -182,7 +182,15 @@ pub(crate) fn frame_qm_levels(
     })
 }
 
+/// Whether high-quality RDO refinements are active (full-trial presets 0..=4).
+#[inline]
+pub(crate) fn is_hq_rdo(preset: &PresetParams) -> bool {
+    !preset.chroma_fast.values().contains(&true)
+        && preset.full_trials.values().iter().any(|&v| v > 0)
+}
+
 /// Perceptual RDOQ/TCQ frequency-weighting percentage (`0..=100`) for `tx`.
+#[inline]
 pub(crate) fn perceptual_rdo_alpha(
     preset: &PresetParams,
     tx: &TransformBlock,
@@ -193,7 +201,9 @@ pub(crate) fn perceptual_rdo_alpha(
     if preset.quant_matrices != 0 {
         return preset.active_qm_rdo_alpha();
     }
-    if preset.is_psnr_qm()
+    if tx.plane != 0
+        || !is_hq_rdo(preset)
+        || preset.is_psnr_qm()
         || preset.palette
         || preset.integer_mv
         || is_screen
@@ -206,8 +216,7 @@ pub(crate) fn perceptual_rdo_alpha(
     if q8 <= 88 {
         return 0;
     }
-    let ramp = ((q8 - 88).min(88) * 35 / 88) as u8;
-    if tx.plane > 0 { ramp * 3 / 4 } else { ramp }
+    ((q8 - 88).min(88) * 35 / 88) as u8
 }
 
 /// The number of offered luma types `preset` tries in `context`: `2 * tx_type_depth + 1`.
@@ -662,37 +671,44 @@ impl SourceResidualCoder<'_> {
         })
     }
 
+    #[cold]
+    #[inline(never)]
+    fn swap_tu_lambda(&mut self, tx: &TransformBlock) -> Result<Option<crate::rd::Lambda>> {
+        let Some(importance) = self.importance else {
+            return Ok(None);
+        };
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (sx, sy) = if tx.plane == 0 {
+            (0, 0)
+        } else {
+            self.subsampling
+        };
+        let rect = (
+            tx.x << sx,
+            tx.y << sy,
+            (1usize << log2_w) << sx,
+            (1usize << log2_h) << sy,
+        );
+        let tu_lambda = importance.leaf_lambda(rect);
+        if tu_lambda == self.lambda {
+            return Ok(None);
+        }
+        let saved = self.lambda;
+        self.set_quantizer(self.qindex, tu_lambda);
+        Ok(Some(saved))
+    }
+
+    #[inline]
     fn with_tu_lambda<T>(
         &mut self,
         tx: &TransformBlock,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        let prev = if tx.fills_block || self.candidate {
-            None
-        } else if let Some(importance) = self.importance {
-            let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-            let (sx, sy) = if tx.plane == 0 {
-                (0, 0)
-            } else {
-                self.subsampling
-            };
-            let rect = (
-                tx.x << sx,
-                tx.y << sy,
-                (1usize << log2_w) << sx,
-                (1usize << log2_h) << sy,
-            );
-            let tu_lambda = importance.leaf_lambda(rect);
-            if tu_lambda != self.lambda {
-                let saved = self.lambda;
-                self.set_quantizer(self.qindex, tu_lambda);
-                Some(saved)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        if tx.fills_block || self.candidate || !is_hq_rdo(self.preset) || self.importance.is_none()
+        {
+            return f(self);
+        }
+        let prev = self.swap_tu_lambda(tx)?;
         let res = f(self);
         if let Some(saved) = prev {
             self.set_quantizer(self.qindex, saved);
@@ -1048,7 +1064,8 @@ impl SourceResidualCoder<'_> {
                 (u128::MAX, None),
             )?;
             let mut has_zero = best_eob == 0;
-            if chosen.ist != Ist::OFF && chosen.tx_type != TxType::DctDct {
+            if is_hq_rdo(self.preset) && chosen.ist != Ist::OFF && chosen.tx_type != TxType::DctDct
+            {
                 let plain_tx = TransformBlock {
                     tx_type: chosen.tx_type,
                     ist: Ist::OFF,
@@ -1464,7 +1481,13 @@ mod tests {
         let high = perceptual_rdo_alpha(nat, &luma, 180, BitDepth::Eight, false);
         let chroma_high = perceptual_rdo_alpha(nat, &chroma, 180, BitDepth::Eight, false);
         assert!(mid > 0 && mid < high && high == 35);
-        assert_eq!(chroma_high, 26);
+        assert_eq!(chroma_high, 0);
+        for p in 5..=10 {
+            assert_eq!(
+                perceptual_rdo_alpha(&PRESETS[p], &luma, 180, BitDepth::Eight, false),
+                0
+            );
+        }
 
         let qm_preset = PresetParams {
             quant_matrices: 1,

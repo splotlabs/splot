@@ -2009,7 +2009,7 @@ impl SourceResidualCoder<'_> {
             lambda_q8 = lambda_q8 * TCQ_LAMBDA_PERCENT / 100;
         }
         out.resize(coeffs.len(), 0);
-        let policy = syntax.quant_eob_policy(tx, &mut self.rates.0)?;
+        let policy = block_eob_policy(self.preset, syntax, tx, &mut self.rates.0)?;
         let inputs = (syntax.samples.backend(), &block, coeffs);
         let (rows, trellis) = &mut self.rates;
         let mut rates = CdfCoeffRates::new(syntax, tx, rows).with_eob_policy(policy);
@@ -2095,7 +2095,7 @@ impl SourceResidualCoder<'_> {
             && (!self.trial || !self.fast_zero_cache.is_enabled());
         let mut policy = None;
         let mut span = if use_rdoq {
-            let pol = syntax.quant_eob_policy(tx, &mut self.rates.0)?;
+            let pol = block_eob_policy(self.preset, syntax, tx, &mut self.rates.0)?;
             policy = Some(pol);
             let mut rates = CdfCoeffRates::new(syntax, tx, &mut self.rates.0)
                 .with_eob_u(v_eob_u)
@@ -2137,7 +2137,7 @@ impl SourceResidualCoder<'_> {
         if span >= ParityHiding::MIN_AC as usize && parity.is_some() {
             let pol = match policy {
                 Some(pol) => pol,
-                None if use_rates => syntax.quant_eob_policy(tx, &mut self.rates.0)?,
+                None if use_rates => block_eob_policy(self.preset, syntax, tx, &mut self.rates.0)?,
                 None => crate::rd::coeff_rate::EobPolicy::UNCONSTRAINED,
             };
             let mut rate_owner = use_rates.then(|| {
@@ -2339,6 +2339,20 @@ impl SourceResidualCoder<'_> {
             .forward_transform_2d(syntax.samples.backend(), &made.1, res_in, coeffs_out)
             .map_err(kernel)?;
         Ok(made)
+    }
+}
+
+#[inline]
+fn block_eob_policy(
+    preset: &PresetParams,
+    syntax: &mut IntraTileSyntax,
+    tx: &TransformBlock,
+    cache: &mut RowCaches,
+) -> core::result::Result<crate::rd::coeff_rate::EobPolicy, TileWriterError> {
+    if tx_choice::is_hq_rdo(preset) {
+        Ok(syntax.quant_eob_policy_exact(tx, cache)?)
+    } else {
+        Ok(syntax.quant_eob_policy(tx, cache)?)
     }
 }
 
