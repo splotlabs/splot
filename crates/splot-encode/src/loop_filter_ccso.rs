@@ -23,6 +23,7 @@ use splot_parallel::WorkerPool;
 
 use super::coding;
 use super::samples::{FilterFrames, UnitRow};
+use super::weights::{scale_i64_q8, scale_u64_q8};
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
 
@@ -93,8 +94,8 @@ pub(super) struct CcsoInput<'a> {
     pub(super) trial_counts: Option<&'a std::sync::Arc<super::TrialCounts>>,
 }
 
-/// The CCSO parameters of each plane and `ccso_blk` per plane and unit.
-pub(super) type CcsoChoice = ([CcsoPlaneParams; 3], Vec<Vec<u8>>);
+/// The CCSO parameters of each plane, `ccso_blk` per plane and unit, and luma RD cost.
+pub(super) type CcsoChoice = ([CcsoPlaneParams; 3], Vec<Vec<u8>>, i128);
 
 /// The plane parameters of `ccso_planes = 1` that every unit map accepts.
 pub(super) fn placeholder_plane() -> CcsoPlaneParams {
@@ -156,7 +157,7 @@ const EMPTY_BLK_CDFS: BlkCdfs = [[0; 3]; BLK_CONTEXTS];
 #[derive(Default)]
 struct CcsoScratch {
     tiles: Vec<(CcsoBlockMap, Vec<(usize, usize)>)>,
-    totals: Vec<(i64, u32)>,
+    totals: Vec<(i64, u64)>,
     offsets: Vec<(u8, i32)>,
     deltas: Vec<i64>,
     on: Vec<bool>,
@@ -258,7 +259,7 @@ pub(super) fn rd(delta: i64, bits: Bits, lambda: Lambda) -> i128 {
 
 /// The squared-error change of adding `offset` to `count` samples whose
 /// errors sum to `sum`.
-const fn offset_delta(sum: i64, count: u32, offset: i32) -> i64 {
+const fn offset_delta(sum: i64, count: u64, offset: i32) -> i64 {
     let offset = offset as i64;
     count as i64 * offset * offset - 2 * offset * sum
 }
@@ -305,11 +306,13 @@ fn stage1_candidates(full_ladder: &[(u8, u8, u8)], reused: &Reused) -> (Vec<(u8,
     (triples, fresh_len)
 }
 
+#[inline(never)]
 fn evaluate_bo_only(
     input: &CcsoInput<'_>,
     rows: &[UnitRow],
     (plane, grid_cols): (usize, usize),
     (bo_scales, bo_band_log2): (&[u8], u8),
+    unit_weights: Option<&[u32]>,
     state: &mut PlaneSearch,
     scratch: &mut CcsoScratch,
 ) -> Result<()> {
@@ -339,6 +342,7 @@ fn evaluate_bo_only(
                     (plane, &state.cdfs, grid_cols),
                     &band_buf,
                     variant,
+                    unit_weights,
                     cutoff,
                     scratch,
                 )?;
@@ -352,11 +356,13 @@ fn evaluate_bo_only(
     Ok(())
 }
 
+#[inline(never)]
 fn evaluate_fresh_batch(
     input: &CcsoInput<'_>,
     rows: &[UnitRow],
     (plane, grid_cols): (usize, usize),
     (triples, fresh_len, record_stage1): (&[(u8, u8, u8)], usize, bool),
+    unit_weights: Option<&[u32]>,
     state: &mut PlaneSearch,
     scratch: &mut CcsoScratch,
 ) -> Result<()> {
@@ -388,7 +394,12 @@ fn evaluate_fresh_batch(
                 },
             ) + Bits::whole(min_classes as u32);
             let cand_lb = rd(
-                min_unit_dist(&edge9_buf, EDGE_CLASSES * EDGE_CLASSES * 8, scale),
+                min_unit_dist(
+                    &edge9_buf,
+                    EDGE_CLASSES * EDGE_CLASSES * 8,
+                    scale,
+                    unit_weights,
+                ),
                 min_hdr,
                 input.lambdas[plane],
             );
@@ -418,6 +429,7 @@ fn evaluate_fresh_batch(
                 (plane, &state.cdfs, grid_cols),
                 &edge9_buf,
                 v_no_edge,
+                unit_weights,
                 cutoff,
                 scratch,
             )?;
@@ -434,6 +446,7 @@ fn evaluate_fresh_batch(
                     (plane, &state.cdfs, grid_cols),
                     &edge4_buf,
                     v_edge,
+                    unit_weights,
                     cutoff,
                     scratch,
                 )?;
@@ -452,11 +465,13 @@ fn stage2_new_top(prev: &[(Variant, i128)], current: &[(Variant, i128)]) -> Vec<
         .collect()
 }
 
+#[inline(never)]
 fn evaluate_sb_reuse_shortlist(
     input: &CcsoInput<'_>,
     rows: &[UnitRow],
     (plane, grid_cols, triples_len): (usize, usize, usize),
     (reused, shortlist): (&Reused, &[Variant]),
+    unit_weights: Option<&[u32]>,
     out: &mut Vec<PlaneChoice>,
     scratch: &mut CcsoScratch,
 ) -> Result<()> {
@@ -488,6 +503,7 @@ fn evaluate_sb_reuse_shortlist(
                 (plane, &EMPTY_BLK_CDFS, grid_cols),
                 &merged_buf,
                 variant,
+                unit_weights,
                 (None, Some(on)),
                 scratch,
             )?;
@@ -573,6 +589,18 @@ pub(super) fn search(
         let (frames, core) = (input.frames, input.core);
         frames.ccso_stats(core, (grid, row), (planes, collect_bands), &triples1)
     })?;
+    let unit_weights = input.frames.has_weights().then(|| {
+        let side = 1usize << grid.luma_size_log2;
+        (0..grid.rows * grid.cols)
+            .map(|u| {
+                let (r, c) = (u / grid.cols, u % grid.cols);
+                input
+                    .frames
+                    .rect_weight_q8((c * side, r * side, side, side))
+            })
+            .collect::<Vec<u32>>()
+    });
+    let weights_ref = unit_weights.as_deref();
 
     for (plane, state) in states.iter_mut().enumerate() {
         evaluate_bo_only(
@@ -580,6 +608,7 @@ pub(super) fn search(
             &rows1,
             (plane, grid.cols),
             (&bo_scales, bo_band_log2),
+            weights_ref,
             state,
             &mut scratch,
         )?;
@@ -588,6 +617,7 @@ pub(super) fn search(
             &rows1,
             (plane, grid.cols),
             (&triples1, fresh_len1, two_stage),
+            weights_ref,
             state,
             &mut scratch,
         )?;
@@ -596,6 +626,7 @@ pub(super) fn search(
             (plane, &state.cdfs, grid),
             (&reused, &reused_idx1),
             (&triples1, &rows1),
+            weights_ref,
             &mut scratch,
         )?;
         let mut shortlist: Vec<Variant> = state.top_fresh.iter().map(|&(v, _)| v).collect();
@@ -607,6 +638,7 @@ pub(super) fn search(
             &rows1,
             (plane, grid.cols, triples1.len()),
             (&reused, &shortlist),
+            weights_ref,
             &mut state.reuse_choices,
             &mut scratch,
         )?;
@@ -659,6 +691,7 @@ pub(super) fn search(
                 &rows2,
                 (plane, grid.cols),
                 (&stage2_triples, stage2_triples.len(), false),
+                weights_ref,
                 state,
                 &mut scratch,
             )?;
@@ -669,6 +702,7 @@ pub(super) fn search(
                     &rows2,
                     (plane, grid.cols, stage2_triples.len()),
                     (&reused, &new_top),
+                    weights_ref,
                     &mut state.reuse_choices,
                     &mut scratch,
                 )?;
@@ -678,6 +712,7 @@ pub(super) fn search(
 
     let mut params: [CcsoPlaneParams; 3] = Default::default();
     let mut blocks = Vec::new();
+    let mut luma_cost = 0i128;
     for (plane, mut state) in states.into_iter().enumerate() {
         let force = forced_reuse() && !state.reuse_choices.is_empty();
         if force {
@@ -689,12 +724,15 @@ pub(super) fn search(
             }
         }
         if let Some(choice) = state.best.filter(|c| c.cost < 0 || forced() || force) {
+            if plane == 0 {
+                luma_cost = choice.cost;
+            }
             params[plane] = choice.params;
             blocks.resize(plane + 1, Vec::new());
             blocks[plane] = choice.on.iter().map(|&on| u8::from(on)).collect();
         }
     }
-    Ok((params, blocks))
+    Ok((params, blocks, luma_cost))
 }
 
 fn active_bo_scales(ladder: &[(u8, u8, u8)], bo_all_scales: bool) -> Vec<u8> {
@@ -840,11 +878,13 @@ fn add_reused_entry(
 /// The cost of reusing each saved plane of `reused` on `plane`: its fixed
 /// parameters and offsets, `ccso_blk` per unit, and the reuse header bits.
 /// Groups sources sharing the same folded statistics variant to fold once.
+#[inline(never)]
 fn reuse_choices(
     input: &CcsoInput<'_>,
     (plane, cdfs, grid): (usize, &BlkCdfs, CcsoGrid),
     (reused, reused_idx): (&Reused, &[usize]),
     (triples, rows): (&[(u8, u8, u8)], &[UnitRow]),
+    unit_weights: Option<&[u32]>,
     scratch: &mut CcsoScratch,
 ) -> Result<Vec<PlaneChoice>> {
     let index_bits = ref_index_bits(input);
@@ -915,6 +955,7 @@ fn reuse_choices(
                 (plane, cdfs, grid.cols),
                 &merged,
                 variant,
+                unit_weights,
                 (Some((&offsets, bits)), flags),
                 scratch,
             )?;
@@ -1139,21 +1180,30 @@ fn fold_variant(
     }
 }
 
-fn min_unit_dist(merged: &[(i64, u32)], classes: usize, scale: u8) -> i64 {
+#[inline(never)]
+fn min_unit_dist(
+    merged: &[(i64, u32)],
+    classes: usize,
+    scale: u8,
+    unit_weights: Option<&[u32]>,
+) -> i64 {
     let offsets: [i32; OFFSET_INDICES as usize] =
         core::array::from_fn(|i| ccso_offset(i as u8, scale).unwrap_or(0));
     merged
         .chunks_exact(classes)
-        .map(|unit| {
-            unit.iter()
+        .enumerate()
+        .map(|(u, unit)| {
+            let raw = unit
+                .iter()
                 .filter(|&&(_, count)| count > 0)
                 .map(|&(sum, count)| {
-                    offsets
-                        .iter()
-                        .fold(0i64, |best, &off| best.min(offset_delta(sum, count, off)))
+                    offsets.iter().fold(0i64, |best, &off| {
+                        best.min(offset_delta(sum, u64::from(count), off))
+                    })
                 })
                 .sum::<i64>()
-                .min(0)
+                .min(0);
+            unit_weights.map_or(raw, |ws| scale_i64_q8(raw, ws[u]))
         })
         .sum()
 }
@@ -1172,11 +1222,13 @@ fn base_header_bits(input: &CcsoInput<'_>, variant: Variant) -> Bits {
     Bits::whole(1 + reuse + fields)
 }
 
+#[inline(never)]
 fn evaluate_fresh(
     input: &CcsoInput<'_>,
     (plane, cdfs, grid_cols): (usize, &BlkCdfs, usize),
     merged: &[(i64, u32)],
     variant: Variant,
+    unit_weights: Option<&[u32]>,
     cutoff: Option<i128>,
     scratch: &mut CcsoScratch,
 ) -> Result<EvalOutcome> {
@@ -1186,7 +1238,7 @@ fn evaluate_fresh(
     if let Some(limit) = cutoff {
         let min_hdr = base_header_bits(input, variant) + Bits::whole(classes as u32);
         let lb = rd(
-            min_unit_dist(merged, classes, variant.scale),
+            min_unit_dist(merged, classes, variant.scale, unit_weights),
             min_hdr,
             input.lambdas[plane],
         );
@@ -1199,20 +1251,33 @@ fn evaluate_fresh(
         (plane, cdfs, grid_cols),
         merged,
         variant,
+        unit_weights,
         (None, None),
         scratch,
     )?;
     Ok(EvalOutcome::Evaluated(choice))
 }
 
+#[inline(never)]
+fn unit_offset_delta(unit: &[(i64, u32)], offsets: &[(u8, i32)], weight: Option<u32>) -> i64 {
+    let raw: i64 = unit
+        .iter()
+        .zip(offsets)
+        .map(|(&(sum, count), &(_, off))| offset_delta(sum, u64::from(count), off))
+        .sum();
+    weight.map_or(raw, |w| scale_i64_q8(raw, w))
+}
+
 /// The cost, parameters and unit flags of `variant` on `plane`, whose units
 /// hold the coded-class sums `merged`: with `fixed`, its offsets and header
 /// bits; with `flags`, the unit flags, which then cost no bits.
+#[inline(never)]
 fn evaluate_fixed(
     input: &CcsoInput<'_>,
     (plane, cdfs, grid_cols): (usize, &BlkCdfs, usize),
     merged: &[(i64, u32)],
     variant: Variant,
+    unit_weights: Option<&[u32]>,
     (fixed, flags): (FixedParams<'_>, Option<&[bool]>),
     scratch: &mut CcsoScratch,
 ) -> Result<PlaneChoice> {
@@ -1229,110 +1294,113 @@ fn evaluate_fixed(
             },
         )
     };
-    let (cost, ccso_offset_idx, on) =
-        if let (Some((fixed_offsets, header)), Some(fixed_on)) = (fixed, flags) {
-            let distortion: i64 = merged
-                .chunks_exact(classes)
-                .zip(fixed_on)
-                .filter(|&(_, &active)| active)
-                .map(|(unit, _)| {
-                    unit.iter()
-                        .zip(fixed_offsets)
-                        .map(|(&(sum, count), &(_, off))| offset_delta(sum, count, off))
-                        .sum::<i64>()
-                })
-                .sum();
-            (
-                rd(distortion, header, lambda),
-                pack_offsets(fixed_offsets)?,
-                fixed_on.to_vec(),
-            )
+    let (cost, ccso_offset_idx, on) = if let (Some((fixed_offsets, header)), Some(fixed_on)) =
+        (fixed, flags)
+    {
+        let distortion: i64 = merged
+            .chunks_exact(classes)
+            .enumerate()
+            .filter(|&(u, _)| fixed_on[u])
+            .map(|(u, unit)| unit_offset_delta(unit, fixed_offsets, unit_weights.map(|ws| ws[u])))
+            .sum();
+        (
+            rd(distortion, header, lambda),
+            pack_offsets(fixed_offsets)?,
+            fixed_on.to_vec(),
+        )
+    } else {
+        let unit_count = merged.len() / classes;
+        scratch.on.clear();
+        if let Some(flags) = flags {
+            scratch.on.extend_from_slice(flags);
         } else {
-            let unit_count = merged.len() / classes;
-            scratch.on.clear();
-            if let Some(flags) = flags {
-                scratch.on.extend_from_slice(flags);
-            } else {
-                scratch.on.resize(unit_count, true);
-            }
-            let mut best_cost = i128::MAX;
-            for _ in 0..if flags.is_some() { 1 } else { 2 } {
-                scratch.totals.clear();
-                scratch.totals.resize(classes, (0i64, 0u32));
-                for unit in merged
-                    .chunks_exact(classes)
-                    .zip(&scratch.on)
-                    .filter_map(|(unit, &on)| on.then_some(unit))
-                {
+            scratch.on.resize(unit_count, true);
+        }
+        let mut best_cost = i128::MAX;
+        for _ in 0..if flags.is_some() { 1 } else { 2 } {
+            scratch.totals.clear();
+            scratch.totals.resize(classes, (0i64, 0u64));
+            for (u, unit) in merged
+                .chunks_exact(classes)
+                .enumerate()
+                .filter(|&(u, _)| scratch.on[u])
+            {
+                if let Some(ws) = unit_weights {
+                    let w = ws[u];
+                    for (total, &(sum, count)) in scratch.totals.iter_mut().zip(unit) {
+                        total.0 += scale_i64_q8(sum, w);
+                        total.1 += scale_u64_q8(u64::from(count), w);
+                    }
+                } else {
                     for (total, &(sum, count)) in scratch.totals.iter_mut().zip(unit) {
                         total.0 += sum;
-                        total.1 += count;
+                        total.1 += u64::from(count);
                     }
-                }
-                scratch.offsets.clear();
-                if let Some((offsets, _)) = fixed {
-                    scratch.offsets.extend_from_slice(offsets);
-                } else {
-                    for &(sum, count) in &scratch.totals {
-                        let pick = (0..OFFSET_INDICES)
-                            .filter_map(|index| Some((index, ccso_offset(index, scale)?)))
-                            .min_by_key(|&(index, offset)| {
-                                rd(
-                                    offset_delta(sum, count, offset),
-                                    unary_cost(u32::from(index), 7),
-                                    lambda,
-                                )
-                            })
-                            .unwrap_or((0, 0));
-                        scratch.offsets.push(pick);
-                    }
-                }
-                scratch.deltas.clear();
-                for unit in merged.chunks_exact(classes) {
-                    let d: i64 = unit
-                        .iter()
-                        .zip(&scratch.offsets)
-                        .map(|(&(sum, count), &(_, offset))| offset_delta(sum, count, offset))
-                        .sum();
-                    scratch.deltas.push(d);
-                }
-                let flag_bits = if let Some(flags) = flags {
-                    scratch.next_flags.clear();
-                    scratch.next_flags.extend_from_slice(flags);
-                    Bits::default()
-                } else {
-                    decide(
-                        (plane, cdfs, grid_cols),
-                        &scratch.deltas,
-                        lambda,
-                        &mut scratch.tiles,
-                        &mut scratch.next_flags,
-                    )?
-                };
-                let header = fixed.map_or_else(
-                    || header_bits(input, variant, &scratch.offsets),
-                    |(_, bits)| bits,
-                );
-                let distortion = scratch
-                    .deltas
-                    .iter()
-                    .zip(&scratch.next_flags)
-                    .filter_map(|(&delta, &on)| on.then_some(delta))
-                    .sum();
-                best_cost = rd(distortion, header + flag_bits, lambda);
-                let unchanged =
-                    scratch.next_flags == scratch.on || !scratch.next_flags.iter().any(|&f| f);
-                core::mem::swap(&mut scratch.on, &mut scratch.next_flags);
-                if unchanged {
-                    break;
                 }
             }
-            (
-                best_cost,
-                pack_offsets(&scratch.offsets)?,
-                scratch.on.clone(),
-            )
-        };
+            scratch.offsets.clear();
+            if let Some((offsets, _)) = fixed {
+                scratch.offsets.extend_from_slice(offsets);
+            } else {
+                for &(sum, count) in &scratch.totals {
+                    let pick = (0..OFFSET_INDICES)
+                        .filter_map(|index| Some((index, ccso_offset(index, scale)?)))
+                        .min_by_key(|&(index, offset)| {
+                            rd(
+                                offset_delta(sum, count, offset),
+                                unary_cost(u32::from(index), 7),
+                                lambda,
+                            )
+                        })
+                        .unwrap_or((0, 0));
+                    scratch.offsets.push(pick);
+                }
+            }
+            scratch.deltas.clear();
+            for (u, unit) in merged.chunks_exact(classes).enumerate() {
+                scratch.deltas.push(unit_offset_delta(
+                    unit,
+                    &scratch.offsets,
+                    unit_weights.map(|ws| ws[u]),
+                ));
+            }
+            let flag_bits = if let Some(flags) = flags {
+                scratch.next_flags.clear();
+                scratch.next_flags.extend_from_slice(flags);
+                Bits::default()
+            } else {
+                decide(
+                    (plane, cdfs, grid_cols),
+                    &scratch.deltas,
+                    lambda,
+                    &mut scratch.tiles,
+                    &mut scratch.next_flags,
+                )?
+            };
+            let header = fixed.map_or_else(
+                || header_bits(input, variant, &scratch.offsets),
+                |(_, bits)| bits,
+            );
+            let distortion = scratch
+                .deltas
+                .iter()
+                .zip(&scratch.next_flags)
+                .filter_map(|(&delta, &on)| on.then_some(delta))
+                .sum();
+            best_cost = rd(distortion, header + flag_bits, lambda);
+            let unchanged =
+                scratch.next_flags == scratch.on || !scratch.next_flags.iter().any(|&f| f);
+            core::mem::swap(&mut scratch.on, &mut scratch.next_flags);
+            if unchanged {
+                break;
+            }
+        }
+        (
+            best_cost,
+            pack_offsets(&scratch.offsets)?,
+            scratch.on.clone(),
+        )
+    };
     let coded = |value: u8| Some(if variant.bo_only { 0 } else { value });
     Ok(PlaneChoice {
         params: CcsoPlaneParams {
@@ -1706,6 +1774,7 @@ mod tests {
             &rows1,
             (0, grid.cols),
             (&triples1, triples1.len(), true),
+            None,
             &mut state,
             &mut scratch,
         )
@@ -1735,6 +1804,7 @@ mod tests {
             &rows2,
             (0, grid.cols),
             (&stage2_triples, stage2_triples.len(), false),
+            None,
             &mut state,
             &mut scratch,
         )
@@ -1763,6 +1833,7 @@ mod tests {
             &rows2,
             (0, grid.cols, stage2_triples.len()),
             (&reused, &new_top),
+            None,
             &mut state.reuse_choices,
             &mut scratch,
         )

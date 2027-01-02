@@ -21,6 +21,7 @@ use super::ccso::rd;
 #[cfg(test)]
 use super::samples::PLANES;
 use super::samples::Stage;
+use super::weights::scale_i64_q8;
 use super::{Search, coding};
 use crate::error::{Error, Result};
 use crate::rd::{Bits, Lambda, symbol_cost};
@@ -164,6 +165,21 @@ impl Search<'_> {
         } else {
             self.frames.gdf_off_sse(&first, grid)?
         };
+        let unit_weights = self
+            .frames
+            .has_weights()
+            .then(|| {
+                grid.map(|g| {
+                    let side = g.block_size;
+                    (0..g.rows * g.cols)
+                        .map(|u| {
+                            let (r, c) = (u / g.cols, u % g.cols);
+                            self.frames.rect_weight_q8((c * side, r * side, side, side))
+                        })
+                        .collect::<Vec<u32>>()
+                })
+            })
+            .flatten();
 
         let mut best: Option<BestGdf> = None;
         let mut deltas = Vec::new();
@@ -200,11 +216,14 @@ impl Search<'_> {
                 #[cfg(test)]
                 super::record_trial(self.trial_counts.as_ref(), |c| &c.gdf_candidates);
                 deltas.clear();
-                deltas.extend(
-                    sums.iter()
-                        .zip(off_sse.iter())
-                        .map(|(sum, &off)| sum[usize::from(scale_idx)] as i64 - off as i64),
-                );
+                deltas.extend(sums.iter().zip(off_sse.iter()).enumerate().map(
+                    |(unit, (sum, &off))| {
+                        let raw = sum[usize::from(scale_idx)] as i64 - off as i64;
+                        unit_weights
+                            .as_deref()
+                            .map_or(raw, |ws| scale_i64_q8(raw, ws[unit]))
+                    },
+                ));
                 let (trial_flags, unit_cost) = match (grid, start.as_deref()) {
                     (Some(_), Some(start)) => {
                         gdf_flags(&tile_units, &deltas, start, &mut row, self.lambda)?

@@ -1341,3 +1341,38 @@ fn may_need_tile_replay_respects_chroma_only_wiener_ns_and_tile_across() {
         "4:4:4 widen 512",
     );
 }
+
+#[test]
+fn xpsnr_weighted_and_cascade_filter_rdo_decodes_bit_exact_across_tunes_and_threads() {
+    let base_ovr = &[
+        ("mini_gop_size", "2"),
+        ("loop_filter_search", "2"),
+        ("fast_filter_search", "0"),
+        ("deblock_luma_split", "true"),
+        ("deblock_rd", "true"),
+        ("cdef_pairs", "16"),
+        ("ccso_candidates", "8"),
+        ("wiener_ns", "2"),
+        ("gdf_candidates", "16"),
+    ];
+    for (bd, qp, label) in [(BitDepth::Eight, 175u16, "8b"), (BitDepth::Ten, 220, "10b")] {
+        let mut streams = Vec::new();
+        for (aq, tune_label) in [("50", "xpsnr"), ("0", "psnr")] {
+            let mut ovr = base_ovr.to_vec();
+            ovr.push(("xpsnr_aq", aq));
+            let case = (128, 72, bd, splot_recon::PixelFormat::Yuv420, 6, qp);
+            let (u1, _) = encode_stream_with_counts(case, 3, 1, &ovr);
+            let (u2, _) = encode_stream_with_counts(case, 3, 2, &ovr);
+            assert_eq!(u1, u2, "{label} {tune_label}: 2T differs from 1T");
+            assert!(
+                !decode(&u1.concat()).is_empty(),
+                "{label} {tune_label}: decode failed"
+            );
+            streams.push(u1);
+        }
+        assert_ne!(
+            streams[0], streams[1],
+            "{label}: xpsnr-weighted filter RDO should differ from unweighted psnr"
+        );
+    }
+}

@@ -30,6 +30,8 @@ pub(crate) struct CodedState {
     switch_olk_open: bool,
     /// Which temporal layers code warped motion.
     pub(crate) warp_gate: WarpGate,
+    /// Active GOP-adapted user quantizer matrices emitted on the last random-access frame.
+    pub(crate) user_qm: Option<Arc<crate::user_qm::UserQmConfig>>,
 }
 
 /// The `(mlayer, tlayer)` of a frame.
@@ -43,6 +45,7 @@ pub(crate) struct SlotFrame {
     settled: SettledFrame,
     layers: FrameLayers,
     cells: Option<Arc<IntraCells>>,
+    user_qm: Option<Arc<crate::user_qm::UserQmConfig>>,
 }
 
 impl SlotFrame {
@@ -57,6 +60,7 @@ impl SlotFrame {
             settled: share_settled(&self.settled),
             layers: self.layers,
             cells: self.cells.clone(),
+            user_qm: self.user_qm.clone(),
         }
     }
 }
@@ -99,6 +103,7 @@ impl CodedState {
             restricted_switch_open: false,
             switch_olk_open: false,
             warp_gate: WarpGate::default(),
+            user_qm: None,
         }
     }
 
@@ -119,7 +124,7 @@ impl CodedState {
 
     /// What the slots keep of `frame`, which coded against `self`.
     pub(crate) fn settle(&self, frame: &mut CodedFrame) -> Result<SlotFrame> {
-        let (core, initial, cdfs, ccso_blocks, layers, hashes, error) =
+        let (core, initial, cdfs, ccso_blocks, layers, hashes, error, user_qm) =
             *frame.reference.take().ok_or(Error::Unsupported {
                 what: "a frame committed twice",
             })?;
@@ -137,6 +142,7 @@ impl CodedState {
             settled,
             layers,
             cells: frame.intra_cells.clone(),
+            user_qm,
         })
     }
 
@@ -170,6 +176,9 @@ impl CodedState {
             }
             _ => {}
         }
+        if let Some(user_qm) = frame.user_qm {
+            self.user_qm = Some(user_qm);
+        }
         let mask = core.refresh_frame_flags.unwrap_or(u32::MAX);
         self.refresh_slots(mask, frame.cells.as_ref());
         self.references
@@ -186,6 +195,7 @@ impl CodedState {
             restricted_switch_open: self.restricted_switch_open,
             switch_olk_open: self.switch_olk_open,
             warp_gate: self.warp_gate.clone(),
+            user_qm: self.user_qm.clone(),
         })
     }
 
