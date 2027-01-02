@@ -68,22 +68,14 @@ impl BawpKernel {
     fn select<T: ReconSample>(be: SimdBackend, wid: usize, hgt: usize, max: i32) -> Self {
         #[cfg(target_arch = "x86_64")]
         if let Some(tok) = be.avx2_token() {
-            let rows = if T::MAX_VALUE == 255 && max == 255 {
-                match wid {
-                    4 if hgt.is_multiple_of(4) => Some(BawpByteRows::Four),
-                    8 if hgt.is_multiple_of(2) => Some(BawpByteRows::Eight),
-                    _ if wid.is_multiple_of(16) => Some(BawpByteRows::Wide),
-                    _ => None,
-                }
-            } else if T::MAX_VALUE > 255 {
-                match wid {
-                    4 if hgt.is_multiple_of(2) => Some(BawpByteRows::Four),
-                    8 => Some(BawpByteRows::Eight),
-                    _ if wid.is_multiple_of(8) => Some(BawpByteRows::Wide),
-                    _ => None,
-                }
-            } else {
-                None
+            let rows = match (T::MAX_VALUE == 255, wid) {
+                (true, 4) if max == 255 && hgt.is_multiple_of(4) => Some(BawpByteRows::Four),
+                (true, 8) if max == 255 && hgt.is_multiple_of(2) => Some(BawpByteRows::Eight),
+                (true, _) if max == 255 && wid.is_multiple_of(16) => Some(BawpByteRows::Wide),
+                (false, 4) if hgt.is_multiple_of(2) => Some(BawpByteRows::Four),
+                (false, 8) => Some(BawpByteRows::Eight),
+                (false, _) if wid.is_multiple_of(8) => Some(BawpByteRows::Wide),
+                _ => None,
             };
             if let Some(rows) = rows {
                 return Self::Avx2(tok, rows);
@@ -91,22 +83,15 @@ impl BawpKernel {
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(tok) = be.neon_token() {
-            let rows = if T::MAX_VALUE == 255 && max == 255 {
-                match wid {
-                    4 => Some(BawpByteRows::Four),
-                    8 => Some(BawpByteRows::Eight),
-                    _ if wid.is_multiple_of(16) => Some(BawpByteRows::Wide),
-                    _ => None,
+            let u8_mode = T::MAX_VALUE == 255;
+            let ok = if u8_mode { max == 255 } else { max <= 4095 };
+            let rows = match (ok, wid) {
+                (true, 4) => Some(BawpByteRows::Four),
+                (true, 8) => Some(BawpByteRows::Eight),
+                (true, _) if wid.is_multiple_of(if u8_mode { 16 } else { 8 }) => {
+                    Some(BawpByteRows::Wide)
                 }
-            } else if T::MAX_VALUE > 255 && max <= 4095 {
-                match wid {
-                    4 => Some(BawpByteRows::Four),
-                    8 => Some(BawpByteRows::Eight),
-                    _ if wid.is_multiple_of(8) => Some(BawpByteRows::Wide),
-                    _ => None,
-                }
-            } else {
-                None
+                _ => None,
             };
             if let Some(rows) = rows {
                 return Self::Neon(tok, rows);
@@ -120,6 +105,28 @@ impl BawpKernel {
     }
 }
 
+#[expect(clippy::inline_always, reason = "BAWP row loop inside SIMD scope")]
+#[inline(always)]
+fn apply_bawp_rows<P: Copy + Default, const N: usize>(
+    rows: &mut [P],
+    st: usize,
+    wid: usize,
+    mut step: impl FnMut(&mut [P; N], usize),
+) {
+    for row in rows.chunks_mut(st) {
+        let (chunks, tail) = row.get_mut(..wid).unwrap_or_default().as_chunks_mut::<N>();
+        for c in chunks {
+            step(c, N);
+        }
+        if !tail.is_empty() {
+            let mut p = [P::default(); N];
+            p[..tail.len()].copy_from_slice(tail); // splot-copy-ok: pad BAWP row tail
+            step(&mut p, tail.len());
+            tail.copy_from_slice(&p[..tail.len()]); // splot-copy-ok: write BAWP row tail
+        }
+    }
+}
+
 #[inline]
 fn apply_bawp_simd<S: Simd, T: ReconSample>(
     simd: S,
@@ -127,59 +134,31 @@ fn apply_bawp_simd<S: Simd, T: ReconSample>(
     (st, wid): (usize, usize),
     (alpha, beta, max): (i16, i32, i32),
 ) {
-    let alpha = i32::from(alpha);
-    let scale = |v: i32x4<S>| ((v * alpha + beta) >> 8).max(0);
-    let scale4 = |v: [u16; 4]| {
-        let pixels = i32x4::load_array(simd, v.map(i32::from));
-        let scaled = scale(pixels).min(max);
-        scaled.to_array().map(|x| x as u16)
-    };
-    let scale8 = |v: u16x8<S>| -> u16x8<S> {
-        let (lo, hi) = v.widen();
-        let saturate = |v: u32x4<S>| scale(v.bitcast()).min(i32::from(u16::MAX)).bitcast();
-        let pixels = simd.narrow_u32x4(saturate(lo), saturate(hi));
-        pixels.min(max as u16)
-    };
-    if let Some(rows) = T::u8_slice_mut(rows) {
-        for row in rows.chunks_mut(st) {
-            let row = row.get_mut(..wid).unwrap_or_default();
-            match wid % 16 {
-                0 => {
-                    for c in row.as_chunks_mut::<16>().0 {
-                        let (lo, hi) = u8x16::load_array_ref(simd, c).widen();
-                        scale8(lo).narrow(scale8(hi)).store_array(c);
-                    }
-                }
-                8 => {
-                    for c in row.as_chunks_mut::<8>().0 {
-                        let mut p = [0u8; 16];
-                        p[..8].copy_from_slice(c); // splot-copy-ok: pad 8-sample BAWP row chunk
-                        let sc = scale8(u8x16::load_array(simd, p).widen().0);
-                        let pk: [u8; 16] = sc.narrow(sc).into();
-                        c.copy_from_slice(&pk[..8]); // splot-copy-ok: write 8-sample BAWP row chunk
-                    }
-                }
-                _ => {
-                    for c in row.as_chunks_mut::<4>().0 {
-                        *c = scale4(c.map(u16::from)).map(|v| v as u8);
-                    }
-                }
-            }
+    splot_core::in_scope!(simd, {
+        let (alpha, clamp_max) = (i32::from(alpha), max.min(i32::from(u16::MAX)));
+        let scale4 = |v: u32x4<S>| -> u32x4<S> {
+            ((v.bitcast::<i32x4<S>>() * alpha + beta) >> 8)
+                .max(0)
+                .min(clamp_max)
+                .bitcast()
+        };
+        let scale8 = |v: u16x8<S>| {
+            let (lo, hi) = v.widen();
+            simd.narrow_u32x4(scale4(lo), scale4(hi))
+        };
+        if let Some(rows) = T::u8_slice_mut(rows) {
+            apply_bawp_rows::<u8, 16>(rows, st, wid, |c, n| {
+                let (lo, hi) = u8x16::load_array_ref(simd, c).widen();
+                let sc = scale8(lo);
+                sc.narrow(if n <= 8 { sc } else { scale8(hi) })
+                    .store_array(c);
+            });
+        } else if let Some(rows) = T::u16_slice_mut(rows) {
+            apply_bawp_rows::<u16, 8>(rows, st, wid, |c, _| {
+                scale8(u16x8::load_array_ref(simd, c)).store_array(c);
+            });
         }
-    } else if let Some(rows) = T::u16_slice_mut(rows) {
-        for row in rows.chunks_mut(st) {
-            let row = row.get_mut(..wid).unwrap_or_default();
-            if wid.is_multiple_of(8) {
-                for c in row.as_chunks_mut::<8>().0 {
-                    scale8(u16x8::load_array_ref(simd, c)).store_array(c);
-                }
-            } else {
-                for c in row.as_chunks_mut::<4>().0 {
-                    *c = scale4(*c);
-                }
-            }
-        }
-    }
+    });
 }
 
 const II_WEIGHTS_1D: [u8; 128] = [
@@ -480,7 +459,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             {
                 return Ok(());
             }
-            splot_core::with_simd!(be, simd => blend_interintra_rows::<_, 16>((rows, st), (intra, intra_st), wid, masks, |row, intr, msk| blend_interintra_u8(simd, row, intr, msk)));
+            splot_core::with_simd!(be, simd => blend_interintra_rows::<_, _, 16>(simd, (rows, st), (intra, intra_st), wid, masks, blend_interintra_u8));
         } else if let (Some(rows), Some(intra)) = (T::u16_slice_mut(rows), T::u16_slice(intra)) {
             #[cfg(target_arch = "x86_64")]
             if let Some(v4) = be.avx512_v4()
@@ -498,48 +477,53 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             {
                 return Ok(());
             }
-            splot_core::with_simd!(be, simd => blend_interintra_rows::<_, 8>((rows, st), (intra, intra_st), wid, masks, |row, intr, msk| blend_interintra_u16(simd, row, intr, msk)));
+            splot_core::with_simd!(be, simd => blend_interintra_rows::<_, _, 8>(simd, (rows, st), (intra, intra_st), wid, masks, blend_interintra_u16));
         }
         Ok(())
     }
 }
 
 #[inline]
-fn blend_interintra_rows<'m, P: Copy + Default, const N: usize>(
+fn blend_interintra_rows<'m, S: Simd, P: Copy + Default, const N: usize>(
+    simd: S,
     (rows, st): (&mut [P], usize),
     (intra, intra_st): (&[P], usize),
     wid: usize,
     masks: impl Iterator<Item = (&'m [u8], u8)>,
-    chunk: impl Fn(&mut [P; N], &[P; N], ([u8; N], u8)),
+    chunk: impl Fn(S, &mut [P; N], &[P; N], ([u8; N], u8)),
 ) {
-    for ((row, intra), (mask, floor)) in rows.chunks_mut(st).zip(intra.chunks(intra_st)).zip(masks)
-    {
-        let (Some(row), Some(intra), Some(mask)) =
-            (row.get_mut(..wid), intra.get(..wid), mask.get(..wid))
-        else {
-            return;
-        };
-        let ((rows, row_t), (intras, intra_t), (masks, mask_t)) = (
-            row.as_chunks_mut::<N>(),
-            intra.as_chunks::<N>(),
-            mask.as_chunks::<N>(),
-        );
-        for ((r, i), m) in rows.iter_mut().zip(intras).zip(masks) {
-            chunk(r, i, (*m, floor));
+    splot_core::in_scope!(simd, {
+        for ((row, intra), (mask, floor)) in
+            rows.chunks_mut(st).zip(intra.chunks(intra_st)).zip(masks)
+        {
+            let (Some(row), Some(intra), Some(mask)) =
+                (row.get_mut(..wid), intra.get(..wid), mask.get(..wid))
+            else {
+                return;
+            };
+            let ((rows, row_t), (intras, intra_t), (masks, mask_t)) = (
+                row.as_chunks_mut::<N>(),
+                intra.as_chunks::<N>(),
+                mask.as_chunks::<N>(),
+            );
+            for ((r, i), m) in rows.iter_mut().zip(intras).zip(masks) {
+                chunk(simd, r, i, (*m, floor));
+            }
+            let tail = row_t.len();
+            if tail != 0 {
+                let (mut r, mut i, mut m) = ([P::default(); N], [P::default(); N], [0; N]);
+                r[..tail].copy_from_slice(row_t); // splot-copy-ok: zero-padded last chunk of an interintra row
+                i[..tail].copy_from_slice(intra_t); // splot-copy-ok: zero-padded last chunk of an interintra row
+                m[..tail].copy_from_slice(mask_t); // splot-copy-ok: zero-padded last chunk of an interintra mask row
+                chunk(simd, &mut r, &i, (m, floor));
+                row_t.copy_from_slice(&r[..tail]); // splot-copy-ok: blended last chunk back into the frame row
+            }
         }
-        let tail = row_t.len();
-        if tail != 0 {
-            let (mut r, mut i, mut m) = ([P::default(); N], [P::default(); N], [0; N]);
-            r[..tail].copy_from_slice(row_t); // splot-copy-ok: zero-padded last chunk of an interintra row
-            i[..tail].copy_from_slice(intra_t); // splot-copy-ok: zero-padded last chunk of an interintra row
-            m[..tail].copy_from_slice(mask_t); // splot-copy-ok: zero-padded last chunk of an interintra mask row
-            chunk(&mut r, &i, (m, floor));
-            row_t.copy_from_slice(&r[..tail]); // splot-copy-ok: blended last chunk back into the frame row
-        }
-    }
+    });
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "interintra blend inner SIMD chunk")]
+#[inline(always)]
 fn blend_interintra_u8<S: Simd>(
     simd: S,
     row: &mut [u8; 16],
@@ -553,7 +537,8 @@ fn blend_interintra_u8<S: Simd>(
     *row = rnd(ilo, elo).narrow(rnd(ihi, ehi)).to_array();
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "interintra blend inner SIMD chunk")]
+#[inline(always)]
 fn blend_interintra_u16<S: Simd>(
     simd: S,
     row: &mut [u16; 8],
@@ -1084,7 +1069,30 @@ mod tests {
                 }
             }
         }
-        for (bw, bh) in [(2, 4), (4, 4), (6, 8), (8, 4), (16, 8), (18, 3), (32, 2)] {
+        let mut backends = vec![be];
+        if let Ok(sse2) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Sse2)
+            && sse2 != be
+        {
+            backends.push(sse2);
+        }
+        let bawp_ref = |val: u16, alpha: i16, beta: i32| {
+            ((i32::from(val) * i32::from(alpha) + beta) >> 8).clamp(0, i32::from(max)) as u16
+        };
+        for (bw, bh) in [
+            (2, 4),
+            (4, 3),
+            (4, 4),
+            (6, 8),
+            (8, 3),
+            (8, 4),
+            (12, 5),
+            (16, 8),
+            (18, 3),
+            (20, 3),
+            (24, 3),
+            (28, 3),
+            (32, 2),
+        ] {
             for (pat, (alpha, beta)) in [
                 (0, (256, -128)),
                 (1, (320, -9000)),
@@ -1094,26 +1102,46 @@ mod tests {
                 (3, (0, -256)),
             ] {
                 let frame = (bw + 3, bh + 1);
-                let (mut ws, mut want) = mk_ws::<T>(bd, frame, pat, bw as u32);
-                let ok = ws
-                    .apply_bawp_rect_with(
-                        be,
-                        PlaneId::Y,
-                        PlaneRect::new(3, 1, bw + 4, bh).unwrap(),
-                        alpha,
-                        beta,
-                    )
-                    .is_ok();
-                assert_eq!(ok, bw.is_multiple_of(4));
-                if ok {
-                    for (idx, val) in want.iter_mut().enumerate() {
-                        if idx % frame.0 >= 3 && idx / frame.0 >= 1 {
-                            *val = ((i32::from(*val) * i32::from(alpha) + beta) >> 8)
-                                .clamp(0, i32::from(max)) as u16;
+                for &b in &backends {
+                    let (mut ws, mut want) = mk_ws::<T>(bd, frame, pat, bw as u32);
+                    let ok = ws
+                        .apply_bawp_rect_with(
+                            b,
+                            PlaneId::Y,
+                            PlaneRect::new(3, 1, bw + 4, bh).unwrap(),
+                            alpha,
+                            beta,
+                        )
+                        .is_ok();
+                    assert_eq!(ok, bw.is_multiple_of(4));
+                    if ok {
+                        for (idx, val) in want.iter_mut().enumerate() {
+                            if idx % frame.0 >= 3 && idx / frame.0 >= 1 {
+                                *val = bawp_ref(*val, alpha, beta);
+                            }
                         }
+                        let st = bw + 3;
+                        let mut buf: Vec<T> = (0..bh * st)
+                            .map(|i| T::try_from_u16(pat_val(pat, i, max, bw as u32)).unwrap())
+                            .collect();
+                        let exp: Vec<u16> = buf
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                if i % st < bw {
+                                    bawp_ref(v.to_u16(), alpha, beta)
+                                } else {
+                                    v.to_u16()
+                                }
+                            })
+                            .collect();
+                        with_bawp_kernel!(BawpKernel::Generic(b), apply => {
+                            apply(&mut buf, (st, bw), (alpha, beta, i32::from(max))).unwrap();
+                        });
+                        assert_eq!(buf.iter().map(|v| v.to_u16()).collect::<Vec<_>>(), exp);
                     }
+                    assert_plane(&ws, frame.0, &want);
                 }
-                assert_plane(&ws, frame.0, &want);
             }
         }
     }

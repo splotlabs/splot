@@ -1136,7 +1136,8 @@ pub(super) mod generic {
                 add(4, high);
             }
         }
-        sum.to_array().into_iter().map(u32::from).sum()
+        let (lo, hi) = simd.widen_u16x8(sum);
+        (lo + hi).reduce_sum()
     }
 }
 
