@@ -190,7 +190,8 @@ pub(crate) fn is_hq_rdo(preset: &PresetParams) -> bool {
 }
 
 /// Perceptual RDOQ/TCQ frequency-weighting percentage (`0..=100`) for `tx`.
-#[inline]
+#[cold]
+#[inline(never)]
 pub(crate) fn perceptual_rdo_alpha(
     preset: &PresetParams,
     tx: &TransformBlock,
@@ -698,20 +699,27 @@ impl SourceResidualCoder<'_> {
         Ok(Some(saved))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn restore_tu_lambda(&mut self, saved: crate::rd::Lambda) {
+        self.set_quantizer(self.qindex, saved);
+    }
+
     #[inline]
     fn with_tu_lambda<T>(
         &mut self,
         tx: &TransformBlock,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        if tx.fills_block || self.candidate || !is_hq_rdo(self.preset) || self.importance.is_none()
+        let prev = if self.hq_rdo && !tx.fills_block && !self.candidate && self.importance.is_some()
         {
-            return f(self);
-        }
-        let prev = self.swap_tu_lambda(tx)?;
+            self.swap_tu_lambda(tx)?
+        } else {
+            None
+        };
         let res = f(self);
         if let Some(saved) = prev {
-            self.set_quantizer(self.qindex, saved);
+            self.restore_tu_lambda(saved);
         }
         res
     }
@@ -1064,8 +1072,7 @@ impl SourceResidualCoder<'_> {
                 (u128::MAX, None),
             )?;
             let mut has_zero = best_eob == 0;
-            if is_hq_rdo(self.preset) && chosen.ist != Ist::OFF && chosen.tx_type != TxType::DctDct
-            {
+            if self.hq_rdo && chosen.ist != Ist::OFF && chosen.tx_type != TxType::DctDct {
                 let plain_tx = TransformBlock {
                     tx_type: chosen.tx_type,
                     ist: Ist::OFF,

@@ -654,6 +654,26 @@ fn eff_weighted_zero_dist_with_boost(
 
 #[cold]
 #[inline(never)]
+fn eff_weighted_zero_dist_and_boost(
+    block: &RdoqBlock<'_>,
+    coeffs: &[i32],
+    scan: &[u16],
+    zero_dist: u64,
+) -> (i64, u16) {
+    let ac_boost = if block.qm.is_none() {
+        let dc_abs = u64::from(coeffs[0].unsigned_abs().min(MAX_COEFF));
+        ac_texture_boost_q10(block, zero_dist.saturating_sub(dc_abs * dc_abs), true)
+    } else {
+        0
+    };
+    (
+        eff_weighted_zero_dist_with_boost(block, coeffs, scan, ac_boost),
+        ac_boost,
+    )
+}
+
+#[cold]
+#[inline(never)]
 fn prepare_qm_scratch<'s>(
     slot: &'s mut Option<Box<TcqQmScratch>>,
     block: &RdoqBlock<'_>,
@@ -757,16 +777,10 @@ pub(crate) fn tcq(
     let min_sign = if end == 1 { dc_sign } else { BIT.min(dc_sign) };
     let min_base_rate = min_eob.saturating_add(min_sign).saturating_add(min_type);
     let use_weights = block.has_freq_weights();
-    let ac_boost = if use_weights && block.qm.is_none() {
-        let dc_abs = u64::from(coeffs[0].unsigned_abs().min(MAX_COEFF));
-        ac_texture_boost_q10(block, zero_dist.saturating_sub(dc_abs * dc_abs), true)
+    let (eff_zero_dist, ac_boost) = if use_weights {
+        eff_weighted_zero_dist_and_boost(block, coeffs, scan, zero_dist)
     } else {
-        0
-    };
-    let eff_zero_dist = if use_weights {
-        eff_weighted_zero_dist_with_boost(block, coeffs, scan, ac_boost)
-    } else {
-        zero_dist as i64
+        (zero_dist as i64, 0)
     };
     if (eff_zero_dist << 16) + zero_cost <= weigh(min_base_rate) {
         return Ok(zero);

@@ -330,23 +330,25 @@ impl IntraTileSyntax {
         tx: &TransformBlock,
         cache: &mut RowCaches,
     ) -> Result<EobPolicy> {
-        self.quant_eob_policy_inner(tx, cache, false)
+        self.quant_eob_policy_inner::<false>(tx, cache)
     }
 
     /// Exact quantizer-side EOB policy for `tx`, pricing `SecTxType = 0` when IST is enabled.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn quant_eob_policy_exact(
         &mut self,
         tx: &TransformBlock,
         cache: &mut RowCaches,
     ) -> Result<EobPolicy> {
-        self.quant_eob_policy_inner(tx, cache, true)
+        self.quant_eob_policy_inner::<true>(tx, cache)
     }
 
-    fn quant_eob_policy_inner(
+    #[inline]
+    fn quant_eob_policy_inner<const EXACT: bool>(
         &mut self,
         tx: &TransformBlock,
         cache: &mut RowCaches,
-        price_ist_off: bool,
     ) -> Result<EobPolicy> {
         if tx.plane > 0 || self.uses_fsc(tx) {
             return Ok(EobPolicy::UNCONSTRAINED);
@@ -355,13 +357,13 @@ impl IntraTileSyntax {
         if !is_inter
             && self.tools.reduced_tx_set == 2
             && !self.tools.lossless
-            && (!price_ist_off || !self.tools.enable_intra_ist)
+            && (!EXACT || !self.tools.enable_intra_ist)
             && tx.ist == Ist::OFF
             && tx.tx_type == TxType::DctDct
         {
             return Ok(EobPolicy::UNCONSTRAINED);
         }
-        let compute_ist = price_ist_off || tx.ist != Ist::OFF;
+        let compute_ist = EXACT || tx.ist != Ist::OFF;
         self.without_cdf_journal(|syntax| syntax.luma_eob_policy(tx, compute_ist, Some(cache)))
     }
 

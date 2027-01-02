@@ -83,12 +83,12 @@ impl ResidualStats {
         }
     }
 
-    fn region_bits(
+    #[inline]
+    fn region_bits<const WITH_DC: bool>(
         &self,
         r_range: Range<usize>,
         c_range: Range<usize>,
         lambda_sse: f64,
-        with_dc: bool,
     ) -> (f64, bool) {
         let mut region_sum = 0i64;
         let mut region_sq = 0u64;
@@ -110,12 +110,11 @@ impl ResidualStats {
         let dc_energy = (sum_f * sum_f) / area;
         let sse = (region_sq as f64 - dc_energy).max(0.0);
         let var = sse / area;
-        let inv_ln2 = 1.0 / core::f64::consts::LN_2;
-        let ac_bits = 0.5 * area * (1.0 + var / lambda_sse).ln() * inv_ln2;
-        if !with_dc {
+        let ac_bits = 0.5 * area * (1.0 + var / lambda_sse).ln() / core::f64::consts::LN_2;
+        if !WITH_DC {
             return (ac_bits, true);
         }
-        let dc_bits = 0.5 * (1.0 + dc_energy / lambda_sse).ln() * inv_ln2;
+        let dc_bits = 0.5 * (1.0 + dc_energy / lambda_sse).ln() / core::f64::consts::LN_2;
         let active = (region_sq as f64) >= 2.0 * lambda_sse;
         (ac_bits + dc_bits, active)
     }
@@ -183,12 +182,11 @@ impl ResidualStats {
 
     /// Scores `part` in bit-equivalent units combining sub-region log-variance,
     /// partition signaling rate, sub-block overhead, and 64-pt zero-out energy.
-    pub(crate) fn score_partition(
+    pub(crate) fn score_partition<const WITH_DC: bool>(
         &self,
         part: TxPartition,
         part_cost_q8: u32,
         rdmult: u64,
-        with_dc: bool,
     ) -> f64 {
         let lambda_sse = ((rdmult as f64) / 65536.0).max(1.0);
         let regions = self.partition_regions(part);
@@ -196,12 +194,14 @@ impl ResidualStats {
         let sub_count = regions.len();
         let mut active_subs = 0usize;
         for &(r0, r1, c0, c1) in &*regions {
-            let (r_bits, active) = self.region_bits(r0..r1, c0..c1, lambda_sse, with_dc);
+            let (r_bits, active) = self.region_bits::<WITH_DC>(r0..r1, c0..c1, lambda_sse);
             bits += r_bits;
-            active_subs += usize::from(active);
+            if WITH_DC {
+                active_subs += usize::from(active);
+            }
         }
         if sub_count > 1 {
-            if with_dc {
+            if WITH_DC {
                 let extra_active = active_subs.saturating_sub(1);
                 let empty_subs = sub_count - active_subs;
                 bits += 2.5 * (extra_active as f64) + 0.5 * (empty_subs as f64);
@@ -236,16 +236,28 @@ pub(crate) fn rank_tx_partitions(
     rdmult: u64,
     max_keep: usize,
 ) -> InlineVec<TxPartition, 8> {
-    rank_tx_partitions_mode(residual_geom, allowed, part_costs, rdmult, max_keep, false)
+    rank_tx_partitions_impl::<false>(residual_geom, allowed, part_costs, rdmult, max_keep)
 }
 
-fn rank_tx_partitions_mode(
+#[cold]
+#[inline(never)]
+fn rank_tx_partitions_hq(
+    residual_geom: (&[i32], usize, (usize, usize)),
+    allowed: &[TxPartition],
+    part_costs: &[u32],
+    rdmult: u64,
+    max_keep: usize,
+) -> InlineVec<TxPartition, 8> {
+    rank_tx_partitions_impl::<true>(residual_geom, allowed, part_costs, rdmult, max_keep)
+}
+
+#[inline]
+fn rank_tx_partitions_impl<const WITH_DC: bool>(
     (residual, stride, (w, h)): (&[i32], usize, (usize, usize)),
     allowed: &[TxPartition],
     part_costs: &[u32],
     rdmult: u64,
     max_keep: usize,
-    with_dc: bool,
 ) -> InlineVec<TxPartition, 8> {
     let mut out = InlineVec::empty(TxPartition::None);
     if allowed.is_empty() || max_keep == 0 {
@@ -261,7 +273,7 @@ fn rank_tx_partitions_mode(
     let mut scored: InlineVec<(f64, usize), 8> = InlineVec::empty((0.0, 0));
     for (idx, &part) in allowed.iter().enumerate() {
         let cost_q8 = part_costs.get(idx).copied().unwrap_or(0);
-        let score = stats.score_partition(part, cost_q8, rdmult, with_dc);
+        let score = stats.score_partition::<WITH_DC>(part, cost_q8, rdmult);
         let _ = scored.push((score, idx));
     }
     crate::sort_small_by(&mut scored, |a, b| a.0 < b.0);
@@ -555,7 +567,7 @@ impl TrialCoder<'_, '_> {
         let candidate = self.preset.full_trials.at(self.coder.context) == 0;
         let prev_cctx_trial = self.coder.cctx_mode_trial;
         self.coder.candidate = candidate;
-        if crate::tx_choice::is_hq_rdo(self.preset) {
+        if self.coder.hq_rdo {
             self.coder.cctx_mode_trial = true;
         }
         self.coder.trial = candidate || !self.preset.tcq_type_trellis;
@@ -637,14 +649,23 @@ impl TrialCoder<'_, '_> {
         let part_costs = luma_tx_partition_costs(self.syntax, leaf, &partitions)?;
         let residual = &mut self.coder.scratch[0];
         self.syntax.samples.block_residual(tx, residual)?;
-        let ranked = rank_tx_partitions_mode(
-            (residual, w, (w, h)),
-            &partitions,
-            &part_costs,
-            self.lambda.sse_per_bit_q16(),
-            3,
-            crate::tx_choice::is_hq_rdo(self.preset),
-        );
+        let ranked = if self.coder.hq_rdo {
+            rank_tx_partitions_hq(
+                (residual, w, (w, h)),
+                &partitions,
+                &part_costs,
+                self.lambda.sse_per_bit_q16(),
+                3,
+            )
+        } else {
+            rank_tx_partitions(
+                (residual, w, (w, h)),
+                &partitions,
+                &part_costs,
+                self.lambda.sse_per_bit_q16(),
+                3,
+            )
+        };
         if !ranked.iter().any(|&p| p != TxPartition::None) {
             self.syntax.restore(start)?;
             return Ok(choice);
@@ -695,8 +716,8 @@ mod tests {
             }
         }
         let stats = ResidualStats::from_residual(&uniform, 32, 32, 32);
-        let none = stats.score_partition(TxPartition::None, 256, 200 << 16, true);
-        let split = stats.score_partition(TxPartition::Split, 512, 200 << 16, true);
+        let none = stats.score_partition::<true>(TxPartition::None, 256, 200 << 16);
+        let split = stats.score_partition::<true>(TxPartition::Split, 512, 200 << 16);
         assert!(
             none + 10.0 < split,
             "uniform DC+texture should favor None with active sub-block & DC overhead: {none} vs {split}"
@@ -709,8 +730,8 @@ mod tests {
             }
         }
         let loc_stats = ResidualStats::from_residual(&localized, 16, 16, 16);
-        let loc_none = loc_stats.score_partition(TxPartition::None, 256, 300 << 16, true);
-        let loc_split = loc_stats.score_partition(TxPartition::Split, 512, 300 << 16, true);
+        let loc_none = loc_stats.score_partition::<true>(TxPartition::None, 256, 300 << 16);
+        let loc_split = loc_stats.score_partition::<true>(TxPartition::Split, 512, 300 << 16);
         assert!(
             loc_split < loc_none,
             "localized corner should favor Split: {loc_split} vs {loc_none}"

@@ -1739,6 +1739,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) cctx_mode_trial: bool,
     /// Price TCQ blocks as plain levels ([`IntraTileSyntax::set_scalar_trial`]).
     pub(crate) scalar: bool,
+    /// Precomputed [`tx_choice::is_hq_rdo`] flag for full-trial presets `0..=4`.
+    pub(crate) hq_rdo: bool,
     pub(crate) fast_zero_cache: crate::fast_md::FastZeroCache,
     pub(crate) screen_class: FrameScreenClass,
     pub(crate) screen_map: Option<Arc<ScreenMap>>,
@@ -1821,6 +1823,7 @@ impl<'a> SourceResidualCoder<'a> {
             ist_mode_trial: false,
             cctx_mode_trial: false,
             scalar: false,
+            hq_rdo: tx_choice::is_hq_rdo(preset),
             tip_satds: crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS),
             fast_zero_cache,
             screen_class: if preset.palette || preset.integer_mv {
@@ -2009,7 +2012,7 @@ impl SourceResidualCoder<'_> {
             lambda_q8 = lambda_q8 * TCQ_LAMBDA_PERCENT / 100;
         }
         out.resize(coeffs.len(), 0);
-        let policy = block_eob_policy(self.preset, syntax, tx, &mut self.rates.0)?;
+        let policy = block_eob_policy(self.hq_rdo, syntax, tx, &mut self.rates.0)?;
         let inputs = (syntax.samples.backend(), &block, coeffs);
         let (rows, trellis) = &mut self.rates;
         let mut rates = CdfCoeffRates::new(syntax, tx, rows).with_eob_policy(policy);
@@ -2095,7 +2098,7 @@ impl SourceResidualCoder<'_> {
             && (!self.trial || !self.fast_zero_cache.is_enabled());
         let mut policy = None;
         let mut span = if use_rdoq {
-            let pol = block_eob_policy(self.preset, syntax, tx, &mut self.rates.0)?;
+            let pol = block_eob_policy(self.hq_rdo, syntax, tx, &mut self.rates.0)?;
             policy = Some(pol);
             let mut rates = CdfCoeffRates::new(syntax, tx, &mut self.rates.0)
                 .with_eob_u(v_eob_u)
@@ -2137,7 +2140,7 @@ impl SourceResidualCoder<'_> {
         if span >= ParityHiding::MIN_AC as usize && parity.is_some() {
             let pol = match policy {
                 Some(pol) => pol,
-                None if use_rates => block_eob_policy(self.preset, syntax, tx, &mut self.rates.0)?,
+                None if use_rates => block_eob_policy(self.hq_rdo, syntax, tx, &mut self.rates.0)?,
                 None => crate::rd::coeff_rate::EobPolicy::UNCONSTRAINED,
             };
             let mut rate_owner = use_rates.then(|| {
@@ -2231,13 +2234,19 @@ impl SourceResidualCoder<'_> {
             plane: tx.plane,
             tx_type: tx.tx_type,
             qm: user_qm::resolve_block_weights(params, user_4x4)?,
-            freq_weight_alpha: tx_choice::perceptual_rdo_alpha(
-                self.preset,
-                tx,
-                self.qindex,
-                self.bit_depth,
-                self.allow_screen_content_tools,
-            ),
+            freq_weight_alpha: if self.hq_rdo && tx.plane == 0 {
+                tx_choice::perceptual_rdo_alpha(
+                    self.preset,
+                    tx,
+                    self.qindex,
+                    self.bit_depth,
+                    self.allow_screen_content_tools,
+                )
+            } else if self.preset.quant_matrices == 0 {
+                0
+            } else {
+                self.preset.active_qm_rdo_alpha()
+            },
         })
     }
 
@@ -2344,12 +2353,12 @@ impl SourceResidualCoder<'_> {
 
 #[inline]
 fn block_eob_policy(
-    preset: &PresetParams,
+    hq_rdo: bool,
     syntax: &mut IntraTileSyntax,
     tx: &TransformBlock,
     cache: &mut RowCaches,
 ) -> core::result::Result<crate::rd::coeff_rate::EobPolicy, TileWriterError> {
-    if tx_choice::is_hq_rdo(preset) {
+    if hq_rdo {
         Ok(syntax.quant_eob_policy_exact(tx, cache)?)
     } else {
         Ok(syntax.quant_eob_policy(tx, cache)?)
