@@ -1137,20 +1137,20 @@ fn deblocking_header_bits_matches_bit_writer_and_prunes_costly_offsets() {
     let lambda = Lambda::from_qindex(120, BitDepth::Eight).unwrap();
     let off = [100_000u64, 50_000, 50_000];
     let ladder = [0, 3];
-    let tiny_gain = [vec![90_000, 49_999, 50_000], vec![89_999, 49_998, 50_000]];
+    let tiny_gain = [[90_000, 49_999, 50_000], [89_999, 49_998, 50_000]];
     assert_eq!(
         super::choose_deblock_planes_rd(&off, &ladder, &tiny_gain, (true, 5), (lambda, lambda)).0,
         [Some(0), Some(0), None, None]
     );
-    let large_gain = [vec![90_000, 40_000, 50_000], vec![50_000, 20_000, 50_000]];
+    let large_gain = [[90_000, 40_000, 50_000], [50_000, 20_000, 50_000]];
     assert_eq!(
         super::choose_deblock_planes_rd(&off, &ladder, &large_gain, (true, 5), (lambda, lambda)).0,
         [Some(3), Some(3), Some(3), None]
     );
     let bit1 = (lambda.sse_per_bit_q16() >> 16).max(1);
     let chroma_edge = [
-        vec![90_000, 50_000, 50_000],
-        vec![50_000, 50_000 - 3 * bit1, 50_000],
+        [90_000, 50_000, 50_000],
+        [50_000, 50_000 - 3 * bit1, 50_000],
     ];
     assert_eq!(
         super::choose_deblock_planes_rd(&off, &ladder, &chroma_edge, (true, 5), (lambda, lambda)).0,

@@ -8,14 +8,15 @@
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto as _};
 use fearless_simd::{
-    Bytes as _, Level, Select as _, Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _,
-    SimdInt as _, SimdIntWiden as _, SimdMask as _, f32x8, i32x8, i64x4,
+    Bytes as _, Level, Select as _, Simd, SimdBase as _, SimdCvtFloat as _, SimdInt as _,
+    SimdIntWiden as _, SimdMask as _, f32x8, i32x8, i64x4,
 };
 use splot_core::simd::SimdBackend;
 use splot_recon::{BitDepth, CCTX_MTX, qm_weighted_quantizer};
 
 #[cfg(test)]
 use super::quantize::{Quantizer, quantize_scalar};
+use super::quantize::{Shared, Step, StepLanes, dequant_lanes, magnitudes};
 #[cfg(test)]
 use splot_recon::math::round2_signed_i32;
 
@@ -271,67 +272,6 @@ pub(crate) struct CctxAngleProxy {
 }
 
 #[derive(Clone, Copy)]
-struct ProxyStep {
-    q2: u32,
-    max_level: u32,
-    zero_below: i32,
-    reciprocal: f32,
-}
-
-impl ProxyStep {
-    #[inline]
-    fn from_q2(
-        q2: u32,
-        dq_denom: u32,
-        denom_shift: u32,
-        limit: u32,
-        rounding_q8: u32,
-    ) -> Result<Self, KernelError> {
-        if q2 < 8 * dq_denom || q2 >= 1 << 24 {
-            return Err(KernelError::InvalidQuantizer { q2, dq_denom });
-        }
-        let shift = 3 + denom_shift;
-        let target = (limit << shift) - 4;
-        let first = ((q2 + 4) >> shift).min(limit);
-        let threshold = (256 - rounding_q8) * first;
-        Ok(Self {
-            q2,
-            max_level: target.div_ceil(q2),
-            zero_below: (threshold >> 8) as i32 + i32::from(rounding_q8 != 0),
-            reciprocal: (8.0 * f64::from(dq_denom) / f64::from(q2)) as f32,
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ProxyStepLanes<S: Simd> {
-    q2: i32x8<S>,
-    max_level: i32x8<S>,
-    reciprocal: f32x8<S>,
-    zero_below: i32x8<S>,
-}
-
-impl<S: Simd> ProxyStepLanes<S> {
-    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
-    #[inline(always)]
-    fn from_steps(simd: S, steps: &[ProxyStep; LANES]) -> Self {
-        Self {
-            q2: i32x8::from_fn(simd, |i| steps[i].q2 as i32),
-            max_level: i32x8::from_fn(simd, |i| steps[i].max_level as i32),
-            reciprocal: f32x8::from_fn(simd, |i| steps[i].reciprocal),
-            zero_below: i32x8::from_fn(simd, |i| steps[i].zero_below),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ProxyShared<S: Simd> {
-    shift: i32x8<S>,
-    limit: i32x8<S>,
-    threshold: i32x8<S>,
-}
-
-#[derive(Clone, Copy)]
 struct PlaneAcc<S: Simd> {
     err: i64x4<S>,
     nnz: u32,
@@ -437,53 +377,13 @@ pub(crate) fn proxy_metrics_scalar(
     Ok(out)
 }
 
-#[inline]
-fn validate_proxy_quant(
-    len: usize,
-    (u_dc_q2, u_ac_q2, v_dc_q2, v_ac_q2, dq_denom, bit_depth, rounding_q8): (
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-        BitDepth,
-        u32,
-    ),
-    qm: [Option<&[u8]>; 2],
-) -> Result<([ProxyStep; 2], [ProxyStep; 2], u32, u32), KernelError> {
-    if rounding_q8 > 128 {
-        return Err(KernelError::InvalidRounding { rounding_q8 });
-    }
-    if !dq_denom.is_power_of_two() || dq_denom > 8 {
-        return Err(KernelError::InvalidQuantizer {
-            q2: u_dc_q2,
-            dq_denom,
-        });
-    }
-    let denom_shift = dq_denom.trailing_zeros();
-    let limit = (1u32 << (7 + u32::from(bit_depth.bits()))) - 1;
-    let u_dc = ProxyStep::from_q2(u_dc_q2, dq_denom, denom_shift, limit, rounding_q8)?;
-    let u_ac = ProxyStep::from_q2(u_ac_q2, dq_denom, denom_shift, limit, rounding_q8)?;
-    let v_dc = ProxyStep::from_q2(v_dc_q2, dq_denom, denom_shift, limit, rounding_q8)?;
-    let v_ac = ProxyStep::from_q2(v_ac_q2, dq_denom, denom_shift, limit, rounding_q8)?;
-    for ((dc_q2, ac_q2), weights) in [((u_dc_q2, u_ac_q2), qm[0]), ((v_dc_q2, v_ac_q2), qm[1])] {
-        if let Some(weights) = weights {
-            for (i, &m) in weights.iter().take(len).enumerate() {
-                let q2 = qm_weighted_quantizer(if i == 0 { dc_q2 } else { ac_q2 }, i32::from(m));
-                ProxyStep::from_q2(q2, dq_denom, denom_shift, limit, rounding_q8)?;
-            }
-        }
-    }
-    Ok(([u_dc, u_ac], [v_dc, v_ac], denom_shift, limit))
-}
-
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn eval_plane_chunk<S: Simd>(
     simd: S,
     c: i32x8<S>,
-    steps: &ProxyStepLanes<S>,
-    shared: &ProxyShared<S>,
+    steps: &StepLanes<S, i32x8<S>, LANES>,
+    shared: &Shared<i32x8<S>>,
     base: usize,
     is_dc_chunk: bool,
     acc: &mut PlaneAcc<S>,
@@ -496,22 +396,9 @@ fn eval_plane_chunk<S: Simd>(
         acc.err += lo + hi;
         return;
     }
-    let zero = i32x8::splat(simd, 0);
     let clamped = a.min(shared.limit.cast_unsigned()).cast_signed();
-    let estimate = i32x8::truncate_from(f32x8::float_from(clamped) * steps.reciprocal);
-    let product = estimate * steps.q2 + 4;
-    let r0 = product >> shared.shift;
-    let r1 = ((product + steps.q2) >> shared.shift).min(shared.limit);
-    let r2 = ((product + steps.q2 + steps.q2) >> shared.shift).min(shared.limit);
-    let stay = r1.simd_gt(clamped);
-    let (r, next) = (stay.select(r0, r1), stay.select(r1, r2));
-    let level = stay.select(estimate, estimate + 1).min(steps.max_level);
-    let up = ((clamped - r) << 8).simd_gt((next - r) * shared.threshold);
-    let mag = active.select(up.select(level + 1, level), zero);
-
-    let negative = c.simd_lt(0);
-    let dq = ((mag * steps.q2 + 4) >> shared.shift).min(shared.limit - negative.to_vector());
-    let dq = negative.select(zero - dq, dq);
+    let mag = magnitudes(shared, steps, clamped);
+    let dq = dequant_lanes(simd, shared, steps, mag, c.simd_lt(0));
     let err = c - dq;
     let (lo, hi) = err.widening_mul(err);
     acc.err += lo + hi;
@@ -524,7 +411,7 @@ fn eval_plane_chunk<S: Simd>(
     if ge5.to_bitmask() != 0 {
         let bits = f32x8::float_from(mag).bitcast::<i32x8<S>>();
         let log = ((bits + i32x8::splat(simd, 0x0060_0000)) >> 23) - i32x8::splat(simd, 130);
-        acc.golomb_bits += (ge5.select(log, zero).reduce_sum() as u32) * 2;
+        acc.golomb_bits += (ge5.select(log, i32x8::splat(simd, 0)).reduce_sum() as u32) * 2;
     }
 
     let ac_mask = if is_dc_chunk { nz_mask & !1 } else { nz_mask };
@@ -535,12 +422,11 @@ fn eval_plane_chunk<S: Simd>(
 
 #[derive(Clone, Copy)]
 struct ProxyKernelSpec<'a> {
-    u_base: [ProxyStep; 2],
-    v_base: [ProxyStep; 2],
+    u_base: [Step; 2],
+    v_base: [Step; 2],
     qm: [Option<&'a [u8]>; 2],
     dq_denom: u32,
-    denom_shift: u32,
-    limit: u32,
+    bound: u32,
     rounding_q8: u32,
 }
 
@@ -549,38 +435,54 @@ struct ProxyKernelSpec<'a> {
 fn chunk_steps<S: Simd>(
     simd: S,
     base: usize,
-    [dc, ac]: [ProxyStep; 2],
+    [dc, ac]: [Step; 2],
+    [dc_lanes, ac_lanes]: [StepLanes<S, i32x8<S>, LANES>; 2],
     qm: Option<&[u8]>,
-    spec: &ProxyKernelSpec<'_>,
-) -> ProxyStepLanes<S> {
-    if let Some(weights) = qm
-        && base < weights.len()
-    {
-        let steps: [ProxyStep; LANES] = core::array::from_fn(|j| {
-            let pos = base + j;
-            let base_step = if pos == 0 { dc } else { ac };
-            match weights.get(pos) {
-                Some(&m) => {
-                    let q2 = qm_weighted_quantizer(base_step.q2, i32::from(m));
-                    ProxyStep::from_q2(
-                        q2,
-                        spec.dq_denom,
-                        spec.denom_shift,
-                        spec.limit,
-                        spec.rounding_q8,
-                    )
-                    .unwrap_or(base_step)
-                }
-                None => base_step,
-            }
-        });
-        return ProxyStepLanes::from_steps(simd, &steps);
-    }
+    (dq_denom, bound, rounding_q8): (u32, u32, u32),
+) -> Result<StepLanes<S, i32x8<S>, LANES>, KernelError> {
+    let Some(weights) = qm.filter(|w| base < w.len()) else {
+        return Ok(if base == 0 { dc_lanes } else { ac_lanes });
+    };
     let mut steps = [ac; LANES];
-    if base == 0 {
-        steps[0] = dc;
+    for (j, slot) in steps.iter_mut().enumerate() {
+        let pos = base + j;
+        let base_step = if pos == 0 { dc } else { ac };
+        *slot = if let Some(&m) = weights.get(pos) {
+            Step::new(
+                qm_weighted_quantizer(base_step.q2, i32::from(m)),
+                dq_denom,
+                bound,
+                rounding_q8,
+            )?
+        } else {
+            base_step
+        };
     }
-    ProxyStepLanes::from_steps(simd, &steps)
+    Ok(StepLanes::from_steps(simd, &steps))
+}
+
+#[cold]
+#[inline(never)]
+fn first_qm_error(
+    [dc, ac]: [Step; 2],
+    weights: Option<&[u8]>,
+    dq_denom: u32,
+    bound: u32,
+    rounding_q8: u32,
+) -> Option<KernelError> {
+    let weights = weights?;
+    for (i, &m) in weights.iter().enumerate() {
+        let q = if i == 0 { dc.q2 } else { ac.q2 };
+        if let Err(err) = Step::new(
+            qm_weighted_quantizer(q, i32::from(m)),
+            dq_denom,
+            bound,
+            rounding_q8,
+        ) {
+            return Some(err);
+        }
+    }
+    None
 }
 
 /// Computes `[CctxAngleProxy; 7]` (`0` = plain, `1..=6` = `CCTX_MTX[0..6]`) in
@@ -593,26 +495,46 @@ pub(crate) fn proxy_metrics_simd(
     backend: SimdBackend,
     u: &[i32],
     v: &[i32],
-    quant: (u32, u32, u32, u32, u32, BitDepth, u32),
+    (u_dc_q2, u_ac_q2, v_dc_q2, v_ac_q2, dq_denom, bit_depth, rounding_q8): (
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        BitDepth,
+        u32,
+    ),
     qm: [Option<&[u8]>; 2],
 ) -> Result<[CctxAngleProxy; 7], KernelError> {
+    if rounding_q8 > 128 {
+        return Err(KernelError::InvalidRounding { rounding_q8 });
+    }
     let len = u.len().min(v.len());
-    let (u_base, v_base, denom_shift, limit) = validate_proxy_quant(len, quant, qm)?;
+    let bound = 1u32 << (7 + u32::from(bit_depth.bits()));
+    let u_base = [
+        Step::new(u_dc_q2, dq_denom, bound, rounding_q8)?,
+        Step::new(u_ac_q2, dq_denom, bound, rounding_q8)?,
+    ];
+    let v_base = [
+        Step::new(v_dc_q2, dq_denom, bound, rounding_q8)?,
+        Step::new(v_ac_q2, dq_denom, bound, rounding_q8)?,
+    ];
     if len == 0 {
         return Ok([CctxAngleProxy::default(); 7]);
     }
+    let qm = qm.map(|w| w.map(|s| &s[..s.len().min(len)]));
     let spec = ProxyKernelSpec {
         u_base,
         v_base,
         qm,
-        dq_denom: quant.4,
-        denom_shift,
-        limit,
-        rounding_q8: quant.6,
+        dq_denom,
+        bound,
+        rounding_q8,
     };
-    Ok(super::encode_simd!(Some(backend), simd => {
+    super::encode_simd!(Some(backend), simd => {
         proxy_metrics_kernel(simd, &u[..len], &v[..len], &spec)
-    }))
+    })
+    .map_err(|err| first_qm_error(u_base, qm[0], dq_denom, bound, rounding_q8).unwrap_or(err))
 }
 
 #[inline]
@@ -621,17 +543,28 @@ fn proxy_metrics_kernel<S: Simd>(
     u: &[i32],
     v: &[i32],
     spec: &ProxyKernelSpec<'_>,
-) -> [CctxAngleProxy; 7] {
-    let shared = ProxyShared {
-        shift: i32x8::splat(simd, (3 + spec.denom_shift) as i32),
-        limit: i32x8::splat(simd, spec.limit as i32),
+) -> Result<[CctxAngleProxy; 7], KernelError> {
+    let shared = Shared {
+        shift: i32x8::splat(simd, (3 + spec.dq_denom.trailing_zeros()) as i32),
+        limit: i32x8::splat(simd, (spec.bound - 1) as i32),
         threshold: i32x8::splat(simd, (256 - spec.rounding_q8) as i32),
     };
+    let u_ac = StepLanes::<S, i32x8<S>, LANES>::splat(simd, spec.u_base[1]);
+    let u_lanes = [
+        u_ac.with_first(simd, StepLanes::splat(simd, spec.u_base[0])),
+        u_ac,
+    ];
+    let v_ac = StepLanes::<S, i32x8<S>, LANES>::splat(simd, spec.v_base[1]);
+    let v_lanes = [
+        v_ac.with_first(simd, StepLanes::splat(simd, spec.v_base[0])),
+        v_ac,
+    ];
+    let qparams = (spec.dq_denom, spec.bound, spec.rounding_q8);
     let mut acc = [[PlaneAcc::zero(simd); 2]; 7];
-    let mut eval_group = |base: usize, cu: i32x8<S>, cv: i32x8<S>| {
+    let mut eval_group = |base: usize, cu: i32x8<S>, cv: i32x8<S>| -> Result<(), KernelError> {
         let is_dc_chunk = base == 0;
-        let u_steps = chunk_steps(simd, base, spec.u_base, spec.qm[0], spec);
-        let v_steps = chunk_steps(simd, base, spec.v_base, spec.qm[1], spec);
+        let u_steps = chunk_steps(simd, base, spec.u_base, u_lanes, spec.qm[0], qparams)?;
+        let v_steps = chunk_steps(simd, base, spec.v_base, v_lanes, spec.qm[1], qparams)?;
         eval_plane_chunk(
             simd,
             cu,
@@ -656,6 +589,7 @@ fn proxy_metrics_kernel<S: Simd>(
             eval_plane_chunk(simd, ru, &u_steps, &shared, base, is_dc_chunk, &mut dst[0]);
             eval_plane_chunk(simd, rv, &v_steps, &shared, base, is_dc_chunk, &mut dst[1]);
         }
+        Ok(())
     };
 
     let (u_chunks, u_tail) = u.as_chunks::<LANES>();
@@ -665,7 +599,7 @@ fn proxy_metrics_kernel<S: Simd>(
             idx * LANES,
             i32x8::load_array_ref(simd, uc),
             i32x8::load_array_ref(simd, vc),
-        );
+        )?;
     }
     if !u_tail.is_empty() {
         let (mut u_pad, mut v_pad) = ([0i32; LANES], [0i32; LANES]);
@@ -675,12 +609,12 @@ fn proxy_metrics_kernel<S: Simd>(
             u_chunks.len() * LANES,
             i32x8::load_array(simd, u_pad),
             i32x8::load_array(simd, v_pad),
-        );
+        )?;
     }
 
-    acc.map(|[pu, pv]| CctxAngleProxy {
+    Ok(acc.map(|[pu, pv]| CctxAngleProxy {
         planes: [pu.finish(), pv.finish()],
-    })
+    }))
 }
 
 #[cfg(test)]

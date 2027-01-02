@@ -166,6 +166,7 @@ impl Search<'_> {
         };
 
         let mut best: Option<BestGdf> = None;
+        let mut deltas = Vec::new();
         let mut eval_qc = |frames: &super::samples::FilterFrames<'_>,
                            off_sse: &mut Vec<u64>,
                            qc_idx: u8|
@@ -194,15 +195,16 @@ impl Search<'_> {
             } else {
                 frames.gdf_sums_with_off(&core, grid, flags, off_sse, true)?
             };
-            let mut qc_best_cost = i128::MAX;
+            let mut qc_best: Option<(i128, u8, Vec<u8>)> = None;
             for &scale_idx in &scale_order {
                 #[cfg(test)]
                 super::record_trial(self.trial_counts.as_ref(), |c| &c.gdf_candidates);
-                let deltas: Vec<i64> = sums
-                    .iter()
-                    .zip(off_sse.iter())
-                    .map(|(sum, &off)| sum[usize::from(scale_idx)] as i64 - off as i64)
-                    .collect();
+                deltas.clear();
+                deltas.extend(
+                    sums.iter()
+                        .zip(off_sse.iter())
+                        .map(|(sum, &off)| sum[usize::from(scale_idx)] as i64 - off as i64),
+                );
                 let (trial_flags, unit_cost) = match (grid, start.as_deref()) {
                     (Some(_), Some(start)) => {
                         gdf_flags(&tile_units, &deltas, start, &mut row, self.lambda)?
@@ -213,18 +215,23 @@ impl Search<'_> {
                     ),
                 };
                 let cost = unit_cost + rd(0, Bits::whole(header_bits), self.lambda);
-                qc_best_cost = qc_best_cost.min(cost);
-                let threshold = best.as_ref().map_or(cost_all_off, |b| b.cost);
-                if cost < threshold {
-                    best = Some(BestGdf {
-                        cost,
-                        gdf: FrameGdf { qc_idx, scale_idx },
-                        flags: trial_flags,
-                        errors: errors.clone(),
-                        #[cfg(test)]
-                        sums: sums.clone(),
-                    });
+                if qc_best.as_ref().is_none_or(|b| cost < b.0) {
+                    qc_best = Some((cost, scale_idx, trial_flags));
                 }
+            }
+            let qc_best_cost = qc_best.as_ref().map_or(i128::MAX, |b| b.0);
+            let threshold = best.as_ref().map_or(cost_all_off, |b| b.cost);
+            if let Some((cost, scale_idx, trial_flags)) = qc_best
+                && cost < threshold
+            {
+                best = Some(BestGdf {
+                    cost,
+                    gdf: FrameGdf { qc_idx, scale_idx },
+                    flags: trial_flags,
+                    errors,
+                    #[cfg(test)]
+                    sums,
+                });
             }
             Ok(qc_best_cost)
         };

@@ -123,12 +123,24 @@ impl<T: CodecSample> Frames<'_, T> {
                 }
             }
         };
-        for (plane, id) in [PlaneId::Y, PlaneId::U, PlaneId::V]
-            .into_iter()
-            .enumerate()
-            .take(planes)
-        {
-            let (sub_x, sub_y) = if plane == 0 {
+        let joint_chroma = planes == 3
+            && self.source[1]
+                .zip(self.source[2])
+                .is_some_and(|(u, v)| u.visible_size() == v.visible_size());
+        let groups: [&[(usize, PlaneId)]; 3] = if joint_chroma {
+            [&[(0, PlaneId::Y)], &[(1, PlaneId::U), (2, PlaneId::V)], &[]]
+        } else {
+            [
+                if planes > 0 { &[(0, PlaneId::Y)] } else { &[] },
+                if planes > 1 { &[(1, PlaneId::U)] } else { &[] },
+                if planes > 2 { &[(2, PlaneId::V)] } else { &[] },
+            ]
+        };
+        for group in groups {
+            let Some(&(first_plane, _)) = group.first() else {
+                continue;
+            };
+            let (sub_x, sub_y) = if first_plane == 0 {
                 (0, 0)
             } else {
                 (
@@ -136,9 +148,14 @@ impl<T: CodecSample> Frames<'_, T> {
                     usize::from(format.subsampling_y()),
                 )
             };
-            let source = self.source[plane].ok_or_else(missing)?;
-            let size = source.visible_size();
-            let filtered = filtered.plane(id).ok_or_else(missing)?;
+            let mut plane_refs = [(None, None); 2];
+            for (slot, &(plane, id)) in plane_refs.iter_mut().zip(group) {
+                *slot = (
+                    Some(self.source[plane].ok_or_else(missing)?),
+                    Some(filtered.plane(id).ok_or_else(missing)?),
+                );
+            }
+            let size = plane_refs[0].0.ok_or_else(missing)?.visible_size();
             let unit_x = |col: usize| ((col << grid.luma_size_log2) >> sub_x).min(size.width());
             let step_w = bru_sb.map_or(usize::MAX, |sb| (unit_luma.min(sb) >> sub_x).max(1));
             let top = (row << grid.luma_size_log2) >> sub_y;
@@ -209,44 +226,49 @@ impl<T: CodecSample> Frames<'_, T> {
                         &unit_x,
                     );
                 }
-                let stride = filtered.stride_samples();
-                let (Some(source_row), Some(filtered_row)) = (
-                    source.readable_row(y),
-                    filtered
-                        .samples()
-                        .get(y * stride..y * stride + size.width()),
-                ) else {
-                    return Err(missing());
-                };
-                if collect_bands {
-                    let base = plane * grid.cols;
-                    for (col, span) in &active_spans {
-                        bands[base + col].add_bands(
-                            self.backend,
-                            (
-                                &center_buf[span.clone()],
-                                &source_row[span.clone()],
-                                &filtered_row[span.clone()],
-                            ),
-                            band_shift - 3,
-                        );
+                for (&(plane, _), &(source, filtered_plane)) in group.iter().zip(&plane_refs) {
+                    let (Some(source), Some(filtered_plane)) = (source, filtered_plane) else {
+                        return Err(missing());
+                    };
+                    let stride = filtered_plane.stride_samples();
+                    let (Some(source_row), Some(filtered_row)) = (
+                        source.readable_row(y),
+                        filtered_plane
+                            .samples()
+                            .get(y * stride..y * stride + size.width()),
+                    ) else {
+                        return Err(missing());
+                    };
+                    if collect_bands {
+                        let base = plane * grid.cols;
+                        for (col, span) in &active_spans {
+                            bands[base + col].add_bands(
+                                self.backend,
+                                (
+                                    &center_buf[span.clone()],
+                                    &source_row[span.clone()],
+                                    &filtered_row[span.clone()],
+                                ),
+                                band_shift - 3,
+                            );
+                        }
                     }
-                }
-                for (candidate, (&(_, scale, quant), &tap_idx)) in
-                    ladder.iter().zip(&tap_indices).enumerate()
-                {
-                    let [tap0_buf, tap1_buf] = &tap_bufs[tap_idx];
-                    let quant_step = ccso_quant_step(scale, quant);
-                    let base = (plane * ladder.len() + candidate) * grid.cols;
-                    for (col, span) in &active_spans {
-                        let samples = CcsoRow {
-                            center: &center_buf[span.clone()],
-                            tap0: &tap0_buf[span.clone()],
-                            tap1: &tap1_buf[span.clone()],
-                            source: &source_row[span.clone()],
-                            filtered: &filtered_row[span.clone()],
-                        };
-                        stats[base + col].add(self.backend, samples, quant_step, band_shift);
+                    for (candidate, (&(_, scale, quant), &tap_idx)) in
+                        ladder.iter().zip(&tap_indices).enumerate()
+                    {
+                        let [tap0_buf, tap1_buf] = &tap_bufs[tap_idx];
+                        let quant_step = ccso_quant_step(scale, quant);
+                        let base = (plane * ladder.len() + candidate) * grid.cols;
+                        for (col, span) in &active_spans {
+                            let samples = CcsoRow {
+                                center: &center_buf[span.clone()],
+                                tap0: &tap0_buf[span.clone()],
+                                tap1: &tap1_buf[span.clone()],
+                                source: &source_row[span.clone()],
+                                filtered: &filtered_row[span.clone()],
+                            };
+                            stats[base + col].add(self.backend, samples, quant_step, band_shift);
+                        }
                     }
                 }
             }

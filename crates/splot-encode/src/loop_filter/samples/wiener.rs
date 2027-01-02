@@ -204,19 +204,26 @@ impl<T: CodecSample> Frames<'_, T> {
         let blocks = expand_bru_blocks(blocks, mask, sub, &mut active_blocks);
         let mut accumulators =
             core::array::from_fn::<_, 2, _>(|_| ChromaAccumulator::new(self.backend));
+        if !planes[0] && !planes[1] {
+            return Ok(accumulators.map(|mut accumulator| accumulator.take()));
+        }
         let [mut luma_rows, mut u_rows, mut v_rows] = [const { Vec::new() }; 3];
         let mut scratch = WienerNsChromaScratch::default();
         let mut cell_masks = Vec::new();
         for block in blocks {
             let chroma = [
-                self.window((PlaneId::U, block), CHROMA_RADIUS, &mut u_rows)?,
-                self.window((PlaneId::V, block), CHROMA_RADIUS, &mut v_rows)?,
+                planes[0]
+                    .then(|| self.window((PlaneId::U, block), CHROMA_RADIUS, &mut u_rows))
+                    .transpose()?,
+                planes[1]
+                    .then(|| self.window((PlaneId::V, block), CHROMA_RADIUS, &mut v_rows))
+                    .transpose()?,
             ];
             let luma = self.chroma_luma(block, (&mut luma_rows, &mut scratch))?;
             for (plane, window) in chroma.iter().enumerate() {
-                if !planes[plane] {
+                let Some(window) = window else {
                     continue;
-                }
+                };
                 for (y, row) in window.cell_rows::<CHROMA_SIDE>(block, sources[plane]) {
                     let has_lossless = lossless_cell_masks(
                         mask,

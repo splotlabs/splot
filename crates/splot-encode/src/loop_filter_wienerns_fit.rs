@@ -176,27 +176,13 @@ impl Search<'_> {
         let refs = self.lr_refs();
         let ref_slice = refs.plane(0);
         let set = pc_wiener_filter_set_index(self.qindex);
+        let allow_lossy = matches!(
+            self.kind,
+            crate::preset::FrameKind::Mid | crate::preset::FrameKind::Leaf
+        );
         let mut best: Option<(i128, WienerNsFrameFilterBank)> = None;
         for &count in counts {
-            let table = pc_wiener_subclass_table(usize::from(count), set)
-                .map_err(coding("PC-Wiener subclasses"))?;
-            let mut merged =
-                vec![
-                    WienerStats::new(stats.first().map_or(LUMA_COEFFS, WienerStats::len));
-                    usize::from(count)
-                ];
-            for (class, unit) in stats.iter().enumerate() {
-                if let Some(target) = table
-                    .get(class)
-                    .and_then(|&t| merged.get_mut(usize::from(t)))
-                {
-                    target.add(unit);
-                }
-            }
-            let allow_lossy = matches!(
-                self.kind,
-                crate::preset::FrameKind::Mid | crate::preset::FrameKind::Leaf
-            );
+            let merged = merge_subclass_stats(stats, count, set)?;
             let Some((cost, bank)) =
                 fit_multi_class(&merged, 0, ref_slice, view, self.lambda, allow_lossy)?
             else {
@@ -210,40 +196,21 @@ impl Search<'_> {
     }
 
     /// Fast 0-predicted pre-ranking of `counts` via `best_shape_class` + `bank_bits`
-    /// without running dictionary matching, sorted best-cost first.
+    /// without running dictionary matching, sorted best-cost first and keeping
+    /// each candidate's merged stats and fitted classes for dictionary refinement.
     pub(super) fn fit_classes_fast(
         &self,
         stats: &[WienerStats],
         counts: &[u8],
-    ) -> Result<Vec<(i128, u8)>> {
+    ) -> Result<Vec<FastClassFit>> {
         let view = &self.seq.filter;
         let refs = self.lr_refs();
         let ref_slice = refs.plane(0);
         let set = pc_wiener_filter_set_index(self.qindex);
-        let n_coeffs = stats.first().map_or(LUMA_COEFFS, WienerStats::len);
         let mut out = Vec::with_capacity(counts.len());
         for &count in counts {
-            let table = pc_wiener_subclass_table(usize::from(count), set)
-                .map_err(coding("PC-Wiener subclasses"))?;
-            let mut merged = vec![WienerStats::new(n_coeffs); usize::from(count)];
-            for (class, unit) in stats.iter().enumerate() {
-                if let Some(target) = table
-                    .get(class)
-                    .and_then(|&t| merged.get_mut(usize::from(t)))
-                {
-                    target.add(unit);
-                }
-            }
-            let mut classes = Vec::with_capacity(merged.len());
-            for s in &merged {
-                let cl = if s.samples == 0 {
-                    merged_class(0, &[0i16; MAX_GROUPS][..n_coeffs])?
-                } else {
-                    best_shape_class(s, 0, Some(self.lambda))?
-                        .unwrap_or(merged_class(0, &[0i16; MAX_GROUPS][..n_coeffs])?)
-                };
-                classes.push(cl);
-            }
+            let merged = merge_subclass_stats(stats, count, set)?;
+            let classes = initial_shape_classes(&merged, 0, self.lambda)?;
             let bank = bank_of(&classes)?;
             let distortion: i64 = merged
                 .iter()
@@ -256,13 +223,62 @@ impl Search<'_> {
                 self.lambda,
             );
             if cost < 0 {
-                out.push((cost, count));
+                out.push(FastClassFit {
+                    cost,
+                    count,
+                    merged,
+                    classes,
+                });
             }
         }
-        crate::sort_small_by_key(&mut out, |&(cost, count)| (cost, count));
+        crate::sort_small_by_key(&mut out, |entry| (entry.cost, entry.count));
         Ok(out)
     }
 }
+
+fn merge_subclass_stats(stats: &[WienerStats], count: u8, set: usize) -> Result<Vec<WienerStats>> {
+    let table = pc_wiener_subclass_table(usize::from(count), set)
+        .map_err(coding("PC-Wiener subclasses"))?;
+    let n_coeffs = stats.first().map_or(LUMA_COEFFS, WienerStats::len);
+    let mut merged = vec![WienerStats::new(n_coeffs); usize::from(count)];
+    for (class, unit) in stats.iter().enumerate() {
+        if let Some(target) = table
+            .get(class)
+            .and_then(|&t| merged.get_mut(usize::from(t)))
+        {
+            target.add(unit);
+        }
+    }
+    Ok(merged)
+}
+
+fn initial_shape_classes(
+    merged: &[WienerStats],
+    plane: usize,
+    lambda: Lambda,
+) -> Result<Vec<WienerNsFrameFilterClass>> {
+    let n_coeffs = merged.first().map_or(LUMA_COEFFS, WienerStats::len);
+    let mut classes = Vec::with_capacity(merged.len());
+    for stats in merged {
+        let class = if stats.samples == 0 {
+            merged_class(0, &[0i16; MAX_GROUPS][..n_coeffs])?
+        } else {
+            best_shape_class(stats, plane, lambda)?
+                .unwrap_or(merged_class(0, &[0i16; MAX_GROUPS][..n_coeffs])?)
+        };
+        classes.push(class);
+    }
+    Ok(classes)
+}
+
+pub(super) struct FastClassFit {
+    pub(super) cost: i128,
+    pub(super) count: u8,
+    pub(super) merged: Vec<WienerStats>,
+    pub(super) classes: Vec<WienerNsFrameFilterClass>,
+}
+
+const MAX_SHAPES: usize = 5;
 
 fn fit_one_class(
     stats: &WienerStats,
@@ -271,19 +287,34 @@ fn fit_one_class(
     view: &SequenceFilterConfig,
     lambda: Lambda,
 ) -> Result<Option<(i128, WienerNsFrameFilterBank)>> {
-    let Some(base) = best_shape_class(stats, plane, None)? else {
-        return Ok(None);
-    };
     let n_coeffs = stats.len();
+    if n_coeffs > MAX_GROUPS {
+        return Ok(None);
+    }
     let chroma = plane > 0;
     let shapes = shape_list(chroma);
+    let mut fitted: [Option<[i16; MAX_GROUPS]>; MAX_SHAPES] = [None; MAX_SHAPES];
+    let mut base: Option<(i64, [i16; MAX_GROUPS])> = None;
+    for (slot, &(subset, sym)) in fitted.iter_mut().zip(shapes) {
+        let Some(coeffs) = fit_shape(stats, chroma, subset, sym) else {
+            continue;
+        };
+        *slot = Some(coeffs);
+        let d = predicted_delta(stats, &coeffs[..n_coeffs]);
+        if d < 0 && base.is_none_or(|(bd, _)| d < bd) {
+            base = Some((d, coeffs));
+        }
+    }
+    let Some((_, base_coeffs)) = base else {
+        return Ok(None);
+    };
     let counts = wiener_group_counts(plane, 1, refs.0, view.lr_pc_wiener_disabled);
     let total_dict = counts[0] + counts[1] + counts[2];
     let mut cand_indices = vec![0usize];
     let mut dict_by_l1: Vec<(i32, usize)> = (1..total_dict)
         .filter_map(|m| {
             let dc = dict_entry_coeffs(plane, m, 1, counts[1], refs.1, &[], n_coeffs)?;
-            let l1: i32 = base.coeffs[..n_coeffs]
+            let l1: i32 = base_coeffs[..n_coeffs]
                 .iter()
                 .zip(&dc[..n_coeffs])
                 .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
@@ -295,8 +326,8 @@ fn fit_one_class(
     cand_indices.extend(dict_by_l1.iter().take(4).map(|&(_, m)| m));
 
     let mut best: Option<(i128, WienerNsFrameFilterClass)> = None;
-    for &(subset, sym) in shapes {
-        let Some(raw) = fit_shape(stats, chroma, subset, sym) else {
+    for (&(subset, sym), raw) in shapes.iter().zip(fitted) {
+        let Some(raw) = raw else {
             continue;
         };
         let groups = tap_groups(n_coeffs, chroma, subset, sym);
@@ -357,23 +388,17 @@ fn fit_one_class(
         .transpose()
 }
 
-pub(super) fn fit_multi_class(
+pub(super) fn match_multi_class(
     merged: &[WienerStats],
+    classes: &mut [WienerNsFrameFilterClass],
     plane: usize,
     refs: (usize, &[Option<&[i16]>]),
     view: &SequenceFilterConfig,
     lambda: Lambda,
     allow_lossy: bool,
 ) -> Result<Option<(i128, WienerNsFrameFilterBank)>> {
-    let n_coeffs = merged.first().map_or(LUMA_COEFFS, WienerStats::len);
-    let mut classes = Vec::with_capacity(merged.len());
-    for stats in merged {
-        let class = best_shape_class(stats, plane, Some(lambda))?
-            .unwrap_or(merged_class(0, &[0i16; MAX_GROUPS][..n_coeffs])?);
-        classes.push(class);
-    }
-    match_bank(merged, &mut classes, plane, refs, view, lambda, allow_lossy)?;
-    let bank = bank_of(&classes)?;
+    match_bank(merged, classes, plane, refs, view, lambda, allow_lossy)?;
+    let bank = bank_of(classes)?;
     let distortion: i64 = merged
         .iter()
         .zip(&bank.classes)
@@ -385,6 +410,18 @@ pub(super) fn fit_multi_class(
         lambda,
     );
     Ok((cost < 0).then_some((cost, bank)))
+}
+
+pub(super) fn fit_multi_class(
+    merged: &[WienerStats],
+    plane: usize,
+    refs: (usize, &[Option<&[i16]>]),
+    view: &SequenceFilterConfig,
+    lambda: Lambda,
+    allow_lossy: bool,
+) -> Result<Option<(i128, WienerNsFrameFilterBank)>> {
+    let mut classes = initial_shape_classes(merged, plane, lambda)?;
+    match_multi_class(merged, &mut classes, plane, refs, view, lambda, allow_lossy)
 }
 
 /// Optimizes `match_index`, `merged`, and RD-refined coefficients for every
@@ -647,7 +684,7 @@ fn fit_shape(
 fn best_shape_class(
     stats: &WienerStats,
     plane: usize,
-    lambda: Option<Lambda>,
+    lambda: Lambda,
 ) -> Result<Option<WienerNsFrameFilterClass>> {
     let chroma = plane > 0;
     let coeff_len = stats.len();
@@ -662,30 +699,26 @@ fn best_shape_class(
             continue;
         };
         let d = predicted_delta(stats, &coeffs[..coeff_len]);
-        let score = if let Some(lambda) = lambda {
-            let mut bits = ((subset + 1).min(num_subsets - 1)) as u32 + 1;
-            if chroma && subset > 0 {
-                bits += 1;
+        let mut bits = ((subset + 1).min(num_subsets - 1)) as u32 + 1;
+        if chroma && subset > 0 {
+            bits += 1;
+        }
+        let mut j = 0;
+        while j < coeff_len {
+            if wiener_ns_tap_present(chroma, subset, j) {
+                let (min, max) = wiener_ns_coeff_range(chroma, j).unwrap_or((0, 0));
+                let k = u32::from(WIENER_NS_TAPS_K[pi][j]);
+                bits += subexp_bits(
+                    (i32::from(min), i32::from(max) + 1),
+                    0,
+                    k.saturating_sub(3),
+                    i32::from(coeffs[j]),
+                );
             }
-            let mut j = 0;
-            while j < coeff_len {
-                if wiener_ns_tap_present(chroma, subset, j) {
-                    let (min, max) = wiener_ns_coeff_range(chroma, j).unwrap_or((0, 0));
-                    let k = u32::from(WIENER_NS_TAPS_K[pi][j]);
-                    bits += subexp_bits(
-                        (i32::from(min), i32::from(max) + 1),
-                        0,
-                        k.saturating_sub(3),
-                        i32::from(coeffs[j]),
-                    );
-                }
-                let paired = chroma && j >= CHROMA_SHORT && sym;
-                j += 1 + usize::from(paired);
-            }
-            rd(d, Bits::whole(bits), lambda)
-        } else {
-            i128::from(d)
-        };
+            let paired = chroma && j >= CHROMA_SHORT && sym;
+            j += 1 + usize::from(paired);
+        }
+        let score = rd(d, Bits::whole(bits), lambda);
         if score < 0 && best.as_ref().is_none_or(|(bd, _)| score < *bd) {
             best = Some((score, class_of(subset, sym, &coeffs[..coeff_len])?));
         }

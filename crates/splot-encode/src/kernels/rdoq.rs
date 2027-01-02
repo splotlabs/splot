@@ -353,10 +353,9 @@ impl RdoqScratch {
     ) -> Result<ParityBuffers<'_>, KernelError> {
         let (width, height) = (1 << block.log2_width, 1 << block.log2_height);
         if let Some(grids) = &mut self.grids {
-            for grid in grids.iter_mut() {
-                grid.reset(width, height, block.tx_type)
-                    .map_err(|_| shape_error(block))?;
-            }
+            grids[0]
+                .reset(width, height, block.tx_type)
+                .map_err(|_| shape_error(block))?;
         } else {
             self.grids = Some(Box::new([level_grid(block)?, level_grid(block)?]));
         }
@@ -1115,9 +1114,8 @@ fn hide_parity_with_scratch<R: CoeffRates + ?Sized>(
         scan_inv[usize::from(p)] = c as u16;
     }
 
-    work_grid.set_hidden(true);
     full_grid.set_hidden(true);
-    let mut work_walk = Walk::new(block, work_grid);
+    let mut work_walk = Walk::deferred(block, work_grid, scan);
     let mut full_walk = Walk::new(block, full_grid);
     let orig_end_rate = rates.eob(block, end);
     let orig_type_cost = policy.cost_for_eob(end).unwrap_or(0);
@@ -1128,16 +1126,15 @@ fn hide_parity_with_scratch<R: CoeffRates + ?Sized>(
         let lvl = levels[pos];
         let abs_l = lvl.unsigned_abs();
         let neg = lvl < 0 || (lvl == 0 && coeffs[pos] < 0);
-        orig_hr[c] = work_walk.hr_level_avg;
-        let costs = work_walk.costs(rates, c, c + 1 == end, abs_l + 1, None, neg);
-        let (rate, next_hr) = costs.rate(abs_l, work_walk.hr_level_avg);
+        orig_hr[c] = full_walk.hr_level_avg;
+        let costs = full_walk.costs(rates, c, c + 1 == end, abs_l + 1, None, neg);
+        let (rate, next_hr) = costs.rate(abs_l, full_walk.hr_level_avg);
         let dq = dequant_coefficient(lvl, block.q2(pos), block.dq_denom, block.bit_depth);
         let (err, _) = coeff_err_q16(coeffs[pos], dq);
         orig_rate[c] = rate;
         orig_d[c] = err;
         orig_bits += u64::from(rate);
         orig_w_err_q16 += weighted_err_q16(block, pos, err);
-        work_walk.commit(pos, abs_l, &costs, next_hr);
         full_walk.commit(pos, abs_l, &costs, next_hr);
     }
     let orig_total_j = orig_w_err_q16 + lambda * i128::from(orig_bits + u64::from(orig_type_cost));
@@ -1513,12 +1510,22 @@ impl<'b> Walk<'b> {
     /// The walk of `block` over its zero grid `levels`.
     fn new(block: &'b RdoqBlock<'b>, levels: &'b mut CoeffLevels) -> Self {
         levels.touch_rows((1 << block.log2_height) - 1);
+        let scan = levels.scan();
+        Self::deferred(block, levels, scan)
+    }
+
+    /// A walk whose grid will be [`Self::reset`] before any read.
+    fn deferred(
+        block: &'b RdoqBlock<'b>,
+        levels: &'b mut CoeffLevels,
+        scan: &'static [u16],
+    ) -> Self {
         Self {
             block,
             width: 1 << block.log2_width,
             #[cfg(test)]
             height: 1 << block.log2_height,
-            scan: levels.scan(),
+            scan,
             levels,
             #[cfg(test)]
             chosen: vec![0; 1 << (block.log2_width + block.log2_height)],
@@ -1535,6 +1542,7 @@ impl<'b> Walk<'b> {
     ) -> crate::encoder_syntax::Result<()> {
         self.levels.reset(width, height, tx_type)?;
         self.levels.touch_rows(height - 1);
+        self.scan = self.levels.scan();
         #[cfg(test)]
         self.chosen.fill(0);
         self.hr_level_avg = 0;

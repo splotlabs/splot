@@ -1117,18 +1117,9 @@ impl<'a> Walk<'a> {
                     if needs_pred {
                         self.syntax.predict(v_index)?;
                     }
-                    let [u_decision, v_decision] = self.code_chroma_pair(coder, [&tx, &v])?;
+                    let ([u_decision, v_decision], [u_eob, v_eob]) =
+                        self.code_chroma_pair(coder, [&tx, &v])?;
                     blocks[index].cctx = u_decision.cctx;
-                    let u_eob = if u_decision.levels.is_empty() {
-                        0
-                    } else {
-                        coeffs::eob(self.syntax.samples.backend(), &tx, &u_decision.levels)?
-                    };
-                    let v_eob = if v_decision.levels.is_empty() {
-                        0
-                    } else {
-                        coeffs::eob(self.syntax.samples.backend(), &v, &v_decision.levels)?
-                    };
                     block_eobs[index] = u_eob;
                     block_eobs[v_index] = v_eob;
                     let pair = [u_decision.levels.as_slice(), &v_decision.levels];
@@ -1414,17 +1405,8 @@ impl<'a> Walk<'a> {
             if let Some(v_index) = chroma_partner(blocks, &tx) {
                 let mut v = blocks[v_index];
                 v.tx_type = tx.tx_type;
-                let [u_decision, v_decision] = self.code_chroma_pair(coder, [&tx, &v])?;
-                let u_eob = if u_decision.levels.is_empty() {
-                    0
-                } else {
-                    coeffs::eob(self.syntax.samples.backend(), &tx, &u_decision.levels)?
-                };
-                let v_eob = if v_decision.levels.is_empty() {
-                    0
-                } else {
-                    coeffs::eob(self.syntax.samples.backend(), &v, &v_decision.levels)?
-                };
+                let ([u_decision, v_decision], [u_eob, v_eob]) =
+                    self.code_chroma_pair(coder, [&tx, &v])?;
                 (blocks[index].tx_type, blocks[index].ist, blocks[index].cctx) =
                     (u_decision.tx_type, u_decision.ist, u_decision.cctx);
                 (blocks[v_index].tx_type, blocks[v_index].ist) =
@@ -1498,35 +1480,47 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// The decisions of U block `u` and V block `v` of one position; a CCTX
-    /// the decoder would not read for the final U levels is recoded without.
+    /// The decisions and EOBs of U block `u` and V block `v` of one position;
+    /// a CCTX the decoder would not read for the final U levels is recoded
+    /// without.
     fn code_chroma_pair(
         &mut self,
         coder: &mut dyn ResidualCoder,
         [u, v]: [&TransformBlock; 2],
-    ) -> Result<[TransformDecision; 2]> {
+    ) -> Result<([TransformDecision; 2], [usize; 2])> {
         let mut decisions = coder.code_chroma_pair(self.syntax, [u, v])?;
-        let [u_decision, v_decision] = &decisions;
-        if u_decision.tx_type != u.tx_type || v_decision.tx_type != v.tx_type {
+        if decisions[0].tx_type != u.tx_type || decisions[1].tx_type != v.tx_type {
             return Err(TileWriterError::Unsupported(
                 "chroma transform type other than the planned one",
             ));
         }
+        let backend = self.syntax.samples.backend();
+        let eob_of = |tx: &TransformBlock, levels: &[i32]| -> Result<usize> {
+            if levels.is_empty() {
+                Ok(0)
+            } else {
+                coeffs::eob(backend, tx, levels)
+            }
+        };
         let coded = TransformBlock {
-            cctx: u_decision.cctx,
+            cctx: decisions[0].cctx,
             ..*u
         };
-        if coded.cctx != 0
-            && !self.syntax.cctx_coded(
-                &coded,
-                coeffs::eob(self.syntax.samples.backend(), &coded, &u_decision.levels)?,
-            )
-        {
-            for (tx, d) in [u, v].into_iter().zip(&mut decisions) {
+        let mut eobs = [eob_of(&coded, &decisions[0].levels)?, 0];
+        if coded.cctx != 0 && !self.syntax.cctx_coded(&coded, eobs[0]) {
+            for ((tx, d), eob) in [u, v].into_iter().zip(&mut decisions).zip(&mut eobs) {
                 (d.tx_type, d.ist, d.cctx) = code_as_into(self.syntax, coder, tx, &mut d.levels)?;
+                let known = coder.take_last_eob();
+                *eob = if d.levels.is_empty() {
+                    0
+                } else {
+                    coeffs::known_eob(backend, tx, &d.levels, known)?
+                };
             }
+        } else {
+            eobs[1] = eob_of(v, &decisions[1].levels)?;
         }
-        Ok(decisions)
+        Ok((decisions, eobs))
     }
 
     /// Codes luma with a signaled or inferred type and chroma with the planned type.

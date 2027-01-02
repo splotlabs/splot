@@ -668,7 +668,8 @@ fn prepare_qm_scratch<'s>(
 
 /// TCQ-quantizes `coeffs` (adjusted, row-major) into the coded `levels` of a
 /// luma block of class 2D, whose `dq_denom` is the TCQ `dqDenom`; returns `eob` and
-/// [`Coded`], `None` when `lambda_q8` is 0 or no coefficient can have a level.
+/// [`Coded`], `None` when `lambda_q8` is 0 or no coefficient can have a level
+/// (leaving `levels` untouched when `eob == 0`).
 ///
 /// # Errors
 /// Returns [`KernelError::InvalidTransformShape`] for an adjusted side outside
@@ -704,7 +705,6 @@ pub(crate) fn tcq(
         }
     }
     let full_n = scan.len();
-    levels.fill(0);
     let (end, zero_dist) = trellis_prefix(backend, block, coeffs, scan);
     if end == 0 {
         return Ok((0, None));
@@ -774,6 +774,7 @@ pub(crate) fn tcq(
     if zero_cost <= best {
         return Ok(zero);
     }
+    levels.fill(0);
     let (mut eob, mut distortion, mut w_distortion) = (end, 0i64, 0i64);
     for (c, ((picks, magnitudes, deltas), &pos)) in steps.iter().zip(scan).enumerate() {
         let pick = picks[state];
