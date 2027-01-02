@@ -13,7 +13,7 @@ use super::source::{LumaRect, luma};
 use super::{NO_SOURCE, Result, Samples, Strided, TileSamples, dims, front, rule};
 use crate::encoder_syntax::MotionVector;
 use crate::frame::by_depth;
-use crate::intrabc::morph::{MorphCandidate, MorphSample, morph_template_fit};
+use crate::intrabc::morph::{MorphCandidate, morph_template_fit};
 use crate::intrabc::{BvSearch, IntrabcSample, approx_bvd_bits, copy_cost, step_search};
 use crate::kernels::kernels;
 use crate::rd::{Bits, Lambda, RdCost};
@@ -35,7 +35,7 @@ const NEIGHBOURS: [[i32; 2]; 8] = [
     [1, 1],
 ];
 
-impl<T: ReconSample + IntrabcSample + MorphSample> TileSamples<T> {
+impl<T: ReconSample + IntrabcSample> TileSamples<T> {
     /// [`BvSearch::search`] for the luma `rect`, by the squared error alone or
     /// with the rate against the reference vectors of `price`.
     pub(crate) fn bv_search(
@@ -192,6 +192,7 @@ impl<T: ReconSample + IntrabcSample + MorphSample> TileSamples<T> {
             None
         };
         Ok(morph_template_fit(
+            Some(self.backend),
             (recon, recon_stride, pw, ph),
             (src, src_stride),
             rect,
