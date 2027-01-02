@@ -151,7 +151,7 @@ preset_table! {
                                [  255,     6,     6,     6,     6,     2,     2,     2,     2,     0,     0]]),
         "Search each superblock with quick trials first, then test only the partition shapes that cost at most this many percent more than the best shape of their block. Zero disables this pass."
         guide_margin:          frames([
-                               [   50,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [  100,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
                                [   50,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
                                [   15,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
                                [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0]]),
@@ -415,7 +415,7 @@ preset_table! {
         "Refine all eligible compound predictions. Requires opfl."
         opfl_refine_all:       [false, false, false, false, false, false, false, false, false, false, false],
         "Choose per-frame optical flow refinement type (none, switchable, or all)."
-        opfl_refine_choose:    [ true,  true,  true,  true,  true,  true, false, false, false, false, false],
+        opfl_refine_choose:    [false, false, false, false, false, false, false, false, false, false, false],
         "Score use_optflow in the compound shortlist and compare compound types against it on REFINE_SWITCHABLE frames. Requires opfl or opfl_refine_choose."
         optflow_typed_rank:    [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Allow decoder-side motion vector refinement."

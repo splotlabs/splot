@@ -349,7 +349,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
         ),
         (0, 8, 4, 2, 1, 6)
     );
-    assert_eq!(p0.guide_margin, Levels::by_frame([50, 50, 15, 0]));
+    assert_eq!(p0.guide_margin, Levels::by_frame([100, 50, 15, 0]));
     assert_eq!(p0.intra_modes, Levels::by_frame([13, 13, 12, 12]));
     assert_eq!(p0.full_trials, Levels::by_frame([6, 4, 4, 4]));
     assert_eq!(
@@ -1054,7 +1054,7 @@ fn rejects_out_of_range_preset() {
 #[test]
 fn screen_presets_keep_explicit_opfl_policy() {
     for (i, row) in PRESETS.iter().enumerate() {
-        assert_eq!(row.opfl_refine_choose, i <= 5, "natural p{i}");
+        assert!(!row.opfl_refine_choose, "natural p{i}");
     }
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
         assert!(!row.opfl_refine_all, "p{i}");
@@ -1087,12 +1087,15 @@ fn opfl_overrides_precede_default_opfl_refine_choose() {
         cfg.resolve().unwrap()
     };
 
-    for (preset, class) in [
-        (0, ContentClass::Natural),
-        (4, ContentClass::Natural),
-        (3, ContentClass::Screen),
+    for (preset, class, off_overrides) in [
+        (3, ContentClass::Screen, &[("opfl", "false")][..]),
+        (
+            6,
+            ContentClass::Screen,
+            &[("opfl", "false"), ("tip_refinemv", "false")][..],
+        ),
     ] {
-        let off = resolve(preset, class, &[("opfl", "false")]);
+        let off = resolve(preset, class, off_overrides);
         assert!(!off.normal.params.opfl_refine_choose);
         assert_eq!(mode(&off.normal.params), REFINE_NONE);
         assert_eq!(off.normal.origin(opfl_choose, ctx), PresetOrigin::Explicit);
@@ -1103,19 +1106,21 @@ fn opfl_overrides_precede_default_opfl_refine_choose() {
         assert_eq!(all.normal.origin(opfl_choose, ctx), PresetOrigin::Explicit);
     }
 
-    for order in [
-        &[("opfl", "false"), ("opfl_refine_choose", "true")][..],
-        &[("opfl_refine_choose", "true"), ("opfl", "false")],
-    ] {
-        let keep_choose = resolve(4, ContentClass::Natural, order);
-        assert!(keep_choose.normal.params.opfl_refine_choose);
-        assert_eq!(mode(&keep_choose.normal.params), REFINE_SWITCHABLE);
+    for (preset, class) in [(4, ContentClass::Natural), (3, ContentClass::Screen)] {
+        for order in [
+            &[("opfl", "false"), ("opfl_refine_choose", "true")][..],
+            &[("opfl_refine_choose", "true"), ("opfl", "false")],
+        ] {
+            let keep_choose = resolve(preset, class, order);
+            assert!(keep_choose.normal.params.opfl_refine_choose);
+            assert_eq!(mode(&keep_choose.normal.params), REFINE_SWITCHABLE);
+        }
+        let all_with_choose = resolve(
+            preset,
+            class,
+            &[("opfl_refine_all", "true"), ("opfl_refine_choose", "true")],
+        );
+        assert!(all_with_choose.normal.params.opfl_refine_choose);
+        assert_eq!(mode(&all_with_choose.normal.params), REFINE_SWITCHABLE);
     }
-    let all_with_choose = resolve(
-        4,
-        ContentClass::Natural,
-        &[("opfl_refine_all", "true"), ("opfl_refine_choose", "true")],
-    );
-    assert!(all_with_choose.normal.params.opfl_refine_choose);
-    assert_eq!(mode(&all_with_choose.normal.params), REFINE_SWITCHABLE);
 }
