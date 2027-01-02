@@ -1167,10 +1167,17 @@ fn inter_shortlist(
         .min_by_key(|c| c.cost)
         && let Some(InterPrediction::Single(single)) = top_single.choice.inter_pred()
     {
-        for (pred, satd) in
-            eval_fast_interintra(syntax, inputs, leaf, lambda, single, top_single.satd)?
-                .into_iter()
-                .flatten()
+        for (pred, satd) in eval_fast_interintra(
+            syntax,
+            inputs,
+            leaf,
+            lambda,
+            single,
+            top_single.satd,
+            coder.allow_screen_content_tools || coder.intrabc.is_some(),
+        )?
+        .into_iter()
+        .flatten()
         {
             Slots::push_inter(
                 &mut slots.best_new,
@@ -1371,7 +1378,10 @@ fn inter_shortlist(
         );
     }
 
-    if inputs.preset.interp_filter_search > 0 && fast_me < 3 && !screen_tools {
+    if inputs.preset.interp_filter_search > 0
+        && fast_me < 3
+        && !(inputs.preset.palette || coder.allow_screen_content_tools || coder.intrabc.is_some())
+    {
         let top_before = slots.best_inter().map(|b| b.choice);
         for slot in [
             &mut slots.best_mvp,

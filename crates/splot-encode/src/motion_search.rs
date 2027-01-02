@@ -196,7 +196,8 @@ impl MotionSearch {
         let fast_md = preset.fast_md.at(context);
         let build_coarse = fast_me == 0;
         let visible = source.visible_luma()?;
-        let base_pad = if fast_me >= 3 && !(preset.palette && preset.fsc) {
+        let screen_hash = preset.palette || preset.integer_mv;
+        let base_pad = if fast_me >= 3 && !screen_hash {
             usize::try_from(range + 8).unwrap_or(EDGE).min(EDGE)
         } else {
             EDGE
@@ -231,7 +232,7 @@ impl MotionSearch {
             ByDepth::Ten(_) => BitDepth::Ten,
         };
         let mv_step = syntax.mv_step().unsigned_abs();
-        let wants_hash = (preset.palette && preset.fsc)
+        let wants_hash = screen_hash
             && screen_map
                 .as_ref()
                 .is_none_or(|m| m.class != crate::screen::FrameScreenClass::Natural);

@@ -620,7 +620,9 @@ fn write_fast_node(
     if walk.syntax.inter_frame()
         && !is_chroma_sdp
         && partition != Partition::None
-        && (state.inputs.preset.palette || state.inputs.preset.fsc)
+        && (state.inputs.preset.palette
+            || state.coder.allow_screen_content_tools
+            || state.coder.intrabc.is_some())
         && let Ok((nw, nh)) = node.dimensions()
         && nw == nh
         && nw <= 64
@@ -1044,7 +1046,8 @@ fn choose_inter_leaf_inner(
     motion: &MotionSearch,
     mut trials: Option<&mut Vec<LeafChoice>>,
 ) -> crate::tile_writer::Result<LeafChoice> {
-    let screen_tools = inputs.preset.palette || inputs.preset.fsc || coder.intrabc.is_some();
+    let screen_tools =
+        inputs.preset.palette || coder.allow_screen_content_tools || coder.intrabc.is_some();
     let (_, _, w, h) = rect;
     let rate_scale = crate::kernels::satd_tile(w, h);
     let area = (w * h) as u64;
@@ -1411,10 +1414,17 @@ fn choose_inter_leaf_inner(
     if let Some((_, best_satd, _, best_choice)) = best
         && let Some(InterPrediction::Single(single)) = best_choice.inter_pred()
     {
-        for (pred, satd) in
-            compound::eval_fast_interintra(syntax, inputs, leaf, lambda, single, best_satd)?
-                .into_iter()
-                .flatten()
+        for (pred, satd) in compound::eval_fast_interintra(
+            syntax,
+            inputs,
+            leaf,
+            lambda,
+            single,
+            best_satd,
+            coder.allow_screen_content_tools || coder.intrabc.is_some(),
+        )?
+        .into_iter()
+        .flatten()
         {
             consider(
                 (&mut best, &mut ranked),

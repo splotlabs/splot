@@ -345,9 +345,13 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.ext_four_way_margin,
             p0.sdp_chroma_search,
             p0.extended_sdp,
+            p0.compound_candidates,
         ),
-        (0, 8, 4, 2, 1)
+        (0, 8, 4, 2, 1, 6)
     );
+    assert_eq!(p0.guide_margin, Levels::by_frame([50, 50, 15, 0]));
+    assert_eq!(p0.intra_modes, Levels::by_frame([13, 13, 12, 12]));
+    assert_eq!(p0.full_trials, Levels::by_frame([6, 4, 4, 4]));
     assert_eq!(
         (p0.cfl_zero_alpha, p0.mhccp, p0.dip, p0.dip_trials),
         (true, true, true, 4)
@@ -1049,6 +1053,9 @@ fn rejects_out_of_range_preset() {
 /// silently inheriting `PRESETS[3]` or `PRESETS[9]`.
 #[test]
 fn screen_presets_keep_explicit_opfl_policy() {
+    for (i, row) in PRESETS.iter().enumerate() {
+        assert_eq!(row.opfl_refine_choose, i <= 5, "natural p{i}");
+    }
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
         assert!(!row.opfl_refine_all, "p{i}");
         assert_eq!(row.opfl_refine_choose, i < 7, "p{i}");
