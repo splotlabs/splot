@@ -269,14 +269,17 @@ impl Lookahead {
         let regions = if self.bawp {
             let luma_size = frame.plane_sizes()[0];
             let quarter = pyramid.level(2);
-            let luma = encode_simd!(self.backend, simd => region_sums(simd, quarter, luma_size));
-            let mad = if self.detailed_bawp {
-                region_mads(quarter, luma_size, &luma)
-            } else {
-                Vec::new()
-            };
+            let (luma, mad) = encode_simd!(self.backend, simd => {
+                let luma = region_sums(simd, quarter, luma_size);
+                let mad = if self.detailed_bawp {
+                    region_mads(simd, quarter, luma_size, &luma)
+                } else {
+                    Vec::new()
+                };
+                (luma, mad)
+            });
             let uv = if self.detailed_bawp {
-                region_uv_means(frame)
+                region_uv_means(self.backend, frame)
             } else {
                 Vec::new()
             };
@@ -425,89 +428,114 @@ impl Lookahead {
         let mut moving = 0usize;
         let mut int_sad_sum = 0u64;
         let mut half_sad_sum = 0u64;
-        for idx in (0..total).step_by(step) {
-            if cur_a.intra.get(idx).copied().unwrap_or(0) == 0 {
-                continue;
-            }
-            let (col, row) = (idx % self.cols, idx / self.cols);
-            let (fx, fy) = (
-                (col * (BLOCK << self.shift)) as i32,
-                (row * (BLOCK << self.shift)) as i32,
-            );
-            let Some(src) = cur_full.block(fx, fy, BLOCK, BLOCK) else {
-                continue;
-            };
-            let zero_sad = prev_full.block(fx, fy, BLOCK, BLOCK).map_or(u32::MAX, |p| {
-                block_sad_u8((src, cur_full.stride), (p, prev_full.stride))
-            });
-            if zero_sad == 0 {
-                continue;
-            }
-            let mut seed = motion.and_then(|m| m.get(idx)).map_or((0i32, 0i32), |b| {
-                (b.mv.0 << self.shift, b.mv.1 << self.shift)
-            });
-            if motion.is_none()
-                && let (Some(cl), Some(pl)) = (cur_lvl, prev_lvl)
-                && let (Some(cs), Some(win)) = (
-                    cl.block((col * BLOCK) as i32, (row * BLOCK) as i32, BLOCK, BLOCK),
-                    pl.block(
-                        (col * BLOCK) as i32 - 4,
-                        (row * BLOCK) as i32 - 4,
-                        BLOCK + 8,
-                        BLOCK + 8,
-                    ),
-                )
-            {
-                let mut best = (u32::MAX, 0i32, 0i32);
-                for dy in -4..=4 {
-                    for dx in -4..=4 {
-                        let off = ((dy + 4) as usize) * pl.stride + (dx + 4) as usize;
-                        let s = block_sad_u8((cs, cl.stride), (&win[off..], pl.stride));
-                        if s < best.0 {
-                            best = (s, dx, dy);
+        encode_simd!(self.backend, simd => {
+            for idx in (0..total).step_by(step) {
+                if cur_a.intra.get(idx).copied().unwrap_or(0) == 0 {
+                    continue;
+                }
+                let (col, row) = (idx % self.cols, idx / self.cols);
+                let (fx, fy) = (
+                    (col * (BLOCK << self.shift)) as i32,
+                    (row * (BLOCK << self.shift)) as i32,
+                );
+                let Some(src) = cur_full.block(fx, fy, BLOCK, BLOCK) else {
+                    continue;
+                };
+                let zero_sad = prev_full.block(fx, fy, BLOCK, BLOCK).map_or(u32::MAX, |p| {
+                    block_sads(simd, (src, cur_full.stride), (p, prev_full.stride), [0])[0]
+                });
+                if zero_sad == 0 {
+                    continue;
+                }
+                let mut seed = motion.and_then(|m| m.get(idx)).map_or((0i32, 0i32), |b| {
+                    (b.mv.0 << self.shift, b.mv.1 << self.shift)
+                });
+                if motion.is_none()
+                    && let (Some(cl), Some(pl)) = (cur_lvl, prev_lvl)
+                    && let (Some(cs), Some(win)) = (
+                        cl.block((col * BLOCK) as i32, (row * BLOCK) as i32, BLOCK, BLOCK),
+                        pl.block(
+                            (col * BLOCK) as i32 - 4,
+                            (row * BLOCK) as i32 - 4,
+                            BLOCK + 8,
+                            BLOCK + 8,
+                        ),
+                    )
+                {
+                    let mut best = (u32::MAX, 0i32, 0i32);
+                    for dy in -4..=4 {
+                        let off = ((dy + 4) as usize) * pl.stride;
+                        let sads = nine_sads(simd, (cs, cl.stride), (&win[off..], pl.stride));
+                        update_best_mv(&mut best, -4, dy, &sads);
+                    }
+                    seed = (best.1 << self.shift, best.2 << self.shift);
+                }
+                let mut best_int = (zero_sad, 0i32, 0i32);
+                let r = 1i32 << self.shift.saturating_sub(1);
+                for dy in seed.1 - r..=seed.1 + r {
+                    if r == 1
+                        && let Some(p) = prev_full.block(fx + seed.0 - 1, fy + dy, BLOCK + 2, BLOCK)
+                    {
+                        let sads = block_sads(
+                            simd,
+                            (src, cur_full.stride),
+                            (p, prev_full.stride),
+                            [0, 1, 2],
+                        );
+                        update_best_mv(&mut best_int, seed.0 - 1, dy, &sads);
+                    } else if r == 2
+                        && let Some(p) = prev_full.block(fx + seed.0 - 2, fy + dy, BLOCK + 4, BLOCK)
+                    {
+                        let sads = block_sads(
+                            simd,
+                            (src, cur_full.stride),
+                            (p, prev_full.stride),
+                            [0, 1, 2, 3, 4],
+                        );
+                        update_best_mv(&mut best_int, seed.0 - 2, dy, &sads);
+                    } else {
+                        for dx in seed.0 - r..=seed.0 + r {
+                            if let Some(p) = prev_full.block(fx + dx, fy + dy, BLOCK, BLOCK) {
+                                let sads = block_sads(
+                                    simd,
+                                    (src, cur_full.stride),
+                                    (p, prev_full.stride),
+                                    [0],
+                                );
+                                update_best_mv(&mut best_int, dx, dy, &sads);
+                            }
                         }
                     }
                 }
-                seed = (best.1 << self.shift, best.2 << self.shift);
-            }
-            let mut best_int = (zero_sad, 0i32, 0i32);
-            let r = 1i32 << self.shift.saturating_sub(1);
-            for dy in seed.1 - r..=seed.1 + r {
-                for dx in seed.0 - r..=seed.0 + r {
-                    if let Some(p) = prev_full.block(fx + dx, fy + dy, BLOCK, BLOCK) {
-                        let s = block_sad_u8((src, cur_full.stride), (p, prev_full.stride));
-                        if s < best_int.0 {
-                            best_int = (s, dx, dy);
+                let mut best_half = best_int.0;
+                for hy in -1..=1 {
+                    for hx in -1..=1 {
+                        if hx == 0 && hy == 0 {
+                            continue;
                         }
+                        let (ax, ay) = (
+                            best_int.1 - i32::from(hx < 0),
+                            best_int.2 - i32::from(hy < 0),
+                        );
+                        let Some(p) = prev_full.block(fx + ax, fy + ay, BLOCK + 1, BLOCK + 1)
+                        else {
+                            continue;
+                        };
+                        let s = halfpel_sad_u8(
+                            simd,
+                            (src, cur_full.stride),
+                            (p, prev_full.stride),
+                            hx != 0,
+                            hy != 0,
+                        );
+                        best_half = best_half.min(s);
                     }
                 }
+                moving += 1;
+                int_sad_sum += u64::from(best_int.0);
+                half_sad_sum += u64::from(best_half);
             }
-            let mut best_half = best_int.0;
-            for hy in -1..=1 {
-                for hx in -1..=1 {
-                    if hx == 0 && hy == 0 {
-                        continue;
-                    }
-                    let (ax, ay) = (
-                        best_int.1 - i32::from(hx < 0),
-                        best_int.2 - i32::from(hy < 0),
-                    );
-                    let Some(p) = prev_full.block(fx + ax, fy + ay, BLOCK + 1, BLOCK + 1) else {
-                        continue;
-                    };
-                    let s = halfpel_sad_u8(
-                        (src, cur_full.stride),
-                        (p, prev_full.stride),
-                        hx != 0,
-                        hy != 0,
-                    );
-                    best_half = best_half.min(s);
-                }
-            }
-            moving += 1;
-            int_sad_sum += u64::from(best_int.0);
-            half_sad_sum += u64::from(best_half);
-        }
+        });
         moving >= 8 && int_sad_sum > 0 && half_sad_sum * 100 < int_sad_sum * 75
     }
 
@@ -923,26 +951,30 @@ impl Lookahead {
         if blocks.len() != self.cols * self.rows || blocks.is_empty() {
             return false;
         }
-        monotonic_regions(
-            blocks.len(),
-            55,
-            100,
-            blocks.iter().enumerate().map(|(idx, bm)| {
+        let (mut up, mut down) = (0usize, 0usize);
+        encode_simd!(self.backend, simd => {
+            for (idx, bm) in blocks.iter().enumerate() {
                 let x = ((idx % self.cols) * BLOCK) as i32;
                 let y = ((idx / self.cols) * BLOCK) as i32;
                 let (Some(cur_blk), Some(ref_blk)) = (
                     cur_p.block(x, y, BLOCK, BLOCK),
                     ref_p.block(x + bm.mv.0, y + bm.mv.1, BLOCK, BLOCK),
                 ) else {
-                    return (false, false);
+                    continue;
                 };
-                let cur_sum = block8_sum(cur_blk, cur_p.stride);
-                let ref_sum = block8_sum(ref_blk, ref_p.stride);
+                let cur_sum = block8_sum(simd, cur_blk, cur_p.stride);
+                let ref_sum = block8_sum(simd, ref_blk, ref_p.stride);
                 let diff = cur_sum.abs_diff(ref_sum);
-                let big = diff >= 128 && u64::from(diff) * 200 > u64::from(cur_sum.max(ref_sum));
-                (big, cur_sum > ref_sum)
-            }),
-        )
+                if diff >= 128 && u64::from(diff) * 200 > u64::from(cur_sum.max(ref_sum)) {
+                    if cur_sum > ref_sum {
+                        up += 1;
+                    } else {
+                        down += 1;
+                    }
+                }
+            }
+        });
+        up.max(down) * 100 >= 55 * blocks.len()
     }
 
     /// The level of the analysis blocks of frame `display_index`, also when it is
@@ -1101,43 +1133,111 @@ fn monotonic_regions(
     len > 0 && up.max(down) * min_den >= min_num * len
 }
 
-fn block8_sum(plane: &[u8], stride: usize) -> u32 {
-    let mut sum = 0u32;
-    for y in 0..BLOCK {
-        let row = &plane[y * stride..y * stride + BLOCK];
-        for &s in row {
-            sum += u32::from(s);
+#[inline]
+fn update_best_mv(best: &mut (u32, i32, i32), base_x: i32, dy: i32, sads: &[u32]) {
+    for (i, &s) in sads.iter().enumerate() {
+        if s < best.0 {
+            *best = (s, base_x + i as i32, dy);
         }
     }
-    sum
+}
+
+/// Four rows of eight bytes packed into one 32-byte vector.
+#[inline(always)]
+fn bytes8x4<S: fearless_simd::Simd>(
+    simd: S,
+    samples: &[u8],
+    stride: usize,
+) -> fearless_simd::u8x32<S> {
+    use fearless_simd::{Bytes as _, SimdBase as _, u64x4};
+
+    let row = |y: usize| u64::from_le_bytes(samples[y * stride..].as_chunks().0[0]);
+    u64x4::load_array(simd, [row(0), row(1), row(2), row(3)]).bitcast()
+}
+
+/// Sum of an 8x8 byte block.
+#[inline(always)]
+fn block8_sum<S: fearless_simd::Simd>(simd: S, plane: &[u8], stride: usize) -> u32 {
+    use fearless_simd::{SimdBase as _, SimdIntWiden as _};
+
+    let lo = bytes8x4(simd, plane, stride).pairwise_widening_add();
+    let hi = bytes8x4(simd, &plane[4 * stride..], stride).pairwise_widening_add();
+    (lo + hi).pairwise_widening_add().reduce_sum()
+}
+
+/// Sum of `|s - mean|` across one byte row segment.
+#[inline(always)]
+fn row_abs_diff_sum<S: fearless_simd::Simd>(simd: S, row: &[u8], mean: u8) -> u64 {
+    use fearless_simd::{SimdBase as _, SimdIntWiden as _, u8x16, u16x8};
+
+    let mean_v = u8x16::splat(simd, mean);
+    let (chunks, tail) = row.as_chunks::<16>();
+    let mut total = 0u64;
+    let mut acc = u16x8::splat(simd, 0);
+    let mut count = 0usize;
+    for chunk in chunks {
+        let v = u8x16::load_array_ref(simd, chunk);
+        acc += (v.max(mean_v) - v.min(mean_v)).pairwise_widening_add();
+        count += 1;
+        if count == 127 {
+            total += u64::from(acc.pairwise_widening_add().reduce_sum());
+            acc = u16x8::splat(simd, 0);
+            count = 0;
+        }
+    }
+    if !tail.is_empty() {
+        let mut buf = [mean; 16];
+        buf[..tail.len()].copy_from_slice(tail);
+        let v = u8x16::load_array_ref(simd, &buf);
+        acc += (v.max(mean_v) - v.min(mean_v)).pairwise_widening_add();
+    }
+    total + u64::from(acc.pairwise_widening_add().reduce_sum())
 }
 
 /// Per-region 1/16 8-bit mean absolute deviations of `plane` around `sums`.
-fn region_mads(plane: &Plane, size: PlaneSize, sums: &[u32]) -> Vec<u32> {
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn region_mads<S: fearless_simd::Simd>(
+    simd: S,
+    plane: &Plane,
+    size: PlaneSize,
+    sums: &[u32],
+) -> Vec<u32> {
     let (width, height) = (size.width().div_ceil(4), size.height().div_ceil(4));
     let (cols, rows) = (width.min(REGIONS), height.min(REGIONS));
     debug_assert_eq!(sums.len(), cols * rows);
+    let x_edges: [usize; REGIONS + 1] = core::array::from_fn(|i| region_x_edge(i, width));
     let mut mads = Vec::with_capacity(cols * rows);
     for r in 0..rows {
         let (y0, y1) = (region_y_edge(r, height), region_y_edge(r + 1, height));
+        let row_h = y1 - y0;
+        let mut areas = [1u64; REGIONS];
+        let mut means = [0u8; REGIONS];
         for c in 0..cols {
-            let (x0, x1) = (region_x_edge(c, width), region_x_edge(c + 1, width));
-            let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
-            let mean = ((u64::from(sums[r * cols + c]) + area / 2) / area) as u8;
-            let mut sad = 0u64;
-            for y in y0..y1 {
-                for &s in &plane.row(y)[x0..x1] {
-                    sad += u64::from(s.abs_diff(mean));
-                }
+            let area = ((x_edges[c + 1] - x_edges[c]) * row_h).max(1) as u64;
+            areas[c] = area;
+            means[c] = ((u64::from(sums[r * cols + c]) + area / 2) / area) as u8;
+        }
+        let mut sads = [0u64; REGIONS];
+        for y in y0..y1 {
+            let row = plane.row(y);
+            for c in 0..cols {
+                sads[c] += row_abs_diff_sum(simd, &row[x_edges[c]..x_edges[c + 1]], means[c]);
             }
-            mads.push((((sad << 4) + area / 2) / area) as u32);
+        }
+        for c in 0..cols {
+            let area = areas[c];
+            mads.push((((sads[c] << 4) + area / 2) / area) as u32);
         }
     }
     mads
 }
 
 /// Per-region 1/16 8-bit `(U, V)` mean values; empty on monochrome frames.
-fn region_uv_means(frame: &SourceFrame) -> Vec<(u16, u16)> {
+fn region_uv_means(
+    backend: Option<splot_core::simd::SimdBackend>,
+    frame: &SourceFrame,
+) -> Vec<(u16, u16)> {
     let sizes = frame.plane_sizes();
     if sizes.len() < 3 {
         return Vec::new();
@@ -1151,12 +1251,62 @@ fn region_uv_means(frame: &SourceFrame) -> Vec<(u16, u16)> {
         return Vec::new();
     }
     match frame.planes() {
-        SourcePlanes::Eight([_, u, v]) => uv_plane_means(u, v, (w, h), shift),
-        SourcePlanes::Ten([_, u, v]) => uv_plane_means(u, v, (w, h), shift),
+        SourcePlanes::Eight([_, u, v]) => uv_plane_means(backend, u, v, (w, h), shift),
+        SourcePlanes::Ten([_, u, v]) => uv_plane_means(backend, u, v, (w, h), shift),
     }
 }
 
-fn uv_plane_means<T: Copy + Into<u64>>(
+/// Sum of one row segment of `ReconSample` values without intermediate overflow.
+#[inline(always)]
+fn sum_row_samples<S: fearless_simd::Simd, T: splot_recon::ReconSample>(simd: S, row: &[T]) -> u64 {
+    use fearless_simd::{SimdBase as _, SimdIntWiden as _, SimdWiden as _, u8x32, u16x16, u32x8};
+
+    if let Some(bytes) = T::u8_slice(row) {
+        let (chunks, tail) = bytes.as_chunks::<32>();
+        let mut total = 0u64;
+        let mut acc = u16x16::splat(simd, 0);
+        let mut count = 0usize;
+        for chunk in chunks {
+            acc += u8x32::load_array_ref(simd, chunk).pairwise_widening_add();
+            count += 1;
+            if count == 64 {
+                total += u64::from(acc.pairwise_widening_add().reduce_sum());
+                acc = u16x16::splat(simd, 0);
+                count = 0;
+            }
+        }
+        if !tail.is_empty() {
+            let mut buf = [0u8; 32];
+            buf[..tail.len()].copy_from_slice(tail);
+            acc += u8x32::load_array_ref(simd, &buf).pairwise_widening_add();
+        }
+        return total + u64::from(acc.pairwise_widening_add().reduce_sum());
+    }
+    let (chunks, tail) = row.as_chunks::<16>();
+    let mut total = 0u64;
+    let mut acc = u32x8::splat(simd, 0);
+    let mut count = 0usize;
+    for chunk in chunks {
+        acc += T::lanes(simd, chunk).pairwise_widening_add();
+        count += 1;
+        if count == 16_384 {
+            let (lo, hi) = acc.widen();
+            total += (lo + hi).reduce_sum();
+            acc = u32x8::splat(simd, 0);
+            count = 0;
+        }
+    }
+    if !tail.is_empty() {
+        let mut buf = [T::default(); 16];
+        buf[..tail.len()].copy_from_slice(tail);
+        acc += T::lanes(simd, &buf).pairwise_widening_add();
+    }
+    let (lo, hi) = acc.widen();
+    total + (lo + hi).reduce_sum()
+}
+
+fn uv_plane_means<T: splot_recon::ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
     (u, us): (&[T], usize),
     (v, vs): (&[T], usize),
     (width, height): (usize, usize),
@@ -1166,26 +1316,33 @@ fn uv_plane_means<T: Copy + Into<u64>>(
         return Vec::new();
     }
     let (cols, rows) = (width.min(REGIONS), height.min(REGIONS));
-    let mut out = Vec::with_capacity(cols * rows);
-    for r in 0..rows {
-        let (y0, y1) = (region_y_edge(r, height), region_y_edge(r + 1, height));
-        for c in 0..cols {
-            let (x0, x1) = (region_x_edge(c, width), region_x_edge(c + 1, width));
-            let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
-            let (mut su, mut sv) = (0u64, 0u64);
+    let x_edges: [usize; REGIONS + 1] = core::array::from_fn(|i| region_x_edge(i, width));
+    encode_simd!(backend, simd => {
+        let mut out = Vec::with_capacity(cols * rows);
+        for r in 0..rows {
+            let (y0, y1) = (region_y_edge(r, height), region_y_edge(r + 1, height));
+            let row_h = y1 - y0;
+            let mut su = [0u64; REGIONS];
+            let mut sv = [0u64; REGIONS];
             for y in y0..y1 {
-                let (ur, vr) = (&u[y * us + x0..y * us + x1], &v[y * vs + x0..y * vs + x1]);
-                for (&ua, &va) in ur.iter().zip(vr) {
-                    su += ua.into();
-                    sv += va.into();
+                let u_row = &u[y * us..];
+                let v_row = &v[y * vs..];
+                for c in 0..cols {
+                    let range = x_edges[c]..x_edges[c + 1];
+                    su[c] += sum_row_samples(simd, &u_row[range.clone()]);
+                    sv[c] += sum_row_samples(simd, &v_row[range]);
                 }
             }
-            let norm =
-                |s: u64| ((((s << 4) >> shift) + area / 2) / area).min(u64::from(u16::MAX)) as u16;
-            out.push((norm(su), norm(sv)));
+            for c in 0..cols {
+                let area = ((x_edges[c + 1] - x_edges[c]) * row_h).max(1) as u64;
+                let norm = |s: u64| {
+                    ((((s << 4) >> shift) + area / 2) / area).min(u64::from(u16::MAX)) as u16
+                };
+                out.push((norm(su[c]), norm(sv[c])));
+            }
         }
-    }
-    out
+        out
+    })
 }
 
 /// The luma sums of a grid of at most [`REGIONS`] regions per side of the
@@ -1261,46 +1418,36 @@ fn region_sums<S: fearless_simd::Simd>(simd: S, plane: &Plane, size: PlaneSize) 
     sums
 }
 
-fn block_sad_u8((src, ss): (&[u8], usize), (pred, ps): (&[u8], usize)) -> u32 {
-    let mut sad = 0u32;
-    for r in 0..BLOCK {
-        let s_row = &src[r * ss..r * ss + BLOCK];
-        let p_row = &pred[r * ps..r * ps + BLOCK];
-        for (&a, &b) in s_row.iter().zip(p_row) {
-            sad += u32::from(a.abs_diff(b));
-        }
-    }
-    sad
-}
-
-fn halfpel_sad_u8(
+/// 8x8 half-sample bilinear SAD for horizontal, vertical, or diagonal half-pel phases.
+#[inline(always)]
+fn halfpel_sad_u8<S: fearless_simd::Simd>(
+    simd: S,
     (src, ss): (&[u8], usize),
     (pred, ps): (&[u8], usize),
     hx: bool,
     hy: bool,
 ) -> u32 {
-    let mut sad = 0u32;
-    for r in 0..BLOCK {
-        let s_row = &src[r * ss..r * ss + BLOCK];
-        let p0 = &pred[r * ps..=r * ps + BLOCK];
-        let p1 = &pred[(r + 1) * ps..=(r + 1) * ps + BLOCK];
-        for c in 0..BLOCK {
-            let est = match (hx, hy) {
-                (true, false) => (u16::from(p0[c]) + u16::from(p0[c + 1]) + 1) >> 1,
-                (false, true) => (u16::from(p0[c]) + u16::from(p1[c]) + 1) >> 1,
-                _ => {
-                    (u16::from(p0[c])
-                        + u16::from(p0[c + 1])
-                        + u16::from(p1[c])
-                        + u16::from(p1[c + 1])
-                        + 2)
-                        >> 2
-                }
-            } as u8;
-            sad += u32::from(s_row[c].abs_diff(est));
-        }
+    use fearless_simd::{SimdBase as _, SimdIntWiden as _, SimdNarrow as _, u8x32, u16x16};
+
+    let avg2 = |a: u8x32<S>, b: u8x32<S>| (a | b) - ((a ^ b) >> 1);
+    let mut acc = u16x16::splat(simd, 0);
+    for r0 in [0, 4] {
+        let s = bytes8x4(simd, &src[r0 * ss..], ss);
+        let p00 = bytes8x4(simd, &pred[r0 * ps..], ps);
+        let est = match (hx, hy) {
+            (true, false) => avg2(p00, bytes8x4(simd, &pred[r0 * ps + 1..], ps)),
+            (false, true) => avg2(p00, bytes8x4(simd, &pred[(r0 + 1) * ps..], ps)),
+            _ => {
+                let p01 = bytes8x4(simd, &pred[r0 * ps + 1..], ps);
+                let p10 = bytes8x4(simd, &pred[(r0 + 1) * ps..], ps);
+                let p11 = bytes8x4(simd, &pred[(r0 + 1) * ps + 1..], ps);
+                let ((al, ah), (cl, ch)) = (p00.widening_add(p01), p10.widening_add(p11));
+                ((al + cl + 2) >> 2).relaxed_narrow((ah + ch + 2) >> 2)
+            }
+        };
+        acc += (s.max(est) - s.min(est)).pairwise_widening_add();
     }
-    sad
+    acc.pairwise_widening_add().reduce_sum()
 }
 
 /// Maps `items` in input order, using `pool` when there is one and more than
@@ -1844,5 +1991,270 @@ pub(crate) mod tests {
         assert!(retained.frame(0).is_none());
         assert!(retained.brightness_changes(2, 0));
         assert!(!retained.brightness_changes(1, 0));
+    }
+
+    fn pattern_sample(idx: usize, mode: usize, max: u16, seed: u32) -> u16 {
+        match mode {
+            0 => 0,
+            1 => max,
+            2 => {
+                if idx.is_multiple_of(2) {
+                    0
+                } else {
+                    max
+                }
+            }
+            _ => {
+                let x = (idx as u32)
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(seed.wrapping_mul(1_013_904_223) | 1);
+                ((x ^ (x >> 13)) % (u32::from(max) + 1)) as u16
+            }
+        }
+    }
+
+    fn block8_sum_scalar(plane: &[u8], stride: usize) -> u32 {
+        (0..BLOCK)
+            .flat_map(|y| plane[y * stride..y * stride + BLOCK].iter())
+            .map(|&s| u32::from(s))
+            .sum()
+    }
+
+    fn halfpel_sad_u8_scalar(
+        (src, ss): (&[u8], usize),
+        (pred, ps): (&[u8], usize),
+        hx: bool,
+        hy: bool,
+    ) -> u32 {
+        let mut sad = 0u32;
+        for r in 0..BLOCK {
+            let s_row = &src[r * ss..r * ss + BLOCK];
+            let p0 = &pred[r * ps..=r * ps + BLOCK];
+            let p1 = &pred[(r + 1) * ps..=(r + 1) * ps + BLOCK];
+            for c in 0..BLOCK {
+                let est = match (hx, hy) {
+                    (true, false) => (u16::from(p0[c]) + u16::from(p0[c + 1]) + 1) >> 1,
+                    (false, true) => (u16::from(p0[c]) + u16::from(p1[c]) + 1) >> 1,
+                    _ => {
+                        (u16::from(p0[c])
+                            + u16::from(p0[c + 1])
+                            + u16::from(p1[c])
+                            + u16::from(p1[c + 1])
+                            + 2)
+                            >> 2
+                    }
+                } as u8;
+                sad += u32::from(s_row[c].abs_diff(est));
+            }
+        }
+        sad
+    }
+
+    fn region_mads_scalar(plane: &Plane, size: PlaneSize, sums: &[u32]) -> Vec<u32> {
+        let (width, height) = (size.width().div_ceil(4), size.height().div_ceil(4));
+        let (cols, rows) = (width.min(REGIONS), height.min(REGIONS));
+        let mut mads = Vec::with_capacity(cols * rows);
+        for r in 0..rows {
+            let (y0, y1) = (region_y_edge(r, height), region_y_edge(r + 1, height));
+            for c in 0..cols {
+                let (x0, x1) = (region_x_edge(c, width), region_x_edge(c + 1, width));
+                let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
+                let mean = ((u64::from(sums[r * cols + c]) + area / 2) / area) as u8;
+                let sad: u64 = (y0..y1)
+                    .flat_map(|y| plane.row(y)[x0..x1].iter())
+                    .map(|&s| u64::from(s.abs_diff(mean)))
+                    .sum();
+                mads.push((((sad << 4) + area / 2) / area) as u32);
+            }
+        }
+        mads
+    }
+
+    fn uv_plane_means_scalar<T: Copy + Into<u64>>(
+        (u, us): (&[T], usize),
+        (v, vs): (&[T], usize),
+        (width, height): (usize, usize),
+        shift: u8,
+    ) -> Vec<(u16, u16)> {
+        if u.is_empty() || v.is_empty() {
+            return Vec::new();
+        }
+        let (cols, rows) = (width.min(REGIONS), height.min(REGIONS));
+        let mut out = Vec::with_capacity(cols * rows);
+        for r in 0..rows {
+            let (y0, y1) = (region_y_edge(r, height), region_y_edge(r + 1, height));
+            for c in 0..cols {
+                let (x0, x1) = (region_x_edge(c, width), region_x_edge(c + 1, width));
+                let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
+                let (mut su, mut sv) = (0u64, 0u64);
+                for y in y0..y1 {
+                    for (&ua, &va) in u[y * us + x0..y * us + x1]
+                        .iter()
+                        .zip(&v[y * vs + x0..y * vs + x1])
+                    {
+                        su += ua.into();
+                        sv += va.into();
+                    }
+                }
+                let norm = |s: u64| {
+                    ((((s << 4) >> shift) + area / 2) / area).min(u64::from(u16::MAX)) as u16
+                };
+                out.push((norm(su), norm(sv)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn block8_sum_and_halfpel_sad_match_scalar_oracles() {
+        let backend = Some(crate::test_simd_backend());
+        for stride in [8usize, 9, 17, 32] {
+            for mode in 0..4 {
+                let buf: Vec<u8> = (0..BLOCK * stride)
+                    .map(|i| pattern_sample(i, mode, 255, stride as u32) as u8)
+                    .collect();
+                let got = encode_simd!(backend, simd => block8_sum(simd, &buf, stride));
+                assert_eq!(got, block8_sum_scalar(&buf, stride));
+            }
+        }
+        for &(ss, ps) in &[(8usize, 9usize), (11, 13), (17, 25)] {
+            for sm in 0..4 {
+                for pm in 0..4 {
+                    let src: Vec<u8> = (0..BLOCK * ss)
+                        .map(|i| pattern_sample(i, sm, 255, ss as u32) as u8)
+                        .collect();
+                    let pred: Vec<u8> = (0..(BLOCK + 1) * ps)
+                        .map(|i| pattern_sample(i, pm, 255, ps as u32 + 7) as u8)
+                        .collect();
+                    for &(hx, hy) in &[(true, false), (false, true), (true, true)] {
+                        let got = encode_simd!(
+                            backend,
+                            simd => halfpel_sad_u8(simd, (&src, ss), (&pred, ps), hx, hy)
+                        );
+                        let exp = halfpel_sad_u8_scalar((&src, ss), (&pred, ps), hx, hy);
+                        assert_eq!(got, exp, "ss={ss} ps={ps} sm={sm} pm={pm} h=({hx},{hy})");
+                    }
+                }
+            }
+        }
+        let cfg = Config::new(128, 128);
+        let mut la = Lookahead::with_backend(&cfg, cfg.preset.params(), None, backend);
+        let base = frame(&cfg, 0, 0, 0);
+        let base_planes = base.samples();
+        let half_y: Vec<u16> = (0..128)
+            .flat_map(|y| {
+                let y1 = (y + 1).min(127);
+                let base_y = &base_planes[0];
+                (0..128).map(move |x| {
+                    let x1 = (x + 1).min(127);
+                    (base_y[y * 128 + x]
+                        + base_y[y * 128 + x1]
+                        + base_y[y1 * 128 + x]
+                        + base_y[y1 * 128 + x1]
+                        + 2)
+                        >> 2
+                })
+            })
+            .collect();
+        let half = SourceFrame::new(
+            &cfg,
+            1,
+            [half_y, base_planes[1].clone(), base_planes[2].clone()],
+        )
+        .unwrap();
+        la.push(&base, 0);
+        la.push(&half, 1);
+        assert!(la.has_dominant_frac_motion(1, 0));
+        assert!(la.motion(1, 0).is_some());
+        assert!(la.has_dominant_frac_motion(1, 0));
+        let int_shift = frame(&cfg, 2, 2, 0);
+        la.push(&int_shift, 2);
+        assert!(!la.has_dominant_frac_motion(2, 0));
+    }
+
+    #[test]
+    fn region_mads_match_scalar_oracle() {
+        let backend = Some(crate::test_simd_backend());
+        let dims = [
+            (1usize, 1usize),
+            (7, 3),
+            (8, 8),
+            (9, 9),
+            (15, 17),
+            (16, 33),
+            (17, 1),
+            (31, 9),
+            (33, 17),
+            (65, 33),
+            (16_400, 1),
+        ];
+        for (w, h) in dims {
+            let size = PlaneSize::new(4 * w - 3, 4 * h - 1).unwrap();
+            let modes: &[usize] = if w > 1000 { &[3] } else { &[0, 1, 2, 3] };
+            for &mode in modes {
+                let plane = Plane::build(w.next_multiple_of(16), h, 3, |y, row| {
+                    row.fill(197u8);
+                    for (x, v) in row[..w].iter_mut().enumerate() {
+                        *v = pattern_sample(y * w + x, mode, 255, (w + h) as u32) as u8;
+                    }
+                });
+                let (sums, mads) = encode_simd!(backend, simd => {
+                    let s = region_sums(simd, &plane, size);
+                    let m = region_mads(simd, &plane, size, &s);
+                    (s, m)
+                });
+                assert_eq!(
+                    mads,
+                    region_mads_scalar(&plane, size, &sums),
+                    "w={w} h={h} mode={mode}"
+                );
+            }
+        }
+    }
+
+    fn check_uv_plane_means_oracle<T: splot_recon::ReconSample + Into<u64>>(
+        backend: Option<splot_core::simd::SimdBackend>,
+        shift: u8,
+        max: u16,
+        cast: fn(u16) -> T,
+    ) {
+        let dims = [
+            (1usize, 1usize),
+            (7, 3),
+            (8, 8),
+            (9, 9),
+            (15, 17),
+            (16, 3),
+            (17, 8),
+            (31, 9),
+            (32, 17),
+            (33, 1),
+            (65, 17),
+            (16_800, 1),
+        ];
+        for (w, h) in dims {
+            let (us, vs) = (w + 3, w + 7);
+            let modes: &[usize] = if w > 1000 { &[3] } else { &[0, 1, 2, 3] };
+            for &mode in modes {
+                let mut u = vec![cast(max); h * us];
+                let mut v = vec![cast(max); h * vs];
+                for y in 0..h {
+                    for x in 0..w {
+                        u[y * us + x] = cast(pattern_sample(y * w + x, mode, max, w as u32 + 1));
+                        v[y * vs + x] = cast(pattern_sample(y * w + x, mode, max, h as u32 + 19));
+                    }
+                }
+                let got = uv_plane_means(backend, (&u, us), (&v, vs), (w, h), shift);
+                let exp = uv_plane_means_scalar((&u, us), (&v, vs), (w, h), shift);
+                assert_eq!(got, exp, "w={w} h={h} mode={mode} shift={shift}");
+            }
+        }
+    }
+
+    #[test]
+    fn uv_plane_means_match_scalar_oracle_8bit_and_10bit() {
+        let backend = Some(crate::test_simd_backend());
+        check_uv_plane_means_oracle::<u8>(backend, 0, 255, |x| x as u8);
+        check_uv_plane_means_oracle::<u16>(backend, 2, 1023, |x| x);
     }
 }
