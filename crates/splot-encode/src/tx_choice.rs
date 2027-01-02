@@ -185,7 +185,8 @@ pub(crate) fn frame_qm_levels(
 /// Whether high-quality RDO refinements are active (full-trial presets 0..=4).
 #[inline]
 pub(crate) fn is_hq_rdo(preset: &PresetParams) -> bool {
-    !preset.chroma_fast.values().contains(&true)
+    preset.deblock_rd
+        && !preset.chroma_fast.values().contains(&true)
         && preset.full_trials.values().iter().any(|&v| v > 0)
 }
 
@@ -217,7 +218,11 @@ pub(crate) fn perceptual_rdo_alpha(
     if q8 <= 88 {
         return 0;
     }
-    ((q8 - 88).min(88) * 35 / 88) as u8
+    if q8 <= 148 {
+        ((q8 - 88) * 18 / 60) as u8
+    } else {
+        (18 - (q8 - 148).min(64) * 12 / 64) as u8
+    }
 }
 
 /// The number of offered luma types `preset` tries in `context`: `2 * tx_type_depth + 1`.
@@ -1484,14 +1489,16 @@ mod tests {
             0
         );
 
-        let mid = perceptual_rdo_alpha(nat, &luma, 132, BitDepth::Eight, false);
-        let high = perceptual_rdo_alpha(nat, &luma, 180, BitDepth::Eight, false);
-        let chroma_high = perceptual_rdo_alpha(nat, &chroma, 180, BitDepth::Eight, false);
-        assert!(mid > 0 && mid < high && high == 35);
-        assert_eq!(chroma_high, 0);
+        let mid = perceptual_rdo_alpha(nat, &luma, 118, BitDepth::Eight, false);
+        let peak = perceptual_rdo_alpha(nat, &luma, 148, BitDepth::Eight, false);
+        let extreme = perceptual_rdo_alpha(nat, &luma, 212, BitDepth::Eight, false);
+        let chroma_peak = perceptual_rdo_alpha(nat, &chroma, 148, BitDepth::Eight, false);
+        assert!(mid > 0 && mid < peak && peak == 18);
+        assert!(extreme > 0 && extreme < peak);
+        assert_eq!(chroma_peak, 0);
         for p in 5..=10 {
             assert_eq!(
-                perceptual_rdo_alpha(&PRESETS[p], &luma, 180, BitDepth::Eight, false),
+                perceptual_rdo_alpha(&PRESETS[p], &luma, 148, BitDepth::Eight, false),
                 0
             );
         }

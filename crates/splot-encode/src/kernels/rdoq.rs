@@ -98,7 +98,7 @@ pub(crate) fn ac_texture_boost_q10(block: &RdoqBlock<'_>, ac_energy: u64, is_tcq
     if !(32..1024).contains(&ratio_q8) {
         return 0;
     }
-    let max_boost = u32::from(block.freq_weight_alpha) * 48 / 100;
+    let max_boost = u32::from(block.freq_weight_alpha) * 28 / 100;
     if ratio_q8 <= 256 {
         ((ratio_q8 - 32) as u32 * max_boost / 224) as u16
     } else {
@@ -173,7 +173,7 @@ impl RdoqBlock<'_> {
         };
         let atten = ((r2 * 175) >> 10).min(340) as i32;
         let size_num = ((self.log2_width + self.log2_height).clamp(4, 10) - 2) as i32;
-        let delta = ((100 - atten) * size_num * i32::from(self.freq_weight_alpha)) / 800;
+        let delta = ((64 - atten) * size_num * i32::from(self.freq_weight_alpha)) / 800;
         let boost = if pos != 0 && r2 <= 512 {
             i32::from(ac_boost)
         } else {
