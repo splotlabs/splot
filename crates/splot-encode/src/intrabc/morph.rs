@@ -5,8 +5,8 @@
 //! for IntraBC morphological prediction (`morph_pred`).
 
 use fearless_simd::{
-    Select as _, Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdIntWiden as _,
-    SimdNarrow as _, SimdWiden as _, i16x16, i32x8, u16x8, u16x16, u32x8, u64x4,
+    Simd, SimdBase as _, SimdInt as _, SimdIntWiden as _, SimdNarrow as _, SimdWiden as _, i16x16,
+    i32x8, u16x16, u32x8, u64x4,
 };
 use splot_core::simd::SimdBackend;
 use splot_recon::{BitDepth, ReconSample};
@@ -100,13 +100,6 @@ const fn per_sample(value: i32, count: i32) -> i32 {
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn sum_u32x8<S: Simd>(acc: u32x8<S>) -> u64 {
-    let (lo, hi) = acc.widen();
-    (lo + hi).reduce_sum()
-}
-
-#[expect(clippy::inline_always, reason = "retain SIMD target features")]
-#[inline(always)]
 fn accum_morph_16<S: Simd>(
     (plain, morph): (&mut i32x8<S>, &mut i32x8<S>),
     (s, p): (u16x16<S>, u16x16<S>),
@@ -132,123 +125,139 @@ fn accum_morph_16<S: Simd>(
     *morph = add_products(*morph, dm, dm);
 }
 
-#[expect(clippy::inline_always, reason = "retain SIMD target features")]
-#[inline(always)]
-fn morph_fit_simd<S: Simd, T: ReconSample>(
+#[inline(never)]
+fn morph_ols_tpl_simd<S: Simd>(
     simd: S,
     (rx_tpl, cy_tpl, len): (&[u16; 32], &[u16; 32], usize),
+    max_sample: i32,
+) -> (i16, i32, u64, u64, bool) {
+    splot_core::in_scope!(simd, {
+        let n_chunks = if len > 16 { 2 } else { 1 };
+        let (mut sx, mut sy) = (u32x8::splat(simd, 0), u32x8::splat(simd, 0));
+        let (mut sxx, mut sxy) = (i32x8::splat(simd, 0), i32x8::splat(simd, 0));
+        for chunk in 0..n_chunks {
+            let off = chunk * 16;
+            let rx = u16x16::from_slice(simd, &rx_tpl[off..off + 16]);
+            let cy = u16x16::from_slice(simd, &cy_tpl[off..off + 16]);
+            sx += rx.pairwise_widening_add();
+            sy += cy.pairwise_widening_add();
+            let (rx_s, cy_s) = (rx.cast_signed(), cy.cast_signed());
+            sxx = add_products(sxx, rx_s, rx_s);
+            sxy = add_products(sxy, rx_s, cy_s);
+        }
+        let (sum_x, sum_y) = (sx.reduce_sum() as i32, sy.reduce_sum() as i32);
+        let (sum_xx, sum_xy) = (sxx.reduce_sum(), sxy.reduce_sum());
+        let count = len as i32;
+        let nor = sum_xy - per_sample(sum_x * sum_y, count);
+        let der = sum_xx - per_sample(sum_x * sum_x, count);
+        let der_zero = der == 0;
+        let unity = 1i16 << MORPH_SHIFT;
+        let alpha = if der == 0 || nor == 0 {
+            unity
+        } else {
+            let resolved = splot_recon::math::resolve_division(nor, der, MORPH_SHIFT);
+            if resolved == 0 { unity } else { resolved }
+        };
+        let beta = per_sample((sum_y << MORPH_SHIFT) - sum_x * i32::from(alpha), count);
+
+        let params = (
+            i32x8::splat(simd, i32::from(alpha)),
+            i32x8::splat(simd, beta),
+            i32x8::splat(simd, 0),
+            i32x8::splat(simd, max_sample),
+        );
+        let tpl_mask = (len < 16).then(|| {
+            let table = const { [[-1i16; 16], [0i16; 16]] };
+            let mut arr = [0i16; 16];
+            arr.copy_from_slice(&table.as_flattened()[16 - len..32 - len]);
+            i16x16::load_array(simd, arr)
+        });
+        let (mut tpl_plain, mut tpl_morph) = (i32x8::splat(simd, 0), i32x8::splat(simd, 0));
+        for chunk in 0..n_chunks {
+            let off = chunk * 16;
+            let rx = u16x16::from_slice(simd, &rx_tpl[off..off + 16]);
+            let cy = u16x16::from_slice(simd, &cy_tpl[off..off + 16]);
+            accum_morph_16((&mut tpl_plain, &mut tpl_morph), (cy, rx), params, tpl_mask);
+        }
+        (
+            alpha,
+            beta,
+            u64::from(tpl_plain.cast_unsigned().reduce_sum()),
+            u64::from(tpl_morph.cast_unsigned().reduce_sum()),
+            der_zero,
+        )
+    })
+}
+
+#[inline(never)]
+fn morph_fit_simd<S: Simd, T: ReconSample>(
+    simd: S,
+    tpl: (&[u16; 32], &[u16; 32], usize),
     (src, src_stride, rect_x, rect_y): (&[T], usize, usize, usize),
     (pred, pred_stride, pred_x, pred_y): (&[T], usize, usize, usize),
     (bw, bh): (usize, usize),
     bv: [i32; 2],
     max_sample: i32,
 ) -> MorphCandidate {
-    let n_ols = if len > 16 { 2 } else { 1 };
-    let (mut sx, mut sy) = (u32x8::splat(simd, 0), u32x8::splat(simd, 0));
-    let (mut sxx, mut sxy) = (i32x8::splat(simd, 0), i32x8::splat(simd, 0));
-    for chunk in 0..n_ols {
-        let off = chunk * 16;
-        let rx = u16x16::from_slice(simd, &rx_tpl[off..off + 16]);
-        let cy = u16x16::from_slice(simd, &cy_tpl[off..off + 16]);
-        sx += rx.pairwise_widening_add();
-        sy += cy.pairwise_widening_add();
-        let (rx_s, cy_s) = (rx.cast_signed(), cy.cast_signed());
-        sxx = add_products(sxx, rx_s, rx_s);
-        sxy = add_products(sxy, rx_s, cy_s);
-    }
-    let (sum_x, sum_y) = (sx.reduce_sum() as i32, sy.reduce_sum() as i32);
-    let (sum_xx, sum_xy) = (sxx.reduce_sum(), sxy.reduce_sum());
-    let count = len as i32;
-    let nor = sum_xy - per_sample(sum_x * sum_y, count);
-    let der = sum_xx - per_sample(sum_x * sum_x, count);
-    let der_zero = der == 0;
-    let unity = 1i16 << MORPH_SHIFT;
-    let alpha = if der == 0 || nor == 0 {
-        unity
-    } else {
-        let resolved = splot_recon::math::resolve_division(nor, der, MORPH_SHIFT);
-        if resolved == 0 { unity } else { resolved }
-    };
-    let beta = per_sample((sum_y << MORPH_SHIFT) - sum_x * i32::from(alpha), count);
-
-    let alpha_v = i32x8::splat(simd, i32::from(alpha));
-    let beta_v = i32x8::splat(simd, beta);
-    let zero32 = i32x8::splat(simd, 0);
-    let max_v = i32x8::splat(simd, max_sample);
-    let idx8 = i32x8::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7]);
-    let count_v = i32x8::splat(simd, count);
-    let (mut tpl_plain, mut tpl_morph) = (u32x8::splat(simd, 0), u32x8::splat(simd, 0));
-    for chunk in 0..len.div_ceil(8) {
-        let off = chunk * 8;
-        let (x_lo, x_hi) = u16x8::from_slice(simd, &rx_tpl[off..off + 8]).widen();
-        let (y_lo, y_hi) = u16x8::from_slice(simd, &cy_tpl[off..off + 8]).widen();
-        let x = x_lo.combine(x_hi).cast_signed();
-        let y = y_lo.combine(y_hi).cast_signed();
-        let m = ((x * alpha_v + beta_v) >> u32::from(MORPH_SHIFT))
-            .max(zero32)
-            .min(max_v);
-        let dp = x - y;
-        let mut dm = m - y;
-        if len < 8 {
-            dm = idx8.simd_lt(count_v).select(dm, zero32);
+    let (alpha, beta, tpl_plain_sse, tpl_morph_sse, der_zero) =
+        morph_ols_tpl_simd(simd, tpl, max_sample);
+    splot_core::in_scope!(simd, {
+        let params = (
+            i32x8::splat(simd, i32::from(alpha)),
+            i32x8::splat(simd, beta),
+            i32x8::splat(simd, 0),
+            i32x8::splat(simd, max_sample),
+        );
+        let rem = bw % 16;
+        let tail_mask = (rem != 0).then(|| {
+            let table = const { [[0i16; 16], [-1i16; 16]] };
+            let mut arr = [0i16; 16];
+            arr.copy_from_slice(&table.as_flattened()[rem..rem + 16]);
+            i16x16::load_array(simd, arr)
+        });
+        let (mut plain_tot, mut morph_tot) = (u64x4::splat(simd, 0), u64x4::splat(simd, 0));
+        for row in 0..bh {
+            let s_off = (rect_y + row) * src_stride + rect_x;
+            let p_off = (pred_y + row) * pred_stride + pred_x;
+            let src_row = &src[s_off..s_off + bw];
+            let pred_row = &pred[p_off..p_off + bw];
+            let (mut plain_row, mut morph_row) = (i32x8::splat(simd, 0), i32x8::splat(simd, 0));
+            let (s_chunks, _) = src_row.as_chunks::<16>();
+            let (p_chunks, _) = pred_row.as_chunks::<16>();
+            for (sc, pc) in s_chunks.iter().zip(p_chunks) {
+                accum_morph_16(
+                    (&mut plain_row, &mut morph_row),
+                    (T::lanes(simd, sc), T::lanes(simd, pc)),
+                    params,
+                    None,
+                );
+            }
+            if let Some(keep) = tail_mask {
+                accum_morph_16(
+                    (&mut plain_row, &mut morph_row),
+                    (load_last16(simd, src_row), load_last16(simd, pred_row)),
+                    params,
+                    Some(keep),
+                );
+            }
+            let (pl, ph) = plain_row.cast_unsigned().widen();
+            let (ml, mh) = morph_row.cast_unsigned().widen();
+            plain_tot += pl + ph;
+            morph_tot += ml + mh;
         }
-        tpl_plain += (dp * dp).cast_unsigned();
-        tpl_morph += (dm * dm).cast_unsigned();
-    }
-    let tpl_plain_sse = sum_u32x8(tpl_plain);
-    let tpl_morph_sse = sum_u32x8(tpl_morph);
 
-    let rem = bw % 16;
-    let tail_mask = if rem != 0 {
-        let table = const { [[0i16; 16], [-1i16; 16]] };
-        let mut arr = [0i16; 16];
-        arr.copy_from_slice(&table.as_flattened()[rem..rem + 16]);
-        Some(i16x16::load_array(simd, arr))
-    } else {
-        None
-    };
-    let (mut plain_tot, mut morph_tot) = (u64x4::splat(simd, 0), u64x4::splat(simd, 0));
-    for row in 0..bh {
-        let s_off = (rect_y + row) * src_stride + rect_x;
-        let p_off = (pred_y + row) * pred_stride + pred_x;
-        let src_row = &src[s_off..s_off + bw];
-        let pred_row = &pred[p_off..p_off + bw];
-        let (mut plain_row, mut morph_row) = (i32x8::splat(simd, 0), i32x8::splat(simd, 0));
-        let (s_chunks, _) = src_row.as_chunks::<16>();
-        let (p_chunks, _) = pred_row.as_chunks::<16>();
-        for (sc, pc) in s_chunks.iter().zip(p_chunks) {
-            accum_morph_16(
-                (&mut plain_row, &mut morph_row),
-                (T::lanes(simd, sc), T::lanes(simd, pc)),
-                (alpha_v, beta_v, zero32, max_v),
-                None,
-            );
+        MorphCandidate {
+            bv,
+            alpha,
+            beta,
+            tpl_plain_sse,
+            tpl_morph_sse,
+            der_zero,
+            count: tpl.2 as i32,
+            plain_sse: plain_tot.reduce_sum(),
+            morph_sse: morph_tot.reduce_sum(),
         }
-        if let Some(keep) = tail_mask {
-            accum_morph_16(
-                (&mut plain_row, &mut morph_row),
-                (load_last16(simd, src_row), load_last16(simd, pred_row)),
-                (alpha_v, beta_v, zero32, max_v),
-                Some(keep),
-            );
-        }
-        let (pl, ph) = plain_row.cast_unsigned().widen();
-        let (ml, mh) = morph_row.cast_unsigned().widen();
-        plain_tot += pl + ph;
-        morph_tot += ml + mh;
-    }
-
-    MorphCandidate {
-        bv,
-        alpha,
-        beta,
-        tpl_plain_sse,
-        tpl_morph_sse,
-        der_zero,
-        count,
-        plain_sse: plain_tot.reduce_sum(),
-        morph_sse: morph_tot.reduce_sum(),
-    }
+    })
 }
 
 /// Evaluates AV2 § 7.13.3.25 causal template OLS `(alpha, beta)` using

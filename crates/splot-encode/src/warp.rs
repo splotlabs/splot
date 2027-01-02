@@ -720,154 +720,111 @@ fn load_step2<S: Simd>(
     (ix2, iy2, r)
 }
 
-#[expect(clippy::inline_always, reason = "retain SIMD target features")]
-#[inline(always)]
-fn visit_grad_rows<S: Simd>(
+#[inline(never)]
+fn gn_normal_eqs<S: Simd>(
     simd: S,
     (w, h): (usize, usize),
     src: &[u16],
     err: &[i32],
     step: usize,
-    mut push: impl FnMut(i32x8<S>, i32x8<S>, i32x8<S>, i32x8<S>, i32x8<S>),
-) {
-    let (cx, cy) = ((w / 2) as i32 - 1, (h / 2) as i32 - 1);
-    let zero = i32x8::splat(simd, 0);
-    let idx8 = i32x8::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7]);
-    let col_offs = if step == 1 {
-        idx8
-    } else {
-        i32x8::load_array(simd, [0, 2, 4, 6, 8, 10, 12, 14])
-    };
-    let wide_enough = if step == 1 { w >= 10 } else { w >= 17 };
-    for y in (1..h - 1).step_by(step) {
-        let dy = i32x8::splat(simd, y as i32 - cy);
-        let rows = ((y - 1) * w, y * w, (y + 1) * w);
-        if !wide_enough {
-            let (mut ix2_a, mut iy2_a, mut r_a) = ([0i32; 8], [0i32; 8], [0i32; 8]);
-            let pred_at = |i: usize| i32::from(src[i]) - err[i];
-            for (lane, col) in (1..w - 1).step_by(step).enumerate() {
-                ix2_a[lane] = pred_at(rows.1 + col + 1) - pred_at(rows.1 + col - 1);
-                iy2_a[lane] = pred_at(rows.2 + col) - pred_at(rows.0 + col);
-                r_a[lane] = err[rows.1 + col];
-            }
-            let dx = i32x8::splat(simd, 1 - cx) + col_offs;
-            push(
-                i32x8::load_array(simd, ix2_a),
-                i32x8::load_array(simd, iy2_a),
-                i32x8::load_array(simd, r_a),
-                dx,
-                dy,
-            );
-            continue;
-        }
-        let mut x = 1usize;
-        if step == 1 {
-            while x + 8 < w {
-                let (ix2, iy2, r) = load_step1(simd, src, err, rows, x);
-                let dx = i32x8::splat(simd, x as i32 - cx) + col_offs;
-                push(ix2, iy2, r, dx, dy);
-                x += 8;
-            }
-            if x < w - 1 {
-                let rem = (w - 1) - x;
-                let start_x = w - 9;
-                let keep = idx8.simd_ge(i32x8::splat(simd, (8 - rem) as i32));
-                let (ix2, iy2, r) = load_step1(simd, src, err, rows, start_x);
-                let dx = i32x8::splat(simd, start_x as i32 - cx) + col_offs;
-                push(
-                    keep.select(ix2, zero),
-                    keep.select(iy2, zero),
-                    keep.select(r, zero),
-                    dx,
-                    dy,
-                );
-            }
+) -> ([i64; 9], [i64; 4]) {
+    splot_core::in_scope!(simd, {
+        let zero64 = i64x4::splat(simd, 0);
+        let (mut h00, mut h01, mut h02, mut h03) = (zero64, zero64, zero64, zero64);
+        let (mut h11, mut h13, mut h22, mut h23, mut h33) =
+            (zero64, zero64, zero64, zero64, zero64);
+        let (mut r0, mut r1, mut r2, mut r3) = (zero64, zero64, zero64, zero64);
+        let (cx, cy) = ((w / 2) as i32 - 1, (h / 2) as i32 - 1);
+        let zero = i32x8::splat(simd, 0);
+        let idx8 = i32x8::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7]);
+        let col_offs = if step == 1 {
+            idx8
         } else {
-            while x + 15 < w {
-                let (ix2, iy2, r) = load_step2(simd, src, err, rows, x);
-                let dx = i32x8::splat(simd, x as i32 - cx) + col_offs;
-                push(ix2, iy2, r, dx, dy);
-                x += 16;
-            }
-            if x < w - 1 {
-                let rem = (w - 1 - x).div_ceil(2);
-                let start_x = x + (rem - 1) * 2 - 14;
-                let keep = idx8.simd_ge(i32x8::splat(simd, (8 - rem) as i32));
-                let (ix2, iy2, r) = load_step2(simd, src, err, rows, start_x);
-                let dx = i32x8::splat(simd, start_x as i32 - cx) + col_offs;
-                push(
-                    keep.select(ix2, zero),
-                    keep.select(iy2, zero),
-                    keep.select(r, zero),
-                    dx,
-                    dy,
-                );
+            i32x8::load_array(simd, [0, 2, 4, 6, 8, 10, 12, 14])
+        };
+        let wide_enough = if step == 1 { w >= 10 } else { w >= 17 };
+        let last_x = w - 1;
+        for y in (1..h - 1).step_by(step) {
+            let dy = i32x8::splat(simd, y as i32 - cy);
+            let rows = ((y - 1) * w, y * w, (y + 1) * w);
+            let mut x = 1usize;
+            loop {
+                let (mut ix2, mut iy2, mut res, base_x, keep_from, done) = if !wide_enough {
+                    let (mut ix2_a, mut iy2_a, mut res_a) = ([0i32; 8], [0i32; 8], [0i32; 8]);
+                    let pred_at = |i: usize| i32::from(src[i]) - err[i];
+                    for (lane, col) in (1..last_x).step_by(step).enumerate() {
+                        ix2_a[lane] = pred_at(rows.1 + col + 1) - pred_at(rows.1 + col - 1);
+                        iy2_a[lane] = pred_at(rows.2 + col) - pred_at(rows.0 + col);
+                        res_a[lane] = err[rows.1 + col];
+                    }
+                    (
+                        i32x8::load_array(simd, ix2_a),
+                        i32x8::load_array(simd, iy2_a),
+                        i32x8::load_array(simd, res_a),
+                        1usize,
+                        0i32,
+                        true,
+                    )
+                } else if step == 1 {
+                    let (start_x, keep_from, done) = if x + 8 < w {
+                        let cur = x;
+                        x += 8;
+                        (cur, 0i32, x >= last_x)
+                    } else {
+                        (w - 9, (8 - (last_x - x)) as i32, true)
+                    };
+                    let (ix2, iy2, res) = load_step1(simd, src, err, rows, start_x);
+                    (ix2, iy2, res, start_x, keep_from, done)
+                } else {
+                    let (start_x, keep_from, done) = if x + 15 < w {
+                        let cur = x;
+                        x += 16;
+                        (cur, 0i32, x >= last_x)
+                    } else {
+                        let rem = (last_x - x).div_ceil(2);
+                        (x + (rem - 1) * 2 - 14, (8 - rem) as i32, true)
+                    };
+                    let (ix2, iy2, res) = load_step2(simd, src, err, rows, start_x);
+                    (ix2, iy2, res, start_x, keep_from, done)
+                };
+                if keep_from != 0 {
+                    let keep = idx8.simd_ge(i32x8::splat(simd, keep_from));
+                    ix2 = keep.select(ix2, zero);
+                    iy2 = keep.select(iy2, zero);
+                    res = keep.select(res, zero);
+                }
+                let dx = i32x8::splat(simd, base_x as i32 - cx) + col_offs;
+                let (j0, j1, j2, j3) = (ix2 * dx, ix2 * dy, iy2 * dx, iy2 * dy);
+                add_wide_mul(&mut h00, j0, j0);
+                add_wide_mul(&mut h01, j0, j1);
+                add_wide_mul(&mut h02, j0, j2);
+                add_wide_mul(&mut h03, j0, j3);
+                add_wide_mul(&mut h11, j1, j1);
+                add_wide_mul(&mut h13, j1, j3);
+                add_wide_mul(&mut h22, j2, j2);
+                add_wide_mul(&mut h23, j2, j3);
+                add_wide_mul(&mut h33, j3, j3);
+                add_wide_mul(&mut r0, j0, res);
+                add_wide_mul(&mut r1, j1, res);
+                add_wide_mul(&mut r2, j2, res);
+                add_wide_mul(&mut r3, j3, res);
+                if done {
+                    break;
+                }
             }
         }
-    }
-}
-
-#[expect(clippy::inline_always, reason = "retain SIMD target features")]
-#[inline(always)]
-fn gn_normal_eqs<S: Simd>(
-    simd: S,
-    dims: (usize, usize),
-    src: &[u16],
-    err: &[i32],
-    dof: usize,
-    step: usize,
-) -> ([[i64; 4]; 4], [i64; 4]) {
-    let z = i64x4::splat(simd, 0);
-    if dof == 2 {
-        let (mut h00, mut h01, mut h11) = (z, z, z);
-        let (mut r0, mut r1) = (z, z);
-        visit_grad_rows(simd, dims, src, err, step, |ix2, iy2, r, dx, dy| {
-            let j0 = ix2 * dx + iy2 * dy;
-            let j1 = ix2 * dy - iy2 * dx;
-            add_wide_mul(&mut h00, j0, j0);
-            add_wide_mul(&mut h01, j0, j1);
-            add_wide_mul(&mut h11, j1, j1);
-            add_wide_mul(&mut r0, j0, r);
-            add_wide_mul(&mut r1, j1, r);
-        });
-        let s01 = h01.reduce_sum();
-        let h = [
-            [h00.reduce_sum(), s01, 0, 0],
-            [s01, h11.reduce_sum(), 0, 0],
-            [0; 4],
-            [0; 4],
-        ];
-        (h, [r0.reduce_sum(), r1.reduce_sum(), 0, 0])
-    } else {
-        let (mut h00, mut h01, mut h02, mut h03) = (z, z, z, z);
-        let (mut h11, mut h13, mut h22, mut h23, mut h33) = (z, z, z, z, z);
-        let (mut r0, mut r1, mut r2, mut r3) = (z, z, z, z);
-        visit_grad_rows(simd, dims, src, err, step, |ix2, iy2, r, dx, dy| {
-            let (j0, j1, j2, j3) = (ix2 * dx, ix2 * dy, iy2 * dx, iy2 * dy);
-            add_wide_mul(&mut h00, j0, j0);
-            add_wide_mul(&mut h01, j0, j1);
-            add_wide_mul(&mut h02, j0, j2);
-            add_wide_mul(&mut h03, j0, j3);
-            add_wide_mul(&mut h11, j1, j1);
-            add_wide_mul(&mut h13, j1, j3);
-            add_wide_mul(&mut h22, j2, j2);
-            add_wide_mul(&mut h23, j2, j3);
-            add_wide_mul(&mut h33, j3, j3);
-            add_wide_mul(&mut r0, j0, r);
-            add_wide_mul(&mut r1, j1, r);
-            add_wide_mul(&mut r2, j2, r);
-            add_wide_mul(&mut r3, j3, r);
-        });
-        let (s01, s02, s03) = (h01.reduce_sum(), h02.reduce_sum(), h03.reduce_sum());
-        let (s13, s23) = (h13.reduce_sum(), h23.reduce_sum());
-        let h = [
-            [h00.reduce_sum(), s01, s02, s03],
-            [s01, h11.reduce_sum(), s03, s13],
-            [s02, s03, h22.reduce_sum(), s23],
-            [s03, s13, s23, h33.reduce_sum()],
-        ];
         (
-            h,
+            [
+                h00.reduce_sum(),
+                h01.reduce_sum(),
+                h02.reduce_sum(),
+                h03.reduce_sum(),
+                h11.reduce_sum(),
+                h13.reduce_sum(),
+                h22.reduce_sum(),
+                h23.reduce_sum(),
+                h33.reduce_sum(),
+            ],
             [
                 r0.reduce_sum(),
                 r1.reduce_sum(),
@@ -875,7 +832,7 @@ fn gn_normal_eqs<S: Simd>(
                 r3.reduce_sum(),
             ],
         )
-    }
+    })
 }
 
 /// Solves `(J^T J + λI) Δp = J^T (src - pred)` for 2-DOF (`ROTZOOM`) or 4-DOF
@@ -897,13 +854,30 @@ fn fit_delta_gn(
     if used < 16 {
         return None;
     }
-    let (h_int, r_int) =
-        encode_simd!(backend, simd => gn_normal_eqs(simd, (w, h), src, err, dof, step));
+    let ([h00, h01, h02, h03, h11, h13, h22, h23, h33], [r0, r1, r2, r3]) =
+        encode_simd!(backend, simd => gn_normal_eqs(simd, (w, h), src, err, step));
     let (mut hessian, mut rhs) = ([[0.0f64; 6]; 6], [0.0f64; 6]);
-    for row in 0..dof {
-        rhs[row] = (r_int[row] as f64) * 0.5;
-        for col in 0..dof {
-            hessian[row][col] = (h_int[row][col] as f64) * 0.25;
+    if dof == 2 {
+        let s01 = ((h01 - h02 + h13 - h23) as f64) * 0.25;
+        hessian[0][0] = ((h00 + 2 * h03 + h33) as f64) * 0.25;
+        hessian[0][1] = s01;
+        hessian[1][0] = s01;
+        hessian[1][1] = ((h11 - 2 * h03 + h22) as f64) * 0.25;
+        rhs[0] = ((r0 + r3) as f64) * 0.5;
+        rhs[1] = ((r1 - r2) as f64) * 0.5;
+    } else {
+        let h_int = [
+            [h00, h01, h02, h03],
+            [h01, h11, h03, h13],
+            [h02, h03, h22, h23],
+            [h03, h13, h23, h33],
+        ];
+        let r_int = [r0, r1, r2, r3];
+        for row in 0..dof {
+            rhs[row] = (r_int[row] as f64) * 0.5;
+            for col in 0..dof {
+                hessian[row][col] = (h_int[row][col] as f64) * 0.25;
+            }
         }
     }
     let diag_mean: f64 = (0..dof).map(|i| hessian[i][i]).sum::<f64>() / dof as f64;
