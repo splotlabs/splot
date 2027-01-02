@@ -440,7 +440,7 @@ fn check_fh_copy(obu: &ObuEnvelope<'_>, rec: &FirstFrameHeader, rep: &mut Valida
         rec.bits.num_frame_header_bits(),
     );
     let out = parse_frame_header_copy(&mut r, &rec.bits);
-    match out {
+    let check_tg = match out {
         FrameHeaderCopyOutcome::Mismatch { mismatch_bit: mb } => {
             let abs = sbit.saturating_add(mb);
             let (mbyte, mbit) = (
@@ -448,20 +448,17 @@ fn check_fh_copy(obu: &ObuEnvelope<'_>, rec: &FirstFrameHeader, rep: &mut Valida
                 BitOffset::try_new((abs % 8) as u8).unwrap_or(BitOffset::from_bits(0)),
             );
             emit_bit!(rep, mbyte, mbit, "frame-header/copy-bits-mismatch", "6.17.1"; "frame_header_copy() differs from the first tile group's frame header: header_bit[{mb}] is not equal to the bit at offset {mb} of the first frame header (NumFrameHeaderBits == {nb}); the differing bit is at byte {mbyte}, bit {mbit} (MSB-first) of the OBU payload");
+            r.skip_bits(2u64.saturating_add(nb).saturating_sub(r.consumed_bits()))
+                .is_ok()
         }
         FrameHeaderCopyOutcome::Truncated { available_bits: ab } => {
             emit_err!(rep, obu.offset, "frame-header/copy-bits-truncated", "6.2.1"; "the OBU payload ends inside frame_header_copy() after {ab} of {nb} header_bit f(1) reads; frame_header( isFirst == 0 ) must contain exactly NumFrameHeaderBits copied bits (§ 5.18.1), read from the § 6.2.1 OBU payload");
+            false
         }
-        _ => {}
-    }
-    if matches!(
-        out,
-        FrameHeaderCopyOutcome::Matches | FrameHeaderCopyOutcome::Mismatch { .. }
-    ) {
-        let mut sr = BitReader::new(obu.payload, obu.payload_offset());
-        if sr.skip_bits(2u64.saturating_add(nb)).is_ok() {
-            tile_group_structure_checks(obu, &mut sr, rec.tiles, false, rep);
-        }
+        _ => out == FrameHeaderCopyOutcome::Matches,
+    };
+    if check_tg {
+        tile_group_structure_checks(obu, &mut r, rec.tiles, false, rep);
     }
 }
 

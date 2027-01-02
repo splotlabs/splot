@@ -16,7 +16,9 @@ use splot_core::headers::frame::{
     FrameHeaderCore, FrameHeaderPrefix, ReferenceHeaderState, init_core_from_prefix,
     parse_core_body_observed,
 };
-use splot_core::headers::sequence::{MAX_SEQ_NUM, SequenceHeader, SequenceHeaderId};
+use splot_core::headers::sequence::{
+    MAX_NUM_MLAYERS, MAX_SEQ_NUM, SequenceHeader, SequenceHeaderId,
+};
 use splot_core::hls::MfhId;
 use splot_core::hls_state::ancillary::MfhSlotTable;
 use splot_core::obu::{FramePayloadPrefix, ObuPayload, ParsedObu, PayloadStatus};
@@ -155,7 +157,8 @@ struct LayerState {
     /// the highest embedded layer.
     configured: Option<(StreamInfo, u8)>,
     /// The configuration of each embedded layer after the last complete temporal unit.
-    info: Vec<StreamInfo>,
+    info: [Option<StreamInfo>; MAX_NUM_MLAYERS],
+    info_len: u8,
 }
 
 impl LayerState {
@@ -175,11 +178,15 @@ impl LayerState {
         let Some((info, max_mlayer)) = self.configured.take() else {
             return false;
         };
-        let info: Vec<_> = (0..=max_mlayer)
-            .map(|m| info.with_content(&self.content.effective(EmbeddedLayerId::from_bits(m))))
-            .collect();
-        let changed = info != self.info;
-        self.info = info;
+        let len = (usize::from(max_mlayer) + 1).min(MAX_NUM_MLAYERS);
+        let mut changed = len != usize::from(self.info_len);
+        for (m, slot) in self.info[..len].iter_mut().enumerate() {
+            let next = Some(
+                info.with_content(&self.content.effective(EmbeddedLayerId::from_bits(m as u8))),
+            );
+            changed |= core::mem::replace(slot, next) != next;
+        }
+        self.info_len = len as u8;
         changed
     }
     fn frame_reference(&self, prefix: &FrameHeaderPrefix) -> Option<SequenceReference> {
@@ -210,6 +217,7 @@ impl LayerState {
 pub struct Parser {
     hdr: Option<Box<crate::hdr::HdrState>>,
     layers: [Option<Box<LayerState>>; 32],
+    present_layers: XLayerSet,
     pictures_in_tu: XLayerSet,
     units: FrameUnitSegmenter,
     pending_refresh: Option<PendingRefresh>,
@@ -336,53 +344,46 @@ impl Parser {
             self.observe_frame(obu, first_picture_in_tu, observer, &mut facts);
             return facts;
         }
-        match &facts.payload {
-            Ok(ObuPayload {
-                syntax: PayloadStatus::Parsed(ParsedObu::SequenceHeader(header)),
-                tail,
-            }) if can_activate(obu)
-                && (self.accepts_invalid_ends || matches!(tail, None | Some(Ok(())))) =>
-            {
-                let id = header.general.seq_header_id;
-                facts.sequence = Some(SequenceReference::Available(id));
-                facts.replaced = self.store_sequence(x, header.as_ref().clone(), Some(obu.offset));
-                let sent = AccessDependency::SequenceHeader(u32::from(id.get()));
-                self.access.note_sent(x, sent);
-            }
-            Ok(ObuPayload {
-                syntax: PayloadStatus::Parsed(ParsedObu::MultiFrameHeader(header)),
-                tail,
-            }) => {
-                let layer = self.layers[usize::from(x.get())].get_or_insert_default();
-                facts.sequence = Some(layer.reference(header.mfh_seq_header_id));
-                if (self.accepts_invalid_ends || matches!(tail, Some(Ok(()))))
-                    && let Some(id) = layer.multi_frame_headers.save_from_obu(obu, header)
+        if let Ok(ObuPayload {
+            syntax: PayloadStatus::Parsed(parsed),
+            tail,
+        }) = &facts.payload
+        {
+            use AccessDependency as Dep;
+            let ok_tail = matches!(tail, Some(Ok(())));
+            match parsed {
+                ParsedObu::SequenceHeader(header)
+                    if can_activate(obu)
+                        && (self.accepts_invalid_ends || tail.is_none() || ok_tail) =>
                 {
-                    let sent = AccessDependency::MultiFrameHeader(id.get());
-                    self.access.note_sent(x, sent);
+                    let id = header.general.seq_header_id;
+                    facts.sequence = Some(SequenceReference::Available(id));
+                    facts.replaced =
+                        self.store_sequence(x, header.as_ref().clone(), Some(obu.offset));
+                    self.access
+                        .note_sent(x, Dep::SequenceHeader(u32::from(id.get())));
                 }
-            }
-            Ok(ObuPayload {
-                syntax: PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(record)),
-                tail: Some(Ok(())),
-            }) => self.access.note_record(x, record),
-            Ok(ObuPayload {
-                syntax: PayloadStatus::Parsed(ParsedObu::AtlasSegment(atlas)),
-                tail: Some(Ok(())),
-            }) => {
-                let sent = AccessDependency::AtlasSegment(atlas.atlas_segment_id);
-                self.access.note_sent(x, sent);
-            }
-            Ok(ObuPayload {
-                syntax: PayloadStatus::Parsed(ParsedObu::FilmGrain(grain)),
-                tail: Some(Ok(())),
-            }) => {
-                for model in &grain.models {
-                    let sent = AccessDependency::FilmGrainModel(model.slot);
-                    self.access.note_sent(x, sent);
+                ParsedObu::MultiFrameHeader(header) => {
+                    let accept = self.accepts_invalid_ends || ok_tail;
+                    let layer = self.layer_mut(x);
+                    facts.sequence = Some(layer.reference(header.mfh_seq_header_id));
+                    if accept && let Some(id) = layer.multi_frame_headers.save_from_obu(obu, header)
+                    {
+                        self.access.note_sent(x, Dep::MultiFrameHeader(id.get()));
+                    }
                 }
+                ParsedObu::LayerConfigurationRecord(r) if ok_tail => self.access.note_record(x, r),
+                ParsedObu::AtlasSegment(a) if ok_tail => {
+                    self.access
+                        .note_sent(x, Dep::AtlasSegment(a.atlas_segment_id));
+                }
+                ParsedObu::FilmGrain(g) if ok_tail => {
+                    for m in &g.models {
+                        self.access.note_sent(x, Dep::FilmGrainModel(m.slot));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
         if matches!(ty, ObuType::MetadataShort | ObuType::MetadataGroup)
             && let Some(hdr) = &mut self.hdr
@@ -390,8 +391,9 @@ impl Parser {
             hdr.observe(obu, facts.payload.as_ref().ok());
         }
         if ty == ObuType::ContentInterpretation {
-            let layer = self.layers[usize::from(x.get())].get_or_insert_default();
-            layer.content.declare(obu, facts.payload.as_ref().ok());
+            self.layer_mut(x)
+                .content
+                .declare(obu, facts.payload.as_ref().ok());
         }
         self.units
             .observe(obu, SegRole::of_ancillary(obu), &mut facts.structure);
@@ -405,15 +407,20 @@ impl Parser {
     pub fn end_temporal_unit(&mut self) -> UnitFacts {
         let mut facts = UnitFacts::default();
         self.units.flush(&mut facts.structure);
-        for (x, layer) in (0..).zip(&mut self.layers) {
-            if let Some(hdr) = &mut self.hdr
-                && self.unit_offset.is_some()
-            {
-                let seq = layer.as_ref().and_then(|l| l.sequence(l.active?));
-                hdr.finish(ExtendedLayerId::from_bits(x), seq.map(|s| &s.header));
+        if let Some(hdr) = &mut self.hdr
+            && self.unit_offset.is_some()
+        {
+            for (id, layer) in (0u8..31).zip(&self.layers) {
+                let seq = layer.as_deref().and_then(|l| l.sequence(l.active?));
+                hdr.finish(ExtendedLayerId::from_bits(id), seq.map(|s| &s.header));
             }
-            if layer.as_mut().is_some_and(|l| l.end_temporal_unit()) {
-                facts.changed_layers.insert(ExtendedLayerId::from_bits(x));
+        }
+        for x in self.present_layers.iter() {
+            if self.layers[usize::from(x.get())]
+                .as_deref_mut()
+                .is_some_and(LayerState::end_temporal_unit)
+            {
+                facts.changed_layers.insert(x);
             }
         }
         self.pictures_in_tu.clear();
@@ -428,12 +435,12 @@ impl Parser {
     ///
     /// `None` until a frame of the extended layer uses an available sequence header. A header
     /// that no frame uses has no effect. [`UnitFacts::changed_layers`] shows when this changes.
-    pub fn stream_info(
-        &self,
-        xlayer: ExtendedLayerId,
-        mlayer: EmbeddedLayerId,
-    ) -> Option<&StreamInfo> {
-        self.layer(xlayer)?.info.get(usize::from(mlayer.get()))
+    pub fn stream_info(&self, x: ExtendedLayerId, m: EmbeddedLayerId) -> Option<&StreamInfo> {
+        self.layer(x)
+            .filter(|l| m.get() < l.info_len)?
+            .info
+            .get(usize::from(m.get()))?
+            .as_ref()
     }
     /// The content interpretation of an embedded layer after the last complete temporal unit.
     pub fn content_interpretation(
@@ -442,8 +449,8 @@ impl Parser {
         mlayer: EmbeddedLayerId,
     ) -> EffectiveContentInterpretation<'_> {
         self.layer(xlayer)
-            .map_or(EffectiveContentInterpretation::Unavailable, |layer| {
-                layer.content.effective(mlayer)
+            .map_or(EffectiveContentInterpretation::Unavailable, |l| {
+                l.content.effective(mlayer)
             })
     }
 
@@ -461,18 +468,14 @@ impl Parser {
     /// The available sequence header with this ID.
     pub fn sequence(
         &self,
-        xlayer: ExtendedLayerId,
+        x: ExtendedLayerId,
         id: SequenceHeaderId,
     ) -> Option<&StoredSequenceHeader> {
-        self.layer(xlayer)?.sequence(id)
+        self.layer(x)?.sequence(id)
     }
     /// The available sequence headers of a layer.
-    pub fn sequences(
-        &self,
-        xlayer: ExtendedLayerId,
-    ) -> impl Iterator<Item = &StoredSequenceHeader> {
-        let layer = self.layer(xlayer);
-        layer
+    pub fn sequences(&self, x: ExtendedLayerId) -> impl Iterator<Item = &StoredSequenceHeader> {
+        self.layer(x)
             .into_iter()
             .flat_map(|l| l.sequences.iter().flatten().map(AsRef::as_ref))
     }
@@ -493,6 +496,11 @@ impl Parser {
         self.layers[usize::from(xlayer.get())].as_deref()
     }
 
+    fn layer_mut(&mut self, xlayer: ExtendedLayerId) -> &mut LayerState {
+        self.present_layers.insert(xlayer);
+        self.layers[usize::from(xlayer.get())].get_or_insert_default()
+    }
+
     fn store_sequence(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -500,7 +508,7 @@ impl Parser {
         offset: Option<ByteOffset>,
     ) -> Option<Box<StoredSequenceHeader>> {
         let id = header.general.seq_header_id;
-        let layer = self.layers[usize::from(xlayer.get())].get_or_insert_default();
+        let layer = self.layer_mut(xlayer);
         if offset.is_some() {
             layer.active.get_or_insert(id);
         }
@@ -519,13 +527,15 @@ impl Parser {
         self.pictures_in_tu.insert(x);
         let (mut previous_sequence, mut header) = (None, None);
         if let Some(prefix) = facts.frame_header_prefix_and_bits() {
-            let layer = self.layers[usize::from(x.get())].get_or_insert_default();
+            let layer = self.layer_mut(x);
             let reference = layer.frame_reference(prefix.0);
             if let Some(id) = reference.and_then(SequenceReference::id) {
                 previous_sequence = layer.active.replace(id);
-                layer.configured = layer.sequence(id).map(|stored| {
-                    let max_mlayer = stored.header.general.max_mlayer_id.get();
-                    (StreamInfo::new(&stored.header), max_mlayer)
+                layer.configured = layer.sequence(id).map(|s| {
+                    (
+                        StreamInfo::new(&s.header),
+                        s.header.general.max_mlayer_id.get(),
+                    )
                 });
                 let role = SegRole::of_frame(obu, None, None);
                 if self.units.commits_pending_ref_update(obu, role) {
@@ -600,8 +610,7 @@ impl Parser {
     /// OLK or, when no earlier frame initialized it, the RAS frame at which decoding starts.
     fn reset_content(&mut self, obu: &ObuEnvelope<'_>, facts: &ObuFacts<'_>) {
         let header = &obu.header;
-        let layer =
-            self.layers[usize::from(header.extended_layer_id.get())].get_or_insert_default();
+        let layer = self.layer_mut(header.extended_layer_id);
         let initializes = match header.obu_type {
             ObuType::ClosedLoopKey | ObuType::OpenLoopKey => true,
             ObuType::RasFrame => layer.content.is_uninitialized(),
@@ -679,8 +688,7 @@ impl Parser {
     fn commit_refresh(&mut self) {
         if let Some(pending) = self.pending_refresh.take() {
             let x = pending.header.extended_layer_id;
-            let layer = self.layers[usize::from(x.get())].get_or_insert_default();
-            pending.apply(layer.references.get_or_insert_default());
+            pending.apply(self.layer_mut(x).references.get_or_insert_default());
         }
     }
 

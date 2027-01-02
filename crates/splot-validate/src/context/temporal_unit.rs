@@ -538,11 +538,15 @@ impl RapReplayTracker {
         });
     }
     /// Whether a decoder that starts at `rap_tu` gets an object that `senders` send in unit `tu`.
-    fn visible(&self, (tu, senders, lead): (u64, XLayerSet, bool), rap_tu: u64) -> bool {
+    fn visible(
+        history: &[RapHistory; 32],
+        (tu, senders, lead): (u64, XLayerSet, bool),
+        rap_tu: u64,
+    ) -> bool {
         !(tu != rap_tu && lead)
             && senders.iter().any(|s| {
                 s.is_global()
-                    || self.history[usize::from(s.get())]
+                    || history[usize::from(s.get())]
                         .range(rap_tu..=tu)
                         .any(|(&t, &l)| t == rap_tu || !l)
             })
@@ -601,11 +605,11 @@ impl RapReplayTracker {
             } else {
                 &self.history[usize::from(layer.get())]
             };
-            let mut state = self.objects.remove(&key).unwrap_or_default();
+            let state = self.objects.entry(key).or_default();
             for &rap_tu in hist.range(state.settled..).map(|(t, _)| t) {
                 if (tu > rap_tu && lead)
                     || state.done.contains(&rap_tu)
-                    || self.visible((tu, senders, lead), rap_tu)
+                    || Self::visible(&self.history, (tu, senders, lead), rap_tu)
                 {
                     continue;
                 }
@@ -624,7 +628,6 @@ impl RapReplayTracker {
                     K::Qm(_, lv) => "quantizer matrix level", "7.3.8.9", ("custom quantizer matrix level {lv}");
                 }
             }
-            self.objects.insert(key, state);
         }
         for (key, senders) in core::mem::take(&mut self.resent) {
             self.record(key, (tu, senders, lead));
