@@ -932,6 +932,7 @@ impl InverseTransformAdd {
     }
 
     /// The constant residual at `bit_depth` of a `DCT_DCT` block whose only nonzero coefficient is the first of `coeffs` (as `Self::add_with` takes them), or `None` when the block's residual is not constant.
+    #[cfg(any(target_arch = "x86_64", test))]
     #[inline]
     #[must_use]
     pub(crate) fn flat_residual(
