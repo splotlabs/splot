@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+## [0.21.0](https://github.com/splotlabs/splot/compare/v0.20.0...v0.21.0) - 2027-01-02
+
+### Added
+
+- *(encode)* upgrade film grain denoising, AR calibration, and slot stability ([#3466](https://github.com/splotlabs/splot/pull/3466))
+- *(encode)* phase 5 holistic preset calibration and fsc decoupling ([#3462](https://github.com/splotlabs/splot/pull/3462))
+- *(encode)* upgrade SOTA intra prediction tools (IBP, WAIP, MRLS, DIP, CfL, MHCCP, DPCM) ([#3451](https://github.com/splotlabs/splot/pull/3451))
+- *(encode)* upgrade screen content tools with IntraBC morph, Palette RDO, and 3-class dynamic classifier ([#3443](https://github.com/splotlabs/splot/pull/3443))
+- *(encode)* upgrade partitioning with SB256, extended partitions, and SDP ([#3439](https://github.com/splotlabs/splot/pull/3439))
+
+### Fixed
+
+- *(encode)* align config::options::TUNES with Tune::{Xpsnr, Psnr} ([#3455](https://github.com/splotlabs/splot/pull/3455))
+- *(recon)* match source span before reusing TIP columns ([#3454](https://github.com/splotlabs/splot/pull/3454))
+- *(recon)* validate extents, strides, and span in refine-MV area checks ([#3458](https://github.com/splotlabs/splot/pull/3458))
+- *(recon)* check stride and source span in TIP overlap carry ([#3457](https://github.com/splotlabs/splot/pull/3457))
+- *(recon)* saturate luma origin offsets before clipping in Wiener chroma ([#3459](https://github.com/splotlabs/splot/pull/3459))
+- *(recon)* align GDF kernel labels and tile dispatch with AVX-512 ([#3460](https://github.com/splotlabs/splot/pull/3460))
+
+### Other
+
+- *(decode)* vectorize CDF store average, blend and count scaling ([#3477](https://github.com/splotlabs/splot/pull/3477))
+- *(encode)* vectorize tx partition stats, fast-MD proxy and DPCM screening ([#3479](https://github.com/splotlabs/splot/pull/3479))
+- *(encode)* eliminate redundant loop-filter, kernel, and header work ([#3475](https://github.com/splotlabs/splot/pull/3475))
+- *(encode)* vectorize lookahead motion, half-pel SAD, region MADs, and chroma means ([#3471](https://github.com/splotlabs/splot/pull/3471))
+- *(encode)* eliminate redundant search work and deduplicate mode decision ([#3470](https://github.com/splotlabs/splot/pull/3470))
+- *(encode)* vectorize BRU squared error and peak block deviation ([#3453](https://github.com/splotlabs/splot/pull/3453))
+- *(encode)* keep TCQ steps in the SIMD target scope ([#3450](https://github.com/splotlabs/splot/pull/3450))
+- *(encode)* reuse AC parity after removing a level ([#3449](https://github.com/splotlabs/splot/pull/3449))
+- *(encode)* verify weighted TCQ trellises through 32×32 ([#3447](https://github.com/splotlabs/splot/pull/3447))
+- *(recon)* vectorize BAWP, user QM weights, IST 4x4/range and area_sad ([#3469](https://github.com/splotlabs/splot/pull/3469))
+- *(recon)* shift LCG output by 7 in secondary transform test ([#3456](https://github.com/splotlabs/splot/pull/3456))
+- *(recon)* prepare 10-bit bilinear predictions in 32 AVX-512 lanes ([#3445](https://github.com/splotlabs/splot/pull/3445))
+- *(recon)* pair AVX-512 byte taps in CDEF luma ([#3438](https://github.com/splotlabs/splot/pull/3438))
+
 ## [0.20.0](https://github.com/splotlabs/splot/compare/v0.19.0...v0.20.0) - 2027-01-01
 
 ### Added
