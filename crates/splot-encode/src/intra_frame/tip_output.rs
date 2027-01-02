@@ -213,7 +213,9 @@ impl IntraFrameCoder {
         let ol = self.open_loop_tip_stats(plan, probe);
         let hint = self.window.tip_hints.get(&plan.display_index).copied();
         let area = (u64::from(self.params.width) * u64::from(self.params.height)).max(1);
-        let is_screen = self.preset.integer_mv || self.preset.palette || self.preset.fsc;
+        let is_screen = probe
+            .allow_screen_content_tools
+            .unwrap_or(self.sequence.screen_content.seq_force_screen_content_tools != 0);
         if let Some((complexity, intra)) = hint {
             if is_screen
                 && ((intra / area >= 12 && complexity * 100 > intra * 45)

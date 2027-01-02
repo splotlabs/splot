@@ -240,10 +240,11 @@ pub(super) fn eval_fast_interintra(
     lambda: Lambda,
     single: InterModes,
     single_satd: u64,
+    allow_screen: bool,
 ) -> crate::tile_writer::Result<[Option<(InterPrediction, u64)>; 2]> {
     if !inputs.preset.interintra
         || inputs.preset.palette
-        || inputs.preset.fsc
+        || allow_screen
         || single.bawp.is_some()
         || single.ref_frame >= syntax.reference_count()
     {

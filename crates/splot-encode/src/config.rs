@@ -1224,6 +1224,7 @@ impl Config {
         self.apply_preset(row, false, |_, _| {})
     }
 
+    #[inline(never)]
     fn apply_preset(
         &self,
         row: &PresetParams,
@@ -1250,6 +1251,8 @@ impl Config {
         let mut explicit_bitrate_mini_gop = false;
         let mut explicit_gdf_unit_sb = false;
         let mut explicit_psnr_aq = false;
+        let mut explicit_opfl_refine_choose = false;
+        let mut explicit_tip_refinemv = false;
         for (name, value) in &self.preset_overrides {
             if self.is_lossless() && PresetParams::lossless_refuses(name, value) {
                 return Err(Error::LosslessWith { what: name.clone() });
@@ -1260,37 +1263,69 @@ impl Config {
             explicit_bitrate_mini_gop |= field == "bitrate_mini_gop_size";
             explicit_gdf_unit_sb |= field == "gdf_unit_sb";
             explicit_psnr_aq |= field == "psnr_aq";
+            explicit_opfl_refine_choose |= field == "opfl_refine_choose";
+            explicit_tip_refinemv |= field == "tip_refinemv";
+        }
+        let mut record_derived = |target: &'static str, causes: &[(&'static str, bool)]| {
+            if let Some(origin) = causes
+                .iter()
+                .filter(|&&(_, active)| active)
+                .filter_map(|&(name, _)| origins.get(name).copied())
+                .max_by_key(|&(s, _)| s)
+                .map(|(_, o)| o)
+            {
+                record(target, origin);
+            }
+        };
+        if !explicit_opfl_refine_choose
+            && row.opfl_refine_choose
+            && (!row.opfl || row.opfl_refine_all)
+        {
+            row.opfl_refine_choose = false;
+            record_derived(
+                "opfl_refine_choose",
+                &[
+                    ("opfl", !row.opfl),
+                    ("opfl_refine_all", row.opfl_refine_all),
+                ],
+            );
+        }
+        if !explicit_tip_refinemv
+            && row.tip_refinemv
+            && !row.opfl
+            && !row.opfl_refine_choose
+            && !row.refinemv
+        {
+            row.tip_refinemv = false;
+            record_derived(
+                "tip_refinemv",
+                &[
+                    ("opfl", true),
+                    ("opfl_refine_choose", true),
+                    ("refinemv", true),
+                ],
+            );
         }
         if screen_row && !row.intrabc_local && !explicit_intrabc_inter && row.intrabc_inter {
             row.intrabc_inter = false;
-            if let Some(&(_, origin)) = origins.get("intrabc_local") {
-                record("intrabc_inter", origin);
-            }
+            record_derived("intrabc_inter", &[("intrabc_local", true)]);
         }
         if !explicit_bitrate_mini_gop && row.bitrate_mini_gop_size > row.mini_gop_size {
             row.bitrate_mini_gop_size = row.mini_gop_size;
-            if let Some(&(_, origin)) = origins.get("mini_gop_size") {
-                record("bitrate_mini_gop_size", origin);
-            }
+            record_derived("bitrate_mini_gop_size", &[("mini_gop_size", true)]);
         }
         if (row.gdf_candidates == 0 || row.max_block_log2 > 6)
             && !explicit_gdf_unit_sb
             && row.gdf_unit_sb
         {
             row.gdf_unit_sb = false;
-            let gdf_src = (row.gdf_candidates == 0)
-                .then(|| origins.get("gdf_candidates").copied())
-                .flatten();
-            let block_src = (row.max_block_log2 > 6)
-                .then(|| origins.get("max_block_log2").copied())
-                .flatten();
-            if let Some((_, origin)) = [gdf_src, block_src]
-                .into_iter()
-                .flatten()
-                .max_by_key(|&(s, _)| s)
-            {
-                record("gdf_unit_sb", origin);
-            }
+            record_derived(
+                "gdf_unit_sb",
+                &[
+                    ("gdf_candidates", row.gdf_candidates == 0),
+                    ("max_block_log2", row.max_block_log2 > 6),
+                ],
+            );
         }
         if self.tune == Tune::Psnr
             && row.xpsnr_aq == 0
