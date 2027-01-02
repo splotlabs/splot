@@ -262,7 +262,10 @@ pub_structs! {
 }
 
 trait SplitFrameTyped {
-    fn parse_start(&self) -> Result<(inter::PendingInterWalk, inter::FrameDecodeGeometry)>;
+    fn parse_start(
+        &self,
+        be: SimdBackend,
+    ) -> Result<(inter::PendingInterWalk, inter::FrameDecodeGeometry)>;
     fn prepare(&self) -> Result<(usize, usize, usize, bool, bool)>;
     fn attach(&self) -> Result<()>;
     fn resolve(&self, band: usize) -> Result<(usize, bool)>;
@@ -299,9 +302,9 @@ impl SplitFrameCore {
             (*self.motion.get_mut(), self.entropy, self.motion_deps, self.parse_progress) = (Some(motion), entropy, motion_deps, Some(parse_progress));
             for st in [PARSE, PREPARE, ATTACH, OUTPUT] { self.stages[st].reset(1); }
         };
-        fn parse(&self, typed: &dyn SplitFrameTyped) -> Result<()> => {
+        fn parse(&self, typed: &dyn SplitFrameTyped, be: SimdBackend) -> Result<()> => {
             if self.failed.load(Ordering::Acquire) { return Ok(()); }
-            let (mut pending, geometry) = typed.parse_start()?;
+            let (mut pending, geometry) = typed.parse_start(be)?;
             if pending.tiles() > 1 {
                 let jobs = pending.into_tile_jobs()?;
                 let tiles = jobs.len();
@@ -315,12 +318,12 @@ impl SplitFrameCore {
             self.early_ready.store(true, Ordering::Release);
             self.wake.notify_many(1);
             let upr = core::num::NonZeroUsize::new(geometry.mi_dimensions().1.div_ceil(geometry.sb_h4().max(1))).unwrap_or(core::num::NonZeroUsize::MIN);
-            if pending.parse_units_while(upr, || !self.failed.load(Ordering::Acquire))? { self.parse_finished(pending.finish()?)?; }
+            if pending.parse_units_while(upr, || !self.failed.load(Ordering::Acquire))? { self.parse_finished(pending.finish(be)?)?; }
             Ok(())
         };
-        fn parse_tile(&self, tile: usize) -> Result<()> => {
+        fn parse_tile(&self, be: SimdBackend, tile: usize) -> Result<()> => {
             if self.failed.load(Ordering::Acquire) { return Ok(()); }
-            if let inter::TileParseOutcome::FrameDone(def) = self.tile_jobs.get().ok_or_else(inv_sched)?.parse_tile(tile, || !self.failed.load(Ordering::Acquire))? { self.parse_finished(def)?; }
+            if let inter::TileParseOutcome::FrameDone(def) = self.tile_jobs.get().ok_or_else(inv_sched)?.parse_tile(be, tile, || !self.failed.load(Ordering::Acquire))? { self.parse_finished(def)?; }
             Ok(())
         };
         fn finalize_deferred(&self, def: inter::DeferredInterWalk) -> Result<()> => {
@@ -386,7 +389,7 @@ impl SplitFrameCore {
             let mut unlocked = 0usize;
             #[cfg(feature = "block-evidence")] let interval = self.timer.as_ref().map(FrameTimer::start);
             let out = match claim.stage {
-                PARSE => self.parse(typed).map(|()| true),
+                PARSE => self.parse(typed, be).map(|()| true),
                 PREPARE => typed.prepare().map(|(rlen, blen, flen, pr, skip)| {
                     self.skip_precompute.store(skip, Ordering::Release);
                     self.stages[RESOLVE].set_rows(rlen); self.project.set_rows(rlen); self.precompute.set_rows(if skip { 0 } else { blen }); self.stages[COMMIT].set_rows(blen);
@@ -406,7 +409,7 @@ impl SplitFrameCore {
                 COMMIT => typed.commit(be, claim.row).map(|()| true),
                 FRONTIER => typed.frontier(be, claim.row).map(|n| { unlocked = n; true }),
                 PRECOMPUTE => typed.precompute(be, claim.row, worker).map(|()| true),
-                TILE => self.parse_tile(claim.row).map(|()| true),
+                TILE => self.parse_tile(be, claim.row).map(|()| true),
                 PROJECT => typed.project(be, claim.row).map(|()| true),
                 FILTER => typed.filter(be, claim.row).map(|()| true),
                 _ => typed.output().map(|()| true),
@@ -472,14 +475,14 @@ impl<T: SplitSample> SplitFrame<T> {
 
 impl<T: SplitSample> SplitFrameTyped for SplitFrame<T> {
     def_fns! {
-        fn parse_start(&self) -> Result<(inter::PendingInterWalk, inter::FrameDecodeGeometry)> => {
+        fn parse_start(&self, be: SimdBackend) -> Result<(inter::PendingInterWalk, inter::FrameDecodeGeometry)> => {
             let SplitFrameInputs { records, candidate, core, sequence, reference, bit_depth, geometry, motion, parse_progress, quantizer, products, unit, finish, .. } = take_opt(&self.inputs)?;
             *self.finish.lock() = Some(SplitFinish {
                 finish, candidate: candidate.clone(), unit: unit.clone(), core: Arc::clone(&core),
                 sequence: Arc::clone(&sequence), reference: Arc::clone(&reference), quantizer: quantizer.clone(),
             });
             let start = inter::InterFrameStart { records, candidate, core, sequence, options: &self.core.options, reference, bit_depth, geometry, motion, parse_progress, quantizer, products };
-            let (early, pending) = { let mut ws = self.workspace.lock(); start.run(unit, &mut ws)? };
+            let (early, pending) = { let mut ws = self.workspace.lock(); start.run(be, unit, &mut ws)? };
             *self.early.lock() = Some(early);
             Ok((pending, geometry))
         };
@@ -619,7 +622,7 @@ impl<T: SplitSample> TipFrame<T> {
             let TipFrameInputs { candidate, core, sequence, reference, geometry, mut products, motion, finish, .. } = take_opt(&self.inputs)?;
             let progress = finish.progress_handle();
             *self.finish.lock() = Some(finish);
-            let (cdfs, segs) = inter::tip_output_products(&core, &candidate, &sequence, &self.options, &reference, &geometry, &mut products)?;
+            let (cdfs, segs) = inter::tip_output_products(be, &core, &candidate, &sequence, &self.options, &reference, &geometry, &mut products)?;
             let _ = products.settle(cdfs, None, segs);
             let spares = self.spares.lock().pop();
             let work = inter::TipOutputStages::init(be, spares, progress, &sequence, &core, &reference, geometry, candidate.offset(), (!self.inline).then_some(motion))?;

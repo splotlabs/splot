@@ -24,14 +24,12 @@ pub(super) struct CdfLayout<const E: usize> {
 }
 
 pub(super) const fn cdf_layout<const E: usize>(shapes: [(usize, usize); E]) -> CdfLayout<E> {
-    let (mut spans, mut bounds) = (
-        [RowSpan {
-            offset: 0,
-            row_len: 0,
-            rows: 0,
-        }; E],
-        [0; ROW_LENS + 1],
-    );
+    const ZERO: RowSpan = RowSpan {
+        offset: 0,
+        row_len: 0,
+        rows: 0,
+    };
+    let (mut spans, mut bounds) = ([ZERO; E], [0; ROW_LENS + 1]);
     let (mut offset, mut placed, mut row_len) = (0, 0, MIN_ROW_LEN);
     while row_len <= MAX_ROW_LEN {
         let mut el = 0;
@@ -59,24 +57,19 @@ pub(super) const fn cdf_layout<const E: usize>(shapes: [(usize, usize); E]) -> C
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Entry {
-    Probability,
-    Count,
-    End,
-}
-
-pub(super) const fn entries<const LEN: usize>(bounds: &RowLenBounds) -> [Entry; LEN] {
-    let (mut state, mut len, mut end) = ([Entry::Probability; LEN], MIN_ROW_LEN, 0);
-    while end < LEN {
+pub(super) const fn role_masks<const CHUNKS: usize>(bounds: &RowLenBounds) -> [[u16; CHUNKS]; 2] {
+    let (mut count, mut end_m) = ([0u16; CHUNKS], [0u16; CHUNKS]);
+    let (mut len, mut end, total) = (MIN_ROW_LEN, 0, bounds[ROW_LENS]);
+    while end < total {
         while end == bounds[len + 1 - MIN_ROW_LEN] {
             len += 1;
         }
         end += len;
-        state[end - 2] = Entry::Count;
-        state[end - 1] = Entry::End;
+        let (c, e) = (end - 2, end - 1);
+        count[c >> 4] |= 1u16 << (c & 15);
+        end_m[e >> 4] |= 1u16 << (e & 15);
     }
-    state
+    [count, end_m]
 }
 
 pub(super) const fn set_rows(store: &mut [u16], span: RowSpan, rows: &[u16]) {
@@ -126,19 +119,19 @@ macro_rules! cdf_rows {
             $($sub_vis $sub: $sub_ty,)*
         }
         impl $name {
-            const ENTRIES: [$crate::bitstream::tile_payload::cdf::layout::Entry; $element::LAYOUT.len] =
-                $crate::bitstream::tile_payload::cdf::layout::entries(&$element::LAYOUT.bounds);
-            pub(in crate::bitstream::tile_payload::cdf) fn average<const EDGE: bool>(&mut self, tile: &Self, index: u32, shift: u8) {
-                $crate::bitstream::tile_payload::cdf::util::average::<EDGE>(&mut self.store, &tile.store, &Self::ENTRIES, index, shift);
-                $(self.$sub.average::<EDGE>(&tile.$sub, index, shift);)*
+            const ROLE_MASKS: [[u16; $element::LAYOUT.len.div_ceil(16)]; 2] =
+                $crate::bitstream::tile_payload::cdf::layout::role_masks(&$element::LAYOUT.bounds);
+            pub(in crate::bitstream::tile_payload::cdf) fn average<const EDGE: bool, S: fearless_simd::Simd>(&mut self, simd: S, tile: &Self, index: u32, shift: u8) {
+                $crate::bitstream::tile_payload::cdf::util::average::<EDGE, S>(simd, &mut self.store, &tile.store, [&Self::ROLE_MASKS[0], &Self::ROLE_MASKS[1]], index, shift);
+                $(self.$sub.average::<EDGE, S>(simd, &tile.$sub, index, shift);)*
             }
-            pub(in crate::bitstream::tile_payload::cdf) fn blend(&mut self, primary: &Self, saved: &Self) {
-                $crate::bitstream::tile_payload::cdf::util::blend_cdf_store(&mut self.store, &primary.store, &saved.store, &Self::ENTRIES);
-                $(self.$sub.blend(&primary.$sub, &saved.$sub);)*
+            pub(in crate::bitstream::tile_payload::cdf) fn blend<S: fearless_simd::Simd>(&mut self, simd: S, primary: &Self, saved: &Self) {
+                $crate::bitstream::tile_payload::cdf::util::blend_cdf_store(simd, &mut self.store, &primary.store, &saved.store, &Self::ROLE_MASKS[0]);
+                $(self.$sub.blend(simd, &primary.$sub, &saved.$sub);)*
             }
-            pub(in crate::bitstream::tile_payload::cdf) fn scale_counts_for_frame_end_update(&mut self) {
-                $crate::bitstream::tile_payload::cdf::util::scale_cdf_store(&mut self.store, &Self::ENTRIES);
-                $(self.$sub.scale_counts_for_frame_end_update();)*
+            pub(in crate::bitstream::tile_payload::cdf) fn scale_counts_for_frame_end_update<S: fearless_simd::Simd>(&mut self, simd: S) {
+                $crate::bitstream::tile_payload::cdf::util::scale_cdf_store(simd, &mut self.store, &Self::ROLE_MASKS[0]);
+                $(self.$sub.scale_counts_for_frame_end_update(simd);)*
             }
             #[cfg(any(debug_assertions, fuzzing, test))]
             pub(crate) fn rows_valid(&self) -> bool {
@@ -176,11 +169,14 @@ mod tests {
         assert_eq!(layout.spans.map(|s| s.offset), [15, 0, 27, 23]);
         assert_eq!(layout.bounds, [0, 15, 27, 27, 27, 27, 27, 36]);
         assert_eq!(layout.len, 36);
-        let state = entries::<36>(&layout.bounds);
+        let [count, end_m] = role_masks::<3>(&layout.bounds);
         let rows = [1, 4, 7, 10, 13, 17, 21, 25, 34];
-        for (i, &kind) in state.iter().enumerate() {
-            assert_eq!(kind == Entry::Count, rows.contains(&i));
-            assert_eq!(kind == Entry::End, i > 0 && rows.contains(&(i - 1)));
+        for i in 0..48 {
+            assert_eq!((count[i >> 4] >> (i & 15)) & 1 != 0, rows.contains(&i));
+            assert_eq!(
+                (end_m[i >> 4] >> (i & 15)) & 1 != 0,
+                i > 0 && rows.contains(&(i - 1))
+            );
         }
         let mut store: [u16; 36] = core::array::from_fn(|entry| entry as u16);
         set_rows(&mut store, layout.spans[3], &[1, 2, 3, 4]);

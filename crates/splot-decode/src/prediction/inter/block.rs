@@ -332,15 +332,16 @@ inter_fns! {
         })
     };
     #[inline(never)]
-    fn finish_frame_cdfs(initial: &Arc<FrameCdfSubset>, work_units: &mut [DecodeTileWorkUnit], products: &mut super::FrameProductWriters) -> Result<Arc<FrameCdfSubset>> => {
+    fn finish_frame_cdfs(backend: splot_core::simd::SimdBackend, initial: &Arc<FrameCdfSubset>, work_units: &mut [DecodeTileWorkUnit], products: &mut super::FrameProductWriters) -> Result<Arc<FrameCdfSubset>> => {
         let output = products.frame_cdfs()?;
-        if !work_units.iter_mut().rev().any(|tile| output.transfer_saved_tile(tile.cdf_mut())) {
-            output.fold_frame_end(initial, work_units.iter().map(|t| (t.tile_num(), t.cdf().tile_cdfs(), t.cdf().save_policy())));
+        if !work_units.iter_mut().rev().any(|tile| output.transfer_saved_tile(backend, tile.cdf_mut())) {
+            output.fold_frame_end(backend, initial, work_units.iter().map(|t| (t.tile_num(), t.cdf().tile_cdfs(), t.cdf().save_policy())));
         }
         products.cdf_output()
     };
     #[inline(never)]
     fn finish_inter_blocks(
+        backend: splot_core::simd::SimdBackend,
         tile_plan: crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>,
         payload: &mut crate::bitstream::tile_payload::TilePayloadScratch,
         (params, initial_frame_cdfs, previous): (&tile::TileWalkParams, &Arc<FrameCdfSubset>, Option<&Arc<FrameSegmentIdMap>>),
@@ -351,7 +352,7 @@ inter_fns! {
         let mut tile_plan = tile_plan;
         let work_units = tile_plan.work_units_mut();
         validate_bru_regions(params.bru_modes.as_deref(), work_units)?;
-        let frame_cdfs = finish_frame_cdfs(initial_frame_cdfs, work_units, products)?;
+        let frame_cdfs = finish_frame_cdfs(backend, initial_frame_cdfs, work_units, products)?;
         let mut ccso_state = walked.ccso_state;
         let reused = super::reused_ccso_grids(core, sequence, reference);
         ccso_state.load_reused_blocks(super::reused_ccso_sources(&reused))?;
@@ -376,7 +377,7 @@ inter_fns! {
         let segment_ids = if previous.is_some() { None } else { products.segment_ids(params.mi_rows, params.mi_cols, segmentation_enabled(core))? };
         let (tile_scratch, workspace, walked) = tile::decode_tiles(backend, tile_scratch, &mut records, &mut tile_plan, &params, sequence, core, temporal_context, reference, ref_frame_idx, workspace, cdef_state, gdf_state, ccso_state, motion_field, segment_ids)?;
         scratch.tile = Some(tile_scratch);
-        let (frame_cdfs, filter_inputs, segment_ids) = finish_inter_blocks(tile_plan, &mut scratch.payload, (&params, &initial_frame_cdfs, previous), (sequence, core, reference), records, walked, products)?;
+        let (frame_cdfs, filter_inputs, segment_ids) = finish_inter_blocks(backend, tile_plan, &mut scratch.payload, (&params, &initial_frame_cdfs, previous), (sequence, core, reference), records, walked, products)?;
         Ok(InterBlockDecodeOutput { workspace, frame_cdfs, filter_inputs, segment_ids })
     };
     #[inline(never)]

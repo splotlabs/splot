@@ -145,6 +145,7 @@ mod tests {
             let (sequence, core) = (Arc::new(sequence), Arc::new(core));
             let geometry = FrameDecodeGeometry::new(&core, &sequence, BitDepth::Ten, true)?;
             let unit = UnitBytes::new(Arc::new(MULTIROW_FIXTURE.to_vec()), 0);
+            let be = crate::test_support::test_backend();
             let start_walk = |buffers: &Arc<DecodeBuffers>| {
                 let mut progress = ParseProgress::default();
                 assert!(progress.reset(buffers));
@@ -157,20 +158,20 @@ mod tests {
                     parse_progress: Arc::clone(&parse_progress), quantizer: FrameQuantizerSnapshot::capture(),
                     products: FrameProductWriters::fresh().expect("fresh product writers"),
                 };
-                let (_early, pending) = start.run(unit.clone(), &mut ws)?;
+                let (_early, pending) = start.run(be, unit.clone(), &mut ws)?;
                 Ok::<_, crate::DecodeError>((parse_progress, pending))
             };
             let buffers_cont = DecodeBuffers::new();
             let (progress_cont, mut pending_cont) = start_walk(&buffers_cont)?;
             assert!(pending_cont.parse_units_while(NonZeroUsize::MAX, || true)?);
-            pending_cont.finish()?.publish_products()?;
+            pending_cont.finish(be)?.publish_products()?;
 
             let buffers_step = DecodeBuffers::new();
             let (progress_step, mut pending_step) = start_walk(&buffers_step)?;
             let mut pauses = 0usize;
             while !pending_step.parse_units_while(NonZeroUsize::MIN, || false)? { pauses += 1; }
             assert!(pauses >= 3, "expected multi-row fixture to suspend and resume across superblock rows, got {pauses}");
-            pending_step.finish()?.publish_products()?;
+            pending_step.finish(be)?.publish_products()?;
 
             let unit_count = progress_cont.cell().current();
             assert_eq!(progress_step.cell().current(), unit_count);
@@ -191,6 +192,7 @@ mod tests {
             let (sequence, core) = (Arc::new(sequence), Arc::new(core));
             let geometry = FrameDecodeGeometry::new(&core, &sequence, BitDepth::Eight, true)?;
             let unit = UnitBytes::new(Arc::new(MULTITILE_FIXTURE.to_vec()), 0);
+            let be = crate::test_support::test_backend();
             let start_jobs = |buffers: &Arc<DecodeBuffers>, unit: UnitBytes, mut progress: ParseProgress| {
                 assert!(progress.reset(buffers));
                 let parse_progress = Arc::new(progress);
@@ -202,7 +204,7 @@ mod tests {
                     parse_progress: Arc::clone(&parse_progress), quantizer: FrameQuantizerSnapshot::capture(),
                     products: FrameProductWriters::fresh().expect("fresh product writers"),
                 };
-                let (_early, pending) = start.run(unit, &mut ws)?;
+                let (_early, pending) = start.run(be, unit, &mut ws)?;
                 assert!(pending.tiles() > 1);
                 Ok::<_, crate::DecodeError>((parse_progress, pending.into_tile_jobs()?))
             };
@@ -211,9 +213,9 @@ mod tests {
             damaged[end - 1] ^= u8::MAX;
             let (progress, jobs) = start_jobs(&DecodeBuffers::new(), UnitBytes::new(Arc::new(damaged), 0), ParseProgress::default())?;
             let (last, before) = (jobs.len() - 1, progress.cell().current());
-            assert!(matches!(jobs.parse_tile(last, || true), Err(crate::DecodeError::MalformedSource { issue }) if issue.kind() == crate::DecodeSourceIssueKind::TilePayloadParseError));
+            assert!(matches!(jobs.parse_tile(be, last, || true), Err(crate::DecodeError::MalformedSource { issue }) if issue.kind() == crate::DecodeSourceIssueKind::TilePayloadParseError));
             assert_eq!(progress.cell().current(), before);
-            assert!(matches!(jobs.parse_tile(0, || true)?, TileParseOutcome::TileDone));
+            assert!(matches!(jobs.parse_tile(be, 0, || true)?, TileParseOutcome::TileDone));
 
             let buffers_cont = DecodeBuffers::new();
             let (progress_cont, jobs_cont) = start_jobs(&buffers_cont, unit.clone(), ParseProgress::default())?;
@@ -228,7 +230,7 @@ mod tests {
             let slots = progress_cont.jobs.lock().as_ptr();
             let mut deferred_cont = None;
             for tile in 0..jobs_cont.len() {
-                if let TileParseOutcome::FrameDone(done) = jobs_cont.parse_tile(tile, || true)? { deferred_cont = Some(done); }
+                if let TileParseOutcome::FrameDone(done) = jobs_cont.parse_tile(be, tile, || true)? { deferred_cont = Some(done); }
             }
             deferred_cont.ok_or("missing cont frame")?.publish_products()?;
             { let g = progress_cont.jobs.lock(); assert!(g.is_empty() && g.as_ptr() == slots); }
@@ -238,7 +240,7 @@ mod tests {
             let (mut paused, mut deferred_step) = (0usize, None);
             for tile in (0..jobs_step.len()).rev() {
                 loop {
-                    match jobs_step.parse_tile(tile, || false)? {
+                    match jobs_step.parse_tile(be, tile, || false)? {
                         TileParseOutcome::Paused => paused += 1,
                         TileParseOutcome::TileDone => break,
                         TileParseOutcome::FrameDone(done) => { deferred_step = Some(done); break; }
@@ -257,9 +259,9 @@ mod tests {
             drop(jobs_cont);
             let progress = Arc::into_inner(progress_cont).ok_or("tile progress still held")?;
             let (failed, merge) = start_jobs(&buffers_cont, unit.clone(), ParseProgress::default())?;
-            for tile in 0..last { assert!(matches!(merge.parse_tile(tile, || true)?, TileParseOutcome::TileDone)); }
+            for tile in 0..last { assert!(matches!(merge.parse_tile(be, tile, || true)?, TileParseOutcome::TileDone)); }
             assert!(failed.jobs.lock()[0].take().is_some());
-            assert!(merge.parse_tile(last, || true).is_err());
+            assert!(merge.parse_tile(be, last, || true).is_err());
             assert!(failed.jobs.lock().is_empty());
 
             let (reused, jobs) = start_jobs(&buffers_cont, unit, progress)?;

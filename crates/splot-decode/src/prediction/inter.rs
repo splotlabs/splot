@@ -449,7 +449,7 @@ inter_fns! {
         let mut payload_scratch = core::mem::take(&mut scratch.payload);
         let frame_walk::InterWalkPrologue { tile_plan, setup, facts, ref_frame_idx, quantizer_deltas } =
             frame_walk::derive_inter_walk_prologue(
-                candidate, bytes, &core, sequence, options, reference, bit_depth, geometry,
+                backend, candidate, bytes, &core, sequence, options, reference, bit_depth, geometry,
                 Some(&mut scratch.initial_cdfs), &mut payload_scratch,
             )?;
         scratch.payload = payload_scratch;
@@ -466,13 +466,13 @@ inter_fns! {
         Ok(setup.frame_walk(workspace, filter_inputs, core, frame_cdfs, segment_ids, true))
     };
     pub(crate) fn tip_output_products(
-        core: &FrameHeaderCore, candidate: &DecodePlannedObu,
+        backend: splot_core::simd::SimdBackend, core: &FrameHeaderCore, candidate: &DecodePlannedObu,
         sequence: &SequenceHeader, options: &DecodeOptions, reference: &ReferenceMetadata,
         geometry: &FrameDecodeGeometry, products: &mut FrameProductWriters,
     ) -> Result<(Arc<FrameCdfSubset>, Arc<FrameSegmentIdMap>)> => {
         let frame_size = geometry.frame_size();
         ensure_runtime_limits(options.limits(), frame_size.width, frame_size.height, 0, geometry.info().bit_depth(), sequence.general.chroma_format_idc)?;
-        let frame_cdfs = resolve_initial_frame_cdfs(core, sequence, reference, candidate.ivf_frame_index(), candidate.offset())?;
+        let frame_cdfs = resolve_initial_frame_cdfs(backend, core, sequence, reference, candidate.ivf_frame_index(), candidate.offset())?;
         publish_empty_products(products, &frame_cdfs, geometry.mi_dimensions())
     };
     fn decode_bridge_frame[T: ReconSample](
@@ -501,7 +501,7 @@ inter_fns! {
             frame_size, sb_h4, current_order_hint, reference_order_hint,
             bru_ref_hints.as_deref().unwrap_or(&single_hint),
         ).ok_or(inter_allocation!("bridge temporal motion field"))?;
-        let frame_cdfs = resolve_initial_frame_cdfs(&core, sequence, reference, candidate.ivf_frame_index(), offset)?;
+        let frame_cdfs = resolve_initial_frame_cdfs(backend, &core, sequence, reference, candidate.ivf_frame_index(), offset)?;
         let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
         let frame = bridge::reconstruct(backend, &source, partition, frame_is_intra, frame_size, visible, 0, offset)?;
         let (frame_cdfs, segment_ids) = publish_empty_products(products, &frame_cdfs, segment_id_map_dimensions(&core)?)?;
@@ -539,8 +539,8 @@ inter_fns! {
     };
     /// The CDFs frame `core` starts from (§ 5.18.2 `set_primary_ref_frame_and_ctx`): the defaults, or the saved CDFs of the primary reference blended with the secondary one.
     pub fn resolve_initial_frame_cdfs(
-        core: &FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata,
-        ivf_frame_index: Option<usize>, offset: ByteOffset,
+        backend: splot_core::simd::SimdBackend, core: &FrameHeaderCore, sequence: &SequenceHeader,
+        reference: &ReferenceMetadata, ivf_frame_index: Option<usize>, offset: ByteOffset,
     ) -> Result<Arc<FrameCdfSubset>> => match frame_cdf_load(core, sequence, reference) {
         ResolvedCdfLoad::Default => Ok(Arc::new(FrameCdfSubset::default_for_base_q(core.quantization_params.map_or(0, |q| q.base_q_idx)))),
         ResolvedCdfLoad::OutOfRangePrimary { index, reference_count } => Err(primary_out_of_range(ivf_frame_index, offset, index, reference_count)),
@@ -548,7 +548,7 @@ inter_fns! {
         ResolvedCdfLoad::LoadSlot { primary, blend: Some(blend) } => {
             let primary = reference.cdfs_for_slot(primary)?;
             let mut cdfs = (*primary).clone();
-            cdfs.blend(&primary, reference.cdfs_for_slot(blend)?.as_ref());
+            cdfs.blend(backend, &primary, reference.cdfs_for_slot(blend)?.as_ref());
             Ok(Arc::new(cdfs))
         }
     };
@@ -558,8 +558,9 @@ inter_fns! {
             format!("primary reference index {index} is outside the active {reference_count}-entry map"),
         );
     fn resolve_initial_frame_cdfs_reusing(
-        core: &FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata,
-        candidate: &DecodePlannedObu, offset: ByteOffset, storage: &mut Option<Arc<FrameCdfSubset>>,
+        backend: splot_core::simd::SimdBackend, core: &FrameHeaderCore, sequence: &SequenceHeader,
+        reference: &ReferenceMetadata, candidate: &DecodePlannedObu, offset: ByteOffset,
+        storage: &mut Option<Arc<FrameCdfSubset>>,
     ) -> Result<Arc<FrameCdfSubset>> => {
         let cdf_load = frame_cdf_load(core, sequence, reference);
         let blended = match cdf_load {
@@ -570,7 +571,7 @@ inter_fns! {
         };
         if storage.is_none() { *storage = Some(Arc::new(FrameCdfSubset::from_defaults())); }
         let output = storage.as_mut().and_then(Arc::get_mut).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-        if let Some((primary, saved)) = blended { output.blend(&primary, &saved); }
+        if let Some((primary, saved)) = blended { output.blend(backend, &primary, &saved); }
         else { output.reset_to_defaults(core.quantization_params.map_or(0, |q| q.base_q_idx)); }
         storage.as_ref().map(Arc::clone).ok_or_else(|| DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
     };

@@ -151,7 +151,7 @@ impl FrameDecodeGeometry {
 
 inter_fns! {
     pub(super) fn derive_inter_walk_prologue['payload](
-        candidate: &DecodePlannedObu, bytes: SourceBytes<'payload>, core: &FrameHeaderCore,
+        backend: splot_core::simd::SimdBackend, candidate: &DecodePlannedObu, bytes: SourceBytes<'payload>, core: &FrameHeaderCore,
         sequence: &SequenceHeader, options: &DecodeOptions, reference: &ReferenceMetadata,
         bit_depth: BitDepth, geometry: FrameDecodeGeometry,
         initial_cdf_storage: Option<&mut Option<Arc<FrameCdfSubset>>>,
@@ -159,9 +159,9 @@ inter_fns! {
     ) -> Result<InterWalkPrologue<'payload>> => {
         let offset = candidate.offset();
         let initial_cdfs = if let Some(storage) = initial_cdf_storage {
-            resolve_initial_frame_cdfs_reusing(core, sequence, reference, candidate, offset, storage)?
+            resolve_initial_frame_cdfs_reusing(backend, core, sequence, reference, candidate, offset, storage)?
         } else {
-            resolve_initial_frame_cdfs(core, sequence, reference, candidate.ivf_frame_index(), offset)?
+            resolve_initial_frame_cdfs(backend, core, sequence, reference, candidate.ivf_frame_index(), offset)?
         };
         let frame_size = geometry.frame_size();
         let (frame_width, frame_height) = (frame_size.width, frame_size.height);
@@ -232,7 +232,7 @@ inter_fns! {
 
 inter_fns! {
     fn start_inter_frame_walk(
-        mut records: FrameFilterRecords, candidate: DecodePlannedObu, core: Arc<FrameHeaderCore>,
+        backend: splot_core::simd::SimdBackend, mut records: FrameFilterRecords, candidate: DecodePlannedObu, core: Arc<FrameHeaderCore>,
         sequence: Arc<SequenceHeader>, options: &DecodeOptions, reference: &ReferenceMetadata,
         bit_depth: BitDepth, geometry: FrameDecodeGeometry, motion: MotionFieldHandle,
         parse_progress: Arc<super::ParseProgress>, quantizer: FrameQuantizerSnapshot,
@@ -245,7 +245,7 @@ inter_fns! {
         let (mut work_units, setup, facts, ref_frame_idx, quantizer_deltas) = {
             let view = unit.view();
             let prologue = derive_inter_walk_prologue(
-                &candidate, view, &core, &sequence, options, reference, bit_depth, geometry,
+                backend, &candidate, view, &core, &sequence, options, reference, bit_depth, geometry,
                 Some(initial_cdfs), &mut payload_scratch,
             ).and_then(|p| {
                 if !p.tile_plan.uses_only(view) { p.tile_plan.retire_into(&mut payload_scratch); return Err(block::invalid_inter_tile_scheduling_state()); }
@@ -300,9 +300,9 @@ inter_fns! {
 
 impl<T: ReconSample> InterFrameStart<'_, T> {
     inter_fns! {
-        pub(crate) fn run(self, unit: UnitBytes, reusable: &mut block::ScheduledTileWorkspace<T>) -> Result<(InterWalkEarly<T>, PendingInterWalk)> => {
+        pub(crate) fn run(self, backend: splot_core::simd::SimdBackend, unit: UnitBytes, reusable: &mut block::ScheduledTileWorkspace<T>) -> Result<(InterWalkEarly<T>, PendingInterWalk)> => {
             let Self { records, candidate, core, sequence, options, reference, bit_depth, geometry, motion, parse_progress, quantizer, products } = self;
-            let (meta, pending) = start_inter_frame_walk(records, candidate, Arc::clone(&core), Arc::clone(&sequence), options, &reference, bit_depth, geometry, motion.clone(), Arc::clone(&parse_progress), quantizer, products, unit, &mut reusable.payload, &mut reusable.initial_cdfs)?;
+            let (meta, pending) = start_inter_frame_walk(backend, records, candidate, Arc::clone(&core), Arc::clone(&sequence), options, &reference, bit_depth, geometry, motion.clone(), Arc::clone(&parse_progress), quantizer, products, unit, &mut reusable.payload, &mut reusable.initial_cdfs)?;
             let workspace = match scheduled_recon_band(core.intrabc, geometry.info(), &mut reusable.recon_band) {
                 Ok(ws) => ws,
                 Err(e) => { let PendingInterWalk { mut work_units, mut payload_scratch, .. } = pending; crate::bitstream::tile_payload::retire_work_units(&mut work_units, &mut payload_scratch); reusable.payload = payload_scratch; return Err(e); }
@@ -325,10 +325,10 @@ impl PendingInterWalk {
                 self.previous_segment_ids.as_ref(), &self.parse_progress, chunk_units, continue_parsing,
             )
         };
-        pub(crate) fn finish(mut self) -> Result<DeferredInterWalk> => {
+        pub(crate) fn finish(mut self, backend: splot_core::simd::SimdBackend) -> Result<DeferredInterWalk> => {
             let _quantizer_scopes = self.quantizer.install_frame();
             let disable_across = self.sequence.filter.disable_loopfilters_across_tiles;
-            let parse = self.parser.finish(&mut self.work_units, self.records, Arc::clone(&self.core), disable_across, self.previous_segment_ids.as_ref(), &self.parse_progress, self.products)?;
+            let parse = self.parser.finish(backend, &mut self.work_units, self.records, Arc::clone(&self.core), disable_across, self.previous_segment_ids.as_ref(), &self.parse_progress, self.products)?;
             crate::bitstream::tile_payload::retire_work_units(&mut self.work_units, &mut self.payload_scratch);
             Ok(DeferredInterWalk { parse, parse_progress: self.parse_progress, payload_scratch: self.payload_scratch })
         };
@@ -370,7 +370,7 @@ impl TileParseJobs {
         pub(crate) fn fail(&self) => {
             if self.rest.write().take().is_some() { self.parse_progress.jobs.lock().clear(); }
         };
-        pub(crate) fn parse_tile(&self, index: usize, continue_parsing: impl FnMut() -> bool) -> Result<TileParseOutcome> => {
+        pub(crate) fn parse_tile(&self, backend: splot_core::simd::SimdBackend, index: usize, continue_parsing: impl FnMut() -> bool) -> Result<TileParseOutcome> => {
             let invalid = block::invalid_inter_tile_scheduling_state;
             let _quantizer_scopes = self.quantizer.install_frame();
             let taken = self.parse_progress.jobs.lock().get_mut(index).and_then(Option::take).ok_or_else(invalid)?;
@@ -406,7 +406,7 @@ impl TileParseJobs {
                     drop(rest);
                     let disable_across = self.sequence.filter.disable_loopfilters_across_tiles;
                     let parse = parser
-                        .finish(&mut work_units, records, Arc::clone(&self.core), disable_across, self.previous_segment_ids.as_ref(), &self.parse_progress, products)
+                        .finish(backend, &mut work_units, records, Arc::clone(&self.core), disable_across, self.previous_segment_ids.as_ref(), &self.parse_progress, products)
                         .inspect_err(|_| self.parse_progress.jobs.lock().clear())?;
                     crate::bitstream::tile_payload::retire_work_units(&mut work_units, &mut payload_scratch);
                     Ok(TileParseOutcome::FrameDone(DeferredInterWalk {
