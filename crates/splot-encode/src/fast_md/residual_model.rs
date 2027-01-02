@@ -5,6 +5,11 @@
 
 use std::sync::OnceLock;
 
+use fearless_simd::{
+    Simd, SimdBase as _, SimdInt as _, SimdMask as _, SimdNarrow as _, i8x16, i8x32, i32x4, i32x8,
+    mask32x8, u8x16, u8x32, u32x8,
+};
+use splot_core::simd::SimdBackend;
 use splot_core::tile::InlineVec;
 use splot_recon::{
     BitDepth, InverseTransform1dType, InverseTransform2dDim, TransformClass, TransformPass,
@@ -168,17 +173,43 @@ pub(crate) fn kernel_gain_bounds(
     )
 }
 
-fn is_near_binary_or_sparse(residual: &[i32]) -> bool {
-    let mut distinct = [0i32; 4];
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn is_near_binary_or_sparse_simd<S: Simd>(simd: S, residual: &[i32]) -> bool {
+    let zero = i32x8::splat(simd, 0);
+    let mut nz_acc = u32x8::splat(simd, 0);
+    let mut distinct = [0i32; 3];
     let mut count = 0usize;
     let mut overflow = false;
-    let mut nonzero = 0usize;
-    for &v in residual {
+    let (chunks, rem) = residual.as_chunks::<8>();
+    for chunk in chunks {
+        let v = i32x8::load_array_ref(simd, chunk);
+        nz_acc -= v.simd_ne(zero).to_vector().cast_unsigned();
+        if !overflow {
+            let mut seen = mask32x8::from_bitmask(simd, 0);
+            for &d in &distinct[..count] {
+                seen |= v.simd_eq(d);
+            }
+            let mut missing = !(seen.to_bitmask() as u8);
+            while missing != 0 {
+                if count == 3 {
+                    overflow = true;
+                    break;
+                }
+                let next = v[missing.trailing_zeros() as usize];
+                distinct[count] = next;
+                count += 1;
+                missing &= !(v.simd_eq(next).to_bitmask() as u8);
+            }
+        }
+    }
+    let mut nonzero = nz_acc.reduce_sum() as usize;
+    for &v in rem {
         if v != 0 {
             nonzero += 1;
         }
         if !overflow && !distinct[..count].contains(&v) {
-            if count == 4 {
+            if count == 3 {
                 overflow = true;
             } else {
                 distinct[count] = v;
@@ -186,7 +217,142 @@ fn is_near_binary_or_sparse(residual: &[i32]) -> bool {
             }
         }
     }
-    !overflow && count <= 3 || nonzero * 8 <= residual.len()
+    !overflow || nonzero * 8 <= residual.len()
+}
+
+fn is_near_binary_or_sparse(backend: SimdBackend, residual: &[i32]) -> bool {
+    crate::kernels::encode_simd!(Some(backend), simd => is_near_binary_or_sparse_simd(simd, residual))
+}
+
+const PROXY_GRID_SIDE: usize = 34;
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn proxy_tiers_simd<S: Simd>(
+    simd: S,
+    w_stride: usize,
+    h_limit: usize,
+    levels: &[i32],
+    tiers: &mut [u8; 1024],
+) {
+    if !matches!(w_stride, 4 | 8 | 16 | 32) || h_limit > 32 || levels.len() < w_stride * h_limit {
+        return;
+    }
+    let stride = w_stride + 2;
+    let mut grid = [0u8; PROXY_GRID_SIDE * PROXY_GRID_SIDE];
+    let used = &levels[..w_stride * h_limit];
+    if w_stride == 4 {
+        let cap = u8x16::splat(simd, 3);
+        for (group, src) in used.as_chunks::<16>().0.iter().enumerate() {
+            let load = |i: usize| i32x4::from_slice(simd, &src[i * 4..i * 4 + 4]);
+            let lo = load(0).saturating_narrow(load(1));
+            let hi = load(2).saturating_narrow(load(3));
+            let packed: [u8; 16] = lo.saturating_narrow(hi).unsigned_abs().min(cap).into();
+            for k in 0..4 {
+                let r = group * 4 + k;
+                grid[r * stride..r * stride + 4].copy_from_slice(&packed[k * 4..k * 4 + 4]);
+            }
+        }
+    } else {
+        let cap = u8x32::splat(simd, 3);
+        let rows_per_pack = 32 / w_stride;
+        for (group, src) in used.as_chunks::<32>().0.iter().enumerate() {
+            let load = |i: usize| i32x8::from_slice(simd, &src[i * 8..i * 8 + 8]);
+            let lo = load(0).saturating_narrow(load(1));
+            let hi = load(2).saturating_narrow(load(3));
+            let packed: [u8; 32] = lo.saturating_narrow(hi).unsigned_abs().min(cap).into();
+            for k in 0..rows_per_pack {
+                let r = group * rows_per_pack + k;
+                let off = k * w_stride;
+                grid[r * stride..r * stride + w_stride]
+                    .copy_from_slice(&packed[off..off + w_stride]);
+            }
+        }
+    }
+    if w_stride == 32 {
+        let zero = i8x32::splat(simd, 0);
+        let six = i8x32::splat(simd, 6);
+        for r in 0..h_limit {
+            let r0 = r * stride;
+            let r1 = r0 + stride;
+            let r2 = r1 + stride;
+            let m = u8x32::from_slice(simd, &grid[r0 + 1..r0 + 33])
+                + u8x32::from_slice(simd, &grid[r0 + 2..r0 + 34])
+                + u8x32::from_slice(simd, &grid[r1..r1 + 32])
+                + u8x32::from_slice(simd, &grid[r1 + 1..r1 + 33])
+                + u8x32::from_slice(simd, &grid[r2..r2 + 32]);
+            let ms = m.cast_signed();
+            let t = ((zero - ms.simd_gt(zero).to_vector()) - ms.simd_gt(six).to_vector())
+                .cast_unsigned();
+            t.store_slice(&mut tiers[r * 32..r * 32 + 32]);
+        }
+    } else {
+        let zero = i8x16::splat(simd, 0);
+        let six = i8x16::splat(simd, 6);
+        for r in 0..h_limit {
+            let r0 = r * stride;
+            let r1 = r0 + stride;
+            let r2 = r1 + stride;
+            let m = u8x16::from_slice(simd, &grid[r0 + 1..r0 + 17])
+                + u8x16::from_slice(simd, &grid[r0 + 2..r0 + 18])
+                + u8x16::from_slice(simd, &grid[r1..r1 + 16])
+                + u8x16::from_slice(simd, &grid[r1 + 1..r1 + 17])
+                + u8x16::from_slice(simd, &grid[r2..r2 + 16]);
+            let ms = m.cast_signed();
+            let t: [u8; 16] = ((zero - ms.simd_gt(zero).to_vector()) - ms.simd_gt(six).to_vector())
+                .cast_unsigned()
+                .into();
+            tiers[r * w_stride..r * w_stride + w_stride].copy_from_slice(&t[..w_stride]);
+        }
+    }
+}
+
+fn proxy_tiers(
+    backend: SimdBackend,
+    w_stride: usize,
+    h_limit: usize,
+    levels: &[i32],
+    tiers: &mut [u8; 1024],
+) {
+    crate::kernels::encode_simd!(Some(backend), simd => {
+        proxy_tiers_simd(simd, w_stride, h_limit, levels, tiers);
+    });
+}
+
+fn proxy_tier_at(
+    levels: &[i32],
+    w_stride: usize,
+    h_limit: usize,
+    pos: usize,
+    row: usize,
+    col: usize,
+) -> usize {
+    let mag = |i: usize| levels[i].unsigned_abs().min(3);
+    let right = if col + 1 < w_stride { mag(pos + 1) } else { 0 };
+    let down = if row + 1 < h_limit {
+        mag(pos + w_stride)
+    } else {
+        0
+    };
+    let diag_nb = if col + 1 < w_stride && row + 1 < h_limit {
+        mag(pos + w_stride + 1)
+    } else {
+        0
+    };
+    let right2 = if col + 2 < w_stride { mag(pos + 2) } else { 0 };
+    let down2 = if row + 2 < h_limit {
+        mag(pos + (w_stride << 1))
+    } else {
+        0
+    };
+    let local_mag = right + down + diag_nb + right2 + down2;
+    if local_mag == 0 {
+        0
+    } else if local_mag <= 6 {
+        1
+    } else {
+        2
+    }
 }
 
 /// Secondary transforms with their RD gain over header cost (`G_IST` in 1/256-bit `q8` units).
@@ -635,7 +801,7 @@ impl SourceResidualCoder<'_> {
         let coeffs = &mut work[..area];
         let backend = syntax.samples.backend();
         let (w, h) = (1usize << log2_w, 1usize << log2_h);
-        let sparse = is_near_binary_or_sparse(residual);
+        let sparse = is_near_binary_or_sparse(backend, residual);
 
         let mut row_dims: InlineVec<InverseTransform2dDim, 4> =
             InlineVec::empty(InverseTransform2dDim::Identity);
@@ -903,42 +1069,25 @@ impl SourceResidualCoder<'_> {
         let mut mag_bits = 0u64;
         let mut zero_bits = 0u64;
         let mut ac_nz = 0usize;
+        let mut tiers = [0u8; 1024];
+        let use_table = !(eob_nz <= 8 && levels.len() > 64);
+        if use_table {
+            proxy_tiers(
+                syntax.samples.backend(),
+                w_stride,
+                h_limit,
+                levels,
+                &mut tiers,
+            );
+        }
         for (idx, &pos_u16) in scan[..eob_nz].iter().enumerate() {
             let pos = usize::from(pos_u16);
             let row = pos >> adj_w;
             let col = pos & w_mask;
-            let right = if col + 1 < w_stride {
-                levels[pos + 1].unsigned_abs().min(3)
+            let tier = if use_table {
+                usize::from(tiers[pos])
             } else {
-                0
-            };
-            let down = if row + 1 < h_limit {
-                levels[pos + w_stride].unsigned_abs().min(3)
-            } else {
-                0
-            };
-            let diag_nb = if col + 1 < w_stride && row + 1 < h_limit {
-                levels[pos + w_stride + 1].unsigned_abs().min(3)
-            } else {
-                0
-            };
-            let right2 = if col + 2 < w_stride {
-                levels[pos + 2].unsigned_abs().min(3)
-            } else {
-                0
-            };
-            let down2 = if row + 2 < h_limit {
-                levels[pos + (w_stride << 1)].unsigned_abs().min(3)
-            } else {
-                0
-            };
-            let local_mag = right + down + diag_nb + right2 + down2;
-            let tier = if local_mag == 0 {
-                0
-            } else if local_mag <= 6 {
-                1
-            } else {
-                2
+                proxy_tier_at(levels, w_stride, h_limit, pos, row, col)
             };
             let is_lf = match class {
                 TransformClass::TwoD => row + col < 4,
@@ -1610,6 +1759,136 @@ mod tests {
                     block_rate(&mut isyn, &mut sink, &itx, &ilevels, false, Some(coded_eob))
                         .unwrap();
                 assert_eq!(Bits(proxy_bits), writer_bits, "inter {depth:?} bob={bob}");
+            }
+        }
+    }
+
+    fn oracle_near_binary_or_sparse(residual: &[i32]) -> bool {
+        let mut uniq = Vec::new();
+        let mut nz = 0usize;
+        for &v in residual {
+            nz += usize::from(v != 0);
+            if uniq.len() < 4 && !uniq.contains(&v) {
+                uniq.push(v);
+            }
+        }
+        uniq.len() <= 3 || nz * 8 <= residual.len()
+    }
+
+    fn oracle_proxy_tiers(w: usize, h: usize, levels: &[i32]) -> Vec<u8> {
+        const OFFSETS: [(usize, usize); 5] = [(0, 1), (0, 2), (1, 0), (1, 1), (2, 0)];
+        let mut out = vec![0u8; w * h];
+        for r in 0..h {
+            for c in 0..w {
+                let sum: u32 = OFFSETS
+                    .iter()
+                    .map(|&(dr, dc)| {
+                        if r + dr < h && c + dc < w {
+                            levels[(r + dr) * w + (c + dc)].unsigned_abs().min(3)
+                        } else {
+                            0
+                        }
+                    })
+                    .sum();
+                out[r * w + c] = match sum {
+                    0 => 0,
+                    1..=6 => 1,
+                    _ => 2,
+                };
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn is_near_binary_or_sparse_simd_matches_scalar_oracle() {
+        let backend = crate::test_simd_backend();
+        let check = |data: &[i32]| {
+            assert_eq!(
+                is_near_binary_or_sparse(backend, data),
+                oracle_near_binary_or_sparse(data),
+                "len={}",
+                data.len()
+            );
+        };
+        check(&[]);
+        for len in 1..=15 {
+            for k in 1..=5usize {
+                let vals: Vec<i32> = (0..len).map(|i| (i % k) as i32).collect();
+                check(&vals);
+            }
+        }
+        let extremes = [i32::MIN, i32::MAX, 0, -1, 1];
+        for k in 1..=5usize {
+            let vals: Vec<i32> = (0..40).map(|i| extremes[i % k]).collect();
+            check(&vals);
+        }
+        for len in [16usize, 32, 64, 256, 1024, 4096] {
+            let exact = len / 8;
+            for nz in [0, exact.saturating_sub(1), exact, exact + 1] {
+                let mut vals = vec![0i32; len];
+                for (i, slot) in vals.iter_mut().take(nz).enumerate() {
+                    *slot = (i as i32) + 1;
+                }
+                check(&vals);
+            }
+            let three_vals: Vec<i32> = (0..len).map(|i| [i32::MIN, 0, i32::MAX][i % 3]).collect();
+            check(&three_vals);
+            let four_vals: Vec<i32> = (0..len)
+                .map(|i| [i32::MIN, -7, 7, i32::MAX][i % 4])
+                .collect();
+            check(&four_vals);
+        }
+    }
+
+    #[test]
+    fn proxy_tiers_simd_matches_scalar_oracle() {
+        let backend = crate::test_simd_backend();
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            seed
+        };
+        let edge_vals = [i32::MIN, i32::MAX, -4, -3, -2, -1, 0, 1, 2, 3, 4];
+        for w in [4usize, 8, 16, 32] {
+            for h in [4usize, 8, 16, 32] {
+                let area = w * h;
+                let mut cases = vec![
+                    vec![0i32; area],
+                    (0..area).map(|i| edge_vals[i % edge_vals.len()]).collect(),
+                    (0..area)
+                        .map(|_| {
+                            if next().trailing_zeros() >= 3 {
+                                edge_vals[(next() as usize) % edge_vals.len()]
+                            } else {
+                                0
+                            }
+                        })
+                        .collect(),
+                    (0..area)
+                        .map(|_| ((next() >> 33) % 13) as i32 - 6)
+                        .collect(),
+                ];
+                let mut spikes = vec![0i32; area];
+                for r in h.saturating_sub(2)..h {
+                    for c in w.saturating_sub(2)..w {
+                        spikes[r * w + c] = if (r + c) & 1 == 0 { i32::MIN } else { i32::MAX };
+                    }
+                }
+                cases.push(spikes);
+                for levels in &cases {
+                    let mut tiers = [0xFFu8; 1024];
+                    proxy_tiers(backend, w, h, levels, &mut tiers);
+                    let expected = oracle_proxy_tiers(w, h, levels);
+                    assert_eq!(&tiers[..area], expected.as_slice(), "shape {w}x{h}");
+                    for pos in 0..area {
+                        assert_eq!(
+                            proxy_tier_at(levels, w, h, pos, pos / w, pos % w),
+                            usize::from(expected[pos]),
+                            "direct lookup {w}x{h} pos={pos}"
+                        );
+                    }
+                }
             }
         }
     }

@@ -8,6 +8,10 @@
 //! lossy plan and mode writers keep their code and [`IntraModes`] its size.
 
 use crate::symbol_encoder::SymbolSink;
+use fearless_simd::{
+    Simd, SimdBase as _, SimdInt as _, SimdWiden as _, i32x4, i32x8, u64x2, u64x4,
+};
+use splot_core::simd::SimdBackend;
 use splot_recon::DpcmDirection;
 
 use super::intra::{ChromaMode, IntraModes, Mrl};
@@ -56,6 +60,102 @@ fn direction(mode: IntraMode) -> Result<DpcmDirection> {
 /// `dpcm_mode_y` / `dpcm_mode_uv` of `direction`.
 fn mode_symbol(direction: DpcmDirection) -> u8 {
     u8::from(direction == DpcmDirection::Horizontal)
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn dpcm_sads_simd<S: Simd>(
+    simd: S,
+    unit: &[i32],
+    w: usize,
+    h: usize,
+    horizontal: bool,
+) -> (u64, u64) {
+    if w == 4 {
+        let zero = i32x4::splat(simd, 0);
+        let mut raw_acc = u64x2::splat(simd, 0);
+        let mut dpcm_acc = u64x2::splat(simd, 0);
+        let mut prev = zero;
+        for chunk in unit.as_chunks::<4>().0 {
+            let cur = i32x4::load_array_ref(simd, chunk);
+            let (rl, rh) = cur.unsigned_abs().widen();
+            raw_acc = raw_acc + rl + rh;
+            let ref_v = if horizontal {
+                zero.slide::<3>(cur)
+            } else {
+                let p = prev;
+                prev = cur;
+                p
+            };
+            let (dl, dh) = (cur - ref_v).unsigned_abs().widen();
+            dpcm_acc = dpcm_acc + dl + dh;
+        }
+        return (raw_acc.reduce_sum(), dpcm_acc.reduce_sum());
+    }
+    let zero = i32x8::splat(simd, 0);
+    let mut raw_acc = u64x4::splat(simd, 0);
+    let mut dpcm_acc = u64x4::splat(simd, 0);
+    for y in 0..h {
+        let row = &unit[y * w..(y + 1) * w];
+        let prev_row = if y > 0 {
+            &unit[(y - 1) * w..y * w]
+        } else {
+            row
+        };
+        let mut prev_chunk = zero;
+        for (chunk, pchunk) in row
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(prev_row.as_chunks::<8>().0)
+        {
+            let cur = i32x8::load_array_ref(simd, chunk);
+            let (rl, rh) = cur.unsigned_abs().widen();
+            raw_acc = raw_acc + rl + rh;
+            let ref_v = if horizontal {
+                let left = prev_chunk.slide::<7>(cur);
+                prev_chunk = cur;
+                left
+            } else if y > 0 {
+                i32x8::load_array_ref(simd, pchunk)
+            } else {
+                zero
+            };
+            let (dl, dh) = (cur - ref_v).unsigned_abs().widen();
+            dpcm_acc = dpcm_acc + dl + dh;
+        }
+    }
+    (raw_acc.reduce_sum(), dpcm_acc.reduce_sum())
+}
+
+fn dpcm_sads(
+    backend: SimdBackend,
+    unit: &[i32],
+    w: usize,
+    h: usize,
+    horizontal: bool,
+) -> (u64, u64) {
+    if (w == 4 || (w >= 8 && w.is_multiple_of(8))) && unit.len() >= w * h {
+        return crate::kernels::encode_simd!(Some(backend), simd => {
+            dpcm_sads_simd(simd, &unit[..w * h], w, h, horizontal)
+        });
+    }
+    let (mut raw_sad, mut dpcm_sad) = (0u64, 0u64);
+    for y in 0..h {
+        for x in 0..w {
+            let cur = unit[y * w + x];
+            raw_sad += u64::from(cur.unsigned_abs());
+            let prev = if horizontal {
+                if x > 0 { unit[y * w + x - 1] } else { 0 }
+            } else if y > 0 {
+                unit[(y - 1) * w + x]
+            } else {
+                0
+            };
+            dpcm_sad += u64::from((cur - prev).unsigned_abs());
+        }
+    }
+    (raw_sad, dpcm_sad)
 }
 
 impl IntraTileSyntax {
@@ -231,27 +331,9 @@ impl IntraTileSyntax {
                 let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
                 let (w, h) = (1usize << log2_w, 1usize << log2_h);
                 let unit = &residual[..w * h];
-                raw_sad += unit
-                    .iter()
-                    .map(|r| u64::from(r.unsigned_abs()))
-                    .sum::<u64>();
-                for y in 0..h {
-                    for x in 0..w {
-                        let cur = unit[y * w + x];
-                        let diff = if dir_idx == 0 {
-                            if y > 0 {
-                                cur - unit[(y - 1) * w + x]
-                            } else {
-                                cur
-                            }
-                        } else if x > 0 {
-                            cur - unit[y * w + x - 1]
-                        } else {
-                            cur
-                        };
-                        dpcm_sad += u64::from(diff.unsigned_abs());
-                    }
-                }
+                let (raw, dpcm) = dpcm_sads(self.samples.backend(), unit, w, h, dir_idx != 0);
+                raw_sad += raw;
+                dpcm_sad += dpcm;
             }
             let extra_bits =
                 (use_rates[1].0 + mode_rates[dir_idx].0).saturating_sub(use_rates[0].0);
@@ -259,5 +341,87 @@ impl IntraTileSyntax {
             keep[dir_idx] = raw_sad > 0 && dpcm_sad.saturating_add(penalty) <= raw_sad;
         }
         Ok(keep)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oracle_dpcm_sads(unit: &[i32], w: usize, h: usize, horizontal: bool) -> (u64, u64) {
+        let raw_sad: u64 = unit[..w * h]
+            .iter()
+            .map(|&v| u64::from(v.unsigned_abs()))
+            .sum();
+        let dpcm_sad: u64 = (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    let cur = unit[y * w + x];
+                    let pred = match (horizontal, x, y) {
+                        (true, 1.., _) => unit[y * w + x - 1],
+                        (false, _, 1..) => unit[(y - 1) * w + x],
+                        _ => 0,
+                    };
+                    u64::from((cur - pred).unsigned_abs())
+                })
+            })
+            .sum();
+        (raw_sad, dpcm_sad)
+    }
+
+    #[test]
+    fn dpcm_sads_simd_matches_scalar_oracle() {
+        let backend = crate::test_simd_backend();
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_val = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((seed >> 33) % 2047) as i32 - 1023
+        };
+        for (w, h) in [
+            (4, 4),
+            (4, 8),
+            (8, 4),
+            (8, 8),
+            (16, 16),
+            (32, 32),
+            (64, 64),
+            (6, 6),
+        ] {
+            let n = w * h;
+            let patterns: [Vec<i32>; 7] = [
+                vec![0; n],
+                vec![-1023; n],
+                vec![1023; n],
+                (0..n)
+                    .map(|i| {
+                        if (i / w + i % w) & 1 == 0 {
+                            1023
+                        } else {
+                            -1023
+                        }
+                    })
+                    .collect(),
+                (0..n).map(|i| (i as i32) * 3 - (n as i32)).collect(),
+                (0..n)
+                    .map(|i| {
+                        if i & 1 == 0 {
+                            1_000_000_000
+                        } else {
+                            -1_000_000_000
+                        }
+                    })
+                    .collect(),
+                (0..n).map(|_| next_val()).collect(),
+            ];
+            for buf in &patterns {
+                for horizontal in [false, true] {
+                    assert_eq!(
+                        dpcm_sads(backend, buf, w, h, horizontal),
+                        oracle_dpcm_sads(buf, w, h, horizontal),
+                        "shape {w}x{h} horizontal={horizontal}"
+                    );
+                }
+            }
+        }
     }
 }
