@@ -760,7 +760,9 @@ impl TrialCoder<'_, '_> {
             _ => 2,
         };
         if let Some(motion) = self.motion
-            && !(self.preset.palette || self.preset.fsc)
+            && !(self.preset.palette
+                || self.coder.allow_screen_content_tools
+                || self.coder.intrabc.is_some())
             && mvp_pool.len() > k_near
         {
             let dims = (rect.2, rect.3);

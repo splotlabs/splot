@@ -28,7 +28,7 @@ pub(crate) struct FastZeroCache {
 impl FastZeroCache {
     pub(crate) fn for_frame(preset: &PresetParams, lambda: Lambda, subsampling: (u8, u8)) -> Self {
         let mut cache = Self::default();
-        cache.set_screen(preset.palette || preset.fsc);
+        cache.set_screen(preset.palette || preset.integer_mv);
         cache.set_lambda(lambda, preset.chroma_lambda_pct, subsampling);
         cache
     }
@@ -827,6 +827,11 @@ mod tests {
         src_flat.find_empty(&flat_syntax, &flat_tx).unwrap();
         assert!(!src_qm.block.as_ref().unwrap().0.empty);
         assert!(src_flat.block.as_ref().unwrap().0.empty);
+
+        let nat_cache = FastZeroCache::for_frame(&crate::preset::PRESETS[0], lambda, (1, 1));
+        assert!(!nat_cache.is_screen());
+        let scr_cache = FastZeroCache::for_frame(&crate::preset::SCREEN_PRESETS[0], lambda, (1, 1));
+        assert!(scr_cache.is_screen());
 
         let lambda = Lambda::from_qindex(120, BitDepth::Eight).unwrap();
         let mut cache = FastZeroCache::for_frame(&crate::preset::PRESETS[9], lambda, (1, 1));

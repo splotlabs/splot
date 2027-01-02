@@ -60,6 +60,27 @@ fn area_sad_matches_scalar_and_rejects_missing_samples() {
         let end = (size[1] - 2) * 24 + size[0].max(16);
         let sad = |end| refinemv_area_sad_with(be, [(&a[..end], 24), (&b, 24)], size);
         assert!(sad(end).is_some() && sad(end - 1).is_none());
+        let min_end = (size[1] - 2) * size[0] + size[0].max(16);
+        let min_sad = |n| refinemv_area_sad_with(be, [(&a[..n], size[0]), (&b, size[0])], size);
+        assert!(min_sad(min_end).is_some() && min_sad(min_end - 1).is_none());
+        for bad in [0, size[0] - 1, usize::MAX] {
+            for pair in [[(&a[..], bad), (&b[..], 24)], [(&a[..], 24), (&b[..], bad)]] {
+                assert_eq!(refinemv_area_sad_with(be, pair, size), None);
+            }
+        }
+    }
+    let (a16, b16) = ([0u16; LEN], [0u16; LEN]);
+    for size in [[12, 12], [20, 12]] {
+        let areas = [(&a16[..], size[0]), (&b16[..], size[0])];
+        assert_eq!(refinemv_area_sad_with(be, areas, size), Some(0));
+        for bad in [0, size[0] - 1, usize::MAX] {
+            for pair in [
+                [(&a16[..], bad), (&b16[..], 24)],
+                [(&a16[..], 24), (&b16[..], bad)],
+            ] {
+                assert_eq!(refinemv_area_sad_with(be, pair, size), None);
+            }
+        }
     }
     for size in [[16, 12], [12, 6], [20, 22]] {
         let areas = [(&a[..], 24), (&b[..], 24)];

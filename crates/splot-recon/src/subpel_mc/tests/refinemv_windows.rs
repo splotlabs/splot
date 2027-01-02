@@ -199,6 +199,48 @@ fn refinemv_windows_match_oracle_extremes_and_rejections() {
 }
 
 #[test]
+fn search_plane_area_rejects_out_of_layout_and_zero_extents() {
+    let buf = [0u8; 528];
+    let view = PlaneSlice::from_strided(&buf, 24, 20, 22).unwrap();
+    let plane = SearchPlane::new(&view, [19, 21]);
+    for (at, sz, ok) in [
+        ([8, 2], [12, 20], true),
+        ([0, 0], [20, 22], true),
+        ([8, 2], [13, 20], false),
+        ([8, 2], [12, 21], false),
+        ([8, 2], [usize::MAX, 1], false),
+        ([8, 2], [1, usize::MAX], false),
+        ([0, 0], [0, 0], false),
+        ([21, 0], [0, 0], false),
+        ([0, 0], [0, 1], false),
+        ([0, 0], [1, 0], false),
+        ([-1, 0], [1, 1], false),
+        ([0, -1], [1, 1], false),
+    ] {
+        assert_eq!(plane.area(at, sz).is_some(), ok, "{at:?} {sz:?}");
+    }
+    let max_last = SearchPlane::new(&view, [i32::MAX, i32::MAX]);
+    assert!(max_last.area([8, 2], [12, 20]).is_some());
+    assert!(max_last.area([8, 2], [13, 20]).is_none());
+    let neg_last = SearchPlane::new(&view, [-2, -2]);
+    assert!(neg_last.area([0, 0], [1, 1]).is_none());
+    let (sz, vis) = (
+        crate::PlaneSize::new(20, 22).unwrap(),
+        crate::PlaneRect::new_unchecked(0, 0, 20, 22),
+    );
+    for slice in [
+        PlaneSlice::from_parts(&buf[..523], 24, sz, vis),
+        PlaneSlice::from_parts(&buf, 19, sz, vis),
+    ] {
+        assert!(
+            SearchPlane::new(&slice, [19, 21])
+                .area([0, 0], [20, 22])
+                .is_none()
+        );
+    }
+}
+
+#[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_refinemv_bytes() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
