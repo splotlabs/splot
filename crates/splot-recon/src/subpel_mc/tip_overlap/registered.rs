@@ -64,53 +64,77 @@ fn kernel_timing_tip_word_blend() {
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_tip_centre() {
+    centre_cases::<u8>(8);
+    centre_cases::<u16>(10);
+}
+
+fn centre_cases<T: ReconSample>(bits: u8) {
     let (policy, backend) = crate::kernel_backend::policy_and_backend();
     let isa = backend.without_avx512().kind().as_str();
-    let samples: [u16; 13 * 16] = core::array::from_fn(|i| (i as u16 * 41 + 127) & 1023);
-    let view = PlaneSlice::from_strided(&samples, 16, 13, 13).unwrap();
-    let plane = SearchPlane::new(&view, [12, 12]);
-    for (h, v) in [(0, 0), (11, 13)] {
-        let id = format!("tip/10/centre-12x12/{h}-{v}");
-        let fixture = Fixture {
-            workload_id: &id,
-            descriptor: &format!(
-                r#"{{"version":1,"parity":true,"bit_depth":10,"shape":[12,12],"phase":[{h},{v}],"stride":16,"reuse":false,"pixels_per_call":144}}"#
-            ),
-            input_fingerprint: fingerprint(samples.into_iter().flat_map(u16::to_le_bytes)),
-            requested_policy: policy.as_str(),
-            resolved_backend: backend.name(),
-            implementation: &format!("tip.centre.{isa}"),
-            source: KernelSource::generic(isa),
-            production_dispatch: true,
-        };
-        let mut carry = BilinearOverlapCarry::default();
-        checked_case(
-            &id,
-            &fixture,
-            &mut [u16::MAX; 256],
-            |out| {
-                refinemv_window_centre_with(
-                    backend,
-                    black_box(&plane),
-                    black_box([h - 32, v - 32]),
-                    out,
-                    &mut carry,
-                )
-            },
-            |out, ok| {
-                assert!(ok);
-                let mut expected = [u16::MAX; 256];
-                let row =
-                    |i: usize| i32::from(samples[i]) * (16 - h) + i32::from(samples[i + 1]) * h;
-                for y in 0..12 {
-                    for x in 0..12 {
-                        let i = 16 * y + x;
-                        expected[34 + i] =
-                            ((row(i) * (16 - v) + row(i + 16) * v + 128) >> 8) as u16;
+    for reuse in [false, true] {
+        let n = 1 + usize::from(reuse);
+        let stride = 8 * (n + 1);
+        let samples: Vec<_> = (0..13 * stride)
+            .map(|i| T::try_from_u16((i as u16 * 41 + 127) & ((1 << bits) - 1)).unwrap())
+            .collect();
+        let view = PlaneSlice::from_strided(&samples, stride, stride - 3, 13).unwrap();
+        let plane = SearchPlane::new(&view, [stride as i32 - 4, 12]);
+        let hash = fingerprint(samples.iter().flat_map(|x| x.to_u16().to_le_bytes()));
+        for (h, v) in [(0, 0), (11, 0), (0, 13), (11, 13)] {
+            let suffix = if reuse { "/pair" } else { "" };
+            let id = format!("tip/{bits}/centre-12x12/{h}-{v}{suffix}");
+            let fixture = Fixture {
+                workload_id: &id,
+                descriptor: &format!(
+                    r#"{{"version":1,"parity":true,"bit_depth":{bits},"shape":[12,12],"phase":[{h},{v}],"stride":{stride},"reuse":{reuse},"pixels_per_call":{}}}"#,
+                    144 * n
+                ),
+                input_fingerprint: hash,
+                requested_policy: policy.as_str(),
+                resolved_backend: backend.name(),
+                implementation: &format!("tip.centre.{isa}"),
+                source: match isa {
+                    "neon" if bits == 10 && h != 0 && v != 0 => KernelSource::Composite,
+                    "avx2" if (h == 0) != (v == 0) || (bits == 8 && h != 0) => {
+                        KernelSource::Composite
                     }
-                }
-                assert_eq!(out, &expected);
-            },
-        );
+                    _ => KernelSource::generic(isa),
+                },
+                production_dispatch: true,
+            };
+            let mut carry = BilinearOverlapCarry::default();
+            checked_case(
+                &id,
+                &fixture,
+                &mut [[u16::MAX; 256]; 2][..n],
+                |out| {
+                    out.iter_mut().enumerate().all(|(i, window)| {
+                        refinemv_window_centre_with(
+                            backend,
+                            black_box(&plane),
+                            black_box([h - 32 + 128 * i as i32, v - 32]),
+                            window,
+                            &mut carry,
+                        )
+                    })
+                },
+                |out, ok| {
+                    assert!(ok);
+                    let value = |i: usize| i32::from(samples[i].to_u16());
+                    let row = |i: usize| value(i) * (16 - h) + value(i + 1) * h;
+                    for (k, window) in out.iter().enumerate() {
+                        let mut expected = [u16::MAX; 256];
+                        for y in 0..12 {
+                            for x in 0..12 {
+                                let i = stride * y + x + 8 * k;
+                                expected[34 + 16 * y + x] =
+                                    ((row(i) * (16 - v) + row(i + stride) * v + 128) >> 8) as u16;
+                            }
+                        }
+                        assert_eq!(window, &expected);
+                    }
+                },
+            );
+        }
     }
 }
