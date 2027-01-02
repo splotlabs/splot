@@ -6,7 +6,7 @@
 use std::sync::{Arc, OnceLock};
 
 use fearless_simd::{
-    Bytes as _, Select as _, Simd, SimdBase as _, SimdInt as _, i32x8, u8x16, u32x8, u64x2,
+    Bytes as _, Select as _, Simd, SimdBase as _, SimdInt as _, i32x8, u8x16, u32x4, u32x8, u64x2,
 };
 use splot_core::simd::SimdBackend;
 
@@ -441,6 +441,14 @@ fn group_quantizers<S: Simd>(
 }
 
 #[inline]
+fn load_bytes<const N: usize>(slice: &[u8]) -> [u8; N] {
+    slice
+        .first_chunk::<N>()
+        .copied()
+        .unwrap_or_else(|| zero_padded_group(slice))
+}
+
+#[inline]
 fn qm_weights<S: Simd>(
     simd: S,
     params: &DequantBlockParams,
@@ -448,43 +456,83 @@ fn qm_weights<S: Simd>(
     start: usize,
     len: usize,
 ) -> Result<i32x8<S>> {
-    let bytes = if let Some(user) = &qm.user {
-        if user.width == 8 && user.height == 8 && params.tx_width == params.tx_height {
-            user.values.first_chunk::<64>().and_then(|matrix| {
-                let w = params.tx_width;
-                Some(match w {
-                    4 => core::array::from_fn(|i| matrix[(start + i) / 4 * 16 + i % 4 * 2]),
-                    8 => matrix[start..].first_chunk::<8>().copied()?,
-                    16 => core::array::from_fn(|i| matrix[start / 32 * 8 + start % 16 / 2 + i / 2]),
-                    32 => {
-                        core::array::from_fn(|i| matrix[start / 128 * 8 + start % 32 / 4 + i / 4])
+    if len == 0 {
+        return Ok(i32x8::splat(simd, 0));
+    }
+    splot_core::in_scope!(simd, {
+        let err = || param_err("InvalidQuantizerMatrixIndex");
+        let bytes: u8x16<S> = if let Some(user) = &qm.user {
+            let (tw, th, uw, uh, vals) = (
+                params.tx_width,
+                params.tx_height,
+                user.width,
+                user.height,
+                &*user.values,
+            );
+            let at = |r: usize, c0: usize, c1: usize| -> Result<&[u8]> {
+                let end = (r < uh && c1 < uw)
+                    .then(|| r.checked_mul(uw)?.checked_add(c1))
+                    .flatten()
+                    .filter(|&p| p < vals.len())
+                    .ok_or_else(err)?;
+                Ok(&vals[end - (c1 - c0)..])
+            };
+            let from_u64 = |a, b| u64x2::load_array(simd, [a, b]).bitcast::<u8x16<S>>();
+            let from_u32 = |a, b| u32x4::load_array(simd, [a, b, 0, 0]).bitcast::<u8x16<S>>();
+            let row_u64 = |r, c0, c1| Ok(u64::from_le_bytes(load_bytes::<8>(at(r, c0, c1)?)));
+            let row_u32 = |r, c0, c1| Ok(u32::from_le_bytes(load_bytes::<4>(at(r, c0, c1)?)));
+            match (tw == th, tw) {
+                (true, 4) => {
+                    let r0 = (start >> 2) * 2;
+                    let a = row_u64(r0, 0, (len.min(4) - 1) * 2)?;
+                    let b = if len > 4 {
+                        row_u64(r0 + 2, 0, (len - 5) * 2)?
+                    } else {
+                        0
+                    };
+                    let v = from_u64(a, b);
+                    simd.unzip_low_u8x16(v, v)
+                }
+                (true, 16 | 32) => {
+                    let sh = tw.trailing_zeros() - 3;
+                    let (r, c0) = (
+                        start >> (tw.trailing_zeros() + sh),
+                        (start & (tw - 1)) >> sh,
+                    );
+                    let v = from_u32(row_u32(r, c0, c0 + ((len - 1) >> sh))?, 0);
+                    let v = simd.zip_low_u8x16(v, v);
+                    if tw == 32 {
+                        simd.zip_low_u8x16(v, v)
+                    } else {
+                        v
                     }
-                    _ => return None,
-                })
-            })
+                }
+                (false, 4) => {
+                    let r0 = start >> 2;
+                    let a = row_u32(r0, 0, len.min(4) - 1)?;
+                    let b = if len > 4 {
+                        row_u32(r0 + 1, 0, len - 5)?
+                    } else {
+                        0
+                    };
+                    from_u32(a, b)
+                }
+                (true, 8) | (false, 8 | 16 | 32) => {
+                    let (r, c0) = (start >> tw.trailing_zeros(), start & (tw - 1));
+                    from_u64(row_u64(r, c0, c0 + len - 1)?, 0)
+                }
+                _ => return Err(err()),
+            }
         } else {
-            None
-        }
-    } else {
-        qm.built_in_weights(start + len)
-            .and_then(|row| row.get(start..))
-            .map(|row| {
-                row.first_chunk()
-                    .copied()
-                    .unwrap_or_else(|| zero_padded_group(row))
-            })
-    };
-    if let Some(bytes) = bytes {
-        let bytes: u8x16<S> = u64x2::load_array(simd, [u64::from_le_bytes(bytes), 0]).bitcast();
+            let row = qm
+                .built_in_weights(start + len)
+                .and_then(|row| row.get(start..))
+                .ok_or_else(err)?;
+            u64x2::load_array(simd, [u64::from_le_bytes(load_bytes::<8>(row)), 0]).bitcast()
+        };
         let (low, high) = simd.widen_u16x8(simd.widen_u8x16(bytes).0);
-        return Ok(simd.combine_u32x4(low, high).bitcast());
-    }
-    let mut weights = [0i32; 8];
-    let (tw, th) = (params.tx_width, params.tx_height);
-    for (i, w) in (start..).zip(&mut weights[..len]) {
-        *w = quantization_matrix_weight(qm, i / tw, i % tw, tw, th)?;
-    }
-    Ok(i32x8::load_array(simd, weights))
+        Ok(simd.combine_u32x4(low, high).bitcast())
+    })
 }
 
 #[inline]
@@ -520,6 +568,7 @@ pub(crate) fn dequant_lanes<S: Simd>(
         .min(i32x8::splat(simd, bound - 1))
 }
 
+#[cfg(test)]
 fn quantization_matrix_weight(
     qm: &QmDequant,
     row: usize,
@@ -715,14 +764,62 @@ mod tests {
         for backend in backends {
             let mut st = 0x2545_f491_4f6c_dd1du64;
             for bd in [BitDepth::Eight, BitDepth::Ten] {
-                for (tw, th) in [(4, 4), (4, 8), (8, 4), (8, 8), (16, 8), (16, 16), (32, 32)] {
-                    for (dq_shift, matrix) in [(0u32, 0), (1, 1), (2, 2), (3, 3), (0, 4)] {
-                        let user = QmUserPlane {
-                            width: 8,
-                            height: if tw > th { 4 } else { 8 },
-                            values: (0..if matrix == 4 { 17 } else { 64 })
-                                .map(|v| (v * 7 % 255 + 1) as u8)
-                                .collect(),
+                for (tw, th) in [
+                    (4, 4),
+                    (4, 8),
+                    (8, 4),
+                    (8, 8),
+                    (4, 16),
+                    (16, 4),
+                    (16, 8),
+                    (8, 16),
+                    (16, 16),
+                    (32, 16),
+                    (16, 32),
+                    (32, 32),
+                ] {
+                    for (dq_shift, matrix) in [
+                        (0u32, 0),
+                        (1, 1),
+                        (2, 2),
+                        (3, 3),
+                        (0, 4),
+                        (0, 5),
+                        (0, 6),
+                        (0, 7),
+                    ] {
+                        let user = match matrix {
+                            4 => QmUserPlane {
+                                width: 8,
+                                height: if tw > th { 4 } else { 8 },
+                                values: (0..17).map(|v| (v * 7 % 255 + 1) as u8).collect(),
+                            },
+                            5 => QmUserPlane {
+                                width: if tw == th { 10 } else { tw },
+                                height: if tw == th { 10 } else { th },
+                                values: (0..if tw == th { 100 } else { tw * th })
+                                    .map(|v| match v % 3 {
+                                        0 => 0,
+                                        1 => 255,
+                                        _ => ((v * 13) & 255) as u8,
+                                    })
+                                    .collect(),
+                            },
+                            6 => QmUserPlane {
+                                width: usize::MAX,
+                                height: 8,
+                                values: vec![255; 16].into(),
+                            },
+                            7 => QmUserPlane {
+                                width: 6,
+                                height: 6,
+                                values: (0..36).map(|v| if v & 1 == 0 { 0 } else { 255 }).collect(),
+                            },
+                            _ => QmUserPlane {
+                                width: 8,
+                                height: if tw > th { 4 } else { 8 },
+                                values: (0..64).map(|v| (v * 7 % 255 + 1) as u8).collect(),
+                            },
                         };
                         let qf = |n: u64| {
                             if matrix == 2 {

@@ -12,7 +12,9 @@ use core::arch::x86_64::{
     _mm512_min_epi32, _mm512_permutexvar_epi32, _mm512_set1_epi32, _mm512_setzero_si512,
     _mm512_slli_epi32, _mm512_srai_epi32,
 };
-use fearless_simd::{Bytes as _, Simd, SimdBase as _, SimdIntWiden as _, i16x16, i32x8, u32x8};
+use fearless_simd::{
+    Bytes as _, Simd, SimdBase as _, SimdIntWiden as _, SimdMask as _, i16x16, i32x8, u32x8,
+};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{SimdCombine as _, i16x8, i32x4};
 
@@ -241,13 +243,30 @@ fn dequant_ist_pow2<S: Simd>(
     (dc, ac, shift): (u32, u32, u32),
     bound: i32,
 ) {
-    let groups = coefs.as_chunks_mut::<8>().0;
-    for (k, chunk) in groups.iter_mut().take(n.div_ceil(8)).enumerate() {
-        let first = if k == 0 { dc } else { ac };
-        let q2 = u32x8::load_array(simd, [first, ac, ac, ac, ac, ac, ac, ac]);
-        let input = i32x8::from_slice(simd, chunk);
-        crate::dequant_process::dequant_lanes(simd, input, q2, shift, bound).store_slice(chunk);
+    splot_core::in_scope!(simd, {
+        let groups = coefs.as_chunks_mut::<8>().0;
+        for (k, chunk) in groups.iter_mut().take(n.div_ceil(8)).enumerate() {
+            let first = if k == 0 { dc } else { ac };
+            let q2 = u32x8::load_array(simd, [first, ac, ac, ac, ac, ac, ac, ac]);
+            let input = i32x8::from_slice(simd, chunk);
+            crate::dequant_process::dequant_lanes(simd, input, q2, shift, bound).store_slice(chunk);
+        }
+    });
+}
+
+#[expect(clippy::inline_always, reason = "4-vector IST range check")]
+#[inline(always)]
+fn needs_wide<S: Simd>(simd: S, coefs: &[i32; IST_8X8_HEIGHT], large: bool) -> bool {
+    let (bias, chunks) = (i32x8::splat(simd, 1 << 15), coefs.as_chunks::<8>().0);
+    let mut bits = i32x8::load_array_ref(simd, &chunks[0]) + bias;
+    if large {
+        for c in &chunks[1..] {
+            bits |= i32x8::load_array_ref(simd, c) + bias;
+        }
     }
+    (bits & i32x8::splat(simd, !0xFFFF))
+        .simd_ne(i32x8::splat(simd, 0))
+        .any_true()
 }
 
 #[inline]
@@ -260,30 +279,67 @@ fn ist_8x8_simd<S: Simd>(
     (w, len): (usize, usize),
     dequant: &mut [i32],
 ) {
-    let zero = i32x8::splat(simd, 0);
-    let mut sums = [zero; 6];
-    let rows = if let Some(kernel) = kernel {
-        accumulate_kernel_pairs(simd, &kernel.pairs, coefs, wide, &mut sums);
-        raster_rows(simd, kernel.layout, sums.map(|s| clip(simd, s, bound)))
-    } else {
-        [zero; 8]
-    };
-    if let (8, Some(block)) = (w, dequant.first_chunk_mut::<64>()) {
-        for (row, &t) in block.as_chunks_mut::<8>().0.iter_mut().zip(&rows) {
-            t.store_array(row);
-        }
-    } else {
-        for (r, &t) in rows.iter().enumerate() {
-            if let Some(row) = dequant
-                .get_mut(r * w..len)
-                .and_then(<[i32]>::first_chunk_mut::<8>)
-            {
+    splot_core::in_scope!(simd, {
+        let zero = i32x8::splat(simd, 0);
+        let mut sums = [zero; 6];
+        let rows = if let Some(kernel) = kernel {
+            accumulate_kernel_pairs(simd, &kernel.pairs, coefs, wide, &mut sums);
+            raster_rows(simd, kernel.layout, sums.map(|s| clip(simd, s, bound)))
+        } else {
+            [zero; 8]
+        };
+        if let (8, Some(block)) = (w, dequant.first_chunk_mut::<64>()) {
+            for (row, &t) in block.as_chunks_mut::<8>().0.iter_mut().zip(&rows) {
                 t.store_array(row);
             }
+        } else {
+            for (dst, &t) in dequant[..len].chunks_mut(w).zip(&rows) {
+                if let Some(row) = dst.first_chunk_mut::<8>() {
+                    t.store_array(row);
+                }
+            }
         }
-    }
+    });
 }
 
+#[inline]
+fn ist_4x4_simd_into<S: Simd>(
+    simd: S,
+    (kernel, stx): (usize, usize),
+    coefs: &[i32],
+    (wide, bound, transpose): (bool, i32, bool),
+    (w, len): (usize, usize),
+    dequant: &mut [i32],
+) {
+    splot_core::in_scope!(simd, {
+        let mut sums = [i32x8::splat(simd, 0); IST_4X4_WIDTH / 8];
+        if let Some(pairs) = ist_4x4_pairs(kernel, stx) {
+            accumulate_kernel_pairs(simd, pairs, coefs, wide, &mut sums);
+        }
+        let (r0, r1) = simd.split_i32x8(clip(simd, sums[0], bound));
+        let (r2, r3) = simd.split_i32x8(clip(simd, sums[1], bound));
+        let rows = if transpose {
+            crate::pc_wiener::transpose4([r0, r1, r2, r3])
+        } else {
+            [r0, r1, r2, r3]
+        };
+        if let (4, Some(block)) = (w, dequant[..len].first_chunk_mut::<16>()) {
+            let out = block.as_chunks_mut::<8>().0;
+            simd.combine_i32x4(rows[0], rows[1])
+                .store_array(&mut out[0]);
+            simd.combine_i32x4(rows[2], rows[3])
+                .store_array(&mut out[1]);
+        } else {
+            for (dst, &src) in dequant[..len].chunks_mut(w).zip(&rows) {
+                if let Some(dst) = dst.first_chunk_mut::<4>() {
+                    src.store_array(dst);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
 #[inline]
 fn ist_4x4_simd<S: Simd>(
     simd: S,
@@ -293,15 +349,16 @@ fn ist_4x4_simd<S: Simd>(
     wide: bool,
     bound: i32,
 ) -> [i32; IST_4X4_WIDTH] {
-    let mut sums = [i32x8::splat(simd, 0); IST_4X4_WIDTH / 8];
-    if let Some(pairs) = ist_4x4_pairs(kernel, stx) {
-        accumulate_kernel_pairs(simd, pairs, coefs, wide, &mut sums);
-    }
-    let mut clipped = [0i32; IST_4X4_WIDTH];
-    for (&t, out) in sums.iter().zip(clipped.as_chunks_mut::<8>().0) {
-        clip(simd, t, bound).store_slice(out);
-    }
-    clipped
+    let mut out = [0i32; IST_4X4_WIDTH];
+    ist_4x4_simd_into(
+        simd,
+        (kernel, stx),
+        coefs,
+        (wide, bound, false),
+        (4, IST_4X4_WIDTH),
+        &mut out,
+    );
+    out
 }
 
 fn dequantized_inputs_with(
@@ -395,54 +452,43 @@ fn transform_into_with(
     if clear_from < len {
         dequant[clear_from..len].fill(0);
     }
-    let wide = bound > 1 << 15
-        && coefs
-            .iter()
-            .fold(0u32, |bits, &coef| bits | coef.wrapping_add(1 << 15) as u32)
-            > u32::from(u16::MAX);
-    let coefs = coefs.get(..n.div_ceil(2) * 2).unwrap_or(&coefs[..]);
-    let stx = sec_tx_type - 1;
-    if large {
-        let kernel = ist_8x8_packed(transpose, kernel, stx);
-        #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = backend.avx512_v4() {
-            crate::avx512_v4::ist_8x8(v4, kernel, coefs, wide, bound, (w, len), dequant);
-            return len;
-        }
-        splot_core::with_simd!(backend, simd => {
-            ist_8x8_simd(simd, kernel, coefs, wide, bound, (w, len), dequant);
-        });
-        return len;
-    }
+    let (active, stx) = (
+        coefs.get(..n.div_ceil(2) * 2).unwrap_or(&coefs[..]),
+        sec_tx_type - 1,
+    );
     #[cfg(target_arch = "x86_64")]
     if let Some(v4) = backend.avx512_v4() {
-        crate::avx512_v4::ist_4x4(
-            v4,
-            (kernel, stx),
-            coefs,
-            (wide, bound, transpose),
-            (w, len),
-            dequant,
-        );
+        let wide = bound > 1 << 15
+            && splot_core::with_simd!(backend, simd => needs_wide(simd, coefs, large));
+        if large {
+            let k = ist_8x8_packed(transpose, kernel, stx);
+            crate::avx512_v4::ist_8x8(v4, k, active, wide, bound, (w, len), dequant);
+        } else {
+            crate::avx512_v4::ist_4x4(
+                v4,
+                (kernel, stx),
+                active,
+                (wide, bound, transpose),
+                (w, len),
+                dequant,
+            );
+        }
         return len;
     }
-    let clipped = splot_core::with_simd!(backend, simd => {
-        ist_4x4_simd(simd, kernel, stx, coefs, wide, bound)
-    });
-    let rows = clipped.as_chunks::<4>().0;
-    for (y, (dst, &src)) in dequant[..len].chunks_mut(w).zip(rows).enumerate() {
-        if let Some(dst) = dst.first_chunk_mut::<4>() {
-            *dst = if transpose {
-                [rows[0][y], rows[1][y], rows[2][y], rows[3][y]]
-            } else {
-                src
-            };
+    splot_core::with_simd!(backend, simd => {
+        let wide = bound > 1 << 15 && needs_wide(simd, coefs, large);
+        if large {
+            let k = ist_8x8_packed(transpose, kernel, stx);
+            ist_8x8_simd(simd, k, active, wide, bound, (w, len), dequant);
+        } else {
+            ist_4x4_simd_into(simd, (kernel, stx), active, (wide, bound, transpose), (w, len), dequant);
         }
-    }
+    });
     len
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "IST output clip inside SIMD scope")]
+#[inline(always)]
 fn clip<S: Simd>(simd: S, t: i32x8<S>, bound: i32) -> i32x8<S> {
     ((t + (1 << 6) + (t >> 31)) >> 7)
         .max(i32x8::splat(simd, -bound))
@@ -516,40 +562,43 @@ fn ist_8x8_packed(transpose: bool, set: usize, kind: usize) -> Option<&'static I
     IST_8X8_PACKED.get(usize::from(transpose) * IST_8X8_PLANE + set * IST_8X8_STRIDE + kind)
 }
 
+#[inline]
 fn raster_rows<S: Simd>(
     simd: S,
     layout: IstRaster,
     [sum0, sum1, sum2, sum3, sum4, sum5]: [i32x8<S>; 6],
 ) -> [i32x8<S>; 8] {
-    let zero = i32x8::splat(simd, 0);
-    let mask6 = i32x8::load_array(simd, [-1, -1, -1, -1, -1, -1, 0, 0]);
-    match layout {
-        IstRaster::SixRows => [sum0, sum1, sum2, sum3, sum4, sum5, zero, zero],
-        IstRaster::SixColumns => [
-            sum0 & mask6,
-            simd.slide_i32x8::<6>(sum0, sum1) & mask6,
-            simd.slide_i32x8::<4>(sum1, sum2) & mask6,
-            simd.slide_i32x8::<2>(sum2, sum3) & mask6,
-            sum3 & mask6,
-            simd.slide_i32x8::<6>(sum3, sum4) & mask6,
-            simd.slide_i32x8::<4>(sum4, sum5) & mask6,
-            simd.slide_i32x8::<2>(sum5, zero) & mask6,
-        ],
-        IstRaster::TaperedRows => {
-            let mask7 = i32x8::load_array(simd, [-1, -1, -1, -1, -1, -1, -1, 0]);
-            let mask4 = i32x8::load_array(simd, [-1, -1, -1, -1, 0, 0, 0, 0]);
-            [
-                sum0,
-                sum1,
-                sum2 & mask7,
-                simd.slide_i32x8::<7>(sum2, sum3) & mask7,
+    splot_core::in_scope!(simd, {
+        let zero = i32x8::splat(simd, 0);
+        let mask6 = i32x8::load_array(simd, [-1, -1, -1, -1, -1, -1, 0, 0]);
+        match layout {
+            IstRaster::SixRows => [sum0, sum1, sum2, sum3, sum4, sum5, zero, zero],
+            IstRaster::SixColumns => [
+                sum0 & mask6,
+                simd.slide_i32x8::<6>(sum0, sum1) & mask6,
+                simd.slide_i32x8::<4>(sum1, sum2) & mask6,
+                simd.slide_i32x8::<2>(sum2, sum3) & mask6,
+                sum3 & mask6,
                 simd.slide_i32x8::<6>(sum3, sum4) & mask6,
                 simd.slide_i32x8::<4>(sum4, sum5) & mask6,
-                simd.slide_i32x8::<2>(sum5, zero) & mask4,
-                simd.slide_i32x8::<6>(sum5, zero),
-            ]
+                simd.slide_i32x8::<2>(sum5, zero) & mask6,
+            ],
+            IstRaster::TaperedRows => {
+                let mask7 = i32x8::load_array(simd, [-1, -1, -1, -1, -1, -1, -1, 0]);
+                let mask4 = i32x8::load_array(simd, [-1, -1, -1, -1, 0, 0, 0, 0]);
+                [
+                    sum0,
+                    sum1,
+                    sum2 & mask7,
+                    simd.slide_i32x8::<7>(sum2, sum3) & mask7,
+                    simd.slide_i32x8::<6>(sum3, sum4) & mask6,
+                    simd.slide_i32x8::<4>(sum4, sum5) & mask6,
+                    simd.slide_i32x8::<2>(sum5, zero) & mask4,
+                    simd.slide_i32x8::<6>(sum5, zero),
+                ]
+            }
         }
-    }
+    })
 }
 
 type Ist4x4Pairs = [[i16; 2 * IST_4X4_WIDTH]; IST_4X4_HEIGHT / 2];
@@ -586,49 +635,51 @@ fn accumulate_kernel_pairs<S: Simd, const W2: usize, const N: usize>(
     wide: bool,
     sums: &mut [i32x8<S>; N],
 ) {
-    let operand =
-        |a: i32, b: i32| i32x8::splat(simd, (a & 0xffff) | (b << 16)).bitcast::<i16x16<S>>();
-    #[cfg(target_arch = "aarch64")]
-    if !wide {
-        for (pass, out) in sums.chunks_mut(4).enumerate() {
-            let mut acc = [i32x4::splat(simd, 0); 16];
-            for (pair, &[a, b]) in pairs.iter().zip(coefs.as_chunks::<2>().0) {
-                if a | b == 0 {
-                    continue;
+    splot_core::in_scope!(simd, {
+        let operand =
+            |a: i32, b: i32| i32x8::splat(simd, (a & 0xffff) | (b << 16)).bitcast::<i16x16<S>>();
+        #[cfg(target_arch = "aarch64")]
+        if !wide {
+            for (pass, out) in sums.chunks_mut(4).enumerate() {
+                let mut acc = [i32x4::splat(simd, 0); 16];
+                for (pair, &[a, b]) in pairs.iter().zip(coefs.as_chunks::<2>().0) {
+                    if a | b == 0 {
+                        continue;
+                    }
+                    let op = i16x8::splat(simd, a as i16).zip_low(i16x8::splat(simd, b as i16));
+                    let chunks = pair.get(64 * pass..).unwrap_or_default().as_chunks::<8>().0;
+                    for (chunk, acc) in chunks.iter().zip(acc.as_chunks_mut::<2>().0) {
+                        let (low, high) = i16x8::from_slice(simd, chunk).widening_mul(op);
+                        acc[0] += low;
+                        acc[1] += high;
+                    }
                 }
-                let op = i16x8::splat(simd, a as i16).zip_low(i16x8::splat(simd, b as i16));
-                let chunks = pair.get(64 * pass..).unwrap_or_default().as_chunks::<8>().0;
-                for (chunk, acc) in chunks.iter().zip(acc.as_chunks_mut::<2>().0) {
-                    let (low, high) = i16x8::from_slice(simd, chunk).widening_mul(op);
-                    acc[0] += low;
-                    acc[1] += high;
+                for (sum, [a, b, c, d]) in out.iter_mut().zip(acc.as_chunks::<4>().0) {
+                    let pair_sums = |x: i32x4<S>, y| x.unzip_low(y) + x.unzip_high(y);
+                    *sum = pair_sums(*a, *b).combine(pair_sums(*c, *d));
                 }
             }
-            for (sum, [a, b, c, d]) in out.iter_mut().zip(acc.as_chunks::<4>().0) {
-                let pair_sums = |x: i32x4<S>, y| x.unzip_low(y) + x.unzip_high(y);
-                *sum = pair_sums(*a, *b).combine(pair_sums(*c, *d));
+            return;
+        }
+        for (pair, &[a, b]) in pairs.iter().zip(coefs.as_chunks::<2>().0) {
+            if a | b == 0 {
+                continue;
+            }
+            let (high, low) = if wide {
+                (operand(a >> 8, b >> 8), operand(a & 0xff, b & 0xff))
+            } else {
+                (operand(a, b), operand(0, 0))
+            };
+            for (chunk, sum) in pair.as_chunks::<16>().0.iter().zip(sums.iter_mut()) {
+                let weights = i16x16::from_slice(simd, chunk);
+                let mut term = high.pairwise_dot_product(weights);
+                if wide {
+                    term = (term << 8) + low.pairwise_dot_product(weights);
+                }
+                *sum += term;
             }
         }
-        return;
-    }
-    for (pair, &[a, b]) in pairs.iter().zip(coefs.as_chunks::<2>().0) {
-        if a | b == 0 {
-            continue;
-        }
-        let (high, low) = if wide {
-            (operand(a >> 8, b >> 8), operand(a & 0xff, b & 0xff))
-        } else {
-            (operand(a, b), operand(0, 0))
-        };
-        for (chunk, sum) in pair.as_chunks::<16>().0.iter().zip(sums.iter_mut()) {
-            let weights = i16x16::from_slice(simd, chunk);
-            let mut term = high.pairwise_dot_product(weights);
-            if wide {
-                term = (term << 8) + low.pairwise_dot_product(weights);
-            }
-            *sum += term;
-        }
-    }
+    });
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -734,61 +785,38 @@ pub(crate) fn ist_8x8_v4(
             ist_accum_v4::<false, 3, _>(&kernel.pairs, coefs)
         };
         let (c0, c1, c2) = (clip_v4(s0, bound), clip_v4(s1, bound), clip_v4(s2, bound));
+        let perm1 =
+            |m, idx, a| _mm512_maskz_permutexvar_epi32(m, crate::avx512_v4::load_i32x16(idx), a);
+        let perm2 = |m, a, idx, b| {
+            _mm512_maskz_permutex2var_epi32(m, a, crate::avx512_v4::load_i32x16(idx), b)
+        };
         match kernel.layout {
             IstRaster::SixRows => [c0, c1, c2, zero],
             IstRaster::SixColumns => [
-                _mm512_maskz_permutexvar_epi32(
-                    0x3F3F,
-                    crate::avx512_v4::load_i32x16(&SIX_COL_01),
-                    c0,
-                ),
-                _mm512_maskz_permutex2var_epi32(
-                    0x3F3F,
-                    c0,
-                    crate::avx512_v4::load_i32x16(&SIX_COL_23),
-                    c1,
-                ),
-                _mm512_maskz_permutex2var_epi32(
-                    0x3F3F,
-                    c1,
-                    crate::avx512_v4::load_i32x16(&SIX_COL_45),
-                    c2,
-                ),
-                _mm512_maskz_permutexvar_epi32(
-                    0x3F3F,
-                    crate::avx512_v4::load_i32x16(&SIX_COL_67),
-                    c2,
-                ),
+                perm1(0x3F3F, &SIX_COL_01, c0),
+                perm2(0x3F3F, c0, &SIX_COL_23, c1),
+                perm2(0x3F3F, c1, &SIX_COL_45, c2),
+                perm1(0x3F3F, &SIX_COL_67, c2),
             ],
             IstRaster::TaperedRows => [
                 c0,
-                _mm512_maskz_permutexvar_epi32(
-                    0x7F7F,
-                    crate::avx512_v4::load_i32x16(&TAPER_23),
-                    c1,
-                ),
-                _mm512_maskz_permutex2var_epi32(
-                    0x3F3F,
-                    c1,
-                    crate::avx512_v4::load_i32x16(&TAPER_45),
-                    c2,
-                ),
-                _mm512_maskz_permutexvar_epi32(
-                    0x030F,
-                    crate::avx512_v4::load_i32x16(&TAPER_67),
-                    c2,
-                ),
+                perm1(0x7F7F, &TAPER_23, c1),
+                perm2(0x3F3F, c1, &TAPER_45, c2),
+                perm1(0x030F, &TAPER_67, c2),
             ],
         }
     } else {
         [zero; 4]
     };
     if let (8, Some(block)) = (w, dequant.first_chunk_mut::<64>()) {
-        let dst = block.as_chunks_mut::<16>().0;
-        crate::avx512_v4::store_i32x16(&mut dst[0], r01);
-        crate::avx512_v4::store_i32x16(&mut dst[1], r23);
-        crate::avx512_v4::store_i32x16(&mut dst[2], r45);
-        crate::avx512_v4::store_i32x16(&mut dst[3], r67);
+        for (dst, v) in block
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip([r01, r23, r45, r67])
+        {
+            crate::avx512_v4::store_i32x16(dst, v);
+        }
     } else {
         let rows = [
             _mm512_castsi512_si256(r01),
@@ -800,11 +828,8 @@ pub(crate) fn ist_8x8_v4(
             _mm512_castsi512_si256(r67),
             _mm512_extracti32x8_epi32::<1>(r67),
         ];
-        for (r, &t) in rows.iter().enumerate() {
-            if let Some(row) = dequant
-                .get_mut(r * w..len)
-                .and_then(<[i32]>::first_chunk_mut::<8>)
-            {
+        for (dst, &t) in dequant[..len].chunks_mut(w).zip(&rows) {
+            if let Some(row) = dst.first_chunk_mut::<8>() {
                 crate::avx512_v4::store_i32x8(row, t);
             }
         }
@@ -830,12 +855,7 @@ pub(crate) fn ist_4x4_v4(
     if transpose {
         out = _mm512_permutexvar_epi32(crate::avx512_v4::load_i32x16(&TRANSPOSE_4X4), out);
     }
-    if let (4, Some(block)) = (
-        w,
-        dequant
-            .get_mut(..len)
-            .and_then(<[i32]>::first_chunk_mut::<16>),
-    ) {
+    if let (4, Some(block)) = (w, dequant[..len].first_chunk_mut::<16>()) {
         crate::avx512_v4::store_i32x16(block, out);
     } else {
         let rows = [
@@ -844,11 +864,8 @@ pub(crate) fn ist_4x4_v4(
             _mm512_extracti32x4_epi32::<2>(out),
             _mm512_extracti32x4_epi32::<3>(out),
         ];
-        for (r, &src) in rows.iter().enumerate() {
-            if let Some(dst) = dequant
-                .get_mut(r * w..len)
-                .and_then(<[i32]>::first_chunk_mut::<4>)
-            {
+        for (dst, &src) in dequant[..len].chunks_mut(w).zip(&rows) {
+            if let Some(dst) = dst.first_chunk_mut::<4>() {
                 crate::avx512_v4::store_i32x4(dst, src);
             }
         }
@@ -999,13 +1016,35 @@ mod tests {
                     2 => -bound,
                     _ => (((crate::lcg_next(&mut st) >> 7) as i32) - (1 << 23)) >> range,
                 });
-                check_ref(
-                    small,
-                    &SecondaryInverseTransform {
-                        bit_depth: bd,
-                        ..mk(4, 4, IST_4X4_HEIGHT, kernel, 1 + kernel % 3, true)
-                    },
-                );
+                let rect32: [i32; 32] = core::array::from_fn(|idx| {
+                    [-32769, -32768, 32767, 32768, i32::MIN, i32::MAX][idx % 6]
+                });
+                for tr in [false, true] {
+                    let sec = 1 + kernel % 3;
+                    check_ref(
+                        small,
+                        &SecondaryInverseTransform {
+                            bit_depth: bd,
+                            ..mk(4, 4, IST_4X4_HEIGHT, kernel, sec, tr)
+                        },
+                    );
+                    for (bw, bh) in [(4, 8), (8, 4)] {
+                        check_ref(
+                            rect32,
+                            &SecondaryInverseTransform {
+                                bit_depth: bd,
+                                ..mk(bw, bh, IST_4X4_HEIGHT, kernel, sec, tr)
+                            },
+                        );
+                    }
+                    check_ref(
+                        core::array::from_fn::<_, 128, _>(|i| rect32[i % 32]),
+                        &SecondaryInverseTransform {
+                            bit_depth: bd,
+                            ..mk(16, 8, IST_8X8_HEIGHT, kernel, sec, tr)
+                        },
+                    );
+                }
             }
         }
         for (bw, bh, cnt, krn) in [(4, 4, IST_4X4_HEIGHT, 13), (32, 32, IST_8X8_HEIGHT, 0)] {
