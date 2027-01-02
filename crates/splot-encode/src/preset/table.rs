@@ -238,7 +238,7 @@ preset_table! {
         "Use rate-distortion optimized quantization for identity and one-dimensional transforms outside mode trials."
         rdoq_every_type:       [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Chroma rate-distortion multiplier percentage for 4:2:0 (100 neutral, attenuated for 4:2:2 and 4:4:4)." [25, 200]
-        chroma_lambda_pct:     [   58,    70,    70,    70,    70,    70,    70,    70,    80,   100,   100],
+        chroma_lambda_pct:     [   70,    70,    70,    70,    70,    70,    70,    70,    80,   100,   100],
         "Rate-distortion multiplier percentage (100 neutral)." [25, 200]
         lambda_pct:            [   65,    65,    65,    65,    65,    65,    65,    70,    70,    70,    70],
         "Allow luma blocks to hide the parity of the first nonzero coefficient."
@@ -261,10 +261,10 @@ preset_table! {
                                [    8,     8,     8,     8,     8,     8,     8,     3,     3,     2,     2]]),
         "Number of ranked luma transform types to test exactly. Zero tests all offered types. One codes the cheapest type without a test."
         tx_type_model_keep:    frames([
-                               [    6,     0,     0,     0,     0,     0,     0,     0,     0,     1,     1],
-                               [    6,     0,     0,     0,     0,     0,     2,     0,     0,     1,     1],
-                               [    4,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1],
-                               [    4,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1]]),
+                               [    8,     0,     0,     0,     0,     0,     0,     0,     0,     1,     1],
+                               [    8,     0,     0,     0,     0,     0,     2,     0,     0,     1,     1],
+                               [    6,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1],
+                               [    6,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1]]),
         "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2), or test only the identity then (3). Zero disables early exit." [0, 3]
         tx_eob_skip:           [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
         "Code enable_chroma_dctonly: every chroma block uses DCT_DCT."
@@ -284,7 +284,7 @@ preset_table! {
         "Number of secondary transforms to test for each intra luma transform type. Zero disables them." [0, 12]
         intra_ist_trials:      [   12,     4,     4,     4,     4,     4,     4,     3,     3,     1,     0],
         "Limit for intra_ist_trials in a mode trial." [0, 12]
-        intra_ist_mode_trials: [    4,     2,     2,     2,     2,     1,     1,     1,     1,     1,     0],
+        intra_ist_mode_trials: [    6,     2,     2,     2,     2,     1,     1,     1,     1,     1,     0],
         "Test cross-chroma transform rotation in the final leaf trial."
         cctx:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Number of cross-chroma transform candidates to test." [1, 6]
@@ -571,9 +571,9 @@ preset_table! {
         "Luma DC quantizer offset, in qindex units. Lossless mode requires zero."
         y_dc_delta_q:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "U plane quantizer offset, in qindex units. Lossless mode requires zero."
-        u_delta_q:             [   -3,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        u_delta_q:             [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "V plane quantizer offset, in qindex units. Lossless mode requires zero."
-        v_delta_q:             [   -3,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        v_delta_q:             [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
     }
     ModeDecision {
         "Three candidate budgets for the first mode decision pass. Use slashes to separate frame kinds." [1, u8::MAX as i32]

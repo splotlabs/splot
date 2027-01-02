@@ -275,20 +275,14 @@ fn qp_adaptive_chroma_lambda_and_joint_sse_weighting() {
     assert!(high_q.scale_q16 >= base.for_chroma(25, 1, 1).scale_q16);
     assert_eq!(base.weight_chroma_sse(base, 1234), 1234);
     assert_eq!(base.weight_chroma_sse(high_q, 0), 0);
-    let (sse, rate) = (1000u64, Bits::whole(10));
-    let weighted_j = RdCost {
-        distortion: base.weight_chroma_sse(mid_q, sse),
-        rate,
-    }
-    .cost(base);
-    let scaled_chroma_j = RdCost {
-        distortion: sse,
-        rate,
-    }
-    .cost(mid_q)
-        * u128::from(base.scale_q16)
-        / u128::from(mid_q.scale_q16);
-    assert!(weighted_j.abs_diff(scaled_chroma_j) <= (1u128 << 24));
+    let sse = 1000u64;
+    let weighted = base.weight_chroma_sse(mid_q, sse);
+    let full = (u128::from(sse) * u128::from(base.scale_q16) / u128::from(mid_q.scale_q16)) as u64;
+    assert!(weighted > sse && weighted < full);
+    let expected = ((u128::from(sse) * u128::from(base.scale_q16 + mid_q.scale_q16)
+        + u128::from(mid_q.scale_q16))
+        / u128::from(2 * mid_q.scale_q16)) as u64;
+    assert_eq!(weighted, expected);
 }
 
 pub(crate) fn headers(

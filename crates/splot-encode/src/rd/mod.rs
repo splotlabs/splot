@@ -349,11 +349,11 @@ impl Lambda {
         }
         let adj = if q8 <= 112 {
             let d = 112 - if q8 < 48 { 48 } else { q8 };
-            let pct = chroma_lambda_pct as u32 * (256 + d * 3 / 5) / 256;
+            let pct = chroma_lambda_pct as u32 * (256 + d / 2) / 256;
             if pct > 100 { 100 } else { pct as u8 }
         } else {
             let d = if q8 > 208 { 208 } else { q8 } - 112;
-            let pct = chroma_lambda_pct as u32 * (256 - d * 3 / 5) / 256;
+            let pct = chroma_lambda_pct as u32 * (256 - d / 4) / 256;
             if pct < 25 { 25 } else { pct as u8 }
         };
         self.for_chroma(adj, sub_x, sub_y)
@@ -365,11 +365,12 @@ impl Lambda {
             return sse;
         }
         let den = if chroma.scale_q16 == 0 {
-            1u128
+            2u128
         } else {
-            chroma.scale_q16 as u128
+            2 * chroma.scale_q16 as u128
         };
-        let weighted = (sse as u128 * self.scale_q16 as u128 + den / 2) / den;
+        let num = self.scale_q16 as u128 + chroma.scale_q16 as u128;
+        let weighted = (sse as u128 * num + den / 2) / den;
         if weighted > u64::MAX as u128 {
             u64::MAX
         } else {

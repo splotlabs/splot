@@ -1209,9 +1209,9 @@ pub(crate) const IST_KERNELS: usize = 3 * RANKED_IST_SETS as usize;
 /// Zero-gain slack and early-stop margin (in 1/256-bit `q8` units) for IST search.
 pub(crate) const fn ist_margins_q8(trials: u8, is_inter: bool) -> (i64, i64) {
     if is_inter && trials >= 3 {
-        (8 * 256, 10 * 256)
+        (10 * 256, 12 * 256)
     } else if trials >= 12 {
-        (12 * 256, 14 * 256)
+        (16 * 256, 18 * 256)
     } else if trials >= 6 {
         (8 * 256, 10 * 256)
     } else if trials >= 3 {

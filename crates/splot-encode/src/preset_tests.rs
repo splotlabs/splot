@@ -357,9 +357,9 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.u_delta_q,
             p0.v_delta_q,
         ),
-        (58, 6, -3, -3)
+        (70, 6, 0, 0)
     );
-    assert_eq!(p0.tx_type_model_keep, Levels::by_frame([6, 6, 4, 4]));
+    assert_eq!(p0.tx_type_model_keep, Levels::by_frame([8, 8, 6, 6]));
     assert_eq!(p0.guide_margin, Levels::by_frame([100, 50, 15, 0]));
     assert_eq!(p0.intra_modes, Levels::by_frame([13, 13, 12, 12]));
     assert_eq!(p0.full_trials, Levels::by_frame([6, 4, 4, 4]));
@@ -374,7 +374,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.inter_ist_trials,
             p0.inter_ddt,
         ),
-        (12, 4, 3, true)
+        (12, 6, 3, true)
     );
     assert_eq!(
         (
