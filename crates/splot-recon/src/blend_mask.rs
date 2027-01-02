@@ -35,39 +35,16 @@ fn blend_i16_simd<S: Simd, O: NarrowOut, const TEN_BIT: bool>(
                 O::put16(blend8(a0, b0, m_lo), blend8(a1, b1, m_hi), out);
             }
         };
+        let (dst, m) = ((output, output_stride), (mask_slice, mask.1));
         match w {
-            16 => rows_block::<_, _, 16, 1>(
-                (output, output_stride),
-                preds,
-                (mask_slice, mask.1),
-                w,
-                chunk16,
-            ),
-            32 => rows_block::<_, _, 16, 2>(
-                (output, output_stride),
-                preds,
-                (mask_slice, mask.1),
-                w,
-                chunk16,
-            ),
-            64 => rows_block::<_, _, 16, 4>(
-                (output, output_stride),
-                preds,
-                (mask_slice, mask.1),
-                w,
-                chunk16,
-            ),
-            _ => rows_block::<_, _, 16, 0>(
-                (output, output_stride),
-                preds,
-                (mask_slice, mask.1),
-                w,
-                chunk16,
-            ),
+            16 => rows_block::<_, _, 16, 1>(dst, preds, m, w, chunk16),
+            32 => rows_block::<_, _, 16, 2>(dst, preds, m, w, chunk16),
+            64 => rows_block::<_, _, 16, 4>(dst, preds, m, w, chunk16),
+            _ => rows_block::<_, _, 16, 0>(dst, preds, m, w, chunk16),
         }
         return;
     }
-    mask_block(
+    mask_block::<_, _, false>(
         (output, output_stride),
         preds,
         mask,
@@ -141,13 +118,50 @@ pub fn blend_mask_strided_i16_with<O: ReconSample>(
     (w, h): (usize, usize),
     bit_depth: BitDepth,
 ) {
-    with_wide_simd!(backend, output, simd, out => {
-        if matches!(bit_depth, BitDepth::Ten) {
+    if let Some(out) = O::u8_slice_mut(&mut *output) {
+        blend_mask_strided_u8_with(backend, out, output_stride, preds, mask, (w, h));
+    } else if let Some(out) = O::u16_slice_mut(output) {
+        splot_core::with_simd!(backend, simd => if matches!(bit_depth, BitDepth::Ten) {
             blend_i16_simd::<_, _, true>(simd, out, output_stride, preds, mask, (w, h));
         } else {
             blend_i16_simd::<_, _, false>(simd, out, output_stride, preds, mask, (w, h));
-        }
-    });
+        });
+    }
+}
+
+#[inline(always)]
+fn diff_i16_simd<S: Simd, O: NarrowOut, const TEN_BIT: bool>(
+    simd: S,
+    dst: (&mut [O], usize),
+    preds: [&[i16]; 2],
+    size: (usize, usize),
+    inverse: bool,
+    chroma_mask: ChromaMask<'_>,
+) {
+    let flip = i16x8::splat(simd, if inverse { 64 } else { 0 });
+    diff_block(
+        simd,
+        dst,
+        preds,
+        size,
+        chroma_mask,
+        #[inline(always)]
+        |p0, p1, out| {
+            let (p0, p1) = (
+                i16x8::load_array_ref(simd, p0),
+                i16x8::load_array_ref(simd, p1),
+            );
+            let m = if TEN_BIT {
+                let diff = (p0.max(p1) - p0.min(p1)).bitcast::<u16x8<_>>();
+                let wt = (((diff + 32) >> 10) + 38).min(u16x8::splat(simd, 64));
+                (flip - wt.bitcast::<i16x8<_>>()).abs()
+            } else {
+                (flip - ((((p0 - p1).abs() + 8) >> 8) + 38).min(64)).abs()
+            };
+            O::put(blend_i16::<_, TEN_BIT>(p0, p1, m), out);
+            m
+        },
+    );
 }
 
 /// Derives the § 7.13.3.28 difference-weight mask and blends the luma block (§ 7.13.3.30) using `backend`.
@@ -181,14 +195,7 @@ pub fn blend_diff_weighted_u8_with(
         return;
     }
     splot_core::with_simd!(backend, simd => {
-        let flip = i16x8::splat(simd, if inverse { 64 } else { 0 });
-        diff_block(simd, (output, output_stride), preds, (w, h), chroma_mask, #[inline(always)] |p0, p1, out| {
-            let (p0, p1) = (i16x8::load_array_ref(simd, p0), i16x8::load_array_ref(simd, p1));
-            let diff = p0 - p1;
-            let m = (flip - (((diff.abs() + 8) >> 8) + 38).min(64)).abs();
-            *out = to_bytes(blend_i16::<_, false>(p0, p1, m));
-            m
-        });
+        diff_i16_simd::<_, _, false>(simd, (output, output_stride), preds, (w, h), inverse, chroma_mask);
     });
 }
 
@@ -197,33 +204,21 @@ pub fn blend_diff_weighted_u8_with(
 pub fn blend_diff_weighted_i16_with<O: ReconSample>(
     backend: SimdBackend,
     output: &mut [O],
-    output_stride: usize,
+    stride: usize,
     preds: [&[i16]; 2],
-    (w, h): (usize, usize),
+    size: (usize, usize),
     (inverse, bit_depth): (bool, BitDepth),
     chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
 ) {
-    with_wide_simd!(backend, output, simd, out => {
-        let flip = i16x8::splat(simd, if inverse { 64 } else { 0 });
-        if matches!(bit_depth, BitDepth::Ten) {
-            diff_block(simd, (out, output_stride), preds, (w, h), chroma_mask, #[inline(always)] |p0, p1, out| {
-                let (p0, p1) = (i16x8::load_array_ref(simd, p0), i16x8::load_array_ref(simd, p1));
-                let diff = (p0.max(p1) - p0.min(p1)).bitcast::<u16x8<_>>();
-                let wt = (((diff + 32) >> 10) + 38).min(u16x8::splat(simd, 64)).bitcast::<i16x8<_>>();
-                let m = (flip - wt).abs();
-                NarrowOut::put(blend_i16::<_, true>(p0, p1, m), out);
-                m
-            });
+    if let Some(out) = O::u8_slice_mut(&mut *output) {
+        blend_diff_weighted_u8_with(backend, out, stride, preds, size, inverse, chroma_mask);
+    } else if let Some(out) = O::u16_slice_mut(output) {
+        splot_core::with_simd!(backend, simd => if matches!(bit_depth, BitDepth::Ten) {
+            diff_i16_simd::<_, _, true>(simd, (out, stride), preds, size, inverse, chroma_mask);
         } else {
-            diff_block(simd, (out, output_stride), preds, (w, h), chroma_mask, #[inline(always)] |p0, p1, out| {
-                let (p0, p1) = (i16x8::load_array_ref(simd, p0), i16x8::load_array_ref(simd, p1));
-                let diff = p0 - p1;
-                let m = (flip - (((diff.abs() + 8) >> 8) + 38).min(64)).abs();
-                NarrowOut::put(blend_i16::<_, false>(p0, p1, m), out);
-                m
-            });
-        }
-    });
+            diff_i16_simd::<_, _, false>(simd, (out, stride), preds, size, inverse, chroma_mask);
+        });
+    }
 }
 
 /// `blend_mask_u8_with` of `i32` compound predictors at either bit depth, into `u8` or `u16` samples.
@@ -276,7 +271,7 @@ pub fn blend_mask_strided_wide_with<O: ReconSample>(
 ) {
     let max = i32::from(bit_depth.max_sample());
     with_wide_simd!(backend, output, simd, out => {
-        mask_block((out, output_stride), preds, mask, size, |p0, p1, m, out| {
+        mask_block::<_, _, true>((out, output_stride), preds, mask, size, |p0, p1, m, out| {
             WideSample::put(wide_blend(simd, (p0, p1), load_bytes(simd, *m), max), out);
         });
     });
@@ -489,7 +484,7 @@ fn pad<V: Copy + Default>(tail: &[V]) -> [V; LANES] {
 }
 
 #[inline]
-fn mask_block<P: Copy + Default, O: Copy + Default>(
+fn mask_block<P: Copy + Default, O: Copy + Default, const WIDE: bool>(
     (output, stride): (&mut [O], usize),
     preds: [&[P]; 2],
     (mask, mask_stride): (&[u8], usize),
@@ -504,14 +499,15 @@ fn mask_block<P: Copy + Default, O: Copy + Default>(
         small_strided_rows((output, stride), preds, (mask, mask_stride), w, &chunk);
         return;
     }
+    let m = (mask, mask_stride);
     match w {
         1 => small_block::<P, O, 1>((output, stride), preds, mask, chunk),
         2 => small_block::<P, O, 2>((output, stride), preds, mask, chunk),
         4 => small_block::<P, O, 4>((output, stride), preds, mask, chunk),
-        8 => rows_block::<P, O, LANES, 1>((output, stride), preds, (mask, mask_stride), w, chunk),
-        16 => rows_block::<P, O, LANES, 2>((output, stride), preds, (mask, mask_stride), w, chunk),
-        32 => rows_block::<P, O, LANES, 4>((output, stride), preds, (mask, mask_stride), w, chunk),
-        9.. => rows_block::<P, O, LANES, 0>((output, stride), preds, (mask, mask_stride), w, chunk),
+        8 => rows_block::<P, O, LANES, 1>((output, stride), preds, m, w, chunk),
+        16 if WIDE => rows_block::<P, O, LANES, 2>((output, stride), preds, m, w, chunk),
+        32 if WIDE => rows_block::<P, O, LANES, 4>((output, stride), preds, m, w, chunk),
+        9.. => rows_block::<P, O, LANES, 0>((output, stride), preds, m, w, chunk),
         _ => {}
     }
 }

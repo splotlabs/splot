@@ -92,11 +92,9 @@ pub fn apply_film_grain_into_with<T: ReconSample>(
     };
     let cs = pixel_format.chroma_size(visible.size())?;
     let chroma = |dst| cs.map(|s| to_plane(s.width(), s.height(), dst)).transpose();
-    DecodedFrame::try_new(
-        backend,
-        info,
-        FramePlanes::new(to_plane(width, height, y)?, chroma(u)?, chroma(v)?),
-    )
+    let planes = FramePlanes::new(to_plane(width, height, y)?, chroma(u)?, chroma(v)?);
+    DecodedFrame::validate(info, &planes, None)?;
+    Ok(DecodedFrame::from_validated(info, planes))
 }
 
 #[derive(Clone, Copy)]

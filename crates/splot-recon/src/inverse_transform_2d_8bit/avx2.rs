@@ -220,15 +220,30 @@ impl Input {
     }
 }
 
+#[inline]
+#[target_feature(enable = "avx2")]
+fn reduce_max_u32(t: Avx2, peak: __m256i) -> u32 {
+    let peak: u32x8<Avx2> = peak.simd_into(t);
+    peak.reduce_max()
+}
+
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn stage(t: Avx2, coeffs: &[i32], input: Input, staged: &mut [i32]) {
+fn stage<const CHECK: bool>(t: Avx2, coeffs: &[i32], input: Input, staged: &mut [i32]) -> u32 {
     let (halves, _) = coeffs.as_chunks::<8>().0.as_chunks::<2>();
     let mut quant = input.dc;
+    let mut peak = _mm256_setzero_si256();
     let staged = staged.as_chunks_mut::<8>().0;
     for ([a, b], out) in halves.iter().zip(staged.iter_mut()) {
-        let a = input.level(i32x8::load_array_ref(t, a).into(), quant);
-        let b = input.level(i32x8::load_array_ref(t, b).into(), input.ac);
+        let (va, vb): (__m256i, __m256i) = (
+            i32x8::load_array_ref(t, a).into(),
+            i32x8::load_array_ref(t, b).into(),
+        );
+        if CHECK {
+            let pair = _mm256_max_epu32(_mm256_abs_epi32(va), _mm256_abs_epi32(vb));
+            peak = _mm256_max_epu32(peak, pair);
+        }
+        let (a, b) = (input.level(va, quant), input.level(vb, input.ac));
         quant = input.ac;
         store8(
             t,
@@ -240,6 +255,7 @@ fn stage(t: Avx2, coeffs: &[i32], input: Input, staged: &mut [i32]) {
     for out in staged.iter_mut().skip(halves.len()).take(2) {
         *out = [0; 8];
     }
+    if CHECK { reduce_max_u32(t, peak) } else { 0 }
 }
 
 #[inline]
@@ -364,7 +380,7 @@ fn row_pass<const N: usize, const H: usize, const KIND: u8, const CHECK_SAT: boo
 fn row_pass_direct<const W: usize, const H: usize, const LEVEL: bool, const CHECK_SAT: bool>(
     t: Avx2,
     coeffs: &[i32],
-    input: Input,
+    (input, dequant): (Input, Option<&FlatDequant>),
     kernel: &[[u32; W]; H],
     (pairs, shift): (&RowPairs, u32),
     out: &mut [i32; 16 * PAIR],
@@ -381,13 +397,22 @@ fn row_pass_direct<const W: usize, const H: usize, const LEVEL: bool, const CHEC
     let level = |v, q| if LEVEL { input.level(v, q) } else { v };
     let (round, kernel) = (Round::new(shift), kernel.as_flattened());
     let (mut mask, mut quant) = (0, input.dc);
+    let mut peak = _mm256_setzero_si256();
     for [a, b, q] in coded_pairs(pairs, rows.len()) {
         mask |= 1 << q;
         let (xa, xb) = (row_at(a), row_at(b));
         let pair = if W == 4 {
-            let x = level(_mm256_permute2x128_si256::<0x20>(xa, xb), quant);
+            let raw = _mm256_permute2x128_si256::<0x20>(xa, xb);
+            if CHECK_SAT {
+                peak = _mm256_max_epu32(peak, _mm256_abs_epi32(raw));
+            }
+            let x = level(raw, quant);
             row4_pairs(t, input.pack(x, x), kernel, round)
         } else {
+            if CHECK_SAT {
+                let pair_abs = _mm256_max_epu32(_mm256_abs_epi32(xa), _mm256_abs_epi32(xb));
+                peak = _mm256_max_epu32(peak, pair_abs);
+            }
             let x = input.pack(level(xa, quant), level(xb, input.ac));
             row8_pairs(t, _mm256_permute4x64_epi64::<0xD8>(x), kernel, round)
         };
@@ -396,6 +421,9 @@ fn row_pass_direct<const W: usize, const H: usize, const LEVEL: bool, const CHEC
         }
         quant = input.ac;
         store8(t, out, q * PAIR, pair);
+    }
+    if CHECK_SAT && !FlatDequant::inputs_fit(reduce_max_u32(t, peak), dequant) {
+        return SATURATED;
     }
     mask
 }
@@ -601,11 +629,14 @@ struct Rows8<'a> {
 impl Rows8<'_> {
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn x8(self, t: Avx2, r: usize) -> __m128i {
+    fn x8<const CHECK: bool>(self, t: Avx2, r: usize, bits: &mut __m256i) -> __m128i {
         let Some(row) = self.rows.get(r) else {
             return _mm_setzero_si128();
         };
         let mut v = load8(t, row, 0);
+        if CHECK {
+            *bits = _mm256_or_si256(*bits, _mm256_abs_epi32(v));
+        }
         if self.rescale {
             v = rescale(v);
         }
@@ -676,8 +707,10 @@ fn row_pass8<const N: usize, const H: usize, const KIND: u8, const CHECK_SAT: bo
     };
     let coded = rows.rows.len();
     let mut mask = 0;
+    let mut bits = _mm256_setzero_si256();
     for [a, b, q] in coded_pairs(pairs, coded) {
-        let (xa, xb) = (rows.x8(t, a), rows.x8(t, b));
+        let xa = rows.x8::<CHECK_SAT>(t, a, &mut bits);
+        let xb = rows.x8::<CHECK_SAT>(t, b, &mut bits);
         if is_zero(_mm256_set_m128i(xa, xb)) {
             continue;
         }
@@ -700,6 +733,9 @@ fn row_pass8<const N: usize, const H: usize, const KIND: u8, const CHECK_SAT: bo
         }
         mask |= 1 << q;
     }
+    if CHECK_SAT && _mm256_testz_si256(bits, _mm256_set1_epi32(!32767)) == 0 {
+        return SATURATED;
+    }
     mask
 }
 
@@ -719,6 +755,7 @@ fn rows8_pass<const CHECK_SAT: bool>(
         Pass::Ddtx16 => row_pass8::<16, 8, DENSE, CHECK_SAT>(t, rows, p, &DDTX16, scratch),
         Pass::Fddt16 => row_pass8::<16, 8, DENSE, CHECK_SAT>(t, rows, p, &FDDT16, scratch),
         Pass::Dct32 => row_pass8::<32, 16, SPLIT, CHECK_SAT>(t, rows, p, &DCT32, scratch),
+        _ if CHECK_SAT => SATURATED,
         _ => 0,
     }
 }
@@ -984,25 +1021,6 @@ fn col_rows<const M: usize, const HM: usize, const KIND: u8>(
             _ => dense_rows::<M, HM, 16>(t, v, k, round.rnd, put),
         },
     }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn inputs_fit(t: Avx2, coeffs: &[i32], dequant: Option<&FlatDequant>) -> bool {
-    use fearless_simd::prelude::*;
-    let (chunks, rest) = coeffs.as_chunks::<8>();
-    let mut peak = u32x8::splat(t, 0);
-    if !rest.is_empty() {
-        let Ok(last) = <&[i32; 4]>::try_from(rest) else {
-            return false;
-        };
-        let row = i32x4::load_array_ref(t, last);
-        peak = t.combine_i32x4(row, row).abs().bitcast::<u32x8<_>>();
-    }
-    for chunk in chunks {
-        peak = peak.max(i32x8::load_array_ref(t, chunk).abs().bitcast::<u32x8<_>>());
-    }
-    FlatDequant::inputs_fit(peak.reduce_max(), dequant)
 }
 
 #[inline]
@@ -1312,7 +1330,7 @@ fn rows_direct<const LEVEL: bool, const CHECK_SAT: bool>(
     t: Avx2,
     shape: &InverseTransformAdd,
     coeffs: &[i32],
-    input: Input,
+    input: (Input, Option<&FlatDequant>),
     out: &mut [i32; 16 * PAIR],
 ) -> u32 {
     let p = (pairs_of(shape), u32::from(shape.row_shift));
@@ -1322,7 +1340,7 @@ fn rows_direct<const LEVEL: bool, const CHECK_SAT: bool>(
             Pass::Dct4 => &DCT4,
             Pass::Adst4 => &ADST4,
             Pass::Fdst4 => &FDST4,
-            _ => return 0,
+            _ => return if CHECK_SAT { SATURATED } else { 0 },
         };
         return row_pass_direct::<_, _, LEVEL, CHECK_SAT>(t, coeffs, input, kernel, p, out);
     }
@@ -1333,7 +1351,7 @@ fn rows_direct<const LEVEL: bool, const CHECK_SAT: bool>(
         Pass::Fdst8 => &FDST8,
         Pass::Ddtx8 => &DDTX8,
         Pass::Fddt8 => &FDDT8,
-        _ => return 0,
+        _ => return if CHECK_SAT { SATURATED } else { 0 },
     };
     row_pass_direct::<_, _, LEVEL, CHECK_SAT>(t, coeffs, input, kernel, p, out)
 }
@@ -1356,32 +1374,50 @@ fn cols(
     dispatch_col_pass!(shape.passes.1, pass);
 }
 
-macro_rules! row_passes {
-    ($t:ident, $shape:ident, $dequant:ident, $coeffs:ident, $rows8:ident, $pairs:ident, $staged:ident, $sat:literal) => {{
-        let (w, h) = ($shape.w(), $shape.h());
-        let unit = FlatDequant {
-            dc: 8,
-            ac: 8,
-            denom_shift: 0,
-        };
-        let input = Input::new($dequant.as_ref().unwrap_or(&unit), $shape.rescale);
-        if w <= 8 && $dequant.is_some() {
-            rows_direct::<true, $sat>($t, $shape, $coeffs, input, $pairs)
-        } else if w <= 8 {
-            rows_direct::<false, $sat>($t, $shape, $coeffs, input, $pairs)
-        } else if $rows8 {
-            let (coeff_rows, _) = $coeffs.as_chunks::<8>();
-            let rows = Rows8 {
-                rows: coeff_rows.get(..h).unwrap_or(coeff_rows),
-                rescale: $shape.rescale,
-            };
-            rows8_pass::<$sat>($t, $shape, rows, $pairs)
-        } else {
-            let coded = $coeffs.len() >> $shape.w_log2;
-            stage($t, $coeffs, input, $staged);
-            rows::<$sat>($t, $shape, $staged, coded, $pairs)
+#[inline]
+#[target_feature(enable = "avx2")]
+fn row_passes<const CHECK_SAT: bool>(
+    t: Avx2,
+    shape: &InverseTransformAdd,
+    dequant: Option<FlatDequant>,
+    (coeffs, rows8): (&[i32], bool),
+    (pairs, staged): (&mut [i32; 16 * PAIR], &mut [i32]),
+) -> u32 {
+    let (w, h) = (shape.w(), shape.h());
+    let unit = FlatDequant {
+        dc: 8,
+        ac: 8,
+        denom_shift: 0,
+    };
+    let input = Input::new(dequant.as_ref().unwrap_or(&unit), shape.rescale);
+    if w <= 8 {
+        if CHECK_SAT && (!coeffs.len().is_multiple_of(w) || coeffs.len() > w * h) {
+            return SATURATED;
         }
-    }};
+        if dequant.is_some() {
+            rows_direct::<true, CHECK_SAT>(t, shape, coeffs, (input, dequant.as_ref()), pairs)
+        } else {
+            rows_direct::<false, CHECK_SAT>(t, shape, coeffs, (input, None), pairs)
+        }
+    } else if rows8 {
+        let (coeff_rows, rem) = coeffs.as_chunks::<8>();
+        if CHECK_SAT && (!rem.is_empty() || coeff_rows.len() > h || dequant.is_some()) {
+            return SATURATED;
+        }
+        let rows = Rows8 {
+            rows: coeff_rows.get(..h).unwrap_or(coeff_rows),
+            rescale: shape.rescale,
+        };
+        rows8_pass::<CHECK_SAT>(t, shape, rows, pairs)
+    } else if CHECK_SAT && (!coeffs.len().is_multiple_of(16) || coeffs.len() > w * h) {
+        SATURATED
+    } else {
+        let largest = stage::<CHECK_SAT>(t, coeffs, input, staged);
+        if CHECK_SAT && !FlatDequant::inputs_fit(largest, dequant.as_ref()) {
+            return SATURATED;
+        }
+        rows::<CHECK_SAT>(t, shape, staged, coeffs.len() >> shape.w_log2, pairs)
+    }
 }
 
 fearless_simd::kernel!(
@@ -1412,7 +1448,7 @@ fearless_simd::kernel!(
         let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
             return;
         };
-        let mask = row_passes!(t, shape, dequant, coeffs, rows8, pairs, staged, false);
+        let mask = row_passes::<false>(t, shape, dequant, (coeffs, rows8), (pairs, staged));
         if mask == 0 {
             if let Some(residual) = residual {
                 residual.fill(0);
@@ -1468,13 +1504,10 @@ fearless_simd::kernel!(
             }
             return true;
         }
-        if !inputs_fit(t, coeffs, dequant.as_ref()) {
-            return false;
-        }
         let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
             return false;
         };
-        let mask = row_passes!(t, shape, dequant, coeffs, rows8, pairs, staged, true);
+        let mask = row_passes::<true>(t, shape, dequant, (coeffs, rows8), (pairs, staged));
         if mask == SATURATED {
             return false;
         }

@@ -5,11 +5,9 @@
 
 use std::sync::LazyLock;
 
-#[cfg(target_arch = "aarch64")]
-use super::WARPED_TAPS;
 use super::{
     ProjectedCenter, WARP_FILTER_CENTER, WARP_FILTER_TAPS, WARPED_FILTERS, WARPEDDIFF_PREC_BITS,
-    WarpPredictBlockParams, WarpShear, two_tap_phase,
+    WarpPredictBlockParams, WarpShear, WarpTables, two_tap_phase,
 };
 use crate::PlaneSlice;
 use crate::format::ReconSample;
@@ -105,11 +103,10 @@ impl<'a> Window<'a> {
 pub(super) fn section<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     reference: &PlaneSlice<'_, T>,
-    shear: &WarpShear,
+    (params, shear): (&WarpPredictBlockParams, &WarpShear),
     projected: &ProjectedCenter,
     origin: Option<(usize, usize)>,
-    params: &WarpPredictBlockParams,
-    round1: u32,
+    (round1, tables): (u32, WarpTables<'_>),
 ) -> Option<[[i32; 8]; 8]> {
     let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
     let phases = [projected.sx4, projected.sy4];
@@ -126,26 +123,29 @@ pub(super) fn section<T: ReconSample>(
         );
     }
     #[cfg(target_arch = "x86_64")]
-    if let Some(token) = backend.avx2_token() {
+    if let Some(t) = backend.avx2_token() {
         let reference = reference.as_u8()?;
+        let tbl = (tables.1, tables.2);
         if let Some(window) = Window::resolve(reference, origin, projected, params) {
-            return Some(avx2::section(token, &window, shear, phases, round1));
+            return Some(avx2::section_tables(t, &window, tbl, shear, phases, round1));
         }
-        return avx2::clipped(token, reference, params, projected, shear, phases, round1);
+        return avx2::clipped(t, reference, params, projected, shear, phases, round1);
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(token) = backend.neon_token() {
+    if let Some(t) = backend.neon_token() {
         let reference = reference.as_u8()?;
         if let Some(window) = Window::resolve(reference, origin, projected, params) {
-            return Some(neon::section(
-                token, backend, &window, shear, phases, round1,
+            return Some(neon::section_tables(
+                t, backend, &window, tables, shear, phases, round1,
             ));
         }
         return neon::clipped(
-            token, backend, reference, params, projected, shear, phases, round1,
+            t, backend, reference, params, projected, shear, phases, round1,
         );
     }
-    let _ = (backend, reference, shear, phases, origin, params, round1);
+    let _ = (
+        backend, reference, shear, phases, origin, params, round1, tables,
+    );
     None
 }
 
@@ -333,9 +333,16 @@ pub(super) mod avx2 {
 
     fearless_simd::kernel! {
         #[inline]
-        pub(super) fn section(t: Avx2, window: &Window<'_>, shear: [i32; 4], phases: [i32; 2], round1: u32) -> [[i32; 8]; 8] {
+        pub(super) fn section(t: Avx2, w: &Window<'_>, s: [i32; 4], p: [i32; 2], r: u32) -> [[i32; 8]; 8] {
+            section_tables(t, w, (&EVEN_ODD, &NATURAL), s, p, r)
+        }
+    }
+
+    fearless_simd::kernel! {
+        #[inline]
+        pub(super) fn section_tables(t: Avx2, window: &Window<'_>, tables: (&[[u8; 8]; 512], &[[u8; 8]; 512]), shear: [i32; 4], phases: [i32; 2], round1: u32) -> [[i32; 8]; 8] {
             let shift = _mm_cvtsi32_si128(round1 as i32 + 8);
-            warp_sums(t, window, shear, phases, round1)
+            warp_sums(t, window, tables, shear, phases, round1)
                 .map(|sum| i32x8::<Avx2>::simd_from(t, _mm256_sra_epi32(sum, shift)).to_array())
         }
     }
@@ -362,8 +369,9 @@ pub(super) mod avx2 {
         pub(super) fn put_row(t: Avx2, reference: &PlaneSlice<'_, u8>, placed: Placed<'_>, output: &mut [u8]) -> u64 {
             const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
             let (_, shear, _, stride) = placed;
+            let tables = (&**EVEN_ODD, &**NATURAL);
             sections(reference, placed, output, |window, phases, target| {
-                let rows = warp_sums(t, window, shear, phases, INTER_ROUND1_NON_COMPOUND);
+                let rows = warp_sums(t, window, tables, shear, phases, INTER_ROUND1_NON_COMPOUND);
                 for (pair, rows) in rows.chunks_exact(2).enumerate() {
                     let words = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(
                         _mm256_srai_epi32::<{ ROUND1 + 8 }>(rows[0]),
@@ -418,19 +426,20 @@ pub(super) mod avx2 {
     fn warp_sums(
         t: Avx2,
         window: &Window<'_>,
+        (even_odd, natural): (&[[u8; 8]; 512], &[[u8; 8]; 512]),
         [alpha, beta, gamma, delta]: [i32; 4],
         [sx4, sy4]: [i32; 2],
         round1: u32,
     ) -> [__m256i; 8] {
         let pairs = if shared_shear(alpha) {
-            horizontal::<true>(t, window, alpha, beta, sx4)
+            horizontal::<true>(t, window, even_odd, alpha, beta, sx4)
         } else {
-            horizontal::<false>(t, window, alpha, beta, sx4)
+            horizontal::<false>(t, window, even_odd, alpha, beta, sx4)
         };
         if shared_shear(gamma) {
-            vertical::<true>(&pairs, gamma, delta, sy4, round1)
+            vertical::<true>(&pairs, natural, gamma, delta, sy4, round1)
         } else {
-            vertical::<false>(&pairs, gamma, delta, sy4, round1)
+            vertical::<false>(&pairs, natural, gamma, delta, sy4, round1)
         }
     }
 
@@ -439,6 +448,7 @@ pub(super) mod avx2 {
     fn horizontal<const SHARED: bool>(
         t: Avx2,
         window: &Window<'_>,
+        even_odd: &[[u8; 8]; 512],
         alpha: i32,
         beta: i32,
         sx4: i32,
@@ -450,7 +460,6 @@ pub(super) mod avx2 {
         let first = key(sx4.wrapping_sub(7 * beta).wrapping_sub(4 * alpha));
         let mut keys = column_keys(first, step(alpha));
         let row_step = _mm256_set1_epi32(step(beta));
-        let even_odd = &**EVEN_ODD;
         let mut source_at = window.column;
         let mut next_row = || {
             let (taps_a, taps_b) = filters::<SHARED>(even_odd, keys);
@@ -481,6 +490,7 @@ pub(super) mod avx2 {
     #[target_feature(enable = "avx2")]
     fn vertical<const SHARED: bool>(
         pairs: &[__m256i; 14],
+        natural: &[[u8; 8]; 512],
         gamma: i32,
         delta: i32,
         sy4: i32,
@@ -491,7 +501,6 @@ pub(super) mod avx2 {
         let zero = _mm256_setzero_si256();
         let first = key(sy4.wrapping_sub(4 * delta).wrapping_sub(4 * gamma));
         let mut keys = column_keys(first, step(gamma));
-        let natural = &**NATURAL;
         let row_step = _mm256_set1_epi32(step(delta));
         core::array::from_fn(|row| {
             let (near, far) = filters::<SHARED>(natural, keys);
@@ -517,15 +526,15 @@ pub(super) mod avx2 {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::{
-        EVEN_ODD, NATURAL, Placed, WARPED_TAPS, WARPEDDIFF_PREC_BITS, Window, key, sections, tap,
-    };
+    use super::{Placed, WARPEDDIFF_PREC_BITS, WarpTables, Window, key, sections, tap};
     use crate::PlaneSlice;
     use crate::subpel_mc::dot;
-    use crate::warp_prediction::{INTER_ROUND0, INTER_ROUND1_NON_COMPOUND};
+    use crate::warp_prediction::{INTER_ROUND0, INTER_ROUND1_NON_COMPOUND, warp_tables};
     use core::arch::aarch64::*;
     use fearless_simd::{Neon, SimdBase, SimdCombine, SimdFrom, SimdInto, i16x8, i32x4, u8x16};
     use splot_core::simd::SimdBackend;
+
+    type Tbl = [[u8; 8]; 512];
 
     const fn column_pair(first: usize) -> [u8; 16] {
         let mut out = [0; 16];
@@ -547,10 +556,17 @@ mod neon {
 
     fearless_simd::kernel! {
         #[inline]
-        pub(super) fn section(t: Neon, backend: SimdBackend, window: &Window<'_>, shear: [i32; 4], phases: [i32; 2], round1: u32) -> [[i32; 8]; 8] {
+        pub(super) fn section(t: Neon, b: SimdBackend, w: &Window<'_>, s: [i32; 4], p: [i32; 2], r: u32) -> [[i32; 8]; 8] {
+            section_tables(t, b, w, warp_tables(), s, p, r)
+        }
+    }
+
+    fearless_simd::kernel! {
+        #[inline]
+        pub(super) fn section_tables(t: Neon, backend: SimdBackend, window: &Window<'_>, tables: WarpTables<'_>, shear: [i32; 4], phases: [i32; 2], round1: u32) -> [[i32; 8]; 8] {
             let shift = vdupq_n_s32(-(round1 as i32));
             let mut out = [[0i32; 8]; 8];
-            for (out, [low, high]) in out.iter_mut().zip(dot::run(backend, Sums(window, shear, phases))) {
+            for (out, [low, high]) in out.iter_mut().zip(dot::run(backend, Sums(window, tables, shear, phases))) {
                 let (lo, hi): (i32x4<Neon>, i32x4<Neon>) = (vrshlq_s32(low, shift).simd_into(t), vrshlq_s32(high, shift).simd_into(t));
                 lo.combine(hi).store_array(out);
             }
@@ -580,8 +596,9 @@ mod neon {
         pub(super) fn put_row(_t: Neon, backend: SimdBackend, reference: &PlaneSlice<'_, u8>, placed: Placed<'_>, output: &mut [u8]) -> u64 {
             const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
             let (_, shear, _, stride) = placed;
+            let tables = warp_tables();
             sections(reference, placed, output, |window, phases, target| {
-                for (row, [low, high]) in dot::run(backend, Sums(window, shear, phases)).into_iter().enumerate() {
+                for (row, [low, high]) in dot::run(backend, Sums(window, tables, shear, phases)).into_iter().enumerate() {
                     let words = vcombine_u16(vqrshrun_n_s32::<ROUND1>(low), vqrshrun_n_s32::<ROUND1>(high));
                     let line = vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovn_u16(words)));
                     if let Some(slot) = target.get_mut(row * stride..).and_then(<[u8]>::first_chunk_mut::<8>) {
@@ -604,19 +621,15 @@ mod neon {
 
     const WINDOWS: [[u8; 16]; 3] = [window(0), window(4), window(8)];
 
-    struct Sums<'a, 'w>(&'a Window<'w>, [i32; 4], [i32; 2]);
+    struct Sums<'a, 'w>(&'a Window<'w>, WarpTables<'a>, [i32; 4], [i32; 2]);
 
     impl Sums<'_, '_> {
         #[inline]
         #[target_feature(enable = "neon,dotprod")]
         fn dot(self, t: Neon) -> [[int32x4_t; 2]; 8] {
-            let Self(window, shear, phases) = self;
-            vertical(
-                t,
-                sdot_rows(t, window, shear[0], shear[1], phases[0]),
-                shear,
-                phases[1],
-            )
+            let Self(window, tables, shear, phases) = self;
+            let rows = sdot_rows(t, window, tables.2, [shear[0], shear[1]], phases[0]);
+            vertical(t, rows, tables.0, shear, phases[1])
         }
     }
 
@@ -642,8 +655,8 @@ mod neon {
 
         #[inline]
         fn mla(self, t: Neon) -> Self::Output {
-            let Self(window, shear, phases) = self;
-            mla_sums(t, window, shear, phases)
+            let Self(window, tables, shear, phases) = self;
+            mla_sums(t, window, tables, shear, phases)
         }
 
         /// Safety: caller verified dotprod.
@@ -661,8 +674,9 @@ mod neon {
 
     fearless_simd::kernel! {
         #[inline]
-        fn mla_sums(t: Neon, window: &Window<'_>, shear: [i32; 4], phases: [i32; 2]) -> [[int32x4_t; 2]; 8] {
-            vertical(t, mla_rows(t, window, shear[0], shear[1], phases[0]), shear, phases[1])
+        fn mla_sums(t: Neon, window: &Window<'_>, tables: WarpTables<'_>, shear: [i32; 4], phases: [i32; 2]) -> [[int32x4_t; 2]; 8] {
+            let rows = mla_rows(t, window, tables.1, [shear[0], shear[1]], phases[0]);
+            vertical(t, rows, tables.0, shear, phases[1])
         }
     }
 
@@ -709,13 +723,12 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn mla_rows(t: Neon, window: &Window<'_>, alpha: i32, beta: i32, sx4: i32) -> [int16x8_t; 15] {
+    fn mla_rows(t: Neon, w: &Window<'_>, tbl: &Tbl, sh: [i32; 2], sx4: i32) -> [int16x8_t; 15] {
         let columns: [uint8x16_t; 4] = COLUMN_PAIRS.map(|lanes| u8x16::load_array(t, lanes).into());
         let bias = vdupq_n_s32(128 * 128);
-        let even_odd = &**EVEN_ODD;
-        horizontal(t, window, [alpha, beta], sx4, |source, keys| {
-            let filter = |column| filter(even_odd, keys, column);
-            let taps: [int8x16_t; 4] = if alpha == 0 {
+        horizontal(t, w, sh, sx4, |source, keys| {
+            let filter = |column| filter(tbl, keys, column);
+            let taps: [int8x16_t; 4] = if sh[0] == 0 {
                 [vcombine_s8(filter(0), filter(0)); 4]
             } else {
                 core::array::from_fn(|pair| {
@@ -737,14 +750,13 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon,dotprod")]
-    fn sdot_rows(t: Neon, window: &Window<'_>, alpha: i32, beta: i32, sx4: i32) -> [int16x8_t; 15] {
+    fn sdot_rows(t: Neon, w: &Window<'_>, tbl: &Tbl, sh: [i32; 2], sx4: i32) -> [int16x8_t; 15] {
         let windows: [uint8x16_t; 3] = WINDOWS.map(|lanes| u8x16::load_array(t, lanes).into());
         let bias = vdupq_n_s32(128 * 128);
-        let natural = &**NATURAL;
-        horizontal(t, window, [alpha, beta], sx4, |source, keys| {
-            let filter = |column| filter(natural, keys, column);
+        horizontal(t, w, sh, sx4, |source, keys| {
+            let filter = |column| filter(tbl, keys, column);
             let words = vreinterpretq_s32_s8;
-            let taps: [[int8x16_t; 2]; 2] = if alpha == 0 {
+            let taps: [[int8x16_t; 2]; 2] = if sh[0] == 0 {
                 let taps = words(vcombine_s8(filter(0), filter(0)));
                 [[vdupq_laneq_s32::<0>(taps), vdupq_laneq_s32::<1>(taps)]
                     .map(|taps| vreinterpretq_s8_s32(taps)); 2]
@@ -771,6 +783,7 @@ mod neon {
     fn vertical(
         t: Neon,
         horizontal: [int16x8_t; 15],
+        warped_taps: &[[i16; 8]; 512],
         [_, _, gamma, delta]: [i32; 4],
         sy4: i32,
     ) -> [[int32x4_t; 2]; 8] {
@@ -779,7 +792,6 @@ mod neon {
             [vzip1q_s16(a, b), vzip2q_s16(a, b)]
         });
         let (column_step, row_step) = (step(gamma), step(delta));
-        let warped_taps = &**WARPED_TAPS;
         let mut row_key =
             core::hint::black_box(key(sy4.wrapping_sub(4 * delta).wrapping_sub(4 * gamma)));
         core::array::from_fn(|row| {
