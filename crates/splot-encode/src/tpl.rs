@@ -160,15 +160,17 @@ pub(crate) struct BlockImportance {
     /// The `xpsnr_aq` strength in percent.
     pub(crate) xpsnr_aq: u8,
     pub(crate) is_screen: bool,
+    /// Whether hidden L1/L2 reference anchors take attenuated TPL strength.
+    pub(crate) deep_block_tpl: bool,
     /// [`TplFrame::block_importance`] by display index.
     pub(crate) frames: BTreeMap<u64, Vec<BlockLog>>,
 }
 
 impl BlockImportance {
     /// The importance of the blocks of `plan`: full on L0, attenuated on
-    /// hidden L1/L2 reference anchors, and zero on shown leaves.
+    /// hidden L1/L2 reference anchors when `deep_block_tpl` is set, else zero.
     pub(crate) fn frame(&self, plan: &GopFrame) -> Option<FrameImportance<'_>> {
-        let mid_ref = !plan.show_frame && plan.refresh_frame_flags != 0;
+        let mid_ref = self.deep_block_tpl && !plan.show_frame && plan.refresh_frame_flags != 0;
         let strength = match plan.layer {
             0 => self.strength,
             1 if mid_ref => (u16::from(self.strength) * 3 / 4) as u8,
@@ -670,14 +672,14 @@ impl Window<'_> {
             };
             let error = second.map_or(block.error, |(_, other)| block.error.min(other.error));
             let total_cost = block_share(cost, best_cost, own.cost);
-            let total_noise = noise_share(own.noise, slot_noise, error);
+            let noise =
+                noise_share(own.noise, slot_noise, error) >> if second.is_some() { 2 } else { 0 };
             let weights = compound_weights(best_cost, second.map(|(_, other)| other.cost));
             let origin = ((index % cols) as i32, (index / cols) as i32);
             for (pred, weight) in [first, second].into_iter().zip(weights) {
                 let Some((Some(target), block)) = pred else {
                     continue;
                 };
-                let noise = (total_noise * (weight * weight)) >> 16;
                 let amount = Received {
                     cost: (total_cost * weight) >> 8,
                     noise,
@@ -1639,6 +1641,7 @@ mod tests {
         let mut bi = BlockImportance {
             grid: (4, 4, 16),
             strength: 80,
+            deep_block_tpl: true,
             ..BlockImportance::default()
         };
         for f in &closed {
@@ -1652,5 +1655,14 @@ mod tests {
         assert_eq!(bi.frame(by_display(8)).unwrap().strength, 60);
         assert_eq!(bi.frame(by_display(4)).unwrap().strength, 40);
         assert!(bi.frame(by_display(1)).is_none());
+
+        let disabled = BlockImportance {
+            deep_block_tpl: false,
+            xpsnr_aq: 50,
+            ..bi
+        };
+        assert_eq!(disabled.frame(by_display(16)).unwrap().strength, 80);
+        assert_eq!(disabled.frame(by_display(8)).unwrap().strength, 0);
+        assert_eq!(disabled.frame(by_display(4)).unwrap().strength, 0);
     }
 }

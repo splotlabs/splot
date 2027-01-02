@@ -1174,7 +1174,10 @@ impl Encoder {
                 .verified_total()
                 .map(|total| usize::try_from(total.saturating_sub(plan_end)).unwrap_or(usize::MAX))
         };
-        let per_layer_noise = !matches!(self.rc_request.goal, RateGoal::FixedQp { .. });
+        let per_layer_noise = matches!(self.rc_request.goal, RateGoal::Quality { .. })
+            || (!self.lookahead.is_screen
+                && self.row.tpl_pyramid
+                && !matches!(self.rc_request.goal, RateGoal::FixedQp { .. }));
         let tpl_opts = tpl::TplOptions {
             dpb_multi_ref: self.row.tpl_pyramid,
             base_q8: Some(base_q8),
@@ -1310,6 +1313,7 @@ impl Encoder {
                     self.row.psnr_aq
                 },
                 is_screen: self.lookahead.is_screen,
+                deep_block_tpl: self.row.deep_block_tpl,
                 frames: self.block_importance.clone(),
             });
         }
