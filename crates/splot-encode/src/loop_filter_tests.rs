@@ -306,6 +306,7 @@ fn cdef_codes_the_searched_index_of_large_leaves() {
     for on_skip in ["0", "1"] {
         let overrides = [
             ("mini_gop_size", "4"),
+            ("min_block_log2", "6"),
             ("max_block_log2", "7"),
             ("cdef_pairs", "16"),
             ("fast_filter_search", "0"),

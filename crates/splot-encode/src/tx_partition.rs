@@ -531,17 +531,23 @@ impl TrialCoder<'_, '_> {
             Err(error) => return Err(error),
         };
         self.coded = coded;
+        let chroma_lambda = self.coder.chroma_lambda();
         let mut distortion = 0u64;
         for tx in blocks.iter().filter(|tx| planes.contains(&tx.plane)) {
-            distortion += self.syntax.samples.block_sse(tx)?;
+            let sse = self.syntax.samples.block_sse(tx)?;
+            let weighted = if tx.plane > 0 && planes.start == 0 {
+                self.lambda.weight_chroma_sse(chroma_lambda, sse)
+            } else {
+                sse
+            };
+            distortion = distortion.saturating_add(weighted);
         }
         let rd = RdCost {
             distortion,
             rate: sink.bits,
         };
-        let (pct, (sx, sy)) = (self.preset.chroma_lambda_pct, self.coder.subsampling);
         let lambda = if planes.start > 0 {
-            self.lambda.for_chroma(pct, sx, sy)
+            chroma_lambda
         } else {
             self.lambda
         };

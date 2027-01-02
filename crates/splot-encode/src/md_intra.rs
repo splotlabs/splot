@@ -385,9 +385,7 @@ impl TrialCoder<'_, '_> {
                 let (sx, sy) = self.coder.subsampling;
                 let (cw, ch) = ((w >> usize::from(sx)).max(4), (h >> usize::from(sy)).max(4));
                 let tile = crate::kernels::satd_tile(cw, ch);
-                let lambda = self
-                    .lambda
-                    .for_chroma(self.preset.chroma_lambda_pct, sx, sy);
+                let lambda = self.coder.chroma_lambda();
                 let sad_lambda_q8 = lambda.sse_per_bit_q16().isqrt();
                 let mut best = (u64::MAX, alpha_u.1, alpha_v.1);
                 for (satd, au, av) in [
@@ -448,9 +446,7 @@ impl TrialCoder<'_, '_> {
         let (sx, sy) = self.coder.subsampling;
         let (cw, ch) = ((w >> usize::from(sx)).max(4), (h >> usize::from(sy)).max(4));
         let tile = crate::kernels::satd_tile(cw, ch);
-        let lambda = self
-            .lambda
-            .for_chroma(self.preset.chroma_lambda_pct, sx, sy);
+        let lambda = self.coder.chroma_lambda();
         let sad_lambda_q8 = lambda.sse_per_bit_q16().isqrt();
         self.syntax.without_cdf_journal(|syntax| {
             for (score, mode) in ranked {

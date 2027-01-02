@@ -252,6 +252,39 @@ fn chroma_lambda_attenuates_by_subsampling_and_is_identity_at_100() {
     assert_eq!(tiny.for_chroma(25, 1, 1).scale_q16, 1);
 }
 
+#[test]
+fn qp_adaptive_chroma_lambda_and_joint_sse_weighting() {
+    let base = Lambda::from_qindex(120, BitDepth::Eight).unwrap();
+    for q8 in [48, 80, 112, 160, 208] {
+        assert_eq!(base.for_chroma_at_q8(100, 1, 1, q8), base);
+        assert_eq!(
+            base.for_chroma_at_q8(130, 1, 1, q8),
+            base.for_chroma(130, 1, 1)
+        );
+    }
+    assert_eq!(
+        base.for_chroma_at_q8(58, 1, 1, 112),
+        base.for_chroma(58, 1, 1)
+    );
+    let low_q = base.for_chroma_at_q8(58, 1, 1, 64);
+    let mid_q = base.for_chroma_at_q8(58, 1, 1, 112);
+    let high_q = base.for_chroma_at_q8(58, 1, 1, 192);
+    assert!(low_q.scale_q16 > mid_q.scale_q16);
+    assert!(mid_q.scale_q16 > high_q.scale_q16);
+    assert!(low_q.scale_q16 < base.scale_q16);
+    assert!(high_q.scale_q16 >= base.for_chroma(25, 1, 1).scale_q16);
+    assert_eq!(base.weight_chroma_sse(base, 1234), 1234);
+    assert_eq!(base.weight_chroma_sse(high_q, 0), 0);
+    let sse = 1000u64;
+    let weighted = base.weight_chroma_sse(mid_q, sse);
+    let full = (u128::from(sse) * u128::from(base.scale_q16) / u128::from(mid_q.scale_q16)) as u64;
+    assert!(weighted > sse && weighted < full);
+    let expected = ((u128::from(sse) * u128::from(base.scale_q16 + 3 * mid_q.scale_q16)
+        + u128::from(2 * mid_q.scale_q16))
+        / u128::from(4 * mid_q.scale_q16)) as u64;
+    assert_eq!(weighted, expected);
+}
+
 pub(crate) fn headers(
     width: u32,
     height: u32,

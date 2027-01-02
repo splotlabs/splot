@@ -261,10 +261,10 @@ preset_table! {
                                [    8,     8,     8,     8,     8,     8,     8,     3,     3,     2,     2]]),
         "Number of ranked luma transform types to test exactly. Zero tests all offered types. One codes the cheapest type without a test."
         tx_type_model_keep:    frames([
-                               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     1,     1],
-                               [    0,     0,     0,     0,     0,     0,     2,     0,     0,     1,     1],
-                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1],
-                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1]]),
+                               [    8,     0,     0,     0,     0,     0,     0,     0,     0,     1,     1],
+                               [    8,     0,     0,     0,     0,     0,     2,     0,     0,     1,     1],
+                               [    6,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1],
+                               [    6,     0,     0,     0,     2,     2,     2,     0,     0,     1,     1]]),
         "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2), or test only the identity then (3). Zero disables early exit." [0, 3]
         tx_eob_skip:           [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
         "Code enable_chroma_dctonly: every chroma block uses DCT_DCT."
@@ -284,11 +284,11 @@ preset_table! {
         "Number of secondary transforms to test for each intra luma transform type. Zero disables them." [0, 12]
         intra_ist_trials:      [   12,     4,     4,     4,     4,     4,     4,     3,     3,     1,     0],
         "Limit for intra_ist_trials in a mode trial." [0, 12]
-        intra_ist_mode_trials: [   12,     2,     2,     2,     2,     1,     1,     1,     1,     1,     0],
+        intra_ist_mode_trials: [    6,     2,     2,     2,     2,     1,     1,     1,     1,     1,     0],
         "Test cross-chroma transform rotation in the final leaf trial."
         cctx:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Number of cross-chroma transform candidates to test." [1, 6]
-        cctx_candidates:       [    4,     4,     4,     4,     3,     3,     3,     2,     2,     1,     1],
+        cctx_candidates:       [    6,     4,     4,     4,     3,     3,     3,     2,     2,     1,     1],
         "Number of secondary transforms to test for each inter luma block with DCT_DCT. Zero disables them." [0, 3]
         inter_ist_trials:      [    3,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Allow data-driven transforms on inter blocks."
@@ -330,7 +330,7 @@ preset_table! {
         "Number of compound candidates to test with full rate-distortion trials. Zero also disables skip-mode blocks."
         compound_candidates:   [    6,     6,     6,     4,     4,     4,     4,     2,     2,     2,     2],
         "Number of closest references to use in compound pairs." [1, 7]
-        compound_refs:         [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
+        compound_refs:         [    5,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Number of joint motion-vector difference scales to test." [1, 5]
         jmvd_scales:           [    5,     5,     5,     3,     3,     2,     1,     1,     1,     1,     1],
         "Test more compound modes that use the same reference twice."
@@ -485,13 +485,13 @@ preset_table! {
         "Number of CDEF primary and secondary strength pairs to test. Zero uses loop_filter_search." [0, 64]
         cdef_pairs:            [   64,    64,    20,    20,    20,    20,    20,     0,     0,     0,     0],
         "Search all allowed CDEF damping values."
-        cdef_damping_search:   [false, false, false, false, false, false, false, false, false, false, false],
+        cdef_damping_search:   [ true, false, false, false, false, false, false, false, false, false, false],
         "Move each CDEF strength set to the best strengths of the units that use it."
         cdef_refine:           [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Code CdefOnSkipTxfm: 0 adaptive (cdef_on_skip chooses), 1 always on, 2 disabled." [0, 2]
         cdef_on_skip_mode:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test applying CDEF to skipped transform blocks."
-        cdef_on_skip:          [false, false, false, false, false, false, false, false, false, false, false],
+        cdef_on_skip:          [ true, false, false, false, false, false, false, false, false, false, false],
         "Search separate vertical and horizontal luma deblocking offsets. Requires loop_filter_search."
         deblock_luma_split:    [ true,  true,  true,  true, false, false, false, false, false, false, false],
         "Price deblocking header bits with lambda instead of minimizing raw SSE alone."
