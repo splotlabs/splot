@@ -2231,11 +2231,13 @@ impl SourceResidualCoder<'_> {
             plane: tx.plane,
             tx_type: tx.tx_type,
             qm: user_qm::resolve_block_weights(params, user_4x4)?,
-            freq_weight_alpha: if self.preset.quant_matrices == 0 {
-                0
-            } else {
-                self.preset.active_qm_rdo_alpha()
-            },
+            freq_weight_alpha: tx_choice::perceptual_rdo_alpha(
+                self.preset,
+                tx,
+                self.qindex,
+                self.bit_depth,
+                self.allow_screen_content_tools,
+            ),
         })
     }
 

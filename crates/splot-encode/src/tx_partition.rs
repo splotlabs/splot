@@ -83,7 +83,12 @@ impl ResidualStats {
         }
     }
 
-    fn region_bits(&self, r_range: Range<usize>, c_range: Range<usize>, lambda_sse: f64) -> f64 {
+    fn region_bits(
+        &self,
+        r_range: Range<usize>,
+        c_range: Range<usize>,
+        lambda_sse: f64,
+    ) -> (f64, bool) {
         let mut region_sum = 0i64;
         let mut region_sq = 0u64;
         let mut cells = 0usize;
@@ -97,13 +102,18 @@ impl ResidualStats {
             }
         }
         if cells == 0 {
-            return 0.0;
+            return (0.0, false);
         }
         let area = (cells * self.cell_area) as f64;
         let sum_f = region_sum as f64;
-        let sse = (region_sq as f64 - (sum_f * sum_f) / area).max(0.0);
+        let dc_energy = (sum_f * sum_f) / area;
+        let sse = (region_sq as f64 - dc_energy).max(0.0);
         let var = sse / area;
-        0.5 * area * (1.0 + var / lambda_sse).ln() / core::f64::consts::LN_2
+        let inv_ln2 = 1.0 / core::f64::consts::LN_2;
+        let ac_bits = 0.5 * area * (1.0 + var / lambda_sse).ln() * inv_ln2;
+        let dc_bits = 0.5 * (1.0 + dc_energy / lambda_sse).ln() * inv_ln2;
+        let active = (region_sq as f64) >= 2.0 * lambda_sse;
+        (ac_bits + dc_bits, active)
     }
 
     fn partition_regions(
@@ -174,11 +184,16 @@ impl ResidualStats {
         let regions = self.partition_regions(part);
         let mut bits = f64::from(part_cost_q8) / 256.0;
         let sub_count = regions.len();
-        if sub_count > 1 {
-            bits += 1.5 * ((sub_count - 1) as f64);
-        }
+        let mut active_subs = 0usize;
         for &(r0, r1, c0, c1) in &*regions {
-            bits += self.region_bits(r0..r1, c0..c1, lambda_sse);
+            let (r_bits, active) = self.region_bits(r0..r1, c0..c1, lambda_sse);
+            bits += r_bits;
+            active_subs += usize::from(active);
+        }
+        if sub_count > 1 {
+            let extra_active = active_subs.saturating_sub(1);
+            let empty_subs = sub_count - active_subs;
+            bits += 2.5 * (extra_active as f64) + 0.5 * (empty_subs as f64);
         }
         let keeps_x = matches!(
             part,
@@ -513,7 +528,8 @@ impl TrialCoder<'_, '_> {
         }
         self.syntax.restore(start)?;
         let candidate = self.preset.full_trials.at(self.coder.context) == 0;
-        self.coder.candidate = candidate;
+        let prev_cctx_trial = self.coder.cctx_mode_trial;
+        (self.coder.candidate, self.coder.cctx_mode_trial) = (candidate, true);
         self.coder.trial = candidate || !self.preset.tcq_type_trellis;
         let mut sink = RateSink::adapting();
         let res = {
@@ -524,6 +540,7 @@ impl TrialCoder<'_, '_> {
                 .map(|blocks| (blocks, walk.coded))
         };
         (self.coder.candidate, self.coder.trial) = (false, false);
+        self.coder.cctx_mode_trial = prev_cctx_trial;
         self.syntax.set_scalar_trial(false);
         let (blocks, coded) = match res {
             Ok(pair) => pair,
@@ -633,5 +650,41 @@ impl TrialCoder<'_, '_> {
         }
         self.syntax.restore(start)?;
         Ok(best_choice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_partition_charges_subregion_dc_and_active_subblock_overhead() {
+        let mut uniform = vec![0i32; 32 * 32];
+        for r in 0..32 {
+            for c in 0..32 {
+                uniform[r * 32 + c] = 12 + (((r * 7 + c * 11) % 9) as i32 - 4);
+            }
+        }
+        let stats = ResidualStats::from_residual(&uniform, 32, 32, 32);
+        let none = stats.score_partition(TxPartition::None, 256, 200 << 16);
+        let split = stats.score_partition(TxPartition::Split, 512, 200 << 16);
+        assert!(
+            none + 10.0 < split,
+            "uniform DC+texture should favor None with active sub-block & DC overhead: {none} vs {split}"
+        );
+
+        let mut localized = vec![0i32; 16 * 16];
+        for r in 0..8 {
+            for c in 0..8 {
+                localized[r * 16 + c] = 64;
+            }
+        }
+        let loc_stats = ResidualStats::from_residual(&localized, 16, 16, 16);
+        let loc_none = loc_stats.score_partition(TxPartition::None, 256, 300 << 16);
+        let loc_split = loc_stats.score_partition(TxPartition::Split, 512, 300 << 16);
+        assert!(
+            loc_split < loc_none,
+            "localized corner should favor Split: {loc_split} vs {loc_none}"
+        );
     }
 }

@@ -17,7 +17,7 @@ use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
 use splot_recon::SecondaryInverseTransform;
 
 use crate::rd::coeff_rate::{EobPolicy, IstHeaderCosts, RowCaches, clamp_rate};
-use crate::rd::{Bits, symbol_cost};
+use crate::rd::{Bits, symbol_cost, symbol_cost_n};
 
 use super::{
     EncoderSyntaxError, IntraTileSyntax, LeafBlock, Result, TransformBlock, TxType, rule, tx_log2,
@@ -324,7 +324,7 @@ impl IntraTileSyntax {
         self.without_cdf_journal(|syntax| syntax.luma_eob_policy(tx, true, None))
     }
 
-    /// Quantizer-side EOB policy for `tx`: skips `SecTxType = 0` lookup when `tx.ist == Ist::OFF`.
+    /// Quantizer-side EOB policy for `tx`, matching [`Self::code_luma_tx_type`].
     pub(crate) fn quant_eob_policy(
         &mut self,
         tx: &TransformBlock,
@@ -337,14 +337,13 @@ impl IntraTileSyntax {
         if !is_inter
             && self.tools.reduced_tx_set == 2
             && !self.tools.lossless
+            && !self.tools.enable_intra_ist
             && tx.ist == Ist::OFF
             && tx.tx_type == TxType::DctDct
         {
             return Ok(EobPolicy::UNCONSTRAINED);
         }
-        self.without_cdf_journal(|syntax| {
-            syntax.luma_eob_policy(tx, tx.ist != Ist::OFF, Some(cache))
-        })
+        self.without_cdf_journal(|syntax| syntax.luma_eob_policy(tx, true, Some(cache)))
     }
 
     fn luma_eob_policy(
@@ -421,7 +420,7 @@ impl IntraTileSyntax {
                     is_inter: usize::from(is_inter_luma),
                     tx_size_sqr: tx_size_sqr(tx.tx_size)?,
                 };
-                let mut bits = symbol_cost(self.tile_row(row)?, ist.sec_tx_type.into());
+                let mut bits = symbol_cost_n::<4>(self.tile_row(row)?, ist.sec_tx_type.into());
                 if ist.sec_tx_type > 0 && !is_inter_luma {
                     bits += symbol_cost(self.tile_row(Self::ist_set_row(tx)?)?, ist.set.into());
                 }
@@ -1355,6 +1354,13 @@ mod tests {
                     );
                 }
             }
+            let exact_policy = syntax.eob_policy(&base).unwrap();
+            let quant_policy = syntax.quant_eob_policy(&base, &mut cache).unwrap();
+            assert_eq!(quant_policy, exact_policy, "{tx_type:?} Ist::OFF policy");
+            assert!(
+                quant_policy.ist_cost > 0,
+                "{tx_type:?} must price SecTxType=0"
+            );
         }
     }
 }

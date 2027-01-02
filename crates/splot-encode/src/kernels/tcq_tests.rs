@@ -1609,3 +1609,173 @@ fn ac_step_qm_matches_scalar_and_weighted_tcq_preserves_coded_purity() {
     assert_eq!(eob_c, 1);
     assert_eq!(lv[0], 1);
 }
+
+#[test]
+fn csf_weighted_tcq_recovers_exact_rate_and_unweighted_dist() {
+    let mut syntax = tcq_syntax(BitDepthIdc::Eight);
+    let block = tx(0, 1, TxType::DctDct);
+    let b_csf = RdoqBlock {
+        dc_q2: 128,
+        ac_q2: 128,
+        dq_denom: 2,
+        bit_depth: BitDepth::Eight,
+        log2_width: 3,
+        log2_height: 3,
+        plane: 0,
+        tx_type: TxType::DctDct,
+        qm: None,
+        freq_weight_alpha: 35,
+    };
+    let mut coeffs = [0i32; 64];
+    coeffs[0] = 220;
+    for (idx, p) in [1usize, 8, 9, 2, 16, 17, 10, 24, 63]
+        .into_iter()
+        .enumerate()
+    {
+        coeffs[p] = if idx % 2 == 0 { 22 } else { -18 };
+    }
+    let mut rows = RowCaches::default();
+    let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
+    let mut scratch = TcqScratch::default();
+    let mut levels = [0i32; 64];
+    let (eob, coded) = tcq(
+        crate::test_simd_backend(),
+        &b_csf,
+        &coeffs,
+        (&mut rates, &mut scratch),
+        16 << 8,
+        &mut levels,
+    )
+    .unwrap();
+    assert!(eob >= 1);
+    let (rate, dist) = coded.unwrap();
+    let energy: i64 = coeffs.iter().map(|&c| i64::from(c).pow(2)).sum();
+    let unweighted = RdoqBlock {
+        freq_weight_alpha: 0,
+        ..b_csf
+    };
+    let expected_dist =
+        (path_cost(&mut rates, &unweighted, &coeffs, &levels, 0) >> 16) as i64 - energy;
+    assert_eq!(dist, expected_dist);
+    let mut levels_zero = [0i32; 64];
+    let (eob_zero, coded_zero) = tcq(
+        crate::test_simd_backend(),
+        &unweighted,
+        &coeffs,
+        (&mut rates, &mut scratch),
+        16 << 8,
+        &mut levels_zero,
+    )
+    .unwrap();
+    assert!(eob_zero >= 1 && coded_zero.is_some());
+    drop(rates);
+    let mut sink = crate::rd::coeff_rate::RateSink::frozen();
+    let writer_rate = crate::rd::coeff_rate::block_rate(
+        &mut syntax,
+        &mut sink,
+        &block,
+        &levels,
+        false,
+        Some(eob),
+    )
+    .unwrap();
+    let expected_typed =
+        crate::rd::coeff_rate::typed_rate(&mut syntax, &block, (&levels, eob), rate).unwrap();
+    assert_eq!(expected_typed, writer_rate);
+}
+
+#[test]
+fn csf_and_ac_texture_weights_respect_transform_class_and_unweighted_rdoq_err() {
+    use crate::kernels::SimdKernels;
+    use crate::kernels::rdoq::{ApproxCoeffRates, MAX_W_Q10, ac_texture_boost_q10, rdoq};
+
+    let base = RdoqBlock {
+        dc_q2: 128,
+        ac_q2: 128,
+        dq_denom: 1,
+        bit_depth: BitDepth::Eight,
+        log2_width: 4,
+        log2_height: 4,
+        plane: 0,
+        tx_type: TxType::DctDct,
+        qm: None,
+        freq_weight_alpha: 35,
+    };
+    assert!(base.has_freq_weights());
+    assert!(
+        !RdoqBlock {
+            freq_weight_alpha: 0,
+            ..base
+        }
+        .has_freq_weights()
+    );
+    assert!(
+        !RdoqBlock {
+            tx_type: TxType::Idtx,
+            ..base
+        }
+        .has_freq_weights()
+    );
+    assert_eq!(
+        RdoqBlock {
+            tx_type: TxType::Idtx,
+            ..base
+        }
+        .weight_q10(255),
+        1024
+    );
+
+    let (w_dc, w_mid, w_corner) = (
+        base.weight_q10(0),
+        base.weight_q10(4 * 16 + 4),
+        base.weight_q10(255),
+    );
+    assert!(w_dc > 1024 && w_dc >= w_mid && w_mid > w_corner && w_corner >= 768);
+    assert!(w_dc <= MAX_W_Q10);
+
+    let h_blk = RdoqBlock {
+        tx_type: TxType::HDct,
+        ..base
+    };
+    assert_eq!(h_blk.weight_q10(0), h_blk.weight_q10(15 * 16));
+    assert!(h_blk.weight_q10(0) > h_blk.weight_q10(15));
+    let v_blk = RdoqBlock {
+        tx_type: TxType::VDct,
+        ..base
+    };
+    assert_eq!(v_blk.weight_q10(0), v_blk.weight_q10(15));
+    assert!(v_blk.weight_q10(0) > v_blk.weight_q10(15 * 16));
+
+    assert_eq!(ac_texture_boost_q10(&base, 0, false), 0);
+    let subtle = ac_texture_boost_q10(&base, 255 * 16 * 16 / 2, false);
+    assert!(subtle > 0 && subtle <= 17);
+    assert_eq!(ac_texture_boost_q10(&base, 255 * 16 * 16 * 8, false), 0);
+    assert_eq!(
+        ac_texture_boost_q10(&RdoqBlock { plane: 1, ..base }, 255 * 16 * 16 / 2, false),
+        0
+    );
+
+    let mut coeffs = vec![0i32; 256];
+    coeffs[0] = 240;
+    for p in [1, 16, 17, 32, 33, 68, 255] {
+        coeffs[p] = 20;
+    }
+    let (mut levels, mut dq) = (vec![0i32; 256], vec![0i32; 256]);
+    let (eob, coded) = rdoq(
+        (&SimdKernels, crate::test_simd_backend()),
+        &base,
+        &coeffs,
+        &mut ApproxCoeffRates,
+        12 << 8,
+        &mut levels,
+        &mut dq,
+    )
+    .unwrap();
+    assert!(eob >= 1);
+    let expected_err: i64 = coeffs
+        .iter()
+        .zip(&dq)
+        .map(|(&c, &d)| i64::from(d) * (i64::from(d) - 2 * i64::from(c)))
+        .sum();
+    assert_eq!(coded.unwrap().1, expected_err);
+}

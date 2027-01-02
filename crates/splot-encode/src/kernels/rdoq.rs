@@ -36,7 +36,7 @@ use crate::encoder_syntax::{
 use splot_core::coefficient::{COEFF_BASE_RANGE, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
 use splot_core::simd::SimdBackend;
 use splot_core::tables::conversion::SIG_REF_DIFF_OFFSET;
-use splot_recon::{BitDepth, TransformClass, dequant_coefficient, qm_weighted_quantizer};
+use splot_recon::{BitDepth, TransformClass, dequant_coefficient, qm_weighted_quantizer, tx_class};
 
 use crate::rd::Bits;
 use crate::rd::coeff_rate::EobPolicy;
@@ -79,6 +79,33 @@ pub(crate) const fn freq_weight_q10(m: u8, alpha: u8) -> u16 {
     (((100 - a) * 1024 + a * W_FULL_Q10[m as usize] as u32 + 50) / 100) as u16
 }
 
+/// Band-pass AC-energy texture preservation boost in Q10 for natural blocks
+/// without a bitstream quantizer matrix.
+pub(crate) fn ac_texture_boost_q10(block: &RdoqBlock<'_>, ac_energy: u64, is_tcq: bool) -> u16 {
+    if block.qm.is_some()
+        || block.freq_weight_alpha == 0
+        || block.plane != 0
+        || block.tx_type == TxType::Idtx
+        || ac_energy == 0
+    {
+        return 0;
+    }
+    let denom = if is_tcq { 4 } else { 8 } * block.dq_denom.max(1);
+    let step = u64::from((block.ac_q2 / denom).max(1));
+    let n_ac = ((1u64 << (block.log2_width + block.log2_height)) - 1).max(1);
+    let ref_energy = u128::from(n_ac) * u128::from(step) * u128::from(step);
+    let ratio_q8 = (u128::from(ac_energy) << 8) / ref_energy.max(1);
+    if !(32..1024).contains(&ratio_q8) {
+        return 0;
+    }
+    let max_boost = u32::from(block.freq_weight_alpha) * 48 / 100;
+    if ratio_q8 <= 256 {
+        ((ratio_q8 - 32) as u32 * max_boost / 224) as u16
+    } else {
+        ((1024 - ratio_q8) as u32 * max_boost / 768) as u16
+    }
+}
+
 /// The quantizer and the adjusted shape of one transform block.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RdoqBlock<'a> {
@@ -114,15 +141,51 @@ impl RdoqBlock<'_> {
         }
     }
 
-    /// Frequency distortion weight in Q10 (`1024` is identity) at raster `pos`.
+    /// Whether frequency distortion weighting is active for this block.
     #[inline]
-    pub(crate) fn weight_q10(&self, pos: usize) -> u16 {
+    pub(crate) const fn has_freq_weights(&self) -> bool {
+        self.freq_weight_alpha > 0 && (self.qm.is_some() || !matches!(self.tx_type, TxType::Idtx))
+    }
+
+    /// Frequency distortion weight in Q10 (`1024` is identity) at raster `pos`,
+    /// adding `ac_boost` to low/mid-frequency AC positions when no QM is set.
+    #[inline]
+    pub(crate) fn weight_q10_with_boost(&self, pos: usize, ac_boost: u16) -> u16 {
         if self.freq_weight_alpha == 0 {
             return 1024;
         }
-        self.qm
-            .and_then(|weights| weights.get(pos))
-            .map_or(1024, |&m| freq_weight_q10(m, self.freq_weight_alpha))
+        if let Some(weights) = self.qm {
+            return weights
+                .get(pos)
+                .map_or(1024, |&m| freq_weight_q10(m, self.freq_weight_alpha));
+        }
+        if self.tx_type == TxType::Idtx {
+            return 1024;
+        }
+        let row = pos >> self.log2_width;
+        let col = pos & ((1usize << self.log2_width) - 1);
+        let fx = (col << 5) >> self.log2_width;
+        let fy = (row << 5) >> self.log2_height;
+        let r2 = match tx_class(self.tx_type as usize) {
+            TransformClass::TwoD => fx * fx + fy * fy,
+            TransformClass::Horizontal => fx * fx,
+            TransformClass::Vertical => fy * fy,
+        };
+        let atten = ((r2 * 175) >> 10).min(340) as i32;
+        let size_num = ((self.log2_width + self.log2_height).clamp(4, 10) - 2) as i32;
+        let delta = ((100 - atten) * size_num * i32::from(self.freq_weight_alpha)) / 800;
+        let boost = if pos != 0 && r2 <= 512 {
+            i32::from(ac_boost)
+        } else {
+            0
+        };
+        (1024 + delta + boost).clamp(768, i32::from(MAX_W_Q10)) as u16
+    }
+
+    /// Frequency distortion weight in Q10 (`1024` is identity) at raster `pos`.
+    #[inline]
+    pub(crate) fn weight_q10(&self, pos: usize) -> u16 {
+        self.weight_q10_with_boost(pos, 0)
     }
 
     /// The [`Quantizer`] of this block with deadzone `rounding_q8`.
@@ -425,7 +488,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     levels: &mut [i32],
     dequant: &mut [i32],
 ) -> Result<(usize, Option<Coded>), KernelError> {
-    if block.freq_weight_alpha > 0 && block.qm.is_some() {
+    if block.has_freq_weights() {
         rdoq_in_weighted(
             scratch,
             kernels,
@@ -484,6 +547,16 @@ fn rdoq_in_impl<const WEIGHTED: bool, K: EncoderKernels, R: CoeffRates + ?Sized>
         return Ok((0, Some((Bits(u64::from(skip)), 0))));
     }
 
+    let ac_boost = if WEIGHTED && block.qm.is_none() && block.plane == 0 {
+        let mut ac_energy = 0u64;
+        for &p in &scan[1..eob] {
+            let abs = u64::from(coeffs[usize::from(p)].unsigned_abs());
+            ac_energy = ac_energy.saturating_add(abs.saturating_mul(abs));
+        }
+        ac_texture_boost_q10(block, ac_energy, false)
+    } else {
+        0
+    };
     let rate_cost = |rate: u32| i128::from(lambda_q8) * i128::from(rate);
     let ([walk_levels, empty], saved) = scratch.grids(block)?;
     if eob > 1 {
@@ -509,7 +582,7 @@ fn rdoq_in_impl<const WEIGHTED: bool, K: EncoderKernels, R: CoeffRates + ?Sized>
         let abs_l = level.unsigned_abs();
         let lo = level - level.signum();
         let w_q10 = if WEIGHTED {
-            i128::from(block.weight_q10(pos))
+            i128::from(block.weight_q10_with_boost(pos, ac_boost))
         } else {
             1024
         };
@@ -833,7 +906,7 @@ fn coeff_err_q16(coeff: i32, dq: i32) -> (i64, i128) {
 
 #[inline]
 fn weighted_err_q16(block: &RdoqBlock<'_>, pos: usize, err: i64) -> i128 {
-    if block.freq_weight_alpha > 0 && block.qm.is_some() {
+    if block.has_freq_weights() {
         (i128::from(err) * i128::from(block.weight_q10(pos))) << 6
     } else {
         i128::from(err) << 16
@@ -1004,7 +1077,7 @@ fn hide_parity_in<R: CoeffRates + ?Sized, E: From<KernelError>>(
         let orig_d = (i64::from(coeffs[pos]) - i64::from(orig_dq))
             .unsigned_abs()
             .pow(2);
-        let w_shift = if block.freq_weight_alpha > 0 && block.qm.is_some() {
+        let w_shift = if block.has_freq_weights() {
             i128::from(block.weight_q10(pos)) << 6
         } else {
             1i128 << 16

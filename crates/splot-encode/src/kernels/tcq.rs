@@ -40,7 +40,8 @@ use splot_decode::codec_shared::tile_payload::cdf::coeff_context::coeff_base_eob
 use splot_recon::{TransformClass, dequant_coefficient, tx_class};
 
 use super::rdoq::{
-    BIT, BR_SYMBOLS, Coded, CoeffRates as _, MAX_W_Q10, RdoqBlock, base_levels, golomb_bits,
+    BIT, BR_SYMBOLS, Coded, CoeffRates as _, MAX_W_Q10, RdoqBlock, ac_texture_boost_q10,
+    base_levels, golomb_bits,
 };
 use super::{KernelBuffer, KernelError};
 
@@ -625,15 +626,27 @@ pub(crate) struct TcqScratch {
     qm: Option<Box<TcqQmScratch>>,
 }
 
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 fn eff_weighted_zero_dist(block: &RdoqBlock<'_>, coeffs: &[i32], scan: &[u16]) -> i64 {
+    eff_weighted_zero_dist_with_boost(block, coeffs, scan, 0)
+}
+
+#[cold]
+#[inline(never)]
+fn eff_weighted_zero_dist_with_boost(
+    block: &RdoqBlock<'_>,
+    coeffs: &[i32],
+    scan: &[u16],
+    ac_boost: u16,
+) -> i64 {
     let mut sum = 0u128;
     for &p in scan {
         let pos = usize::from(p);
         let abs = u128::from(coeffs[pos].unsigned_abs().min(MAX_COEFF));
         let e_i = abs * abs;
-        let w_i = u128::from(block.weight_q10(pos));
+        let w_i = u128::from(block.weight_q10_with_boost(pos, ac_boost));
         sum += (e_i * w_i + 1023) >> 10;
     }
     sum.min((WEIGHTED_COST_LIMIT as u128) >> 16) as i64
@@ -645,6 +658,8 @@ fn prepare_qm_scratch<'s>(
     slot: &'s mut Option<Box<TcqQmScratch>>,
     block: &RdoqBlock<'_>,
     full_n: usize,
+    scan: &[u16],
+    ac_boost: u16,
 ) -> (&'s [u32], &'s [u16]) {
     let bufs = slot.get_or_insert_with(Box::default);
     if block.qm.is_some() {
@@ -655,15 +670,21 @@ fn prepare_qm_scratch<'s>(
     } else {
         bufs.q2.clear();
     }
-    if block.freq_weight_alpha > 0 && block.qm.is_some() {
-        bufs.w.resize(full_n, 1024);
-        for (pos, dst) in bufs.w.iter_mut().enumerate() {
-            *dst = block.weight_q10(pos);
+    if block.has_freq_weights() {
+        if bufs.w.len() < full_n {
+            bufs.w.resize(full_n, 1024);
+        }
+        for &p in scan {
+            let pos = usize::from(p);
+            bufs.w[pos] = block.weight_q10_with_boost(pos, ac_boost);
         }
     } else {
         bufs.w.clear();
     }
-    (&bufs.q2, &bufs.w)
+    (
+        &bufs.q2,
+        &bufs.w[..if block.has_freq_weights() { full_n } else { 0 }],
+    )
 }
 
 /// TCQ-quantizes `coeffs` (adjusted, row-major) into the coded `levels` of a
@@ -735,9 +756,15 @@ pub(crate) fn tcq(
     let dc_sign = rates.dc_sign_for(coeffs[0] < 0);
     let min_sign = if end == 1 { dc_sign } else { BIT.min(dc_sign) };
     let min_base_rate = min_eob.saturating_add(min_sign).saturating_add(min_type);
-    let use_weights = block.freq_weight_alpha > 0 && block.qm.is_some();
+    let use_weights = block.has_freq_weights();
+    let ac_boost = if use_weights && block.qm.is_none() {
+        let dc_abs = u64::from(coeffs[0].unsigned_abs().min(MAX_COEFF));
+        ac_texture_boost_q10(block, zero_dist.saturating_sub(dc_abs * dc_abs), true)
+    } else {
+        0
+    };
     let eff_zero_dist = if use_weights {
-        eff_weighted_zero_dist(block, coeffs, scan)
+        eff_weighted_zero_dist_with_boost(block, coeffs, scan, ac_boost)
     } else {
         zero_dist as i64
     };
@@ -754,8 +781,8 @@ pub(crate) fn tcq(
     if steps.len() < end {
         steps.resize(end, StepRow::default());
     }
-    let (q2_buf, w_buf): (&[u32], &[u16]) = if block.qm.is_some() {
-        prepare_qm_scratch(qm, block, full_n)
+    let (q2_buf, w_buf): (&[u32], &[u16]) = if block.qm.is_some() || use_weights {
+        prepare_qm_scratch(qm, block, full_n, scan, ac_boost)
     } else {
         (&[], &[])
     };
